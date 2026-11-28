@@ -19,6 +19,11 @@ use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposa
 /// The blocks of the counter that a start reserves: one in use and one spare.
 const BLOCKS: u64 = 2;
 
+/// The most pages of candidates in a row whose removal removes no record, while a restore ends the pending records of a
+/// kind. Such a page holds only records that a removal already removed, so the index of the binding lags. Past this
+/// limit, the start refuses with [`Error::Binding`], and a later start resumes the restore.
+const STALE_PAGES: u32 = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Begin {
     Start,
@@ -73,7 +78,7 @@ enum StartPhase {
     /// The facts and anchors of a restore.
     Apply(Committing),
     /// The end of the pending records of the kinds that pay for no anchor.
-    Ends(VecDeque<Kind>),
+    Ends(Ending),
     /// The completions that the restore owes.
     Complete(VecDeque<Proposal>),
     /// The reads for reconciliation after a restore.
@@ -91,6 +96,37 @@ enum StartPhase {
     /// The blocks of the counter.
     Reserve(Box<Reserving>),
     Done,
+}
+
+/// The end of the pending records of the kinds that pay for no anchor: a page of candidates of the first kind, then
+/// their removal, until the kind gives no candidate.
+#[derive(Debug)]
+struct Ending {
+    kinds: VecDeque<Kind>,
+    /// The candidates of the first kind, before their removal.
+    keys: Option<Vec<Key>>,
+    /// The pages in a row whose removal removed no record.
+    stale: u32,
+}
+
+impl Ending {
+    fn give(&mut self, output: Output) -> Result<(), Error> {
+        match (self.keys.take(), output) {
+            (None, Output::Candidates(keys)) if keys.is_empty() => {
+                self.kinds.pop_front();
+                self.stale = 0;
+            }
+            (None, Output::Candidates(keys)) => self.keys = Some(keys),
+            (Some(_), Output::Removed(Expiry::Removed(0))) => {
+                self.stale = self.stale.saturating_add(1);
+                (self.stale <= STALE_PAGES).ok_or(Error::Binding)?;
+            }
+            (Some(_), Output::Removed(Expiry::Removed(_))) => self.stale = 0,
+            (Some(_), Output::Removed(Expiry::Superseded)) => return Err(Error::Superseded),
+            _ => return Err(Error::Binding),
+        }
+        Ok(())
+    }
 }
 
 impl Start {
@@ -124,9 +160,13 @@ impl Start {
             | StartPhase::Release(committing)
             | StartPhase::Close(committing)
             | StartPhase::Open(committing) => committing.effect(core),
-            StartPhase::Ends(kinds) => kinds
-                .front()
-                .map(|kind| Effect::Expire(*kind, Duration::MAX, super::PAGE, core.instance)),
+            StartPhase::Ends(ending) => match &ending.keys {
+                Some(keys) => Some(Effect::Remove(keys, Duration::MAX, core.instance)),
+                None => ending
+                    .kinds
+                    .front()
+                    .map(|kind| Effect::Candidates(*kind, Duration::MAX, super::PAGE)),
+            },
             StartPhase::Complete(proposals) => proposals
                 .front()
                 .map(|proposal| Effect::Commit(proposal, core.instance)),
@@ -212,17 +252,7 @@ impl Start {
             | StartPhase::Release(committing)
             | StartPhase::Close(committing)
             | StartPhase::Open(committing) => committing.give(core, output),
-            StartPhase::Ends(kinds) => {
-                let removed = match output {
-                    Output::Expired(Expiry::Removed(removed)) => removed,
-                    Output::Expired(Expiry::Superseded) => return Err(Error::Superseded),
-                    _ => return Err(Error::Binding),
-                };
-                if removed < super::PAGE.get() {
-                    kinds.pop_front();
-                }
-                Ok(())
-            }
+            StartPhase::Ends(ending) => ending.give(output),
             StartPhase::Complete(proposals) => {
                 // A completion that does not commit leaves its value consumed. One that the store recorded
                 // completed before a crash.
@@ -291,12 +321,15 @@ impl Start {
                     self.prepare(core)?
                 }
                 StartPhase::Record(_) => StartPhase::Apply(Committing::new(self.apply(core)?)),
-                StartPhase::Apply(_) => StartPhase::Ends(
-                    self.activation
+                StartPhase::Apply(_) => StartPhase::Ends(Ending {
+                    kinds: self
+                        .activation
                         .as_ref()
                         .map(|activation| activation.ends.iter().copied().collect())
                         .unwrap_or_default(),
-                ),
+                    keys: None,
+                    stale: 0,
+                }),
                 StartPhase::Ends(_) => StartPhase::Complete(self.completions(core)?),
                 StartPhase::Complete(_) => StartPhase::Recheck(self.reading(core)),
                 StartPhase::Recheck(reading) => {

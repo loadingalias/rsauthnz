@@ -1,15 +1,16 @@
 //! The storage contract: the primitives that a storage binding of the application implements, and its declaration.
 //!
 //! rsauthnz ships no storage backend. A binding implements [`Store`]: keyed reads of the current state, bounded reads
-//! of one key prefix, one conditional atomic commit of a [`Proposal`], the store instance number, and incremental
-//! expiry. The outcome lookup [`Store::outcome`] reads the outcome record of the commit with a keyed read. The current
+//! of one key prefix ([`Kind::prefix_bytes`]), one conditional atomic commit of a [`Proposal`], the store instance
+//! number, and incremental expiry: a read of candidates that an index can serve, and a removal that checks each one
+//! again. The outcome lookup [`Store::outcome`] reads the outcome record of the commit with a keyed read. The current
 //! policy version of an owner is a record too ([`policy_key`]), so the commit checks it in the same atomic step. A
 //! binding that supports restore also implements [`Journal`]: a durable append, a sync, and a read of the restore
 //! journal. The commit driver of the core orders the primitives. A binding executes them and decides no step of the
 //! protocol.
 //!
 //! A [`Declaration`] states the isolation, what a crash can lose, the outcome retention, crash injection, restore
-//! support, and the key and record bounds of a binding. [`Profile::new`] refuses a binding without an atomic
+//! support, and the key, record, and commit bounds of a binding. [`Profile::new`] refuses a binding without an atomic
 //! conditional commit over the complete dependency set, and the commit driver ([`driver::Driver::new`]) takes only a
 //! [`Profile`].
 //!
@@ -291,6 +292,50 @@ impl Kind {
         )
     }
 
+    /// The bytes of the shortest key prefix of this kind that the core reads with [`Store::range`], the byte of the kind
+    /// included, or `None` for a kind that the core reads with no range. No range of the core reads a shorter prefix, so
+    /// a binding that keeps the records of each prefix of this length together, such as in one partition, serves each
+    /// range from one place:
+    ///
+    /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the revisions of an account
+    ///   ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
+    /// - 17 bytes: the grants of an owner ([`Kind::Grant`]) and the sessions of an account ([`Kind::Session`]).
+    /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
+    ///   ([`Kind::Turn`]), and the issuers and workloads of a trust snapshot ([`Kind::Issuer`], [`Kind::Workload`]).
+    ///   These reads are rare, so a binding can also serve them from each place in turn.
+    ///
+    /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
+    /// the intents of one operation.
+    #[must_use]
+    pub const fn prefix_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Credential | Self::AccountState | Self::Administrator => Some(33),
+            Self::Grant | Self::Session => Some(17),
+            Self::Intent | Self::Turn | Self::Issuer | Self::Workload => Some(1),
+            Self::ProviderLink
+            | Self::Registration
+            | Self::SignIn
+            | Self::Login
+            | Self::CliEnrollment
+            | Self::Invitation
+            | Self::Recovery
+            | Self::Bootstrap
+            | Self::Agent
+            | Self::Approval
+            | Self::Replay
+            | Self::ReplayFloor
+            | Self::Audit
+            | Self::Outcome
+            | Self::Policy
+            | Self::Mark
+            | Self::Local
+            | Self::Removal
+            | Self::AgentEnrollment
+            | Self::Signature
+            | Self::Ended => None,
+        }
+    }
+
     /// The key of the record `id` of this kind: the number of the kind, then `id`.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -315,6 +360,17 @@ impl Kind {
         let tag = *key.as_bytes().first()?;
         Self::ALL.into_iter().find(|kind| *kind as u8 == tag)
     }
+}
+
+/// The prefix `id` of `kind` for a range read ([`Store::range`]). Each range of the core reads a prefix that this
+/// function makes, so no range reads a prefix shorter than [`Kind::prefix_bytes`] publishes.
+pub(crate) fn prefix(kind: Kind, id: &[u8]) -> Key {
+    assert!(
+        kind.prefix_bytes()
+            .is_some_and(|bytes| id.len().saturating_add(1) >= bytes),
+        "the core reads a range only of a published prefix"
+    );
+    kind.key(id).expect("a prefix of at most 65 bytes is a valid key")
 }
 
 /// The store instance number. Each start writes a new one, and each commit compares it, so a commit from an earlier
@@ -621,13 +677,25 @@ pub trait Store {
         }
     }
 
-    /// Removes at most `limit` records of `kind` whose current end is before `before`.
-    /// Compare `instance` and the record's end in the deletion step. A stale instance gives [`Expiry::Superseded`].
-    fn expire(
+    /// Reads the keys of at most `limit` records of `kind` whose end is before `before`, in any order. An index of the
+    /// ends can serve it. The index can lag the commits, so it can give the key of a record that a commit extended or
+    /// removed: [`Store::remove`] checks each record again. It gives each such record that the store held at its latest
+    /// start, unless it gives `limit` keys, because a restore removes each pending record of some kinds with this read.
+    fn candidates(
         &mut self,
         kind: Kind,
         before: Duration,
         limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<Key>, Self::Error>>;
+
+    /// Removes each record of `keys` whose current end is before `before`, and keeps each other one. Compare `instance`
+    /// and the current end of each record in the step that deletes it, so a record that a commit extended after
+    /// [`Store::candidates`] selected it stays. Gives the number of removed records. A stale instance gives
+    /// [`Expiry::Superseded`], and the deletions before it can have committed.
+    fn remove(
+        &mut self,
+        keys: &[Key],
+        before: Duration,
         instance: Instance,
     ) -> impl Future<Output = Result<Expiry, Self::Error>>;
 
@@ -635,7 +703,8 @@ pub trait Store {
     /// `None`, it starts at the first key of the prefix. It gives fewer only when no more remain, and never a record of
     /// another prefix. A prefix is the key of a kind alone, such as the prefix of the intent records ([`Kind::Intent`])
     /// that a worker reads after a crash. It can also be a kind and a 32-byte digest of an owner, such as the prefix of
-    /// the administrator bindings of one local authority.
+    /// the administrator bindings of one local authority. The core reads no prefix shorter than
+    /// [`Kind::prefix_bytes`] of its kind.
     fn range(
         &mut self,
         prefix: &Key,
@@ -700,6 +769,13 @@ pub struct Declaration {
     /// The least bound is [`driver::record_bytes_min`] of the limits of the driver, because the driver writes records
     /// of its own. [`driver::Driver::new`] refuses a smaller bound with [`driver::Error::RecordBound`].
     pub record_bytes_max: usize,
+    /// The most records that one atomic commit checks or writes ([`commit_size`]), after the records of the binding
+    /// itself, such as its instance number or its count of signature records. [`driver::Driver::new`] refuses a bound
+    /// below [`driver::commit_items_min`] of its limits with [`driver::Error::CommitItems`], so a commit never splits.
+    pub commit_items_max: usize,
+    /// The most bytes of one atomic commit ([`commit_size`]), after the bytes of the binding itself. The driver
+    /// refuses a bound below [`driver::commit_bytes_min`] with [`driver::Error::CommitBytes`].
+    pub commit_bytes_max: usize,
 }
 
 /// The isolation of a commit.
@@ -824,7 +900,7 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// The result of one bounded expiry call at the primary store.
+/// The result of one checked removal at the primary store ([`Store::remove`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Expiry {
     /// The store removed this many records in the supplied instance.
@@ -1008,11 +1084,65 @@ pub fn intent_records(proposal: &Proposal) -> Result<Vec<(Key, Record)>, transit
     Ok(records)
 }
 
-/// One bounded expiry pass: for each kind that can end, one call of [`Store::expire`] that removes at most `limit` records whose
-/// end is before the earliest time of `now`. A record that a check can still accept at `now` stays.
+/// The size of one atomic commit ([`commit_size`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Size {
+    /// The records that the commit checks or writes, counted once for each key.
+    pub items: usize,
+    /// The bytes of the key of each of these records, and of the data of each record that the commit writes.
+    pub bytes: usize,
+}
+
+/// The size of the commit of `proposal` ([`Store::commit`]): each record of a dependency, a change, an intent record of
+/// [`intent_records`], the audit record of [`audit_record`], and the outcome record of [`outcome_record`]. The policy
+/// version of a [`Dependency::Policy`](transition::Dependency::Policy) is the record of [`policy_key`]. The records of
+/// the binding itself, such as its instance number, are not in it. The bounds of the declaration
+/// ([`Declaration::commit_items_max`], [`Declaration::commit_bytes_max`]) count in this size.
 ///
-/// Cost class: [`Mutate`](crate::limits::Class::Mutate). A pass makes one call for each kind that can end, so the host bounds its
-/// work with `limit`.
+/// Cost class: [`Parse`](crate::limits::Class::Parse). One encode of the audit record and of each intent record.
+#[must_use]
+pub fn commit_size(proposal: &Proposal) -> Size {
+    let records = intent_records(proposal).expect("an intent has a CBOR form and a key of at most 73 bytes");
+    let mut keys: Vec<Key> = proposal
+        .dependencies()
+        .iter()
+        .map(|dependency| match dependency {
+            transition::Dependency::Policy(version) => policy_key(version.owner()),
+            transition::Dependency::Version(key, _) | transition::Dependency::Absent(key) => key.clone(),
+        })
+        .collect();
+    let mut data: usize = 0;
+    for change in proposal.changes() {
+        keys.push(change.key().clone());
+        if let Change::Write { data: written, .. } = change {
+            data = data.saturating_add(written.len());
+        }
+    }
+    for (key, record) in records
+        .into_iter()
+        .chain([audit_record(proposal), outcome_record(proposal)])
+    {
+        keys.push(key);
+        data = data.saturating_add(record.data.len());
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let bytes = keys
+        .iter()
+        .fold(data, |bytes, key| bytes.saturating_add(key.as_bytes().len()));
+    Size {
+        items: keys.len(),
+        bytes,
+    }
+}
+
+/// One bounded expiry pass. For each kind that can end, it reads at most `limit` candidates whose end is before the
+/// earliest time of `now` ([`Store::candidates`]), and removes them in one checked call ([`Store::remove`]). A record
+/// that a check can still accept at `now` stays, and so does a candidate that a commit extended after its selection.
+///
+/// Cost class: [`Mutate`](crate::limits::Class::Mutate). A pass makes two calls for each kind that can end, so the host
+/// bounds its work with `limit`. It gives [`Progress::More`] only when a kind gave `limit` candidates and the removal
+/// removed at least one of them, so a stale index cannot keep a host in a loop of passes.
 ///
 /// # Errors
 ///
@@ -1043,14 +1173,21 @@ pub async fn expire<S: Store>(
     let before = now.earliest().map_err(ExpiryError::Time)?;
     let mut progress = Progress::Done;
     for kind in Kind::ALL.into_iter().filter(Kind::ends) {
+        let keys = store
+            .candidates(kind, before, limit)
+            .await
+            .map_err(ExpiryError::Store)?;
+        if keys.is_empty() {
+            continue;
+        }
         let Expiry::Removed(removed) = store
-            .expire(kind, before, limit, instance)
+            .remove(&keys, before, instance)
             .await
             .map_err(ExpiryError::Store)?
         else {
             return Err(ExpiryError::Superseded);
         };
-        if removed >= limit.get() {
+        if keys.len() >= limit.get() && removed > 0 {
             progress = Progress::More;
         }
     }

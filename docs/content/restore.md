@@ -194,7 +194,8 @@ fn run(driver: &mut Driver, mut execute: impl FnMut(Effect<'_>) -> Output) {
 | `Instance` | `Store::instance` | `Instance(instance)` |
 | `Read(key)` | `Store::read` | `Read(record)` |
 | `Commit(proposal, instance)` | `Store::commit` | `Committed(commit)` |
-| `Expire(kind, before, limit, instance)` | `Store::expire` | `Expired(Expiry::Removed(count))` or `Expired(Expiry::Superseded)` |
+| `Candidates(kind, before, limit)` | `Store::candidates` | `Candidates(keys)` |
+| `Remove(keys, before, instance)` | `Store::remove` | `Removed(Expiry::Removed(count))` or `Removed(Expiry::Superseded)` |
 | `Range(prefix, after, limit)` | `Store::range` | `Range(records)` |
 | `Append(append, instance)` | `Journal::append` | `Appended(result)` |
 | `Sync(instance)` | `Journal::sync` | `Synced(result)` |

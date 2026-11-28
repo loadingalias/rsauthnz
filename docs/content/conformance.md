@@ -89,8 +89,9 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 | `Deadline` | A commit with a deadline reads the clock of the binding in its atomic step. A deadline after the latest time of the reading commits. A deadline at that latest time, or a reading with no bound, gives `Commit::Expired` and writes nothing. A second submission of a commit that landed gets its outcome record, also after its deadline | — | — |
 | `ConcurrentConsumption` | Two consumptions of one value at the same time give one commit and one conflict | — | `OneUse`, `PendExact` |
 | `AbsenceRace` | A grant change and a revocation race. The revocation writes its record, and the change reads its absence. Only one commits | — | — |
-| `Expiry` | A stale expiry pass stops. Current expiry removes at most its limit of eligible records of its kind | — | `NoLiveRemoved` |
-| `Range` | A range read gives the records of its prefix after its key, in key order, up to its limit. It gives no record of another prefix, such as the administrator binding of another authority | — | — |
+| `Expiry` | A stale expiry pass stops. A read of candidates gives at most its limit of ended records of its kind. A removal keeps a candidate that a commit extended after its selection, as a lagging index gives it | — | `NoLiveRemoved` |
+| `Range` | A range read gives the records of its prefix after its key, in key order, up to its limit. It gives no record of another prefix, such as the administrator binding of another authority. A range read of each prefix that the core reads (`Kind::prefix_bytes`) gives the records of that prefix alone | — | — |
+| `CommitSize` | The largest commit that the limits of the suite admit lands in one atomic step: one dependency and end for each dependency, and with a journal its dead-version record, one owner turn for each dependency less one, each intent, the audit record, and the outcome record (`driver::commit_items_min`) | — | — |
 | `Fencing` | An earlier instance cannot commit across a start, restart, or restore. A join (`Store::instance`) installs no instance, so a driver of the open instance keeps committing when a peer joins. An activation fences the commits and the journal appends of each driver of the earlier instance, and a fenced driver preserves the original identities of in-flight and queued requests | — | `NoStaleCommit`, `PrimaryFence` |
 | `Servers` | Two drivers on two clones of the binding: the second one joins with no fence, and a restart of either one leaves the other committing. Two removals of the two sign-in methods of one account race: the removal that holds the owner turn commits, the other one conflicts, and its retry refuses at the last sign-in method | — | `KeepsSignIn`, `Responsive` |
 | `JournalFence` | Two requests for one head produce one successor. A different link at the same sequence refuses. An earlier instance cannot append or confirm durability | Journal | — |
@@ -125,3 +126,9 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
   and the permutation test of the journal rules checks it.
 - `ReplayCapacity` inserts each record of the declared capacity. Declare a small capacity for the suite, such as the
   256 records of the file example binding.
+- Each driver of the suite takes the default `Limits` with the most `dependencies` whose largest commit fits
+  `commit_items_max` and `commit_bytes_max` of the declaration. Thus a binding with a journal whose commit holds 100
+  records passes at 30 dependencies, and `CommitSize` gives it a commit of 99 records. Give the driver of the application limits that
+  fit in the same way: `Driver::new` refuses larger ones.
+- `Expiry` extends a candidate between `Store::candidates` and `Store::remove`, so it checks that the removal compares
+  the current end. It does not make the index of a binding lag.

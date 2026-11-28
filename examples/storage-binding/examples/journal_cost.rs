@@ -293,10 +293,14 @@ async fn execute(binding: &mut Files, effect: Effect<'_>) -> Output {
             .commit(proposal, instance)
             .await
             .map_or(Output::Failed, Output::Committed),
-        Effect::Expire(kind, before, limit, instance) => binding
-            .expire(kind, before, limit, instance)
+        Effect::Candidates(kind, before, limit) => binding
+            .candidates(kind, before, limit)
             .await
-            .map_or(Output::Failed, Output::Expired),
+            .map_or(Output::Failed, Output::Candidates),
+        Effect::Remove(keys, before, instance) => binding
+            .remove(keys, before, instance)
+            .await
+            .map_or(Output::Failed, Output::Removed),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await

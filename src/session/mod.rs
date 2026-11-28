@@ -91,7 +91,7 @@ use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
 use crate::store::driver::{self, Driver, Plan};
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover, Recovery};
 
@@ -349,9 +349,7 @@ impl Sessions {
         let latest = now.latest().map_err(Error::Time)?;
         self.confirm(store, access.session(), now).await?;
         let owner = access.session();
-        let prefix = Kind::Session
-            .key(&self.locator(&owner.epoch))
-            .expect("a key of 17 bytes is valid");
+        let prefix = store::prefix(Kind::Session, &self.locator(&owner.epoch));
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
         let next = if records.len() == PAGE_MAX {
             records.last().map(|(key, _)| key.clone())

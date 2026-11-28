@@ -114,15 +114,14 @@ impl Store for Gated {
         self.memory.insert_replay(insert).await
     }
 
-    async fn expire(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, Error> {
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
         self.pass().await;
-        self.memory.expire(kind, before, limit, instance).await
+        self.memory.candidates(kind, before, limit).await
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
+        self.pass().await;
+        self.memory.remove(keys, before, instance).await
     }
 
     async fn range(

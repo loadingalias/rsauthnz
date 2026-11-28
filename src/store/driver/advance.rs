@@ -75,7 +75,7 @@ impl Advance {
             }
             *self = match mem::replace(self, Self::Done) {
                 Self::Begin if core.journal => Self::Refresh(Refreshing::default()),
-                Self::Refresh(_) => Self::Turns(Listing::new(Kind::Turn.key(&[]).expect("a key of one byte is valid"))),
+                Self::Refresh(_) => Self::Turns(Listing::new(crate::store::prefix(Kind::Turn, &[]))),
                 Self::Turns(listing) => {
                     let mut turns = BTreeMap::new();
                     for (_, record) in &listing.records {

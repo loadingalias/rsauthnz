@@ -26,6 +26,15 @@ refused binding.
 | `key_bytes_max` | The most bytes in a key that the binding stores | `Error::KeyBound` below 2048 (`transition::Key::BYTES_MAX`), the longest key of the core |
 | `signatures` | The `Capacity` of the replay records of HTTP signatures (`Kind::Signature`): `records_max`, the most records, and `share_max`, the most records of one agent key in one audience | `Error::Capacity` for a `share_max` of 0 or above `records_max` |
 | `record_bytes_max` | The most bytes in one record that the binding stores: the record form of a write, an intent record, an audit record, or an outcome record. The audit record holds the key of each change | `Driver::new(profile, limits, &mut random)` gives `driver::Error::RecordBound(least)` below `driver::record_bytes_min(limits)`, the longest record that the driver writes for itself. `profile.admit(&proposal)` gives `Error::RecordBytes` for a longer record. `driver.submit` calls it and refuses with `driver::Error::RecordBytes`, so the binding never gets the proposal |
+| `commit_items_max` | The most records that one atomic commit checks or writes, counted as `store::commit_size(&proposal).items`: each record of a dependency, a change, an intent, the audit record, and the outcome record. Count only these records: subtract the records of the binding itself, such as its instance number or its count of signature records, from the limit of the store | `Driver::new` gives `driver::Error::CommitItems(least)` below `driver::commit_items_min(limits, &declaration)`, the largest commit that `limits` admit. A binding with no journal gets no dead-version records, so its largest commit is smaller. A commit never splits, so give smaller `Limits::dependencies` to a store with a small transaction |
+| `commit_bytes_max` | The most bytes of one atomic commit, counted as `store::commit_size(&proposal).bytes`: the key of each of these records, and the data of each record that the commit writes, after the bytes of the binding itself | `Driver::new` gives `driver::Error::CommitBytes(least)` below `driver::commit_bytes_min(limits, &declaration)` |
+
+The driver also refuses a proposal with more dependencies or intents than its own `limits` at `driver.submit`, with
+`driver::Error::Transition(transition::Error::Limit(..))`, so each commit stays within the commit bounds. Build each
+proposal with the limits of the driver. For example, a DynamoDB transaction holds 100 items and 4 MB. A binding that
+needs one item for its instance number declares `commit_items_max` of 99. With a journal and the default 8 intents,
+`commit_items_min` is three records for each dependency, less one, plus the intents and two, so it admits
+`Limits::dependencies` of at most 30.
 
 ## Primitives
 
@@ -45,7 +54,8 @@ handle. The binding gives its own error type, `Store::Error` or `Journal::Error`
 | `Store::read_pair([&first, &second])` | Looks up both keys in one store state. Returns two results in request order. Each absent key gives `None`. A repeated key gives the same result twice |
 | `Store::commit(&proposal, instance)` | The conditional atomic commit. See [Commit](#commit) |
 | `Store::insert_replay(&insert)` | The atomic insert of the replay record of one HTTP signature, with no audit record. See [The replay insert](#the-replay-insert) |
-| `Store::expire(kind, before, limit, instance)` | Checks the instance in the deletion step. Returns `Expiry::Removed(count)` for up to `limit` eligible records, or `Expiry::Superseded` |
+| `Store::candidates(kind, before, limit)` | Gives the keys of at most `limit` records of `kind` whose end is before `before`. An index of the ends can serve it, and the index can lag the commits. See [Expiry](#expiry) |
+| `Store::remove(&keys, before, instance)` | Removes each record of `keys` whose current end is still before `before`, and keeps each other one. Checks the instance and the current end in the step that deletes each record. Returns `Expiry::Removed(count)`, or `Expiry::Superseded` |
 | `Store::outcome(&id)` | A provided method, so a binding does not implement it. It reads the outcome record of the operation identity with `Store::read`, and gives its `transition::Operation`, or `None`. See [Audit and outcome records](#audit-and-outcome-records) |
 | `Store::range(&prefix, after, limit)` | Gives the first `limit` records whose key starts with `prefix` and comes after `after`, in key order, or from the prefix for `None`. It gives fewer only when no more remain, and never a record of another prefix. See [Range reads](#range-reads) |
 | `Journal::append(&append, instance)` | Compares the instance and the full head at the journal. Stores the entry and its new head in one write. A failed comparison gives `JournalWrite::Conflict` |
@@ -200,15 +210,21 @@ index serves it without a scan of other records. The core reads these prefixes:
 | `Kind::Credential` and the device prefix for the issuer, account, and recovery number (33 bytes) | Connected account CLIs | [List and disconnect a CLI](cli.md#list-and-disconnect-a-cli) |
 | `Kind::AccountState` and the 32-byte scope | Newest account recovery revision or newest passkey or CLI enrollment revision | [Recover](recovery.md#recover) and [enroll a CLI](cli.md) |
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
+| `Kind::Grant` and the 16-byte locator of the authority and the owner | The grants of an owner | [The active-access page](grants.md#the-active-access-page) |
+| `Kind::Issuer.key(&[])` and `Kind::Workload.key(&[])`: the kind byte | The workload issuers and registrations | The issue of a [trust snapshot](trust-snapshots.md) |
 
 Recovery keys end with the bitwise complement of the big-endian revision number. A range of one record gives the newest revision.
 The first recovery also writes a permanent marker for revision zero. Each later recovery replaces the previous revision with a new key.
 Restore can therefore complete a second recovery from a snapshot before either one. Old session and CLI records keep their expiry.
 Full recovery selects a new passkey prefix. Stored public keys under an earlier prefix cannot authenticate.
 
-A store that partitions its keys can use the first 33 bytes of a key as its partition key. A shorter key is its own
-partition key. Then each range read of the core reads one partition, except the read of the sessions of an account:
-its prefix has 17 bytes, and each session key has 33, so it reads the partitions of each session of the account.
+`kind.prefix_bytes()` gives the bytes of the shortest prefix that the core reads of each kind, or `None` for a kind
+that it reads with no range: 33 for `Credential`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
+and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, and `Workload`. No range read of the core reads a shorter
+prefix. A store that partitions its keys can use the first `prefix_bytes` bytes of each key of a kind as its partition
+key, and the whole key for a kind with `None`. Then each range read of the core reads one partition, except the read
+of a whole kind. These reads come only at an activation, at a move of the mark, and at the issue of a trust snapshot,
+so a binding can read each partition of the kind in turn and merge them in key order.
 
 ## The replay insert
 
@@ -231,7 +247,18 @@ The insert outcome is unknown. The verifier refuses the request and releases no 
 ## Expiry
 
 A record expires after the `end` of its write (`transition::Change::Write`). The binding sets the end of each audit
-and outcome record from its retention. Expiry goes forward in bounded passes. This example is also the example of
+and outcome record from its retention. Expiry goes forward in bounded passes. Each pass reads candidates and removes
+them in two primitives, so an index of the ends that lags the commits can serve the first one:
+
+- `Store::candidates(kind, before, limit)` gives the keys of at most `limit` records of `kind` whose end is before
+  `before`, in any order. It can give the key of a record that a commit extended or removed after the index saw it.
+  It gives each candidate that the store held at its latest start, unless it gives `limit` keys, because a restore
+  removes the pending records of the kinds that pay for no anchor with it ([Restore](restore.md)).
+- `Store::remove(&keys, before, instance)` compares the instance and the current end of each record in the step that
+  deletes it. A record that a commit extended after its selection stays. Deletions in one call need not be one atomic
+  write.
+
+This example is also the example of
 `rsauthnz::store::expire`, and `cargo xtask test` compiles it:
 
 ```rust
@@ -253,11 +280,13 @@ async fn expire_all<S: Store>(binding: &mut S, now: Reading, instance: Instance)
 Capture `driver.instance()?` when scheduling cleanup. Pass that instance through every page of the job.
 If a pass returns `ExpiryError::Superseded`, stop the job. Earlier pages can have completed.
 
-One pass of `store::expire(binding, now, limit, instance)` makes one `Store::expire` call for each kind that can end
-(`kind.ends()`). No call goes to the provider links, agent identities, the replay floor, the
+One pass of `store::expire(binding, now, limit, instance)` reads the candidates of each kind that can end
+(`kind.ends()`), and removes them in one `Store::remove` call when there are any. No call goes to the provider links, agent identities, the replay floor, the
 intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
-registrations, the account states, the owner turns, or the dead-version records, because their records have no end. Each call removes
-at most `limit` records whose end is before the earliest time of `now`, so a record that a check can still accept
-stays. The pass gives `Progress::More` while a kind can have more ended records. A reading with no known bound
+registrations, the account states, the owner turns, or the dead-version records, because their records have no end. Each pass removes
+at most `limit` records of each kind whose end is before the earliest time of `now`, so a record that a check can still
+accept stays. The pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
+of them. A page of candidates that commits extended removes nothing and ends the pass, so a lagging index does not keep
+the loop of the host running. A reading with no known bound
 gives `ExpiryError::Time` and removes nothing. The host chooses when to run each pass, and its cost class is
 `Mutate` ([Admit rsauthnz work](admission.md)).

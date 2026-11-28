@@ -71,6 +71,7 @@ durable.
 | `key_bytes_max` | `Key::BYTES_MAX` | The binding stores each key as opaque bytes |
 | `signatures` | `CAPACITY`: 256 replay records of signatures, 32 of one agent key | Small, so that the conformance suite fills it with few syncs |
 | `record_bytes_max` | `RECORD_BYTES_MAX`, 1 MiB | It is above `record_bytes_min` of the default `Limits`, 131,377 bytes |
+| `commit_items_max`, `commit_bytes_max` | `usize::MAX` | One frame of the store log holds a commit of any size |
 
 ### 2. Keep the store instance number
 
@@ -114,14 +115,16 @@ retention. A sum past the largest `Duration` gives `Duration::MAX`.
 
 ### 6. Expire ended records
 
-The binding keeps a `BTreeSet` of end and key for each kind. Under the write lock, expiry first checks the supplied instance.
-It reads eligible records in end order, removes them in one frame, and syncs the log.
-A delayed restore worker receives `Expiry::Superseded` before it can delete a new ceremony.
+The binding keeps a `BTreeSet` of end and key for each kind. `Store::candidates` reads the keys of ended records from it,
+in end order. Under the write lock, `Store::remove` first checks the supplied instance, then the current end of each key
+in the map. It removes each record that is still ended in one frame, and syncs the log. A record that a commit extended
+after its selection stays. A delayed restore worker receives `Expiry::Superseded` before it can delete a new ceremony.
 
 ### 7. Read one key prefix
 
 The keys of one prefix are one range of the map, from the prefix. `Store::range` reads at most `limit` keys of the range
-after `after`, and stops at the first key that does not start with the prefix.
+after `after`, and stops at the first key that does not start with the prefix. One ordered map holds each key, so the
+binding needs no partition for the prefixes of `Kind::prefix_bytes`.
 
 ### 8. Keep the restore journal
 

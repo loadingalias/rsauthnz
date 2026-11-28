@@ -66,10 +66,10 @@ use rscrypto::ChaCha20Rng;
 
 pub use super::journal::AlphaSource;
 use super::journal::{self, Anchor, Body, History, Mark, Reads};
-use super::{Commit, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_of};
+use super::{Commit, Declaration, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_of};
 use crate::cbor;
 use crate::id::AuthorityVersion;
-use crate::limits::Limits;
+use crate::limits::{Limit, Limits};
 use crate::time::Reading;
 use crate::transition::{
     self, Change, Dependency, Intent, Key, Operation, OperationId, Outcome, Proposal, Receipt, Recover, Recovery,
@@ -122,6 +122,53 @@ pub fn record_bytes_min(limits: Limits) -> usize {
     record::bytes_max(limits)
 }
 
+/// The least commit bound in records ([`Declaration::commit_items_max`]) of a binding with `declaration` for a driver
+/// with `limits`: the most records of one commit of the driver ([`commit_size`](super::commit_size)). A proposal has
+/// at most [`Limits::dependencies`] dependencies, and its changes name records of them. With a journal, the driver adds
+/// the dead-version record of each change ([`Kind::Ended`]). It adds the turn of each owner of an anchor change
+/// ([`Kind::Turn`]). The reservation of the turns also reads the absence of the outcome record, so an anchor change has
+/// at most one owner less than the dependencies. Then come each intent, the journal intent included, the audit record,
+/// and the outcome record.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn commit_items_min(limits: Limits, declaration: &Declaration) -> usize {
+    let ended = match declaration.restore {
+        Restore::Journal { .. } => limits.dependencies,
+        Restore::Unsupported => 0,
+    };
+    limits
+        .dependencies
+        .saturating_add(ended)
+        .saturating_add(turns_max(limits))
+        .saturating_add(limits.intents)
+        .saturating_add(2)
+}
+
+/// The least commit bound in bytes ([`Declaration::commit_bytes_max`]) of a binding with `declaration` for a driver
+/// with `limits`: a key of [`Key::BYTES_MAX`] bytes for each record of [`commit_items_min`], and a record of
+/// [`Declaration::record_bytes_max`] bytes for each record that carries data. These are the writes of a proposal, the
+/// turns, the intents, the audit record, and the outcome record. A dead-version record has no data.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn commit_bytes_min(limits: Limits, declaration: &Declaration) -> usize {
+    let written = limits
+        .dependencies
+        .saturating_add(turns_max(limits))
+        .saturating_add(limits.intents)
+        .saturating_add(2);
+    commit_items_min(limits, declaration)
+        .saturating_mul(Key::BYTES_MAX)
+        .saturating_add(written.saturating_mul(declaration.record_bytes_max))
+}
+
+/// The most owner turns of one anchor change: the reservation of the turns reads the absence of the outcome record and
+/// the absence of each turn within [`Limits::dependencies`].
+const fn turns_max(limits: Limits) -> usize {
+    limits.dependencies.saturating_sub(1)
+}
+
 /// The identity of an operation that the driver runs. [`Driver::take`] gives its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ticket(u64);
@@ -136,8 +183,10 @@ pub enum Effect<'a> {
     Read(&'a Key),
     /// [`Store::commit`](super::Store::commit) of the proposal with the instance number. Give [`Output::Committed`].
     Commit(&'a Proposal, Instance),
-    /// [`Store::expire`](super::Store::expire). Give [`Output::Expired`].
-    Expire(Kind, Duration, NonZeroUsize, Instance),
+    /// [`Store::candidates`](super::Store::candidates). Give [`Output::Candidates`].
+    Candidates(Kind, Duration, NonZeroUsize),
+    /// [`Store::remove`](super::Store::remove) of the keys. Give [`Output::Removed`].
+    Remove(&'a [Key], Duration, Instance),
     /// [`Store::range`](super::Store::range) of the prefix after the key. Give [`Output::Range`].
     Range(&'a Key, Option<&'a Key>, NonZeroUsize),
     /// [`Journal::append`](super::Journal::append) of the entry. Give [`Output::Appended`].
@@ -156,11 +205,16 @@ impl fmt::Debug for Effect<'_> {
             Self::Instance => f.write_str("Instance"),
             Self::Read(key) => f.debug_tuple("Read").field(key).finish(),
             Self::Commit(proposal, instance) => f.debug_tuple("Commit").field(proposal).field(instance).finish(),
-            Self::Expire(kind, now, limit, instance) => f
-                .debug_tuple("Expire")
+            Self::Candidates(kind, before, limit) => f
+                .debug_tuple("Candidates")
                 .field(kind)
-                .field(now)
+                .field(before)
                 .field(limit)
+                .finish(),
+            Self::Remove(keys, before, instance) => f
+                .debug_tuple("Remove")
+                .field(keys)
+                .field(before)
                 .field(instance)
                 .finish(),
             Self::Range(prefix, after, limit) => {
@@ -184,8 +238,10 @@ pub enum Output {
     Read(Option<Record>),
     /// The result of the commit.
     Committed(Commit),
-    /// The deletion result for the requested instance.
-    Expired(super::Expiry),
+    /// The keys of the candidates.
+    Candidates(Vec<Key>),
+    /// The result of the removal for the requested instance.
+    Removed(super::Expiry),
     /// The records of the range.
     Range(Vec<(Key, Record)>),
     /// The journal's conditional append result.
@@ -290,6 +346,12 @@ pub enum Error {
     /// The record bound of the binding is below this number of bytes, the least bound for the limits of the driver
     /// ([`record_bytes_min`]). Use a binding with a larger record bound, or smaller limits.
     RecordBound(usize),
+    /// The commit bound of the binding is below this number of records, the least bound for the limits of the driver
+    /// ([`commit_items_min`]). A commit never splits, so use a binding with a larger commit, or smaller limits.
+    CommitItems(usize),
+    /// The commit bound of the binding is below this number of bytes ([`commit_bytes_min`]). Use a binding with a
+    /// larger commit, a smaller record bound, or smaller limits.
+    CommitBytes(usize),
     /// A record that the commit of the proposal writes is longer than the record bound of the binding
     /// ([`Profile::admit`]). Refuse the request.
     RecordBytes,
@@ -332,6 +394,8 @@ impl Recover for Error {
             | Self::Journal(_)
             | Self::Long
             | Self::RecordBound(_)
+            | Self::CommitItems(_)
+            | Self::CommitBytes(_)
             | Self::RecordBytes
             | Self::Overflow
             | Self::Superseded
@@ -373,6 +437,8 @@ impl fmt::Display for Error {
             Self::Full => f.write_str("too many operations wait for the driver"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),
             Self::RecordBound(bytes) => write!(f, "the record bound of the binding is below {bytes} bytes"),
+            Self::CommitItems(items) => write!(f, "the commit bound of the binding is below {items} records"),
+            Self::CommitBytes(bytes) => write!(f, "the commit bound of the binding is below {bytes} bytes"),
             Self::RecordBytes => f.write_str("a record of the proposal is larger than the record bound of the binding"),
             Self::Down => f.write_str("the driver serves no operation yet"),
             Self::Overflow => f.write_str("a counter is past its largest value"),
@@ -630,11 +696,17 @@ impl Driver {
     /// # Errors
     ///
     /// [`Error::RecordBound`] when the record bound of the binding is below [`record_bytes_min`] of `limits`: the
-    /// binding cannot store each record that the driver writes for itself.
+    /// binding cannot store each record that the driver writes for itself. [`Error::CommitItems`] and
+    /// [`Error::CommitBytes`] when its commit bounds are below [`commit_items_min`] and [`commit_bytes_min`]: the
+    /// binding cannot hold each commit that `limits` admit in one atomic step.
     pub fn new(profile: Profile, limits: Limits, random: &mut ChaCha20Rng) -> Result<Self, Error> {
         let least = record_bytes_min(limits);
         let declaration = profile.declaration();
         (declaration.record_bytes_max >= least).ok_or(Error::RecordBound(least))?;
+        let items = commit_items_min(limits, declaration);
+        (declaration.commit_items_max >= items).ok_or(Error::CommitItems(items))?;
+        let bytes = commit_bytes_min(limits, declaration);
+        (declaration.commit_bytes_max >= bytes).ok_or(Error::CommitBytes(bytes))?;
         let mut nonce = [0; 16];
         random.fill_bytes(&mut nonce);
         Ok(Self {
@@ -654,7 +726,7 @@ impl Driver {
                 commits: 0,
                 mark_key: record::mark_key(),
                 floor_key: super::floor_key(),
-                intent_prefix: Kind::Intent.key(&[]).expect("a key of one byte is valid"),
+                intent_prefix: super::prefix(Kind::Intent, &[]),
                 advanced: 0,
                 abandoned: Vec::new(),
                 blocked: None,
@@ -853,12 +925,23 @@ impl Driver {
     /// # Errors
     ///
     /// [`Error::Transition`] for a proposal whose entries the journal cannot read back, or with no room for the
-    /// journal intent, [`Error::Journal`] for a plan that does not fit the proposal, [`Error::RecordBytes`] for a
+    /// journal intent. [`Error::Transition`] with [`Limit::Dependencies`] or [`Limit::Intents`] for a proposal with
+    /// more dependencies or intents than the limits of the driver, the journal intent included: the commit bounds of
+    /// the binding hold only the commits within them. [`Error::Journal`] for a plan that does not fit the proposal, [`Error::RecordBytes`] for a
     /// proposal that the binding cannot store ([`Profile::admit`]), and [`Error::Full`]. A refused proposal never
     /// reaches the binding.
     pub fn submit(&mut self, proposal: Proposal, plan: Plan) -> Result<Ticket, Error> {
         (self.queue.len() < QUEUE_MAX).ok_or(Error::Full)?;
+        // The commit bounds of the binding hold each commit within the limits of the driver, not of the proposal.
+        let limits = self.core.limits;
+        let past = |limit| Error::Transition(transition::Error::Limit(limit));
+        (proposal.dependencies().len() <= limits.dependencies).ok_or(past(Limit::Dependencies))?;
         let submitted = Submitted::new(&mut self.core, proposal, plan)?;
+        let intents = submitted
+            .proposal
+            .as_ref()
+            .map_or(0, |proposal| proposal.intents().len());
+        (intents <= limits.intents).ok_or(past(Limit::Intents))?;
         self.profile
             .admit(submitted.proposal.as_ref().ok_or(Error::Binding)?)
             .map_err(|_| Error::RecordBytes)?;
@@ -1569,9 +1652,7 @@ impl Scanning {
     /// The intents of `operation`.
     fn of(operation: &OperationId) -> Self {
         Self {
-            prefix: Kind::Intent
-                .key(operation.as_bytes())
-                .expect("an operation identity of at most 64 bytes makes a valid key"),
+            prefix: super::prefix(Kind::Intent, operation.as_bytes()),
             operation: Some(operation.clone()),
             after: None,
             owed: Vec::new(),

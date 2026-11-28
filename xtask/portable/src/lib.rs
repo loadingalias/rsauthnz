@@ -1127,14 +1127,22 @@ impl Store for Defective {
         self.memory.insert_replay(insert).await
     }
 
-    async fn expire(
+    async fn candidates(
         &mut self,
         kind: Kind,
         before: Duration,
         limit: NonZeroUsize,
+    ) -> Result<Vec<rsauthnz::transition::Key>, memory::Error> {
+        self.memory.candidates(kind, before, limit).await
+    }
+
+    async fn remove(
+        &mut self,
+        keys: &[rsauthnz::transition::Key],
+        before: Duration,
         instance: Instance,
     ) -> Result<Expiry, memory::Error> {
-        self.memory.expire(kind, before, limit, instance).await
+        self.memory.remove(keys, before, instance).await
     }
 
     async fn range(

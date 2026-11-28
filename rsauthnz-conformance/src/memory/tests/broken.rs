@@ -13,11 +13,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use rsauthnz::limits::Limits;
-use rsauthnz::store::driver;
 use rsauthnz::store::journal::{Append, Mark};
+use rsauthnz::store::{self, driver};
 use rsauthnz::store::{
     Capacity, Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Record,
-    Sequence, Store,
+    Sequence, Size, Store,
 };
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -58,10 +58,15 @@ enum Defect {
     NoShare,
     /// A join installs a new instance, as a start does, so it fences each peer of the open instance.
     JoinStarts,
+    /// A removal deletes each candidate that it gets, with no check of its current end, so it removes a record that a
+    /// commit extended after its selection.
+    UncheckedRemove,
+    /// The binding declares one record more in a commit than its commit holds.
+    SmallCommit,
 }
 
 impl Defect {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
@@ -75,6 +80,8 @@ impl Defect {
         Self::NoInsertClock,
         Self::NoShare,
         Self::JoinStarts,
+        Self::UncheckedRemove,
+        Self::SmallCommit,
     ];
 
     /// The cases that name the defect. A commit with no atomic check is a check-then-write path, so two concurrent
@@ -93,6 +100,8 @@ impl Defect {
             Self::NoInsertClock => &[Case::ReplayInsert],
             Self::NoShare => &[Case::ReplayCapacity],
             Self::JoinStarts => &[Case::Fencing, Case::Servers],
+            Self::UncheckedRemove => &[Case::Expiry],
+            Self::SmallCommit => &[Case::CommitSize],
         }
     }
 }
@@ -119,6 +128,13 @@ impl Broken {
                     share_max: records_max,
                 })
             }
+            Defect::SmallCommit => {
+                let items = driver::commit_items_min(Limits::default(), &memory.declaration());
+                memory.with_commit(Size {
+                    items: items - 1,
+                    bytes: usize::MAX,
+                })
+            }
             _ => memory,
         };
         Self {
@@ -134,8 +150,10 @@ impl Store for Broken {
 
     fn declaration(&self) -> Declaration {
         let mut declaration = self.memory.declaration();
-        if self.defect == Defect::NoShare {
-            declaration.signatures = Memory::new(Schedule::None).declaration().signatures;
+        match self.defect {
+            Defect::NoShare => declaration.signatures = Memory::new(Schedule::None).declaration().signatures,
+            Defect::SmallCommit => declaration.commit_items_max = declaration.commit_items_max.strict_add(1),
+            _ => {}
         }
         declaration
     }
@@ -209,7 +227,9 @@ impl Store for Broken {
             | Defect::OpenRange
             | Defect::NoInsertClock
             | Defect::NoShare
-            | Defect::JoinStarts => {
+            | Defect::JoinStarts
+            | Defect::UncheckedRemove
+            | Defect::SmallCommit => {
                 return self.memory.commit(proposal, instance).await;
             }
         }
@@ -233,14 +253,23 @@ impl Store for Broken {
         self.memory.insert_replay(&timeless).await
     }
 
-    async fn expire(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, Error> {
-        self.memory.expire(kind, before, limit, instance).await
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
+        self.memory.candidates(kind, before, limit).await
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
+        if self.defect != Defect::UncheckedRemove {
+            return self.memory.remove(keys, before, instance).await;
+        }
+        let mut binding = self.memory.serving()?;
+        if instance != binding.instance {
+            return Ok(Expiry::Superseded);
+        }
+        let removed = keys
+            .iter()
+            .filter(|key| binding.store.records.remove(*key).is_some())
+            .count();
+        Ok(Expiry::Removed(removed))
     }
 
     async fn range(
@@ -339,11 +368,13 @@ impl Subject for Broken {
     }
 }
 
-/// The memory binding, which keeps the length of the longest record that a commit gives it.
+/// The memory binding, which keeps the length of the longest record that a commit gives it, and the most records of
+/// one commit ([`store::commit_size`]).
 #[derive(Clone, Debug)]
 struct Measured {
     memory: Memory,
     longest: Arc<AtomicUsize>,
+    items: Arc<AtomicUsize>,
 }
 
 impl Store for Measured {
@@ -380,6 +411,8 @@ impl Store for Measured {
         let records = request.records.iter().map(|(_, record)| record.data.len());
         let longest = writes.chain(records).max().unwrap_or(0);
         self.longest.fetch_max(longest, Ordering::Relaxed);
+        self.items
+            .fetch_max(store::commit_size(proposal).items, Ordering::Relaxed);
         self.memory.commit(proposal, instance).await
     }
 
@@ -387,14 +420,12 @@ impl Store for Measured {
         self.memory.insert_replay(insert).await
     }
 
-    async fn expire(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, Error> {
-        self.memory.expire(kind, before, limit, instance).await
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
+        self.memory.candidates(kind, before, limit).await
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
+        self.memory.remove(keys, before, instance).await
     }
 
     async fn range(
@@ -451,20 +482,36 @@ impl Subject for Measured {
     }
 }
 
-/// The driver refuses a binding whose record bound is below its own records ([`driver::record_bytes_min`]). The
-/// longest record that a commit of the suite gives the memory binding, a record of the driver's own commits included,
-/// is at most that bound. The commits of each case reach the binding, so the measure is not empty.
+/// The driver refuses a binding whose record bound is below its own records ([`driver::record_bytes_min`]), or whose
+/// commit holds fewer records than the largest commit of its limits ([`driver::commit_items_min`]). No record and no
+/// commit of the suite, those of the driver's own commits included, is past either bound. The commits of each case
+/// reach the binding, so the measure is not empty.
 #[test]
-fn no_commit_of_the_suite_gives_a_record_longer_than_the_least_record_bound() {
-    let longest = Arc::new(AtomicUsize::new(0));
+fn no_commit_of_the_suite_is_past_the_least_record_bound_or_commit_bound() {
+    let (longest, items) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let report = ready(suite::run(|| Measured {
         memory: Memory::new(Schedule::None),
         longest: Arc::clone(&longest),
+        items: Arc::clone(&items),
     }));
     assert_eq!(report, Report::default(), "{report}");
-    let longest = longest.load(Ordering::Relaxed);
+    let (longest, items) = (longest.load(Ordering::Relaxed), items.load(Ordering::Relaxed));
     assert!(longest > 0, "no commit reached the binding");
     assert!(longest <= driver::record_bytes_min(Limits::default()), "{longest}");
+    let least = driver::commit_items_min(Limits::default(), &Memory::new(Schedule::None).declaration());
+    assert!(items <= least, "{items}");
+}
+
+/// A binding whose atomic commit holds 100 records, as a DynamoDB transaction does, passes each case: the suite takes
+/// the most dependencies whose largest commit fits it, and the binding refuses each larger commit.
+#[test]
+fn a_binding_with_a_small_commit_passes_every_case_at_the_limits_that_fit_it() {
+    let small = Size {
+        items: 100,
+        bytes: usize::MAX,
+    };
+    let report = ready(suite::run(|| Memory::new(Schedule::None).with_commit(small)));
+    assert_eq!(report, Report::default(), "{report}");
 }
 
 /// The memory binding passes each case of the suite, and its declaration selects each case.

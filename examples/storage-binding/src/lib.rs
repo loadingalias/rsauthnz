@@ -214,6 +214,9 @@ impl Files {
             key_bytes_max: Key::BYTES_MAX,
             signatures: CAPACITY,
             record_bytes_max: RECORD_BYTES_MAX,
+            // One append to the store log holds a commit of any size.
+            commit_items_max: usize::MAX,
+            commit_bytes_max: usize::MAX,
         };
         let inner = Inner {
             state: State::Stopped(Durable::UNKNOWN),
@@ -640,18 +643,9 @@ impl Store for Files {
         inner.serve(|open| open.commit(proposal, instance, retention, fault, now))
     }
 
-    async fn expire(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, Error> {
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
         self.lock()?.serve(|open| {
-            if instance != open.instance {
-                return Ok(Expiry::Superseded);
-            }
-            let ended: Vec<_> = open
+            Ok(open
                 .records
                 .ends
                 .get(&kind)
@@ -659,7 +653,26 @@ impl Store for Files {
                 .flatten()
                 .take_while(|(end, _)| *end < before)
                 .take(limit.get())
-                .map(|(_, key)| (key.clone(), None))
+                .map(|(_, key)| key.clone())
+                .collect())
+        })
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
+        self.lock()?.serve(|open| {
+            if instance != open.instance {
+                return Ok(Expiry::Superseded);
+            }
+            // The one lock holds the check of each current end and the write that deletes it.
+            let ended: Vec<_> = keys
+                .iter()
+                .filter(|key| {
+                    open.records
+                        .by_key
+                        .get(*key)
+                        .is_some_and(|record| record.end.is_some_and(|end| end < before))
+                })
+                .map(|key| (key.clone(), None))
                 .collect();
             let removed = ended.len();
             if removed > 0 {

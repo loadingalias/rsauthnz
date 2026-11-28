@@ -8,10 +8,13 @@ use core::time::Duration;
 use rscrypto::ChaCha20Rng;
 
 use super::start::Begin;
-use super::{AlphaSource, Answer, Driver, Effect, Error, Lookup, Output, Plan, Status, Ticket, record_bytes_min};
+use super::{
+    AlphaSource, Answer, Driver, Effect, Error, Lookup, Output, Plan, Status, Ticket, commit_bytes_min,
+    commit_items_min, record_bytes_min,
+};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id, Principal};
-use crate::limits::Limits;
+use crate::limits::{Limit, Limits};
 use crate::store::journal::{self, Anchor, Body, Mark, Role};
 use crate::store::{
     self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Expiry, Instance, Isolation, JournalWrite, Kind,
@@ -89,6 +92,8 @@ fn declaration(journal: bool) -> Declaration {
             share_max: 1,
         },
         record_bytes_max: usize::MAX,
+        commit_items_max: usize::MAX,
+        commit_bytes_max: usize::MAX,
     }
 }
 
@@ -186,7 +191,8 @@ enum Event {
     Instance,
     Read(Key),
     Commit(OperationId, Instance),
-    Expire(Kind),
+    Candidates(Kind),
+    Remove,
     Range,
     Append(Written, OperationId),
     Sync,
@@ -202,7 +208,8 @@ impl Event {
             Effect::Instance => Self::Instance,
             Effect::Read(key) => Self::Read((*key).clone()),
             Effect::Commit(proposal, instance) => Self::Commit(proposal.operation().id.clone(), *instance),
-            Effect::Expire(kind, ..) => Self::Expire(*kind),
+            Effect::Candidates(kind, ..) => Self::Candidates(*kind),
+            Effect::Remove(..) => Self::Remove,
             Effect::Range(..) => Self::Range,
             Effect::Append(append, _) => {
                 // The stored form is `[form, sequence, link, operation, [tag, ...]]`.
@@ -284,21 +291,30 @@ impl Double {
             Effect::Instance => Output::Instance(Instance(self.instance)),
             Effect::Read(key) => Output::Read(self.records.get(key).cloned()),
             Effect::Commit(proposal, instance) => Output::Committed(self.commit(proposal, instance)),
-            Effect::Expire(kind, before, limit, instance) => {
-                if instance.0 != self.instance {
-                    return Output::Expired(Expiry::Superseded);
-                }
-                let ended: Vec<Key> = self
-                    .records
+            Effect::Candidates(kind, before, limit) => Output::Candidates(
+                self.records
                     .iter()
                     .filter(|(key, record)| Kind::of(key) == Some(kind) && record.end.is_some_and(|end| end < before))
                     .map(|(key, _)| key.clone())
                     .take(limit.get())
-                    .collect();
-                for key in &ended {
-                    self.records.remove(key);
+                    .collect(),
+            ),
+            Effect::Remove(keys, before, instance) => {
+                if instance.0 != self.instance {
+                    return Output::Removed(Expiry::Superseded);
                 }
-                Output::Expired(Expiry::Removed(ended.len()))
+                let mut removed = 0;
+                for key in keys {
+                    if self
+                        .records
+                        .get(key)
+                        .is_some_and(|record| record.end.is_some_and(|end| end < before))
+                    {
+                        self.records.remove(key);
+                        removed += 1;
+                    }
+                }
+                Output::Removed(Expiry::Removed(removed))
             }
             Effect::Range(prefix, after, limit) => Output::Range(
                 self.records
@@ -928,6 +944,86 @@ fn a_record_bound_below_the_records_of_the_driver_refuses_at_the_construction() 
     assert_matches!(driver(least), Ok(_));
 }
 
+/// A binding whose atomic commit holds one record or one byte less than the largest commit that the limits admit gets no
+/// driver, so no commit splits or fails at its size later. At those bounds, the driver serves.
+#[test]
+fn a_commit_bound_below_the_largest_commit_refuses_at_the_construction() {
+    let limits = Limits::default();
+    for journal in [true, false] {
+        let bounded = Declaration {
+            record_bytes_max: record_bytes_min(limits),
+            ..declaration(journal)
+        };
+        let (items, bytes) = (commit_items_min(limits, &bounded), commit_bytes_min(limits, &bounded));
+        let driver = |commit_items_max, commit_bytes_max| {
+            let declaration = Declaration {
+                commit_items_max,
+                commit_bytes_max,
+                ..bounded.clone()
+            };
+            Driver::new(
+                Profile::new(declaration).unwrap(),
+                limits,
+                &mut ChaCha20Rng::from_seed([1; 32]),
+            )
+        };
+        assert_matches!(driver(items - 1, bytes), Err(Error::CommitItems(least)) if least == items);
+        assert_matches!(driver(items, bytes - 1), Err(Error::CommitBytes(least)) if least == bytes);
+        assert_matches!(driver(items, bytes), Ok(_));
+    }
+}
+
+/// The commit bounds of the binding hold the commits within the limits of the driver. A proposal with larger limits of its
+/// own, and more dependencies or intents than the driver admits, refuses at its submission, so the binding never gets a
+/// commit past its bound.
+#[test]
+fn a_proposal_past_the_limits_of_the_driver_refuses_before_the_binding_gets_it() {
+    let mut harness = Harness::new(declaration(true), Double::new());
+    harness.driver.start(now());
+    harness.run(|_| None);
+    let driver = Limits::default();
+    let wide = Limits {
+        dependencies: driver.dependencies + 1,
+        intents: driver.intents + 1,
+        ..driver
+    };
+    let audit = || Audit {
+        actor: Principal::Human(account("u-1")),
+        action: Id::new("acme.auth", "test").unwrap(),
+        time: now(),
+    };
+    let mut reads = Proposal::new(op("w-1"), audit(), &Value::Null, wide).unwrap();
+    for index in 0..wide.dependencies {
+        let id = format!("c-{index}");
+        reads.read(Dependency::Absent(key(Kind::Session, &id))).unwrap();
+    }
+    let mut intents = Proposal::new(op("w-2"), audit(), &Value::Null, wide).unwrap();
+    for _ in 0..wide.intents {
+        intents
+            .intend(transition::Intent::new(
+                transition::Effect::Notification,
+                (*b"notify").into(),
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        harness.driver.submit(reads, Plan::default()),
+        Err(Error::Transition(transition::Error::Limit(Limit::Dependencies)))
+    );
+    assert_eq!(
+        harness.driver.submit(intents, Plan::default()),
+        Err(Error::Transition(transition::Error::Limit(Limit::Intents)))
+    );
+    harness.run(|_| None);
+    let refused = [op("w-1"), op("w-2")];
+    assert!(
+        !harness
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Commit(id, _) if refused.contains(id)))
+    );
+}
+
 /// A proposal with a record longer than the record bound of the binding refuses at its submission, so the binding
 /// never gets its commit.
 #[test]
@@ -1092,7 +1188,7 @@ fn an_ambiguous_alpha_upgrade_cleans_up_once_when_authority_agrees() {
     ]);
     let mut harness = Harness::new(declaration(true), double);
     harness.driver.start(now());
-    harness.run(once(|event| *event == Event::Expire(Kind::SignIn), Fault::Fail));
+    harness.run(once(|event| *event == Event::Candidates(Kind::SignIn), Fault::Fail));
     assert_eq!(harness.driver.status(), Status::Down);
     harness.driver.start(now());
     harness.run(|_| None);

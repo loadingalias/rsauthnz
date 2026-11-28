@@ -45,7 +45,7 @@ use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::journal::Role;
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{Change, Dependency, Key, OperationId, Prepared, Proposal};
 use core::num::NonZeroUsize;
@@ -803,7 +803,7 @@ impl Authority {
             account.to_cbor(),
             epoch.form(),
         ]));
-        Kind::Credential.key(&scope).expect("a device prefix has 33 bytes")
+        store::prefix(Kind::Credential, &scope)
     }
 
     async fn devices<S: Store>(

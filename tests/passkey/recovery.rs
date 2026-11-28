@@ -257,14 +257,17 @@ impl Store for Counting<'_> {
         }
     }
 
-    async fn expire(
+    async fn candidates(
         &mut self,
         kind: Kind,
         before: Duration,
         limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, memory::Error> {
-        self.memory.expire(kind, before, limit, instance).await
+    ) -> Result<Vec<Key>, memory::Error> {
+        self.memory.candidates(kind, before, limit).await
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, memory::Error> {
+        self.memory.remove(keys, before, instance).await
     }
 
     async fn range(

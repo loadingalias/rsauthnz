@@ -34,7 +34,7 @@ use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id,
 use crate::limits::{Limit, Limits};
 use crate::session::Access;
 use crate::store::driver::{self, Driver, Plan};
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
@@ -401,9 +401,7 @@ impl Grants {
     ) -> Result<Page, Failure<S::Error>> {
         let latest = now.latest().map_err(Error::Time)?;
         let owner = access.session().account();
-        let prefix = Kind::Grant
-            .key(&locator(&self.authority, owner))
-            .expect("a key of 17 bytes is valid");
+        let prefix = store::prefix(Kind::Grant, &locator(&self.authority, owner));
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
         let full = records.len() == PAGE_MAX;
         let grant_key = |key: &Key| key.as_bytes().len() == GRANT_KEY_BYTES;

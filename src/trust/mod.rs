@@ -44,7 +44,7 @@ use crate::id::{Authority, Id, Workload};
 use crate::jose;
 use crate::limits::{Limit, Limits, SignatureBudget};
 use crate::store::driver::PAGE;
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::workload::{self, Admitted, Issuer, Registration};
 
@@ -751,7 +751,7 @@ async fn records<S: Store>(
     max: usize,
     limit: Limit,
 ) -> Result<Vec<Record>, Failure<S::Error>> {
-    let prefix = kind.key(&[]).expect("a key of one byte is valid");
+    let prefix = store::prefix(kind, &[]);
     let mut records = Vec::new();
     let mut after = None;
     loop {

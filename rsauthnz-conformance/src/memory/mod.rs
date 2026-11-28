@@ -85,7 +85,7 @@ use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
-    Isolation, Journal, JournalWrite, Kind, Record, Restore, Sequence, Store,
+    Isolation, Journal, JournalWrite, Kind, Record, Restore, Sequence, Size, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, OperationId, Proposal};
@@ -174,6 +174,8 @@ pub enum Error {
     /// A seeded schedule crashed the binding while a commit was in flight. The commit arrives after the next start,
     /// with the instance number of the earlier start, so it refuses and writes nothing.
     DelayedCommit,
+    /// The commit is larger than the commit bound of the binding ([`Memory::with_commit`]), so it wrote nothing.
+    CommitSize,
 }
 
 impl fmt::Display for Error {
@@ -184,6 +186,7 @@ impl fmt::Display for Error {
             Self::Crash(fault) => write!(f, "the memory binding crashed with the fault {fault:?}"),
             Self::CrashAfterCommit => f.write_str("the memory binding crashed after a commit"),
             Self::DelayedCommit => f.write_str("the memory binding crashed with a commit in flight"),
+            Self::CommitSize => f.write_str("the commit is larger than the commit bound of the memory binding"),
         }
     }
 }
@@ -205,6 +208,12 @@ struct State {
 /// The outcome retention of a new binding. Each audit and outcome record ends at the estimate of the audit time of its
 /// proposal plus the retention, which saturates at `Duration::MAX`. [`Memory::with_retention`] sets another one.
 const RETENTION: Duration = Duration::MAX;
+
+/// The commit bound of a new binding: no bound. [`Memory::with_commit`] sets another one.
+const COMMIT: Size = Size {
+    items: usize::MAX,
+    bytes: usize::MAX,
+};
 
 /// The capacity of the replay records of signatures of a new binding. [`Memory::with_capacity`] sets another one.
 const CAPACITY: Capacity = Capacity {
@@ -269,6 +278,8 @@ struct Request {
     records: Vec<(Key, Record)>,
     /// The deadline of the proposal, which the clock of the binding checks when the commit applies.
     deadline: Option<Duration>,
+    /// The size of the commit ([`store::commit_size`]).
+    size: Size,
     /// The proposal is a commit of the driver itself, such as the reservation of an owner turn.
     driver: bool,
 }
@@ -289,6 +300,7 @@ impl Request {
             changes: proposal.changes().to_vec(),
             records,
             deadline: proposal.deadline(),
+            size: store::commit_size(proposal),
             driver: proposal.audit().actor
                 == Principal::Workload(Id::new("rsauthnz", "driver").expect("the driver identifier is valid")),
         }
@@ -340,6 +352,8 @@ struct Binding {
     retention: Duration,
     /// The capacity of the replay records of signatures of the declaration.
     capacity: Capacity,
+    /// The commit bound of the declaration.
+    commit: Size,
 }
 
 impl Binding {
@@ -528,6 +542,7 @@ impl Memory {
             )),
             retention: RETENTION,
             capacity: CAPACITY,
+            commit: COMMIT,
         }));
         Self {
             binding,
@@ -550,6 +565,15 @@ impl Memory {
     #[must_use]
     pub fn with_capacity(self, capacity: Capacity) -> Self {
         self.lock().capacity = capacity;
+        self
+    }
+
+    /// The binding whose atomic commit holds at most `commit`, in the size of [`store::commit_size`], as the commit of a
+    /// store with a finite transaction does. A larger commit fails with [`Error::CommitSize`] and writes nothing. A new
+    /// binding has no bound.
+    #[must_use]
+    pub fn with_commit(self, commit: Size) -> Self {
+        self.lock().commit = commit;
         self
     }
 
@@ -600,6 +624,8 @@ impl Memory {
     /// The commit of `request` with the instance number `instance`. A crash at it stops this handle.
     fn request(&mut self, request: Request, instance: Instance) -> Result<Commit, Error> {
         let mut binding = self.serving()?;
+        let bound = binding.commit;
+        (request.size.items <= bound.items && request.size.bytes <= bound.bytes).ok_or(Error::CommitSize)?;
         let (commit, crash) = binding.commit(request, instance);
         drop(binding);
         if crash.is_some() {
@@ -673,6 +699,8 @@ impl Store for Memory {
             key_bytes_max: Key::BYTES_MAX,
             signatures: binding.capacity,
             record_bytes_max: usize::MAX,
+            commit_items_max: binding.commit.items,
+            commit_bytes_max: binding.commit.bytes,
         }
     }
 
@@ -713,29 +741,35 @@ impl Store for Memory {
         Ok(binding.insert(insert))
     }
 
-    async fn expire(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, Error> {
-        let mut binding = self.serving()?;
-        if instance != binding.instance {
-            return Ok(Expiry::Superseded);
-        }
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
+        let binding = self.serving()?;
         let prefix = kind.key(&[]).expect("a key of one byte is valid");
-        let ended: Vec<Key> = binding
+        Ok(binding
             .store
             .range(&prefix, None)
             .filter(|(_, record)| record.end.is_some_and(|end| end < before))
             .map(|(key, _)| key.clone())
             .take(limit.get())
-            .collect();
-        for key in &ended {
-            binding.store.records.remove(key);
+            .collect())
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
+        let mut binding = self.serving()?;
+        if instance != binding.instance {
+            return Ok(Expiry::Superseded);
         }
-        Ok(Expiry::Removed(ended.len()))
+        let records = &mut binding.store.records;
+        let mut removed: usize = 0;
+        for key in keys {
+            if records
+                .get(key)
+                .is_some_and(|record| record.end.is_some_and(|end| end < before))
+            {
+                records.remove(key);
+                removed = removed.strict_add(1);
+            }
+        }
+        Ok(Expiry::Removed(removed))
     }
 
     async fn range(

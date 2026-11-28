@@ -46,6 +46,8 @@ fn declaration() -> Declaration {
             share_max: 1,
         },
         record_bytes_max: 4,
+        commit_items_max: usize::MAX,
+        commit_bytes_max: usize::MAX,
     }
 }
 
@@ -175,10 +177,35 @@ fn the_keys_of_two_kinds_with_the_same_id_differ() {
     );
 }
 
-/// The records of a binding with their ends, and the expiry calls that it received.
+/// The records of a binding with their ends, the ends that its index of candidates holds, and the candidate reads that
+/// it received. A commit that extends a record changes its current end before the index sees it.
 struct Ended {
-    records: Vec<(Kind, Duration)>,
+    records: BTreeMap<Key, Duration>,
+    index: BTreeMap<Key, Duration>,
     calls: Vec<(Kind, Duration, usize)>,
+}
+
+impl Ended {
+    /// The binding of `records`, each with its end, whose index holds the same ends.
+    fn new(records: &[(Kind, Duration)]) -> Self {
+        let records: BTreeMap<Key, Duration> = (0_u8..)
+            .zip(records)
+            .map(|(id, &(kind, end))| (kind.key(&[id]).unwrap(), end))
+            .collect();
+        Self {
+            index: records.clone(),
+            records,
+            calls: Vec::new(),
+        }
+    }
+
+    /// The current end of each record, in key order.
+    fn ends(&self) -> Vec<(Kind, Duration)> {
+        self.records
+            .iter()
+            .map(|(key, &end)| (Kind::of(key).unwrap(), end))
+            .collect()
+    }
 }
 
 impl Store for Ended {
@@ -216,23 +243,29 @@ impl Store for Ended {
         Ok(Vec::new())
     }
 
-    async fn expire(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-        instance: Instance,
-    ) -> Result<Expiry, !> {
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, !> {
+        self.calls.push((kind, before, limit.get()));
+        Ok(self
+            .index
+            .iter()
+            .filter(|(key, end)| Kind::of(key) == Some(kind) && **end < before)
+            .map(|(key, _)| key.clone())
+            .take(limit.get())
+            .collect())
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, !> {
         if instance != Instance(1) {
             return Ok(Expiry::Superseded);
         }
-        self.calls.push((kind, before, limit.get()));
         let mut removed = 0;
-        self.records.retain(|&(record, end)| {
-            let remove = record == kind && end < before && removed < limit.get();
-            removed += usize::from(remove);
-            !remove
-        });
+        for key in keys {
+            if self.records.get(key).is_some_and(|end| *end < before) {
+                self.records.remove(key);
+                self.index.remove(key);
+                removed += 1;
+            }
+        }
         Ok(Expiry::Removed(removed))
     }
 }
@@ -244,12 +277,9 @@ impl Store for Ended {
 fn expiry_runs_in_bounded_steps_that_keep_each_record_that_a_check_can_accept() {
     let ended = Duration::from_secs(900);
     let late = Duration::from_millis(999_500);
-    let mut store = Ended {
-        records: vec![(Kind::Session, ended); 5],
-        calls: Vec::new(),
-    };
-    store.records.push((Kind::Session, late));
-    store.records.push((Kind::Credential, ended));
+    let mut records = vec![(Kind::Session, ended); 5];
+    records.extend([(Kind::Session, late), (Kind::Credential, ended)]);
+    let mut store = Ended::new(&records);
     let limit = NonZeroUsize::new(2).unwrap();
 
     let mut passes = Vec::new();
@@ -270,7 +300,7 @@ fn expiry_runs_in_bounded_steps_that_keep_each_record_that_a_check_can_accept() 
             .iter()
             .all(|&(_, before, limit)| before == Duration::from_secs(999) && limit == 2)
     );
-    assert_eq!(store.records, [(Kind::Session, late)]);
+    assert_eq!(store.ends(), [(Kind::Session, late)]);
 
     let unknown = Reading::new(Duration::from_secs(1_000), None, ReadingSource::SystemClock);
     let calls = store.calls.len();
@@ -279,6 +309,21 @@ fn expiry_runs_in_bounded_steps_that_keep_each_record_that_a_check_can_accept() 
         Err(ExpiryError::Time(TimeError::UnknownBound))
     );
     assert_eq!(store.calls.len(), calls);
+}
+
+/// An index of candidates can lag the commits. A full page of candidates that commits extended removes nothing, and
+/// the pass ends, so a host that runs passes while a pass gives more does not loop until the index catches up.
+#[test]
+fn a_page_of_stale_candidates_ends_the_pass() {
+    let mut store = Ended::new(&[(Kind::Session, Duration::from_secs(900)); 2]);
+    for end in store.records.values_mut() {
+        *end = Duration::from_secs(2_000);
+    }
+    let limit = NonZeroUsize::new(2).unwrap();
+    assert_eq!(
+        ready(expire(&mut store, reading(1_000), limit, Instance(1))),
+        Ok(Progress::Done)
+    );
 }
 
 /// A binding that keeps the intent, audit, and outcome records that its commit writes.
@@ -329,7 +374,11 @@ impl Store for Records {
             .collect())
     }
 
-    async fn expire(&mut self, _: Kind, _: Duration, _: NonZeroUsize, _: Instance) -> Result<Expiry, !> {
+    async fn candidates(&mut self, _: Kind, _: Duration, _: NonZeroUsize) -> Result<Vec<Key>, !> {
+        Ok(Vec::new())
+    }
+
+    async fn remove(&mut self, _: &[Key], _: Duration, _: Instance) -> Result<Expiry, !> {
         Ok(Expiry::Removed(0))
     }
 }

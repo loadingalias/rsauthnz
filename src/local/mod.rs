@@ -19,7 +19,7 @@
 //! module [`enroll`]). Its CLI credential names the account, and its binding is a CLI binding of the account, which
 //! gives no administrator call: [`Admitted::holder`] says which binding a call came from.
 //!
-//! An administrator binding ends with its CLI credential, and expiry removes it ([`store::expire`](crate::store::expire)).
+//! An administrator binding ends with its CLI credential, and expiry removes it ([`store::expire`]).
 //! A binding whose credential ended is no administrator: it gets no challenge, and an unlink does not count it. The
 //! owner issues a value for that administrator again.
 //!
@@ -180,7 +180,7 @@ use crate::id::{Audience, Authority as AuthorityKind, AuthorityVersion, Human, I
 use crate::limits::{Limits, SignatureBudget};
 use crate::store::driver::Plan;
 use crate::store::journal::{Anchor, Role};
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{
     self, Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery,
@@ -366,7 +366,7 @@ impl Authority {
     ///
     /// An administrator binding ends with its CLI credential. A binding whose credential ended is no administrator, so
     /// the owner issues a value for that administrator again, and the store removes the ended binding by expiry
-    /// ([`store::expire`](crate::store::expire)). At [`ADMINISTRATORS_MAX`] bindings, an expiry pass removes each
+    /// ([`store::expire`]). At [`ADMINISTRATORS_MAX`] bindings, an expiry pass removes each
     /// ended binding, and then the owner issues.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two keyed reads, and one range read of the administrator
@@ -927,18 +927,14 @@ impl Authority {
     /// The prefix of the administrator bindings of the authority: [`Kind::Administrator`] with the digest of the
     /// authority.
     fn prefix(&self) -> Key {
-        Kind::Administrator
-            .key(&self.digest())
-            .expect("a key of 33 bytes is valid")
+        store::prefix(Kind::Administrator, &self.digest())
     }
 
     /// The prefix of the bindings of `administrator`: the prefix of the authority, then the SHA-256 digest of the
     /// authority and the administrator.
     fn named(&self, administrator: &Id<Human>) -> Key {
         let digest = crypto::sha256(&encode(&[self.id.to_cbor(), administrator.to_cbor()]));
-        Kind::Administrator
-            .key(&[self.digest(), digest].concat())
-            .expect("a key of 65 bytes is valid")
+        store::prefix(Kind::Administrator, &[self.digest(), digest].concat())
     }
 
     /// The key of the binding of `administrator` whose CLI credential has the serial `serial`: the prefix of the
@@ -1515,7 +1511,7 @@ pub enum Error {
     /// The store holds [`ADMINISTRATORS_MAX`] administrator bindings of the authority, each issue of the full log
     /// bound an administrator with a valid CLI credential, or the account has
     /// [`ACCOUNT_CLIS_MAX`](enroll::ACCOUNT_CLIS_MAX) CLI bindings. Run an expiry pass
-    /// ([`store::expire`](crate::store::expire)), which removes each binding whose credential ended, or unlink an
+    /// ([`store::expire`]), which removes each binding whose credential ended, or unlink an
     /// administrator, then try again.
     Full,
     /// No live administrator binding holds the credential or the administrator. Refuse the call.

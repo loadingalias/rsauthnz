@@ -10,7 +10,7 @@ use crate::passkey::{CREDENTIAL_FORM, Error, Failure, RelyingParty, UserHandle};
 use crate::recovery::Passkeys;
 use crate::store::driver::{Driver, Plan};
 use crate::store::journal::Role;
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::transition::{self, Change, Dependency, Key, Proposal};
 
 /// The newest revision sorts first within the scope.
@@ -26,7 +26,7 @@ fn number(key: &Key) -> Option<u64> {
 }
 
 async fn latest<S: Store>(store: &mut S, scope: &[u8; 32]) -> Result<Option<(Key, Record)>, S::Error> {
-    let prefix = Kind::AccountState.key(scope).expect("a scope key has 33 bytes");
+    let prefix = store::prefix(Kind::AccountState, scope);
     Ok(store.range(&prefix, None, NonZeroUsize::MIN).await?.pop())
 }
 
@@ -164,7 +164,7 @@ impl Epoch {
         } else {
             crypto::sha256_parts(&[b"rsauthnz.passkey.methods.1", &self.scope, &self.methods.to_be_bytes()])
         };
-        Kind::Credential.key(&digest).expect("a passkey prefix has 33 bytes")
+        store::prefix(Kind::Credential, &digest)
     }
 
     pub(crate) fn credential(&self, id: &[u8]) -> Key {

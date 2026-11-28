@@ -7,7 +7,8 @@ use core::time::Duration;
 use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{self, Append, Body, End, Floor, History, Mark};
 use rsauthnz::store::{
-    Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, intent_records, outcome_record, policy_key,
+    Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, commit_size, intent_records, outcome_record,
+    policy_key,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 
@@ -194,6 +195,21 @@ async fn expires<S: Subject>(
     )
 }
 
+/// The result of one checked removal ([`Store::remove`]) of the candidates of `kind` whose end is before `before`
+/// ([`Store::candidates`]), at most a page of them.
+async fn expired<S: Subject>(
+    binding: &mut S,
+    kind: Kind,
+    before: Duration,
+    instance: Instance,
+) -> Result<Expiry, String> {
+    let keys = binding
+        .candidates(kind, before, PAGE)
+        .await
+        .map_err(failed("candidates"))?;
+    binding.remove(&keys, before, instance).await.map_err(failed("remove"))
+}
+
 /// The result of the replay insert of `insert`.
 async fn inserted<S: Subject>(binding: &mut S, insert: &Insert) -> Result<Inserted, String> {
     binding.insert_replay(insert).await.map_err(failed("replay insert"))
@@ -239,16 +255,8 @@ pub(super) async fn replay_insert<S: Subject>(binding: S) -> Checked {
         Some(Duration::from_secs(1)),
         ReadingSource::Caller,
     ));
-    let removed = run
-        .binding
-        .expire(
-            Kind::Signature,
-            Duration::from_secs(1_399),
-            NonZeroUsize::MIN,
-            run.driver.instance().map_err(failed("serving instance"))?,
-        )
-        .await
-        .map_err(failed("expire"))?;
+    let instance = run.driver.instance().map_err(failed("serving instance"))?;
+    let removed = expired(&mut run.binding, Kind::Signature, Duration::from_secs(1_399), instance).await?;
     ensure(
         removed == Expiry::Removed(1) && !holds(&mut run.binding, first.key()).await?,
         "expiry did not remove an ended replay record",
@@ -365,7 +373,7 @@ pub(super) async fn expiry<S: Subject>(mut binding: S) -> Checked {
     let seconds = |s: u64| Some(Duration::from_secs(s));
     let rows = [
         (key(Kind::Session, "s-a"), seconds(10), false),
-        (key(Kind::Session, "s-b"), seconds(20), false),
+        (key(Kind::Session, "s-b"), seconds(20), true),
         (key(Kind::Session, "s-c"), seconds(25), true),
         (key(Kind::Session, "s-d"), None, true),
         (key(Kind::Grant, "g-a"), seconds(10), true),
@@ -378,7 +386,6 @@ pub(super) async fn expiry<S: Subject>(mut binding: S) -> Checked {
         committed(&mut binding, &build.done(), instance).await? == Commit::Accepted,
         "a commit whose dependencies hold refused",
     )?;
-    let mut removed = Vec::new();
     ensure(
         matches!(
             rsauthnz::store::expire(&mut binding, now(), PAGE, previous).await,
@@ -386,24 +393,43 @@ pub(super) async fn expiry<S: Subject>(mut binding: S) -> Checked {
         ),
         "a delayed expiry passed the new storage instance",
     )?;
-    for _ in 0..4 {
-        let count = binding
-            .expire(Kind::Session, Duration::from_secs(25), NonZeroUsize::MIN, instance)
-            .await
-            .map_err(failed("expire"))?;
-        let Expiry::Removed(count) = count else {
-            return Err("expiry refused the current instance".into());
-        };
-        removed.push(count);
-    }
+    let before = Duration::from_secs(25);
+    let one = binding
+        .candidates(Kind::Session, before, NonZeroUsize::MIN)
+        .await
+        .map_err(failed("candidates"))?;
     ensure(
-        removed == [1, 1, 0, 0],
-        "an expiry with a limit of one did not remove one ended record in each call",
+        one.len() == 1,
+        "a read of candidates with a limit of one did not give one key",
+    )?;
+    let mut selected = binding
+        .candidates(Kind::Session, before, PAGE)
+        .await
+        .map_err(failed("candidates"))?;
+    selected.sort();
+    ensure(
+        selected == [rows[0].0.clone(), rows[1].0.clone()],
+        "a read of candidates did not give each record of its kind that ended before its time, and only them",
+    )?;
+    // A commit extends `s-b` after its selection, as a commit does before a lagging index sees it.
+    let extension = Build::new("e-1").replaces(&rows[1].0, 1, 2).done();
+    ensure(
+        committed(&mut binding, &extension, instance).await? == Commit::Accepted,
+        "a commit whose dependencies hold refused",
+    )?;
+    ensure(
+        binding
+            .remove(&selected, before, instance)
+            .await
+            .map_err(failed("remove"))?
+            == Expiry::Removed(1),
+        "a removal did not remove exactly the selected records that are still ended",
     )?;
     for (key, _, kept) in &rows {
         ensure(
             holds(&mut binding, key).await? == *kept,
-            "an expiry removed a record that did not end before its time, or of another kind",
+            "a removal removed a record that a commit extended after its selection, a record that did not end \
+             before its time, or a record that it was not given",
         )?;
     }
     Ok(())
@@ -458,6 +484,117 @@ pub(super) async fn range<S: Subject>(mut binding: S) -> Checked {
     ensure(
         ranged(&mut binding, &prefix, Some(&before), NonZeroUsize::MAX).await? == inside,
         "a range read gave a record of another prefix",
+    )?;
+    published(&mut binding, instance).await
+}
+
+/// Each prefix that the core reads ([`Kind::prefix_bytes`]) holds two records. The next prefix of the same length holds
+/// one, unless the prefix is the whole kind. A range read of each prefix gives its two records and no other one.
+async fn published<S: Subject>(binding: &mut S, instance: Instance) -> Checked {
+    let mut build = Build::new("r-1");
+    let mut expected = Vec::new();
+    for kind in Kind::ALL {
+        let Some(bytes) = kind.prefix_bytes() else {
+            continue;
+        };
+        // The key of `kind` whose identifier is `bytes - 1` bytes of `fill`, then `tail`.
+        let named = |fill: u8, tail: &[u8]| {
+            kind.key(&[&vec![fill; bytes.saturating_sub(1)][..], tail].concat())
+                .map_err(|_| "a published prefix is longer than a key")
+        };
+        let inside = [named(b'p', b"a")?, named(b'p', b"b")?];
+        build = build.writes(&inside[0], 1).writes(&inside[1], 1);
+        if bytes > 1 {
+            build = build.writes(&named(b'q', b"a")?, 1);
+        }
+        expected.push((named(b'p', b"")?, inside));
+    }
+    ensure(
+        committed(binding, &build.done(), instance).await? == Commit::Accepted,
+        "a commit whose dependencies hold refused",
+    )?;
+    for (prefix, inside) in &expected {
+        ensure(
+            ranged(binding, prefix, None, NonZeroUsize::MAX).await? == *inside,
+            "a range read of a published prefix did not give the records of that prefix alone",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) async fn largest_commit<S: Subject>(binding: S) -> Checked {
+    let declaration = binding.declaration();
+    let limits = super::limits(&declaration);
+    let mut run = Run::started(binding).await?;
+    // The reservation of the turns also reads the absence of the outcome record, so one owner less than the
+    // dependencies. Each owner holds two passkeys, and the first owner a third one, so the end of one passkey of each
+    // owner and of the third one keeps a sign-in method of each owner.
+    let owners: Vec<(String, Vec<Key>)> = (0..limits.dependencies.saturating_sub(1))
+        .map(|index| {
+            let name = format!("z{index}");
+            let tails: &[&str] = if index == 0 { &["p", "q", "r"] } else { &["p", "q"] };
+            let passkeys = tails
+                .iter()
+                .map(|tail| key(Kind::Credential, &format!("{name}{tail}")))
+                .collect();
+            (name, passkeys)
+        })
+        .collect();
+    // The creation entry of a seed holds each of its anchors, so each seed creates the passkeys of a few owners.
+    let per_seed = (limits.dependencies / 3).clamp(1, 16);
+    for (index, chunk) in owners.chunks(per_seed).enumerate() {
+        let mut build = Build::new(&format!("z-seed-{index}"));
+        let mut anchors = Vec::new();
+        for (name, passkeys) in chunk {
+            for passkey in passkeys {
+                build = build.writes(passkey, 1);
+                anchors.push((passkey.clone(), sign_in(name)));
+            }
+        }
+        let plan = Plan {
+            anchors,
+            ..Plan::default()
+        };
+        run.commit(build.done(), plan, "a seed of the largest commit").await?;
+    }
+    // Each end is a dependency, a change, a dead-version record, and the turn of its owner.
+    let mut build = Build::new("z-end");
+    let mut held = Vec::new();
+    for (name, passkeys) in &owners {
+        let ended = if name == "z0" { &[0, 2][..] } else { &[0][..] };
+        for &index in ended {
+            build = build.ends(&passkeys[index], 1);
+        }
+        held.extend(passkeys.iter().map(|passkey| anchor(passkey, sign_in(name))));
+    }
+    for _ in 0..limits.intents {
+        build = build.intends();
+    }
+    let operation = op("z-end");
+    let ticket = run.submit(
+        build.done(),
+        Plan {
+            held,
+            ..Plan::default()
+        },
+    )?;
+    let mut size = None;
+    run.steps(|effect| {
+        if let Effect::Commit(proposal, _) = effect
+            && proposal.operation().id == operation
+        {
+            size = Some(commit_size(proposal));
+        }
+        Next::Run(None)
+    })
+    .await?;
+    ensure(
+        size.is_some_and(|size| size.items == driver::commit_items_min(limits, &declaration)),
+        "the largest commit of the suite is not the largest commit of its limits",
+    )?;
+    ensure(
+        matches!(run.outcome(ticket).await?, Outcome::Accepted(_)),
+        "the largest commit that the limits admit did not commit at the commit bound of the binding",
     )
 }
 
@@ -711,10 +848,7 @@ pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
         )?;
     }
     for kind in [Kind::Audit, Kind::Outcome] {
-        run.binding
-            .expire(kind, end, PAGE, instance)
-            .await
-            .map_err(failed("expire"))?;
+        expired(&mut run.binding, kind, end, instance).await?;
     }
     let stored = Store::read(&mut run.binding, &audit_key)
         .await
@@ -728,10 +862,7 @@ pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
         "a lookup lost the committed receipt at its retention end",
     )?;
     if let Some(after) = latest.checked_add(Duration::from_nanos(1)) {
-        run.binding
-            .expire(Kind::Outcome, after, PAGE, instance)
-            .await
-            .map_err(failed("expire"))?;
+        expired(&mut run.binding, Kind::Outcome, after, instance).await?;
         ensure(
             !run.holds(&outcome_key).await? && run.holds(&credential).await?,
             "expiry did not remove the receipt and keep the issued credential",
@@ -1042,7 +1173,8 @@ pub(super) async fn crash_points<S: Subject>(binding: S) -> Checked {
     })
     .await?;
     let profile = super::Profile::new(run.binding.declaration()).map_err(failed("profile"))?;
-    let peer = super::Driver::new(profile, Limits::default(), &mut super::random()).map_err(failed("driver"))?;
+    let peer = super::Driver::new(profile, super::limits(&run.binding.declaration()), &mut super::random())
+        .map_err(failed("driver"))?;
     let mut old = core::mem::replace(&mut run.driver, peer);
     let Some(Effect::Append(append, instance)) = old.effect() else {
         return Err("recovery did not issue its pending creation append".into());
@@ -1237,7 +1369,7 @@ pub(super) async fn restore_journal<S: Subject>(binding: S) -> Checked {
     let mut closing = false;
     run.steps(|effect| {
         match effect {
-            Effect::Expire(..) => cleanup = true,
+            Effect::Candidates(..) | Effect::Remove(..) => cleanup = true,
             Effect::Commit(proposal, _) if cleanup && proposal.audit().action.value() == "store.mark" => closing = true,
             Effect::Sync(_) if closing => return Next::Stop,
             _ => {}
@@ -1562,12 +1694,12 @@ pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
     run.binding.restore(&snapshot);
     run.driver.restore(now()).map_err(failed("restore"))?;
     run.steps(|effect| match effect {
-        Effect::Expire(Kind::SignIn, ..) => Next::Stop,
+        Effect::Candidates(Kind::SignIn, ..) => Next::Stop,
         _ => Next::Run(None),
     })
     .await?;
     ensure(
-        matches!(run.driver.effect(), Some(Effect::Expire(Kind::SignIn, ..))),
+        matches!(run.driver.effect(), Some(Effect::Candidates(Kind::SignIn, ..))),
         "restore did not request sign-in cleanup",
     )?;
     let signature = replay(0, 1);

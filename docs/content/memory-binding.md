@@ -9,8 +9,8 @@ Use it only for tests and for conformance. Never use it as a production store:
 - A loss of the process loses all its state.
 - Its state grows with the commits and the appends of the caller. It has no limit of its own, other than the memory
   of the process. With `with_retention`, an expiry pass removes the audit and outcome records after their end.
-- Expiry scans the records of one kind for ended records, because the binding keeps no index of ends. A production
-  binding keeps such an index.
+- `Store::candidates` scans the records of one kind for ended records, because the binding keeps no index of ends. A
+  production binding keeps such an index, and `Store::remove` checks each current end again.
 
 The binding is `rsauthnz_conformance::memory::Memory`, in the workspace member `rsauthnz-conformance`. The crate is
 not published yet.
@@ -123,6 +123,7 @@ These operations are the methods of `rsauthnz_conformance::suite::Subject`, the 
 | `memory.lose(sequences)` | Removes the durable journal entries in the range `sequences`. `lose(..)` is the loss of the journal, and a smaller range is a gap. No later append gets the sequence of a removed entry |
 | `memory.set_clock(reading)` | Each commit with a deadline reads `reading` in its step, until the next call. The first reading is the start of the Unix epoch, before each deadline of a test at a fixed time. Set a later reading to test a commit after its deadline |
 | `memory.with_capacity(capacity)` | The binding with the `Capacity` of the replay records of signatures, in place of 4,096 records and 256 of one agent key. Set it before the first insert |
+| `memory.with_commit(size)` | The binding whose atomic commit holds at most `size`, a `store::Size` of records and bytes, as a store with a finite transaction does. A larger commit gives `Error::CommitSize` and writes nothing. The declaration states the bound, so `Driver::new` refuses limits whose largest commit does not fit it |
 | `memory.with_clock(clock)` | The binding whose commits read `clock`, an `Arc<dyn Fn() -> Reading + Send + Sync>`: the clock of the host, such as the system clock with its bound. The web example and the native CLI example give it |
 
 A stopped handle gives the error of its crash, or `Error::Stopped`, until its next `Store::start` or
@@ -152,3 +153,4 @@ one conflict.
 | `key_bytes_max` | 2048 (`transition::Key::BYTES_MAX`) |
 | `signatures` | 4,096 replay records of signatures, 256 of one agent key, or the value of `with_capacity`. Each count reads only the keys of its prefix |
 | `record_bytes_max` | `usize::MAX`: the binding keeps a record of each length in the memory of the process |
+| `commit_items_max`, `commit_bytes_max` | `usize::MAX`, or the values of `with_commit` |

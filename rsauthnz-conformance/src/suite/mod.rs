@@ -62,6 +62,20 @@ use rsauthnz::transition::{
 /// binding that does not end a step, for example an expiry that always reports a full page.
 const EFFECTS_MAX: usize = 10_000;
 
+/// The limits of each driver of the suite: the default limits, with the most dependencies whose largest commit fits the
+/// commit bounds of `declaration` ([`driver::commit_items_min`], [`driver::commit_bytes_min`]).
+fn limits(declaration: &Declaration) -> Limits {
+    let mut limits = Limits::default();
+    let fits = |limits: Limits| {
+        driver::commit_items_min(limits, declaration) <= declaration.commit_items_max
+            && driver::commit_bytes_min(limits, declaration) <= declaration.commit_bytes_max
+    };
+    while limits.dependencies > 0 && !fits(limits) {
+        limits.dependencies -= 1;
+    }
+    limits
+}
+
 /// A binding under test: the primitives of the storage contract, and the controls of a test.
 ///
 /// The clones of a subject are handles of one binding, so each concurrent caller takes its own clone. Each control
@@ -144,11 +158,18 @@ pub enum Case {
     /// reads its absence, so only the check of that absence refuses the later one. Snapshot isolation permits this
     /// write skew.
     AbsenceRace,
-    /// A stale expiry pass stops. Current expiry removes at most its limit of eligible records of its kind.
+    /// A stale expiry pass stops. A read of candidates gives at most its limit of eligible records of its kind. A
+    /// removal keeps a candidate that a commit extended after its selection, as a lagging index gives it.
     Expiry,
     /// A range read gives the records of its prefix after its key, in key order, up to its limit. It gives no record of
-    /// another prefix, such as the administrator binding of another authority.
+    /// another prefix, such as the administrator binding of another authority. A range of each prefix that the core reads
+    /// ([`Kind::prefix_bytes`]) gives the records of that prefix alone.
     Range,
+    /// The largest commit that the limits of the suite admit lands in one atomic step at the commit bound of the
+    /// binding ([`driver::commit_items_min`]): each dependency of a proposal, the dead-version record of each change of
+    /// a binding with a journal, the owner turns, each intent, the audit record, and the outcome record. The suite takes
+    /// the default limits with the most dependencies whose largest commit fits the declaration.
+    CommitSize,
     /// A commit with the instance number of an earlier start refuses after a start, after a restart, and after a
     /// restore: the delayed commit of an abandoned history. Between a restore and the next start, a commit with the
     /// instance number at the snapshot, or of a start after it, refuses too. A join ([`Store::instance`]) installs
@@ -221,7 +242,7 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
@@ -231,6 +252,7 @@ impl Case {
         Self::AbsenceRace,
         Self::Expiry,
         Self::Range,
+        Self::CommitSize,
         Self::Fencing,
         Self::Servers,
         Self::JournalFence,
@@ -265,6 +287,7 @@ impl Case {
             | Self::AbsenceRace
             | Self::Expiry
             | Self::Range
+            | Self::CommitSize
             | Self::Fencing
             | Self::Servers
             | Self::Retention
@@ -296,6 +319,7 @@ impl Case {
             Self::AbsenceRace => cases::absence_race(make()).await,
             Self::Expiry => cases::expiry(make()).await,
             Self::Range => cases::range(make()).await,
+            Self::CommitSize => cases::largest_commit(make()).await,
             Self::Fencing => cases::fencing(make()).await,
             Self::Servers => cases::servers(make()).await,
             Self::JournalFence => cases::journal_fence(make()).await,
@@ -630,10 +654,14 @@ pub async fn execute<S: Subject>(binding: &mut S, effect: Effect<'_>) -> Output 
             .commit(proposal, instance)
             .await
             .map_or(Output::Failed, Output::Committed),
-        Effect::Expire(kind, before, limit, instance) => binding
-            .expire(kind, before, limit, instance)
+        Effect::Candidates(kind, before, limit) => binding
+            .candidates(kind, before, limit)
             .await
-            .map_or(Output::Failed, Output::Expired),
+            .map_or(Output::Failed, Output::Candidates),
+        Effect::Remove(keys, before, instance) => binding
+            .remove(keys, before, instance)
+            .await
+            .map_or(Output::Failed, Output::Removed),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await
@@ -743,7 +771,7 @@ impl<S: Subject> Run<S> {
     fn new(binding: S) -> Result<Self, String> {
         let profile = Profile::new(binding.declaration())
             .map_err(|error| format!("the profile refuses the declaration: {error}"))?;
-        let driver = Driver::new(profile, Limits::default(), &mut random())
+        let driver = Driver::new(profile, limits(&binding.declaration()), &mut random())
             .map_err(|error| format!("the driver refuses the binding: {error}"))?;
         Ok(Self {
             binding,

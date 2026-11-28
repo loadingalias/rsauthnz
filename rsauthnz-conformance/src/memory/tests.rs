@@ -51,6 +51,12 @@ fn proposal(id: &[u8], key: &Key) -> Proposal {
     proposal
 }
 
+/// One checked removal of the candidates of `kind` whose end is before `before`.
+fn expired(memory: &mut Memory, kind: Kind, before: Duration, instance: Instance) -> Result<Expiry, Error> {
+    let keys = ready(memory.candidates(kind, before, NonZeroUsize::MAX))?;
+    ready(memory.remove(&keys, before, instance))
+}
+
 /// Each durable entry of the journal.
 fn entries(memory: &mut Memory) -> Result<Vec<Entry>, Error> {
     ready(Journal::read(memory, Sequence(0), NonZeroUsize::MAX))
@@ -239,11 +245,10 @@ fn an_expiry_pass_removes_the_audit_and_outcome_records_only_after_the_finite_re
     assert_eq!(ready(memory.commit(&proposal, instance)), Ok(Commit::Accepted));
 
     // The audit time of the proposal is 1,000 s, so each record ends at 4,600 s.
-    let page = NonZeroUsize::new(16).unwrap();
     let end = Duration::from_secs(4_600);
     for kind in [Kind::Audit, Kind::Outcome] {
         assert_eq!(
-            ready(memory.expire(kind, end, page, instance)),
+            expired(&mut memory, kind, end, instance),
             Ok(Expiry::Removed(0)),
             "{kind:?} at its end"
         );
@@ -254,7 +259,7 @@ fn an_expiry_pass_removes_the_audit_and_outcome_records_only_after_the_finite_re
     );
     for kind in [Kind::Audit, Kind::Outcome] {
         assert_eq!(
-            ready(memory.expire(kind, end + Duration::from_nanos(1), page, instance)),
+            expired(&mut memory, kind, end + Duration::from_nanos(1), instance),
             Ok(Expiry::Removed(1)),
             "{kind:?} after its end"
         );

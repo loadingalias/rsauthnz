@@ -54,6 +54,8 @@ declaration that cannot keep the contract, and the driver takes only a [`Profile
 | `key_bytes_max` | At least [`Key::BYTES_MAX`] |
 | `signatures` | The [`Capacity`] of the replay records of HTTP signatures: the most records, and the most records of one share ([step 4](#the-replay-insert)). Declare a small capacity for the suite, which fills it |
 | `record_bytes_max` | The most bytes in one record that the store keeps: the record form of a write, an intent record, an audit record, or an outcome record. Give at least [`record_bytes_min`] of the [`Limits`] of the driver, which grows with the changes of one proposal. [`Driver::new`] refuses a smaller bound with [`driver::Error::RecordBound`]. [`Driver::submit`] refuses a proposal with a larger record, so the binding never gets it |
+| `commit_items_max` | The most records that one atomic commit of the store checks or writes, as [`commit_size`] counts them, less the records of the binding itself, such as its instance number. [`Driver::new`] refuses a bound below [`commit_items_min`] of its limits with [`driver::Error::CommitItems`]. A store with a finite transaction declares its limit, and the application gives the driver smaller [`Limits`] that fit it |
+| `commit_bytes_max` | The most bytes of one atomic commit, as [`commit_size`] counts them, less the bytes of the binding itself. [`Driver::new`] refuses a bound below [`commit_bytes_min`] with [`driver::Error::CommitBytes`] |
 
 The declaration selects the suite cases. A binding without crash injection skips the crash cases, and a binding
 without a journal skips the restore cases. [`Report::skipped`] names each case that the binding skips.
@@ -65,6 +67,11 @@ without a journal skips the restore cases. [`Report::skipped`] names each case t
 [`record_bytes_min`]: rsauthnz::store::driver::record_bytes_min
 [`Limits`]: rsauthnz::limits::Limits
 [`driver::Error::RecordBound`]: rsauthnz::store::driver::Error::RecordBound
+[`commit_size`]: rsauthnz::store::commit_size
+[`commit_items_min`]: rsauthnz::store::driver::commit_items_min
+[`commit_bytes_min`]: rsauthnz::store::driver::commit_bytes_min
+[`driver::Error::CommitItems`]: rsauthnz::store::driver::Error::CommitItems
+[`driver::Error::CommitBytes`]: rsauthnz::store::driver::Error::CommitBytes
 [`Isolation::Serializable`]: rsauthnz::store::Isolation::Serializable
 [`Isolation::AtomicConditional`]: rsauthnz::store::Isolation::AtomicConditional
 [`CrashLoss::Unsynced`]: rsauthnz::store::CrashLoss::Unsynced
@@ -252,14 +259,21 @@ for it. A lookup after the retention gives an unknown outcome.
 
 ## 6. Expire ended records
 
-Implement [`Store::expire`]. Compare the supplied instance at the primary. A mismatch gives `Expiry::Superseded` without a deletion.
-Use an index of ends to find candidates. In the deletion step, check the instance, kind, and current end.
-Remove up to `limit` records whose current end is before `before`. Return `Expiry::Removed(count)`.
+Expiry has two primitives, so an index of ends that lags the commits can find the candidates:
+
+1. Implement [`Store::candidates`]. Give the keys of at most `limit` records of `kind` whose end is before `before`,
+   for example from an index of end and key. An entry of the index can be stale. Give each such record that the store
+   held at its latest start: a restore removes the pending records of some kinds with this read, until it gives none.
+2. Implement [`Store::remove`]. Compare the supplied instance at the primary: a mismatch gives `Expiry::Superseded`.
+   In the step that deletes each record, compare its current end with `before`, and keep a record that a commit
+   extended. Return `Expiry::Removed(count)`. The deletions of one call need not be one atomic write.
 
 The application captures `driver.instance()?` when it schedules cleanup. It passes that instance to [`store::expire`] for each bounded pass.
-Each pass calls [`Store::expire`] for the kinds that [`Kind::ends`] names.
+Each pass reads the candidates of each kind that [`Kind::ends`] names, and removes them. The `Expiry` case of the suite
+extends a candidate between the two calls, and the record must stay.
 
-[`Store::expire`]: rsauthnz::store::Store::expire
+[`Store::candidates`]: rsauthnz::store::Store::candidates
+[`Store::remove`]: rsauthnz::store::Store::remove
 [`store::expire`]: rsauthnz::store::expire
 [`Kind::ends`]: rsauthnz::store::Kind::ends
 
@@ -270,14 +284,16 @@ in the byte order of the keys. With `None`, it starts at the prefix. It gives fe
 and never a record of another prefix. The keys of one prefix are one range of the key order, so an ordered index
 reads them without a scan of other records.
 
-The core reads two prefixes. [`Kind::key`] of an empty identifier is the prefix of a kind: the driver reads its
-intents ([`Kind::Intent`]) at each start, and a worker of the application reads them after a crash. A local authority
-reads its administrator bindings under a prefix of 33 bytes: the kind and the digest of the authority. A store that
-partitions its keys can use those 33 bytes as the partition key.
+[`Kind::prefix_bytes`] gives the bytes of the shortest prefix that the core reads of each kind: 33 for the
+credentials, account states, and administrator bindings, 17 for the grants and sessions, and the kind byte alone for
+the intents, owner turns, issuers, and workloads. A store that partitions its keys can use the first `prefix_bytes`
+bytes of each key as its partition key. Then each range of the core reads one partition, except a read of a whole
+kind. Such a read comes only at an activation, at a move of the mark, or at the issue of a trust snapshot, so read
+each partition of the kind in turn and merge the records in key order. The `Range` case of the suite reads a prefix
+of each length that `prefix_bytes` gives.
 
 [`Store::range`]: rsauthnz::store::Store::range
-[`Kind::Intent`]: rsauthnz::store::Kind::Intent
-[`Kind::key`]: rsauthnz::store::Kind::key
+[`Kind::prefix_bytes`]: rsauthnz::store::Kind::prefix_bytes
 
 ## 8. Keep the restore journal
 
@@ -351,10 +367,14 @@ async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Out
             .commit(proposal, instance)
             .await
             .map_or(Output::Failed, Output::Committed),
-        Effect::Expire(kind, before, limit, instance) => binding
-            .expire(kind, before, limit, instance)
+        Effect::Candidates(kind, before, limit) => binding
+            .candidates(kind, before, limit)
             .await
-            .map_or(Output::Failed, Output::Expired),
+            .map_or(Output::Failed, Output::Candidates),
+        Effect::Remove(keys, before, instance) => binding
+            .remove(keys, before, instance)
+            .await
+            .map_or(Output::Failed, Output::Removed),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await
