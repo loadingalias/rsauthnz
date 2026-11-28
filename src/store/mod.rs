@@ -634,7 +634,8 @@ pub trait Store {
     /// 3. Count the records of [`Kind::Signature`] and the records of [`Insert::share`]. When [`Capacity::admits`] of
     ///    [`Declaration::signatures`] does not hold for the counts, give [`Inserted::Full`].
     /// 4. Read the clock of the binding. When [`expired`] holds for [`Insert::deadline`] and the reading, give
-    ///    [`Inserted::Expired`].
+    ///    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
+    ///    [`Insert::deadline`].
     /// 5. Write [`Insert::record`] at [`Insert::key`], make it durable, and give [`Inserted::Accepted`].
     ///
     /// Return [`Inserted::Conflict`] when the store confirms that contention aborted the transaction with no write.
@@ -662,7 +663,15 @@ pub trait Store {
     /// For a proposal with a deadline ([`Proposal::deadline`]), the commit also reads the clock of the binding in the
     /// same step, after the checks of the outcome record and of the dependencies. It gives [`Commit::Expired`] when
     /// [`expired`] holds for that reading. A reading before the step does not do this: the time from that reading to the commit has no bound.
+    /// A binding with [`Clock::Record`] reads its clock record in the step, and gives [`Commit::Expired`] when the
+    /// record is at or after the deadline.
     fn commit(&mut self, proposal: &Proposal, instance: Instance) -> impl Future<Output = Result<Commit, Self::Error>>;
+
+    /// Raises the clock record of a binding with [`Clock::Record`] to at least `latest`, in one atomic write that never
+    /// lowers it. Keep the record where a restore cannot lower it, as the instance number. A store that pays for each
+    /// record in a transaction keeps it in the record of the instance number, which each commit reads anyway. A binding
+    /// with [`Clock::Step`] has no clock record: it gives `Ok(())`, and the driver never calls it.
+    fn raise_clock(&mut self, latest: Duration) -> impl Future<Output = Result<(), Self::Error>>;
 
     /// The outcome record of the operation identity `id`, or `None` when the store has none. It reads the record of
     /// [`outcome_record`] with [`Store::read`], so a binding implements no other primitive for it. A record in another
@@ -760,6 +769,8 @@ pub struct Declaration {
     pub restore: Restore,
     /// The most bytes in a key that the binding stores. It must be at least [`Key::BYTES_MAX`].
     pub key_bytes_max: usize,
+    /// The clock of the deadlines of commits and replay inserts.
+    pub clock: Clock,
     /// The capacity of the replay records of HTTP message signatures ([`Kind::Signature`]).
     pub signatures: Capacity,
     /// The most bytes in one record that the binding stores: the record form of a write, an intent record, an audit
@@ -776,6 +787,33 @@ pub struct Declaration {
     /// The most bytes of one atomic commit ([`commit_size`]), after the bytes of the binding itself. The driver
     /// refuses a bound below [`driver::commit_bytes_min`] with [`driver::Error::CommitBytes`].
     pub commit_bytes_max: usize,
+}
+
+/// The clock that the commits and the replay inserts of a binding read in their atomic step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Clock {
+    /// The step reads a clock with its bound, such as `clock_timestamp()` in a SQL transaction or the system clock under
+    /// the lock of one writer. A deadline holds with no other writer.
+    Step,
+    /// The store reads no clock in a conditional write, as DynamoDB and etcd do. Its clock is one record that only
+    /// [`Store::raise_clock`] changes. Each driver raises it to the latest time of its reading plus [`CLOCK_LEASE`]
+    /// ([`driver::Driver::raise_clock`]). A deadline holds while some driver raises the record at least once in each
+    /// [`CLOCK_PERIOD`]. When every driver stops, a request in flight can land after its deadline, and a replay insert
+    /// still accepts each signature once (`models/store-clock`).
+    Record,
+}
+
+/// The time after the latest time of a reading that a raise of a clock record ([`Clock::Record`]) covers. A commit with
+/// a deadline at a binding with a clock record refuses from this long before its deadline.
+pub const CLOCK_LEASE: Duration = Duration::from_secs(5);
+
+/// The most time between two raises of a clock record ([`Clock::Record`]) of a host that keeps the deadlines of its
+/// commits. The lease covers it, the travel of a raise, and a late raise.
+pub const CLOCK_PERIOD: Duration = Duration::from_secs(1);
+
+/// The value of a raise of a clock record at the reading `now`: its latest time plus [`CLOCK_LEASE`].
+pub(crate) fn raised(now: Reading) -> Result<Duration, TimeError> {
+    Ok(now.latest()?.saturating_add(CLOCK_LEASE))
 }
 
 /// The isolation of a commit.
@@ -1140,6 +1178,9 @@ pub fn commit_size(proposal: &Proposal) -> Size {
 /// earliest time of `now` ([`Store::candidates`]), and removes them in one checked call ([`Store::remove`]). A record
 /// that a check can still accept at `now` stays, and so does a candidate that a commit extended after its selection.
 ///
+/// A binding with a clock record ([`Clock::Record`]) gets a raise of the record to `now` first
+/// ([`Store::raise_clock`]).
+///
 /// Cost class: [`Mutate`](crate::limits::Class::Mutate). A pass makes two calls for each kind that can end, so the host
 /// bounds its work with `limit`. It gives [`Progress::More`] only when a kind gave `limit` candidates and the removal
 /// removed at least one of them, so a stale index cannot keep a host in a loop of passes.
@@ -1171,6 +1212,12 @@ pub async fn expire<S: Store>(
     instance: Instance,
 ) -> Result<Progress, ExpiryError<S::Error>> {
     let before = now.earliest().map_err(ExpiryError::Time)?;
+    // A late replay insert refuses at a clock record at or after its deadline. A removal at a record below `before`
+    // would let it land after the removal of its record, so the pass first raises the record past `before`.
+    if store.declaration().clock == Clock::Record {
+        let latest = raised(now).map_err(ExpiryError::Time)?;
+        store.raise_clock(latest).await.map_err(ExpiryError::Store)?;
+    }
     let mut progress = Progress::Done;
     for kind in Kind::ALL.into_iter().filter(Kind::ends) {
         let keys = store

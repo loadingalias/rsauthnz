@@ -195,6 +195,8 @@ pub enum Effect<'a> {
     Sync(Instance),
     /// [`Journal::read`](super::Journal::read) after the sequence. Give [`Output::Journal`].
     ReadJournal(Sequence, NonZeroUsize),
+    /// [`Store::raise_clock`](super::Store::raise_clock) to the time. Give [`Output::Raised`].
+    RaiseClock(Duration),
 }
 
 // A journal entry holds record forms, which can hold a credential, so the output shows only the length of an entry.
@@ -223,6 +225,7 @@ impl fmt::Debug for Effect<'_> {
             Self::Append(append, instance) => f.debug_tuple("Append").field(append.entry()).field(instance).finish(),
             Self::Sync(instance) => f.debug_tuple("Sync").field(instance).finish(),
             Self::ReadJournal(after, limit) => f.debug_tuple("ReadJournal").field(after).field(limit).finish(),
+            Self::RaiseClock(latest) => f.debug_tuple("RaiseClock").field(latest).finish(),
         }
     }
 }
@@ -250,6 +253,8 @@ pub enum Output {
     Synced(JournalWrite),
     /// The journal entries.
     Journal(Vec<super::Entry>),
+    /// The binding raised its clock record.
+    Raised,
     /// The primitive failed. It is a crash, and the binding does not retry it.
     Failed,
 }
@@ -378,6 +383,11 @@ pub enum Error {
     /// The store state is older than its journal: a restore made it. Call [`Driver::restore`], not
     /// [`Driver::start`].
     Restored,
+    /// The binding has a clock record ([`Clock::Record`](super::Clock::Record)), and the audit time of a proposal with a
+    /// deadline can be at or after the latest raise that this driver made. Each driver may have stopped its raises, so
+    /// the record may give no bound on the time of the commit. Call [`Driver::raise_clock`] at least once in each
+    /// [`CLOCK_PERIOD`](super::CLOCK_PERIOD), and retry the request.
+    Clock,
 }
 
 impl Recover for Error {
@@ -389,7 +399,7 @@ impl Recover for Error {
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
-            Self::Full | Self::Exhausted | Self::Down => Recovery::Restart,
+            Self::Full | Self::Exhausted | Self::Down | Self::Clock => Recovery::Restart,
             Self::Unsupported
             | Self::Journal(_)
             | Self::Long
@@ -452,6 +462,7 @@ impl fmt::Display for Error {
                 sequence.0, instance.0
             ),
             Self::Restored => f.write_str("the store state is older than its journal: call restore, not start"),
+            Self::Clock => f.write_str("the clock record of the binding is not ahead of the proposal: raise it again"),
         }
     }
 }
@@ -564,6 +575,12 @@ struct Core {
     abandoned: Vec<Abandoned>,
     /// The operation whose end entry held the mark at an earlier move of the mark, and the time of that move.
     blocked: Option<(OperationId, Duration)>,
+    /// The binding has a clock record ([`Clock::Record`](super::Clock::Record)).
+    clock_record: bool,
+    /// The raise of the clock record that waits, which runs before the next job.
+    raise: Option<Duration>,
+    /// The latest raise of the clock record that the binding confirmed to this driver.
+    clock: Option<Duration>,
 }
 
 impl Core {
@@ -671,6 +688,8 @@ enum Work {
     Recover(Box<Recovering>),
     Advance(Box<Advance>),
     Reserve(Box<Reserving>),
+    /// A raise of the clock record to the time, or `None` after the binding confirmed it.
+    Raise(Option<Duration>),
 }
 
 /// The driver.
@@ -730,6 +749,9 @@ impl Driver {
                 advanced: 0,
                 abandoned: Vec::new(),
                 blocked: None,
+                clock_record: declaration.clock == super::Clock::Record,
+                raise: None,
+                clock: None,
             },
             profile,
             queue: VecDeque::new(),
@@ -804,6 +826,7 @@ impl Driver {
 
     fn begin(&mut self, now: Reading, begin: Begin) {
         self.core.now = now;
+        self.raise_clock(now);
         self.retire_queue();
         self.queue.push_front(Job {
             ticket: None,
@@ -833,7 +856,7 @@ impl Driver {
                 }
                 false
             }
-            Work::Start(_) | Work::Advance(_) | Work::Reserve(_) => false,
+            Work::Start(_) | Work::Advance(_) | Work::Reserve(_) | Work::Raise(_) => false,
         });
         self.core.reserving = false;
     }
@@ -851,6 +874,21 @@ impl Driver {
             cancelled: false,
             work: Work::Advance(Box::new(Advance::Begin)),
         });
+    }
+
+    /// Raises the clock record of a binding with a clock record ([`Clock::Record`](super::Clock::Record)) to the latest
+    /// time of `now` plus [`CLOCK_LEASE`](super::CLOCK_LEASE), before the next job. A start raises it too. Call it at
+    /// least once in each [`CLOCK_PERIOD`](super::CLOCK_PERIOD) on each server: while some driver raises the record,
+    /// each commit with a deadline that lands after its deadline refuses. A reading with no bound raises nothing. A
+    /// binding that reads a clock in its step ([`Clock::Step`](super::Clock::Step)) gets no effect.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). One write of the binding.
+    pub fn raise_clock(&mut self, now: Reading) {
+        if self.core.clock_record
+            && let Ok(latest) = super::raised(now)
+        {
+            self.core.raise = self.core.raise.max(Some(latest));
+        }
     }
 
     /// A new value of the counter, such as the version of a new record. The journal reserved it before this call, so
@@ -927,7 +965,9 @@ impl Driver {
     /// [`Error::Transition`] for a proposal whose entries the journal cannot read back, or with no room for the
     /// journal intent. [`Error::Transition`] with [`Limit::Dependencies`] or [`Limit::Intents`] for a proposal with
     /// more dependencies or intents than the limits of the driver, the journal intent included: the commit bounds of
-    /// the binding hold only the commits within them. [`Error::Journal`] for a plan that does not fit the proposal, [`Error::RecordBytes`] for a
+    /// the binding hold only the commits within them. [`Error::Clock`] for a proposal with a deadline at a binding with
+    /// a clock record, when its audit time can be at or after the latest raise of this driver. [`Error::Journal`] for a
+    /// plan that does not fit the proposal, [`Error::RecordBytes`] for a
     /// proposal that the binding cannot store ([`Profile::admit`]), and [`Error::Full`]. A refused proposal never
     /// reaches the binding.
     pub fn submit(&mut self, proposal: Proposal, plan: Plan) -> Result<Ticket, Error> {
@@ -936,6 +976,12 @@ impl Driver {
         let limits = self.core.limits;
         let past = |limit| Error::Transition(transition::Error::Limit(limit));
         (proposal.dependencies().len() <= limits.dependencies).ok_or(past(Limit::Dependencies))?;
+        // A clock record that this driver raised last before the decision gives no bound on the time of the commit.
+        if self.core.clock_record && proposal.deadline().is_some() {
+            let decided = proposal.audit().time.latest();
+            let ahead = matches!((decided, self.core.clock), (Ok(decided), Some(raised)) if decided < raised);
+            ahead.ok_or(Error::Clock)?;
+        }
         let submitted = Submitted::new(&mut self.core, proposal, plan)?;
         let intents = submitted
             .proposal
@@ -1069,7 +1115,7 @@ impl Driver {
                     self.core.reserving = false;
                     None
                 }
-                Work::Start(_) | Work::Advance(_) => None,
+                Work::Start(_) | Work::Advance(_) | Work::Raise(_) => None,
             };
             if let (Some(ticket), false, Some(answer)) = (job.ticket, job.cancelled, answer) {
                 self.answers.insert(ticket, answer);
@@ -1085,8 +1131,17 @@ impl Driver {
     fn settle(&mut self) {
         loop {
             if self.job.is_none() {
+                if self.core.status == Status::Serving
+                    && let Some(latest) = self.core.raise.take()
+                {
+                    self.job = Some(Job {
+                        ticket: None,
+                        cancelled: false,
+                        work: Work::Raise(Some(latest)),
+                    });
+                }
                 let ready = match self.core.status {
-                    Status::Serving => !self.queue.is_empty(),
+                    Status::Serving => self.job.is_some() || !self.queue.is_empty(),
                     Status::Down | Status::Refused(_) => {
                         self.queue.front().is_some_and(|job| matches!(job.work, Work::Start(_)))
                     }
@@ -1095,7 +1150,9 @@ impl Driver {
                 if !ready {
                     return;
                 }
-                self.job = self.queue.pop_front();
+                if self.job.is_none() {
+                    self.job = self.queue.pop_front();
+                }
                 if self.job.as_ref().is_some_and(|job| matches!(job.work, Work::Start(_))) {
                     self.core.status = Status::Starting;
                 }
@@ -1156,6 +1213,7 @@ impl Work {
             Self::Recover(recover) => recover.effect(core),
             Self::Advance(advance) => advance.effect(core),
             Self::Reserve(reserve) => reserve.effect(core),
+            Self::Raise(latest) => latest.map(Effect::RaiseClock),
         }
     }
 
@@ -1167,6 +1225,13 @@ impl Work {
             Self::Recover(recover) => recover.give(core, output),
             Self::Advance(advance) => advance.give(core, output),
             Self::Reserve(reserve) => reserve.give(core, output),
+            Self::Raise(latest) => {
+                let (Output::Raised, Some(raised)) = (output, latest.take()) else {
+                    return Err(Error::Binding);
+                };
+                core.clock = core.clock.max(Some(raised));
+                Ok(())
+            }
         }
     }
 
@@ -1178,6 +1243,7 @@ impl Work {
             Self::Recover(recover) => recover.settle(core),
             Self::Advance(advance) => advance.settle(core),
             Self::Reserve(reserve) => reserve.settle(core).map(|done| done.then_some(None)),
+            Self::Raise(latest) => Ok(latest.is_none().then_some(None)),
         }
     }
 }

@@ -109,8 +109,10 @@ pub trait Subject: Store + Journal + Clone {
 
     /// Sets the clock of the binding, which each commit with a deadline reads in its atomic step ([`Store::commit`]):
     /// each reading gives `now` until the next call. A binding for production reads the system clock with its bound,
-    /// and its subject gives the controlled clock of the suite in place of it. The suite sets the clock of each case to
-    /// the fixed time of the case.
+    /// and its subject gives the controlled clock of the suite in place of it. A binding with a clock record
+    /// ([`Clock::Record`](rsauthnz::store::Clock::Record)) sets the record to the latest time of `now`, or past each
+    /// deadline for a reading with no bound, also when that lowers it. The suite sets the clock of each case to the
+    /// fixed time of the case.
     fn set_clock(&self, now: Reading);
 }
 
@@ -143,6 +145,12 @@ pub enum Case {
     /// [`Commit::Expired`](rsauthnz::store::Commit::Expired) and writes nothing. A second submission of a commit that landed gets its outcome record,
     /// also after its deadline.
     Deadline,
+    /// A raise of the clock ([`Store::raise_clock`]) of a binding with a clock record
+    /// ([`Clock::Record`](rsauthnz::store::Clock::Record)) moves the record forward and never back. A commit and a
+    /// replay insert whose deadline is at or before the record refuse and write nothing, and one after it lands. A raise
+    /// changes no deadline of a binding with a clock in its step ([`Clock::Step`](rsauthnz::store::Clock::Step)).
+    /// Model: `models/store-clock`.
+    Clock,
     /// A replay insert ([`Store::insert_replay`]) writes its record with its end once, and a second insert of the key
     /// finds it. After expiry removed the record, an insert whose deadline the clock of the binding passed refuses:
     /// a late insert never accepts a signature twice. After a start, an insert refuses until the replay floor of the
@@ -242,10 +250,11 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
+        Self::Clock,
         Self::ReplayInsert,
         Self::ReplayCapacity,
         Self::ConcurrentConsumption,
@@ -281,6 +290,7 @@ impl Case {
             Self::Commit
             | Self::DependencyConflict
             | Self::Deadline
+            | Self::Clock
             | Self::ReplayInsert
             | Self::ReplayCapacity
             | Self::ConcurrentConsumption
@@ -313,6 +323,7 @@ impl Case {
             Self::Commit => cases::commit(make()).await,
             Self::DependencyConflict => cases::dependency_conflict(make()).await,
             Self::Deadline => cases::deadline(make()).await,
+            Self::Clock => cases::clock(make()).await,
             Self::ReplayInsert => cases::replay_insert(make()).await,
             Self::ReplayCapacity => cases::replay_capacity(make()).await,
             Self::ConcurrentConsumption => cases::concurrent_consumption(make()).await,
@@ -662,6 +673,10 @@ pub async fn execute<S: Subject>(binding: &mut S, effect: Effect<'_>) -> Output 
             .remove(keys, before, instance)
             .await
             .map_or(Output::Failed, Output::Removed),
+        Effect::RaiseClock(latest) => binding
+            .raise_clock(latest)
+            .await
+            .map_or(Output::Failed, |()| Output::Raised),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await

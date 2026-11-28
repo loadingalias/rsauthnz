@@ -62,7 +62,7 @@ commit with two clones at the same time. Each control acts on the binding of all
 | `snapshot()` | Gives a snapshot of the state of the store | Only when the declaration states `Restore::Journal` |
 | `restore(&snapshot)` | Restores the state of the store under a fresh instance. The restore does not stop the binding: the store takes commits at once, as a restored database does, and refuses each commit of an earlier start. The journal keeps its durable entries, and loses each append after the last sync | Only when the declaration states `Restore::Journal` |
 | `lose(sequences)` | Removes the durable journal entries with a sequence in the range. A later append does not get the sequence of a removed entry | Only when the declaration states `Restore::Journal` |
-| `set_clock(now)` | Each commit reads `now` in place of the clock of the binding, until the next call. A binding for production reads the system clock with its bound | For each case: the suite sets the fixed time of the case |
+| `set_clock(now)` | Each commit reads `now` in place of the clock of the binding, until the next call. A binding for production reads the system clock with its bound. A binding with a clock record sets the record to the latest time of `now`, or past each deadline for a reading with no bound | For each case: the suite sets the fixed time of the case |
 
 The fault is a `rsauthnz_conformance::suite::Fault`, one of four:
 
@@ -84,6 +84,7 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 | --- | --- | --- | --- |
 | `Commit` | A commit writes its changes, its intents, its audit record, and its outcome record together. A read of the `Kind::Audit` record of the operation gives the audit, and a second submission gets the outcome record | — | — |
 | `DependencyConflict` | A commit conflicts and writes nothing when a policy version, a record version, or an absence does not hold. A commit whose dependencies hold commits | — | — |
+| `Clock` | A raise of the clock record of a binding with `Clock::Record` moves it forward and never back. A commit and a replay insert whose deadline is at or before the record refuse and write nothing, and one after it lands. A raise changes no deadline of a binding with `Clock::Step` | — | The [store clock model](../../models/store-clock/README.md) |
 | `ReplayInsert` | A replay insert writes its record with its end once, and a second insert of the key finds it. After expiry removed the record, an insert whose deadline the clock of the binding passed refuses, so a late insert never accepts a signature twice. After a start, an insert refuses until the replay floor of the new instance exists | — | `NoDoubleAccept` |
 | `ReplayCapacity` | A replay insert refuses with `Inserted::Full` past the share of its key and past the capacity, while another share still has room | — | — |
 | `Deadline` | A commit with a deadline reads the clock of the binding in its atomic step. A deadline after the latest time of the reading commits. A deadline at that latest time, or a reading with no bound, gives `Commit::Expired` and writes nothing. A second submission of a commit that landed gets its outcome record, also after its deadline | — | — |

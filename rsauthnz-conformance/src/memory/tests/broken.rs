@@ -63,10 +63,12 @@ enum Defect {
     UncheckedRemove,
     /// The binding declares one record more in a commit than its commit holds.
     SmallCommit,
+    /// A binding with a clock record ignores each raise of it, so a commit lands after its deadline.
+    IgnoredRaise,
 }
 
 impl Defect {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
@@ -82,6 +84,7 @@ impl Defect {
         Self::JoinStarts,
         Self::UncheckedRemove,
         Self::SmallCommit,
+        Self::IgnoredRaise,
     ];
 
     /// The cases that name the defect. A commit with no atomic check is a check-then-write path, so two concurrent
@@ -102,6 +105,7 @@ impl Defect {
             Self::JoinStarts => &[Case::Fencing, Case::Servers],
             Self::UncheckedRemove => &[Case::Expiry],
             Self::SmallCommit => &[Case::CommitSize],
+            Self::IgnoredRaise => &[Case::Clock],
         }
     }
 }
@@ -128,6 +132,7 @@ impl Broken {
                     share_max: records_max,
                 })
             }
+            Defect::IgnoredRaise => memory.with_clock_record(),
             Defect::SmallCommit => {
                 let items = driver::commit_items_min(Limits::default(), &memory.declaration());
                 memory.with_commit(Size {
@@ -229,7 +234,8 @@ impl Store for Broken {
             | Defect::NoShare
             | Defect::JoinStarts
             | Defect::UncheckedRemove
-            | Defect::SmallCommit => {
+            | Defect::SmallCommit
+            | Defect::IgnoredRaise => {
                 return self.memory.commit(proposal, instance).await;
             }
         }
@@ -270,6 +276,13 @@ impl Store for Broken {
             .filter(|key| binding.store.records.remove(*key).is_some())
             .count();
         Ok(Expiry::Removed(removed))
+    }
+
+    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+        if self.defect == Defect::IgnoredRaise {
+            return Ok(());
+        }
+        self.memory.raise_clock(latest).await
     }
 
     async fn range(
@@ -428,6 +441,10 @@ impl Store for Measured {
         self.memory.remove(keys, before, instance).await
     }
 
+    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+        self.memory.raise_clock(latest).await
+    }
+
     async fn range(
         &mut self,
         prefix: &Key,
@@ -500,6 +517,14 @@ fn no_commit_of_the_suite_is_past_the_least_record_bound_or_commit_bound() {
     assert!(longest <= driver::record_bytes_min(Limits::default()), "{longest}");
     let least = driver::commit_items_min(Limits::default(), &Memory::new(Schedule::None).declaration());
     assert!(items <= least, "{items}");
+}
+
+/// A binding with a clock record, as a store that reads no clock in a conditional write keeps one, passes each case: each
+/// driver of the suite raises the record at its start.
+#[test]
+fn a_binding_with_a_clock_record_passes_every_case() {
+    let report = ready(suite::run(|| Memory::new(Schedule::None).with_clock_record()));
+    assert_eq!(report, Report::default(), "{report}");
 }
 
 /// A binding whose atomic commit holds 100 records, as a DynamoDB transaction does, passes each case: the suite takes

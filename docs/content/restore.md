@@ -197,6 +197,7 @@ fn run(driver: &mut Driver, mut execute: impl FnMut(Effect<'_>) -> Output) {
 | `Candidates(kind, before, limit)` | `Store::candidates` | `Candidates(keys)` |
 | `Remove(keys, before, instance)` | `Store::remove` | `Removed(Expiry::Removed(count))` or `Removed(Expiry::Superseded)` |
 | `Range(prefix, after, limit)` | `Store::range` | `Range(records)` |
+| `RaiseClock(latest)` | `Store::raise_clock` | `Raised` |
 | `Append(append, instance)` | `Journal::append` | `Appended(result)` |
 | `Sync(instance)` | `Journal::sync` | `Synced(result)` |
 | `ReadJournal(after, limit)` | `Journal::read` | `Journal(entries)` |

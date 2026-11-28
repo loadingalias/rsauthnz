@@ -23,6 +23,7 @@ refused binding.
 | `outcome_retention` | The minimum time after the proposal's audit time that the binding keeps its audit and outcome records. A lookup after removal gives `Lookup::Unknown` | — |
 | `crash_injection` | `CrashInjection::Supported` when the binding injects a crash at each commit point, or `Unsupported` | — |
 | `restore` | `Restore::Unsupported`, or `Restore::Journal { location, failure_domain }` for a binding that implements `Journal`. The failure domain of the journal is outside that of the snapshots that it protects. [Restore journal](restore.md) gives what the journal keeps | — |
+| `clock` | `Clock::Step` when the commit and the replay insert read a clock with its bound in their atomic step, such as `clock_timestamp()` in a SQL transaction. `Clock::Record` when the store reads no clock in a conditional write, as DynamoDB and etcd do. See [A store with no clock in its write](#a-store-with-no-clock-in-its-write) | — |
 | `key_bytes_max` | The most bytes in a key that the binding stores | `Error::KeyBound` below 2048 (`transition::Key::BYTES_MAX`), the longest key of the core |
 | `signatures` | The `Capacity` of the replay records of HTTP signatures (`Kind::Signature`): `records_max`, the most records, and `share_max`, the most records of one agent key in one audience | `Error::Capacity` for a `share_max` of 0 or above `records_max` |
 | `record_bytes_max` | The most bytes in one record that the binding stores: the record form of a write, an intent record, an audit record, or an outcome record. The audit record holds the key of each change | `Driver::new(profile, limits, &mut random)` gives `driver::Error::RecordBound(least)` below `driver::record_bytes_min(limits)`, the longest record that the driver writes for itself. `profile.admit(&proposal)` gives `Error::RecordBytes` for a longer record. `driver.submit` calls it and refuses with `driver::Error::RecordBytes`, so the binding never gets the proposal |
@@ -54,6 +55,7 @@ handle. The binding gives its own error type, `Store::Error` or `Journal::Error`
 | `Store::read_pair([&first, &second])` | Looks up both keys in one store state. Returns two results in request order. Each absent key gives `None`. A repeated key gives the same result twice |
 | `Store::commit(&proposal, instance)` | The conditional atomic commit. See [Commit](#commit) |
 | `Store::insert_replay(&insert)` | The atomic insert of the replay record of one HTTP signature, with no audit record. See [The replay insert](#the-replay-insert) |
+| `Store::raise_clock(latest)` | Raises the clock record of a binding with `Clock::Record` to at least `latest`, and never lowers it. A binding with `Clock::Step` gives `Ok(())`, and the driver never calls it |
 | `Store::candidates(kind, before, limit)` | Gives the keys of at most `limit` records of `kind` whose end is before `before`. An index of the ends can serve it, and the index can lag the commits. See [Expiry](#expiry) |
 | `Store::remove(&keys, before, instance)` | Removes each record of `keys` whose current end is still before `before`, and keeps each other one. Checks the instance and the current end in the step that deletes each record. Returns `Expiry::Removed(count)`, or `Expiry::Superseded` |
 | `Store::outcome(&id)` | A provided method, so a binding does not implement it. It reads the outcome record of the operation identity with `Store::read`, and gives its `transition::Operation`, or `None`. See [Audit and outcome records](#audit-and-outcome-records) |
@@ -79,7 +81,8 @@ serializable step, or in one equivalent atomic step, it checks that:
 4. For a proposal with a deadline (`proposal.deadline()`), the clock of the binding is before it. The binding reads
    its clock in the step, after the checks of the dependencies, and gives `Commit::Expired` when
    `store::expired(proposal.deadline(), reading)` holds. A reading before the step is not sufficient: the time from
-   that reading to the write has no bound.
+   that reading to the write has no bound. A binding with `Clock::Record` compares its clock record in the step, and
+   gives `Commit::Expired` when the record is at or after the deadline.
 5. Each write of a new record of `Kind::Signature` fits the capacity: `signatures.admits(records, share)` holds for
    the count of these records and the count of its share (`store::share(&key)`). Otherwise the commit gives
    `Commit::Full`.
@@ -100,6 +103,33 @@ Otherwise it writes nothing.
 An error of the commit is a crash with an unknown outcome. The commit takes a proposal, so state changes cannot
 commit without their audit and their outcome record. The rustdoc of `rsauthnz::store` shows it with a compiled
 example and an example that does not compile.
+
+## A store with no clock in its write
+
+A DynamoDB condition and an etcd compare read no clock. A store of this kind decides each write from its state and
+the request alone, so it cannot refuse a late write unless some writer changed its state in time. Such a binding
+declares `Clock::Record` and keeps one clock record:
+
+1. Keep one number in the store, beside the instance number, where a restore cannot lower it. A store that pays for
+   each item of a transaction keeps it in the item of the instance number, which each commit reads anyway.
+2. Implement `Store::raise_clock(latest)` as one conditional write that sets the number to the larger of the two.
+3. In the step of each commit and each replay insert with a deadline, refuse when the number is at or after the
+   deadline (`Commit::Expired`, `Inserted::Expired`).
+
+Each driver raises the record to the latest time of its reading plus `store::CLOCK_LEASE` (5 s): at its start, and
+at each `driver.raise_clock(now)`. Call `driver.raise_clock(now)` on each server at least once in each
+`store::CLOCK_PERIOD` (1 s), with the same reading of the clock as the requests. An expiry pass raises the record to
+its own reading before it removes a record.
+
+| The drivers | Result |
+| --- | --- |
+| Some driver raises the record in each period | Each commit and each replay insert that lands after its deadline refuses |
+| Every driver stops, or no clock source has a bound | The record stops. A request in flight can land after its deadline, up to the next raise. A replay insert still accepts each signature once, because the expiry pass raises the record before it removes a replay record |
+| A driver whose latest raise is not after the audit time of a proposal with a deadline | `driver.submit` refuses with `driver::Error::Clock` (recovery `Restart`), and the binding never gets the proposal. Raise the clock, then retry |
+
+A deadline of a binding with a clock record refuses up to the lease and twice the bound of the clock earlier than at a
+binding with `Clock::Step`. The [store clock model](../../models/store-clock/README.md) checks these results, and the
+conformance case `Clock` checks the record of a binding.
 
 ## Record kinds
 
@@ -237,7 +267,8 @@ commit driver, so the requests of many agents insert at the same time. In that s
 2. Gives `Inserted::Present` when a record has `insert.key()`: the signature is a repetition.
 3. Counts the records of `Kind::Signature` and the records of `insert.share()`. When `signatures.admits(records,
    share)` does not hold, it gives `Inserted::Full`.
-4. Reads its clock. When `store::expired(Some(insert.deadline()), reading)` holds, it gives `Inserted::Expired`.
+4. Reads its clock. When `store::expired(Some(insert.deadline()), reading)` holds, it gives `Inserted::Expired`. A
+   binding with `Clock::Record` gives it when its clock record is at or after `insert.deadline()`.
 5. Writes `insert.record()` at `insert.key()`, makes it durable, and gives `Inserted::Accepted`.
 
 When contention aborts the transaction, return `Inserted::Conflict` only after the store confirms that this attempt wrote nothing.

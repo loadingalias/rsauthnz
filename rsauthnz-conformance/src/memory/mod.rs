@@ -348,6 +348,9 @@ struct Binding {
     calls: [u64; 3],
     /// The clock of [`Memory::set_clock`] or [`Memory::with_clock`], which each commit with a deadline reads.
     clock: Clock,
+    /// The clock record of a binding with [`store::Clock::Record`] ([`Memory::with_clock_record`]), which each commit with a
+    /// deadline reads in place of `clock`. A start, a restart, and a restore keep it, as the instance number.
+    record: Option<Duration>,
     /// The outcome retention of the declaration.
     retention: Duration,
     /// The capacity of the replay records of signatures of the declaration.
@@ -439,6 +442,8 @@ impl Binding {
 
     /// The conditional atomic commit of `request` with the instance number `instance`.
     fn apply(&mut self, request: Request, instance: Instance) -> Commit {
+        // The clock of the step, which the commit compares after its dependencies.
+        let expired = self.expires(request.deadline);
         let state = &mut self.store;
         if instance != self.instance {
             return Commit::Superseded;
@@ -453,7 +458,7 @@ impl Binding {
         if !request.dependencies.iter().all(|dependency| state.holds(dependency)) {
             return Commit::Conflict;
         }
-        if store::expired(request.deadline, (self.clock.0)()) {
+        if expired {
             return Commit::Expired;
         }
         let capacity = self.capacity;
@@ -479,8 +484,18 @@ impl Binding {
         Commit::Accepted
     }
 
+    /// Whether a commit or an insert with `deadline` refuses at the clock of the binding: its clock record, or the
+    /// reading of its clock.
+    fn expires(&self, deadline: Option<Duration>) -> bool {
+        match self.record {
+            Some(record) => deadline.is_some_and(|deadline| record >= deadline),
+            None => store::expired(deadline, (self.clock.0)()),
+        }
+    }
+
     /// The atomic replay insert of `insert` ([`Store::insert_replay`]).
     fn insert(&mut self, insert: &Insert) -> Inserted {
+        let expired = self.expires(Some(insert.deadline()));
         let state = &mut self.store;
         if !insert.admits(state.records.get(&store::floor_key()), self.instance) {
             return Inserted::Floor;
@@ -491,7 +506,7 @@ impl Binding {
         if !state.room(insert.key(), self.capacity) {
             return Inserted::Full;
         }
-        if store::expired(Some(insert.deadline()), (self.clock.0)()) {
+        if expired {
             return Inserted::Expired;
         }
         state.records.insert(insert.key().clone(), insert.record());
@@ -543,6 +558,7 @@ impl Memory {
             retention: RETENTION,
             capacity: CAPACITY,
             commit: COMMIT,
+            record: None,
         }));
         Self {
             binding,
@@ -591,10 +607,25 @@ impl Memory {
         self.lock().application = Some(fault);
     }
 
+    /// The binding with a clock record ([`store::Clock::Record`]), as a store that reads no clock in a conditional write keeps
+    /// one: each commit and replay insert with a deadline refuses when the record is at or after its deadline. Only
+    /// [`Store::raise_clock`] and [`Memory::set_clock`] change it. A new record is at the start of the Unix epoch.
+    #[must_use]
+    pub fn with_clock_record(self) -> Self {
+        self.lock().record = Some(Duration::ZERO);
+        self
+    }
+
     /// Sets the reading of the clock of the binding, which each commit with a deadline reads: the controlled clock of a
-    /// test. The first reading is the start of the Unix epoch, before each deadline of a test at a fixed time.
+    /// test. The first reading is the start of the Unix epoch, before each deadline of a test at a fixed time. A binding
+    /// with a clock record sets the record to the latest time of `now`, or past each deadline for a reading with no
+    /// bound, also when that lowers it.
     pub fn set_clock(&self, now: Reading) {
-        self.lock().clock = fixed(now);
+        let mut binding = self.lock();
+        match &mut binding.record {
+            Some(record) => *record = now.latest().unwrap_or(Duration::MAX),
+            None => binding.clock = fixed(now),
+        }
     }
 
     /// The binding whose clock is `clock`, the clock of the host, such as a reading of the system clock with its bound.
@@ -692,6 +723,11 @@ impl Store for Memory {
             crash_loss: CrashLoss::Everything,
             outcome_retention: binding.retention,
             crash_injection: CrashInjection::Supported,
+            clock: if binding.record.is_some() {
+                store::Clock::Record
+            } else {
+                store::Clock::Step
+            },
             restore: Restore::Journal {
                 location: "the memory of the process".into(),
                 failure_domain: "a simulated domain apart from the store and from its snapshots".into(),
@@ -739,6 +775,14 @@ impl Store for Memory {
     async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, Error> {
         let mut binding = self.serving()?;
         Ok(binding.insert(insert))
+    }
+
+    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+        let mut binding = self.serving()?;
+        if let Some(record) = &mut binding.record {
+            *record = (*record).max(latest);
+        }
+        Ok(())
     }
 
     async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {

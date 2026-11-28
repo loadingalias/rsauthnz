@@ -7,8 +7,8 @@ use core::time::Duration;
 use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{self, Append, Body, End, Floor, History, Mark};
 use rsauthnz::store::{
-    Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, commit_size, intent_records, outcome_record,
-    policy_key,
+    Clock, Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, commit_size, intent_records,
+    outcome_record, policy_key,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 
@@ -174,6 +174,66 @@ pub(super) async fn deadline<S: Subject>(mut binding: S) -> Checked {
     ensure(
         matches!(committed(&mut binding, &again, instance).await?, Commit::Recorded(_)),
         "a second submission after its deadline did not get its outcome record",
+    )
+}
+
+pub(super) async fn clock<S: Subject>(mut binding: S) -> Checked {
+    // The clock of the case reads 1,000 seconds with a bound of one second, so its latest time is 1,001.
+    let far = Duration::from_secs(10_000);
+    if binding.declaration().clock == Clock::Step {
+        let instance = start(&mut binding).await?;
+        binding.raise_clock(far).await.map_err(failed("raise clock"))?;
+        let after = Build::new("k-1")
+            .writes(&key(Kind::Session, "k-1"), 1)
+            .until(Duration::new(1_001, 1))
+            .done();
+        return ensure(
+            committed(&mut binding, &after, instance).await? == Commit::Accepted,
+            "a raise of the clock changed a deadline of a binding with a clock in its step",
+        );
+    }
+    // The driver starts at the clock of the case and writes the replay floor.
+    let mut run = Run::seeded(binding).await?;
+    let instance = run.driver.instance().map_err(failed("serving instance"))?;
+    let record = Duration::from_secs(2_000);
+    for latest in [record, Duration::from_secs(1_500)] {
+        run.binding.raise_clock(latest).await.map_err(failed("raise clock"))?;
+    }
+    let (at, after) = (key(Kind::Session, "k-1"), key(Kind::Session, "k-2"));
+    let expiring = Build::new("k-1").writes(&at, 1).until(record).done();
+    expires(
+        &mut run.binding,
+        &expiring,
+        &at,
+        instance,
+        "at its clock record after a lower raise",
+    )
+    .await?;
+    let landing = Build::new("k-2")
+        .writes(&after, 1)
+        .until(record + Duration::from_nanos(1))
+        .done();
+    ensure(
+        committed(&mut run.binding, &landing, instance).await? == Commit::Accepted,
+        "a commit before the clock record reached its deadline refused",
+    )?;
+    let digest = [7; 32];
+    let insert = |deadline| {
+        Insert::new(
+            &digest,
+            &digest,
+            deadline + Duration::from_secs(10),
+            deadline,
+            Duration::from_secs(1_100),
+        )
+    };
+    ensure(
+        inserted(&mut run.binding, &insert(record)).await? == Inserted::Expired,
+        "a replay insert at its clock record did not refuse",
+    )?;
+    ensure(
+        inserted(&mut run.binding, &insert(record + Duration::from_nanos(1))).await? == Inserted::Accepted,
+        "a replay insert before the clock record reached its deadline refused",
     )
 }
 

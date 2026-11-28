@@ -51,6 +51,7 @@ declaration that cannot keep the contract, and the driver takes only a [`Profile
 | `outcome_retention` | The least time after the audit time of its proposal for which the binding keeps an outcome record ([step 5](#5-keep-audit-and-outcome-records-for-their-retention)) |
 | `crash_injection` | [`CrashInjection::Supported`] when the binding implements [`Subject::inject`] ([step 11](#11-implement-the-test-controls)) |
 | `restore` | [`Restore::Journal`] with the location and the failure domain of the journal, or [`Restore::Unsupported`] |
+| `clock` | [`Clock::Step`] when the commit and the replay insert read a clock with its bound in their atomic step. [`Clock::Record`] for a store that reads no clock in a conditional write, such as DynamoDB or etcd: the binding keeps a clock record ([step 4](#4-commit-a-proposal)) |
 | `key_bytes_max` | At least [`Key::BYTES_MAX`] |
 | `signatures` | The [`Capacity`] of the replay records of HTTP signatures: the most records, and the most records of one share ([step 4](#the-replay-insert)). Declare a small capacity for the suite, which fills it |
 | `record_bytes_max` | The most bytes in one record that the store keeps: the record form of a write, an intent record, an audit record, or an outcome record. Give at least [`record_bytes_min`] of the [`Limits`] of the driver, which grows with the changes of one proposal. [`Driver::new`] refuses a smaller bound with [`driver::Error::RecordBound`]. [`Driver::submit`] refuses a proposal with a larger record, so the binding never gets it |
@@ -154,7 +155,10 @@ atomic step:
 4. When the proposal has a deadline ([`Proposal::deadline`]), read the clock of the binding, with the bound of its
    time source. When [`store::expired`] holds for the reading, give [`Commit::Expired`]. Read the clock in the step,
    after the checks of the dependencies. A reading before the step is not sufficient: the time from that reading to
-   the write has no bound.
+   the write has no bound. A store that reads no clock in a conditional write declares [`Clock::Record`] and keeps
+   one clock record beside its instance number, where a restore cannot lower it. [`Store::raise_clock`] sets it to the
+   larger of the record and its argument in one conditional write. Give [`Commit::Expired`] when the record is at or
+   after the deadline. Each driver raises the record, and the conformance case `Clock` checks it.
 5. For each write of a new record of [`Kind::Signature`], count the records of the kind and the records of its share
    ([`store::share`]). When [`Capacity::admits`] does not hold for the counts, give [`Commit::Full`].
 6. Write each [`Change`] of [`Proposal::changes`], the record of [`audit_record`], each record of
@@ -190,7 +194,8 @@ outcome record. Do all of this in one atomic step, as for a commit:
    hold for the counts, give [`Inserted::Full`]. Keep the keys in order, so that each count reads only the keys of
    its prefix, or keep a count of each share in the same step.
 4. Read the clock of the binding. When [`store::expired`] holds for [`Insert::deadline`] and the reading, give
-   [`Inserted::Expired`].
+   [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
+   [`Insert::deadline`].
 5. Write [`Insert::record`] at [`Insert::key`], make it durable, and give [`Inserted::Accepted`].
 
 Return [`Inserted::Conflict`] when contention aborts the transaction and the store confirms that this attempt wrote nothing.
@@ -224,6 +229,9 @@ The insert can already be durable. A later read of the key cannot identify which
 [`Commit::Expired`]: rsauthnz::store::Commit::Expired
 [`Proposal::deadline`]: rsauthnz::transition::Proposal::deadline
 [`store::expired`]: rsauthnz::store::expired
+[`Clock::Step`]: rsauthnz::store::Clock::Step
+[`Clock::Record`]: rsauthnz::store::Clock::Record
+[`Store::raise_clock`]: rsauthnz::store::Store::raise_clock
 [`Commit::Recorded`]: rsauthnz::store::Commit::Recorded
 [`Commit::Accepted`]: rsauthnz::store::Commit::Accepted
 [`outcome_record`]: rsauthnz::store::outcome_record
@@ -375,6 +383,10 @@ async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Out
             .remove(keys, before, instance)
             .await
             .map_or(Output::Failed, Output::Removed),
+        Effect::RaiseClock(latest) => binding
+            .raise_clock(latest)
+            .await
+            .map_or(Output::Failed, |()| Output::Raised),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await
@@ -442,7 +454,7 @@ the case `Servers` runs one driver on each of two clones.
 | [`Subject::snapshot`] | It gives a consistent copy of the complete state of the store, the mark record included. The copy holds no journal entry |
 | [`Subject::restore`] | The state of the store is the copy again, with a fresh instance number ([step 2](#2-keep-the-store-instance-number)). The restore does not stop the binding: the store takes commits at once, as a restored database does, and refuses each commit of an earlier start. The journal keeps its durable entries, and loses each append after the last sync |
 | [`Subject::lose`] | The durable entries with a sequence in the range are gone. The next append still gets the sequence after the last durable entry before the loss, so no entry gets a lost sequence again |
-| [`Subject::set_clock`] | Each commit reads the reading in place of the clock of the binding ([step 4](#4-commit-a-proposal)), until the next call. The suite sets the fixed time of each case |
+| [`Subject::set_clock`] | Each commit reads the reading in place of the clock of the binding ([step 4](#4-commit-a-proposal)), until the next call. A binding with a clock record sets the record to the latest time of the reading, or past each deadline for a reading with no bound. The suite sets the fixed time of each case |
 
 ### Faults
 
@@ -495,12 +507,14 @@ step. This table gives the step that each case checks first:
 | `Commit` | [4](#4-commit-a-proposal), [3](#3-read-one-record) |
 | `DependencyConflict` | [4](#4-commit-a-proposal) |
 | `Deadline` | [4](#4-commit-a-proposal), [11](#11-implement-the-test-controls) |
+| `Clock` | [4](#4-commit-a-proposal), [4](#the-replay-insert), [1](#1-declare-the-guarantees) |
 | `ReplayInsert` | [4](#the-replay-insert), [6](#6-expire-ended-records), [11](#11-implement-the-test-controls) |
 | `ReplayCapacity` | [4](#the-replay-insert), [1](#1-declare-the-guarantees) |
 | `ConcurrentConsumption` | [4](#4-commit-a-proposal), [1](#1-declare-the-guarantees), [11](#11-implement-the-test-controls) |
 | `AbsenceRace` | [4](#4-commit-a-proposal), [1](#1-declare-the-guarantees), [11](#11-implement-the-test-controls) |
 | `Expiry` | [6](#6-expire-ended-records) |
 | `Range` | [7](#7-read-one-key-prefix) |
+| `CommitSize` | [1](#1-declare-the-guarantees), [4](#4-commit-a-proposal) |
 | `Fencing` | [2](#2-keep-the-store-instance-number), [4](#4-commit-a-proposal), [11](#11-implement-the-test-controls) |
 | `Servers` | [2](#2-keep-the-store-instance-number), [9](#9-stop-at-each-error), [11](#11-implement-the-test-controls) |
 | `Retention` | [5](#5-keep-audit-and-outcome-records-for-their-retention), [6](#6-expire-ended-records) |

@@ -16,6 +16,9 @@ the driver an identity, so the internal operations of two drivers never share an
 2. Call `driver.start(now)`, and execute the effects until the driver waits. `driver.status()` gives
    `Status::Serving`.
 3. Submit, look up, and recover operations on this driver only. A driver is not shared between servers.
+4. At a binding with a clock record (`Clock::Record`), call `driver.raise_clock(now)` at least once in each
+   `store::CLOCK_PERIOD` ([A store with no clock in its write](storage.md#a-store-with-no-clock-in-its-write)).
+   Each server raises the record, so the deadlines hold while one server runs.
 
 The start reads the installed instance (`Store::instance`) and the replay floor:
 

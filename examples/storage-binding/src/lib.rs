@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rsauthnz::id::AuthorityVersion;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
-    self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
+    self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
     Isolation, Journal, JournalWrite, Kind, Record, Restore, Sequence, Store, audit_record, intent_records, outcome_of,
     outcome_record, policy_key,
 };
@@ -212,6 +212,8 @@ impl Files {
             crash_injection: CrashInjection::Supported,
             restore,
             key_bytes_max: Key::BYTES_MAX,
+            // Each commit and replay insert reads the system clock under the one lock.
+            clock: Clock::Step,
             signatures: CAPACITY,
             record_bytes_max: RECORD_BYTES_MAX,
             // One append to the store log holds a commit of any size.
@@ -680,6 +682,11 @@ impl Store for Files {
             }
             Ok(Expiry::Removed(removed))
         })
+    }
+
+    /// The binding reads the system clock in its step ([`Clock::Step`]), so it has no clock record.
+    async fn raise_clock(&mut self, _: Duration) -> Result<(), Error> {
+        Ok(())
     }
 
     async fn range(

@@ -68,6 +68,7 @@ durable.
 | `outcome_retention` | The argument | The caller selects it |
 | `crash_injection` | `CrashInjection::Supported` | The binding implements `Subject::inject` |
 | `restore` | The argument | `Restore::Journal` names the journal directory in `location`. `Restore::Unsupported` gives a binding without a journal |
+| `clock` | `Clock::Step` | Each commit and replay insert reads the system clock under the one lock |
 | `key_bytes_max` | `Key::BYTES_MAX` | The binding stores each key as opaque bytes |
 | `signatures` | `CAPACITY`: 256 replay records of signatures, 32 of one agent key | Small, so that the conformance suite fills it with few syncs |
 | `record_bytes_max` | `RECORD_BYTES_MAX`, 1 MiB | It is above `record_bytes_min` of the default `Limits`, 131,377 bytes |
@@ -106,7 +107,8 @@ this map. The binding stores the records of each kind in the same way, the mark 
 7. It syncs the store log, applies the writes to the map, and gives `Commit::Accepted`.
 
 `Store::insert_replay` holds the same lock. It checks the floor of the current instance, the key, the capacity, and
-the system clock, in that order, then appends one frame with the record and syncs it.
+the system clock, in that order, then appends one frame with the record and syncs it. The binding reads its clock in
+the step, so it has no clock record, and `Store::raise_clock` does nothing.
 
 ### 5. Keep audit and outcome records for their retention
 

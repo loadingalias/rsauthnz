@@ -8,8 +8,9 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use super::{
-    Capacity, Commit, CrashInjection, CrashLoss, Declaration, Error, Expiry, ExpiryError, Insert, Inserted, Instance,
-    Isolation, Kind, Profile, Progress, Record, Restore, Store, audit_record, expire, intent_records, outcome_record,
+    CLOCK_LEASE, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Error, Expiry, ExpiryError, Insert,
+    Inserted, Instance, Isolation, Kind, Profile, Progress, Record, Restore, Store, audit_record, expire,
+    intent_records, outcome_record,
 };
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id, Principal};
@@ -41,6 +42,7 @@ fn declaration() -> Declaration {
         crash_injection: CrashInjection::Unsupported,
         restore: Restore::Unsupported,
         key_bytes_max: Key::BYTES_MAX,
+        clock: Clock::Step,
         signatures: Capacity {
             records_max: 2,
             share_max: 1,
@@ -183,6 +185,9 @@ struct Ended {
     records: BTreeMap<Key, Duration>,
     index: BTreeMap<Key, Duration>,
     calls: Vec<(Kind, Duration, usize)>,
+    clock: Clock,
+    /// Each raise of the clock record, with the number of candidate reads before it.
+    raises: Vec<(Duration, usize)>,
 }
 
 impl Ended {
@@ -196,6 +201,8 @@ impl Ended {
             index: records.clone(),
             records,
             calls: Vec::new(),
+            clock: Clock::Step,
+            raises: Vec::new(),
         }
     }
 
@@ -212,7 +219,10 @@ impl Store for Ended {
     type Error = !;
 
     fn declaration(&self) -> Declaration {
-        declaration()
+        Declaration {
+            clock: self.clock,
+            ..declaration()
+        }
     }
 
     async fn start(&mut self) -> Result<Instance, !> {
@@ -237,6 +247,11 @@ impl Store for Ended {
 
     async fn insert_replay(&mut self, _: &Insert) -> Result<Inserted, !> {
         Ok(Inserted::Floor)
+    }
+
+    async fn raise_clock(&mut self, latest: Duration) -> Result<(), !> {
+        self.raises.push((latest, self.calls.len()));
+        Ok(())
     }
 
     async fn range(&mut self, _: &Key, _: Option<&Key>, _: NonZeroUsize) -> Result<Vec<(Key, Record)>, !> {
@@ -301,6 +316,11 @@ fn expiry_runs_in_bounded_steps_that_keep_each_record_that_a_check_can_accept() 
             .all(|&(_, before, limit)| before == Duration::from_secs(999) && limit == 2)
     );
     assert_eq!(store.ends(), [(Kind::Session, late)]);
+    assert_eq!(
+        store.raises,
+        [],
+        "a binding with a clock in its step has no clock record"
+    );
 
     let unknown = Reading::new(Duration::from_secs(1_000), None, ReadingSource::SystemClock);
     let calls = store.calls.len();
@@ -309,6 +329,22 @@ fn expiry_runs_in_bounded_steps_that_keep_each_record_that_a_check_can_accept() 
         Err(ExpiryError::Time(TimeError::UnknownBound))
     );
     assert_eq!(store.calls.len(), calls);
+}
+
+/// A late replay insert refuses at a clock record at or after its deadline, so an expiry pass at a binding with a clock
+/// record raises the record past its own reading before it reads a candidate: no insert lands after the removal of its
+/// record, also when no driver raises the record.
+#[test]
+fn an_expiry_pass_raises_the_clock_record_before_it_removes() {
+    let mut store = Ended::new(&[(Kind::Signature, Duration::from_secs(900))]);
+    store.clock = Clock::Record;
+    let limit = NonZeroUsize::new(2).unwrap();
+    assert_eq!(
+        ready(expire(&mut store, reading(1_000), limit, Instance(1))),
+        Ok(Progress::Done)
+    );
+    assert_eq!(store.raises, [(Duration::from_secs(1_001) + CLOCK_LEASE, 0)]);
+    assert_eq!(store.ends(), []);
 }
 
 /// An index of candidates can lag the commits. A full page of candidates that commits extended removes nothing, and
@@ -361,6 +397,10 @@ impl Store for Records {
 
     async fn insert_replay(&mut self, _: &Insert) -> Result<Inserted, !> {
         Ok(Inserted::Floor)
+    }
+
+    async fn raise_clock(&mut self, _: Duration) -> Result<(), !> {
+        Ok(())
     }
 
     async fn range(&mut self, prefix: &Key, after: Option<&Key>, limit: NonZeroUsize) -> Result<Vec<(Key, Record)>, !> {

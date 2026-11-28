@@ -13,6 +13,10 @@ Its [shared recovery checks](../../models/replica-commit/README.md#shared-recove
 Its [repeated-key check](../../models/replica-commit/README.md#a-key-that-names-a-record-again) covers a key that names a record again after its end.
 The Rust driver keeps these rules for several servers on one store ([Run several servers on one store](servers.md)).
 
+The [store clock model](../../models/store-clock/README.md) checks the deadline of a commit and of a replay insert at a
+store that reads no clock in its write. While a driver raises the clock record in time, each late write refuses. When
+every driver stops, a request in flight can land late, and the store still accepts each signature once.
+
 The lost-reply model checks when recovery can tell a caller to start a fresh operation.
 It covers the race with a delayed first write, duplicate delivery, receipt expiry, and restore.
 A status read leaves the operation open. [Lost-reply model and results](../../models/outcome-resolution/README.md)
@@ -92,6 +96,7 @@ cargo xtask model account-recovery                               # five recovery
 cargo xtask model replica-commit                                 # application server restart and store restore
 cargo xtask model replica-commit/SharedTurns.cfg                 # owner turns, outcome lookup, and journal replay
 cargo xtask model outcome-resolution                             # recover one lost reply
+cargo xtask model store-clock                                    # deadlines at a store with no clock in its write
 cargo xtask model authority-restore/AuthorityCached.cfg          # a full TLC search
 cargo xtask model authority-restore/AuthorityInd.Step.apalache   # a complete inductive step
 ```

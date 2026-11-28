@@ -17,8 +17,8 @@ use crate::id::{AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limit, Limits};
 use crate::store::journal::{self, Anchor, Body, Mark, Role};
 use crate::store::{
-    self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Expiry, Instance, Isolation, JournalWrite, Kind,
-    Profile, Record, Restore, Sequence, audit_record, intent_records, outcome_of, outcome_record,
+    self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Expiry, Instance, Isolation, JournalWrite,
+    Kind, Profile, Record, Restore, Sequence, audit_record, intent_records, outcome_of, outcome_record,
 };
 use crate::time::{Reading, ReadingSource};
 use crate::transition::{
@@ -87,6 +87,7 @@ fn declaration(journal: bool) -> Declaration {
             Restore::Unsupported
         },
         key_bytes_max: Key::BYTES_MAX,
+        clock: Clock::Step,
         signatures: Capacity {
             records_max: 1,
             share_max: 1,
@@ -193,6 +194,7 @@ enum Event {
     Commit(OperationId, Instance),
     Candidates(Kind),
     Remove,
+    RaiseClock(Duration),
     Range,
     Append(Written, OperationId),
     Sync,
@@ -210,6 +212,7 @@ impl Event {
             Effect::Commit(proposal, instance) => Self::Commit(proposal.operation().id.clone(), *instance),
             Effect::Candidates(kind, ..) => Self::Candidates(*kind),
             Effect::Remove(..) => Self::Remove,
+            Effect::RaiseClock(latest) => Self::RaiseClock(*latest),
             Effect::Range(..) => Self::Range,
             Effect::Append(append, _) => {
                 // The stored form is `[form, sequence, link, operation, [tag, ...]]`.
@@ -299,6 +302,7 @@ impl Double {
                     .take(limit.get())
                     .collect(),
             ),
+            Effect::RaiseClock(_) => Output::Raised,
             Effect::Remove(keys, before, instance) => {
                 if instance.0 != self.instance {
                     return Output::Removed(Expiry::Superseded);
@@ -971,6 +975,45 @@ fn a_commit_bound_below_the_largest_commit_refuses_at_the_construction() {
         assert_matches!(driver(items, bytes - 1), Err(Error::CommitBytes(least)) if least == bytes);
         assert_matches!(driver(items, bytes), Ok(_));
     }
+}
+
+/// A binding with a clock record reads no clock in its commit, so the driver raises the record at its start and at each
+/// call of `raise_clock`, to the latest time of the reading plus the lease. A proposal with a deadline whose audit time
+/// can be at or after the latest raise refuses before the binding gets it: every driver may have stopped its raises. It
+/// is admitted after the next raise.
+#[test]
+fn a_driver_refuses_a_deadline_at_its_latest_raise_of_the_clock_record() {
+    let record = Declaration {
+        clock: Clock::Record,
+        ..declaration(true)
+    };
+    let mut harness = Harness::new(record, Double::new());
+    harness.driver.start(now());
+    harness.run(|_| None);
+    let lease = now().latest().unwrap() + store::CLOCK_LEASE;
+    assert!(harness.events.contains(&Event::RaiseClock(lease)));
+    let late = Reading::new(lease, Some(Duration::ZERO), ReadingSource::Caller);
+    let decided = || {
+        let mut proposal = request_at(late, "d-1", "d-1", &[], &[&key(Kind::Session, "d-1")]);
+        proposal.until(lease + Duration::from_secs(60));
+        proposal
+    };
+    assert_eq!(harness.driver.submit(decided(), Plan::default()), Err(Error::Clock));
+    harness.driver.raise_clock(late);
+    harness.run(|_| None);
+    assert!(harness.events.contains(&Event::RaiseClock(lease + store::CLOCK_LEASE)));
+    assert_matches!(harness.driver.submit(decided(), Plan::default()), Ok(_));
+}
+
+/// A binding that reads a clock in its step has no clock record, so a raise gives it no effect.
+#[test]
+fn a_raise_gives_no_effect_to_a_binding_with_a_clock_in_its_step() {
+    let mut harness = Harness::new(declaration(true), Double::new());
+    harness.driver.start(now());
+    harness.driver.raise_clock(now());
+    harness.run(|_| None);
+    assert_eq!(harness.driver.status(), Status::Serving);
+    assert!(!harness.events.iter().any(|event| matches!(event, Event::RaiseClock(_))));
 }
 
 /// The commit bounds of the binding hold the commits within the limits of the driver. A proposal with larger limits of its
