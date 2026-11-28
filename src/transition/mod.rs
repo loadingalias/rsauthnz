@@ -694,6 +694,24 @@ impl Proposal {
         });
     }
 
+    /// Adds a read of the decision past the limits of the proposal: the commit driver reads the dead-version record of
+    /// a new record of a key that can name a record again ([`Kind::Ended`]).
+    pub(crate) fn depend(&mut self, dependency: Dependency) {
+        self.dependencies.push(dependency);
+    }
+
+    /// Adds a write of the dead-version record `key` at `version` with no read of it, past the limits of the proposal.
+    /// The commit driver adds it to a commit that ends the record that `key` names. That commit reads the ended record
+    /// at its version, so two writes of one dead-version record never commit from one state.
+    pub(crate) fn mark(&mut self, key: Key, version: AuthorityVersion) {
+        self.changes.push(Change::Write {
+            key,
+            version,
+            end: None,
+            data: Box::default(),
+        });
+    }
+
     /// Adds the guard of an owner turn: the read of `key` at `held`, and its write at `next` with `data`. The commit
     /// driver adds one guard for each owner of an anchor change, past the limits of the proposal, so an application
     /// proposal at its limits stays valid.

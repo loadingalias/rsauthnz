@@ -48,9 +48,11 @@ instance fences the other servers: their next commit gives `Outcome::Unknown`, a
   version `previous` for the next version of a record, because a peer can have written that version from a later
   block. `Error::Exhausted` (recovery `Restart`) means that no reserved value is left: the driver reserves a block in
   the background, so retry the request.
-- **A record that a key names again.** A grant, an agent identity, or a removal mark can name a record again after
-  its end. A new record of such a key needs a version above the dead version that the journal holds for the key. A
-  lower version gives `Outcome::Conflict`, and the next allocation is above it.
+- **A record that a key names again.** A grant, an agent identity, or an anchor such as a passkey can name a record
+  again after its end. The commit that ends such a key also writes its dead version to a small record of the key
+  (`Kind::Ended`). A new record of the key reads that record, and its commit compares it, so it needs a version above
+  the dead version also when a peer ends the key in between. A lower version gives `Outcome::Conflict`, and the next
+  allocation is above it.
 - **The mark.** A move of the mark passes no entry of an operation that holds a turn. An end entry of a peer that
   holds the mark at two moves of the mark, at least `TURN_PATIENCE` apart, belongs to a server that stopped: that
   move closes the operation and voids its entry.
@@ -105,7 +107,8 @@ For an application:
 | A start that joins | One instance read, the reads of the floor and the mark record, and one read of each anchor with no end that the journal created after the mark. Then a move of the mark | The entries after the mark, then one read, one append, and one sync for two blocks of the counter |
 | A commit with no journal entry, such as a sign-in | One commit, as with one driver | None |
 | A commit with an end entry, such as a revocation or a renewal | One commit, as with one driver | The appends and one sync, as with one driver. After a conflict: a read of the new entries, a sync when the read gives none, and a read of the turn or the outcome record before the next append |
-| A new record of a key that can repeat | One commit | One read of the new entries |
+| A new record of a key that can repeat | One read of its dead-version record, and one commit that compares it | None |
+| An end of a grant, an agent identity, or an anchor | One more write, of the dead-version record, in the same commit | As with one driver |
 | An anchor change | The reservation of the turns, the commit, and one commit that releases the turns and the journal intent | One read of the new entries, then the entries as with one driver |
 | A counter block | None, or one write of the mark record for a binding with no journal | One read, one append, and one sync for each 1,024 values of a driver, in the background |
 | A lookup | One read of the outcome record, and one range read of the intents of the operation after a receipt | One read of the new entries after a receipt |

@@ -126,6 +126,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `AccountState` | The newest recovery revision or enrollment revision of an account | `None` |
 | `AgentEnrollment` | A pending enrollment request of an agent, which its owner approves in a browser ([Enroll an agent](agent-enrollment.md)) | `Pays::Nothing` |
 | `Signature` | The replay record of one accepted HTTP signature of an agent: the share of the agent key in its audience, then the digest of the nonce ([Sign the requests of an agent](http-signatures.md#the-replay-store)) | `None` |
+| `Ended` | The dead version of a key that can name a record again: a grant, an agent identity, or an anchor. The commit that ends the key writes it, and the commit that creates the key again compares it. Its key is `store::ended_key(&key)`, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
 | `Turn` | The turn of one owner of anchors, an account or an authority: the anchor change that holds it, its attempt, and its phase. The driver writes it, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
@@ -255,7 +256,7 @@ If a pass returns `ExpiryError::Superseded`, stop the job. Earlier pages can hav
 One pass of `store::expire(binding, now, limit, instance)` makes one `Store::expire` call for each kind that can end
 (`kind.ends()`). No call goes to the provider links, agent identities, the replay floor, the
 intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
-registrations, the account states, or the owner turns, because their records have no end. Each call removes
+registrations, the account states, the owner turns, or the dead-version records, because their records have no end. Each call removes
 at most `limit` records whose end is before the earliest time of `now`, so a record that a check can still accept
 stays. The pass gives `Progress::More` while a kind can have more ended records. A reading with no known bound
 gives `ExpiryError::Time` and removes nothing. The host chooses when to run each pass, and its cost class is

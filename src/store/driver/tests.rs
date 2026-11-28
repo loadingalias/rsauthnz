@@ -790,66 +790,97 @@ fn recovery_closes_a_missing_operation_and_the_original_never_commits() {
     );
 }
 
-/// A key that can name a record again needs a version above each dead version of its journal facts: a lower version
-/// conflicts, and the next allocation of the driver is above the dead version.
+/// The proposal `name` that creates the grant `g-1` at the counter value `value`.
+fn grant(name: &str, value: u64) -> Proposal {
+    let key = key(Kind::Grant, "g-1");
+    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_be_bytes()).unwrap();
+    let mut proposal = proposal(name, &[], &[]);
+    proposal.read(Dependency::Absent(key.clone())).unwrap();
+    proposal
+        .change(Change::Write {
+            key,
+            version,
+            end: None,
+            data: Box::new(*b"record"),
+        })
+        .unwrap();
+    proposal
+}
+
+/// The end of the grant `g-1` at the counter value `value`.
+fn revocation(name: &str, value: u64) -> Proposal {
+    let key = key(Kind::Grant, "g-1");
+    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_be_bytes()).unwrap();
+    let mut proposal = proposal(name, &[], &[]);
+    proposal.read(Dependency::Version(key.clone(), version)).unwrap();
+    proposal.change(Change::End(key)).unwrap();
+    proposal
+}
+
+/// A key that can name a record again needs a version above its dead version, which the end of a peer writes. A
+/// lower version conflicts, and the next allocation of the driver is above the dead version.
 #[test]
 fn a_new_record_of_a_repeated_key_takes_a_version_above_its_dead_version() {
     let mut harness = Harness::serving(true);
-    let grant = key(Kind::Grant, "g-1");
     let mut second = peer(2);
     second.start(now());
     drive(&mut second, &mut harness.double);
-    // A peer wrote the grant at a value of its later block, and ended it.
+    // A peer writes the grant at a value of its later block, and ends it.
     let dead = second.allocate().unwrap();
-    let fact = journal::Fact {
-        key: grant.clone(),
-        version: AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &dead.to_be_bytes()).unwrap(),
-    };
-    let end = journal::End {
-        facts: vec![fact],
-        consumption: None,
-    };
-    let head = harness
-        .double
-        .journal
-        .last()
-        .map_or(Mark::EMPTY, |entry| Mark::of(entry.sequence, &entry.data));
-    let append = head.next(&op("r-1"), &Body::End(end), Limits::default()).unwrap();
-    harness.double.journal.push(append.entry().clone());
-    harness.double.synced = harness.double.journal.len();
+    for proposal in [grant("p-1", dead), revocation("p-2", dead)] {
+        let ticket = second.submit(proposal, Plan::default()).unwrap();
+        drive(&mut second, &mut harness.double);
+        assert_matches!(second.take(ticket), Some(Answer::Outcome(Outcome::Accepted(_))));
+    }
 
-    let issue = |name: &str, value: u64| {
-        let mut proposal = proposal(name, &[], &[]);
-        proposal.read(Dependency::Absent(grant.clone())).unwrap();
-        let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_be_bytes()).unwrap();
-        proposal
-            .change(Change::Write {
-                key: grant.clone(),
-                version,
-                end: None,
-                data: Box::new(*b"record"),
-            })
-            .unwrap();
-        proposal
-    };
     let low = harness.driver.allocate().unwrap();
     assert!(low < dead);
-    let ticket = harness.submit(issue("g-1", low), Plan::default());
+    let ticket = harness.submit(grant("g-1", low), Plan::default());
     harness.run(|_| None);
     assert_matches!(
         harness.answers.remove(&ticket),
         Some(Answer::Outcome(Outcome::Conflict))
     );
-    assert!(!harness.holds(&grant));
+    assert!(!harness.holds(&key(Kind::Grant, "g-1")));
 
     let high = harness.driver.allocate().unwrap();
     assert!(high > dead);
-    let ticket = harness.submit(issue("g-2", high), Plan::default());
+    let ticket = harness.submit(grant("g-2", high), Plan::default());
     harness.run(|_| None);
     assert_matches!(
         harness.answers.remove(&ticket),
         Some(Answer::Outcome(Outcome::Accepted(_)))
     );
+}
+
+/// The race of the model `RepeatedKey`: a create checks the dead version, and a peer creates and ends the key before
+/// that create commits. The commit compares the dead-version record, so it conflicts, and no record of the key stays
+/// below a dead version that journal replay ends.
+#[test]
+fn an_end_of_a_peer_between_the_check_and_the_commit_of_a_create_makes_the_create_conflict() {
+    let mut harness = Harness::serving(true);
+    let mut second = peer(2);
+    second.start(now());
+    drive(&mut second, &mut harness.double);
+    let low = harness.driver.allocate().unwrap();
+    let ticket = harness.submit(grant("g-1", low), Plan::default());
+    harness.run_until(
+        |event| matches!(event, Event::Commit(operation, _) if *operation == op("g-1")),
+        |_| None,
+    );
+
+    let dead = second.allocate().unwrap();
+    for proposal in [grant("p-1", dead), revocation("p-2", dead)] {
+        let peer = second.submit(proposal, Plan::default()).unwrap();
+        drive(&mut second, &mut harness.double);
+        assert_matches!(second.take(peer), Some(Answer::Outcome(Outcome::Accepted(_))));
+    }
+    harness.run(|_| None);
+    assert_matches!(
+        harness.answers.remove(&ticket),
+        Some(Answer::Outcome(Outcome::Conflict))
+    );
+    assert!(!harness.holds(&key(Kind::Grant, "g-1")));
 }
 
 /// After a crash between a commit and its creation entry, the next start writes the creation entry before it serves.

@@ -164,6 +164,10 @@ pub enum Kind {
     /// The turn of one owner of anchors, an account or an authority: the anchor change that holds it, and the phase of
     /// that change. The commit driver writes it, so the anchor changes of one owner run one at a time across servers.
     Turn = 29,
+    /// The dead version of a key that can name a record again, such as the grant of one agent or a passkey
+    /// ([`ended_key`]). The commit that ends the key writes it, and the commit that creates the key again compares
+    /// it, so no new record of the key is at or below a dead version that journal replay ends.
+    Ended = 30,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -178,7 +182,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -208,6 +212,7 @@ impl Kind {
         Self::AgentEnrollment,
         Self::Signature,
         Self::Turn,
+        Self::Ended,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -240,17 +245,29 @@ impl Kind {
             | Self::Removal
             | Self::AccountState
             | Self::Signature
-            | Self::Turn => None,
+            | Self::Turn
+            | Self::Ended => None,
         }
     }
 
     /// Whether a key of this kind can name a record again after a commit ended it, such as the grant of one agent by
     /// one owner. Journal replay ends each version of a key at or below its dead version, so the commit driver checks a
-    /// new record of such a kind against the facts of the journal. The keys of the other kinds hold fresh random bytes
-    /// or a fresh counter value, or their records are anchors, whose commits read the journal under the owner turn.
+    /// new record of such a kind, and of each anchor, against the dead-version record of its key ([`Kind::Ended`]).
+    /// The keys of the other kinds hold fresh random bytes or a fresh counter value.
     #[must_use]
     pub const fn repeats(&self) -> bool {
-        matches!(self, Self::Grant | Self::Agent | Self::Removal)
+        matches!(self, Self::Grant | Self::Agent)
+    }
+
+    /// Whether the end of a record of this kind writes the dead-version record of its key ([`Kind::Ended`]): a kind
+    /// that [`Kind::repeats`], or a kind of an anchor.
+    #[must_use]
+    pub const fn marks(&self) -> bool {
+        self.repeats()
+            || matches!(
+                self,
+                Self::Credential | Self::ProviderLink | Self::Recovery | Self::Administrator | Self::AccountState
+            )
     }
 
     /// Whether a record of this kind can have an end, so that expiry can remove it. An expiry pass makes no call for
@@ -270,6 +287,7 @@ impl Kind {
                 | Self::Workload
                 | Self::AccountState
                 | Self::Turn
+                | Self::Ended
         )
     }
 
@@ -833,6 +851,17 @@ pub enum ExpiryError<E> {
     Superseded,
     /// The binding failed.
     Store(E),
+}
+
+/// The key of the dead-version record of `key` ([`Kind::Ended`]): the kind and the SHA-256 digest of `key`. The digest
+/// keeps the key short, because the key that it names can have [`Key::BYTES_MAX`] bytes.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn ended_key(key: &Key) -> Key {
+    Kind::Ended
+        .key(&crypto::sha256(key.as_bytes()))
+        .expect("a key of 33 bytes is valid")
 }
 
 /// The key of the policy record of `owner`, which holds the current policy version of the owner: [`Kind::Policy`] with

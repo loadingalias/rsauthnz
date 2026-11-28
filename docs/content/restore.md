@@ -250,9 +250,10 @@ no floor entry. A commit goes through these effects:
 
 1. For an anchor change: one commit that writes the held turn of each owner (`Kind::Turn`). A turn of a peer gives
    its help, or `Outcome::Conflict` while the peer can still commit.
-2. For an anchor change, or a new record of a key that can repeat: a read of the new journal entries. Then the
-   last-anchor check, with no effect. A refusal gives `Outcome::Refused(Error::LastAnchor)`. A new record below a
-   dead version of its key gives `Outcome::Conflict`.
+2. For an anchor change: a read of the new journal entries, then the last-anchor check, with no effect. A refusal
+   gives `Outcome::Refused(Error::LastAnchor)`. For a new record of a key that can name a record again, such as a
+   grant or a passkey: a read of its dead-version record (`Kind::Ended`). A version at or below it gives
+   `Outcome::Conflict`, and the commit compares the record. The commit that ends such a key writes the record.
 3. The end entry and one sync.
 4. The conditional commit checks the instance. It also reads and advances each owner turn of the change. For a proposal with a deadline, it also checks the binding's clock in the write.
    A reading that can reach the deadline gives `Commit::Expired`. The driver makes any required void durable before reporting the refusal.

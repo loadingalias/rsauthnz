@@ -13,7 +13,7 @@ use super::{
     Scanning, Settled, Status, Writing, release, written,
 };
 use crate::store::journal::{self, Body, History, Reads};
-use crate::store::{Commit, Expiry, Instance, Kind};
+use crate::store::{Commit, Expiry, Instance, Kind, ended_key};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
 
 /// The blocks of the counter that a start reserves: one in use and one spare.
@@ -415,8 +415,8 @@ impl Start {
         Fetching::new(keys, operations)
     }
 
-    /// End each record at or below its fact. Restore each anchor from its creation entry.
-    /// A second run reads each affected key and applies the changes that remain.
+    /// End each record at or below its fact. Raise the dead-version record of each key whose end writes one. Restore
+    /// each anchor from its creation entry. A second run reads each affected key and applies the changes that remain.
     fn apply(&self, core: &mut Core) -> Result<VecDeque<Proposal>, Error> {
         let activation = self.activation.as_ref().ok_or(Error::Record)?;
         let records = &self.reads.records;
@@ -454,6 +454,20 @@ impl Start {
             anchors.push((read, write));
         }
         let mut proposals = VecDeque::new();
+        // The snapshot can predate the dead-version record of an end that the journal keeps. Each fact is the highest
+        // dead version of its key after the mark, so it is at or above the record of the snapshot.
+        let marked: Vec<&journal::Fact> = activation
+            .facts
+            .iter()
+            .filter(|fact| Kind::of(&fact.key).is_some_and(|kind| kind.marks()))
+            .collect();
+        for chunk in marked.chunks(core.limits.dependencies.max(1)) {
+            let mut proposal = record::proposal(core.operation(), record::RESTORE, core.now, core.limits);
+            for fact in chunk {
+                proposal.mark(ended_key(&fact.key), fact.version.clone());
+            }
+            proposals.push_back(proposal);
+        }
         for changes in [facts, anchors] {
             for chunk in changes.chunks(core.limits.dependencies.max(1)) {
                 let mut proposal = record::proposal(core.operation(), record::RESTORE, core.now, core.limits);

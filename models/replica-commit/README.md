@@ -29,7 +29,7 @@ The shared recovery checks below cover the writes that establish that crash boun
 The [commit driver](../../src/store/driver/mod.rs) implements these rules for several drivers on one store.
 A join reads the installed generation and writes none. Only an activation takes a fresh generation.
 The driver keeps the closed-step rule of the journal itself: an end entry reads its owner turn again before each append after a conflict.
-The model covers the replacement of a counter value. The driver also checks a new record of a key that can repeat against the dead version of its journal facts. No profile checks that rule yet.
+`RepeatedKey` checks a key that can name a record again after its end, with versions from the blocks of several servers ([below](#a-key-that-names-a-record-again)).
 
 ## Removing different sign-in methods
 
@@ -123,6 +123,29 @@ Progress for reserved turns and recovery assumes that crashes stop and a healthy
 Callers decide whether to submit or look up an operation. Delayed packets can remain in transit forever.
 These finite searches use no state constraint. The authority induction has its own domains and its recorded [proof limit](../authority-restore/README.md#limits).
 
+## A key that names a record again
+
+Some keys name a record again after its end: the grant of one agent by one owner, an agent identity, or a passkey with the same credential identifier.
+Journal replay ends each version of a key at or below its dead version, in any order of the entries.
+So a live record must stay above each dead version of its key (`Kept`). With one driver, one counter gave that order. Blocks of several drivers do not.
+
+| Action | Atomic event |
+| --- | --- |
+| `Reserve` | The journal gives one server the next block. `CounterBlocks` checks this comparison |
+| `Check` | A create reads the absence of the record, takes its least unused value, and reads a dead version |
+| `Commit` | One write compares the absence, the value against the dead version that the check read, and in the design the dead-version record at that version. A refusal discards each value at or below it |
+| `Replace` | A replacement takes a value above the current version. The journal records the death of the replaced version |
+| `End` | The end records the death of the current version. In the same commit, the design writes the dead-version record |
+
+The design reads the dead version from the primary store and compares it in the commit.
+`Journal_bad` reads it from the journal at the check and compares nothing at the commit.
+Its trace: two servers check a create, the first one commits at version 3 and the key ends, then the second commits at version 1.
+A replay would end the record of the second server. `Unchecked_bad` reads nothing.
+
+On 2026-11-28 TLC 1.8.0 at `bc1b506bdcad` with JRE 21.0.13.1+2 checked the six profiles on macOS 27.2 arm64.
+The base search with two servers, two values per block, and three blocks exhausted 969 distinct states. With three servers and four blocks it exhausted 53,696.
+Both faulty designs violated `Kept`. The two witnesses reached a create after an end and a refusal of a value at or below the dead version.
+
 ## Checks
 
 Run `cargo xtask model replica-commit`.
@@ -138,6 +161,9 @@ Run `cargo xtask model replica-commit`.
 | `OwnerTurn` base and `Raised` | The account keeps a sign-in method in the primary and after journal replay. A refusal stays true. Each reserved operation reaches a decision. |
 | `Last_reach`, `Takeover_reach` | One request refuses to remove the last method. A retired write arrives during a peer's turn. The peer commits its removal. |
 | `Local_bad`, `Late_bad`, `Hold_bad` | A process-local turn can end every method. A stale write can contradict a refusal. Holding a finished turn can prevent a decision. |
+| `RepeatedKey` base and `Servers3` | No live record of a key is at or below a dead version of the key. |
+| `Recreate_reach`, `Refusal_reach` | A create after an end commits. A value at or below the dead version refuses. |
+| `RepeatedKey.Journal_bad`, `Unchecked_bad` | A check of the journal before the commit, and no check, each violate `Kept`. |
 
 On 2026-11-27 the first 17 profiles passed on macOS 27.2.1 arm64 with TLC 1.8.0 at `bc1b506bdcad` and JRE 21.0.13.1+2.
 The replica searches exhausted 2,380 and 340,237 distinct states. The owner-turn searches exhausted 105 and 843.

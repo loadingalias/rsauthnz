@@ -13,7 +13,7 @@ use super::{
 };
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Anchor, Body, Entries, Mark};
-use crate::store::{Commit, Kind, Sequence, intent_records, outcome_of};
+use crate::store::{Commit, Kind, Sequence, ended_key, intent_records, outcome_of};
 use crate::transition::{self, Change, Dependency, Effect as Call, Intent, Key, Operation, Outcome, Proposal};
 
 /// A submitted commit.
@@ -34,8 +34,11 @@ pub(super) struct Submitted {
     owned: bool,
     /// The end entry can be in the journal.
     ending: bool,
-    /// The commit creates a record of a kind whose keys repeat, so its check reads a fresh journal.
-    fresh: bool,
+    /// Each new record, with its version, of a key that can name a record again: a kind that repeats, or an anchor.
+    /// Its check compares the dead-version record of the key.
+    created: Vec<(Key, AuthorityVersion)>,
+    /// The reads of the dead-version records of `created`.
+    dead: Gathering,
     /// The earliest time of the audit reading, which the patience of a held turn of a peer compares.
     time: Duration,
     rounds: u32,
@@ -60,6 +63,8 @@ enum CommitPhase {
     Help(Box<Helping>),
     /// The journal entries of the peers, before the check.
     Refresh(Refreshing),
+    /// The dead-version records of the new records that `created` names.
+    Dead,
     /// The last-anchor check and the check of the repeated keys.
     Check,
     /// The end entry, then a sync.
@@ -136,14 +141,37 @@ impl Submitted {
         if let Some(turn) = &turn {
             turn.guard(&mut proposal);
         }
-        let fresh = core.journal
-            && proposal.changes().iter().any(|change| match change {
-                Change::Write { key, .. } => {
-                    Kind::of(key).is_some_and(|kind| kind.repeats())
-                        && proposal.dependencies().contains(&Dependency::Absent(key.clone()))
+        // Only journal replay ends a version at or below a dead version, so a binding with no journal needs no record of
+        // a dead version.
+        let mut created = Vec::new();
+        if core.journal {
+            let read = |key: &Key| {
+                proposal.dependencies().iter().find_map(|dependency| match dependency {
+                    Dependency::Version(read, version) if read == key => Some(version.clone()),
+                    _ => None,
+                })
+            };
+            let mut ended = Vec::new();
+            for change in proposal.changes() {
+                match change {
+                    Change::End(key) if Kind::of(key).is_some_and(|kind| kind.marks()) => {
+                        ended.extend(read(key).map(|version| (ended_key(key), version)));
+                    }
+                    Change::Write { key, version, .. }
+                        if proposal.dependencies().contains(&Dependency::Absent(key.clone()))
+                            && (Kind::of(key).is_some_and(|kind| kind.repeats())
+                                || plan.anchors.iter().any(|(anchor, _)| anchor == key)) =>
+                    {
+                        created.push((key.clone(), version.clone()));
+                    }
+                    Change::End(_) | Change::Write { .. } => {}
                 }
-                Change::End(_) => false,
-            });
+            }
+            for (key, version) in ended {
+                proposal.mark(key, version);
+            }
+        }
+        let dead = Gathering::new(created.iter().map(|(key, _)| ended_key(key)));
         Ok(Self {
             operation: proposal.operation().clone(),
             proposal: Some(proposal),
@@ -154,7 +182,8 @@ impl Submitted {
             reserving: false,
             owned: false,
             ending: false,
-            fresh,
+            created,
+            dead,
             time: earliest(audit),
             rounds: 0,
             end: None,
@@ -181,6 +210,7 @@ impl Submitted {
             CommitPhase::Contend(gathering) => gathering.effect(),
             CommitPhase::Help(helping) => helping.effect(core),
             CommitPhase::Refresh(refreshing) => refreshing.effect(core),
+            CommitPhase::Dead => self.dead.effect(),
             CommitPhase::Entries(writing) | CommitPhase::Creation(writing) | CommitPhase::Void(writing) => {
                 writing.effect(core)
             }
@@ -199,6 +229,7 @@ impl Submitted {
             CommitPhase::Contend(gathering) => gathering.give(output),
             CommitPhase::Help(helping) => helping.give(core, output),
             CommitPhase::Refresh(refreshing) => refreshing.give(core, output),
+            CommitPhase::Dead => self.dead.give(output),
             CommitPhase::Entries(writing) | CommitPhase::Creation(writing) | CommitPhase::Void(writing) => {
                 writing.give(core, output)
             }
@@ -266,7 +297,8 @@ impl Submitted {
                         return Ok(Some(Some(Answer::Outcome(Outcome::Conflict))));
                     }
                 }
-                CommitPhase::Refresh(_) => CommitPhase::Check,
+                CommitPhase::Refresh(_) => self.deadening(),
+                CommitPhase::Dead => CommitPhase::Check,
                 CommitPhase::Check => self.check(core)?,
                 CommitPhase::Entries(writing) => {
                     if writing.fenced {
@@ -351,12 +383,21 @@ impl Submitted {
         self.reserve(core)
     }
 
-    /// The check, after the journal entries of the peers when the check reads the journal.
+    /// The check, after the journal entries of the peers for an anchor change, and after the dead-version records of
+    /// the new records of keys that can name a record again.
     fn checking(&self, core: &Core) -> CommitPhase {
-        if core.journal && (self.owned || self.fresh) {
+        if core.journal && self.owned {
             CommitPhase::Refresh(Refreshing::default())
         } else {
+            self.deadening()
+        }
+    }
+
+    fn deadening(&self) -> CommitPhase {
+        if self.created.is_empty() {
             CommitPhase::Check
+        } else {
+            CommitPhase::Dead
         }
     }
 
@@ -369,28 +410,42 @@ impl Submitted {
             self.answer = Some(Outcome::Refused(transition::Error::LastAnchor));
             return self.releasing(core);
         }
-        if self.fresh {
-            let proposal = self.proposal.as_ref().ok_or(Error::Binding)?;
-            let mut obsolete = None;
-            for change in proposal.changes() {
-                if let Change::Write { key, version, .. } = change
-                    && Kind::of(key).is_some_and(|kind| kind.repeats())
-                    && proposal.dependencies().contains(&Dependency::Absent(key.clone()))
-                    && state.ends(key, version)?
-                {
-                    let dead = state
-                        .facts()
-                        .find(|fact| fact.key == *key)
-                        .and_then(|fact| value(&fact.version));
-                    obsolete = Some(dead.unwrap_or(0).max(obsolete.unwrap_or(0)));
+        // A new record of a key that can name a record again needs a version above its dead version. The commit compares
+        // the dead-version record at the version that this check read, so an end of the key between the check and the
+        // commit makes the commit conflict. A fact of the history covers a key that a commit with no such record ended.
+        let mut obsolete = None;
+        let mut reads = Vec::new();
+        for (key, version) in &self.created {
+            let marker = ended_key(key);
+            let record = self.dead.get(&marker);
+            let mut dead = record.map(|record| record.version.clone());
+            if state.ends(key, version)?
+                && let Some(fact) = state.facts().find(|fact| fact.key == *key)
+                && dead
+                    .as_ref()
+                    .is_none_or(|dead| fact.version.compare(dead) == Ok(core::cmp::Ordering::Greater))
+            {
+                dead = Some(fact.version);
+            }
+            match dead.as_ref() {
+                Some(dead) if version.compare(dead) != Ok(core::cmp::Ordering::Greater) => {
+                    obsolete = Some(value(dead).unwrap_or(0).max(obsolete.unwrap_or(0)));
                 }
+                _ => reads.push(match record {
+                    Some(record) => Dependency::Version(marker, record.version.clone()),
+                    None => Dependency::Absent(marker),
+                }),
             }
-            if let Some(dead) = obsolete {
-                // A peer gave the key a later version before its end: a new allocation goes above it.
-                core.counter.skip(dead);
-                self.answer = Some(Outcome::Conflict);
-                return self.releasing(core);
-            }
+        }
+        if let Some(dead) = obsolete {
+            // A peer gave the key a later version before its end: a new allocation goes above it.
+            core.counter.skip(dead);
+            self.answer = Some(Outcome::Conflict);
+            return self.releasing(core);
+        }
+        let proposal = self.proposal.as_mut().ok_or(Error::Binding)?;
+        for read in reads {
+            proposal.depend(read);
         }
         match &self.entries.end {
             Some(end) if core.journal => {
