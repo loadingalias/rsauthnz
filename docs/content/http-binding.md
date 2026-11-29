@@ -159,7 +159,7 @@ such cookie. Both encode with the base64url kernels of rscodec that have data-in
 identifier is a bearer value. A value that is not the base64url text of 64 bytes refuses with `Refusal::Cookie`.
 After a refusal, clear the cookie with `clear_cookie` and treat the request as signed out: the browser cannot change
 an `HttpOnly` cookie. `set_session` refuses with `Error::Dit` when the build cannot encode with data-independent
-timing, as on Windows aarch64 without `-C target-feature=+dit`.
+timing, as on an AArch64 target where rscodec cannot detect DIT.
 
 No browser run of rsauthnz checks a `__Host-` cookie on `http://localhost` yet. A browser that does not treat
 `http://localhost` as a secure origin does not keep the cookie.

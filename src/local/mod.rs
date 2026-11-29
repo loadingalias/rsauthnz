@@ -1493,8 +1493,8 @@ pub enum Status {
 pub enum Error {
     /// The text is not `rsauthnz-bootstrap-1-` and 64 lowercase hexadecimal digits. Refuse it.
     Form,
-    /// This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on Windows
-    /// aarch64 without `-C target-feature=+dit`. Build with `-C target-feature=+dit`.
+    /// This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on an AArch64
+    /// target where rscodec cannot detect DIT. Build with `-C target-feature=+dit` for a CPU with DIT.
     Dit,
     /// The host grant is not the grant of the authority: another owner or origin. Open the authority with its grant.
     Grant,

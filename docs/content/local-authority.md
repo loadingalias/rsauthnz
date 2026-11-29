@@ -262,7 +262,7 @@ administrator is one range read of its prefix, and it gives at most `ADMINISTRAT
 | `Error` | Cause | Recovery |
 | --- | --- | --- |
 | `Form` | The text is not `rsauthnz-bootstrap-1-` and 64 lowercase hexadecimal digits | Refuse it |
-| `Dit` | This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on Windows aarch64 without `-C target-feature=+dit` | Build with `-C target-feature=+dit` |
+| `Dit` | This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on an AArch64 target where rscodec cannot detect DIT | Build with `-C target-feature=+dit` |
 | `Grant` | The host grant has another owner or origin than the authority or its bindings | Open the authority with its grant |
 | `Issuer` | The custody key is not the issuer key of the authority or of its bindings | Open the authority with its issuer key |
 | `Unknown` | No valid record of the value: it is consumed or ended, or it is a value of another authority or issuer key | Ask the owner to issue a new value |

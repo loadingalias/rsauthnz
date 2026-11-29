@@ -154,7 +154,7 @@ that read the store return `passkey::Failure`.
 | --- | --- | --- |
 | `RecoveryKey` | The relying party has no recovery key | `Refuse` |
 | `Code` | The text is not a code, or the account has no code with the value: a recovery or a new code ended it, or it is the code of another account | `Refuse`: the user types the code again |
-| `Dit` | This build on this CPU cannot handle a code with data-independent timing, as on Windows aarch64 without `-C target-feature=+dit` | `Refuse` |
+| `Dit` | This build on this CPU cannot handle a code with data-independent timing, as on an AArch64 target where rscodec cannot detect DIT | `Refuse` |
 | `Challenge` | The challenge of the response is not a recovery challenge of the key, or it ended | `Restart`: check the code again |
 | `Credential` | The account of the verification has no passkey under the user handle of `recovery_code` | `Refuse` |
 | `Full` | `Passkeys::Keep` for an account that has `CREDENTIALS_MAX` (32) passkeys | `Refuse` |

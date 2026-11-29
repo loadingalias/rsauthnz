@@ -95,7 +95,7 @@ dependencies = [
 [[package]]
 name = "rscodec"
 version = "0.1.0"
-source = "git+https://github.com/loadingalias/rscodec?branch=main#4d652b312a1d792f006763a1edcec084e3f58377"
+source = "git+https://github.com/loadingalias/rscodec?branch=main#61acf05fe5ec8ab6a5855c38cd69b4c6099d71b1"
 
 [[package]]
 name = "rscrypto"

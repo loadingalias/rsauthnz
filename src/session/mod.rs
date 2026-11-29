@@ -149,7 +149,7 @@ impl Sessions {
     ///
     /// [`Error::Policy`] if the idle time is zero or longer than the lifetime, or the grace time is not shorter than
     /// the idle time. [`Error::Dit`] if this build on this CPU cannot encode an identifier with data-independent
-    /// timing, as on Windows aarch64 without `-C target-feature=+dit`.
+    /// timing, as on an AArch64 target where rscodec cannot detect DIT.
     pub fn new(
         authority: Id<Authority>,
         audience: Id<Audience>,
@@ -984,7 +984,7 @@ pub enum Error {
     /// time.
     Policy,
     /// This build on this CPU cannot encode or decode an identifier with data-independent timing. Build with
-    /// `-C target-feature=+dit` on Windows aarch64.
+    /// `-C target-feature=+dit` for a CPU with DIT, on an AArch64 target where rscodec cannot detect it.
     Dit,
     /// The cookie value is not the base64url text of an identifier.
     Identifier,

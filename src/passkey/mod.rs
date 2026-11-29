@@ -191,6 +191,13 @@ const ACTIVATION_CHALLENGE_BYTES: usize = 104;
 /// the digest in the key of the record of its recovery code, the version of the record, and the tag.
 const RECOVERY_CHALLENGE_BYTES: usize = 112;
 
+/// The longest challenge of a ceremony, which bounds the challenge of a `clientDataJSON`. A longer one refuses.
+const CHALLENGE_BYTES_MAX: usize = RECOVERY_CHALLENGE_BYTES;
+const _: () = assert!(
+    CHALLENGE_BYTES_MAX >= ACTIVATION_CHALLENGE_BYTES && CHALLENGE_BYTES_MAX >= SIGN_IN_CHALLENGE_BYTES,
+    "the recovery challenge is the longest"
+);
+
 /// The most bytes of a credential ID. WebAuthn Level 3 asks a relying party to refuse a longer one.
 pub const CREDENTIAL_ID_BYTES_MAX: usize = 1023;
 
@@ -1066,7 +1073,7 @@ impl Response {
     /// ([`RelyingParty::activate`]), or of a recovery ([`RelyingParty::recover`]). [`Error::Dit`] if this build on this
     /// CPU cannot decode the challenge with data-independent timing.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
-        let fields = Fields::read(json)?;
+        let mut fields = Fields::read(json)?;
         let id = fields.credential()?;
         let client_data = ClientData::parse(&fields.client_data()?, "webauthn.create")?;
         [32, ACTIVATION_CHALLENGE_BYTES, RECOVERY_CHALLENGE_BYTES]
@@ -1116,7 +1123,7 @@ impl Assertion {
     /// the form, such as a `clientDataJSON` that is not JSON of the type `webauthn.get`. [`Error::Dit`] if this build on
     /// this CPU cannot decode the challenge with data-independent timing.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
-        let fields = Fields::read(json)?;
+        let mut fields = Fields::read(json)?;
         let id = fields.credential()?;
         let client_data_json = fields.client_data()?;
         Ok(Self {
@@ -1158,7 +1165,8 @@ struct Fields<'a> {
     id: Option<Str<'a>>,
     raw_id: Option<Str<'a>>,
     kind: Option<Str<'a>>,
-    client_data: Option<Str<'a>>,
+    /// The decoded bytes of `clientDataJSON`.
+    client_data: Option<Box<[u8]>>,
     attestation: Option<Str<'a>>,
     authenticator_data: Option<Str<'a>>,
     signature: Option<Str<'a>>,
@@ -1168,55 +1176,63 @@ struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
-    /// Reads the members of the response `json` of either ceremony.
+    /// Reads the members of the response `json` of either ceremony. `clientDataJSON` holds the challenge, a bearer
+    /// value, so the read takes the classifiers of rscodec that keep data-independent timing, and decodes
+    /// `clientDataJSON` with the secret kernels. The other members are public.
     fn read(json: &'a [u8]) -> Result<Self, Error> {
         let mut scratch = [Slot::EMPTY; SLOTS];
-        json::read(json, &RESPONSE, Rfc8259, &mut scratch, |reader| {
-            let mut fields = Self::default();
-            let mut members = reader.value().members()?;
-            while let Some((name, value)) = members.next()? {
-                if name == "id" {
-                    fields.id = Some(value.str()?);
-                } else if name == "rawId" {
-                    fields.raw_id = Some(value.str()?);
-                } else if name == "type" {
-                    fields.kind = Some(value.str()?);
-                } else if name == "response" {
-                    let mut members = value.members()?;
-                    while let Some((name, mut value)) = members.next()? {
-                        if name == "clientDataJSON" {
-                            fields.client_data = Some(value.str()?);
-                        } else if name == "attestationObject" {
-                            fields.attestation = Some(value.str()?);
-                        } else if name == "authenticatorData" {
-                            fields.authenticator_data = Some(value.str()?);
-                        } else if name == "signature" {
-                            fields.signature = Some(value.str()?);
-                        } else if name == "userHandle" && value.kind()? != json::Kind::Null {
-                            fields.user_handle = Some(value.str()?);
-                        } else if name == "transports" {
-                            let mut items = value.elements()?;
-                            while let Some(item) = items.next()? {
-                                fields.transports |= transport(item.str()?);
+        rscodec::with_dit(|dit| {
+            json::read_secret(dit, json, &RESPONSE, Rfc8259, &mut scratch, |reader| {
+                let mut fields = Self::default();
+                let mut members = reader.value().members()?;
+                while let Some((name, value)) = members.next()? {
+                    if name == "id" {
+                        fields.id = Some(value.str()?);
+                    } else if name == "rawId" {
+                        fields.raw_id = Some(value.str()?);
+                    } else if name == "type" {
+                        fields.kind = Some(value.str()?);
+                    } else if name == "response" {
+                        let mut members = value.members()?;
+                        while let Some((name, mut value)) = members.next()? {
+                            if name == "clientDataJSON" {
+                                let mut bytes = vec![0; CLIENT_DATA.input_bytes_max as usize];
+                                let length = value.base64url_secret(dit, &mut bytes)?.len();
+                                bytes.truncate(length);
+                                fields.client_data = Some(bytes.into());
+                            } else if name == "attestationObject" {
+                                fields.attestation = Some(value.str()?);
+                            } else if name == "authenticatorData" {
+                                fields.authenticator_data = Some(value.str()?);
+                            } else if name == "signature" {
+                                fields.signature = Some(value.str()?);
+                            } else if name == "userHandle" && value.kind()? != json::Kind::Null {
+                                fields.user_handle = Some(value.str()?);
+                            } else if name == "transports" {
+                                let mut items = value.elements()?;
+                                while let Some(item) = items.next()? {
+                                    fields.transports |= transport(item.str()?);
+                                }
                             }
                         }
-                    }
-                } else if name == "clientExtensionResults" {
-                    let mut members = value.members()?;
-                    while let Some((name, value)) = members.next()? {
-                        if name == "credProps" {
-                            let mut members = value.members()?;
-                            while let Some((name, value)) = members.next()? {
-                                if name == "rk" {
-                                    fields.discoverable = Some(value.bool()?);
+                    } else if name == "clientExtensionResults" {
+                        let mut members = value.members()?;
+                        while let Some((name, value)) = members.next()? {
+                            if name == "credProps" {
+                                let mut members = value.members()?;
+                                while let Some((name, value)) = members.next()? {
+                                    if name == "rk" {
+                                        fields.discoverable = Some(value.bool()?);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            Ok(fields)
+                Ok(fields)
+            })
         })
+        .map_err(|_| Error::Dit)?
         .map_err(|_| Error::Malformed)
     }
 
@@ -1231,9 +1247,9 @@ impl<'a> Fields<'a> {
         Ok(id.into())
     }
 
-    /// The bytes of `clientDataJSON`. They hold the challenge, so they decode with the secret class.
-    fn client_data(&self) -> Result<Box<[u8]>, Error> {
-        Ok(base64url_secret(self.client_data.ok_or(Error::Malformed)?)?.into())
+    /// The decoded bytes of `clientDataJSON`.
+    fn client_data(&mut self) -> Result<Box<[u8]>, Error> {
+        self.client_data.take().ok_or(Error::Malformed)
     }
 }
 
@@ -1247,18 +1263,20 @@ struct ClientData {
 }
 
 impl ClientData {
-    /// Reads the `clientDataJSON` text `json` of the type `kind`.
+    /// Reads the `clientDataJSON` text `json` of the type `kind`. The text holds the challenge, a bearer value, so the
+    /// read takes the classifiers of rscodec that keep data-independent timing, and the secret decode of the challenge.
     fn parse(json: &[u8], kind: &str) -> Result<Self, Error> {
         let mut scratch = [Slot::EMPTY; SLOTS];
-        let (found, challenge, origin, cross_origin) =
-            json::read(json, &CLIENT_DATA, Rfc8259, &mut scratch, |reader| {
-                let (mut found, mut challenge, mut origin, mut cross_origin) = (None, None, None, false);
+        let mut challenge = [0; CHALLENGE_BYTES_MAX];
+        let (found, length, origin, cross_origin) = rscodec::with_dit(|dit| {
+            json::read_secret(dit, json, &CLIENT_DATA, Rfc8259, &mut scratch, |reader| {
+                let (mut found, mut length, mut origin, mut cross_origin) = (None, None, None, false);
                 let mut members = reader.value().members()?;
                 while let Some((name, value)) = members.next()? {
                     if name == "type" {
                         found = Some(value.str()?);
                     } else if name == "challenge" {
-                        challenge = Some(value.str()?);
+                        length = Some(value.base64url_secret(dit, &mut challenge)?.len());
                     } else if name == "origin" {
                         origin = Some(value.str()?);
                     } else if name == "crossOrigin" {
@@ -1268,16 +1286,18 @@ impl ClientData {
                         cross_origin = true;
                     }
                 }
-                Ok((found, challenge, origin, cross_origin))
+                Ok((found, length, origin, cross_origin))
             })
-            .map_err(|_| Error::Malformed)?;
-        let (Some(found), Some(challenge), Some(origin)) = (found, challenge, origin) else {
+        })
+        .map_err(|_| Error::Dit)?
+        .map_err(|_| Error::Malformed)?;
+        let (Some(found), Some(length), Some(origin)) = (found, length, origin) else {
             return Err(Error::Malformed);
         };
         (found == kind).ok_or(Error::Malformed)?;
         let mut text = vec![0; origin.len()];
         Ok(Self {
-            challenge: base64url_secret(challenge)?.into(),
+            challenge: challenge.get(..length).ok_or(Error::Malformed)?.into(),
             origin: origin.decode(&mut text).map_err(|_| Error::Malformed)?.into(),
             cross_origin,
         })
@@ -1817,23 +1837,6 @@ fn transport(name: Str<'_>) -> u8 {
 
 /// The bytes of the base64url text `text`, with no padding.
 fn base64url(text: Str<'_>) -> Result<Vec<u8>, Error> {
-    base64url_by(text, |text, out| {
-        Url.decode(text, out).map(drop).map_err(|_| Error::Malformed)
-    })
-}
-
-/// The bytes of the base64url text `text`, decoded with the secret class. A registration challenge is a bearer value,
-/// so each challenge and each `clientDataJSON` that holds one decode with it.
-fn base64url_secret(text: Str<'_>) -> Result<Vec<u8>, Error> {
-    base64url_by(text, |text, out| {
-        rscodec::with_dit(|dit| Url.decode_secret(dit, text, out).map(drop))
-            .map_err(|_| Error::Dit)?
-            .map_err(|_| Error::Malformed)
-    })
-}
-
-/// The bytes of the base64url text `text`, which `decode` writes into a slice of their length.
-fn base64url_by(text: Str<'_>, decode: impl FnOnce(&[u8], &mut [u8]) -> Result<(), Error>) -> Result<Vec<u8>, Error> {
     let mut unescaped = Vec::new();
     let text = match text.borrowed() {
         Some(text) => text.as_bytes(),
@@ -1843,7 +1846,7 @@ fn base64url_by(text: Str<'_>, decode: impl FnOnce(&[u8], &mut [u8]) -> Result<(
         }
     };
     let mut out = vec![0; Url.decoded_len(text).map_err(|_| Error::Malformed)?];
-    decode(text, &mut out)?;
+    Url.decode(text, &mut out).map_err(|_| Error::Malformed)?;
     Ok(out)
 }
 
@@ -1977,7 +1980,7 @@ pub enum Error {
     /// ended it, or it is the code of another account.
     Code,
     /// This build on this CPU cannot encode or decode a recovery code or a challenge with data-independent timing, as on
-    /// Windows aarch64 without `-C target-feature=+dit`. Build with `-C target-feature=+dit`.
+    /// an AArch64 target where rscodec cannot detect DIT. Build with `-C target-feature=+dit` for a CPU with DIT.
     Dit,
 }
 

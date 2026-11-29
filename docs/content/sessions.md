@@ -54,9 +54,10 @@ session too.
 ## Before you start
 
 - Mount the HTTP binding, and register a passkey for the account ([Register a passkey and sign in](passkeys.md)).
-- Build one `Sessions` at startup: `Sessions::new(authority, audience, policy, limits)`. On Windows aarch64, it
-  refuses with `Error::Dit` unless the build sets `-C target-feature=+dit`. There, rscodec cannot detect at run time
-  that the CPU has data-independent timing.
+- Build one `Sessions` at startup: `Sessions::new(authority, audience, policy, limits)`. On an AArch64 target where
+  rscodec cannot detect data-independent timing (DIT), it refuses with `Error::Dit` unless the build sets
+  `-C target-feature=+dit` for a CPU with DIT. rscodec detects DIT with `std` on Linux, Android, Apple systems, and
+  Windows.
 - Give each check a time reading with a known bound. A reading with no bound refuses with
   `Error::Time(TimeError::UnknownBound)`.
 
@@ -206,7 +207,7 @@ gives `Refuse`, `Verify` for `Fresh`, or the recovery of the proposal for `Trans
 | `Error` | Cause | Response |
 | --- | --- | --- |
 | `Policy` | The times of the policy are not valid | Correct the configuration |
-| `Dit` | This build on this CPU cannot encode or decode with data-independent timing | Build with `-C target-feature=+dit` on Windows aarch64 |
+| `Dit` | This build on this CPU cannot encode or decode with data-independent timing | Build with `-C target-feature=+dit` for a CPU with DIT, on an AArch64 target where rscodec cannot detect it |
 | `Identifier` | The cookie value is not the base64url text of 64 bytes | Clear the cookie, and treat the request as signed out |
 | `Unknown` | No session of this audience has the identifier, also after a revocation or a sign-in that replaced the family | Clear the cookie, and treat the request as signed out |
 | `Ended` | Account recovery, idle expiry, or lifetime expiry. `confirm` also detects revocation and replacement at sign-in | Clear the cookie, and treat the request as signed out |
