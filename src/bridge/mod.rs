@@ -186,12 +186,6 @@ impl Bridge {
         })
     }
 
-    /// The issuer URI.
-    #[must_use]
-    pub fn issuer(&self) -> &str {
-        &self.issuer
-    }
-
     /// The configured resource with the URI `uri`, or `None`.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).

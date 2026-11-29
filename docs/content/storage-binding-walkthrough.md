@@ -144,8 +144,9 @@ drops each write after the durable lengths, so a write whose sync failed does no
 
 ### 10. Run the commit driver
 
-The binding needs no code for this step. The measurement program `examples/journal_cost.rs` of the example has the
-`execute` function and the loop of the guide.
+The binding needs no code for this step: `Driver::run` and `Driver::commit` of the core drive each binding that
+implements `Store` and `Journal`. The measurement program `examples/journal_cost.rs` of the example keeps its own loop
+around `store::driver::execute`, because it counts each journal append.
 
 ### 11. Implement the test controls
 
