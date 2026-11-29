@@ -4,7 +4,7 @@
 7515](https://www.rfc-editor.org/rfc/rfc7515)), and it checks the claims of a JWT ([RFC
 7519](https://www.rfc-editor.org/rfc/rfc7519)) and of a JWT access token ([RFC
 9068](https://www.rfc-editor.org/rfc/rfc9068)). Use it for the tokens of an external issuer, such as an identity
-provider, and for the JWT access tokens of the bearer bridge. The credentials of rsauthnz use COSE
+provider, and for the JWT access tokens of the [bearer bridge](bearer-bridge.md). The credentials of rsauthnz use COSE
 ([Verify COSE and CWT artifacts](verification.md)).
 
 ## The model

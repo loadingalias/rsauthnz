@@ -284,7 +284,7 @@ impl Grants {
             ..
         } = request;
         let identity = self.identity(store, agent).await?;
-        let public = PublicKey::MlDsa65Ed25519(&identity.key);
+        let public = PublicKey::MlDsa65Ed25519(identity.key().ok_or(Error::Holder)?);
         let holder = CoseKey {
             kid: None,
             alg: None,

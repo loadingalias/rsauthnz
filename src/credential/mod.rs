@@ -295,11 +295,53 @@ pub fn record_key(serial: Serial) -> Key {
 
 /// The issuance record of an artifact: the record that the transition that issues it writes.
 #[derive(Clone, PartialEq, Eq)]
-struct Issuance {
+pub(crate) struct Issuance {
     key: Key,
     version: AuthorityVersion,
     end: Duration,
     data: Box<[u8]>,
+}
+
+impl Issuance {
+    /// The issuance record of the artifact of `claims` that ends at `expires`, in whole seconds, in any format: the
+    /// record of [`Draft::record`], also for a JWT access token of the bearer bridge ([`crate::bridge`]).
+    pub(crate) fn new(claims: &Claims, expires: u64) -> Self {
+        let data = cbor::encode(
+            &Value::Array(vec![
+                Value::Text(RECORD_FORM),
+                claims.issuer.to_cbor(),
+                claims.subject.to_cbor(),
+                claims.audience.to_cbor(),
+                claims.purpose.to_cbor(),
+                Value::Unsigned(expires),
+            ]),
+            Limits::FORM,
+        )
+        .expect("the form has no map and no simple value");
+        Self {
+            key: record_key(claims.serial),
+            version: AuthorityVersion::new(claims.issuer.clone(), &claims.serial.0.to_be_bytes())
+                .expect("an 8-byte coordinate is valid"),
+            end: Duration::from_secs(expires),
+            data: data.into_boxed_slice(),
+        }
+    }
+
+    /// Adds to `proposal` the absence of the record of the serial and its write ([`Draft::record`]).
+    pub(crate) fn record(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
+        proposal.read(Dependency::Absent(self.key.clone()))?;
+        proposal.change(Change::Write {
+            key: self.key.clone(),
+            version: self.version.clone(),
+            end: Some(self.end),
+            data: self.data.clone(),
+        })
+    }
+
+    /// The prepared artifact `artifact` of this issuance, which only the receipt of its accepted commit gives.
+    pub(crate) fn prepared(self, artifact: Vec<u8>) -> Prepared {
+        Prepared::new(artifact, self.key, self.version)
+    }
 }
 
 /// The fields of an issuance record that a check reads: the issuer, the subject, the audience, the purpose, and the
@@ -405,28 +447,9 @@ impl Draft {
             )?;
         }
         let payload = payload(claims, issued, expires, not_before, confirmation.as_ref());
-        let serial = claims.serial.0.to_be_bytes();
-        let data = cbor::encode(
-            &Value::Array(vec![
-                Value::Text(RECORD_FORM),
-                claims.issuer.to_cbor(),
-                claims.subject.to_cbor(),
-                claims.audience.to_cbor(),
-                claims.purpose.to_cbor(),
-                Value::Unsigned(expires),
-            ]),
-            Limits::FORM,
-        )
-        .expect("the form has no map and no simple value");
-        let issuance = Issuance {
-            key: record_key(claims.serial),
-            version: AuthorityVersion::new(claims.issuer.clone(), &serial).expect("an 8-byte coordinate is valid"),
-            end: Duration::from_secs(expires),
-            data: data.into_boxed_slice(),
-        };
         Ok(Self {
             unsigned: Unsigned::new(key, payload, Some(key.kid()))?,
-            issuance,
+            issuance: Issuance::new(claims, expires),
         })
     }
 
@@ -443,19 +466,7 @@ impl Draft {
     ///
     /// The errors of [`Proposal::read`] and [`Proposal::change`].
     pub fn record(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
-        let Issuance {
-            key,
-            version,
-            end,
-            data,
-        } = self.issuance.clone();
-        proposal.read(Dependency::Absent(key.clone()))?;
-        proposal.change(Change::Write {
-            key,
-            version,
-            end: Some(end),
-            data,
-        })
+        self.issuance.record(proposal)
     }
 
     /// The bytes that custody signs: the `Sig_structure` of RFC 9052 section 4.4, with an empty external AAD. Custody
@@ -482,7 +493,7 @@ impl Draft {
     /// costs more than `budget` has.
     pub fn finish(self, signature: &[u8], budget: &mut SignatureBudget) -> Result<Prepared, Error> {
         let artifact = self.unsigned.sign(signature, budget)?;
-        Ok(Prepared::new(artifact, self.issuance.key, self.issuance.version))
+        Ok(self.issuance.prepared(artifact))
     }
 
     /// The bytes that custody signs, before the signature, for a record that keeps the artifact without its signature.
@@ -946,33 +957,61 @@ impl<'a> Verified<'a, '_> {
         prove: impl FnOnce(&TrustedKey) -> Result<(), E>,
     ) -> Result<Evidence, E> {
         let key = self.confirmation.as_ref().ok_or(Error::NoConfirmation)?;
-        cose::validity(self.claims.not_before, self.claims.expires, now).map_err(Error::from)?;
-        // The validity check proved a known bound. An artifact of the previous issuer key ends with that key.
-        if self
-            .until
-            .is_some_and(|until| now.latest().is_ok_and(|now| now >= until))
-        {
-            return Err(Error::from(cose::Error::KeyId).into());
-        }
+        self.valid(now)?;
         prove(key)?;
+        Ok(self.evidence(now, Some(key)))
+    }
+
+    /// The evidence of a bearer token at the physical time `now`: a credential with no `cnf` key, which its request
+    /// presents with no proof, such as an access token of the bearer bridge ([`crate::bridge`]). The evidence records
+    /// [`Method::Bearer`], the [`Authentication`] of the issuer key, and the credential with no confirmation key. Only
+    /// the check of a client agent accepts it ([`crate::authz::check_agent`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bearer`] if the credential has a `cnf` key, so its request must prove the key. The validity errors of
+    /// [`Self::possession`].
+    pub(crate) fn bearer(&self, now: Reading) -> Result<Evidence, Error> {
+        self.confirmation.is_none().ok_or(Error::Bearer)?;
+        self.valid(now)?;
+        Ok(self.evidence(now, None))
+    }
+
+    /// Checks that the credential is valid at each time that `now` permits, and before the end of the previous issuer
+    /// key that verified it.
+    fn valid(&self, now: Reading) -> Result<(), Error> {
+        cose::validity(self.claims.not_before, self.claims.expires, now)?;
+        // The validity check proved a known bound. An artifact of the previous issuer key ends with that key.
+        let ended = self
+            .until
+            .is_some_and(|until| now.latest().is_ok_and(|now| now >= until));
+        (!ended).ok_or(Error::from(cose::Error::KeyId))
+    }
+
+    /// The evidence of the credential at `now`, which the `cnf` key `key` proved, or no key for a bearer token.
+    fn evidence(&self, now: Reading, key: Option<&TrustedKey>) -> Evidence {
+        let (method, authentication) = match key {
+            Some(key) => (Method::KeyPossession, key.algorithm().report().authentication),
+            None => (Method::Bearer, self.report().authentication),
+        };
         let mut evidence = Evidence::new(
             self.claims.subject.principal(),
-            Method::KeyPossession,
+            method,
             now,
             false,
             false,
             None,
-            Some(key.algorithm().report().authentication),
+            Some(authentication),
         );
         evidence.artifact = Some(Artifact {
             claims: self.claims.clone(),
-            confirmation: *key.kid(),
+            confirmation: key.map(|key| *key.kid()),
             digest: crypto::sha256(self.artifact),
             end: self
                 .until
                 .map_or(self.claims.expires, |until| until.min(self.claims.expires)),
         });
-        Ok(evidence)
+        evidence
     }
 }
 
@@ -1135,6 +1174,8 @@ pub enum Error {
     Validity,
     /// The artifact has no `cnf` key, so it cannot prove possession.
     NoConfirmation,
+    /// The artifact has a `cnf` key, so a request with no proof of its possession refuses.
+    Bearer,
     /// The proof does not bind the credential, the audience of the profile, and the challenge, or it has another
     /// claim.
     Proof,
@@ -1155,6 +1196,7 @@ impl fmt::Display for Error {
             Self::Purpose => f.write_str("the purpose of the credential is not the purpose of the profile"),
             Self::Validity => f.write_str("the validity interval of the credential is empty"),
             Self::NoConfirmation => f.write_str("the credential has no proof-of-possession key"),
+            Self::Bearer => f.write_str("the credential has a proof-of-possession key, and the request proves none"),
             Self::Proof => f.write_str("the proof does not bind the credential, the audience, and the challenge"),
             Self::Form => f.write_str("the artifact is not in the exact form of the credential format"),
         }

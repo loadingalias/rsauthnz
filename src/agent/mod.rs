@@ -107,6 +107,7 @@ pub(crate) const SLOTS: usize = 1 + 8;
 /// The first item of each CBOR form of this module. The number changes with the form.
 const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.2";
 const AGENT_FORM: &str = "rsauthnz.agent.2";
+const CLIENT_FORM: &str = "rsauthnz.agent.client.1";
 const ROTATION_FORM: &str = "rsauthnz.agent.rotation.1";
 
 /// The actions of the audit records.
@@ -580,6 +581,16 @@ pub enum Status {
     Approved(Proposal, Plan),
 }
 
+/// What an agent holds to prove its requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// An enrolled agent: its composite ML-DSA-65 + Ed25519 public key. Each request proves the possession of it.
+    Key(Box<[u8; KEY_BYTES]>),
+    /// A client agent of the bearer bridge ([`crate::bridge`]): the client identifier of the OAuth client that its owner
+    /// approved. It holds no key, so it presents bearer tokens, and it has no rotation.
+    Client(Box<str>),
+}
+
 /// A current agent identity ([`Agents::identity`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -587,8 +598,8 @@ pub struct Identity {
     pub agent: Id<Agent>,
     /// The human owner: the account of the approval.
     pub owner: Id<Human>,
-    /// The public key of the agent: a composite ML-DSA-65 + Ed25519 key.
-    pub key: Box<[u8; KEY_BYTES]>,
+    /// What the agent holds to prove its requests: its key, or the OAuth client of a client agent.
+    pub holder: Holder,
     /// The name that the agent gave at its request.
     pub name: String,
     /// The verified workload of the request of a hosted agent, or `None`.
@@ -603,6 +614,15 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// The public key of an enrolled agent, or `None` for a client agent of the bearer bridge.
+    #[must_use]
+    pub fn key(&self) -> Option<&[u8; KEY_BYTES]> {
+        match &self.holder {
+            Holder::Key(key) => Some(key),
+            Holder::Client(_) => None,
+        }
+    }
+
     /// The JSON body of the answer to the finish or to a rotation of the agent: `{"agent","owner","generation"}`, the
     /// text form of each identifier and the generation of the key.
     ///
@@ -623,17 +643,27 @@ impl Identity {
         out
     }
 
-    /// The record form: `["rsauthnz.agent.2", owner, key, name, created, workload]`, with `created` in whole seconds
-    /// and `workload` its issuer and its subject, or null.
-    fn form(&self) -> Box<[u8]> {
-        encode(&[
-            Value::Text(AGENT_FORM),
-            self.owner.to_cbor(),
-            Value::Bytes(&*self.key),
-            Value::Text(&self.name),
-            Value::Unsigned(self.created.as_secs()),
-            workload_form(self.workload.as_ref()),
-        ])
+    /// The record form of an enrolled agent: `["rsauthnz.agent.2", owner, key, name, created, workload]`, with
+    /// `created` in whole seconds and `workload` its issuer and its subject, or null. The record form of a client agent:
+    /// `["rsauthnz.agent.client.1", owner, client, name, created]`.
+    pub(crate) fn form(&self) -> Box<[u8]> {
+        match &self.holder {
+            Holder::Key(key) => encode(&[
+                Value::Text(AGENT_FORM),
+                self.owner.to_cbor(),
+                Value::Bytes(&**key),
+                Value::Text(&self.name),
+                Value::Unsigned(self.created.as_secs()),
+                workload_form(self.workload.as_ref()),
+            ]),
+            Holder::Client(client) => encode(&[
+                Value::Text(CLIENT_FORM),
+                self.owner.to_cbor(),
+                Value::Text(client),
+                Value::Text(&self.name),
+                Value::Unsigned(self.created.as_secs()),
+            ]),
+        }
         .into_boxed_slice()
     }
 
@@ -644,23 +674,36 @@ impl Identity {
         let Value::Array(items) = &value else {
             return None;
         };
-        let [
-            Value::Text(AGENT_FORM),
-            owner,
-            Value::Bytes(key),
-            Value::Text(name),
-            Value::Unsigned(created),
-            workload,
-        ] = items.as_slice()
-        else {
-            return None;
+        let (owner, holder, name, created, workload) = match items.as_slice() {
+            [
+                Value::Text(AGENT_FORM),
+                owner,
+                Value::Bytes(key),
+                Value::Text(name),
+                Value::Unsigned(created),
+                workload,
+            ] => (
+                owner,
+                Holder::Key(Box::new((*key).try_into().ok()?)),
+                name,
+                created,
+                workload_parse(workload)?,
+            ),
+            [
+                Value::Text(CLIENT_FORM),
+                owner,
+                Value::Text(client),
+                Value::Text(name),
+                Value::Unsigned(created),
+            ] => (owner, Holder::Client((*client).into()), name, created, None),
+            _ => return None,
         };
         Some(Self {
             agent: agent.clone(),
             owner: Id::from_cbor(owner).ok()?,
-            key: Box::new((*key).try_into().ok()?),
+            holder,
             name: (*name).into(),
-            workload: workload_parse(workload)?,
+            workload,
             created: Duration::from_secs(*created),
             generation: u64::from_be_bytes(*record.version.coordinate().first_chunk::<8>()?),
             version: record.version.clone(),
@@ -832,12 +875,7 @@ impl Agents {
             .ok_or(Error::Time(TimeError::Overflow))?;
         let code = UserCode::random(random);
         let device = DeviceCode::from_bytes(draw(random));
-        let mut value = [0; 22];
-        let value = Url
-            .encode(&draw::<16>(random), &mut value)
-            .expect("16 bytes have 22 base64url characters");
-        let value = core::str::from_utf8(value).expect("base64url is ASCII");
-        let agent = Id::new(self.authority.namespace(), value).expect("base64url text is a valid value");
+        let agent = self.new_agent(random);
         let request = self.request_key(&code);
         let pending = Pending {
             check: *code.check(),
@@ -1035,7 +1073,7 @@ impl Agents {
         let enrolled = Identity {
             agent: pending.agent.clone(),
             owner: owner.clone(),
-            key: pending.key.clone(),
+            holder: Holder::Key(pending.key.clone()),
             name: pending.name.clone(),
             workload: pending.workload.clone(),
             created: Duration::from_secs(now.estimate().as_secs()),
@@ -1081,10 +1119,11 @@ impl Agents {
         let key = self.agent_key(&rotation.agent);
         let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
         let mut identity = Identity::parse(&rotation.agent, &record, self.limits).ok_or(Error::Record)?;
-        (identity.key != rotation.key).ok_or(Error::Rotated)?;
-        let statement = Rotation::statement(&rotation.agent, &identity.key, &rotation.key, identity.generation);
+        let current = identity.key().ok_or(Error::Client)?;
+        (*current != *rotation.key).ok_or(Error::Rotated)?;
+        let statement = Rotation::statement(&rotation.agent, current, &rotation.key, identity.generation);
         for (public, signature) in [
-            (&*identity.key, &rotation.old_signature),
+            (current, &rotation.old_signature),
             (&*rotation.key, &rotation.new_signature),
         ] {
             let verifier = crypto::Verifier::ml_dsa_65_ed25519(public).ok_or(Error::Signature)?;
@@ -1100,7 +1139,7 @@ impl Agents {
             .read(Dependency::Version(key.clone(), record.version.clone()))
             .map_err(Error::Transition)?;
         identity.version = self.next(&record.version, &crypto::sha256(&*rotation.key))?;
-        identity.key = rotation.key.clone();
+        identity.holder = Holder::Key(rotation.key.clone());
         proposal
             .change(Change::Write {
                 key: key.clone(),
@@ -1163,6 +1202,32 @@ impl Agents {
     /// The key of the identity record of `agent`, which a grant check reads.
     pub(crate) fn identity_key(&self, agent: &Id<Agent>) -> Key {
         self.agent_key(agent)
+    }
+
+    /// A new client agent of the bearer bridge for the OAuth client `client` with the name `name`, owned by `owner`,
+    /// with a new random agent identifier, and the key of its identity record. The caller writes the record with
+    /// [`Identity::form`] after it reads the key as absent.
+    pub(crate) fn client(
+        &self,
+        owner: &Id<Human>,
+        client: &str,
+        name: &str,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> (Identity, Key) {
+        let agent = self.new_agent(random);
+        let key = self.agent_key(&agent);
+        let identity = Identity {
+            agent,
+            owner: owner.clone(),
+            holder: Holder::Client(client.into()),
+            name: name.into(),
+            workload: None,
+            created: Duration::from_secs(now.estimate().as_secs()),
+            generation: 1,
+            version: self.version(1, &crypto::sha256(client.as_bytes())),
+        };
+        (identity, key)
     }
 
     /// The current identity of `agent`: its owner, its key, and the generation of its key. Each check of a request of
@@ -1261,6 +1326,16 @@ impl Agents {
         Kind::AgentEnrollment.key(&digest).expect("a key of 33 bytes is valid")
     }
 
+    /// A new agent identifier of the authority: the base64url text of 16 random bytes from `random`.
+    fn new_agent(&self, random: &mut ChaCha20Rng) -> Id<Agent> {
+        let mut value = [0; 22];
+        let value = Url
+            .encode(&draw::<16>(random), &mut value)
+            .expect("16 bytes have 22 base64url characters");
+        let value = core::str::from_utf8(value).expect("base64url is ASCII");
+        Id::new(self.authority.namespace(), value).expect("base64url text is a valid value")
+    }
+
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.agent.2", authority, agent]`.
     fn agent_key(&self, agent: &Id<Agent>) -> Key {
@@ -1354,6 +1429,8 @@ pub enum Error {
     Rotated,
     /// A signature of a rotation does not verify with its key over the statement of the current generation.
     Signature,
+    /// The agent is a client agent of the bearer bridge: it holds no key, so it has no rotation.
+    Client,
     /// A record has no valid form. Restore the store from a snapshot.
     Record,
     /// The reading of the time has no bound, or a time overflows. Use a reading with a bound.
@@ -1386,6 +1463,7 @@ impl Recover for Error {
             | Self::NotEnrolled
             | Self::Rotated
             | Self::Signature
+            | Self::Client
             | Self::Record
             | Self::Time(_)
             | Self::Trust(_)
@@ -1411,6 +1489,7 @@ impl fmt::Display for Error {
             Self::NotEnrolled => f.write_str("the store holds no identity of the agent"),
             Self::Rotated => f.write_str("the new key is the current key of the agent"),
             Self::Signature => f.write_str("a signature of the rotation does not verify"),
+            Self::Client => f.write_str("a client agent of the bearer bridge holds no key"),
             Self::Record => f.write_str("a record of agent enrollment has no valid form"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),

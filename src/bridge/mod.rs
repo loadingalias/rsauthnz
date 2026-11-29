@@ -1,0 +1,558 @@
+//! The bearer bridge: a narrow OAuth 2.1 authorization server that issues short-lived access tokens from the grant of a
+//! human to a client agent, for a resource server that accepts only bearer tokens, such as an MCP server.
+//!
+//! An OAuth client, such as an MCP client, has no enrolled key. Each approval of a human makes one client agent: an
+//! agent identity with no key ([`Holder::Client`](crate::agent::Holder::Client)), owned by the human, with the grant of the approval. The steps:
+//!
+//! 1. The client sends the human to the authorization endpoint. [`Bridge::authorization`] checks the request: a
+//!    configured client and redirect URI, the response type `code`, an S256 code challenge (RFC 7636), one configured
+//!    resource (RFC 8707), and the actions that the client asks for in `scope` or in `authorization_details`
+//!    (RFC 9396). The consent page of the application shows them to the signed-in human.
+//! 2. The human chooses the resource actions and the deadline, and approves with a fresh user verification
+//!    ([`Bridge::approve`]). One commit writes the client agent, its grant, and a one-use authorization code. The
+//!    accepted commit gives the redirect to the client, with the code, the state, and the issuer (RFC 9207).
+//! 3. The client exchanges the code with its code verifier at the token endpoint ([`Bridge::exchange`]). The commit
+//!    marks the code as used and issues an access token for the resource, which ends at the earlier of
+//!    [`grant::LIFETIME_DEFAULT`] after its issue and the grant deadline. A second use of the code refuses, and its
+//!    commit revokes the client agent and its grant (OAuth 2.1, RFC 9700).
+//! 4. The resource server reads the token ([`bearer`]) and checks each request with [`check_agent`](crate::authz::check_agent). The check
+//!    reads the current grant, so the next request after a revocation refuses.
+//!
+//! A token for a verifier of this family has the native credential format. A token for a verifier outside the family
+//! is a JWT access token of RFC 9068, which names the owner as `sub`, the agent as `act.sub` (RFC 8693), the client
+//! as `client_id`, and the granted resource actions in `authorization_details`. That verifier has no store, so its
+//! residual revocation window is the lifetime of the token. The bridge issues no ID token and runs no federation.
+
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+use core::time::Duration;
+
+use rscodec::base64::Profile::Url;
+use rscodec::json;
+
+use crate::cose::TrustedKey;
+use crate::credential::{self, Release};
+use crate::evidence::Evidence;
+use crate::grant::{self, Grants, Permission};
+use crate::id::{Action, Audience, Id, Kind as IdKind, Purpose};
+use crate::limits::SignatureBudget;
+use crate::store::driver;
+use crate::time::{Reading, TimeError};
+use crate::transition::{self, Recover, Recovery};
+use crate::{cbor, jose};
+
+mod authorize;
+mod token;
+
+pub use authorize::{Approved, Authorization, Refusal, Requested};
+pub use token::{Awaiting, Exchange, Pending, Token};
+
+/// The lifetime of an authorization code: 60 seconds.
+pub const CODE_LIFETIME: Duration = Duration::from_secs(60);
+
+/// The most bytes of the query of an authorization request, and of the form body of a token request.
+pub const REQUEST_BYTES_MAX: usize = 8 * 1024;
+
+/// The most bytes of the `state` of an authorization request.
+pub const STATE_BYTES_MAX: usize = 512;
+
+/// The most bytes of a URI of the bridge: the issuer, a redirect URI, a resource, or the identifier of a client.
+pub const URI_BYTES_MAX: usize = 512;
+
+/// The most clients, resources, and scopes of one bridge, and the most redirect URIs of one client.
+pub const CONFIGURED_MAX: usize = 32;
+
+/// The type of the authorization details of the bridge (RFC 9396): the resource actions of a grant. An object
+/// `{"type":"resource_actions","identifier":"<resource>","actions":["<action>", ...]}` names one resource, with the
+/// text form `namespace:value` of each identifier.
+pub const DETAILS_TYPE: &str = "resource_actions";
+
+/// The most bytes of the base64url text of a native access token.
+const TOKEN_TEXT_BYTES_MAX: usize = 4 * credential::MAX_BYTES.div_ceil(3);
+
+/// The purpose of each native access token of the bridge: `rsauthnz:bridge`. [`check_agent`](crate::authz::check_agent) accepts it only
+/// for a client agent, with no proof of a key.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn purpose() -> Id<Purpose> {
+    Id::new("rsauthnz", "bridge").expect("the purpose is a valid identifier")
+}
+
+/// An OAuth client of the bridge that the application configures. A later profile adds client metadata documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Client {
+    /// The client identifier (`client_id`).
+    pub id: String,
+    /// The name that the consent page and the active-access page show, at most [`crate::agent::NAME_BYTES_MAX`] bytes.
+    pub name: String,
+    /// The redirect URIs of the client. A request names one of them exactly. Each is `https://`, or `http://` on a
+    /// loopback address for a native application (RFC 8252, section 7.3).
+    pub redirects: Vec<String>,
+}
+
+/// A protected resource of the bridge, such as an MCP server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resource {
+    /// The resource indicator (RFC 8707): an `https://` URI with no fragment. A request names it exactly.
+    pub uri: String,
+    /// The audience of the grants and of the tokens of the resource.
+    pub audience: Id<Audience>,
+    /// The format of its access tokens.
+    pub format: Format,
+}
+
+/// The format of the access tokens of a resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// The native credential format of this family (COSE and CWT), for a resource server that verifies with this
+    /// library ([`bearer`]).
+    Native,
+    /// A JWT access token of RFC 9068, for a resource server outside the family. Its verifier has no store, so its
+    /// residual revocation window is the lifetime of the token.
+    Jwt,
+}
+
+/// A scope value that a client can ask for, and the action that it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    /// The scope value, of 1 to 64 characters of RFC 6749, section 3.3.
+    pub name: String,
+    /// The action of the application.
+    pub action: Id<Action>,
+}
+
+/// The bearer bridge of one authority: the grants of its agents, its issuer URI, and its clients, resources, and
+/// scopes.
+#[derive(Clone, Debug)]
+pub struct Bridge {
+    grants: Grants,
+    issuer: Box<str>,
+    clients: Vec<Client>,
+    resources: Vec<Resource>,
+    scopes: Vec<Scope>,
+}
+
+impl Bridge {
+    /// The bridge of the authority of `grants`, with the issuer URI `issuer` (RFC 8414): an `https://` URI with no query
+    /// and no fragment.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Issuer`] for an issuer that is not of its form. [`Error::Config`] for no client or no resource, more
+    /// than [`CONFIGURED_MAX`] of a kind, a client, a resource, or a scope that is not of its form, or a client
+    /// identifier, a resource URI, or a scope value that is there twice.
+    pub fn new(
+        grants: Grants,
+        issuer: &str,
+        clients: Vec<Client>,
+        resources: Vec<Resource>,
+        scopes: Vec<Scope>,
+    ) -> Result<Self, Error> {
+        (https(issuer) && !issuer.contains('?')).ok_or(Error::Issuer)?;
+        let name = |name: &str| {
+            (1..=crate::agent::NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control)
+        };
+        let clients_valid = clients.iter().all(|client| {
+            printable(&client.id)
+                && name(&client.name)
+                && (1..=CONFIGURED_MAX).contains(&client.redirects.len())
+                && client.redirects.iter().all(|redirect| redirect_uri(redirect))
+        });
+        let resources_valid = resources.iter().all(|resource| https(&resource.uri));
+        let scopes_valid = scopes.iter().all(|scope| scope_token(&scope.name));
+        let counts = [clients.len(), resources.len(), scopes.len()];
+        let valid = clients_valid
+            && resources_valid
+            && scopes_valid
+            && !clients.is_empty()
+            && !resources.is_empty()
+            && counts.iter().all(|&count| count <= CONFIGURED_MAX)
+            && distinct(&clients, |client| &client.id)
+            && distinct(&resources, |resource| &resource.uri)
+            && distinct(&scopes, |scope| &scope.name);
+        valid.ok_or(Error::Config)?;
+        Ok(Self {
+            grants,
+            issuer: issuer.into(),
+            clients,
+            resources,
+            scopes,
+        })
+    }
+
+    /// The issuer URI.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// The configured resource with the URI `uri`, or `None`.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn resource(&self, uri: &str) -> Option<&Resource> {
+        self.resources.iter().find(|resource| resource.uri == uri)
+    }
+
+    /// The profile that verifies the native access tokens of `resource` with the issuer key `key`. Give it to
+    /// [`bearer`]. During a rotation of the issuer key, add the previous key with
+    /// [`credential::Profile::with_previous`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`credential::Profile::new`].
+    pub fn profile(&self, key: TrustedKey, resource: &Resource) -> Result<credential::Profile, credential::Error> {
+        credential::Profile::new(
+            key,
+            self.grants.authority.clone(),
+            resource.audience.clone(),
+            purpose(),
+            self.grants.limits,
+        )
+    }
+
+    /// The authorization server metadata of RFC 8414, with the addresses of the authorization endpoint `authorize` and
+    /// of the token endpoint `token`. Serve it at `/.well-known/oauth-authorization-server` of the issuer.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn server_metadata(&self, authorize: &str, token: &str) -> Vec<u8> {
+        let scopes: usize = self.scopes.iter().map(|scope| scope.name.len() + 3).sum();
+        let mut out = vec![0; 1024 + 6 * (self.issuer.len() + authorize.len() + token.len()) + scopes];
+        let len = json::write(&mut out, |place| {
+            place.object(|body| {
+                body.member("issuer").str(&self.issuer)?;
+                body.member("authorization_endpoint").str(authorize)?;
+                body.member("token_endpoint").str(token)?;
+                strings(body.member("response_types_supported"), &["code"])?;
+                strings(body.member("grant_types_supported"), &["authorization_code"])?;
+                strings(body.member("code_challenge_methods_supported"), &["S256"])?;
+                strings(body.member("token_endpoint_auth_methods_supported"), &["none"])?;
+                body.member("scopes_supported")
+                    .array(|items| self.scopes.iter().try_for_each(|scope| items.item().str(&scope.name)))?;
+                strings(body.member("authorization_details_types_supported"), &[DETAILS_TYPE])?;
+                body.member("authorization_response_iss_parameter_supported").bool(true)
+            })
+        })
+        .expect("the metadata fits its buffer");
+        out.truncate(len);
+        out
+    }
+
+    /// The protected resource metadata of RFC 9728 of `resource`. Serve it at the address that the challenge of the
+    /// resource names ([`challenge`]), such as `/.well-known/oauth-protected-resource` with the path of the resource.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn resource_metadata(&self, resource: &Resource) -> Vec<u8> {
+        let scopes: usize = self.scopes.iter().map(|scope| scope.name.len() + 3).sum();
+        let mut out = vec![0; 256 + 6 * (resource.uri.len() + self.issuer.len()) + scopes];
+        let len = json::write(&mut out, |place| {
+            place.object(|body| {
+                body.member("resource").str(&resource.uri)?;
+                strings(body.member("authorization_servers"), &[&self.issuer])?;
+                body.member("scopes_supported")
+                    .array(|items| self.scopes.iter().try_for_each(|scope| items.item().str(&scope.name)))?;
+                strings(body.member("bearer_methods_supported"), &["header"])
+            })
+        })
+        .expect("the metadata fits its buffer");
+        out.truncate(len);
+        out
+    }
+
+    /// The client with the identifier `id`, or `None`.
+    fn client(&self, id: &str) -> Option<&Client> {
+        self.clients.iter().find(|client| client.id == id)
+    }
+
+    /// The scope values of the actions of `permissions`, separated by spaces, in the order of the configuration.
+    fn scope_of(&self, permissions: &[Permission]) -> String {
+        let names: Vec<&str> = self
+            .scopes
+            .iter()
+            .filter(|scope| permissions.iter().any(|permission| permission.action == scope.action))
+            .map(|scope| scope.name.as_str())
+            .collect();
+        names.join(" ")
+    }
+}
+
+/// The value of the `WWW-Authenticate` field of a refusal of a resource server (RFC 9728, section 5.1): the `Bearer`
+/// scheme with the address `metadata` of the protected resource metadata, and the error `invalid_token` when the
+/// request had a token.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn challenge(metadata: &str, token: bool) -> String {
+    let mut value = String::from("Bearer resource_metadata=\"");
+    value.push_str(metadata);
+    value.push('"');
+    if token {
+        value.push_str(", error=\"invalid_token\"");
+    }
+    value
+}
+
+/// The evidence of the native access token `token`, the text after `Bearer ` of the `Authorization` field of a request,
+/// under the profile `profile` of its resource ([`Bridge::profile`]) at the physical time `now`. Give it to
+/// [`check_agent`](crate::authz::check_agent), which checks the client agent and its current grant. The check charges `budget`.
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify).
+///
+/// # Errors
+///
+/// [`Error::Token`] if `token` is not the base64url text of at most [`credential::MAX_BYTES`] bytes, and
+/// [`Error::Credential`] if the credential refuses: another issuer key, audience, or purpose, a time outside its
+/// validity, or a credential with a `cnf` key ([`credential::Error::Bearer`]).
+pub fn bearer(
+    token: &str,
+    profile: &credential::Profile,
+    now: Reading,
+    budget: &mut SignatureBudget,
+) -> Result<Evidence, Error> {
+    (token.len() <= TOKEN_TEXT_BYTES_MAX).ok_or(Error::Token)?;
+    let mut bytes = vec![0; Url.decoded_len(token.as_bytes()).map_err(|_| Error::Token)?];
+    Url.decode(token.as_bytes(), &mut bytes).map_err(|_| Error::Token)?;
+    let verified = profile.verify(&bytes, now, budget).map_err(Error::Credential)?;
+    verified.bearer(now).map_err(Error::Credential)
+}
+
+/// Writes the array of `items` at `place`.
+fn strings(place: json::Place<'_>, items: &[&str]) -> Result<(), json::Error> {
+    place.array(|array| items.iter().try_for_each(|item| array.item().str(item)))
+}
+
+/// Whether each item of `items` has a distinct key.
+fn distinct<T>(items: &[T], key: impl Fn(&T) -> &String) -> bool {
+    items
+        .iter()
+        .enumerate()
+        .all(|(at, item)| items[at + 1..].iter().all(|other| key(other) != key(item)))
+}
+
+/// Whether `text` is 1 to [`URI_BYTES_MAX`] printable ASCII characters with no space.
+fn printable(text: &str) -> bool {
+    (1..=URI_BYTES_MAX).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+/// Whether `text` is a printable `https://` URI with a host and no fragment.
+fn https(text: &str) -> bool {
+    printable(text) && !text.contains('#') && text.strip_prefix("https://").is_some_and(|rest| !rest.is_empty())
+}
+
+/// Whether `text` is a redirect URI: a printable URI with no fragment, `https://`, or `http://` on a loopback address.
+fn redirect_uri(text: &str) -> bool {
+    let loopback = ["http://127.0.0.1", "http://[::1]", "http://localhost"]
+        .iter()
+        .any(|start| {
+            text.strip_prefix(start)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '?']))
+        });
+    https(text) || (printable(text) && !text.contains('#') && loopback)
+}
+
+/// Whether `text` is a scope value of 1 to 64 characters of RFC 6749, section 3.3.
+fn scope_token(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
+}
+
+/// The identifier of the text form `namespace:value`.
+fn id<K: IdKind>(text: &str) -> Option<Id<K>> {
+    let (namespace, value) = text.split_once(':')?;
+    Id::new(namespace, value).ok()
+}
+
+/// The canonical CBOR encoding of the array `items`.
+fn encode(items: &[cbor::Value<'_>]) -> Vec<u8> {
+    cbor::encode(&cbor::Value::Array(items.to_vec()), crate::limits::Limits::FORM)
+        .expect("a form of this module has no map and no simple value")
+}
+
+/// The authorization details of `permissions` ([`DETAILS_TYPE`]): each resource in the text form of its identifier,
+/// with the text forms of its actions, in the order of `permissions`.
+fn details(permissions: &[Permission]) -> Vec<(String, Vec<String>)> {
+    let mut details: Vec<(String, Vec<String>)> = Vec::new();
+    for permission in permissions {
+        let resource = permission.resource.to_string();
+        let action = permission.action.to_string();
+        match details.iter_mut().find(|(known, _)| *known == resource) {
+            Some((_, actions)) => actions.push(action),
+            None => details.push((resource, vec![action])),
+        }
+    }
+    details
+}
+
+/// The JSON bytes that `details` take at most when [`write_details`] writes them.
+fn details_bytes(details: &[(String, Vec<String>)]) -> usize {
+    details
+        .iter()
+        .map(|(resource, actions)| {
+            64 + 6 * resource.len() + actions.iter().map(|action| 3 + 6 * action.len()).sum::<usize>()
+        })
+        .sum::<usize>()
+        + 2
+}
+
+/// Writes the array of the authorization details `details` at `place`.
+fn write_details(place: json::Place<'_>, details: &[(String, Vec<String>)]) -> Result<(), json::Error> {
+    place.array(|array| {
+        details.iter().try_for_each(|(resource, actions)| {
+            array.item().object(|object| {
+                object.member("type").str(DETAILS_TYPE)?;
+                object.member("identifier").str(resource)?;
+                object
+                    .member("actions")
+                    .array(|items| actions.iter().try_for_each(|action| items.item().str(action)))
+            })
+        })
+    })
+}
+
+/// The cause of a refused operation of the bearer bridge, with its OAuth error code ([`Error::code`]). No error holds
+/// a code, a verifier, a token, or a byte of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The issuer URI is not an `https://` URI with no query and no fragment.
+    Issuer,
+    /// A client, a resource, or a scope of the configuration is not of its form, or is there twice.
+    Config,
+    /// The request is not form encoding within [`REQUEST_BYTES_MAX`], or repeats a parameter, or lacks one. The
+    /// `state` is longer than [`STATE_BYTES_MAX`].
+    Malformed,
+    /// The client is not a configured client, or the code is of another client.
+    Client,
+    /// The redirect URI is missing, is not a redirect URI of the client, or is not the redirect URI of the code.
+    Redirect,
+    /// The response type is not `code`.
+    ResponseType,
+    /// The grant type of a token request is not `authorization_code`.
+    GrantType,
+    /// The code challenge is missing, or its method is not `S256`.
+    Challenge,
+    /// The resource is missing, or is not a configured resource of the request or of the grant.
+    Target,
+    /// A scope value is not a configured scope.
+    Scope,
+    /// The authorization details are not an array of objects of [`DETAILS_TYPE`] within the limits.
+    Details,
+    /// The code is unknown, ended, used, or of another client. A second use revokes the grant of the code.
+    Code,
+    /// The code verifier is not of RFC 7636, or its digest is not the code challenge.
+    Verifier,
+    /// The access token is not the base64url text of a credential.
+    Token,
+    /// The grant refused: its deadline passed, the policy changed, or a revocation ended it. The human approves again.
+    Grant(grant::Error),
+    /// The credential format refused the access token, or the signature of custody.
+    Credential(credential::Error),
+    /// The JWT format refused the access token.
+    Jwt(jose::Error),
+    /// The time of the reading has no bound, or a time overflows.
+    Time(TimeError),
+    /// A record has no valid form. Restore the store from a snapshot.
+    Record,
+    /// The commit driver gives no serial.
+    Driver(driver::Error),
+    /// The proposal refuses. The error gives the recovery.
+    Transition(transition::Error),
+}
+
+impl Error {
+    /// The OAuth error code of the refusal for the response to the client (RFC 6749, sections 4.1.2.1 and 5.2,
+    /// RFC 8707, and RFC 9396).
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Malformed | Self::Redirect | Self::Challenge => "invalid_request",
+            Self::Client => "invalid_client",
+            Self::ResponseType => "unsupported_response_type",
+            Self::GrantType => "unsupported_grant_type",
+            Self::Target => "invalid_target",
+            Self::Scope => "invalid_scope",
+            Self::Details => "invalid_authorization_details",
+            Self::Code | Self::Verifier | Self::Grant(_) => "invalid_grant",
+            Self::Token | Self::Credential(_) | Self::Jwt(_) => "invalid_token",
+            Self::Issuer | Self::Config | Self::Time(_) | Self::Record | Self::Driver(_) | Self::Transition(_) => {
+                "server_error"
+            }
+        }
+    }
+}
+
+impl Recover for Error {
+    /// The recovery of the proposal after [`Error::Transition`] and of the driver after [`Error::Driver`]. A refused
+    /// request refuses again: the client starts a new authorization.
+    fn recovery(&self) -> Recovery {
+        match self {
+            Self::Transition(error) => error.recovery(),
+            Self::Driver(error) => error.recovery(),
+            Self::Grant(error) => error.recovery(),
+            _ => Recovery::Refuse,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Issuer => f.write_str("the issuer is not an https URI with no query and no fragment"),
+            Self::Config => f.write_str("a client, a resource, or a scope of the bridge is not valid"),
+            Self::Malformed => f.write_str("the request is not of its form"),
+            Self::Client => f.write_str("the client is not a client of the bridge, or the code is of another client"),
+            Self::Redirect => f.write_str("the redirect URI is not the redirect URI of the client or of the code"),
+            Self::ResponseType => f.write_str("the response type is not code"),
+            Self::GrantType => f.write_str("the grant type is not authorization_code"),
+            Self::Challenge => f.write_str("the code challenge is missing, or its method is not S256"),
+            Self::Target => f.write_str("the resource is not a resource of the request or of the grant"),
+            Self::Scope => f.write_str("a scope value is not a scope of the bridge"),
+            Self::Details => f.write_str("the authorization details are not of their form"),
+            Self::Code => f.write_str("the code is unknown, ended, or used"),
+            Self::Verifier => f.write_str("the code verifier does not match the code challenge"),
+            Self::Token => f.write_str("the access token is not of its form"),
+            Self::Grant(error) => write!(f, "the grant refused: {error}"),
+            Self::Credential(error) => write!(f, "the credential refused: {error}"),
+            Self::Jwt(error) => write!(f, "the JWT refused: {error}"),
+            Self::Time(error) => write!(f, "the time refused: {error}"),
+            Self::Record => f.write_str("a record of the bridge has no valid form"),
+            Self::Driver(error) => write!(f, "the commit driver refused: {error}"),
+            Self::Transition(error) => write!(f, "the proposal refused: {error}"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// The failure of an operation of the bridge that reads the store.
+pub type Failure<E> = crate::store::Failure<Error, E>;
+
+/// The release of an artifact of `operation` with the digest `digest` from `outcome`, as [`credential::Awaiting`] does.
+fn release(
+    outcome: transition::Outcome,
+    operation: &transition::OperationId,
+    digest: &[u8; 32],
+) -> Result<Vec<u8>, Release> {
+    match outcome {
+        transition::Outcome::Accepted(receipt) if receipt.operation() == operation => {
+            let bytes = receipt.artifact().ok_or(Release::Committed)?;
+            (crate::crypto::sha256(bytes) == *digest).ok_or(Release::Operation)?;
+            Ok(bytes.to_vec())
+        }
+        transition::Outcome::Accepted(_) => Err(Release::Operation),
+        transition::Outcome::Conflict => Err(Release::Conflict),
+        transition::Outcome::Refused(error) => Err(Release::Refused(error)),
+        transition::Outcome::Unknown(operation) => Err(Release::Unknown(operation)),
+    }
+}

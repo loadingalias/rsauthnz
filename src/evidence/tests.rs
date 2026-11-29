@@ -59,7 +59,7 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
     claims.not_before = Some(Duration::from_secs(1_799_999_000));
     evidence.artifact = Some(Artifact {
         claims,
-        confirmation: [3; 32],
+        confirmation: Some([3; 32]),
         digest: [4; 32],
         end: Duration::from_secs(1_800_001_800),
     });
@@ -139,18 +139,18 @@ fn evidence_reads_back_from_its_cbor_form() {
 }
 
 /// A form that another version wrote does not read as this one: the form of A216 with no name, and a form of another
-/// name with the same items, such as the first form, which had no grant revision and no key thumbprint.
+/// name with the same items, such as the second form, whose artifact always had a key thumbprint.
 #[test]
 fn a_stored_form_of_another_version_refuses() {
     let evidence = Evidence::new(human(), Method::Passkey, time(None), true, true, None, None);
     let cbor::Value::Array(items) = evidence.to_cbor() else {
         panic!("evidence is an array");
     };
-    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.2"));
+    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.3"));
     let unnamed = cbor::Value::Array(items[1..].to_vec());
     assert_eq!(Evidence::from_cbor(&unnamed), Err(EvidenceError::Form));
     let mut renamed = items;
-    renamed[0] = cbor::Value::Text("rsauthnz.evidence.1");
+    renamed[0] = cbor::Value::Text("rsauthnz.evidence.2");
     assert_eq!(
         Evidence::from_cbor(&cbor::Value::Array(renamed)),
         Err(EvidenceError::Form)

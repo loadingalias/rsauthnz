@@ -320,7 +320,7 @@ fn an_agent_that_alice_approves_gets_an_identity_that_she_owns() {
     assert!(matches!(world.enroll(&agent, None, 23), Outcome::Accepted(_)));
     let identity = world.identity(&agent).expect("the identity");
     assert_eq!((&identity.owner, &identity.agent), (&alice(), &agent.started.agent));
-    assert_eq!(*identity.key, agent.key);
+    assert_eq!(identity.key(), Some(&agent.key));
     // The finish consumed the request.
     assert_eq!(world.finish(&agent, None, 24).err(), Some(Error::Request));
 }
@@ -565,7 +565,7 @@ fn a_restore_ends_pending_requests_and_loses_a_later_identity() {
     let (_, fresh) = world.session();
     assert!(matches!(world.approve(&again, &fresh, 31), Outcome::Accepted(_)));
     assert!(matches!(world.enroll(&again, None, 32), Outcome::Accepted(_)));
-    assert_eq!(*world.identity(&again).expect("the identity").key, enrolled.key);
+    assert_eq!(world.identity(&again).expect("the identity").key(), Some(&enrolled.key));
 }
 
 /// A recovery of the account of the owner ends each approval before it: a finish that the agent proposed before the
@@ -805,7 +805,7 @@ fn a_rotation_needs_the_current_key_and_then_the_old_key_refuses() {
     let parsed = Rotation::parse(body.as_bytes()).expect("a body");
     assert!(matches!(world.rotate(&parsed, 31), Ok(Outcome::Accepted(_))));
     let rotated = world.identity(&agent).expect("the identity");
-    assert_eq!((*rotated.key, rotated.generation), (key(3), 2));
+    assert_eq!((rotated.key(), rotated.generation), (Some(&key(3)), 2));
     assert_eq!((&rotated.owner, rotated.name.as_str()), (&alice(), "build-agent"));
     // A lost response: the same body again tells that the rotation committed.
     assert_eq!(world.rotate(&first, 32).err(), Some(Error::Rotated));

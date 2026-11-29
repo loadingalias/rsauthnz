@@ -220,6 +220,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Issuer` | Another authority issued the credential of the request | Refuse |
 | `Error::Owner` | The credential names another owner than the identity of the agent | Refuse |
 | `Error::Key` | The key of the proof is not the current key of the agent: a rotation replaced it | The agent proves its current key |
+| `Error::Holder` | The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the [bearer bridge](bearer-bridge.md) presents a proof of possession, or a client agent asks for an agent credential | Refuse |
 | `Error::Revision` | The credential names another revision than the current grant: a change replaced it | The agent gets a credential of the current revision |
 | `Error::Expired` | The deadline of the grant passed, or the deadline of the scope of a request: the end of the permit of the owner or of the credential | The owner can approve a new revision, or the agent gets a new credential |
 | `Error::Audience` | The grant does not name the audience | Refuse |

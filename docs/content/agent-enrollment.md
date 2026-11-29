@@ -95,7 +95,7 @@ revocation, so no restore gives a revoked identity or an earlier key again.
      answer with `rsauthnz_http::json(identity.json())`: `{"agent":"acme:…","owner":"acme:alice","generation":1}`.
      The agent keeps the generation of its key for its next rotation.
 
-`agents.identity(store, &agent)` gives the current `Identity`: `agent`, `owner`, `key`, `name`, `workload`, `created`,
+`agents.identity(store, &agent)` gives the current `Identity`: `agent`, `owner`, `holder`, `name`, `workload`, `created`,
 the `generation` of the key, and the `version` of its record. Each check of a request of the agent reads it, so a key that no enrollment bound refuses.
 
 ## Enroll a local agent with a loopback address

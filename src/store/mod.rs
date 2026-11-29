@@ -169,6 +169,9 @@ pub enum Kind {
     /// ([`ended_key`]). The commit that ends the key writes it, and the commit that creates the key again compares
     /// it, so no new record of the key is at or below a dead version that journal replay ends.
     Ended = 30,
+    /// An authorization code of the bearer bridge ([`crate::bridge`]), and after its exchange the mark of its use until
+    /// its end. Its consumption pays for no anchor.
+    BridgeCode = 31,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -183,7 +186,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -214,6 +217,7 @@ impl Kind {
         Self::Signature,
         Self::Turn,
         Self::Ended,
+        Self::BridgeCode,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -226,7 +230,7 @@ impl Kind {
             | Self::Invitation
             | Self::Recovery
             | Self::Bootstrap => Some(Pays::Anchor),
-            Self::SignIn | Self::Approval | Self::AgentEnrollment => Some(Pays::Nothing),
+            Self::SignIn | Self::Approval | Self::AgentEnrollment | Self::BridgeCode => Some(Pays::Nothing),
             Self::Credential
             | Self::ProviderLink
             | Self::Session
@@ -332,7 +336,8 @@ impl Kind {
             | Self::Removal
             | Self::AgentEnrollment
             | Self::Signature
-            | Self::Ended => None,
+            | Self::Ended
+            | Self::BridgeCode => None,
         }
     }
 

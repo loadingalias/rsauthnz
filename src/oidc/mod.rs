@@ -64,6 +64,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes, SecretVec};
 
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm};
+use crate::form::{self, Form};
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
 use crate::jose;
 use crate::limits::Limits;
@@ -456,7 +457,8 @@ impl RelyingParty {
             Callback::Query(query) => (query.as_bytes(), ResponseMode::Query),
             Callback::Form(body) => (body, ResponseMode::FormPost),
         };
-        let [code, state, iss, error] = parameters(params, ["code", "state", "iss", "error"])?;
+        let [code, state, iss, error] =
+            form::parameters(params, ["code", "state", "iss", "error"], CALLBACK_BYTES_MAX).ok_or(Error::Malformed)?;
         let state = state.ok_or(Error::State)?;
         let expected = binding.value(STATE);
         (state.as_bytes() == expected.as_slice()).ok_or(Error::State)?;
@@ -536,7 +538,7 @@ impl Issuer {
         let challenge = base64url(&crypto::sha256(&binding.value(VERIFIER)));
         let mut url = String::from(&*self.authorization);
         url.push(if url.contains('?') { '&' } else { '?' });
-        let mut form = Form(url);
+        let mut form = Form::new(url);
         form.pair("response_type", "code");
         form.pair("client_id", &self.client_id);
         form.pair("redirect_uri", &self.redirect);
@@ -551,12 +553,12 @@ impl Issuer {
         if let Some(max_age) = max_age {
             form.pair("max_age", &max_age.as_secs().to_string());
         }
-        form.0
+        form.into_string()
     }
 
     /// The token request of the authorization code `code`, with the PKCE verifier of `binding`.
     fn token_request(&self, code: &str, binding: &Binding) -> TokenRequest {
-        let mut form = Form(String::new());
+        let mut form = Form::new(String::new());
         form.pair("grant_type", "authorization_code");
         form.pair("code", code);
         form.pair("redirect_uri", &self.redirect);
@@ -568,11 +570,11 @@ impl Issuer {
             None
         } else {
             // RFC 6749, section 2.3.1: the form encoding of each value, then base64 of `id:secret`.
-            let mut pair = Form(String::new());
+            let mut pair = Form::new(String::new());
             pair.value(&self.client_id);
-            pair.0.push(':');
+            pair.raw(":");
             pair.value(secret);
-            let credentials = pair.0.into_bytes();
+            let credentials = pair.into_string().into_bytes();
             let mut out = vec![
                 0;
                 Standard
@@ -589,7 +591,7 @@ impl Issuer {
         TokenRequest {
             url: self.token.clone(),
             authorization,
-            body: SecretVec::from_vec(form.0.into_bytes()),
+            body: SecretVec::from_vec(form.into_string().into_bytes()),
         }
     }
 }
@@ -963,75 +965,6 @@ pub struct Federated {
     pub amr: Vec<Box<str>>,
     /// The reading of the verification.
     pub time: Reading,
-}
-
-/// A form encoding (`application/x-www-form-urlencoded`) under construction.
-struct Form(String);
-
-impl Form {
-    /// Adds `name=value`, after a `&` when the form has a pair.
-    fn pair(&mut self, name: &str, value: &str) {
-        if !self.0.is_empty() && !self.0.ends_with(['?', '&']) {
-            self.0.push('&');
-        }
-        self.value(name);
-        self.0.push('=');
-        self.value(value);
-    }
-
-    /// Adds the form encoding of `value`: a space as `+`, and each byte other than a letter, a digit, `*`, `-`, `.`,
-    /// and `_` as `%XX` (the `application/x-www-form-urlencoded` serializer of the WHATWG URL Standard).
-    fn value(&mut self, value: &str) {
-        for byte in value.bytes() {
-            if byte == b' ' {
-                self.0.push('+');
-            } else if byte.is_ascii_alphanumeric() || b"*-._".contains(&byte) {
-                self.0.push(char::from(byte));
-            } else {
-                let digit = |nibble: u8| char::from(b"0123456789ABCDEF"[usize::from(nibble)]);
-                self.0.extend(['%', digit(byte >> 4), digit(byte & 0xf)]);
-            }
-        }
-    }
-}
-
-/// The values of the parameters `names` of the form encoding `params`, in order. Each other parameter is ignored. A
-/// parameter of `names` that is there twice refuses (RFC 6749, section 3.1).
-fn parameters<const N: usize>(params: &[u8], names: [&str; N]) -> Result<[Option<String>; N], Error> {
-    (params.len() <= CALLBACK_BYTES_MAX).ok_or(Error::Malformed)?;
-    let mut found = [const { None }; N];
-    for pair in params.split(|&byte| byte == b'&').filter(|pair| !pair.is_empty()) {
-        let (name, value) = pair.split_once(|&byte| byte == b'=').unwrap_or((pair, b""));
-        let name = decode(name)?;
-        if let Some(at) = names.iter().position(|known| *known == name) {
-            found[at].is_none().ok_or(Error::Malformed)?;
-            found[at] = Some(decode(value)?);
-        }
-    }
-    Ok(found)
-}
-
-/// The text of the form-encoded value `value`: `+` is a space, and `%XX` is the byte `XX`. The text is UTF-8.
-fn decode(value: &[u8]) -> Result<String, Error> {
-    let mut out = Vec::with_capacity(value.len());
-    let mut bytes = value.iter();
-    while let Some(&byte) = bytes.next() {
-        out.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let mut digit = || {
-                    bytes
-                        .next()
-                        .and_then(|digit| char::from(*digit).to_digit(16))
-                        .ok_or(Error::Malformed)
-                };
-                let (high, low) = (digit()?, digit()?);
-                u8::try_from(high * 16 + low).map_err(|_| Error::Malformed)?
-            }
-            byte => byte,
-        });
-    }
-    String::from_utf8(out).map_err(|_| Error::Malformed)
 }
 
 /// The base64url text of 32 bytes.

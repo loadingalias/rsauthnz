@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use super::Policy;
 use crate::agent::Identity;
+use crate::bridge;
 use crate::cbor::Value;
 use crate::cose::PublicKey;
 use crate::credential::Subject;
@@ -20,7 +21,9 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// Checks that the grant of the agent of `evidence` permits `action` on `resource` at the physical time `now`, and
 /// gives the checked scope. The evidence is the proof of possession of a credential of the agent
 /// ([`credential::Verified::possession`](crate::credential::Verified::possession)), which names the agent, its owner,
-/// the revision of its grant, and the audience. The check reads the identity of the agent and its grant from one store
+/// the revision of its grant, and the audience, or the evidence of a bearer token of a client agent of the bearer bridge
+/// ([`bridge::bearer`]). Each holder has one proof: an enrolled agent proves its key with a credential of the
+/// purpose [`grant::purpose`], and a client agent presents a bearer token of the purpose [`bridge::purpose`]. The check reads the identity of the agent and its grant from one store
 /// state ([`Store::read_pair`]). Then the credential must be of the authority of `grants`, and must name the owner of
 /// the identity and the current revision of the grant. The key that proved the possession must be the current key of
 /// the agent. The grant must name the audience of the credential and the action on the resource, and `policy` must
@@ -35,7 +38,8 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 ///
 /// # Errors
 ///
-/// [`Error::Principal`] if the evidence is not of an agent credential of the purpose [`grant::purpose`], and
+/// [`Error::Principal`] if the evidence is not of an agent credential of the purpose [`grant::purpose`] or
+/// [`bridge::purpose`], [`Error::Holder`] if the proof does not fit the holder of the agent, and
 /// [`Error::Issuer`] for a credential of another authority. [`Error::NotEnrolled`] if the store holds no identity of the agent, [`Error::Owner`] if the
 /// credential names another owner, and [`Error::Key`] if a rotation replaced the key. [`Error::NoGrant`] if the agent
 /// has no grant, and [`Error::Revision`] if the credential names another revision. [`Error::Expired`] at or after the
@@ -58,7 +62,7 @@ pub async fn check_agent<S: Store>(
     let Subject::Agent { agent, owner, revision } = &claims.subject else {
         return Err(Error::Principal.into());
     };
-    (claims.purpose == grant::purpose()).ok_or(Error::Principal)?;
+    (claims.purpose == grant::purpose() || claims.purpose == bridge::purpose()).ok_or(Error::Principal)?;
     (claims.issuer == grants.authority).ok_or(Error::Issuer)?;
     let identity_key = grants.agents.identity_key(agent);
     let grant_key = grant::key(&grants.authority, owner, agent);
@@ -69,7 +73,13 @@ pub async fn check_agent<S: Store>(
     let identity = identity.ok_or(Error::NotEnrolled)?;
     let current = Identity::parse(agent, &identity, grants.limits).ok_or(Error::Record)?;
     (current.owner == *owner).ok_or(Error::Owner)?;
-    (PublicKey::MlDsa65Ed25519(&current.key).thumbprint() == artifact.confirmation).ok_or(Error::Key)?;
+    match (current.key(), artifact.confirmation) {
+        (Some(key), Some(confirmation)) if claims.purpose == grant::purpose() => {
+            (PublicKey::MlDsa65Ed25519(key).thumbprint() == confirmation).ok_or(Error::Key)?;
+        }
+        (None, None) if claims.purpose == bridge::purpose() => {}
+        _ => return Err(Error::Holder.into()),
+    }
     let record = record.ok_or(Error::NoGrant)?;
     let grant = Grant::parse(&record, grants.limits)
         .filter(|grant| grant.agent == *agent && grant.owner == *owner)

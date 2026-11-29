@@ -128,6 +128,23 @@ profile of `rsauthnz::httpsig` to `http::Request` values ([Sign the requests of 
 
 `?` converts each refusal into a problem with the recovery `Refuse` ([Return a problem](#return-a-problem)).
 
+## Endpoints of the bearer bridge
+
+Module `rsauthnz_http::bridge` serves the OAuth endpoints of the bearer bridge for a client that cannot enroll a key,
+such as an MCP client ([Issue access tokens to an MCP client](bearer-bridge.md)):
+
+| Operation | Use |
+| --- | --- |
+| `refusal(refusal)` | The response of a refused authorization request: `400 Bad Request` with `{"error":"<code>"}` before the client is known, else a `303 See Other` to the client |
+| `client_redirect(&location)` | A `303 See Other` to the client, such as the redirect of an approval |
+| `token_body(&request)` | The form body of a token request: a `POST` of `application/x-www-form-urlencoded` of at most 8 KiB |
+| `token(&token)` | The token response, `200 OK` |
+| `token_error(&error)` | The error of the token endpoint: `401` for `invalid_client`, else `400`, with `{"error":"<code>"}` |
+| `bearer_token(&request)` | The resource server: the token of one `Authorization: Bearer` field |
+| `unauthorized(metadata_url, had_token)` | The resource server: `401 Unauthorized` with the challenge of RFC 9728 |
+
+`SERVER_METADATA` and `RESOURCE_METADATA` give the paths of the metadata documents.
+
 ## Cookies
 
 Each cookie of the binding is a `__Host-` cookie: `CookieName::new("session")` is the cookie `__Host-session`. A

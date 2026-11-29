@@ -390,7 +390,11 @@ impl Profile {
     ) -> Result<Insert, Error> {
         let audience = self.credential.audience().to_string();
         let audience_len = u32::try_from(audience.len()).map_err(|_| Error::Value)?;
-        let confirmation = evidence.artifact().ok_or(Error::Signature)?.confirmation;
+        // The evidence of a signature always has the key that signed it.
+        let confirmation = evidence
+            .artifact()
+            .and_then(|artifact| artifact.confirmation)
+            .ok_or(Error::Signature)?;
         let share = crypto::sha256(
             &[
                 SHARE_FORM.as_bytes(),

@@ -1,0 +1,249 @@
+# Issue access tokens to an MCP client
+
+The bearer bridge lets an OAuth client, such as an MCP client, call a resource of the application with an access
+token. The token comes from a grant that a human approves: named resource actions, one resource, and a deadline.
+Module `rsauthnz::bridge` is a narrow OAuth 2.1 authorization server, and `rsauthnz_http::bridge` maps its endpoints
+to `http` values. The bridge issues no ID token and runs no federation.
+
+Use the bridge only for a client that cannot enroll a key, such as Claude, ChatGPT, or Cursor through MCP. An agent
+that can enroll a key signs each request, so it holds no bearer secret ([Sign the requests of an
+agent](http-signatures.md)).
+
+## How the bridge works
+
+Each approval makes one **client agent**: an agent identity with no key, named by the client identifier
+(`agent::Holder::Client`), and owned by the human who approves. The approval also writes the grant of the client
+agent. So the active-access page lists each connection apart, and a revocation of one leaves the others.
+
+1. The client sends the human to the authorization endpoint. The bridge checks the request.
+2. The consent page shows the client, the resource, and the actions that the client asks for. The human chooses the
+   permissions and the deadline, and approves with a fresh user verification. One commit writes the client agent, its
+   grant, and a one-use authorization code.
+3. The browser goes back to the client with the code, the `state`, and the issuer (`iss`,
+   [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)).
+4. The client exchanges the code and its code verifier at the token endpoint. The commit marks the code as used and
+   issues the access token.
+5. The client sends the token in `Authorization: Bearer <token>`. The resource checks each request against the grant
+   and the current authority of the human.
+
+| Item | Value |
+| --- | --- |
+| Code lifetime | 60 seconds (`bridge::CODE_LIFETIME`) |
+| Token lifetime | 15 minutes (`grant::LIFETIME_DEFAULT`), and never past the grant deadline |
+| Code challenge | `S256` only ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)) |
+| Resources of one request | One `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)); a token has one audience |
+| Client authentication | None (`token_endpoint_auth_methods_supported: ["none"]`): PKCE binds the code to the client |
+| Clients | Configured clients only |
+| Refresh tokens | None. When the token ends, the client sends the human to the authorization endpoint again |
+
+## Formats and the revocation window
+
+The configuration of each resource selects the format of its tokens (`bridge::Format`):
+
+| Format | For | A revocation takes effect |
+| --- | --- | --- |
+| `Native` | A resource server that verifies with rsauthnz and reads the store | At the next request: the check reads the current grant |
+| `Jwt` | A resource server outside the family, with a JWT library | When the token ends: its verifier has no store. This is the residual revocation window, at most 15 minutes |
+
+A native token is the base64url text of a COSE credential. It carries one signature of the issuer key: with the default
+composite ML-DSA-65 + Ed25519 key, that signature alone has more than 3,300 bytes, so the text is longer than 4 KB. It names the client agent, its owner, and the revision of its grant, with the purpose
+`rsauthnz:bridge` and no `cnf` key.
+
+A JWT access token follows [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068): `typ` is `at+jwt`, and the issuer key
+signs it under its own algorithm. Its claims:
+
+| Claim | Value |
+| --- | --- |
+| `iss` | The issuer URI of the bridge |
+| `sub` | The human owner, in the text form `namespace:value` |
+| `aud` | The resource URI |
+| `act.sub` | The client agent ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693)) |
+| `client_id` | The client |
+| `jti` | The serial of the token |
+| `iat`, `exp` | The issue and the end, in whole seconds |
+| `scope` | The configured scope values of the granted actions, when one names a granted action |
+| `authorization_details` | The granted resource actions ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)) |
+
+The authorization details have the type `resource_actions` (`bridge::DETAILS_TYPE`), one object for each resource:
+
+```json
+[{"type":"resource_actions","identifier":"acme:repo-x","actions":["acme:repo.read"]}]
+```
+
+## Configure the bridge
+
+Build one `Bridge` from the grants of the authority, the issuer URI, and the clients, resources, and scopes. Each value
+comes from the configuration of the host, never from a request.
+
+```rust
+use rsauthnz::bridge::{Bridge, Client, Format, Resource, Scope};
+use rsauthnz::grant::Grants;
+use rsauthnz::id::Id;
+use rsauthnz::limits::Limits;
+
+let grants = Grants::new(Id::new("acme", "agents")?, Limits::default());
+let client = Client {
+    id: "https://claude.example/oauth/client.json".into(),
+    name: "Claude".into(),
+    redirects: vec!["http://127.0.0.1:33418/callback".into()],
+};
+let mcp = Resource {
+    uri: "https://mcp.acme.example/mcp".into(),
+    audience: Id::new("acme", "mcp")?,
+    format: Format::Native,
+};
+let read = Scope { name: "repo.read".into(), action: Id::new("acme", "repo.read")? };
+let bridge = Bridge::new(grants, "https://acme.example", vec![client], vec![mcp], vec![read])?;
+```
+
+`Bridge::new` refuses with `Error::Issuer` for an issuer that is not `https://` with no query and no fragment. It
+refuses with `Error::Config` for no client or no resource, more than 32 of a kind (`CONFIGURED_MAX`), or a value that
+is not of its form or is there twice. A redirect URI is `https://`, or `http://` on a loopback address for a native
+application ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), section 7.3). A resource URI is `https://`.
+
+## Serve the metadata
+
+An MCP client finds the bridge from the resource. Serve these documents with `rsauthnz_http::json`:
+
+| Path | Body |
+| --- | --- |
+| `/.well-known/oauth-authorization-server` at the issuer (`rsauthnz_http::bridge::SERVER_METADATA`) | `bridge.server_metadata(authorize_url, token_url)` ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)) |
+| `/.well-known/oauth-protected-resource` and the path of the resource (`rsauthnz_http::bridge::RESOURCE_METADATA`) | `bridge.resource_metadata(resource)` ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)) |
+
+The server metadata advertises the `S256` code challenge, the `iss` parameter, no client authentication, the scopes,
+and the type of the authorization details. The resource metadata names the issuer as its authorization server.
+
+A resource answers a request with no valid token with `rsauthnz_http::bridge::unauthorized(metadata_url, had_token)`:
+`401 Unauthorized` and `WWW-Authenticate: Bearer resource_metadata="<metadata_url>"`, with `error="invalid_token"`
+when the request had a token.
+
+## Serve the authorization endpoint
+
+1. On a `GET` of the authorization endpoint, call `bridge.authorization(query)` with the query of the request, with no
+   `?`. It gives an `Authorization`, or a `bridge::Refusal`. Answer a refusal with
+   `rsauthnz_http::bridge::refusal(refusal)`.
+2. Sign the human in first, if the request has no session. Then show the consent page: `authorization.client().name`,
+   `authorization.resource().uri`, and the actions of `authorization.requested()`. A requested action from a scope
+   value names no resource. An action from the authorization details names its resource.
+3. When the human declines, redirect to `authorization.deny()` with `rsauthnz_http::bridge::client_redirect`. Commit
+   nothing.
+4. When the human approves, get a fresh user verification of the session ([Fresh user
+   verification](accounts.md#fresh-user-verification)). Then propose the approval with the permissions and the deadline that the human chose:
+
+```rust
+let (proposal, plan, approved) = bridge.approve(
+    &fresh,
+    &authorization,
+    &[permission],
+    deadline,
+    &policy,
+    now,
+    &mut random,
+    &mut driver,
+)?;
+let outcome = commit(proposal, plan)?;
+let location = approved.release(outcome)?;
+let response = rsauthnz_http::bridge::client_redirect(&location)?;
+```
+
+The grant keeps only the permissions that the policy permits the human now, as for each grant ([Issue a
+grant](grants.md#issue-a-grant)). The only audience of the grant is the resource of the request. `approved.release`
+gives the redirect only for the accepted commit of this approval. After `Release::Unknown`, show the active-access
+page of the human, and never approve again by itself.
+
+A refusal before the client and its redirect URI are known gets `400 Bad Request` with `{"error":"<code>"}`, because
+no redirect is safe. Each later refusal goes to the redirect URI of the client with `error`, `state`, and `iss`.
+
+## Serve the token endpoint
+
+1. Read the form body with `rsauthnz_http::bridge::token_body(&request)`: a `POST` of
+   `application/x-www-form-urlencoded` of at most 8 KiB (`bridge::REQUEST_BYTES_MAX`).
+2. Call `bridge.exchange(store, body, &issuer_handle, &policy, now, &mut driver).await`. It gives a
+   `bridge::Exchange`.
+3. For `Exchange::Issue(pending)`, sign `pending.to_be_signed()` with the issuer key in custody, call
+   `pending.finish(&signature, &mut budget)`, and commit the proposal. `awaiting.release(outcome)` gives the
+   `Token`. Answer with `rsauthnz_http::bridge::token(&token)`.
+4. For `Exchange::Reused(proposal, plan)`, commit the proposal, and answer with
+   `rsauthnz_http::bridge::token_error(&Error::Code)`. The code was used before, so the commit revokes the client agent
+   and its grant ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)).
+5. Answer each error with `rsauthnz_http::bridge::token_error(&error)`.
+
+The token response is `200 OK` with `Cache-Control: no-store` and the body of
+[RFC 6749, section 5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1):
+
+```json
+{"access_token":"…","token_type":"Bearer","expires_in":900,"scope":"repo.read","authorization_details":[…]}
+```
+
+The operation of an exchange is a digest of the code, so two exchanges of one code commit at most once. After a lost
+response, the outcome is unknown. Do not exchange the code again: a second exchange revokes the grant, and the human
+approves again.
+
+## Check a request at the resource
+
+1. Read the token with `rsauthnz_http::bridge::bearer_token(&request)`: the text after `Bearer ` of one
+   `Authorization` field. No token gets `unauthorized(metadata_url, false)`.
+2. Verify it with the profile of the resource:
+   `bridge::bearer(token, &bridge.profile(issuer_key, resource)?, now, &mut budget)`. It gives the `Evidence` of a
+   bearer token (`Method::Bearer`).
+3. Call `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now).await`, and continue as for
+   each agent ([Check the request of an agent](authorization.md#check-the-request-of-an-agent)).
+
+The check accepts a bearer token only for a client agent. A bearer token that names an enrolled agent refuses with
+`grant::Error::Holder`, because an enrolled agent proves its key at each request.
+
+## Errors
+
+Each refusal is a `bridge::Error`. `error.code()` gives its OAuth error code. No error holds a code, a verifier, a
+token, or a byte of the request.
+
+| Error | OAuth code | Cause |
+| --- | --- | --- |
+| `Malformed` | `invalid_request` | The request is not form encoding within its bound, repeats or lacks a parameter, or has a `state` over 512 bytes |
+| `Client` | `invalid_client` | The client is not a configured client. The token endpoint answers `401` |
+| `Redirect` | `invalid_request` | The redirect URI is not a redirect URI of the client, or not the redirect URI of the code |
+| `ResponseType` | `unsupported_response_type` | The response type is not `code` |
+| `GrantType` | `unsupported_grant_type` | The grant type is not `authorization_code` |
+| `Challenge` | `invalid_request` | The code challenge is missing, or its method is not `S256` |
+| `Target` | `invalid_target` | The resource is missing, or is not a resource of the request or of the grant |
+| `Scope` | `invalid_scope` | A scope value is not a configured scope |
+| `Details` | `invalid_authorization_details` | The authorization details are not of the type `resource_actions` within the limits |
+| `Code` | `invalid_grant` | The code is unknown, ended, used, or of another client. A restore ends each code |
+| `Verifier` | `invalid_grant` | The code verifier is not of RFC 7636, or its digest is not the code challenge |
+| `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |
+| `Token`, `Credential(error)`, `Jwt(error)` | `invalid_token` | The token is not of its form, or its credential or JWT refused |
+| `Time`, `Record`, `Driver`, `Transition` | `server_error` | The reading, a record, the commit driver, or the proposal refused. `error.recovery()` gives the recovery |
+
+## Operations
+
+| Operation | Gives |
+| --- | --- |
+| `Bridge::new(grants, issuer, clients, resources, scopes)` | The bridge |
+| `bridge.authorization(query)` | The checked `Authorization`, or a `Refusal` |
+| `bridge.approve(&fresh, &authorization, &permissions, deadline, &policy, now, &mut random, &mut driver)` | The proposal of the approval and its `Approved` |
+| `approved.release(outcome)` | The redirect to the client |
+| `authorization.deny()` | The redirect with `access_denied` |
+| `bridge.exchange(store, body, &issuer, &policy, now, &mut driver).await` | An `Exchange` |
+| `pending.finish(&signature, &mut budget)` | The proposal of the exchange and its `Awaiting` |
+| `awaiting.release(outcome)` | The `Token` |
+| `token.json()` | The body of the token response |
+| `bridge.profile(issuer_key, resource)` | The profile that verifies the native tokens of the resource |
+| `bridge::bearer(token, &profile, now, &mut budget)` | The `Evidence` of a native token |
+| `bridge.server_metadata(authorize_url, token_url)`, `bridge.resource_metadata(resource)` | The metadata documents |
+| `bridge::challenge(metadata_url, had_token)` | The value of `WWW-Authenticate` |
+
+`authorization`, the releases, and the metadata are in the `Parse` cost class. `approve`, `exchange`, and `bearer` are
+in the `Verify` class: an approval is one policy decision for each permission and its commit, an exchange is one keyed
+lookup, one read of two keys, and its commit, and a check is one signature check of the issuer key. See [Admit rsauthnz
+work](admission.md).
+
+## Security
+
+- The token response and each response of the endpoints have `Cache-Control: no-store`. `Debug` of a `Token` shows
+  its length, never its text.
+- A code travels only in the redirect, and an access token only in a response body and an `Authorization` field.
+  Never put either in a log or a URL of your own.
+- PKCE binds the code to the client that started the request, and the redirect URI must match exactly.
+- The `iss` parameter in each redirect lets a client that uses several authorization servers detect a mix-up.
+- A native token gives access only while its grant and the authority of its owner hold. A JWT gives access until it
+  ends at its verifier outside the family: choose `Native` where the resource server can read the store.

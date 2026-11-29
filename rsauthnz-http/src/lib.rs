@@ -18,6 +18,8 @@
 //!   ([`rsauthnz::agent`]), only with no cookie and no field that a browser sends.
 //! - [`signature_draft`], [`add_signature`], and [`verify_signature`] sign the request of an agent and verify it
 //!   ([`rsauthnz::httpsig`]).
+//! - [`bridge`] serves the endpoints of the bearer bridge ([`rsauthnz::bridge`]) and reads the bearer token of a
+//!   resource server.
 //!
 //! Each response of the binding has `Cache-Control: no-store`: [`json`], [`waiting`], [`redirect`] to a path of the site, the
 //! problem responses of [`Refusal::response`] and [`problem`], the document of [`related_origins`], and the
@@ -71,6 +73,7 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+pub mod bridge;
 mod cookie;
 mod response;
 mod signature;
@@ -293,7 +296,8 @@ pub enum Refusal {
     /// The `Sec-Fetch-Site` of a state change is missing, repeated, or not `same-origin`, or a request of a client that
     /// is no browser has one.
     FetchSite,
-    /// The body is not `application/json`.
+    /// The body is not of its media type: `application/json`, or `application/x-www-form-urlencoded` for a token
+    /// request.
     ContentType,
     /// The body is longer than its bound.
     BodyBytes,
@@ -310,7 +314,7 @@ impl fmt::Display for Refusal {
             Self::Method => "a state change has a safe method",
             Self::Origin => "the Origin of the state change is not the origin of the site",
             Self::FetchSite => "the state change does not come from a page of the site",
-            Self::ContentType => "the body is not JSON",
+            Self::ContentType => "the body is not of its media type",
             Self::BodyBytes => "the body is longer than its bound",
             Self::Cookie => "a cookie of the site is repeated or not valid",
             Self::Redirect => "the redirect target is not a path of the site",

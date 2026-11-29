@@ -88,7 +88,7 @@ let version = AuthorityVersion::new(owner, &7_u64.to_be_bytes())?;
 | Fact | Getter |
 | --- | --- |
 | The principal | `subject()` |
-| The method: a passkey, a provider sign-in, a recovery value, a bootstrap value, or the possession of an enrolled key | `method()` |
+| The method: a passkey, a provider sign-in, a recovery value, a bootstrap value, the possession of an enrolled key, or a bearer token of the bearer bridge, which proves no key | `method()` |
 | The physical time | `time()` |
 | User verification | `user_verified()` |
 | Phishing resistance: the proof binds the origin | `phishing_resistant()` |

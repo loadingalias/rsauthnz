@@ -24,7 +24,8 @@ credential. The `rsauthnz::workload` module issues each workload credential with
 through its transition ([Issue and manage workload credentials](workload.md)). The `rsauthnz::grant` module issues
 each agent credential with the purpose `rsauthnz:agent` (`grant::purpose()`), from the grant of the agent
 ([Get an agent credential](grants.md#get-an-agent-credential)). A receipt has no `cnf` key, so it cannot prove
-possession.
+possession. The bearer bridge issues each native access token with the purpose `rsauthnz:bridge` and no `cnf` key
+([Issue access tokens to an MCP client](bearer-bridge.md)).
 
 ## Declare the profile of an audience
 

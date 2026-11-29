@@ -279,64 +279,27 @@ impl Grants {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Grant), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
-        let deadline = Duration::from_secs(draft.deadline.as_secs());
-        (latest < deadline).ok_or(Error::Deadline)?;
-        self.bounds(draft)?;
         let owner = fresh.account();
+        let deadline = self.deadline(draft, now)?;
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
+        let permissions = self.permitted(owner, draft, policy, now)?;
         let principal = Principal::Human(owner.clone());
-        let permissions: Vec<Permission> = draft
-            .permissions
-            .iter()
-            .filter(|permission| permit(policy, &principal, &permission.resource, &permission.action, latest).is_some())
-            .cloned()
-            .collect();
-        (!permissions.is_empty()).ok_or(Error::Authority)?;
         let key = key(&self.authority, owner, agent);
         let record = read(store, &key).await?;
         let action = if record.is_some() { CHANGE } else { ISSUE };
         let mut proposal = self.proposal(OperationId::random(random), principal, action, &key, now)?;
         fresh.gate(&mut proposal).map_err(Error::Transition)?;
-        let reads = [
-            Dependency::Version(self.agents.identity_key(agent), identity.version),
-            Dependency::Policy(policy.version().clone()),
-            match &record {
-                Some(record) => Dependency::Version(key.clone(), record.version.clone()),
-                None => Dependency::Absent(key.clone()),
-            },
-        ];
-        reads
-            .into_iter()
-            .try_for_each(|read| proposal.read(read))
+        proposal
+            .read(Dependency::Version(self.agents.identity_key(agent), identity.version))
             .map_err(Error::Transition)?;
         let revision = match &record {
             Some(record) => driver.allocate_after(&record.version),
             None => driver.allocate(),
         }
         .map_err(Error::Driver)?;
-        let grant = Grant {
-            agent: agent.clone(),
-            owner: owner.clone(),
-            audiences: draft.audiences.to_vec(),
-            permissions,
-            deadline,
-            policy: policy.version().clone(),
-            issued: Duration::from_secs(now.estimate().as_secs()),
-            revision,
-            version: AuthorityVersion::new(self.authority.clone(), &revision.to_be_bytes())
-                .expect("an 8-byte coordinate is valid"),
-            last_use: None,
-        };
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: grant.version.clone(),
-                end: Some(deadline),
-                data: grant.form(),
-            })
-            .map_err(Error::Transition)?;
+        let grant = self.revision(owner, agent, draft, permissions, deadline, policy, now, revision);
+        self.write(&mut proposal, &grant, record.as_ref())?;
         let plan = Plan {
             replaced: record.map(|_| key).into_iter().collect(),
             ..Plan::default()
@@ -430,6 +393,97 @@ impl Grants {
             }
         }
         Ok(Page { grants, next })
+    }
+
+    /// The deadline of `draft` in whole seconds, after the checks of its bounds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Time`], [`Error::Deadline`], [`Error::Draft`], and [`Error::Limit`] as for [`Self::issue`].
+    pub(crate) fn deadline(&self, draft: &Draft<'_>, now: Reading) -> Result<Duration, Error> {
+        let latest = now.latest().map_err(Error::Time)?;
+        let deadline = Duration::from_secs(draft.deadline.as_secs());
+        (latest < deadline).ok_or(Error::Deadline)?;
+        self.bounds(draft)?;
+        Ok(deadline)
+    }
+
+    /// The permissions of `draft` that `policy` permits `owner` at `now`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Time`] and [`Error::Authority`] as for [`Self::issue`].
+    pub(crate) fn permitted(
+        &self,
+        owner: &Id<Human>,
+        draft: &Draft<'_>,
+        policy: &impl Policy,
+        now: Reading,
+    ) -> Result<Vec<Permission>, Error> {
+        let latest = now.latest().map_err(Error::Time)?;
+        let principal = Principal::Human(owner.clone());
+        let permissions: Vec<Permission> = draft
+            .permissions
+            .iter()
+            .filter(|permission| permit(policy, &principal, &permission.resource, &permission.action, latest).is_some())
+            .cloned()
+            .collect();
+        (!permissions.is_empty()).ok_or(Error::Authority)?;
+        Ok(permissions)
+    }
+
+    /// The revision `revision` of the grant to `agent` by `owner` of the audiences of `draft`, the checked
+    /// `permissions`, and `deadline`, under the version of `policy`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner, the agent, the draft, its checked permissions and deadline, the policy, the time, and the revision are each one field of a revision"
+    )]
+    pub(crate) fn revision(
+        &self,
+        owner: &Id<Human>,
+        agent: &Id<Agent>,
+        draft: &Draft<'_>,
+        permissions: Vec<Permission>,
+        deadline: Duration,
+        policy: &impl Policy,
+        now: Reading,
+        revision: u64,
+    ) -> Grant {
+        Grant {
+            agent: agent.clone(),
+            owner: owner.clone(),
+            audiences: draft.audiences.to_vec(),
+            permissions,
+            deadline,
+            policy: policy.version().clone(),
+            issued: Duration::from_secs(now.estimate().as_secs()),
+            revision,
+            version: AuthorityVersion::new(self.authority.clone(), &revision.to_be_bytes())
+                .expect("an 8-byte coordinate is valid"),
+            last_use: None,
+        }
+    }
+
+    /// Adds to `proposal` the read of the policy version of `grant` and of `previous`, the current grant record, or of
+    /// the absence of a grant, and the write of `grant`, which ends at its deadline.
+    pub(crate) fn write(&self, proposal: &mut Proposal, grant: &Grant, previous: Option<&Record>) -> Result<(), Error> {
+        let key = key(&self.authority, &grant.owner, &grant.agent);
+        let previous = match previous {
+            Some(record) => Dependency::Version(key.clone(), record.version.clone()),
+            None => Dependency::Absent(key.clone()),
+        };
+        [Dependency::Policy(grant.policy.clone()), previous]
+            .into_iter()
+            .try_for_each(|read| proposal.read(read))
+            .map_err(Error::Transition)?;
+        proposal
+            .change(Change::Write {
+                key,
+                version: grant.version.clone(),
+                end: Some(grant.deadline),
+                data: grant.form(),
+            })
+            .map_err(Error::Transition)
     }
 
     /// Refuses a draft with no audience or no permission, one named twice, or more than the limits permit.
@@ -560,6 +614,9 @@ pub enum Error {
     /// The key that proved the possession of the credential is not the current key of the agent: a rotation replaced
     /// it. The agent proves its current key.
     Key,
+    /// The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the
+    /// bearer bridge presents a proof of possession, or a client agent asks for an agent credential.
+    Holder,
     /// The credential names another revision than the current revision of the grant: a change replaced it. The agent
     /// gets a credential of the current revision.
     Revision,
@@ -618,6 +675,7 @@ impl fmt::Display for Error {
             Self::Issuer => f.write_str("another authority issued the credential of the agent"),
             Self::Owner => f.write_str("the credential names another owner than the identity of the agent"),
             Self::Key => f.write_str("the key of the proof is not the current key of the agent"),
+            Self::Holder => f.write_str("the proof does not fit the holder of the agent"),
             Self::Revision => f.write_str("the credential names another revision than the current grant"),
             Self::Expired => f.write_str("the deadline of the grant passed"),
             Self::Audience => f.write_str("the grant does not name the audience"),

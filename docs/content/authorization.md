@@ -115,7 +115,9 @@ after the deadline. `Checked` also gives the evidence, the permit, and the deadl
 ## Check the request of an agent
 
 The request of an agent presents the evidence of an agent credential: the agent proves the possession of the
-credential with its key ([Prove possession](credential-format.md#prove-possession)). The credential names the agent,
+credential with its key ([Prove possession](credential-format.md#prove-possession)). A client agent of the bearer
+bridge, such as an MCP client, has no key: its request presents a bearer token, and `rsauthnz::bridge::bearer` gives
+its evidence ([Issue access tokens to an MCP client](bearer-bridge.md)). The credential names the agent,
 its human owner, the revision of its grant, and the audience. The authority issues it from the grant
 ([Get an agent credential](grants.md#get-an-agent-credential)), so its issuer asserts the owner and the revision. The
 agent never asserts its own owner.
@@ -138,10 +140,13 @@ agent never asserts its own owner.
 The check reads the identity of the agent and its grant from one store state (`Store::read_pair`). Then it refuses
 with a `grant::Error` ([Errors](grants.md#errors)) in this order:
 
-1. `Principal`: the evidence is not of an agent credential of the purpose `rsauthnz:agent` (`grant::purpose()`).
+1. `Principal`: the evidence is not of an agent credential of the purpose `rsauthnz:agent` (`grant::purpose()`), or of
+   a bearer token of the purpose `rsauthnz:bridge` (`bridge::purpose()`).
 2. `Issuer`: another authority issued the credential. An agent of one authority has no access at another.
-3. `NotEnrolled`, `Owner`, `Key`: the store has no identity of the agent, the credential names another owner, or the
-   key of the proof is not the current key of the agent. A credential of the key that a rotation replaced refuses.
+3. `NotEnrolled`, `Owner`, `Holder`, `Key`: the store has no identity of the agent, or the credential names another
+   owner. The proof does not fit the holder of the agent: an enrolled agent proves its key with an agent credential, and
+   a client agent presents a bearer token. The key of the proof is not the current key of the agent: a credential of
+   the key that a rotation replaced refuses.
 4. `NoGrant`, `Revision`: the agent has no grant, or the credential names another revision. A change of the grant
    stops each credential of the earlier revision.
 5. `Expired`, `Audience`, `Permission`: the deadline of the grant passed, or the grant does not name the audience of
