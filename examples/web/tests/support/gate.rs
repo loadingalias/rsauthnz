@@ -124,7 +124,7 @@ impl Store for Gated {
         self.memory.remove(keys, before, instance).await
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<rsauthnz::store::Raise, Error> {
         self.pass().await;
         self.memory.raise_clock(latest).await
     }

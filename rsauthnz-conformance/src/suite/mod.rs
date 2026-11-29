@@ -673,10 +673,7 @@ pub async fn execute<S: Subject>(binding: &mut S, effect: Effect<'_>) -> Output 
             .remove(keys, before, instance)
             .await
             .map_or(Output::Failed, Output::Removed),
-        Effect::RaiseClock(latest) => binding
-            .raise_clock(latest)
-            .await
-            .map_or(Output::Failed, |()| Output::Raised),
+        Effect::RaiseClock(latest) => binding.raise_clock(latest).await.map_or(Output::Failed, Output::Raised),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await

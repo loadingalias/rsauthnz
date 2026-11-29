@@ -777,12 +777,12 @@ impl Store for Memory {
         Ok(binding.insert(insert))
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, Error> {
         let mut binding = self.serving()?;
         if let Some(record) = &mut binding.record {
             *record = (*record).max(latest);
         }
-        Ok(())
+        Ok(store::Raise::Done)
     }
 
     async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {

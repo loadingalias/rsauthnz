@@ -685,8 +685,8 @@ impl Store for Files {
     }
 
     /// The binding reads the system clock in its step ([`Clock::Step`]), so it has no clock record.
-    async fn raise_clock(&mut self, _: Duration) -> Result<(), Error> {
-        Ok(())
+    async fn raise_clock(&mut self, _: Duration) -> Result<store::Raise, Error> {
+        Ok(store::Raise::Done)
     }
 
     async fn range(

@@ -7,7 +7,7 @@ use core::time::Duration;
 use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{self, Append, Body, End, Floor, History, Mark};
 use rsauthnz::store::{
-    Clock, Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, commit_size, intent_records,
+    Clock, Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, Raise, commit_size, intent_records,
     outcome_record, policy_key,
 };
 use rsauthnz::time::{Reading, ReadingSource};
@@ -182,7 +182,10 @@ pub(super) async fn clock<S: Subject>(mut binding: S) -> Checked {
     let far = Duration::from_secs(10_000);
     if binding.declaration().clock == Clock::Step {
         let instance = start(&mut binding).await?;
-        binding.raise_clock(far).await.map_err(failed("raise clock"))?;
+        ensure(
+            binding.raise_clock(far).await.map_err(failed("raise clock"))? == Raise::Done,
+            "a raise of the clock with no contention conflicted",
+        )?;
         let after = Build::new("k-1")
             .writes(&key(Kind::Session, "k-1"), 1)
             .until(Duration::new(1_001, 1))
@@ -197,7 +200,10 @@ pub(super) async fn clock<S: Subject>(mut binding: S) -> Checked {
     let instance = run.driver.instance().map_err(failed("serving instance"))?;
     let record = Duration::from_secs(2_000);
     for latest in [record, Duration::from_secs(1_500)] {
-        run.binding.raise_clock(latest).await.map_err(failed("raise clock"))?;
+        ensure(
+            run.binding.raise_clock(latest).await.map_err(failed("raise clock"))? == Raise::Done,
+            "a raise of the clock record with no contention conflicted",
+        )?;
     }
     let (at, after) = (key(Kind::Session, "k-1"), key(Kind::Session, "k-2"));
     let expiring = Build::new("k-1").writes(&at, 1).until(record).done();

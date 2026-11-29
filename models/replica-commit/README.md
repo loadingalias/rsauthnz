@@ -146,6 +146,30 @@ On 2026-11-28 TLC 1.8.0 at `bc1b506bdcad` with JRE 21.0.13.1+2 checked the six p
 The base search with two servers, two values per block, and three blocks exhausted 969 distinct states. With three servers and four blocks it exhausted 53,696.
 Both faulty designs violated `Kept`. The two witnesses reached a create after an end and a refusal of a value at or below the dead version.
 
+## Copies of the instance number
+
+In a store whose transactions conflict on a shared item, as DynamoDB transactions do, one instance number that each
+commit compares lets one commit at a time land. `CopyFence.tla` checks a binding that keeps the number in several
+copies, each commit at one copy ([binding guide](../../rsauthnz-conformance/src/guide.md#spread-the-records-that-each-request-reads)).
+
+| Action | Atomic event |
+| --- | --- |
+| `Take` | A start takes the next number from copy 1 in one atomic increment |
+| `RaiseCopy` | The start raises one other copy to its number, and never lowers it |
+| `Return` | The start returns once each copy holds its number. Its driver then reconciles and publishes the replay floor |
+| `Crash` | A start crashes before it returns, and leaves some copies behind |
+| `Send` | A driver serves the number of a start that returned, or joins the number of copy 1 when the floor names it. Its commit chooses a copy |
+| `Land` | The commit lands at its copy at any later time, and compares the number of that copy |
+
+`NoStaleCommit` holds: no commit of an instance lands after a start of a later instance returned. `OneOwner` holds:
+no two starts take one number. `InFlight_reach` shows that a commit of an earlier instance can still land while a
+start raises the copies, before it returns. That commit lands before the reconciliation of the new instance, as a
+commit before the start does. `Early_bad` returns before the start raised each copy, and `Read_bad` takes the number
+from a read of copy 1 and a later write. Each violates its property.
+
+On 2026-11-28 TLC 1.8.0 at `bc1b506bdcad` checked the five profiles on macOS 27.2 arm64. With two copies, two starts,
+and two commits, the search exhausted 765 distinct states. With three copies and three starts it exhausted 60,574.
+
 ## Checks
 
 Run `cargo xtask model replica-commit`.
@@ -164,6 +188,9 @@ Run `cargo xtask model replica-commit`.
 | `RepeatedKey` base and `Servers3` | No live record of a key is at or below a dead version of the key. |
 | `Recreate_reach`, `Refusal_reach` | A create after an end commits. A value at or below the dead version refuses. |
 | `RepeatedKey.Journal_bad`, `Unchecked_bad` | A check of the journal before the commit, and no check, each violate `Kept`. |
+| `CopyFence` base and `Copies3` | No commit of an earlier instance lands after a start returned, and no two starts take one number. |
+| `CopyFence.InFlight_reach` | A commit of an earlier instance lands while a later start raises the copies. |
+| `CopyFence.Early_bad`, `Read_bad` | A start that returns before it raised each copy violates `NoStaleCommit`. A number from a read and a later write violates `OneOwner`. |
 
 On 2026-11-27 the first 17 profiles passed on macOS 27.2.1 arm64 with TLC 1.8.0 at `bc1b506bdcad` and JRE 21.0.13.1+2.
 The replica searches exhausted 2,380 and 340,237 distinct states. The owner-turn searches exhausted 105 and 843.

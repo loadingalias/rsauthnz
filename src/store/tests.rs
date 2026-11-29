@@ -249,9 +249,9 @@ impl Store for Ended {
         Ok(Inserted::Floor)
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), !> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<super::Raise, !> {
         self.raises.push((latest, self.calls.len()));
-        Ok(())
+        Ok(super::Raise::Done)
     }
 
     async fn range(&mut self, _: &Key, _: Option<&Key>, _: NonZeroUsize) -> Result<Vec<(Key, Record)>, !> {
@@ -399,8 +399,8 @@ impl Store for Records {
         Ok(Inserted::Floor)
     }
 
-    async fn raise_clock(&mut self, _: Duration) -> Result<(), !> {
-        Ok(())
+    async fn raise_clock(&mut self, _: Duration) -> Result<super::Raise, !> {
+        Ok(super::Raise::Done)
     }
 
     async fn range(&mut self, prefix: &Key, after: Option<&Key>, limit: NonZeroUsize) -> Result<Vec<(Key, Record)>, !> {

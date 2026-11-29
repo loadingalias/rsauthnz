@@ -1145,7 +1145,7 @@ impl Store for Defective {
         self.memory.remove(keys, before, instance).await
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), memory::Error> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, memory::Error> {
         self.memory.raise_clock(latest).await
     }
 

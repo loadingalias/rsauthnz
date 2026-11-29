@@ -55,7 +55,7 @@ handle. The binding gives its own error type, `Store::Error` or `Journal::Error`
 | `Store::read_pair([&first, &second])` | Looks up both keys in one store state. Returns two results in request order. Each absent key gives `None`. A repeated key gives the same result twice |
 | `Store::commit(&proposal, instance)` | The conditional atomic commit. See [Commit](#commit) |
 | `Store::insert_replay(&insert)` | The atomic insert of the replay record of one HTTP signature, with no audit record. See [The replay insert](#the-replay-insert) |
-| `Store::raise_clock(latest)` | Raises the clock record of a binding with `Clock::Record` to at least `latest`, and never lowers it. A binding with `Clock::Step` gives `Ok(())`, and the driver never calls it |
+| `Store::raise_clock(latest)` | Raises the clock record of a binding with `Clock::Record`, each copy of it included, to at least `latest`, and never lowers it. Gives `Raise::Done`, or `Raise::Conflict` when contention aborted a write. A binding with `Clock::Step` gives `Raise::Done`, and the driver never calls it |
 | `Store::candidates(kind, before, limit)` | Gives the keys of at most `limit` records of `kind` whose end is before `before`. An index of the ends can serve it, and the index can lag the commits. See [Expiry](#expiry) |
 | `Store::remove(&keys, before, instance)` | Removes each record of `keys` whose current end is still before `before`, and keeps each other one. Checks the instance and the current end in the step that deletes each record. Returns `Expiry::Removed(count)`, or `Expiry::Superseded` |
 | `Store::outcome(&id)` | A provided method, so a binding does not implement it. It reads the outcome record of the operation identity with `Store::read`, and gives its `transition::Operation`, or `None`. See [Audit and outcome records](#audit-and-outcome-records) |
@@ -112,7 +112,8 @@ declares `Clock::Record` and keeps one clock record:
 
 1. Keep one number in the store, beside the instance number, where a restore cannot lower it. A store that pays for
    each item of a transaction keeps it in the item of the instance number, which each commit reads anyway.
-2. Implement `Store::raise_clock(latest)` as one conditional write that sets the number to the larger of the two.
+2. Implement `Store::raise_clock(latest)` as a conditional write that sets the number to the larger of the two. Give
+   `Raise::Conflict` when contention aborted the write: the driver then keeps its earlier raise.
 3. In the step of each commit and each replay insert with a deadline, refuse when the number is at or after the
    deadline (`Commit::Expired`, `Inserted::Expired`).
 
@@ -126,6 +127,10 @@ its own reading before it removes a record.
 | Some driver raises the record in each period | Each commit and each replay insert that lands after its deadline refuses |
 | Every driver stops, or no clock source has a bound | The record stops. A request in flight can land after its deadline, up to the next raise. A replay insert still accepts each signature once, because the expiry pass raises the record before it removes a replay record |
 | A driver whose latest raise is not after the audit time of a proposal with a deadline | `driver.submit` refuses with `driver::Error::Clock` (recovery `Restart`), and the binding never gets the proposal. Raise the clock, then retry |
+
+A store whose transactions conflict on a shared item, as DynamoDB transactions do, keeps the instance number, the
+clock record, and the replay floor in several copies, so that two requests rarely read one item. [Spread the records
+that each request reads](storage-binding.md) gives the rules, and `models/replica-commit/CopyFence.tla` checks them.
 
 A deadline of a binding with a clock record refuses up to the lease and twice the bound of the clock earlier than at a
 binding with `Clock::Step`. The [store clock model](../../models/store-clock/README.md) checks these results, and the

@@ -278,9 +278,9 @@ impl Store for Broken {
         Ok(Expiry::Removed(removed))
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, Error> {
         if self.defect == Defect::IgnoredRaise {
-            return Ok(());
+            return Ok(store::Raise::Done);
         }
         self.memory.raise_clock(latest).await
     }
@@ -441,7 +441,7 @@ impl Store for Measured {
         self.memory.remove(keys, before, instance).await
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), Error> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, Error> {
         self.memory.raise_clock(latest).await
     }
 

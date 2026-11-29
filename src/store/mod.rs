@@ -667,11 +667,13 @@ pub trait Store {
     /// record is at or after the deadline.
     fn commit(&mut self, proposal: &Proposal, instance: Instance) -> impl Future<Output = Result<Commit, Self::Error>>;
 
-    /// Raises the clock record of a binding with [`Clock::Record`] to at least `latest`, in one atomic write that never
-    /// lowers it. Keep the record where a restore cannot lower it, as the instance number. A store that pays for each
-    /// record in a transaction keeps it in the record of the instance number, which each commit reads anyway. A binding
-    /// with [`Clock::Step`] has no clock record: it gives `Ok(())`, and the driver never calls it.
-    fn raise_clock(&mut self, latest: Duration) -> impl Future<Output = Result<(), Self::Error>>;
+    /// Raises the clock record of a binding with [`Clock::Record`] to at least `latest`, with writes that never lower
+    /// it. Keep the record where a restore cannot lower it, as the instance number, and in the same record: each commit
+    /// reads that record anyway. A binding that keeps copies of the record raises each copy, and gives [`Raise::Done`]
+    /// only when each copy is at or after `latest`. Give [`Raise::Conflict`] when the store confirms that contention
+    /// aborted the write of a copy. A binding with [`Clock::Step`] has no clock record: it gives [`Raise::Done`], and the
+    /// driver never calls it.
+    fn raise_clock(&mut self, latest: Duration) -> impl Future<Output = Result<Raise, Self::Error>>;
 
     /// The outcome record of the operation identity `id`, or `None` when the store has none. It reads the record of
     /// [`outcome_record`] with [`Store::read`], so a binding implements no other primitive for it. A record in another
@@ -801,6 +803,16 @@ pub enum Clock {
     /// [`CLOCK_PERIOD`]. When every driver stops, a request in flight can land after its deadline, and a replay insert
     /// still accepts each signature once (`models/store-clock`).
     Record,
+}
+
+/// The result of a raise of a clock record ([`Store::raise_clock`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Raise {
+    /// The clock record, and each copy of it, is at or after the time of the raise.
+    Done,
+    /// The store confirmed that contention aborted the write of a copy, so a copy can be below the time. The driver
+    /// keeps its earlier raise, and the next raise writes again.
+    Conflict,
 }
 
 /// The time after the latest time of a reading that a raise of a clock record ([`Clock::Record`]) covers. A commit with

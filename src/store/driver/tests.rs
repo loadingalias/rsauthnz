@@ -250,6 +250,8 @@ struct Double {
     instance: u64,
     /// The seconds since the Unix epoch of each reading of the clock, with no uncertainty.
     clock: u64,
+    /// The raises of the clock record that conflict next.
+    conflicts: u32,
 }
 
 impl Double {
@@ -302,7 +304,12 @@ impl Double {
                     .take(limit.get())
                     .collect(),
             ),
-            Effect::RaiseClock(_) => Output::Raised,
+            Effect::RaiseClock(_) => Output::Raised(if self.conflicts > 0 {
+                self.conflicts -= 1;
+                store::Raise::Conflict
+            } else {
+                store::Raise::Done
+            }),
             Effect::Remove(keys, before, instance) => {
                 if instance.0 != self.instance {
                     return Output::Removed(Expiry::Superseded);
@@ -979,8 +986,8 @@ fn a_commit_bound_below_the_largest_commit_refuses_at_the_construction() {
 
 /// A binding with a clock record reads no clock in its commit, so the driver raises the record at its start and at each
 /// call of `raise_clock`, to the latest time of the reading plus the lease. A proposal with a deadline whose audit time
-/// can be at or after the latest raise refuses before the binding gets it: every driver may have stopped its raises. It
-/// is admitted after the next raise.
+/// can be at or after the latest raise refuses before the binding gets it: every driver may have stopped its raises. A
+/// raise that conflicts at a copy of the record does not count. The proposal is admitted after the next raise.
 #[test]
 fn a_driver_refuses_a_deadline_at_its_latest_raise_of_the_clock_record() {
     let record = Declaration {
@@ -999,9 +1006,15 @@ fn a_driver_refuses_a_deadline_at_its_latest_raise_of_the_clock_record() {
         proposal
     };
     assert_eq!(harness.driver.submit(decided(), Plan::default()), Err(Error::Clock));
+    // A raise that conflicts can leave a copy of the record below it, so the driver keeps its earlier raise.
+    harness.double.conflicts = 1;
     harness.driver.raise_clock(late);
     harness.run(|_| None);
     assert!(harness.events.contains(&Event::RaiseClock(lease + store::CLOCK_LEASE)));
+    assert_eq!(harness.driver.status(), Status::Serving);
+    assert_eq!(harness.driver.submit(decided(), Plan::default()), Err(Error::Clock));
+    harness.driver.raise_clock(late);
+    harness.run(|_| None);
     assert_matches!(harness.driver.submit(decided(), Plan::default()), Ok(_));
 }
 

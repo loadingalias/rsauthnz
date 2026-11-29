@@ -253,8 +253,8 @@ pub enum Output {
     Synced(JournalWrite),
     /// The journal entries.
     Journal(Vec<super::Entry>),
-    /// The binding raised its clock record.
-    Raised,
+    /// The result of the raise of the clock record.
+    Raised(super::Raise),
     /// The primitive failed. It is a crash, and the binding does not retry it.
     Failed,
 }
@@ -1226,10 +1226,13 @@ impl Work {
             Self::Advance(advance) => advance.give(core, output),
             Self::Reserve(reserve) => reserve.give(core, output),
             Self::Raise(latest) => {
-                let (Output::Raised, Some(raised)) = (output, latest.take()) else {
+                let (Output::Raised(raise), Some(raised)) = (output, latest.take()) else {
                     return Err(Error::Binding);
                 };
-                core.clock = core.clock.max(Some(raised));
+                // A raise that conflicted leaves a copy below it, so the driver keeps its earlier raise.
+                if raise == super::Raise::Done {
+                    core.clock = core.clock.max(Some(raised));
+                }
                 Ok(())
             }
         }

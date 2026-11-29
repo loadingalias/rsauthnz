@@ -270,7 +270,7 @@ impl Store for Counting<'_> {
         self.memory.remove(keys, before, instance).await
     }
 
-    async fn raise_clock(&mut self, latest: Duration) -> Result<(), memory::Error> {
+    async fn raise_clock(&mut self, latest: Duration) -> Result<rsauthnz::store::Raise, memory::Error> {
         self.memory.raise_clock(latest).await
     }
 

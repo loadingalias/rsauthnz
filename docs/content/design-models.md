@@ -11,6 +11,7 @@ The [replica commit model](../../models/replica-commit/README.md) checks the des
 It covers peer restarts, competing passkey removals, and an acknowledged revocation after restore.
 Its [shared recovery checks](../../models/replica-commit/README.md#shared-recovery) cover abandoned commits, delayed journal writes, snapshot marks, and counter reservations.
 Its [repeated-key check](../../models/replica-commit/README.md#a-key-that-names-a-record-again) covers a key that names a record again after its end.
+Its [copy fence](../../models/replica-commit/README.md#copies-of-the-instance-number) covers a store that keeps the instance number in several copies.
 The Rust driver keeps these rules for several servers on one store ([Run several servers on one store](servers.md)).
 
 The [store clock model](../../models/store-clock/README.md) checks the deadline of a commit and of a replay insert at a

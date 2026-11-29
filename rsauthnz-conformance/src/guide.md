@@ -113,6 +113,31 @@ permits a restore only after a crash, and no commit of the run before the restor
 Never install a new number in [`Store::instance`]. A join that installs one fences each server of the open instance:
 their commits refuse with [`Commit::Superseded`], and the suite case `Servers` fails.
 
+### Spread the records that each request reads
+
+Each commit compares the instance number. Each replay insert reads the replay floor, and at a binding with a clock
+record ([`Clock::Record`]) each commit or insert with a deadline reads that record. In a store whose transactions
+conflict on a shared item, as DynamoDB transactions do, one such item lets only one request at a time commit. Keep
+the instance number, the clock record, and the replay floor in several copies, each copy in its own item:
+
+1. Give each request one copy, for example by the operation identity of a commit or the share of an insert. The
+   request compares the instance number, the clock record, and the floor of that copy.
+2. In [`Store::start`], take the next number from copy 1 in one atomic increment. Then raise each other copy to it,
+   with a write that never lowers a copy. Return only when each copy holds the number. A start that crashes before
+   that leaves some copies behind, and the next start raises them all.
+3. In [`Store::instance`], read copy 1.
+4. In [`Store::raise_clock`], raise the clock record of each copy. Give [`Raise::Done`] only when each copy is at or
+   after the time, and [`Raise::Conflict`] when contention aborted a write.
+5. When a commit writes the replay floor ([`floor_key`]), write the floor to each copy before the commit returns. An
+   insert at a copy with an earlier floor refuses with [`Inserted::Floor`], which is safe.
+
+The model `models/replica-commit/CopyFence.tla` checks rules 2 and 3: no commit of an earlier instance lands after a
+start returned. The count of the replay records of signatures stays one shared item, so the inserts of signatures
+still contend on it.
+
+[`Raise::Done`]: rsauthnz::store::Raise::Done
+[`Raise::Conflict`]: rsauthnz::store::Raise::Conflict
+
 [`Store::start`]: rsauthnz::store::Store::start
 [`Store::instance`]: rsauthnz::store::Store::instance
 [`Instance`]: rsauthnz::store::Instance
@@ -386,7 +411,7 @@ async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Out
         Effect::RaiseClock(latest) => binding
             .raise_clock(latest)
             .await
-            .map_or(Output::Failed, |()| Output::Raised),
+            .map_or(Output::Failed, Output::Raised),
         Effect::Range(prefix, after, limit) => binding
             .range(prefix, after, limit)
             .await
