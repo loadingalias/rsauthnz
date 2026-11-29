@@ -18,6 +18,7 @@ use super::{
 use crate::agent::{Holder, Identity};
 use crate::authz::Policy;
 use crate::cbor::Value;
+use crate::clear::cleared;
 use crate::cose::TrustedKey;
 use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
 use crate::custody::Handle;
@@ -297,9 +298,11 @@ impl Bridge {
         ];
         let [grant_type, code, redirect_uri, client, verifier, resource] =
             form::parameters(body, names, REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
-        (grant_type.as_deref() == Some("authorization_code")).ok_or(Error::GrantType)?;
-        let client = client.and_then(|id| self.client(&id)).ok_or(Error::Client)?;
-        let value = code.as_deref().and_then(digest).ok_or(Error::Code)?;
+        (form::text(&grant_type) == Some("authorization_code")).ok_or(Error::GrantType)?;
+        let client = form::text(&client)
+            .and_then(|id| self.client(id))
+            .ok_or(Error::Client)?;
+        let value = form::text(&code).and_then(digest).ok_or(Error::Code)?;
         let authority = &self.grants.authority;
         let key = code_key(authority, &value);
         let record = store.read(&key).await.map_err(Failure::Store)?.ok_or(Error::Code)?;
@@ -310,13 +313,15 @@ impl Bridge {
             return self.reused(store, &value, key, &record, &code, now).await;
         }
         (*code.client == *client.id).ok_or(Error::Code)?;
-        (redirect_uri.as_deref() == Some(&*code.redirect)).ok_or(Error::Redirect)?;
+        (form::text(&redirect_uri) == Some(&*code.redirect)).ok_or(Error::Redirect)?;
         let verifier = verifier.ok_or(Error::Verifier)?;
         let form_valid = (43..=128).contains(&verifier.len())
             && verifier
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte));
-        (form_valid && crypto::sha256(verifier.as_bytes()) == code.challenge).ok_or(Error::Verifier)?;
+                .as_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte));
+        let challenged = cleared(|| crypto::sha256(verifier.as_bytes()));
+        (form_valid && challenged == code.challenge).ok_or(Error::Verifier)?;
         let (identity_key, grant_key) = self.keys(&code);
         let [identity, record_of_grant] = store
             .read_pair([&identity_key, &grant_key])
@@ -332,7 +337,7 @@ impl Bridge {
             .ok_or(Error::Record)?;
         (latest < grant.deadline).ok_or(Error::Grant(grant::Error::Expired))?;
         (*policy.version() == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
-        let resource = self.target(resource.as_deref(), &grant).ok_or(Error::Target)?;
+        let resource = self.target(form::text(&resource), &grant).ok_or(Error::Target)?;
         let issued = Duration::from_secs(now.estimate().as_secs());
         let expires = issued.saturating_add(grant::LIFETIME_DEFAULT).min(grant.deadline);
         let serial = Serial(driver.allocate().map_err(Error::Driver)?);

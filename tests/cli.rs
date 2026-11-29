@@ -25,7 +25,7 @@ use rsauthnz::store::{self, Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{self, Change, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule, Snapshot};
-use rsauthnz_conformance::suite::{self, Fault, Subject as _};
+use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscrypto::ChaCha20Rng;
 
 /// The time of the first call.
@@ -141,7 +141,7 @@ impl<'c> World<'c> {
     fn run(&mut self) {
         while let Some(effect) = self.driver.effect() {
             self.log.push_str(&format!("{effect:?}\n"));
-            let output = ready(suite::execute(&mut self.memory, effect));
+            let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect));
             self.log.push_str(&format!("{output:?}\n"));
             self.driver.give(output).unwrap();
         }

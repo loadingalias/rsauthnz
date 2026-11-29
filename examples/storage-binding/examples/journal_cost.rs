@@ -23,9 +23,9 @@ use rscrypto::ChaCha20Rng;
 use rsauthnz::cbor::Value;
 use rsauthnz::id::{AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
-use rsauthnz::store::driver::{Answer, Driver, Effect, Output, Plan, Status};
+use rsauthnz::store::driver::{Answer, Driver, Effect, Plan, Status};
 use rsauthnz::store::journal::{Anchor, Role};
-use rsauthnz::store::{Journal, Kind, Profile, Restore, Store};
+use rsauthnz::store::{Kind, Profile, Restore, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use storage_binding::Files;
@@ -278,42 +278,8 @@ fn settle(driver: &mut Driver, binding: &mut Files, meter: &mut Meter) {
             meter.entries += 1;
             meter.bytes += append.entry().data.len();
         }
-        let output = ready(execute(binding, effect));
+        let output = ready(rsauthnz::store::driver::execute(binding, effect));
         driver.give(output).expect("the output answers its effect");
-    }
-}
-
-/// The output of the primitive call `effect` on `binding`, as in guide step 10.
-async fn execute(binding: &mut Files, effect: Effect<'_>) -> Output {
-    match effect {
-        Effect::Start => binding.start().await.map_or(Output::Failed, Output::Started),
-        Effect::Instance => binding.instance().await.map_or(Output::Failed, Output::Instance),
-        Effect::Read(key) => Store::read(binding, key).await.map_or(Output::Failed, Output::Read),
-        Effect::Commit(proposal, instance) => binding
-            .commit(proposal, instance)
-            .await
-            .map_or(Output::Failed, Output::Committed),
-        Effect::Candidates(kind, before, limit) => binding
-            .candidates(kind, before, limit)
-            .await
-            .map_or(Output::Failed, Output::Candidates),
-        Effect::Remove(keys, before, instance) => binding
-            .remove(keys, before, instance)
-            .await
-            .map_or(Output::Failed, Output::Removed),
-        Effect::RaiseClock(latest) => binding.raise_clock(latest).await.map_or(Output::Failed, Output::Raised),
-        Effect::Range(prefix, after, limit) => binding
-            .range(prefix, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Range),
-        Effect::Append(append, instance) => binding
-            .append(append, instance)
-            .await
-            .map_or(Output::Failed, Output::Appended),
-        Effect::Sync(instance) => binding.sync(instance).await.map_or(Output::Failed, Output::Synced),
-        Effect::ReadJournal(after, limit) => Journal::read(binding, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Journal),
     }
 }
 

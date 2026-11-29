@@ -43,7 +43,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! # use rsauthnz::transition::{Audit, OperationId, Outcome, Prepared, Proposal};
 //! # use rsauthnz_conformance::memory::{Memory, Schedule};
-//! # use rsauthnz_conformance::suite::execute;
 //! use rscrypto::auth::MlDsa65Ed25519;
 //! use rscrypto::ChaCha20Rng;
 //!
@@ -59,10 +58,7 @@
 //! #     let mut memory = Memory::new(Schedule::None);
 //! #     let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
 //! #     let mut settle = |driver: &mut Driver| -> Result<(), Failure> {
-//! #         while let Some(effect) = driver.effect() {
-//! #             let output = ready(execute(&mut memory, effect));
-//! #             driver.give(output)?;
-//! #         }
+//! #         ready(driver.run(&mut memory))?;
 //! #         Ok(())
 //! #     };
 //! #     driver.start(now);

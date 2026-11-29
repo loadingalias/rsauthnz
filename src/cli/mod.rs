@@ -43,7 +43,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{OperationId, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_conformance::suite::execute;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! type Failure = Box<dyn core::error::Error>;
@@ -59,10 +58,7 @@
 //! /// The outcome of the commit of `proposal` with `plan`, after the driver gives each effect to the binding.
 //! fn commit(memory: &mut Memory, driver: &mut Driver, (proposal, plan): (Proposal, Plan)) -> Result<Outcome, Failure> {
 //!     let ticket = driver.submit(proposal, plan)?;
-//!     while let Some(effect) = driver.effect() {
-//!         let output = ready(execute(memory, effect));
-//!         driver.give(output)?;
-//!     }
+//!     ready(driver.run(memory))?;
 //!     match driver.take(ticket) {
 //!         Some(Answer::Outcome(outcome)) => Ok(outcome),
 //!         answer => Err(format!("the commit gave {answer:?}").into()),
@@ -88,10 +84,7 @@
 //! let mut memory = Memory::new(Schedule::None);
 //! let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
-//! while let Some(effect) = driver.effect() {
-//!     let output = ready(execute(&mut memory, effect));
-//!     driver.give(output)?;
-//! }
+//! ready(driver.run(&mut memory))?;
 //!
 //! // 1. The local owner opens the authority and issues a bootstrap value for the administrator `alice`.
 //! let grant = HostGrant { owner: Id::new("acme", "owner")?, origin: Id::new("acme", "build-app")? };

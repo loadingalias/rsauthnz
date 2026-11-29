@@ -311,7 +311,6 @@ use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal};
 use rsauthnz::workload::{self, By, Ceiling, Issuer, Pending, Registration, Replace, Request};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::execute;
 use rscrypto::auth::MlDsa65Ed25519;
 use rscrypto::ChaCha20Rng;
 
@@ -328,10 +327,7 @@ fn ready<F: Future>(future: F) -> F::Output {
 /// Executes each effect of `driver` on the memory binding until it has none. A production binding does the same
 /// with its own primitives.
 fn settle(driver: &mut Driver, memory: &mut Memory) -> Result<(), Failure> {
-    while let Some(effect) = driver.effect() {
-        let output = ready(execute(memory, effect));
-        driver.give(output)?;
-    }
+    ready(driver.run(memory))?;
     Ok(())
 }
 

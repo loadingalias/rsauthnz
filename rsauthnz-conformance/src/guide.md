@@ -385,60 +385,11 @@ A failed sync stops commits too. A confirmed transaction conflict returns [`Comm
 
 ## 10. Run the commit driver
 
-The application drives the binding with [`Driver`]. [`Driver::effect`] gives the next primitive call, an [`Effect`].
-Execute it on the binding, and give the [`Output`] to [`Driver::give`]. Give [`Output::Failed`] for an error. Do not
-retry the primitive. This function is the same for each binding, and `cargo xtask test` compiles it:
-
-```rust
-use rsauthnz::store::driver::{self, Driver, Effect, Output};
-use rsauthnz::store::{Journal, Store};
-
-/// The output of the primitive call `effect` on `binding`. A failed primitive gives `Output::Failed`.
-async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Output {
-    match effect {
-        Effect::Start => binding.start().await.map_or(Output::Failed, Output::Started),
-        Effect::Instance => binding.instance().await.map_or(Output::Failed, Output::Instance),
-        Effect::Read(key) => Store::read(binding, key).await.map_or(Output::Failed, Output::Read),
-        Effect::Commit(proposal, instance) => binding
-            .commit(proposal, instance)
-            .await
-            .map_or(Output::Failed, Output::Committed),
-        Effect::Candidates(kind, before, limit) => binding
-            .candidates(kind, before, limit)
-            .await
-            .map_or(Output::Failed, Output::Candidates),
-        Effect::Remove(keys, before, instance) => binding
-            .remove(keys, before, instance)
-            .await
-            .map_or(Output::Failed, Output::Removed),
-        Effect::RaiseClock(latest) => binding
-            .raise_clock(latest)
-            .await
-            .map_or(Output::Failed, Output::Raised),
-        Effect::Range(prefix, after, limit) => binding
-            .range(prefix, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Range),
-        Effect::Append(append, instance) => binding
-            .append(append, instance)
-            .await
-            .map_or(Output::Failed, Output::Appended),
-        Effect::Sync(instance) => binding.sync(instance).await.map_or(Output::Failed, Output::Synced),
-        Effect::ReadJournal(after, limit) => Journal::read(binding, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Journal),
-    }
-}
-
-/// Executes the effects of `driver` on `binding` until the driver waits for a request.
-async fn settle<B: Store + Journal>(driver: &mut Driver, binding: &mut B) -> Result<(), driver::Error> {
-    while let Some(effect) = driver.effect() {
-        let output = execute(binding, effect).await;
-        driver.give(output)?;
-    }
-    Ok(())
-}
-```
+The application drives the binding with [`Driver`]. [`Driver::run`] gives each primitive call of the driver, an
+[`Effect`], to the binding, and each [`Output`] back to [`Driver::give`], until the driver waits for a request. An error
+of a primitive gives [`Output::Failed`], and nothing retries the primitive. [`Driver::commit`] submits a proposal, runs
+the driver, and recovers a lost reply. [`execute`] makes the call of one effect, for a host that does work between two
+effects, such as a count of the journal appends. These functions are the same for each binding.
 
 1. Make the driver with [`Driver::new`], from the [`Profile`] of the declaration of the binding and the [`Limits`].
    It refuses a record bound below [`record_bytes_min`] ([step 1](#1-declare-the-guarantees)).
@@ -452,8 +403,10 @@ async fn settle<B: Store + Journal>(driver: &mut Driver, binding: &mut B) -> Res
 The documentation of the [`driver`] module gives each operation of the driver and its refusals.
 
 [`driver`]: rsauthnz::store::driver
-[`Driver::effect`]: rsauthnz::store::driver::Driver::effect
 [`Driver::give`]: rsauthnz::store::driver::Driver::give
+[`Driver::run`]: rsauthnz::store::driver::Driver::run
+[`Driver::commit`]: rsauthnz::store::driver::Driver::commit
+[`execute`]: rsauthnz::store::driver::execute
 [`Driver::new`]: rsauthnz::store::driver::Driver::new
 [`Driver::start`]: rsauthnz::store::driver::Driver::start
 [`Driver::status`]: rsauthnz::store::driver::Driver::status

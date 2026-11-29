@@ -40,7 +40,6 @@ use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Outcome, Proposal, Receipt};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite;
 use rscrypto::auth::{EcdsaP256PublicKey, EcdsaP256SecretKey, EcdsaP256Signature};
 use rscrypto::{ChaCha20Rng, Sha256};
 
@@ -72,10 +71,7 @@ fn ready<F: Future>(future: F) -> F::Output {
 
 /// Executes each effect of `driver` on `memory` until it has none.
 fn run(memory: &mut Memory, driver: &mut Driver) {
-    while let Some(effect) = driver.effect() {
-        let output = ready(suite::execute(memory, effect));
-        driver.give(output).expect("the driver takes the output");
-    }
+    ready(driver.run(memory)).expect("the driver takes the output");
 }
 
 /// The receipt of the accepted commit of `proposal`.

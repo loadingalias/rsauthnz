@@ -56,7 +56,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{Dependency, Key, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_conformance::suite::execute;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! type Failure = Box<dyn core::error::Error>;
@@ -71,10 +70,7 @@
 //!
 //! /// Gives each effect of the driver to the binding, until the driver has none.
 //! fn run(memory: &mut Memory, driver: &mut Driver) -> Result<(), Failure> {
-//!     while let Some(effect) = driver.effect() {
-//!         let output = ready(execute(memory, effect));
-//!         driver.give(output)?;
-//!     }
+//!     ready(driver.run(memory))?;
 //!     Ok(())
 //! }
 //!
@@ -160,6 +156,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes};
 use crate::account::{Fresh, generation::Epoch};
 use crate::authz;
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::cose::{self, Key, TrustedKey};
 use crate::crypto::{self, Algorithm};
 use crate::evidence::{Backup, Evidence, Method};
@@ -741,7 +738,7 @@ impl RelyingParty {
         let earliest = now.earliest().map_err(Error::Time)?;
         let created = u64::try_from(earliest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         challenge[32..40].copy_from_slice(&created.to_be_bytes());
-        let tag = crypto::hmac_sha256(self.key.as_bytes(), &self.signed(SIGN_IN_FORM, &challenge[..40]));
+        let tag = cleared(|| crypto::hmac_sha256(self.key.as_bytes(), &self.signed(SIGN_IN_FORM, &challenge[..40])));
         challenge[40..].copy_from_slice(&tag);
         // The ID can grow six times by its escapes. The rest is less than 512 bytes.
         let mut out = vec![0; 512 + 6 * self.id.len()];
@@ -868,7 +865,7 @@ impl RelyingParty {
         random.fill_bytes(&mut challenge);
         challenge.extend_from_slice(&created.to_be_bytes());
         challenge.extend_from_slice(bound);
-        let tag = crypto::hmac_sha256(self.key.as_bytes(), &self.signed(form, &challenge));
+        let tag = cleared(|| crypto::hmac_sha256(self.key.as_bytes(), &self.signed(form, &challenge)));
         challenge.extend_from_slice(&tag);
         Ok(challenge)
     }
@@ -886,7 +883,8 @@ impl RelyingParty {
         (challenge.len() == 40 + bound_bytes + 32).ok_or(Error::Challenge)?;
         let (body, tag) = challenge.split_at(40 + bound_bytes);
         let tag = <&[u8; 32]>::try_from(tag).map_err(|_| Error::Challenge)?;
-        crypto::hmac_sha256_verify(self.key.as_bytes(), &self.signed(form, body), tag).ok_or(Error::Challenge)?;
+        cleared(|| crypto::hmac_sha256_verify(self.key.as_bytes(), &self.signed(form, body), tag))
+            .ok_or(Error::Challenge)?;
         let (head, bound) = body.split_at(40);
         let time = head.last_chunk::<8>().ok_or(Error::Challenge)?;
         let created = Duration::from_nanos(u64::from_be_bytes(*time));
@@ -909,7 +907,7 @@ impl RelyingParty {
     fn created(&self, challenge: &[u8]) -> Result<Duration, Error> {
         let (body, tag) = challenge.split_at_checked(40).ok_or(Error::Challenge)?;
         let tag = <&[u8; 32]>::try_from(tag).map_err(|_| Error::Challenge)?;
-        crypto::hmac_sha256_verify(self.key.as_bytes(), &self.signed(SIGN_IN_FORM, body), tag)
+        cleared(|| crypto::hmac_sha256_verify(self.key.as_bytes(), &self.signed(SIGN_IN_FORM, body), tag))
             .ok_or(Error::Challenge)?;
         let time = body.last_chunk::<8>().ok_or(Error::Challenge)?;
         Ok(Duration::from_nanos(u64::from_be_bytes(*time)))
@@ -1073,6 +1071,11 @@ impl Response {
     /// ([`RelyingParty::activate`]), or of a recovery ([`RelyingParty::recover`]). [`Error::Dit`] if this build on this
     /// CPU cannot decode the challenge with data-independent timing.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
+        cleared(|| Self::read(json))
+    }
+
+    /// The reader of [`Self::parse`], in the frames that [`cleared`] zeroes.
+    fn read(json: &[u8]) -> Result<Self, Error> {
         let mut fields = Fields::read(json)?;
         let id = fields.credential()?;
         let client_data = ClientData::parse(&fields.client_data()?, "webauthn.create")?;
@@ -1123,6 +1126,11 @@ impl Assertion {
     /// the form, such as a `clientDataJSON` that is not JSON of the type `webauthn.get`. [`Error::Dit`] if this build on
     /// this CPU cannot decode the challenge with data-independent timing.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
+        cleared(|| Self::read(json))
+    }
+
+    /// The reader of [`Self::parse`], in the frames that [`cleared`] zeroes.
+    fn read(json: &[u8]) -> Result<Self, Error> {
         let mut fields = Fields::read(json)?;
         let id = fields.credential()?;
         let client_data_json = fields.client_data()?;

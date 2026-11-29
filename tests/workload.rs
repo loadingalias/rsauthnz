@@ -30,7 +30,7 @@ use rsauthnz::workload::{
     Retire, Revocation, Target,
 };
 use rsauthnz_conformance::memory::{Memory, Schedule, Snapshot};
-use rsauthnz_conformance::suite::{self, Fault, Subject as _};
+use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscrypto::ChaCha20Rng;
 use rscrypto::auth::{CompositeMlDsaError, Ed25519SecretKey, MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
 
@@ -227,10 +227,7 @@ impl Node {
 
     /// Executes each effect of the driver until it has none.
     fn run(&mut self) {
-        while let Some(effect) = self.driver.effect() {
-            let output = ready(suite::execute(&mut self.memory, effect));
-            self.driver.give(output).unwrap();
-        }
+        ready(self.driver.run(&mut self.memory)).unwrap();
     }
 
     /// A start after a crash.

@@ -15,6 +15,7 @@ use super::{Bridge, Client, DETAILS_TYPE, Error, REQUEST_BYTES_MAX, Resource, ST
 use crate::account::Fresh;
 use crate::authz::Policy;
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::credential::Release;
 use crate::crypto;
 use crate::form::{self, Form};
@@ -208,34 +209,33 @@ impl Bridge {
             scope,
             details,
         ] = form::parameters(query.as_bytes(), names, REQUEST_BYTES_MAX).ok_or(Refusal::Show(Error::Malformed))?;
-        let client = client
-            .and_then(|client| self.client(&client))
+        let client = form::text(&client)
+            .and_then(|client| self.client(client))
             .ok_or(Refusal::Show(Error::Client))?;
-        let target = redirect_uri
-            .filter(|uri| client.redirects.contains(uri))
+        let target = form::text(&redirect_uri)
+            .filter(|uri| client.redirects.iter().any(|known| known == uri))
             .ok_or(Refusal::Show(Error::Redirect))?;
         let state_valid = state.as_ref().is_none_or(|state| state.len() <= STATE_BYTES_MAX);
         let state = state.filter(|_| state_valid);
         let refuse = |error: Error| Refusal::Redirect {
             error,
-            location: redirect(&target, &[("error", error.code())], state.as_deref(), &self.issuer),
+            location: redirect(target, &[("error", error.code())], form::text(&state), &self.issuer),
         };
         if !state_valid {
             return Err(refuse(Error::Malformed));
         }
-        if response_type.as_deref() != Some("code") {
+        if form::text(&response_type) != Some("code") {
             return Err(refuse(Error::ResponseType));
         }
         let challenge = challenge
-            .filter(|_| method.as_deref() == Some("S256"))
-            .and_then(|challenge| digest(&challenge))
+            .filter(|_| form::text(&method) == Some("S256"))
+            .and_then(|challenge| digest(challenge.as_str()))
             .ok_or_else(|| refuse(Error::Challenge))?;
-        let resource = resource
-            .and_then(|uri| self.resource(&uri))
+        let resource = form::text(&resource)
+            .and_then(|uri| self.resource(uri))
             .ok_or_else(|| refuse(Error::Target))?;
         let mut requested = Vec::new();
-        for name in scope
-            .as_deref()
+        for name in form::text(&scope)
             .unwrap_or_default()
             .split(' ')
             .filter(|name| !name.is_empty())
@@ -251,7 +251,7 @@ impl Bridge {
             });
         }
         if let Some(details) = details {
-            read_details(&details, &mut requested).ok_or_else(|| refuse(Error::Details))?;
+            read_details(details.as_str(), &mut requested).ok_or_else(|| refuse(Error::Details))?;
         }
         if requested.len() > self.grants.limits.permissions {
             return Err(refuse(Error::Details));
@@ -259,7 +259,7 @@ impl Bridge {
         Ok(Authorization {
             client: client.clone(),
             redirect: target.into(),
-            state: state.map(String::into_boxed_str),
+            state: state.map(|state| state.as_str().into()),
             challenge,
             resource: resource.clone(),
             requested,
@@ -347,12 +347,17 @@ impl Bridge {
             revision,
         );
         self.grants.write(&mut proposal, &grant, None).map_err(Error::Grant)?;
-        let mut value = [0; 32];
-        random.fill_bytes(&mut value);
-        let mut text = [0; 43];
-        Url.encode(&value, &mut text)
-            .expect("32 bytes have 43 base64url characters");
-        let key = code_key(&self.grants.authority, &value);
+        // The code: 32 random bytes, its text in an allocation of its exact length that the artifact keeps and clears,
+        // the key of its record, and the digest that releases it.
+        let (key, text, digest) = cleared(|| {
+            let mut value = [0; 32];
+            random.fill_bytes(&mut value);
+            let mut text = vec![0; 43];
+            Url.encode(&value, &mut text)
+                .expect("32 bytes have 43 base64url characters");
+            let digest = crypto::sha256(&text);
+            (code_key(&self.grants.authority, &value), text, digest)
+        });
         let code = Code {
             client: client.id.as_str().into(),
             redirect: authorization.redirect.clone(),
@@ -378,11 +383,11 @@ impl Bridge {
             })
             .map_err(Error::Transition)?;
         proposal
-            .prepare(Prepared::new(text.to_vec(), key, version))
+            .prepare(Prepared::new(text, key, version))
             .map_err(Error::Transition)?;
         let approved = Approved {
             operation,
-            digest: crypto::sha256(&text),
+            digest,
             agent: identity.agent,
             redirect: authorization.redirect.clone(),
             state: authorization.state.clone(),

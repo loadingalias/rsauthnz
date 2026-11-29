@@ -61,7 +61,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{OperationId, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_conformance::suite::execute;
 //! use rscrypto::ChaCha20Rng;
 //! use rscrypto::auth::MlDsa65Ed25519;
 //!
@@ -77,10 +76,7 @@
 //!
 //! /// Gives each effect of the driver to the binding, until the driver waits.
 //! fn settle(memory: &mut Memory, driver: &mut Driver) -> Result<(), Failure> {
-//!     while let Some(effect) = driver.effect() {
-//!         let output = ready(execute(memory, effect));
-//!         driver.give(output)?;
-//!     }
+//!     ready(driver.run(memory))?;
 //!     Ok(())
 //! }
 //!
@@ -169,6 +165,8 @@ use core::time::Duration;
 use rscodec::hex;
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
+use crate::clear::cleared;
+
 use crate::cbor::{self, Value};
 use crate::cli::{self, Call, Challenge};
 use crate::cose::{PublicKey, Sign1, TrustedKey};
@@ -247,12 +245,14 @@ impl Bootstrap {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let digits = text.strip_prefix(PREFIX).ok_or(Error::Form)?.as_bytes();
         (digits.len() == 64).ok_or(Error::Form)?;
-        SecretBytes::try_fill_with(|secret| {
-            rscodec::with_dit(|dit| hex::decode_secret(dit, digits, secret).map(drop))
-                .map_err(|_| Error::Dit)?
-                .map_err(|_| Error::Form)
+        cleared(|| {
+            SecretBytes::try_fill_with(|secret| {
+                rscodec::with_dit(|dit| hex::decode_secret(dit, digits, secret).map(drop))
+                    .map_err(|_| Error::Dit)?
+                    .map_err(|_| Error::Form)
+            })
+            .map(Self)
         })
-        .map(Self)
     }
 
     /// A new value from `random`, drawn into its owner.
@@ -395,8 +395,11 @@ impl Authority {
         let expires = issued
             .checked_add(LIFETIME.as_secs())
             .ok_or(Error::Time(TimeError::Overflow))?;
-        let value = Bootstrap::random(random);
-        let identity = self.identity(&value);
+        let (value, identity) = cleared(|| {
+            let value = Bootstrap::random(random);
+            let identity = self.identity(&value);
+            (value, identity)
+        });
         let value_data = encode(&[
             Value::Text(VALUE_FORM),
             administrator.to_cbor(),
@@ -471,7 +474,7 @@ impl Authority {
             })
             .map_err(Error::Transition)?;
         proposal
-            .prepare(Prepared::new(value.text()?, key, version))
+            .prepare(Prepared::new(cleared(|| value.text())?, key, version))
             .map_err(Error::Transition)?;
         Ok((proposal, Plan::default()))
     }
@@ -504,7 +507,7 @@ impl Authority {
         now: Reading,
     ) -> Result<Pending<'_>, Failure<S::Error>> {
         now.latest().map_err(Error::Time)?;
-        let identity = self.identity(value);
+        let identity = cleared(|| self.identity(value));
         let key = value_key(&identity);
         let record = read(store, &key).await?.ok_or(Error::Unknown)?;
         let (administrator, issued, ends) = self.value(&record).ok_or(Error::Record)?;

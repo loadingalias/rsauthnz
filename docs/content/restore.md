@@ -206,6 +206,14 @@ fn run(driver: &mut Driver, mut execute: impl FnMut(Effect<'_>) -> Output) {
 data, and never their bytes, because they hold record forms such as the claims of a CLI credential. Thus an executor
 can log each effect.
 
+The core gives this loop for each binding that implements `Store` and `Journal`:
+
+| Operation | Use |
+| --- | --- |
+| `driver.run(&mut binding).await` | Gives each effect to its primitive and each output back, until the driver waits |
+| `driver.commit(&mut binding, proposal, plan, now).await` | Submits the proposal, runs the driver, and gives the `Outcome`. After a lost reply, it starts the driver again and recovers the operation ([Recover a lost reply](servers.md#recover-a-lost-reply)), so it never repeats one |
+| `store::driver::execute(&mut binding, effect).await` | The output of one effect, for a host that does work between two effects, such as a count of journal appends |
+
 The binding reads its own clock for the commit of a proposal with a deadline (`proposal.until`), in the atomic step
 of the commit ([Commit](storage.md#commit)). The driver reads no clock for it. A test gives a controlled clock:
 `memory.set_clock(reading)`, or `Subject::set_clock` of the conformance suite.

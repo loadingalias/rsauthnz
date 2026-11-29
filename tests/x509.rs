@@ -26,7 +26,6 @@ use rsauthnz::x509::{
     Serial, Timestamp, Usage, Validity,
 };
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite;
 use rscodec::base64::Profile::Standard;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
@@ -125,10 +124,7 @@ impl Node {
     }
 
     fn run(&mut self) {
-        while let Some(effect) = self.driver.effect() {
-            let output = ready(suite::execute(&mut self.memory, effect));
-            self.driver.give(output).expect("the driver takes the output");
-        }
+        ready(self.driver.run(&mut self.memory)).expect("the driver takes the output");
     }
 
     /// The proposal of the issue `name` of the certificate of `draft` with the signature `signature`.

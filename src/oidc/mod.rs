@@ -63,6 +63,7 @@ use rscodec::json::{self, Profile::IJson, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretBytes, SecretVec};
 
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::crypto::{self, Algorithm};
 use crate::form::{self, Form};
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
@@ -377,9 +378,11 @@ impl RelyingParty {
             .estimate()
             .checked_add(LOGIN_LIFETIME)
             .ok_or(Error::Time(TimeError::Overflow))?;
-        let mut secret = [0; 32];
-        random.fill_bytes(&mut secret);
-        let binding = Binding::from_bytes(secret);
+        let binding = cleared(|| {
+            let mut secret = [0; 32];
+            random.fill_bytes(&mut secret);
+            Binding::from_bytes(secret)
+        });
         let state = binding.value(STATE);
         let key = self.login_key(&state);
         let audit = Audit {
@@ -475,12 +478,12 @@ impl RelyingParty {
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
         (issuer.mode == mode).ok_or(Error::ResponseMode)?;
         match iss {
-            Some(iss) => (*iss == *issuer.id).ok_or(Error::Mixup)?,
+            Some(iss) => (iss.as_str() == &*issuer.id).ok_or(Error::Mixup)?,
             None => (issuer.iss == IssParameter::Optional).ok_or(Error::Mixup)?,
         }
         error.is_none().ok_or(Error::Provider)?;
         let code = code.ok_or(Error::Malformed)?;
-        let request = issuer.token_request(&code, binding);
+        let request = issuer.token_request(code.as_str(), binding);
         Ok(Exchange {
             issuer,
             request,
@@ -558,6 +561,12 @@ impl Issuer {
 
     /// The token request of the authorization code `code`, with the PKCE verifier of `binding`.
     fn token_request(&self, code: &str, binding: &Binding) -> TokenRequest {
+        cleared(|| self.token_request_of(code, binding))
+    }
+
+    /// The token request of [`Self::token_request`], in the frames that [`cleared`] zeroes: its form and its
+    /// authorization hold the client secret and the code verifier.
+    fn token_request_of(&self, code: &str, binding: &Binding) -> TokenRequest {
         let mut form = Form::new(String::new());
         form.pair("grant_type", "authorization_code");
         form.pair("code", code);
@@ -622,11 +631,13 @@ impl Binding {
 
     /// The base64url of the HMAC-SHA256 tag of `label` under the secret.
     fn value(&self, label: &[u8]) -> [u8; 43] {
-        let tag = crypto::hmac_sha256(self.0.as_bytes(), label);
-        let mut out = [0; 43];
-        Url.encode(&tag, &mut out)
-            .expect("32 bytes have 43 base64url characters");
-        out
+        cleared(|| {
+            let tag = crypto::hmac_sha256(self.0.as_bytes(), label);
+            let mut out = [0; 43];
+            Url.encode(&tag, &mut out)
+                .expect("32 bytes have 43 base64url characters");
+            out
+        })
     }
 }
 

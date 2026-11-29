@@ -48,7 +48,7 @@ use rscrypto::ChaCha20Rng;
 use rsauthnz::cbor::Value;
 use rsauthnz::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
-use rsauthnz::store::driver::{self, Answer, Driver, Effect, Lookup, Output, Plan, Status, Ticket};
+use rsauthnz::store::driver::{self, Answer, Driver, Effect, Lookup, Output, Plan, Status, Ticket, execute};
 use rsauthnz::store::journal::{Anchor, History, Mark, Role};
 use rsauthnz::store::{
     CrashInjection, Declaration, Journal, Kind, Profile, Record, Restore, Sequence, Store, audit_record,
@@ -653,41 +653,6 @@ fn seed() -> (Proposal, Plan) {
         ..Plan::default()
     };
     (build.done(), plan)
-}
-
-/// The output of the primitive call `effect` on `binding`, for [`Driver::give`]. A failed primitive gives
-/// [`Output::Failed`]. A test or an example that drives a [`Driver`] on a binding gives each effect to this function.
-pub async fn execute<S: Subject>(binding: &mut S, effect: Effect<'_>) -> Output {
-    match effect {
-        Effect::Start => binding.start().await.map_or(Output::Failed, Output::Started),
-        Effect::Instance => binding.instance().await.map_or(Output::Failed, Output::Instance),
-        Effect::Read(key) => Store::read(binding, key).await.map_or(Output::Failed, Output::Read),
-        Effect::Commit(proposal, instance) => binding
-            .commit(proposal, instance)
-            .await
-            .map_or(Output::Failed, Output::Committed),
-        Effect::Candidates(kind, before, limit) => binding
-            .candidates(kind, before, limit)
-            .await
-            .map_or(Output::Failed, Output::Candidates),
-        Effect::Remove(keys, before, instance) => binding
-            .remove(keys, before, instance)
-            .await
-            .map_or(Output::Failed, Output::Removed),
-        Effect::RaiseClock(latest) => binding.raise_clock(latest).await.map_or(Output::Failed, Output::Raised),
-        Effect::Range(prefix, after, limit) => binding
-            .range(prefix, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Range),
-        Effect::Append(append, instance) => binding
-            .append(append, instance)
-            .await
-            .map_or(Output::Failed, Output::Appended),
-        Effect::Sync(instance) => binding.sync(instance).await.map_or(Output::Failed, Output::Synced),
-        Effect::ReadJournal(after, limit) => Journal::read(binding, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Journal),
-    }
 }
 
 /// The outputs of `first` and `second`, which run at the same time: each poll polls each one that is not ready.

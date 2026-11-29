@@ -2,7 +2,8 @@
 //! bounded reader, for the relying party ([`crate::oidc`]) and the bearer bridge ([`crate::bridge`]).
 
 use alloc::string::String;
-use alloc::vec::Vec;
+
+use rscrypto::{SecretString, SecretVec};
 
 /// A form encoding under construction.
 pub(crate) struct Form(String);
@@ -51,18 +52,19 @@ impl Form {
 
 /// The values of the parameters `names` of the form encoding `params` of at most `bytes_max` bytes, in order. Each
 /// other parameter is ignored. `None` if `params` is longer, does not decode, or has a parameter of `names` twice
-/// (RFC 6749, section 3.1).
+/// (RFC 6749, section 3.1). A value can be a secret, such as a code or a code verifier, so each one is in memory that is
+/// cleared when it drops.
 pub(crate) fn parameters<const N: usize>(
     params: &[u8],
     names: [&str; N],
     bytes_max: usize,
-) -> Option<[Option<String>; N]> {
+) -> Option<[Option<SecretString>; N]> {
     (params.len() <= bytes_max).then_some(())?;
     let mut found = [const { None }; N];
     for pair in params.split(|&byte| byte == b'&').filter(|pair| !pair.is_empty()) {
         let (name, value) = pair.split_once(|&byte| byte == b'=').unwrap_or((pair, b""));
         let name = decode(name)?;
-        if let Some(at) = names.iter().position(|known| *known == name) {
+        if let Some(at) = names.iter().position(|known| *known == name.as_str()) {
             found[at].is_none().then_some(())?;
             found[at] = Some(decode(value)?);
         }
@@ -70,20 +72,44 @@ pub(crate) fn parameters<const N: usize>(
     Some(found)
 }
 
-/// The text of the form-encoded value `value`: `+` is a space, and `%XX` is the byte `XX`. The text is UTF-8.
-fn decode(value: &[u8]) -> Option<String> {
-    let mut out = Vec::with_capacity(value.len());
-    let mut bytes = value.iter();
-    while let Some(&byte) = bytes.next() {
-        out.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let mut digit = || bytes.next().and_then(|digit| char::from(*digit).to_digit(16));
-                let (high, low) = (digit()?, digit()?);
-                u8::try_from(high * 16 + low).ok()?
-            }
-            byte => byte,
-        });
+/// The text of the parameter `value` of [`parameters`], or `None` when the form has no such parameter.
+pub(crate) fn text(value: &Option<SecretString>) -> Option<&str> {
+    value.as_ref().map(SecretString::as_str)
+}
+
+/// The text of the form-encoded value `value`: `+` is a space, and `%XX` is the byte `XX`. The text is UTF-8. A first
+/// pass checks each escape and counts the bytes, so the text has one allocation of its exact length, which clears
+/// itself on each refusal.
+fn decode(value: &[u8]) -> Option<SecretString> {
+    let digit = |byte: u8| char::from(byte).to_digit(16).and_then(|digit| u8::try_from(digit).ok());
+    let mut len = 0_usize;
+    let mut at = 0;
+    while let Some(&byte) = value.get(at) {
+        at += if byte == b'%' {
+            digit(*value.get(at + 1)?)?;
+            digit(*value.get(at + 2)?)?;
+            3
+        } else {
+            1
+        };
+        len += 1;
     }
-    String::from_utf8(out).ok()
+    let text = SecretVec::try_fill_with(len, |out| {
+        let (mut from, mut to) = (0, 0);
+        while let Some(&byte) = value.get(from) {
+            out[to] = match byte {
+                b'+' => b' ',
+                b'%' => digit(value[from + 1]).ok_or(())? << 4 | digit(value[from + 2]).ok_or(())?,
+                byte => byte,
+            };
+            from += if byte == b'%' { 3 } else { 1 };
+            to += 1;
+        }
+        Ok::<_, ()>(())
+    })
+    .ok()?;
+    core::str::from_utf8(text.as_bytes()).ok()?;
+    String::from_utf8(text.into_unprotected_vec())
+        .ok()
+        .map(SecretString::from_string)
 }

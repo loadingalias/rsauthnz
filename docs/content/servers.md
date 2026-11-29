@@ -13,7 +13,7 @@ Each server makes its own driver on its own handle of the binding, with its own 
 the driver an identity, so the internal operations of two drivers never share an identity.
 
 1. Make the driver: `Driver::new(profile, limits, &mut random)`.
-2. Call `driver.start(now)`, and execute the effects until the driver waits. `driver.status()` gives
+2. Call `driver.start(now)`, then `driver.run(&mut binding).await`. `driver.status()` gives
    `Status::Serving`.
 3. Submit, look up, and recover operations on this driver only. A driver is not shared between servers.
 4. At a binding with a clock record (`Clock::Record`), call `driver.raise_clock(now)` at least once in each
@@ -68,8 +68,9 @@ operation. A status read never closes an operation, so only recovery gives a fre
 1. Before the submission, take the recovery handle: `let handle = driver.handle(&proposal)?`. Keep it where a peer
    can read it, for example in the state of the client. It holds the operation identity, its request binding, the
    instance, and the audit time, and no secret.
-2. After `Outcome::Unknown`, call `driver.recover(handle, now)`, execute the effects, and take
-   `Answer::Recovered(result)` with `driver.take(ticket)`.
+2. After `Outcome::Unknown`, call `driver.recover(handle, now)`, then `driver.run(&mut binding).await`, and take
+   `Answer::Recovered(result)` with `driver.take(ticket)`. `driver.commit(&mut binding, proposal, plan, now)` does
+   both steps for you, and gives the recovered result as an `Outcome`.
 
 | `Recovered` | Meaning | The caller |
 | --- | --- | --- |

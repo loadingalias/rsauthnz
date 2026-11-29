@@ -102,7 +102,7 @@ impl World {
 
     /// The session of [`Self::session`], its fresh user verification, and the text of its identifier, which the cookie
     /// of the browser of alice holds.
-    fn signed_in(&mut self) -> (Access, Fresh, Vec<u8>) {
+    pub(super) fn signed_in(&mut self) -> (Access, Fresh, Vec<u8>) {
         let options = self.site.options(at(10));
         let json = Get::new(&self.passkey, RP_ID, ORIGIN, options, HANDLE).json();
         let opened = self.site.opened(&json, at(11), None);

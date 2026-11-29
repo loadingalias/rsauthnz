@@ -45,7 +45,6 @@ use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::execute;
 use rscrypto::ChaCha20Rng;
 
 type Failure = Box<dyn core::error::Error>;
@@ -75,10 +74,7 @@ fn ready<F: Future>(future: F) -> F::Output {
 /// Gives each effect of the driver to the memory binding, until the driver waits. The binding reads the system clock
 /// for each commit with a deadline.
 fn settle(memory: &mut Memory, driver: &mut Driver) -> Result<(), Failure> {
-    while let Some(effect) = driver.effect() {
-        let output = ready(execute(memory, effect));
-        driver.give(output)?;
-    }
+    ready(driver.run(memory))?;
     Ok(())
 }
 

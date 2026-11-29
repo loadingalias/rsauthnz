@@ -18,7 +18,6 @@ use rsauthnz::store::{self, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::execute;
 use rsauthnz_http::{add_signature, signature_draft, verify_signature};
 use rscrypto::ChaCha20Rng;
 use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
@@ -64,10 +63,7 @@ fn issued(claims: &Claims, holder: &[u8; 1984], now: Reading) -> Vec<u8> {
     )
     .expect("the setup of the test");
     let mut settle = |driver: &mut Driver| {
-        while let Some(effect) = driver.effect() {
-            let output = ready(execute(&mut memory, effect));
-            driver.give(output).expect("the setup of the test");
-        }
+        ready(driver.run(&mut memory)).expect("the setup of the test");
     };
     driver.start(now);
     settle(&mut driver);

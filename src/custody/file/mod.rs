@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use rscrypto::ChaCha20Rng;
 
 use super::{Custody, Error, Handle, Isolation, KeyId, Report};
+use crate::clear::cleared;
 use crate::crypto::Algorithm;
 use crate::crypto::secret::SecretKey;
 
@@ -117,9 +118,10 @@ impl Custody for FileCustody {
     }
 
     fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        let (key, public) = SecretKey::generate(algorithm, random)?;
-        let der = key.to_pkcs8()?;
-        drop(key);
+        let (der, public) = cleared(|| {
+            let (key, public) = SecretKey::generate(algorithm, random)?;
+            Ok::<_, Error>((key.to_pkcs8()?, public))
+        })?;
         let path = self.path(id);
         let mut file = os::create(&path).map_err(|error| match error.kind() {
             ErrorKind::AlreadyExists => Error::Exists,
@@ -148,7 +150,7 @@ impl Custody for FileCustody {
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Error> {
         (algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
-        self.load(handle)?.sign(message, random)
+        cleared(|| self.load(handle)?.sign(message, random))
     }
 
     fn delete(&self, id: KeyId) -> Result<(), Error> {

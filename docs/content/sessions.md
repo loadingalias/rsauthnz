@@ -161,7 +161,6 @@ use rsauthnz::store::driver::Driver;
 use rsauthnz::store::{Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::execute;
 use rscrypto::ChaCha20Rng;
 
 /// The output of a future of the memory binding, which is ready at its first poll.
@@ -188,10 +187,7 @@ let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_s
 let mut memory = Memory::new(Schedule::None);
 let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
 driver.start(now);
-while let Some(effect) = driver.effect() {
-    let output = ready(execute(&mut memory, effect));
-    driver.give(output)?;
-}
+ready(driver.run(&mut memory))?;
 
 // An identifier of no session refuses after one paired read.
 let stranger = Identifier::parse(&[b'A'; rsauthnz::session::IDENTIFIER_CHARS])?;

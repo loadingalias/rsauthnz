@@ -14,6 +14,12 @@ mod enroll;
 mod grant;
 #[path = "passkey/recovery.rs"]
 mod recovery;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "passkey/residue.rs"]
+mod residue;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "residue/scan.rs"]
+mod scan;
 #[path = "passkey/servers.rs"]
 mod servers;
 #[path = "passkey/session.rs"]
@@ -39,7 +45,7 @@ use rsauthnz::store::{self, Kind, Profile, Record, Store};
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
 use rsauthnz::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover as _};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::{self, Fault, Subject as _};
+use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
 
@@ -162,10 +168,7 @@ impl Node {
 
     /// Executes each effect of the driver until it has none.
     fn run(&mut self) {
-        while let Some(effect) = self.driver.effect() {
-            let output = ready(suite::execute(&mut self.memory, effect));
-            self.driver.give(output).expect("the driver takes the output");
-        }
+        ready(self.driver.run(&mut self.memory)).expect("the driver takes the output");
     }
 
     /// A start after a crash.

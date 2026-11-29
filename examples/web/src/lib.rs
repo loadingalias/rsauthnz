@@ -41,7 +41,7 @@ use rsauthnz::store::driver::{Answer, Driver, Lookup, Plan};
 use rsauthnz::store::{self, Profile};
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{self, Audit, Change, Dependency, OperationId, Outcome, Proposal, Receipt, Recovery};
-use rsauthnz_conformance::suite::{self, Subject};
+use rsauthnz_conformance::suite::Subject;
 use rsauthnz_http::{CookieName, Problem, Refusal, Site, json as json_reply};
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
@@ -632,12 +632,8 @@ struct State<S> {
 
 /// Gives each effect of the driver to the store. The store reads its own clock for each commit with a deadline.
 fn settle<S: Subject>(store: &mut S, driver: &mut Driver) {
-    while let Some(effect) = driver.effect() {
-        let output = wait(suite::execute(store, effect));
-        if driver.give(output).is_err() {
-            break;
-        }
-    }
+    // An error of the driver stops it, and the next commit starts it again.
+    let _stopped = wait(driver.run(store));
 }
 
 impl<S: Subject> State<S> {

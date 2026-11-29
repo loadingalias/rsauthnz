@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use rscrypto::ChaCha20Rng;
 
 use super::{Custody, Error, Handle, Isolation, KeyId, Report};
+use crate::clear::cleared;
 use crate::crypto::Algorithm;
 use crate::crypto::secret::SecretKey;
 
@@ -112,10 +113,11 @@ impl Custody for KeychainCustody {
     }
 
     fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        let (key, public) = SecretKey::generate(algorithm, random)?;
-        // The encoding goes straight into the data of the item, which CoreFoundation owns and clears.
-        let data = sys::Secret::new(key.len(), |out| key.write_pkcs8(out))?;
-        drop(key);
+        let (data, public) = cleared(|| {
+            let (key, public) = SecretKey::generate(algorithm, random)?;
+            // The encoding goes straight into the data of the item, which CoreFoundation owns and clears.
+            Ok::<_, Error>((sys::Secret::new(key.len(), |out| key.write_pkcs8(out))?, public))
+        })?;
         sys::add(&self.service, &account(id), data)?;
         Ok(Handle { id, key: public })
     }
@@ -133,7 +135,7 @@ impl Custody for KeychainCustody {
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Error> {
         (algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
-        self.load(handle)?.sign(message, random)
+        cleared(|| self.load(handle)?.sign(message, random))
     }
 
     fn delete(&self, id: KeyId) -> Result<(), Error> {

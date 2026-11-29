@@ -8,7 +8,7 @@ use rsauthnz::session::{Check, Issued, Revoker};
 use rsauthnz::store::driver::{Answer, Driver, Effect, Plan, Status, Ticket};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::transition::{self, Outcome, Proposal};
-use rsauthnz_conformance::suite::{self, Subject as _};
+use rsauthnz_conformance::suite::Subject as _;
 use rscrypto::ChaCha20Rng;
 
 use super::authenticator::{Get, Passkey};
@@ -50,7 +50,7 @@ impl Node {
             if matches!(&effect, Effect::Commit(held, _) if held.operation().id == operation) {
                 return ticket;
             }
-            let output = ready(suite::execute(&mut self.memory, effect));
+            let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect));
             self.driver.give(output).expect("the driver takes the output");
         }
         panic!("the driver gave no commit of the proposal");

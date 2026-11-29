@@ -47,7 +47,6 @@
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_conformance::suite::execute;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
@@ -63,10 +62,7 @@
 //! let mut random = ChaCha20Rng::from_seed([7; 32]);
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
-//! while let Some(effect) = driver.effect() {
-//!     let output = ready(execute(&mut memory, effect));
-//!     driver.give(output)?;
-//! }
+//! ready(driver.run(&mut memory))?;
 //! // The host keeps both keys in its custody. A new recovery key ends each recovery code.
 //! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?
 //!     .with_recovery([4; 32]);
@@ -92,6 +88,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes};
 
 use crate::account::{Fresh, Stored};
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::crypto;
 use crate::evidence::{Evidence, Method};
 use crate::id::{Human, Id, Principal};
@@ -138,21 +135,23 @@ impl Code {
     /// [`Error::Dit`] if this build on this CPU cannot decode the code with data-independent timing.
     pub fn parse(text: &[u8]) -> Result<Self, Error> {
         (text.len() <= TEXT_BYTES_MAX).ok_or(Error::Code)?;
-        let mut count = 0;
-        let digits = SecretBytes::<{ 2 * CODE_BYTES }>::try_fill_with(|digits| {
-            // A separator is at a position of the text, which holds no secret.
-            for &byte in text.iter().filter(|byte| !matches!(byte, b'-' | b' ')) {
-                *digits.get_mut(count).ok_or(Error::Code)? = byte.to_ascii_lowercase();
-                count += 1;
-            }
-            (count == 2 * CODE_BYTES).ok_or(Error::Code)
-        })?;
-        let code = SecretBytes::try_fill_with(|code| {
-            rscodec::with_dit(|dit| hex::decode_secret(dit, digits.as_bytes(), code).map(|_| ()))
-                .map_err(|_| Error::Dit)?
-                .map_err(|_| Error::Code)
-        })?;
-        Ok(Self(code))
+        cleared(|| {
+            let mut count = 0;
+            let digits = SecretBytes::<{ 2 * CODE_BYTES }>::try_fill_with(|digits| {
+                // A separator is at a position of the text, which holds no secret.
+                for &byte in text.iter().filter(|byte| !matches!(byte, b'-' | b' ')) {
+                    *digits.get_mut(count).ok_or(Error::Code)? = byte.to_ascii_lowercase();
+                    count += 1;
+                }
+                (count == 2 * CODE_BYTES).ok_or(Error::Code)
+            })?;
+            let code = SecretBytes::try_fill_with(|code| {
+                rscodec::with_dit(|dit| hex::decode_secret(dit, digits.as_bytes(), code).map(|_| ()))
+                    .map_err(|_| Error::Dit)?
+                    .map_err(|_| Error::Code)
+            })?;
+            Ok(Self(code))
+        })
     }
 }
 
@@ -311,11 +310,14 @@ impl RelyingParty {
                 Vec::new()
             }
         };
-        let code = SecretBytes::<CODE_BYTES>::try_fill_with(|code| {
-            random.fill_bytes(code);
-            Ok::<_, Error>(())
+        let (code, digest) = cleared(|| {
+            let code = SecretBytes::<CODE_BYTES>::try_fill_with(|code| {
+                random.fill_bytes(code);
+                Ok::<_, Error>(())
+            })?;
+            let digest = crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.as_bytes()]);
+            Ok::<_, Error>((code, digest))
         })?;
-        let digest = crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.as_bytes()]);
         let serial = match &previous {
             Some(previous) => driver.allocate_after(previous),
             None => driver.allocate(),
@@ -379,7 +381,8 @@ impl RelyingParty {
         passkey::name_valid(user.display_name)?;
         let secret = self.recovery.as_ref().ok_or(Error::RecoveryKey)?;
         let key = self.recovery_key(&user.handle);
-        let digest = crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.0.as_bytes()]);
+        let digest =
+            cleared(|| crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.0.as_bytes()]));
         let record = passkey::read(store, &key).await?.ok_or(Error::Code)?;
         let (account, _, stored) = self.code_form(&record.data)?;
         (crypto::blake3_keyed_eq(&digest, &stored) && account == *user.account).ok_or(Error::Code)?;
@@ -522,6 +525,11 @@ impl RelyingParty {
 
 /// The text of `code`: [`CODE_CHARS`] ASCII bytes, the lowercase hexadecimal digits in groups of four.
 fn text(code: &SecretBytes<CODE_BYTES>) -> Result<Vec<u8>, Error> {
+    cleared(|| text_of(code))
+}
+
+/// The text of `code`, as [`text`] gives it, in the frames that [`cleared`] zeroes.
+fn text_of(code: &SecretBytes<CODE_BYTES>) -> Result<Vec<u8>, Error> {
     let digits = SecretBytes::<{ 2 * CODE_BYTES }>::try_fill_with(|digits| {
         rscodec::with_dit(|dit| {
             hex::encode_secret(dit, code.as_bytes(), digits).expect("32 digits hold the text of 16 bytes");

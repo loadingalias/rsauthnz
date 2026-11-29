@@ -230,6 +230,16 @@ The custody releases that copy before it signs, but it cannot clear it. Enroll w
 CoreFoundation owns, and CoreFoundation gives it back to rsauthnz to clear when the item data ends. A test of the library reads each region of the process that the process can write, after the
 Keychain custody and its handles drop, and it finds no key bytes. That test passes on macOS 27.2.1 on aarch64.
 
+Each operation of the library on a secret also clears the stack where it ran. This covers custody enroll and sign,
+bootstrap values, recovery codes, session identifiers, the key of passkey challenges, enrollment codes, the secrets of
+a provider sign-in, and bridge codes and verifiers. A move or a spill of a kernel can leave a copy of a secret in a
+stack frame that returned, and a later value can carry those bytes to the heap in its padding. So the library zeroes
+64 KiB of the stack below the operation when it returns, as libsodium's `sodium_stackzero` does. Each such operation
+needs that much free stack on its thread. The clear does not reach registers, a copy deeper than 64 KiB, or a copy
+that the host makes. Tests of the library read each heap block that a bootstrap issue, a recovery code, and a
+sign-in free, through the commit loop, and they find no part of the secret. Those tests pass on macOS 27.2.1 on
+aarch64.
+
 Use full-disk encryption on the volume of the key files, because a deleted key file can stay on the storage device.
 
 ## Operations

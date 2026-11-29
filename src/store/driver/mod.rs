@@ -53,6 +53,7 @@ mod advance;
 mod commit;
 mod help;
 pub(crate) mod record;
+mod run;
 mod start;
 mod turn;
 
@@ -78,6 +79,8 @@ use advance::Advance;
 use commit::Submitted;
 use help::{Looking, Recovering, Reserving};
 use start::{Begin, Start};
+
+pub use run::execute;
 
 /// The most journal entries after the mark that the driver reads or keeps. A start refuses a longer journal with
 /// [`Error::Long`]. The driver moves the mark before it keeps more ([`ADVANCE_AT`]).

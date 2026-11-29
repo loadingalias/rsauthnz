@@ -87,7 +87,6 @@ use rsauthnz::store::{self, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::execute;
 use rscrypto::ChaCha20Rng;
 use rscrypto::auth::MlDsa65Ed25519;
 
@@ -103,10 +102,7 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 
 /// Gives each effect of the driver to the binding, until the driver waits.
 fn settle(memory: &mut Memory, driver: &mut Driver) -> Result<(), Failure> {
-    while let Some(effect) = driver.effect() {
-        let output = ready(execute(memory, effect));
-        driver.give(output)?;
-    }
+    ready(driver.run(memory))?;
     Ok(())
 }
 

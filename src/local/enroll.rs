@@ -36,6 +36,7 @@ use crate::account::{
 };
 use crate::agent::{ATTEMPTS_MAX, Checked, DeviceCode, Loopback, RedirectCode, UserCode};
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::cli as calls;
 use crate::cose::PublicKey;
 use crate::credential::{Claims, Draft, Serial, Subject, Unsigned};
@@ -348,10 +349,11 @@ impl Authority {
         let valid = (1..=CLI_NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control);
         valid.ok_or(Error::Name)?;
         now.latest().map_err(Error::Time)?;
-        let code = UserCode::random(random);
-        let mut device = [0; 32];
-        random.fill_bytes(&mut device);
-        let device = DeviceCode::from_bytes(device);
+        let (code, device) = cleared(|| {
+            let mut device = [0; 32];
+            random.fill_bytes(&mut device);
+            (UserCode::random(random), DeviceCode::from_bytes(device))
+        });
         let key = self.request_key(&code);
         let end = now
             .estimate()
@@ -470,9 +472,11 @@ impl Authority {
             .checked_add(ENROLLMENT_LIFETIME)
             .ok_or(Error::Time(TimeError::Overflow))?;
         let redirect = pending.loopback.is_some().then(|| {
-            let mut bytes = [0; 32];
-            random.fill_bytes(&mut bytes);
-            RedirectCode::from_bytes(bytes)
+            cleared(|| {
+                let mut bytes = [0; 32];
+                random.fill_bytes(&mut bytes);
+                RedirectCode::from_bytes(bytes)
+            })
         });
         pending.approved = Some(Approval {
             account: account.clone(),

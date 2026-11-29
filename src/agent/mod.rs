@@ -52,6 +52,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes};
 
 use crate::account::{Fresh, generation::Epoch};
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::crypto;
 use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
@@ -874,7 +875,7 @@ impl Agents {
             .checked_add(ENROLLMENT_LIFETIME)
             .ok_or(Error::Time(TimeError::Overflow))?;
         let code = UserCode::random(random);
-        let device = DeviceCode::from_bytes(draw(random));
+        let device = cleared(|| DeviceCode::from_bytes(draw(random)));
         let agent = self.new_agent(random);
         let request = self.request_key(&code);
         let pending = Pending {
@@ -1002,7 +1003,7 @@ impl Agents {
         let redirect = pending
             .loopback
             .is_some()
-            .then(|| RedirectCode::from_bytes(draw(random)));
+            .then(|| cleared(|| RedirectCode::from_bytes(draw(random))));
         pending.approved = Some((
             owner.clone(),
             fresh.epoch.clone(),

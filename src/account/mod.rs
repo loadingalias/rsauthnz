@@ -39,7 +39,6 @@
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_conformance::suite::execute;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
@@ -55,10 +54,7 @@
 //! let mut random = ChaCha20Rng::from_seed([7; 32]);
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
-//! while let Some(effect) = driver.effect() {
-//!     let output = ready(execute(&mut memory, effect));
-//!     driver.give(output)?;
-//! }
+//! ready(driver.run(&mut memory))?;
 //! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 //!
 //! // Bob opens the link of an invitation with a value that the store does not hold.

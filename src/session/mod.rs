@@ -34,7 +34,6 @@
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_conformance::suite::execute;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
@@ -61,10 +60,7 @@
 //! let mut memory = Memory::new(Schedule::None);
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
 //! driver.start(now);
-//! while let Some(effect) = driver.effect() {
-//!     let output = ready(execute(&mut memory, effect));
-//!     driver.give(output)?;
-//! }
+//! ready(driver.run(&mut memory))?;
 //!
 //! // An identifier of no session refuses after one paired read.
 //! let stranger = Identifier::parse(&[b'A'; rsauthnz::session::IDENTIFIER_CHARS])?;
@@ -86,6 +82,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes};
 use crate::account::Fresh;
 use crate::account::generation::{self, Epoch};
 use crate::cbor::{self, Value};
+use crate::clear::cleared;
 use crate::crypto;
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
@@ -201,9 +198,12 @@ impl Sessions {
         (session.epoch.scope == *scope && session.epoch.number == number && session.epoch.holds(generation.as_ref()))
             .ok_or(Error::Ended)?;
         let signed = tagged(&session.key);
-        let current = crypto::hmac_sha256_verify(identifier.secret(), &signed, &session.tag);
-        let replaced =
-            !current && previous.is_some_and(|tag| crypto::hmac_sha256_verify(identifier.secret(), &signed, &tag));
+        let (current, replaced) = cleared(|| {
+            let current = crypto::hmac_sha256_verify(identifier.secret(), &signed, &session.tag);
+            let replaced =
+                !current && previous.is_some_and(|tag| crypto::hmac_sha256_verify(identifier.secret(), &signed, &tag));
+            (current, replaced)
+        });
         (current || replaced).ok_or(Error::Unknown)?;
         (latest < session.end).ok_or(Error::Ended)?;
         let (generation, deadline) = if current {
@@ -606,14 +606,16 @@ impl Identifier {
     /// this build on this CPU cannot decode with data-independent timing ([`Sessions::new`] refuses such a build).
     pub fn parse(text: &[u8]) -> Result<Self, Error> {
         (text.len() == IDENTIFIER_CHARS).ok_or(Error::Identifier)?;
-        let bytes = SecretBytes::try_fill_with(|bytes: &mut [u8; IDENTIFIER_BYTES]| {
-            match rscodec::with_dit(|dit| Url.decode_secret(dit, text, bytes).map(|_| ())) {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) => Err(Error::Identifier),
-                Err(_) => Err(Error::Dit),
-            }
-        })?;
-        Ok(Self(bytes))
+        cleared(|| {
+            let bytes = SecretBytes::try_fill_with(|bytes: &mut [u8; IDENTIFIER_BYTES]| {
+                match rscodec::with_dit(|dit| Url.decode_secret(dit, text, bytes).map(|_| ())) {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(Error::Identifier),
+                    Err(_) => Err(Error::Dit),
+                }
+            })?;
+            Ok(Self(bytes))
+        })
     }
 
     /// The cookie value: [`IDENTIFIER_CHARS`] base64url characters, in memory that is cleared when it drops. The encoder
@@ -626,13 +628,15 @@ impl Identifier {
     /// [`Error::Dit`] if this build on this CPU cannot encode with data-independent timing ([`Sessions::new`] refuses
     /// such a build).
     pub fn encode(&self) -> Result<SecretBytes<IDENTIFIER_CHARS>, Error> {
-        SecretBytes::try_fill_with(|text: &mut [u8; IDENTIFIER_CHARS]| {
-            rscodec::with_dit(|dit| {
-                Url.encode_secret(dit, self.0.as_bytes(), text)
-                    .map(|_| ())
-                    .expect("the output has IDENTIFIER_CHARS bytes");
+        cleared(|| {
+            SecretBytes::try_fill_with(|text: &mut [u8; IDENTIFIER_CHARS]| {
+                rscodec::with_dit(|dit| {
+                    Url.encode_secret(dit, self.0.as_bytes(), text)
+                        .map(|_| ())
+                        .expect("the output has IDENTIFIER_CHARS bytes");
+                })
+                .map_err(|_| Error::Dit)
             })
-            .map_err(|_| Error::Dit)
         })
     }
 
@@ -645,17 +649,19 @@ impl Identifier {
         key: &Key,
         random: &mut ChaCha20Rng,
     ) -> (Self, [u8; 32]) {
-        let Ok(bytes) = SecretBytes::try_fill_with(|bytes: &mut [u8; IDENTIFIER_BYTES]| -> Result<(), !> {
-            bytes[..16].copy_from_slice(locator);
-            bytes[16..32].copy_from_slice(family);
-            bytes[32..64].copy_from_slice(&epoch.scope);
-            bytes[64..72].copy_from_slice(&epoch.number.to_be_bytes());
-            random.fill_bytes(&mut bytes[72..]);
-            Ok(())
-        });
-        let identifier = Self(bytes);
-        let tag = crypto::hmac_sha256(identifier.secret(), &tagged(key));
-        (identifier, tag)
+        cleared(|| {
+            let Ok(bytes) = SecretBytes::try_fill_with(|bytes: &mut [u8; IDENTIFIER_BYTES]| -> Result<(), !> {
+                bytes[..16].copy_from_slice(locator);
+                bytes[16..32].copy_from_slice(family);
+                bytes[32..64].copy_from_slice(&epoch.scope);
+                bytes[64..72].copy_from_slice(&epoch.number.to_be_bytes());
+                random.fill_bytes(&mut bytes[72..]);
+                Ok(())
+            });
+            let identifier = Self(bytes);
+            let tag = crypto::hmac_sha256(identifier.secret(), &tagged(key));
+            (identifier, tag)
+        })
     }
 
     fn locator(&self) -> &[u8; 16] {
