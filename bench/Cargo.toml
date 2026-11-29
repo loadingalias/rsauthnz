@@ -22,7 +22,7 @@ rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
 # The test authenticator reads and writes JSON and base64url.
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["base64", "json"] }
+rscodec = { version = "0.1.0", default-features = false, features = ["base64", "json"] }
 # The primitive of the benchmark, the keys of the test authenticator, and the seeded random generator.
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
 

@@ -21,7 +21,7 @@ h2 = "=0.4.20"
 http = "1.5"
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "rt", "time"] }
 # The terminal and the approval page show the same base64url fingerprint.
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["base64"] }
+rscodec = { version = "0.1.0", default-features = false, features = ["base64"] }
 # The local authority, the CLI credential, custody, and the commit driver.
 rsauthnz = { version = "=0.1.0-alpha.1", path = "../.." }
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
@@ -35,7 +35,7 @@ web = { path = "../web" }
 axum = { version = "=0.8.9", default-features = false, features = ["http2", "tokio"] }
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros"] }
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["json", "std"] }
+rscodec = { version = "0.1.0", default-features = false, features = ["json", "std"] }
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa"] }
 
 [lints]

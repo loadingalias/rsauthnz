@@ -19,7 +19,7 @@ rstypes = { git = "https://github.com/loadingalias/rsasync", branch = "main", de
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["alloc", "blake3", "chacha20-rng", "ecdsa-p256", "ecdsa-p384", "ed25519", "ml-dsa", "mldsa65-ecdsa-p256", "mldsa65-ed25519", "rsa", "sha2", "slh-dsa", "std"] }
 # The JSON reader and writer and base64url of the passkey ceremonies, the base64url of session identifiers, and the
 # hex text of recovery codes. Its `std` detects DIT on aarch64, so the secret kernels run in a `with_dit` scope.
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["base64", "hex", "json", "std"] }
+rscodec = { version = "0.1.0", default-features = false, features = ["base64", "hex", "json", "std"] }
 
 [features]
 # The native custody bindings: key files under OS file permissions on Linux, macOS, and Windows, and the login

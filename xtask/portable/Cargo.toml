@@ -12,7 +12,7 @@ rsauthnz = { path = "../.." }
 # The memory binding and the conformance suite.
 rsauthnz-conformance = { path = "../../rsauthnz-conformance" }
 # The hex of the vectors. The core takes rscodec with these features too.
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["hex", "std"] }
+rscodec = { version = "0.1.0", default-features = false, features = ["hex", "std"] }
 # The generator of the host seed, and the composite keys that sign in place of custody.
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "mldsa65-ed25519"] }
 

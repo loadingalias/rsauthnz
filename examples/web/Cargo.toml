@@ -18,7 +18,7 @@ rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conf
 # The checks and the responses of a site that serves browsers, and the browser adapter.
 rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
 # The JSON of the request bodies and the responses, and the base64url of the identifiers in them.
-rscodec = { git = "https://github.com/loadingalias/rscodec", branch = "main", default-features = false, features = ["base64", "json", "std"] }
+rscodec = { version = "0.1.0", default-features = false, features = ["base64", "json", "std"] }
 # The seeded random generator that the ceremonies take.
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng"] }
 # The runtime of the server. `signal` gives the Ctrl-C of the shutdown, and adds `signal-hook-registry` and `errno`
