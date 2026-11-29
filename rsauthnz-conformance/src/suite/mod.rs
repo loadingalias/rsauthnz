@@ -157,8 +157,9 @@ pub enum Case {
     /// new instance exists.
     ReplayInsert,
     /// A replay insert refuses with [`Inserted::Full`](rsauthnz::store::Inserted::Full) past the share of its key, and
-    /// past the capacity of the declaration, while another share still has room. Declare a small capacity for the
-    /// suite: the case inserts each record of the capacity.
+    /// past the bound of its shard ([`Capacity::shard_max`](rsauthnz::store::Capacity::shard_max)), while another share
+    /// still has room. With more than one shard, an insert in another shard still lands. Declare a small capacity for
+    /// the suite: the case inserts each record of one shard.
     ReplayCapacity,
     /// Two concurrent consumptions of one value give one commit and one conflict. Properties: `OneUse`, `PendExact`.
     ConcurrentConsumption,

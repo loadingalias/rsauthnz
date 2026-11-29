@@ -53,7 +53,7 @@ declaration that cannot keep the contract, and the driver takes only a [`Profile
 | `restore` | [`Restore::Journal`] with the location and the failure domain of the journal, or [`Restore::Unsupported`] |
 | `clock` | [`Clock::Step`] when the commit and the replay insert read a clock with its bound in their atomic step. [`Clock::Record`] for a store that reads no clock in a conditional write, such as DynamoDB or etcd: the binding keeps a clock record ([step 4](#4-commit-a-proposal)) |
 | `key_bytes_max` | At least [`Key::BYTES_MAX`] |
-| `signatures` | The [`Capacity`] of the replay records of HTTP signatures: the most records, and the most records of one share ([step 4](#the-replay-insert)). Declare a small capacity for the suite, which fills it |
+| `signatures` | The [`Capacity`] of the replay records of HTTP signatures: the most records, the most records of one share, and the shards of the count ([step 4](#the-replay-insert)). Declare one shard when the writes of the store run one at a time, and more when concurrent writes of one counter conflict or wait. Declare a small capacity for the suite, which fills it |
 | `record_bytes_max` | The most bytes in one record that the store keeps: the record form of a write, an intent record, an audit record, or an outcome record. Give at least [`record_bytes_min`] of the [`Limits`] of the driver, which grows with the changes of one proposal. [`Driver::new`] refuses a smaller bound with [`driver::Error::RecordBound`]. [`Driver::submit`] refuses a proposal with a larger record, so the binding never gets it |
 | `commit_items_max` | The most records that one atomic commit of the store checks or writes, as [`commit_size`] counts them, less the records of the binding itself, such as its instance number. [`Driver::new`] refuses a bound below [`commit_items_min`] of its limits with [`driver::Error::CommitItems`]. A store with a finite transaction declares its limit, and the application gives the driver smaller [`Limits`] that fit it |
 | `commit_bytes_max` | The most bytes of one atomic commit, as [`commit_size`] counts them, less the bytes of the binding itself. [`Driver::new`] refuses a bound below [`commit_bytes_min`] with [`driver::Error::CommitBytes`] |
@@ -120,8 +120,9 @@ record ([`Clock::Record`]) each commit or insert with a deadline reads that reco
 conflict on a shared item, as DynamoDB transactions do, one such item lets only one request at a time commit. Keep
 the instance number, the clock record, and the replay floor in several copies, each copy in its own item:
 
-1. Give each request one copy, for example by the operation identity of a commit or the share of an insert. The
-   request compares the instance number, the clock record, and the floor of that copy.
+1. Keep one copy for each shard of the count of signature records. Give a replay insert the copy of its shard
+   ([`Capacity::shard`]), and a commit any copy, for example by its operation identity. The request compares the
+   instance number, the clock record, and the floor of that copy.
 2. In [`Store::start`], take the next number from copy 1 in one atomic increment. Then raise each other copy to it,
    with a write that never lowers a copy. Return only when each copy holds the number. A start that crashes before
    that leaves some copies behind, and the next start raises them all.
@@ -132,8 +133,7 @@ the instance number, the clock record, and the replay floor in several copies, e
    insert at a copy with an earlier floor refuses with [`Inserted::Floor`], which is safe.
 
 The model `models/replica-commit/CopyFence.tla` checks rules 2 and 3: no commit of an earlier instance lands after a
-start returned. The count of the replay records of signatures stays one shared item, so the inserts of signatures
-still contend on it.
+start returned. Keep the count of each shard in its copy, so that an insert writes one shared item.
 
 [`Raise::Done`]: rsauthnz::store::Raise::Done
 [`Raise::Conflict`]: rsauthnz::store::Raise::Conflict
@@ -184,8 +184,9 @@ atomic step:
    one clock record beside its instance number, where a restore cannot lower it. [`Store::raise_clock`] sets it to the
    larger of the record and its argument in one conditional write. Give [`Commit::Expired`] when the record is at or
    after the deadline. Each driver raises the record, and the conformance case `Clock` checks it.
-5. For each write of a new record of [`Kind::Signature`], count the records of the kind and the records of its share
-   ([`store::share`]). When [`Capacity::admits`] does not hold for the counts, give [`Commit::Full`].
+5. For each write of a new record of [`Kind::Signature`], count the records of the kind in its shard
+   ([`Capacity::shard`]) and the records of its share ([`store::share`]). When [`Capacity::admits`] does not hold for
+   the counts, give [`Commit::Full`].
 6. Write each [`Change`] of [`Proposal::changes`], the record of [`audit_record`], each record of
    [`intent_records`], and the record of [`outcome_record`]. `Change::End` removes its record.
 7. Make the writes durable, then give [`Commit::Accepted`].
@@ -215,9 +216,10 @@ outcome record. Do all of this in one atomic step, as for a commit:
 1. Read the replay floor record ([`floor_key`]). When [`Insert::admits`] does not hold for it and the current
    instance number, give [`Inserted::Floor`].
 2. When a record has [`Insert::key`], give [`Inserted::Present`].
-3. Count the records of [`Kind::Signature`] and the records of [`Insert::share`]. When [`Capacity::admits`] does not
-   hold for the counts, give [`Inserted::Full`]. Keep the keys in order, so that each count reads only the keys of
-   its prefix, or keep a count of each share in the same step.
+3. Count the records of [`Kind::Signature`] in the shard of [`Insert::key`] ([`Capacity::shard`]) and the records of
+   [`Insert::share`]. When [`Capacity::admits`] does not hold for the counts, give [`Inserted::Full`]. Keep a count
+   of each shard and of each share, and change both in the same step. With one shard, a count of the kind in key
+   order serves too.
 4. Read the clock of the binding. When [`store::expired`] holds for [`Insert::deadline`] and the reading, give
    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
    [`Insert::deadline`].
@@ -247,6 +249,7 @@ The insert can already be durable. A later read of the key cannot identify which
 [`Kind::Signature`]: rsauthnz::store::Kind::Signature
 [`Capacity`]: rsauthnz::store::Capacity
 [`Capacity::admits`]: rsauthnz::store::Capacity::admits
+[`Capacity::shard`]: rsauthnz::store::Capacity::shard
 [`store::share`]: rsauthnz::store::share
 [`Commit::Full`]: rsauthnz::store::Commit::Full
 [`Commit::Conflict`]: rsauthnz::store::Commit::Conflict

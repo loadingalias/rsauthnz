@@ -424,22 +424,49 @@ impl fmt::Debug for Record {
 /// The declared capacity of the replay records of HTTP message signatures ([`Kind::Signature`]). An insert or a commit
 /// that does not fit refuses ([`Inserted::Full`], [`Commit::Full`]), and the binding never removes a live record to make
 /// space. The share bounds the records of one agent key in one audience, so one agent cannot fill the capacity.
+///
+/// The count has `shards` parts, so that concurrent inserts do not all write one counter. Each shard holds at most
+/// [`Capacity::shard_max`] records, and the records of one share fall in one shard ([`Capacity::shard`]). Each count is
+/// exact, and the store never holds more than `records_max` records. With more than one shard, an insert can refuse
+/// while another shard has room. A store whose writes run one at a time declares one shard, which counts the whole
+/// store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Capacity {
     /// The most records of the kind in the store.
     pub records_max: usize,
-    /// The most records of one share ([`share`]). At least one, and at most `records_max`.
+    /// The most records of one share ([`share`]). At least one, and at most [`Capacity::shard_max`].
     pub share_max: usize,
+    /// The parts of the count.
+    pub shards: NonZeroUsize,
 }
 
 impl Capacity {
-    /// Whether one more record fits a store that holds `records` records of the kind, `share` of them in the share of
+    /// The most records of one shard: `records_max` divided by `shards`, rounded down.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn shard_max(&self) -> usize {
+        self.records_max / self.shards.get()
+    }
+
+    /// The shard of the share of `key`, a key of [`Kind::Signature`]: the first eight bytes of the digest of its share,
+    /// as a big-endian number, modulo `shards`. `None` for a key of another kind.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn shard(&self, key: &Key) -> Option<usize> {
+        let digest: [u8; 8] = share(key)?.get(1..9)?.try_into().ok()?;
+        let shards = u64::try_from(self.shards.get()).ok()?;
+        usize::try_from(u64::from_be_bytes(digest) % shards).ok()
+    }
+
+    /// Whether one more record fits a shard that holds `records` records of the kind, `share` of them in the share of
     /// the new record.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub const fn admits(&self, records: usize, share: usize) -> bool {
-        records < self.records_max && share < self.share_max
+        records < self.shard_max() && share < self.share_max
     }
 }
 
@@ -631,8 +658,9 @@ pub trait Store {
     /// 1. Read the replay floor record ([`floor_key`]). When [`Insert::admits`] does not hold for it and the current
     ///    store instance number, give [`Inserted::Floor`].
     /// 2. When a record has [`Insert::key`], give [`Inserted::Present`].
-    /// 3. Count the records of [`Kind::Signature`] and the records of [`Insert::share`]. When [`Capacity::admits`] of
-    ///    [`Declaration::signatures`] does not hold for the counts, give [`Inserted::Full`].
+    /// 3. Count the records of [`Kind::Signature`] in the shard of the key ([`Capacity::shard`]) and the records of
+    ///    [`Insert::share`]. When [`Capacity::admits`] of [`Declaration::signatures`] does not hold for the counts, give
+    ///    [`Inserted::Full`].
     /// 4. Read the clock of the binding. When [`expired`] holds for [`Insert::deadline`] and the reading, give
     ///    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
     ///    [`Insert::deadline`].
@@ -658,7 +686,8 @@ pub trait Store {
     /// second submission of a commit never finds its own dependencies.
     ///
     /// A write of a record of [`Kind::Signature`] that no record has yet takes room. When [`Capacity::admits`] does not
-    /// hold for the count of these records and the count of its share ([`share`]), the commit gives [`Commit::Full`].
+    /// hold for the count of these records in its shard ([`Capacity::shard`]) and the count of its share ([`share`]),
+    /// the commit gives [`Commit::Full`].
     ///
     /// For a proposal with a deadline ([`Proposal::deadline`]), the commit also reads the clock of the binding in the
     /// same step, after the checks of the outcome record and of the dependencies. It gives [`Commit::Expired`] when
@@ -883,14 +912,14 @@ impl Profile {
     /// # Errors
     ///
     /// [`Error::Isolation`] for [`Isolation::Weaker`], [`Error::KeyBound`] for a key bound below [`Key::BYTES_MAX`],
-    /// and [`Error::Capacity`] for a share of no record or of more records than the capacity.
+    /// and [`Error::Capacity`] for a share of no record or of more records than a shard of the capacity.
     pub fn new(declaration: Declaration) -> Result<Self, Error> {
         if declaration.isolation == Isolation::Weaker {
             return Err(Error::Isolation);
         }
         (declaration.key_bytes_max >= Key::BYTES_MAX).ok_or(Error::KeyBound)?;
         let capacity = declaration.signatures;
-        (capacity.share_max > 0 && capacity.share_max <= capacity.records_max).ok_or(Error::Capacity)?;
+        (capacity.share_max > 0 && capacity.share_max <= capacity.shard_max()).ok_or(Error::Capacity)?;
         Ok(Self(declaration))
     }
 
@@ -933,7 +962,7 @@ pub enum Error {
     /// A record that the commit of the proposal writes is longer than the record bound of the binding. Refuse the
     /// request.
     RecordBytes,
-    /// The capacity of the replay records of signatures has a share of no record, or of more records than the capacity.
+    /// The capacity of the replay records of signatures has a share of no record, or of more records than a shard.
     Capacity,
 }
 
@@ -943,7 +972,7 @@ impl fmt::Display for Error {
             Self::Isolation => "the commit of the binding is not atomic over its dependencies",
             Self::KeyBound => "the binding cannot store each key of the core",
             Self::RecordBytes => "a record is larger than the record bound of the binding",
-            Self::Capacity => "the share of the capacity of signature records is empty or larger than the capacity",
+            Self::Capacity => "the share of the capacity of signature records is empty or larger than a shard",
         })
     }
 }

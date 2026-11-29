@@ -26,6 +26,13 @@ use super::super::{Error, Fault, Memory, RETENTION, Request, Schedule, Snapshot}
 use super::ready;
 use crate::suite::{self, Case, Report, Subject};
 
+/// A capacity of 4,096 records in four shards of 1,024, and 256 records of one agent key.
+const SHARDED: Capacity = Capacity {
+    records_max: 4_096,
+    share_max: 256,
+    shards: NonZeroUsize::new(4).expect("four is not zero"),
+};
+
 /// A defect of a broken binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Defect {
@@ -65,10 +72,13 @@ enum Defect {
     SmallCommit,
     /// A binding with a clock record ignores each raise of it, so a commit lands after its deadline.
     IgnoredRaise,
+    /// A binding with a count in four shards compares each record of the store with the bound of one shard, so an
+    /// insert refuses while its shard has room.
+    GlobalCount,
 }
 
 impl Defect {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
@@ -85,6 +95,7 @@ impl Defect {
         Self::UncheckedRemove,
         Self::SmallCommit,
         Self::IgnoredRaise,
+        Self::GlobalCount,
     ];
 
     /// The cases that name the defect. A commit with no atomic check is a check-then-write path, so two concurrent
@@ -106,6 +117,7 @@ impl Defect {
             Self::UncheckedRemove => &[Case::Expiry],
             Self::SmallCommit => &[Case::CommitSize],
             Self::IgnoredRaise => &[Case::Clock],
+            Self::GlobalCount => &[Case::ReplayCapacity],
         }
     }
 }
@@ -130,9 +142,11 @@ impl Broken {
                 memory.with_capacity(Capacity {
                     records_max,
                     share_max: records_max,
+                    shards: NonZeroUsize::MIN,
                 })
             }
             Defect::IgnoredRaise => memory.with_clock_record(),
+            Defect::GlobalCount => memory.with_capacity(SHARDED),
             Defect::SmallCommit => {
                 let items = driver::commit_items_min(Limits::default(), &memory.declaration());
                 memory.with_commit(Size {
@@ -235,7 +249,8 @@ impl Store for Broken {
             | Defect::JoinStarts
             | Defect::UncheckedRemove
             | Defect::SmallCommit
-            | Defect::IgnoredRaise => {
+            | Defect::IgnoredRaise
+            | Defect::GlobalCount => {
                 return self.memory.commit(proposal, instance).await;
             }
         }
@@ -243,6 +258,20 @@ impl Store for Broken {
     }
 
     async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, Error> {
+        if self.defect == Defect::GlobalCount {
+            let binding = self.memory.serving()?;
+            let records = &binding.store.records;
+            let start = Kind::Signature.key(&[]).expect("a key of one byte is valid");
+            let total = records
+                .range(start..)
+                .take_while(|(key, _)| Kind::of(key) == Some(Kind::Signature))
+                .count();
+            let full = !records.contains_key(insert.key()) && total >= SHARDED.shard_max();
+            drop(binding);
+            if full {
+                return Ok(Inserted::Full);
+            }
+        }
         if self.defect != Defect::NoInsertClock {
             return self.memory.insert_replay(insert).await;
         }
@@ -517,6 +546,14 @@ fn no_commit_of_the_suite_is_past_the_least_record_bound_or_commit_bound() {
     assert!(longest <= driver::record_bytes_min(Limits::default()), "{longest}");
     let least = driver::commit_items_min(Limits::default(), &Memory::new(Schedule::None).declaration());
     assert!(items <= least, "{items}");
+}
+
+/// A binding whose count of signature records has four shards passes each case: an insert refuses only at the bound
+/// of its own shard.
+#[test]
+fn a_binding_with_a_sharded_count_passes_every_case() {
+    let report = ready(suite::run(|| Memory::new(Schedule::None).with_capacity(SHARDED)));
+    assert_eq!(report, Report::default(), "{report}");
 }
 
 /// A binding with a clock record, as a store that reads no clock in a conditional write keeps one, passes each case: each

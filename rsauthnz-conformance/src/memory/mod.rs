@@ -219,6 +219,7 @@ const COMMIT: Size = Size {
 const CAPACITY: Capacity = Capacity {
     records_max: 4_096,
     share_max: 256,
+    shards: NonZeroUsize::MIN,
 };
 
 impl State {
@@ -228,17 +229,27 @@ impl State {
         let Some(share) = store::share(key) else {
             return true;
         };
-        // The keys of a prefix are adjacent in the order of the map, so each count reads only the keys of its prefix.
-        let count = |prefix: &[u8]| {
-            let start = Kind::Signature
-                .key(prefix.get(1..).unwrap_or_default())
-                .expect("a prefix of a key is a valid key");
-            self.records
-                .range(start..)
-                .take_while(|(key, _)| key.as_bytes().starts_with(prefix))
-                .count()
+        // One shard counts each record of the kind.
+        let signatures = self.signatures(&[Kind::Signature as u8]);
+        let in_shard = if capacity.shards == NonZeroUsize::MIN {
+            signatures.count()
+        } else {
+            let shard = capacity.shard(key);
+            signatures.filter(|other| capacity.shard(other) == shard).count()
         };
-        self.records.contains_key(key) || capacity.admits(count(&[Kind::Signature as u8]), count(share))
+        self.records.contains_key(key) || capacity.admits(in_shard, self.signatures(share).count())
+    }
+
+    /// The keys of the records of [`Kind::Signature`] that start with `prefix`. The keys of a prefix are adjacent in the
+    /// order of the map, so the read touches only the keys of its prefix.
+    fn signatures<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a Key> {
+        let start = Kind::Signature
+            .key(prefix.get(1..).unwrap_or_default())
+            .expect("a prefix of a key is a valid key");
+        self.records
+            .range(start..)
+            .take_while(move |(key, _)| key.as_bytes().starts_with(prefix))
+            .map(|(key, _)| key)
     }
 
     /// Whether `dependency` holds in the current state.

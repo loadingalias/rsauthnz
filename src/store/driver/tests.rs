@@ -91,6 +91,7 @@ fn declaration(journal: bool) -> Declaration {
         signatures: Capacity {
             records_max: 1,
             share_max: 1,
+            shards: core::num::NonZeroUsize::MIN,
         },
         record_bytes_max: usize::MAX,
         commit_items_max: usize::MAX,

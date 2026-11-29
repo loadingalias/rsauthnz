@@ -25,7 +25,7 @@ refused binding.
 | `restore` | `Restore::Unsupported`, or `Restore::Journal { location, failure_domain }` for a binding that implements `Journal`. The failure domain of the journal is outside that of the snapshots that it protects. [Restore journal](restore.md) gives what the journal keeps | — |
 | `clock` | `Clock::Step` when the commit and the replay insert read a clock with its bound in their atomic step, such as `clock_timestamp()` in a SQL transaction. `Clock::Record` when the store reads no clock in a conditional write, as DynamoDB and etcd do. See [A store with no clock in its write](#a-store-with-no-clock-in-its-write) | — |
 | `key_bytes_max` | The most bytes in a key that the binding stores | `Error::KeyBound` below 2048 (`transition::Key::BYTES_MAX`), the longest key of the core |
-| `signatures` | The `Capacity` of the replay records of HTTP signatures (`Kind::Signature`): `records_max`, the most records, and `share_max`, the most records of one agent key in one audience | `Error::Capacity` for a `share_max` of 0 or above `records_max` |
+| `signatures` | The `Capacity` of the replay records of HTTP signatures (`Kind::Signature`): `records_max`, the most records, `share_max`, the most records of one agent key in one audience, and `shards`, the parts of the count. Each shard holds `capacity.shard_max()` records, and the records of one share fall in one shard (`capacity.shard(&key)`). Declare one shard for a store whose writes run one at a time. Declare more for a store where concurrent writes of one counter conflict or wait, such as a SQL row or a DynamoDB item: an insert can then refuse while another shard has room | `Error::Capacity` for a `share_max` of 0 or above `shard_max()` |
 | `record_bytes_max` | The most bytes in one record that the binding stores: the record form of a write, an intent record, an audit record, or an outcome record. The audit record holds the key of each change | `Driver::new(profile, limits, &mut random)` gives `driver::Error::RecordBound(least)` below `driver::record_bytes_min(limits)`, the longest record that the driver writes for itself. `profile.admit(&proposal)` gives `Error::RecordBytes` for a longer record. `driver.submit` calls it and refuses with `driver::Error::RecordBytes`, so the binding never gets the proposal |
 | `commit_items_max` | The most records that one atomic commit checks or writes, counted as `store::commit_size(&proposal).items`: each record of a dependency, a change, an intent, the audit record, and the outcome record. Count only these records: subtract the records of the binding itself, such as its instance number or its count of signature records, from the limit of the store | `Driver::new` gives `driver::Error::CommitItems(least)` below `driver::commit_items_min(limits, &declaration)`, the largest commit that `limits` admit. A binding with no journal gets no dead-version records, so its largest commit is smaller. A commit never splits, so give smaller `Limits::dependencies` to a store with a small transaction |
 | `commit_bytes_max` | The most bytes of one atomic commit, counted as `store::commit_size(&proposal).bytes`: the key of each of these records, and the data of each record that the commit writes, after the bytes of the binding itself | `Driver::new` gives `driver::Error::CommitBytes(least)` below `driver::commit_bytes_min(limits, &declaration)` |
@@ -84,8 +84,8 @@ serializable step, or in one equivalent atomic step, it checks that:
    that reading to the write has no bound. A binding with `Clock::Record` compares its clock record in the step, and
    gives `Commit::Expired` when the record is at or after the deadline.
 5. Each write of a new record of `Kind::Signature` fits the capacity: `signatures.admits(records, share)` holds for
-   the count of these records and the count of its share (`store::share(&key)`). Otherwise the commit gives
-   `Commit::Full`.
+   the count of these records in its shard (`signatures.shard(&key)`) and the count of its share
+   (`store::share(&key)`). Otherwise the commit gives `Commit::Full`.
 
 Then it writes each change of `proposal.changes()`, the audit record of `store::audit_record(&proposal)`, each intent
 record of `store::intent_records(&proposal)`, and the outcome record of `store::outcome_record(&proposal)` together.
@@ -270,8 +270,8 @@ commit driver, so the requests of many agents insert at the same time. In that s
 1. Reads the replay floor record (`store::floor_key()`). When `insert.admits(floor, instance)` does not hold for it and
    the current instance number, it gives `Inserted::Floor`. The driver publishes that floor after cleanup, reconciliation, and the final journal sync.
 2. Gives `Inserted::Present` when a record has `insert.key()`: the signature is a repetition.
-3. Counts the records of `Kind::Signature` and the records of `insert.share()`. When `signatures.admits(records,
-   share)` does not hold, it gives `Inserted::Full`.
+3. Counts the records of `Kind::Signature` in the shard of `insert.key()` and the records of `insert.share()`. When
+   `signatures.admits(records, share)` does not hold, it gives `Inserted::Full`.
 4. Reads its clock. When `store::expired(Some(insert.deadline()), reading)` holds, it gives `Inserted::Expired`. A
    binding with `Clock::Record` gives it when its clock record is at or after `insert.deadline()`.
 5. Writes `insert.record()` at `insert.key()`, makes it durable, and gives `Inserted::Accepted`.

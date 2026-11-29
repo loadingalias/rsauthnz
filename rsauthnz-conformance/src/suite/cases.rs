@@ -346,20 +346,23 @@ pub(super) async fn replay_insert<S: Subject>(binding: S) -> Checked {
 
 pub(super) async fn replay_capacity<S: Subject>(binding: S) -> Checked {
     let capacity = binding.declaration().signatures;
-    let (share_max, records_max) = (
-        u64::try_from(capacity.share_max).map_err(|_| "the share of the capacity has no 64-bit count")?,
-        u64::try_from(capacity.records_max).map_err(|_| "the capacity has no 64-bit count")?,
+    let count = |count: usize| u64::try_from(count).map_err(|_| "the capacity has no 64-bit count");
+    let (share_max, shard_max, shards) = (
+        count(capacity.share_max)?,
+        count(capacity.shard_max())?,
+        count(capacity.shards.get())?,
     );
     let mut run = Run::seeded(binding).await?;
-    // Each share holds `share_max` records, up to the capacity: the last share can hold fewer.
+    // The first eight bytes of the digest of the share `n * shards` are that number, so the share is in shard 0. Each
+    // share holds `share_max` records, up to the bound of the shard: the last share can hold fewer.
     let mut held = 0;
     let mut share = 0;
-    while held < records_max {
-        let records = share_max.min(records_max.saturating_sub(held));
+    while held < shard_max {
+        let records = share_max.min(shard_max.saturating_sub(held));
         for nonce in 0..records {
             ensure(
                 inserted(&mut run.binding, &replay(share, nonce)).await? == Inserted::Accepted,
-                "a replay insert within the share and the capacity refused",
+                "a replay insert within the share and the bound of its shard refused",
             )?;
         }
         if share == 0 {
@@ -369,12 +372,19 @@ pub(super) async fn replay_capacity<S: Subject>(binding: S) -> Checked {
             )?;
         }
         held = held.saturating_add(records);
-        share = share.saturating_add(1);
+        share = share.saturating_add(shards);
     }
     ensure(
         inserted(&mut run.binding, &replay(share, 0)).await? == Inserted::Full,
-        "a replay insert past the capacity did not refuse",
-    )
+        "a replay insert past the bound of its shard did not refuse",
+    )?;
+    if shards > 1 {
+        ensure(
+            inserted(&mut run.binding, &replay(1, 0)).await? == Inserted::Accepted,
+            "a replay insert in a shard with room refused, because another shard was full",
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) async fn concurrent_consumption<S: Subject>(mut binding: S) -> Checked {

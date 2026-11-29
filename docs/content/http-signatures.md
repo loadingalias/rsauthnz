@@ -135,9 +135,9 @@ nonce, or the room, of another agent.
   start, and each restore sets one. A signature created before the floor plus the skew refuses with `Floor`, so a
   captured request cannot repeat after a restart. For that short time, a new signature refuses too: the agent signs
   again.
-- **Capacity.** The store declares the most replay records, and the most records of one agent key
-  (`Declaration::signatures`). A full store or a full share refuses with `Full`. The store never removes a live record
-  to make room.
+- **Capacity.** The store declares the most replay records, the most records of one agent key, and the shards of its
+  count (`Declaration::signatures`). A full shard or a full share refuses with `Full`, a retryable overload. The store
+  never holds more than the declared records, and it never removes a live record to make room.
 
 A refused repetition does not show whether the first request committed. The operation identity of the transition
 shows it ([Make a transition](transitions.md)).

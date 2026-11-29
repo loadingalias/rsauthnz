@@ -46,6 +46,7 @@ fn declaration() -> Declaration {
         signatures: Capacity {
             records_max: 2,
             share_max: 1,
+            shards: NonZeroUsize::MIN,
         },
         record_bytes_max: 4,
         commit_items_max: usize::MAX,
@@ -79,14 +80,20 @@ fn a_declaration_without_an_atomic_commit_refuses_its_profile() {
         }),
         Err(Error::KeyBound)
     );
-    for (records_max, share_max) in [(2, 0), (2, 3)] {
+    // A share of no record, a share larger than the capacity, and a share larger than its shard.
+    for (records_max, share_max, shards) in [(2, 0, 1), (2, 3, 1), (4, 2, 4)] {
+        let shards = NonZeroUsize::new(shards).unwrap();
         assert_eq!(
             Profile::new(Declaration {
-                signatures: Capacity { records_max, share_max },
+                signatures: Capacity {
+                    records_max,
+                    share_max,
+                    shards,
+                },
                 ..declaration()
             }),
             Err(Error::Capacity),
-            "{share_max} of {records_max}"
+            "{share_max} of {records_max} in {shards} shards"
         );
     }
 }

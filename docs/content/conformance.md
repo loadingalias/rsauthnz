@@ -86,7 +86,7 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 | `DependencyConflict` | A commit conflicts and writes nothing when a policy version, a record version, or an absence does not hold. A commit whose dependencies hold commits | — | — |
 | `Clock` | A raise of the clock record of a binding with `Clock::Record` moves it forward and never back. A commit and a replay insert whose deadline is at or before the record refuse and write nothing, and one after it lands. A raise changes no deadline of a binding with `Clock::Step` | — | The [store clock model](../../models/store-clock/README.md) |
 | `ReplayInsert` | A replay insert writes its record with its end once, and a second insert of the key finds it. After expiry removed the record, an insert whose deadline the clock of the binding passed refuses, so a late insert never accepts a signature twice. After a start, an insert refuses until the replay floor of the new instance exists | — | `NoDoubleAccept` |
-| `ReplayCapacity` | A replay insert refuses with `Inserted::Full` past the share of its key and past the capacity, while another share still has room | — | — |
+| `ReplayCapacity` | A replay insert refuses with `Inserted::Full` past the share of its key and past the bound of its shard, while another share still has room. With more than one shard, an insert in another shard still lands | — | — |
 | `Deadline` | A commit with a deadline reads the clock of the binding in its atomic step. A deadline after the latest time of the reading commits. A deadline at that latest time, or a reading with no bound, gives `Commit::Expired` and writes nothing. A second submission of a commit that landed gets its outcome record, also after its deadline | — | — |
 | `ConcurrentConsumption` | Two consumptions of one value at the same time give one commit and one conflict | — | `OneUse`, `PendExact` |
 | `AbsenceRace` | A grant change and a revocation race. The revocation writes its record, and the change reads its absence. Only one commits | — | — |
@@ -125,7 +125,7 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 - The suite has no case of entries that commit out of their sequence order. The driver runs one operation at a time,
   so each commit follows the order of its journal entries. The replay of the entries gives one state in each order,
   and the permutation test of the journal rules checks it.
-- `ReplayCapacity` inserts each record of the declared capacity. Declare a small capacity for the suite, such as the
+- `ReplayCapacity` inserts each record of one shard of the declared capacity. Declare a small capacity for the suite, such as the
   256 records of the file example binding.
 - Each driver of the suite takes the default `Limits` with the most `dependencies` whose largest commit fits
   `commit_items_max` and `commit_bytes_max` of the declaration. Thus a binding with a journal whose commit holds 100

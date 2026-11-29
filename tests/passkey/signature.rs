@@ -552,6 +552,7 @@ fn a_full_share_or_store_refuses_and_a_forged_request_takes_no_room() {
     let capacity = Capacity {
         records_max: 3,
         share_max: 2,
+        shards: NonZeroUsize::MIN,
     };
     let mut memory = grantor.world.site.node.memory.clone().with_capacity(capacity);
     let ours = credential.as_bytes();
@@ -622,6 +623,7 @@ fn a_request_that_commits_puts_its_replay_insert_in_its_commit() {
     let _full = memory.clone().with_capacity(Capacity {
         records_max: 1,
         share_max: 1,
+        shards: NonZeroUsize::MIN,
     });
     let next = signed_with(
         &Sent::change(),

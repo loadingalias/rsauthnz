@@ -58,6 +58,7 @@ pub const LOCK_FILE: &str = "lock";
 const CAPACITY: Capacity = Capacity {
     records_max: 256,
     share_max: 32,
+    shards: NonZeroUsize::MIN,
 };
 
 /// A reading of the system clock with a bound of one second (guide step 10), which each commit with a deadline reads
@@ -478,6 +479,7 @@ impl Records {
                 .take_while(|(key, _)| key.as_bytes().starts_with(prefix))
                 .count()
         };
+        // The writes run one at a time under the lock, so one shard counts the whole store.
         self.by_key.contains_key(key) || CAPACITY.admits(count(&[Kind::Signature as u8]), count(share))
     }
 
