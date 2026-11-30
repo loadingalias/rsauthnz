@@ -40,6 +40,31 @@ const P99_MAX: Duration = Duration::from_millis(50);
 /// The offered rate of a flood of sign-in verifications, in requests in each second. One thread verifies fewer.
 const FLOOD_RATE: u32 = 40_000;
 
+/// The most asks for the first sign-in options after a start. The store admits a sign-in challenge at most three
+/// bounds of the clock after its start, 3 s, and each ask waits the `Retry-After` of 1 s.
+const EARLY_ASKS_MAX: u32 = 10;
+
+/// Waits until the site gives sign-in options. Just after a start, the options answer `503` with `Retry-After: 1`,
+/// and the client asks again after it, as the browser module does.
+async fn admitted(client: &Client) {
+    let mut asks = 0;
+    loop {
+        let status = client
+            .post("/sign-in/options", ORIGIN, Bytes::from_static(b"{}"))
+            .await
+            .0;
+        if status == StatusCode::OK {
+            return;
+        }
+        asks += 1;
+        assert!(
+            status == StatusCode::SERVICE_UNAVAILABLE && asks < EARLY_ASKS_MAX,
+            "the sign-in options answered {status} at ask {asks}"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// A new ES256 passkey of the test authenticator.
 fn passkey(seed: u8) -> Arc<Passkey> {
     Arc::new(Passkey::new(Algorithm::Es256, -7, seed))
@@ -147,13 +172,12 @@ async fn a_flood_of_malformed_input_gets_its_refusals_and_keeps_no_state() {
             Bytes::from_static(br#"{"id":"#),
             &[403],
         ),
-        // This one waits for the application thread, which refuses it before it reads the store.
         (
             "a sign-up that is no JSON",
             "/sign-up/options",
             ORIGIN,
             Bytes::from_static(b"{"),
-            &[403, 503],
+            &[403],
         ),
     ];
     let run = |kind: usize| malformed(&client, kinds[kind].1, kinds[kind].2, &kinds[kind].3);
@@ -193,6 +217,7 @@ async fn a_flood_of_sign_in_verifications_stays_in_its_share_and_keeps_no_state(
     let memory = Memory::new(Schedule::None).with_retention(web::RETENTION);
     let host = Host::start(memory.clone());
     let client = Client::connect(host.address).await;
+    admitted(&client).await;
     let attacker = passkey(1);
     let handle = sign_up(&client, "attacker", &attacker).await;
     assert_eq!(sign_in(&client, &attacker, handle).await, StatusCode::OK);
@@ -250,6 +275,7 @@ async fn a_legitimate_sign_in_keeps_its_latency_during_a_flood_of_verifications(
     println!("stop: one result");
     let host = Host::start(Memory::new(Schedule::None).with_retention(web::RETENTION));
     let client = Client::connect(host.address).await;
+    admitted(&client).await;
     let (attacker, tenant) = (passkey(1), passkey(2));
     let attacker_handle = sign_up(&client, "attacker", &attacker).await;
     let tenant_handle = sign_up(&client, "tenant", &tenant).await;
@@ -325,7 +351,18 @@ async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() 
             assert!(retained <= LIMIT, "{retained} records after {second} s");
         }
     }
-    // Each request with no session comes after the pass of its second.
+    // A sign-in with a passkey of no account takes a driver, and its challenge ended, so it commits nothing. The pass of
+    // its second comes first.
+    let options = site.post(&mut Browser::default(), "/sign-in/options", b"{}").await;
+    let stranger = Passkey::new(Algorithm::Ed25519, -8, 2);
+    let unknown = Get::new(
+        &stranger,
+        "localhost",
+        ORIGIN,
+        authenticator::challenge(&options),
+        [0; 32],
+    )
+    .json();
     site.advance(7_200);
     let mut passes = 0;
     while ending(&memory).await > 0 {
@@ -334,10 +371,10 @@ async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() 
         assert!(passes <= 20, "records with an end stay after {} passes", passes * 20);
         for _ in 0..20 {
             site.advance(1);
-            assert_eq!(
-                site.send(&mut Browser::default(), "GET", "/account", b"").await.status,
-                StatusCode::FORBIDDEN
-            );
+            let reply = site
+                .send(&mut Browser::default(), "POST", "/sign-in/finish", &unknown)
+                .await;
+            assert_eq!(reply.status, StatusCode::CONFLICT);
         }
     }
     println!("result: the most records with an end: {most} of {LIMIT}");

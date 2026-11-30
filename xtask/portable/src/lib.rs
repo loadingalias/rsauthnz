@@ -43,8 +43,8 @@ use rsauthnz::transition::{self, Audit, Change, Dependency, OperationId, Outcome
 use rsauthnz_conformance::memory::{self, Memory, Schedule, Snapshot};
 use rsauthnz_conformance::suite::{self, Case, Fault, Subject};
 use rscodec::hex;
-use rscrypto::ChaCha20Rng;
 use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey, MlDsa65Ed25519Signature};
+use rscrypto::{ChaCha20Rng, SecretBytes};
 
 #[path = "../../../tests/cbor/vectors.rs"]
 mod cbor_vectors;
@@ -293,15 +293,19 @@ fn id<K: rsauthnz::id::Kind>(value: &str) -> Result<Id<K>, String> {
     Id::new("acme", value).map_err(|error| format!("{value}: {error}"))
 }
 
-/// The custody of the host: composite ML-DSA-65 + Ed25519 keys in the memory of the Worker, which end with it. It
-/// claims no hardware protection and no persistence. A browser application supplies its own custody in the same way.
+/// The custody of the host: composite ML-DSA-65 + Ed25519 keys and secrets in the memory of the Worker, which end with
+/// it. It claims no hardware protection and no persistence. A browser application supplies its own custody in the same
+/// way.
 #[derive(Default)]
-struct HostCustody(RefCell<Vec<(Handle, MlDsa65Ed25519SecretKey)>>);
+struct HostCustody {
+    keys: RefCell<Vec<(Handle, MlDsa65Ed25519SecretKey)>>,
+    secrets: RefCell<Vec<(KeyId, SecretBytes<32>)>>,
+}
 
 impl HostCustody {
     /// The output of `with` for the secret key of `handle`.
     fn with<T>(&self, handle: &Handle, with: impl FnOnce(&MlDsa65Ed25519SecretKey) -> T) -> Result<T, custody::Error> {
-        let keys = self.0.borrow();
+        let keys = self.keys.borrow();
         let (stored, secret) = keys
             .iter()
             .find(|(stored, _)| stored.id() == handle.id())
@@ -336,7 +340,7 @@ impl Custody for HostCustody {
 
     fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
         (algorithm == Algorithm::MlDsa65Ed25519).ok_or(custody::Error::Algorithm)?;
-        let mut keys = self.0.borrow_mut();
+        let mut keys = self.keys.borrow_mut();
         keys.iter()
             .all(|(handle, _)| handle.id() != id)
             .ok_or(custody::Error::Exists)?;
@@ -373,13 +377,29 @@ impl Custody for HostCustody {
     }
 
     fn delete(&self, id: KeyId) -> Result<(), custody::Error> {
-        let mut keys = self.0.borrow_mut();
+        let mut keys = self.keys.borrow_mut();
         let index = keys
             .iter()
             .position(|(handle, _)| handle.id() == id)
             .ok_or(custody::Error::Unknown)?;
         keys.swap_remove(index);
         Ok(())
+    }
+
+    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
+        let mut secrets = self.secrets.borrow_mut();
+        if !secrets.iter().any(|(held, _)| *held == id) {
+            let Ok(secret) = SecretBytes::try_fill_with(|out| {
+                random.fill_bytes(out);
+                Ok::<_, !>(())
+            });
+            secrets.push((id, secret));
+        }
+        let (_, secret) = secrets
+            .iter()
+            .find(|(held, _)| *held == id)
+            .ok_or(custody::Error::Unknown)?;
+        Ok(SecretBytes::new(*secret.as_bytes()))
     }
 }
 

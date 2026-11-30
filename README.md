@@ -9,6 +9,8 @@ with post-quantum signatures by default. It needs no specific web framework, run
 
 rsauthnz is in development. Each release can change the API.
 
+Start with [Quickstart: passkeys and sessions](docs/content/quickstart.md).
+
 rsauthnz is one part of a family of Rust libraries:
 [rscrypto](https://github.com/loadingalias/rscrypto) (cryptography),
 [rsasync](https://github.com/loadingalias/rsasync) (runtime),

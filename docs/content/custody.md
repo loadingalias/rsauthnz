@@ -12,6 +12,8 @@ A handle is not a permission. The authority of a key comes from the authority th
   these three parts, and `Handle::new` makes the handle again after a restart.
 - A **custody** (`Custody`) holds the secret keys. Its operations are `enroll`, `rotate`, `sign`, and `delete`.
   `Handle::verify` checks a signature with the public key of the handle.
+- A custody also keeps **secrets** of 32 bytes. `secret(id, random)` opens the secret of an ID, or makes it. An
+  [`Auth`](quickstart.md) keeps its site secret this way, at the ID `auth::SITE_SECRET`, and derives its keys from it.
 - A **report** (`Report`) states the guarantees of a custody: the owner of the key, the lifetime of the plaintext
   key, the zeroization, the recovery path, and the isolation that the OS enforces.
 - The **isolation** (`Isolation`) is `User` or `Process`. `User` keeps the key from other OS accounts. `Process`
@@ -174,6 +176,9 @@ delete of an ID with no key refuses with `Error::Unknown`, so the recovery is th
 `rotate` makes the successor of a key: a key of the same algorithm with a new ID. The predecessor stays until you
 delete it. Delete it only after the authority commits the successor, so a lost commit leaves a key that still works.
 
+`secret` has no unknown outcome. It makes a secret only when the ID has none, and two callers that make one at the same
+time get the same secret. A repeat after a lost response opens that secret.
+
 ## Key files
 
 | Property | Value |
@@ -183,6 +188,12 @@ delete it. Delete it only after the authority commits the successor, so a lost c
 | Linux and macOS | A regular file of the effective user of the process, with the mode `0600`, set when the file is created. On macOS, also no extended ACL entry |
 | Windows | The user of the process is the owner. The DACL is protected and has one entry, which allows that user. The security descriptor applies when the file is created |
 | Durability | Enroll flushes the key file before the handle returns. On Linux and macOS, enroll and delete also flush the directory |
+
+A secret is one file with the name of its ID and `.secret`: its 32 bytes, with the permissions and the checks of a key
+file. The custody writes a new secret to a file that ends in `.draft`, flushes it, and links the file of the secret to
+it. A link never replaces a file, so the first link wins, and a reader never sees a part of a secret. A crash during
+the first make can leave a `.draft` file, which no operation reads: delete it. A file of the secret with another length
+refuses with `Error::Mismatch`. In the keychain, a secret is one item whose account is its ID and `.secret`.
 
 Each operation checks the permissions of the key file before it reads the key. A key file that another account can
 read or change refuses with `Error::Permissions`. On Linux, a POSIX ACL is covered too, because the group bits of
@@ -252,6 +263,7 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `Custody::rotate(from, id, random)` | `External` | The handle of the successor of `from` | The refusals of `sign` for `from`, then those of `enroll` |
 | `Custody::sign(handle, algorithm, message, random)` | `External` | The signature of `message`: a composite signature, or an SLH-DSA signature of 7,856 bytes for a root key | `Algorithm`, `Unknown`, `Mismatch`, `Permissions`, `Storage`, `Vault`, `Crypto` |
 | `Custody::delete(id)` | `External` | The key file or the keychain item is gone | `Unknown`, `Storage`, `Vault` |
+| `Custody::secret(id, random)` | `External` | The secret of 32 bytes of `id`, which the custody opens or makes. It is durable first | `Mismatch`, `Permissions`, `Storage`, `Vault` |
 | `Handle::new(id, algorithm, public)` | `Verify` | The handle of a stored key | `Algorithm`, `Mismatch` |
 | `Handle::verify(message, signature, budget)` | `Verify` | Whether the signature is valid | `Limit::SignatureChecks` if the budget has less than the checks of the key: two for a composite key, and one for a root key |
 
@@ -287,7 +299,8 @@ These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` h
 ## Supply a custody
 
 A host, such as a browser application, can supply its own custody. Implement the `Custody` trait, and give a
-`Report` that states your own guarantees. Make each handle with `Handle::new`. The trait is object safe, so a
+`Report` that states your own guarantees. Its `secret` must make one secret for each ID, also for two callers at one
+time, and keep it durable before it returns. Make each handle with `Handle::new`. The trait is object safe, so a
 consumer takes `&dyn Custody`. `HostCustody` in `xtask/portable/src/lib.rs` is a custody for a browser Worker, and
 [A custody of the host](portable-core.md#a-custody-of-the-host) gives its limits.
 

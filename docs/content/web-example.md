@@ -1,7 +1,8 @@
 # Run the web example
 
-The web example is a web application on [axum](https://docs.rs/axum/0.8.9) that mounts the [HTTP
-binding](http-binding.md). A person signs up with a passkey, signs in, names, adds, and removes passkeys, ends
+The web example is a web application on [axum](https://docs.rs/axum/0.8.9). It builds one `Auth` and mounts its
+[route set](http-binding.md#the-route-set), as the [quickstart](quickstart.md) does, and adds its own routes on the
+same `Auth`. A person signs up with a passkey, signs in, names, adds, and removes passkeys, ends
 sessions, invites a new account, and recovers the account with a code. A person can also approve a native CLI. The page calls the server through the [browser
 adapter](browser-adapter.md).
 
@@ -25,15 +26,15 @@ Serving http://localhost:8080. The store is in memory: a restart of this process
 Stop the server with Ctrl-C. It first completes each request that it took.
 ```
 
-Ctrl-C starts the shutdown. The server takes no new connection, sends the response of each request that it took, and
-joins its application thread. Then the process exits with status 0.
+Ctrl-C starts the shutdown. The server takes no new connection and sends the response of each request that it took.
+Then the process exits with status 0.
 
 Open `http://localhost:8080` in a browser with a passkey provider. The relying party ID is `localhost`.
 The session requires a `Secure`, host-only cookie named `__Host-session`. Safari 27.2 omitted this cookie on HTTP after a successful passkey sign-in.
 Use the HTTPS setup below for Safari.
 
-After the memory store starts, the server waits until its clock can issue a usable sign-in challenge.
-Other requests can proceed during this wait.
+For a few seconds after the start, the sign-in options answer `503` with `Retry-After`: the store accepts no
+challenge from before its start. The browser module asks again by itself. Other requests serve during this wait.
 
 If you cancel sign-up in the passkey provider, you can use the same name again.
 The first completed registration claims the name. Sign in with that passkey to open your first session.
@@ -74,25 +75,27 @@ nothing of the request. After 5 wrong codes, the request is locked, and the CLI 
 ## The steps
 
 Each browser change uses a same-origin `POST` with a JSON body. The router reads the body within `BODY_BYTES_MAX` (16 KiB),
-and the handler checks it with `site.json_change` or `site.check_change` before other work.
+and the handler checks it with `site.json_change` or `site.check_change` before other work. The route set serves the
+sign-up, the sign-in, the renewal, the end of a session, and the sign-out. The handlers of the example serve each other
+step, and commit through `auth.slot()` and `slot.commit`.
 
 | Step | Routes | Operations |
 | --- | --- | --- |
-| Sign up | `/sign-up/options`, `/sign-up/finish` | `rp.start` with `Decision::SignUp`, `rp.finish`, `registration.propose` ([Register](passkeys.md#register)) |
-| Sign in | `/sign-in/options`, `/sign-in/finish` | `rp.sign_in_options`, `rp.sign_in_read`, `records.verify`, `sign_in.open`, `opening.release`, and the session cookie ([Sign in](passkeys.md#sign-in)) |
+| Sign up | `/sign-up/options`, `/sign-up/finish` | The route set: `auth.sign_up_options` and `auth.sign_up`, which run `rp.start` with `Decision::SignUp`, `rp.finish`, and `registration.propose` ([Register](passkeys.md#register)) |
+| Sign in | `/sign-in/options`, `/sign-in/finish` | The route set: `auth.sign_in_options` and `auth.sign_in`, which run `rp.sign_in_read`, `records.verify`, `sign_in.open`, and `opening.release`, then the session cookie ([Sign in](passkeys.md#sign-in)) |
 | The account page | `GET /account` | `sessions.check`, `rp.account`, `rp.passkeys`, and `sessions.list`. The response gives the data of `signalRenamed` and `signalAccepted`: `rpId`, `userId`, `name`, `displayName`, and the `id` of each passkey |
 | Rename the account | `/account/rename` | `rp.rename_account` for a new `name`, with a `Fresh`, and `rp.set_display_name` for a new `displayName` alone, with the session ([Rename an account](accounts.md#rename-an-account)). A name of another account refuses with `Error::Taken` |
 | Rename a passkey | `/passkeys/rename` | `rp.rename`. It needs no fresh user verification |
 | Add a passkey | `/passkeys/add/options`, `/passkeys/add/finish` | `rp.start` and `registration.propose` with `Decision::Add` ([Add a passkey](accounts.md#add-a-passkey)) |
 | Remove a passkey | `/passkeys/remove` | `rp.remove` with a `Fresh`. Its commit writes the removal mark of the passkey ([Remove a passkey](accounts.md#remove-a-passkey)) |
-| Renew this session | `/sessions/renew` | `sessions.renew` rotates the identifier. The browser receives its replacement cookie after the commit and stays signed in to the same account. |
-| End a session | `/sessions/revoke` | `sessions.revoke` with `Revoker::Own` for the session of the request, and `Revoker::Fresh` for another one |
+| Renew this session | `/sessions/renew` | The route set: `auth.renew` rotates the identifier. The browser receives its replacement cookie after the commit and stays signed in to the same account |
+| End a session | `/sessions/revoke` | The route set: `auth.revoke`, with `Revoker::Own` for the session of the request, and `Revoker::Fresh` for another one |
 | Invite | `/invitations` | `rp.find` to refuse a name that an account holds, then `rp.invite` under the policy of the example: each account that signed in with user verification may invite ([Issue an invitation](accounts.md#issue-an-invitation)) |
 | Activate an invitation | `/invitation/options`, `/invitation/finish` | `rp.activation_options`, `rp.activate`, and `activation.propose`. The invitation names the account and its name, so the page sends only the invitation value |
 | Make a recovery code | `/recovery-code` | `rp.recovery_code` with a `Fresh`. Only the accepted commit gives the code, and the page shows it once |
 | Recover | `/recover/options`, `/recover/finish` | `rp.recovery_options`, `rp.recover` with `Passkeys::End`, and one `attempt.propose` ([Recover](recovery.md#recover)) |
 | Review or approve a CLI | `/cli/request`, `/cli/approve` | Each commits a check of the user code. `authority.request` shows the device after its commit. `authority.approve` checks fresh verification and commits the approval. For a loopback request, the answer is `{"redirect":"<address>"}`, and the page goes there. |
-| Sign out | `/sign-out` | `sessions.revoke` with `Revoker::Own`, and `site.clear_cookie` |
+| Sign out | `/sign-out` | The route set: `auth.sign_out`, and the cookie ends |
 
 A sensitive change, such as a removal, a new code, a new account name, or the end of another session, needs a fresh
 user verification: a sign-in with user verification at most 5 minutes old. After it, the server answers `403` with
@@ -109,24 +112,25 @@ sign-in with another passkey.
 
 ## Limits
 
-One application thread owns the state: the store and the commit driver. The directory of accounts is in the store. A request that
-needs the state waits for that thread in one queue. The pages, the browser module, and the sign-in options need no
-state, so the request path serves them. A request over a limit gets its refusal before the application does work
-for it.
+The example builds one `Auth` with `DRIVERS` (2) commit drivers. A read, such as the account page or a session check,
+takes no driver. A commit takes one driver, and a sign-in holds its driver while it verifies its signature. A request
+that finds no free driver waits in one queue. The pages, the browser module, and the sign-in options need no driver.
+A request over a limit gets its refusal before the store does work for it.
 
 | Limit | Value | Over the limit |
 | --- | --- | --- |
 | Request body (`BODY_BYTES_MAX`) | 16 KiB | `413` on the request path |
-| Requests that wait for the application (`PENDING_MAX`) | 64 | `503` on the request path |
-| Places of one credential among the waiting sign-ins (`SHARE_MAX`) | 8 | `503` on the request path |
+| Commit drivers (`DRIVERS`) | 2: the most commits, and the most sign-in verifications, at one time | The request waits in the queue |
+| Requests that wait for a driver (`PENDING_MAX`) | 64 | `503` at once |
+| Places of one credential among the waiting and running sign-ins (`SHARE_MAX`) | 8 | `503` at once |
 | Commits (`COMMIT_INTERVAL`, `COMMIT_BURST`) | 20 each second, after a burst of 100 | `503` before the store does work for the commit |
 | Sign-ups that wait for their finish | Pending registrations in the store, each for `REGISTRATION_LIFETIME` (300 seconds). The commit budget gives at most 6,100: a burst of 100, then 20 starts each second | `503` at the commit budget |
-| Expiry (`EXPIRY_INTERVAL`, `EXPIRY_BATCH`) | One pass each second, at most 256 ended records of each kind | The next pass continues |
+| Expiry (`auth::EXPIRY_INTERVAL`, `auth::EXPIRY_BATCH`) | At most one pass each second, at most 256 ended records of each kind. The next request that takes a driver runs it first | The next pass continues |
+| Audit and outcome records (`RETENTION`) | 1 hour | The expiry pass removes them |
 
 The directory of accounts is in the store, so the number of accounts is a limit of the store, not of the example. The
 commit budget bounds the rate of sign-ups: one sign-up is two commits, so at most 10 each second. The memory binding
 keeps each account until a restart.
-| Audit and outcome records (`RETENTION`) | 1 hour | The expiry pass removes them |
 
 An overload answer is `503` with `Retry-After: 1` and the body `{"recovery":"restart"}`. Nothing committed, so the
 client can send the request again. The page shows "The server is busy. Try again in a moment."
@@ -137,12 +141,11 @@ registered passkeys can still fill the queue.
 The commit budget and the account bound are for the whole site. One account that signs in faster than the budget
 delays the sign-ins of the other accounts.
 
-A store that does not answer stops the application thread. Each request that needs the state then waits, up to the
-64 places, and the next one gets `503`. The pages and the sign-in options still serve.
+A store that does not answer holds each driver that waits for it. Each later commit waits in the queue, up to the 64
+places, and the next one gets `503`. The pages and the sign-in options still serve.
 
-Verification and commits wait in the same queue. The application thread runs `records.verify()` too, although it
-takes no store and no driver ([Admit rsauthnz work](admission.md)). A host that verifies in its own pool keeps
-the signature checks out of this queue.
+The server runs on a Tokio runtime with a worker for each core (`web::runtime`). A sign-in verifies on the worker that
+runs it, so at most `DRIVERS` workers verify at one time, and the others serve the connections.
 
 The example sets no bound on connections or on the time to read the request headers. Put a server or a proxy with
 such bounds in front of a host that the public can reach.
@@ -155,25 +158,27 @@ These routes take `POST` requests on loopback. The device code stays in the requ
 Browser handlers return `rsauthnz_http::Problem` when the request fails. An ended session clears the session cookie on the account page.
 On the CLI approval page, an absent or ended session asks for fresh sign-in. [HTTP problem responses](http-binding.md#return-a-problem).
 
-After a commit whose response is lost (`Outcome::Unknown`), the server starts the driver again and looks up the
-operation. Sign-in, renewal, and recovery can then return the session cookie for the accepted commit. A start of a ceremony has no
-options in the receipt of a lookup, so it answers `{"recovery":"restart"}`. Each other result of the lookup gives its
-recovery ([Lost responses](http-binding.md#lost-responses)).
+After a commit whose response is lost, the driver starts again and recovers the operation (`Driver::commit`). Sign-in,
+renewal, and recovery then return the session cookie for a proved commit. A start of a ceremony has no options in the
+receipt of a recovery, so it answers `{"recovery":"restart"}`. A proved absence answers `{"recovery":"restart"}`, and
+an outcome that stays unknown answers `{"recovery":"check"}` ([Lost responses](http-binding.md#lost-responses)).
 
 ## The mount on axum
 
-The `router` function mounts the handlers on axum. The `serve` function serves them until its shutdown future
-completes, and then joins the application thread. The router performs these steps.
+The `router` function mounts the pages, the routes of the example, and the route set. The `serve` function serves them
+until its shutdown future completes. The router performs these steps.
 
-1. Read the body with `axum::body::to_bytes`. Return `Refusal::BodyBytes` if it exceeds `BODY_BYTES_MAX`.
-2. For a sign-in, check the request and read the assertion. Take a place of its credential (`Assertion::id`).
-3. Put the handler and its `http::Request<Bytes>` in the queue. Return `Problem::Busy` if the queue is full.
-4. Convert the handler response with `response.map(Body::from)`.
+1. Serve each page of the example at its path.
+2. For each other path, read the body with `axum::body::to_bytes`. Return `Refusal::BodyBytes` if it exceeds
+   `BODY_BYTES_MAX`.
+3. Give the `http::Request<Bytes>` to `App::serve`. A route of the example runs its handler. Each other path goes to
+   `routes.serve`.
+4. Convert the response with `response.map(Body::from)`.
 
-`App::new` takes each store that implements `rsauthnz_conformance::suite::Subject`. The binaries give it the memory
-binding, which completes each storage request at its first poll. For a store that does I/O, the application thread
-waits until the store answers. CLI credential issuance also reads the issuer key from file custody.
-[Write a storage binding](storage-binding.md).
+`App::new` takes each store that implements `web::Binding`: the storage contract, and the response of the
+application as a `Send` future. The language proves that a future is `Send` for a named binding only, so each binding
+names it in one line. The binaries give it the memory binding. CLI credential issuance also reads the issuer key from
+file custody, and the `Auth` keeps its site secret in the same key directory. [Write a storage binding](storage-binding.md).
 
 ## Check the example
 
@@ -187,8 +192,8 @@ verification window.
 One test serves the router on a loopback port and sends the same request over HTTP/1.1 and HTTP/2.
 
 The limit tests use a store that does not answer until the test releases it. They check the queue, the share of a
-credential, the commit budget, the account bound, and the expiry pass. One test stops the server with a request in
-flight: the request gets its response, and then the application thread joins.
+credential, the commit budget, and the expiry pass. One test stops the server with a request in flight: the request
+gets its response, and then the server stops.
 
 Four more runs put a load on the example and measure it. [Check a host at its limits](host-limits.md) gives their
 commands, their bounds, and the observed results.
@@ -213,10 +218,10 @@ Keep the server running across browsers to use the same accounts. Remove your te
 
 | Profile | Evidence |
 | --- | --- |
-| macOS aarch64, HTTP/1.1 and HTTP/2 | The tests pass, and the server serves the page and the sign-in options to `curl` over both protocols |
-| Linux x86_64, glibc and musl (Ubuntu 26.04) | The tests pass |
+| macOS aarch64, HTTP/1.1 and HTTP/2 | The tests pass |
+| Linux x86_64, glibc and musl (Ubuntu 26.04) | The tests passed before the move to `Auth`. Not run yet on `Auth` |
 | Windows x86_64 | Not run yet |
-| Chrome 158 on macOS aarch64, virtual passkey | Sign-up, passkey sign-in on the approval page, matching fingerprints, and native CLI approval passed. The loopback approval passed over HTTP and over HTTPS: the browser went to the listener of the CLI, which signed a status call. |
-| Safari 27.2 (22625.2.8.11.9), Apple Passwords with Touch ID on macOS 27.2.1 | Registration chose ES256 (`-7`) on HTTP and HTTPS with `-49` first. HTTP sign-in verified, but Safari omitted the `__Host-` cookie. A separate HTTPS check returned that cookie. The signed-in HTTPS account page still needs a run. |
+| Chrome 158 on macOS aarch64, virtual passkey | Before the move to `Auth`: sign-up, passkey sign-in on the approval page, matching fingerprints, and native CLI approval passed. The loopback approval passed over HTTP and over HTTPS: the browser went to the listener of the CLI, which signed a status call. |
+| Safari 27.2 (22625.2.8.11.9), Apple Passwords with Touch ID on macOS 27.2.1 | Before the move to `Auth`: registration chose ES256 (`-7`) on HTTP and HTTPS with `-49` first. HTTP sign-in verified, but Safari omitted the `__Host-` cookie. A separate HTTPS check returned that cookie. The signed-in HTTPS account page still needs a run. |
 
 A host with persistent accounts needs its own storage binding.

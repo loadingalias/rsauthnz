@@ -5,6 +5,9 @@ A passkey is a key pair that an authenticator keeps for one account at one site.
 to an account as a sign-in method. A sign-in proves the account with an assertion: a signature of the passkey over a
 challenge of the site.
 
+For the sign-up and the sign-in of a site, start with [Quickstart: passkeys and sessions](quickstart.md): one `Auth`
+runs each ceremony below and its commit. This page gives the explicit path, on the same mechanisms.
+
 The core checks the response and proposes each commit. The storage binding of the application accepts the commit
 ([Propose a transition](transitions.md)). The HTTP binding checks each browser request and writes its response
 ([Mount the HTTP binding](http-binding.md)). [Manage accounts](accounts.md) gives the invitation of a new account, an
@@ -52,7 +55,9 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
 ## Register
 
 1. At startup, build one `RelyingParty::new(authority, id, origin, name, key, limits)`. `key` is 32 random bytes
-   that the host keeps secret, the same on each node of the site. A new key ends each open sign-in challenge.
+   that the host keeps secret, the same on each node of the site. A new key ends each open sign-in challenge. An
+   `Auth` derives it from the site secret in custody, so the application never holds it ([What `Auth`
+   does](quickstart.md#what-auth-does)).
    `limits` bound the CBOR of each response ([Parser limits](parser-limits.md)).
 2. The application decides that the account can register, for example a new account of an open sign-up, or a
    signed-in account that adds a passkey. Call

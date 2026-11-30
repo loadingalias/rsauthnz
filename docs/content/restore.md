@@ -223,6 +223,12 @@ of the commit ([Commit](storage.md#commit)). The driver reads no clock for it. A
 Give `Output::Failed` when a primitive fails. It is a crash: the driver stops (`Status::Down`), gives an unknown
 outcome to the operation in progress, and serves again only after `driver.start(now)`. Do not retry the primitive.
 
+A drop of the future of `driver.run` or `driver.commit` while the binding works on an effect loses the output of that
+effect. This occurs, for example, when an HTTP server drops the request of a client that disconnects. The next
+`driver.run` gives that output as `Output::Failed`, so the binding never gets the effect again. A dropped
+`driver.commit` keeps no answer. A host that runs its own loop of `effect` and `give` gives `Output::Failed` itself
+when it loses an output.
+
 Several servers can each run a driver on one store. [Run several servers on one store](servers.md) gives the setup,
 the recovery of a lost reply, and the cost of each shared operation.
 

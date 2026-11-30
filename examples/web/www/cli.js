@@ -70,7 +70,7 @@ form.onsubmit = (event) => {
   run(review);
 };
 verify.onclick = () => run(async () => {
-  await signIn({ options: "/sign-in/options", finish: "/sign-in/finish" });
+  await signIn();
   try {
     await review();
   } catch (error) {

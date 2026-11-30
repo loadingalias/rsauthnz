@@ -4,9 +4,6 @@
 //! cargo run --locked -p web
 //! ```
 
-// std's OS generator. Review this gate at each move of the pinned nightly (AGENTS.md toolchain review).
-#![feature(random)]
-
 mod serve;
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {

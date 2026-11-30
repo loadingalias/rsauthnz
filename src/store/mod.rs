@@ -181,6 +181,9 @@ pub enum Kind {
     /// its display name. It is an
     /// anchor of the account, and its absence shows that the account has no name.
     Account = 33,
+    /// The check value of the site secret of a relying party ([`crate::auth`]): a key that the secret derives. A server
+    /// whose secret gives another value refuses to start.
+    Site = 34,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -195,7 +198,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -229,6 +232,7 @@ impl Kind {
         Self::BridgeCode,
         Self::Name,
         Self::Account,
+        Self::Site,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -264,7 +268,8 @@ impl Kind {
             | Self::Signature
             | Self::Turn
             | Self::Ended
-            | Self::Account => None,
+            | Self::Account
+            | Self::Site => None,
         }
     }
 
@@ -308,6 +313,7 @@ impl Kind {
                 | Self::Ended
                 | Self::Name
                 | Self::Account
+                | Self::Site
         )
     }
 
@@ -354,7 +360,8 @@ impl Kind {
             | Self::Ended
             | Self::BridgeCode
             | Self::Name
-            | Self::Account => None,
+            | Self::Account
+            | Self::Site => None,
         }
     }
 

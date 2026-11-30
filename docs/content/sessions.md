@@ -7,6 +7,8 @@ Each request checks the family and the account recovery number in one store call
 
 The core proposes each change, and the storage binding of the application commits it ([Propose a
 transition](transitions.md)). The HTTP binding writes and reads the cookie ([Mount the HTTP binding](http-binding.md)).
+The route set of an `Auth` serves the inspection, the list, the end, and the renewal of a session with one browser
+call each ([Quickstart: passkeys and sessions](quickstart.md#manage-the-sessions)). This page gives the explicit path.
 
 ## The model
 
@@ -33,7 +35,9 @@ previous tag or null]`. `started` and `issued` are nanoseconds since the Unix ep
 
 ## Choose the times
 
-`Policy` gives three times. rsauthnz has no default: the application states each one.
+`Policy` gives three times. `Policy::AAL2` is the reauthentication time of AAL2 in NIST SP 800-63B-4, section 2.2.3:
+a lifetime of 24 hours, an idle time of 1 hour, and a grace time of 30 seconds. An `Auth` uses it unless the builder
+gets another policy (`Builder::policy`). With `Sessions::new`, the application states each time.
 
 | Field | Meaning |
 | --- | --- |

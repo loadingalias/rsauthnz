@@ -12,15 +12,20 @@ publish.workspace = true
 # The request and response values of the frameworks that mount the binding, such as axum, hyper, and tower. A caret
 # requirement lets an application unify `http` 1.x with its framework.
 http = "1.5"
-# The recovery of each outcome of a transition.
+# The recovery of each outcome of a transition, and the `Auth` of the route set.
 rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
+# The JSON of the bodies and the answers of the route set, and the base64url of a session key.
+rscodec = { version = "0.1.0", default-features = false, features = ["base64", "json"] }
 
 [dev-dependencies]
+# The file custody of the site secret of the route tests.
+rsauthnz = { version = "=0.1.0-alpha.1", path = "..", features = ["native-custody"] }
 # The memory binding and the effect executor commit the issue of the credential of the signature tests: only the
 # receipt of an accepted transition gives its bytes.
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
-# The composite keys of the issuer and of the agent, which sign in place of custody in the signature tests.
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["mldsa65-ed25519"] }
+# The composite keys of the issuer and of the agent, which sign in place of custody in the signature tests, and the keys
+# of the test authenticator of the route tests.
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 
 [lints]
 workspace = true

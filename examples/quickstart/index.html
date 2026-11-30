@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Quickstart</title>
+<p id="status"></p>
+<form id="sign-up"><input name="name" required> <button>Sign up</button></form>
+<button id="sign-in">Sign in with a passkey</button>
+<button id="sign-out">Sign out</button>
+<script type="module">
+  import { signUp, signIn, signOut, session } from "/rsauthnz.js";
+  const status = document.getElementById("status");
+  const show = async () => {
+    const account = await session();
+    status.textContent = account ? `Signed in as ${account.name}` : "Signed out";
+  };
+  const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
+  document.getElementById("sign-up").onsubmit = (event) => {
+    event.preventDefault();
+    run(() => signUp(new FormData(event.target).get("name")));
+  };
+  document.getElementById("sign-in").onclick = () => run(signIn);
+  document.getElementById("sign-out").onclick = () => run(signOut);
+  show();
+</script>

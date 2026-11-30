@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use rscrypto::ChaCha20Rng;
+use rscrypto::{ChaCha20Rng, SecretBytes};
 
 use super::{Custody, Error, Handle, Isolation, KeyId, Report};
 use crate::clear::cleared;
@@ -18,7 +18,8 @@ use crate::crypto::secret::SecretKey;
 /// Each key is one generic-password item of the login keychain of the OS user account that runs the process:
 /// `~/Library/Keychains/login.keychain-db`. Each operation names that keychain, so another default keychain or another
 /// keychain of the search list takes no part. Its service is the service of the custody, its account is the key ID,
-/// and its data is the PKCS #8 encoding of the composite key. The item does not synchronize through iCloud. macOS encrypts the keychain with a key from the login
+/// and its data is the PKCS #8 encoding of the composite key. A secret ([`Custody::secret`]) is one item whose account
+/// is its ID and `.secret`, and whose data is its 32 bytes. The item does not synchronize through iCloud. macOS encrypts the keychain with a key from the login
 /// password of the user. No hardware keeps the key: the custody reads the key into process memory to sign.
 ///
 /// macOS gives an item without a dialog only to the program that made it. Another program, or a build of the program
@@ -140,6 +141,30 @@ impl Custody for KeychainCustody {
 
     fn delete(&self, id: KeyId) -> Result<(), Error> {
         sys::delete(&self.service, &account(id))
+    }
+
+    /// Adds an item with a new secret. The keychain adds one item of an account, so a caller that adds second reads the
+    /// item of the first.
+    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
+        let account = format!("{id}.secret");
+        cleared(|| {
+            let data = sys::Secret::new(32, |out| {
+                random.fill_bytes(out);
+                Ok(())
+            })?;
+            match sys::add(&self.service, &account, data) {
+                Ok(()) | Err(Error::Exists) => {}
+                Err(error) => return Err(error),
+            }
+            let item = sys::copy(&self.service, &account)?;
+            let bytes = item.bytes();
+            (bytes.len() == 32).ok_or(Error::Mismatch)?;
+            let Ok(secret) = SecretBytes::try_fill_with(|out| {
+                out.copy_from_slice(bytes);
+                Ok::<_, !>(())
+            });
+            Ok(secret)
+        })
     }
 }
 

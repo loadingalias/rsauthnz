@@ -1,7 +1,7 @@
 //! The production loop of a driver on a binding: each effect goes to its primitive, and a lost reply resolves by
 //! recovery. The conformance suite, the examples, and `Auth` all drive a binding through it.
 
-use super::{Answer, Driver, Effect, Error, Output, Plan, Recovered};
+use super::{Answer, Driver, Effect, Error, Output, Plan, Recovered, Ticket};
 use crate::store::{Journal, Store};
 use crate::time::Reading;
 use crate::transition::{Outcome, Proposal};
@@ -45,17 +45,37 @@ impl Driver {
     /// Gives each effect of the driver to `binding`, and each output back to the driver, until the driver waits for a
     /// request.
     ///
+    /// A drop of the future of a run while the binding works on an effect, as when the request of the run stops, loses
+    /// the output of that effect. The next run gives it as [`Output::Failed`]: a crash, so the binding never gets the
+    /// effect again, and the next start settles the cut work.
+    ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The primitive calls of the operations in progress.
     ///
     /// # Errors
     ///
     /// The errors of [`Driver::give`].
     pub async fn run<B: Store + Journal>(&mut self, binding: &mut B) -> Result<(), Error> {
-        while let Some(effect) = self.effect() {
+        self.drive(binding, None).await
+    }
+
+    /// [`Driver::run`] for the caller of `ticket`. If the run loses an output, the next run also cancels `ticket`, so
+    /// the driver keeps no answer that no caller takes.
+    async fn drive<B: Store + Journal>(&mut self, binding: &mut B, ticket: Option<Ticket>) -> Result<(), Error> {
+        if let Some(lost) = self.out.take() {
+            if let Some(ticket) = lost {
+                self.cancel(ticket);
+            }
+            self.give(Output::Failed)?;
+        }
+        loop {
+            self.out = Some(ticket);
+            let Some(effect) = self.effect() else {
+                self.out = None;
+                return Ok(());
+            };
             let output = execute(binding, effect).await;
             self.give(output)?;
         }
-        Ok(())
     }
 
     /// Commits `proposal` with `plan` on `binding`, and gives its outcome. After a lost reply, the driver starts again
@@ -84,7 +104,7 @@ impl Driver {
         let handle = self.handle(&proposal)?;
         let operation = proposal.operation().clone();
         let ticket = self.submit(proposal, plan)?;
-        self.run(binding).await?;
+        self.drive(binding, Some(ticket)).await?;
         match self.take(ticket) {
             Some(Answer::Outcome(Outcome::Unknown(_))) | None => {}
             Some(Answer::Outcome(outcome)) => return Ok(outcome),
@@ -96,7 +116,7 @@ impl Driver {
         let Ok(ticket) = self.recover(handle, now) else {
             return Ok(Outcome::Unknown(operation));
         };
-        self.run(binding).await?;
+        self.drive(binding, Some(ticket)).await?;
         Ok(match self.take(ticket) {
             Some(Answer::Recovered(Recovered::Committed(receipt))) => Outcome::Accepted(receipt),
             Some(Answer::Recovered(Recovered::Fresh)) => Outcome::Conflict,

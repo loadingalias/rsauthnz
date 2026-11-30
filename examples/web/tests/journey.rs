@@ -72,7 +72,7 @@ async fn an_unfinished_sign_up_leaves_the_name_available_and_only_one_finish_cla
 }
 
 #[tokio::test]
-async fn the_first_sign_in_after_start_issues_a_challenge_the_store_accepts() {
+async fn the_first_sign_in_after_start_waits_for_a_challenge_that_the_store_accepts() {
     let site = Site::at(ORIGIN, 1_800_000_000);
     let mut browser = Browser::default();
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
@@ -84,19 +84,13 @@ async fn the_first_sign_in_after_start_issues_a_challenge_the_store_accepts() {
             &passkey,
         )
         .await;
-    // At three seconds, the earliest challenge time equals the replay floor. The first admissible time is one nanosecond later.
+    // At three seconds, the earliest challenge time equals the replay floor, so the options answer 503, and the browser
+    // module asks again after `Retry-After`. The first admissible time is one nanosecond later.
     site.advance(3);
-    let options = {
-        let mut start = core::pin::pin!(site.post(&mut browser, "/sign-in/options", b"{}"));
-        assert!(
-            start
-                .as_mut()
-                .poll(&mut core::task::Context::from_waker(core::task::Waker::noop()))
-                .is_pending()
-        );
-        site.advance(1);
-        start.await
-    };
+    let early = site.send(&mut browser, "POST", "/sign-in/options", b"{}").await;
+    assert_eq!(early.status, StatusCode::SERVICE_UNAVAILABLE);
+    site.advance(1);
+    let options = site.post(&mut browser, "/sign-in/options", b"{}").await;
     let response = Get::new(&passkey, RP_ID, ORIGIN, authenticator::challenge(&options), handle).json();
     site.post(&mut browser, "/sign-in/finish", &response).await;
     assert_eq!(site.account(&mut browser).await.status, StatusCode::OK);
@@ -248,8 +242,9 @@ async fn a_lost_sign_in_reply_gives_a_session_only_when_the_server_finds_its_rec
         site.memory.inject(fault);
         let reply = site.send(&mut browser, "POST", "/sign-in/finish", &json).await;
         if fault == Fault::CrashBeforeCommit {
-            assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
-            assert_eq!(reply.body, r#"{"recovery":"check"}"#);
+            // The recovery of the driver proves that nothing committed, so the browser starts again.
+            assert_eq!(reply.status, StatusCode::CONFLICT);
+            assert_eq!(reply.body, r#"{"recovery":"restart"}"#);
             assert!(browser.cookie.is_none());
             assert_eq!(site.account(&mut browser).await.status, StatusCode::FORBIDDEN);
             site.advance(4);

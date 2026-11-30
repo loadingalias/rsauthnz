@@ -159,6 +159,12 @@ impl Journal for Gated {
     }
 }
 
+impl web::Binding for Gated {
+    async fn serve(app: Arc<web::App<Self>>, request: http::Request<axum::body::Bytes>) -> http::Response<Vec<u8>> {
+        app.serve(request).await
+    }
+}
+
 impl Subject for Gated {
     type Snapshot = Snapshot;
 

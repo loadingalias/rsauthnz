@@ -19,19 +19,22 @@ rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conf
 rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
 # The JSON of the request bodies and the responses, and the base64url of the identifiers in them.
 rscodec = { version = "0.1.0", default-features = false, features = ["base64", "json", "std"] }
+# The physical clock of the system, with the maximum error of the kernel on Linux. `std` gives the clock with no
+# runtime of the family.
+rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
 # The seeded random generator that the ceremonies take.
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng"] }
-# The runtime of the server. `signal` gives the Ctrl-C of the shutdown, and adds `signal-hook-registry` and `errno`
-# (approved 2026-11-24). `sync` gives the reply of the application thread to a request.
-tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt", "signal", "sync", "time"] }
+# The runtime of the server: a worker for each core. `signal` gives the Ctrl-C of the shutdown, and adds
+# `signal-hook-registry` and `errno` (approved 2026-11-24).
+tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]
 # The HTTP/2 client of the check of the protocol, from the closure of axum.
 h2 = "=0.4.20"
 # The test authenticator signs with these keys.
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
-# The macro of the tests, from the closure of axum.
-tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt"] }
+# The macro of the tests, and the channel that stops a server of a test, from the closure of axum.
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt", "sync"] }
 # `oneshot` drives the router in process, from the closure of axum.
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 

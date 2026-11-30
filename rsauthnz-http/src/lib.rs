@@ -76,6 +76,7 @@
 pub mod bridge;
 mod cookie;
 mod response;
+pub mod routes;
 mod signature;
 
 use core::fmt;
@@ -85,6 +86,7 @@ use http::header::{AsHeaderName, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, O
 
 pub use cookie::CookieName;
 pub use response::{Problem, RELATED_ORIGINS, browser_module, json, problem, redirect, related_origins, waiting};
+pub use routes::Routes;
 pub use signature::{add_signature, signature_draft, verify_signature};
 
 /// The site that the binding serves: its origin, and the `SameSite` value of its cookies.

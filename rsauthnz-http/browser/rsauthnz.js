@@ -1,9 +1,9 @@
-// The browser adapter of rsauthnz: passkey ceremonies and the Signals API of WebAuthn Level 3, with no dependency.
-// The browser runs each ceremony. This module only moves JSON between the server and the WebAuthn API.
+// The browser adapter of rsauthnz: passkey ceremonies, sessions, and the Signals API of WebAuthn Level 3, with no
+// dependency. It only moves JSON between the server and the WebAuthn API.
 
-/** A refusal of the server, or an outcome that the browser cannot know. `recovery` is the action of the page:
- * "restart" (start the ceremony again), "check" (load the current state, and never send the request again), "verify"
- * (sign in again with a passkey, then start the change again), or "refuse" (stop). `status` is the HTTP status, or 0 when no response arrived. */
+/** A refusal, or an outcome that the browser cannot know. `recovery` is the action of the page: "restart" (start
+ * again), "check" (load the current state, and never send the request again), "verify" (sign in again, then start the
+ * change again), or "refuse" (stop). `status` is the HTTP status, or 0 with no response. */
 export class Problem extends Error {
   constructor(recovery, status) {
     super(`rsauthnz: ${recovery} (${status})`);
@@ -13,8 +13,8 @@ export class Problem extends Error {
   }
 }
 
-/** The client capabilities of WebAuthn Level 3, such as `conditionalGet` and `conditionalCreate`. A browser with no
- * `getClientCapabilities` reports only `conditionalGet`, and a browser with no WebAuthn reports nothing. */
+/** The client capabilities of WebAuthn Level 3, such as `conditionalGet`. With no `getClientCapabilities`, only
+ * `conditionalGet`. With no WebAuthn, none. */
 export async function capabilities() {
   const credential = globalThis.PublicKeyCredential;
   if (!credential) return {};
@@ -22,13 +22,19 @@ export async function capabilities() {
   return { conditionalGet: (await credential.isConditionalMediationAvailable?.()) === true };
 }
 
-/** Signs in with a passkey, and gives the JSON of the finish response. `options` and `finish` are the paths of the
- * server. With `conditional`, the browser offers each passkey in the autofill of an input with
- * `autocomplete="username webauthn"`, and the call waits until the user picks one. It gets new options when the
- * challenge ends. Abort it with `signal` before an explicit sign-in. A browser with no conditional mediation gives
- * `null`: show the explicit sign-in. `consent(publicKey)` can stop the ceremony before the authenticator with `false`.
- * After the recovery `forget`, it calls `signalDeleted` for the passkey, then throws the `Problem`. */
-export async function signIn({ options, finish, conditional = false, signal, consent }) {
+/** Signs in with a passkey, and gives the JSON of the finish response. `options` and `finish` are paths of the server
+ * (default: the routes of `Routes`). With `conditional`, the browser offers each passkey in the autofill of an input
+ * with `autocomplete="username webauthn"`, and the call waits for a pick, with new options when the challenge ends.
+ * Abort it with `signal` before an explicit sign-in. With no conditional mediation it gives `null`.
+ * `consent(publicKey)` can stop before the authenticator with `false`. After the recovery `forget`, it calls
+ * `signalDeleted` for the passkey, then throws the `Problem`. */
+export async function signIn({
+  options = "/sign-in/options",
+  finish = "/sign-in/finish",
+  conditional = false,
+  signal,
+  consent,
+} = {}) {
   if (conditional && !(await capabilities()).conditionalGet) return null;
   for (;;) {
     const json = await post(options, {}, signal, "restart");
@@ -62,10 +68,9 @@ export async function signIn({ options, finish, conditional = false, signal, con
   }
 }
 
-/** Registers a passkey, and gives the JSON of the finish response. `body` goes to the start request, such as the
- * account of an invitation. With `conditional`, the browser can create the passkey with no prompt after the user
- * signed in another way (conditional create, an upgrade). A browser with no conditional create gives `null`.
- * `consent(publicKey)` can stop the ceremony before the authenticator with `false`. */
+/** Registers a passkey, and gives the JSON of the finish response. `body` goes to the start request, such as an
+ * invitation. With `conditional`, the browser can create the passkey with no prompt after a sign-in of another kind
+ * (an upgrade). With no conditional create it gives `null`. `consent` is that of `signIn`. */
 export async function register({ options, finish, body = {}, conditional = false, signal, consent }) {
   if (conditional && !(await capabilities()).conditionalCreate) return null;
   const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(await post(options, body, signal, "restart"));
@@ -76,26 +81,44 @@ export async function register({ options, finish, body = {}, conditional = false
   return post(finish, credential.toJSON(), signal, "check");
 }
 
-/** A JSON state change with no ceremony, such as a rename or a sign-out: a `POST` of `body` to `path`. It gives the JSON
- * of the response, or throws a `Problem`. A request with no response can have committed, so its recovery is `check`. */
+/** Makes an account with the name `name` and its first passkey. Then sign in with it. */
+export const signUp = (name, { signal, consent } = {}) =>
+  register({ options: "/sign-up/options", finish: "/sign-up/finish", body: { name }, signal, consent });
+
+/** Ends this session. */
+export const signOut = () => change("/sign-out");
+
+/** The account of this session, `{ rpId, userId, name, displayName }`, or `null`. */
+export const session = () => read("/session");
+
+/** The sessions of the account: `{ key, current, started }`, `started` in Unix seconds. */
+export const sessions = async () => (await read("/sessions"))?.sessions ?? [];
+
+/** Ends the session `key`. Another session than this one needs a recent sign-in (recovery `verify`). */
+export const revoke = (key) => change("/sessions/revoke", { key });
+
+/** Gives this session a new identifier. */
+export const renew = () => change("/sessions/renew");
+
+/** A JSON state change with no ceremony: a `POST` of `body` to `path`. It gives the JSON of the response, or throws a
+ * `Problem`. A request with no response can have committed, so its recovery is `check`. */
 export function change(path, body = {}, { signal } = {}) {
   return post(path, body, signal, "check");
 }
 
-/** After the deletion of the passkey `credentialId` (base64url): the provider removes it. Gives `false` when the
- * browser has no Signals API. */
+/** After the deletion of the passkey `credentialId` (base64url): the provider removes it. `false` with no Signals
+ * API. */
 export function signalDeleted({ rpId, credentialId }) {
   return notify("signalUnknownCredential", { rpId, credentialId });
 }
 
 /** After a change of the passkeys of the account `userId` (its user handle, base64url): the provider keeps only the
- * passkeys of `credentialIds`. Gives `false` when the browser has no Signals API. */
+ * passkeys of `credentialIds`. `false` with no Signals API. */
 export function signalAccepted({ rpId, userId, credentialIds }) {
   return notify("signalAllAcceptedCredentials", { rpId, userId, allAcceptedCredentialIds: credentialIds });
 }
 
-/** After a rename of the account `userId`: the provider shows `name` and `displayName`. Gives `false` when the browser
- * has no Signals API. */
+/** After a rename of the account `userId`: the provider shows `name` and `displayName`. `false` with no Signals API. */
 export function signalRenamed({ rpId, userId, name, displayName }) {
   return notify("signalCurrentUserDetails", { rpId, userId, name, displayName });
 }
@@ -107,27 +130,37 @@ async function notify(method, details) {
   return true;
 }
 
-// A same-origin JSON state change, which the HTTP binding checks. With no response, the recovery is `lost`: "restart"
-// for a request that commits nothing, where an abort of `signal` stays an abort, and "check" for a finish, which can
-// have committed also when it was aborted.
+// The most attempts of a request that commits nothing, while it gets 503.
+const ATTEMPTS = 5;
+
+// A same-origin JSON state change. With no response, the recovery is `lost`: "restart" for a request that commits
+// nothing, where an abort stays an abort, and "check" for a finish, which can have committed also when aborted. A 503
+// committed nothing, so a "restart" request tries again after its `Retry-After`.
 async function post(path, body, signal, lost) {
-  let response;
-  try {
-    response = await fetch(path, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
+  const headers = { "Content-Type": "application/json" };
+  const init = { method: "POST", credentials: "same-origin", headers, body: JSON.stringify(body), signal };
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(path, init).catch((error) => {
+      throw lost === "restart" && signal?.aborted ? error : new Problem(lost, 0);
     });
-  } catch (error) {
-    if (lost === "restart" && signal?.aborted) throw error;
-    throw new Problem(lost, 0);
+    if (response.status !== 503 || lost !== "restart" || attempt === ATTEMPTS) return answer(response);
+    const wait = Math.min(Number(response.headers.get("Retry-After")) || 1, 10) * 1000;
+    await new Promise((resolve) => setTimeout(resolve, wait));
   }
-  if (!response.ok) {
-    const problem = await response.json().catch(() => ({}));
-    const known = ["restart", "check", "verify", "forget"].includes(problem.recovery);
-    throw new Problem(known ? problem.recovery : "refuse", response.status);
-  }
-  return response.json();
+}
+
+// A read: its JSON, or `null` with no session.
+async function read(path) {
+  const response = await fetch(path, { credentials: "same-origin" }).catch(() => {
+    throw new Problem("restart", 0);
+  });
+  return response.status === 403 ? null : answer(response);
+}
+
+// The JSON of `response`, or its Problem.
+async function answer(response) {
+  if (response.ok) return response.json();
+  const problem = await response.json().catch(() => ({}));
+  const known = ["restart", "check", "verify", "forget"].includes(problem.recovery);
+  throw new Problem(known ? problem.recovery : "refuse", response.status);
 }

@@ -53,7 +53,7 @@ impl Site {
 
     /// A new site on `store`, which keeps its records in `memory`, at the start time `start`. Also the application
     /// of the site.
-    pub(crate) fn on<S: Subject + Send + 'static>(
+    pub(crate) fn on<S: Subject + web::Binding>(
         origin: &str,
         start: u64,
         store: S,

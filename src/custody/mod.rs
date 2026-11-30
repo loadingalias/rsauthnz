@@ -1,4 +1,5 @@
-//! Custody: narrow enroll, sign, verify, rotate, and delete operations over keys that the application never holds.
+//! Custody: narrow enroll, sign, verify, rotate, and delete operations over keys that the application never holds, and
+//! one operation that opens or makes the site secret of [`crate::auth`] ([`Custody::secret`]).
 //!
 //! The application keeps a [`Handle`]: the ID, the algorithm, and the public key of one key. A handle holds no
 //! secret, and it is not a permission. A [`Custody`] holds the secret key and signs with it. Its [`Report`] states
@@ -25,7 +26,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use std::io;
 
-use rscrypto::ChaCha20Rng;
+use rscrypto::{ChaCha20Rng, SecretBytes};
 
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 pub use file::FileCustody;
@@ -94,6 +95,19 @@ pub trait Custody {
     /// [`Error::Unknown`] if the custody has no key with the ID. [`Error::Storage`] or [`Error::Vault`] if the storage
     /// or the OS vault refuses.
     fn delete(&self, id: KeyId) -> Result<(), Error>;
+
+    /// The secret of 32 bytes with the ID `id`. The custody opens it, or it makes it from `random` when it has none.
+    /// The secret is durable before it returns, and two callers that make it at one time get one secret. Thus a repeat
+    /// after a lost response opens the same secret, and the operation has no unknown outcome. The caller derives its
+    /// keys from the secret and never stores it ([`crate::auth`]).
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Mismatch`] if the item of `id` is not a secret of 32 bytes. [`Error::Permissions`] if another account
+    /// can read it. [`Error::Storage`] and [`Error::Vault`] if the storage or the OS vault refuses.
+    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error>;
 }
 
 /// The ID of a key in a custody: 16 random bytes. Its text form is 32 lowercase hexadecimal digits.

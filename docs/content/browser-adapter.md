@@ -10,16 +10,18 @@ The module is under 8 KiB. The adapter needs no WebAssembly, local database, or 
 
 ## Before you start
 
-- Mount the HTTP binding ([Mount the HTTP binding](http-binding.md)). Each request of the module is a same-origin
-  `POST` with `Content-Type: application/json`. Thus `site.json_change` admits it.
-- Give the server one path for the options and one path for the finish of each ceremony. Each path answers with JSON:
-  the options, or the result of the finish. Answer a refusal or an outcome with `problem(recovery)` or
-  `refusal.response()`.
+- Mount the HTTP binding ([Mount the HTTP binding](http-binding.md)). The route set of an `Auth` serves each path that
+  the calls of [The short path](#the-short-path) use ([The route set](http-binding.md#the-route-set)).
+- Each state change of the module is a same-origin `POST` with `Content-Type: application/json`. Thus
+  `site.json_change` admits it.
+- For a ceremony of the explicit path, give the server one path for the options and one path for the finish. Each path
+  answers with JSON: the options, or the result of the finish. Answer a refusal or an outcome with `problem(recovery)`
+  or `refusal.response()`.
 
 ## Serve the module
 
-Serve `rsauthnz_http::browser_module()` at a path of the site, such as `/rsauthnz.js`. It is a `200 OK` response with
-`Content-Type: text/javascript; charset=utf-8`. Load it as a module:
+The route set serves the module at `/rsauthnz.js`. Without it, serve `rsauthnz_http::browser_module()` at a path of
+the site. It is a `200 OK` response with `Content-Type: text/javascript; charset=utf-8`. Load it as a module:
 
 ```html
 <script type="module">
@@ -27,16 +29,32 @@ Serve `rsauthnz_http::browser_module()` at a path of the site, such as `/rsauthn
 </script>
 ```
 
+## The short path
+
+With the route set, each journey is one call:
+
+| Call | Route | Result |
+| --- | --- | --- |
+| `signUp(name)` | `/sign-up/options`, `/sign-up/finish` | A new account with the name and its first passkey. No session: sign in next |
+| `signIn()` | `/sign-in/options`, `/sign-in/finish` | The session cookie ([Sign in](#sign-in)) |
+| `signOut()` | `/sign-out` | The session ends |
+| `session()` | `GET /session` | `{ rpId, userId, name, displayName }` of the session, or `null` with no session |
+| `sessions()` | `GET /sessions` | The sessions of the account: `{ key, current, started }`, or `[]` with no session |
+| `revoke(key)` | `/sessions/revoke` | The session `key` ends. Another session than this one needs a fresh user verification |
+| `renew()` | `/sessions/renew` | A new identifier for this session |
+
+[Quickstart: passkeys and sessions](quickstart.md) gives a complete page with these calls.
+
 ## Sign in
 
-Call `signIn({ options, finish })` from the click of a sign-in button. `options` and `finish` are the paths of the
-server. The call fetches new options, calls `navigator.credentials.get()`, and sends the credential to `finish`. It
-gives the JSON of the finish response, or throws a `Problem`. When the server answers `forget`, the passkey was
-removed. The call then tells the provider to forget it (`signalUnknownCredential`) before it throws, so the page
-needs no code for it.
+Call `signIn()` from the click of a sign-in button. Its `options` and `finish` paths default to the routes of the route
+set. Give `signIn({ options, finish })` for other paths. The call fetches new options, calls
+`navigator.credentials.get()`, and sends the credential to `finish`. It gives the JSON of the finish response, or throws
+a `Problem`. When the server answers `forget`, the passkey was removed. The call then tells the provider to forget it
+(`signalUnknownCredential`) before it throws, so the page needs no code for it.
 
 For the autofill of conditional mediation, give the username input `autocomplete="username webauthn"`. On page load,
-call `signIn({ options, finish, conditional: true, signal })`. The browser offers each passkey of the site in the
+call `signIn({ conditional: true, signal })`. The browser offers each passkey of the site in the
 autofill, and the call waits until the user picks one. A challenge ends after 300 seconds, so the call gets new
 options when the challenge of the earlier ones ends. Before an explicit sign-in, abort the conditional call with its
 `AbortController`. In a browser with no conditional mediation, the call gives `null` at once: show the explicit
@@ -70,7 +88,7 @@ action of the page, and its `status` is the HTTP status, or 0 when no response a
 
 | `recovery` | Cause | The page |
 | --- | --- | --- |
-| `restart` | Nothing committed, such as a conflict or a challenge that ended. With the `status` 503, the host had no room for the request | Starts the ceremony again. After a 503, it waits first |
+| `restart` | Nothing committed, such as a conflict or a challenge that ended. With the `status` 503, the host had no room for the request | Starts the ceremony again. After a 503, it waits first. The options request of a ceremony asks again by itself: up to 5 attempts, each after the `Retry-After` of its 503, at most 10 seconds |
 | `check` | The outcome is unknown: the server could not resolve it, or the finish got no response | Loads the current state, such as the account page. It never sends the request again |
 | `verify` | The change needs a fresh user verification ([Manage accounts](accounts.md#fresh-user-verification)) | Calls `signIn` again, which replaces the session, then starts the change again |
 | `forget` | A removal ended the passkey of the sign-in ([Remove a passkey](accounts.md#remove-a-passkey)). `signIn` has called `signalDeleted` for it already | Asks for a sign-in with another passkey |

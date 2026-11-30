@@ -5,10 +5,50 @@ It works on `http` 1.x values: `http::Request`, `http::Response`, and `http::Hea
 framework, server, or runtime. A framework that gives `http::Request` values, such as axum or hyper, calls it with no
 conversion.
 
-The binding gives no ceremony of its own. A ceremony, such as a [passkey registration](passkeys.md), gives the body to
-its verifier and commits its transition ([Propose a transition](transitions.md)). The binding checks the request
-before that work, and it writes the response after the commit. It writes and reads the cookie of a [browser
-session](sessions.md).
+The binding has two levels. The route set (`Routes`) serves the passkey sign-up and sign-in, the sign-out, and the
+sessions of an [`Auth`](quickstart.md), with each check of this page. Start there:
+[Quickstart: passkeys and sessions](quickstart.md). The checks below are the explicit path for each other route: a
+ceremony, such as a [passkey registration](passkeys.md), gives the body to its verifier and commits its transition
+([Propose a transition](transitions.md)). The binding checks the request before that work, and it writes the response
+after the commit. It writes and reads the cookie of a [browser session](sessions.md).
+
+## The route set
+
+`Routes::new(auth)` serves the routes of an `Auth` at the origin of its relying party, with `SameSite=Lax` cookies.
+Call `.with_site(site)` for another `Site`, such as one with `SameSite::Strict`. Mount `routes.serve(request)` as the
+fallback of the framework, after the routes of the application. It takes a request whose body the framework read
+within its body limit, and gives a `Response<Vec<u8>>`.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `GET /rsauthnz.js` | | The [browser adapter](browser-adapter.md) |
+| `POST /sign-up/options` | `{"name":"…"}` | The creation options of a new account with the [account name](accounts.md) |
+| `POST /sign-up/finish` | `credential.toJSON()` | `{}` after the commit of the first passkey. No session |
+| `POST /sign-in/options` | `{}` | The request options. Just after a start of the store: `503` with `Retry-After` |
+| `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
+| `POST /sign-out` | `{}` | `{}`, and the cookie ends |
+| `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
+| `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the first page of the sessions of the account, `started` in seconds since the Unix epoch |
+| `POST /sessions/revoke` | `{"key":"…"}` | `{}`. Another session than the one of the request needs a fresh user verification |
+| `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
+
+Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
+`routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`).
+
+| Refusal | Answer |
+| --- | --- |
+| No free commit driver and no place in the queue, the share of one passkey is full, the commit budget is empty, or the sign-in options wait for the replay floor | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
+| A cookie that serves no session: unknown, ended, or reused | `403`, `{"recovery":"refuse"}`, and the cookie ends |
+| No session cookie | `403`, `{"recovery":"refuse"}` |
+| A commit that conflicts, or whose lost reply the driver proves uncommitted | `409`, `{"recovery":"restart"}` |
+| A commit whose outcome stays unknown | `500`, `{"recovery":"check"}`. No cookie |
+| Each other refusal | The problem of its recovery ([Return a problem](#return-a-problem)) |
+
+In a route of the application, `routes.session(&request).await` gives the session and its account, or the `Problem`
+of the refusal. `routes.auth()` gives the `Auth` for an operation of the explicit path: `auth.slot().await` takes a
+commit driver of its pool, and `slot.commit(proposal, plan, now)` commits on it. `routes::problem(error)` gives the
+`Problem` of an error of the `Auth`. [Run the web example](web-example.md) adds the routes of invitations, recovery,
+passkeys, and the CLI this way.
 
 ## Before you start
 
@@ -20,6 +60,8 @@ session](sessions.md).
   Firefox, and Safari send both. A state change from a client with no `Sec-Fetch-Site` refuses.
 
 ## Mount it
+
+The explicit path, for a route that the route set does not serve:
 
 1. At startup, build one `Site` with `Site::new(origin)`. Its cookies have `SameSite=Lax`. Call
    `.same_site(SameSite::Strict)` to change it.
@@ -35,7 +77,7 @@ session](sessions.md).
 6. Each response has a `Vec<u8>` body. Give it to your framework with `Response::map`, which converts the body into
    the body type of the framework.
 
-[Run the web example](web-example.md) mounts the binding on axum, with each ceremony of a site.
+[Run the web example](web-example.md) mounts the route set and the explicit checks on axum.
 
 This example is also the example of the `rsauthnz_http` crate documentation, and `cargo xtask test` runs it:
 
@@ -254,6 +296,14 @@ the result of the lookup:
 | `Committed(receipt)` | The response of the commit, such as the session cookie of `opening.release(&Outcome::Accepted(receipt))` |
 | `Refused(error)` | `problem(error.recovery())` |
 | `Unknown`, or the driver does not serve in time | `problem(Recovery::Lookup)` gives `{"recovery":"check"}` |
+
+The route set and `Slot::commit` recover a lost response through `Driver::commit`, which starts the driver again and
+recovers the operation once. A proved commit gives its receipt, with no artifact. A proved absence gives `409` with
+`{"recovery":"restart"}`. Only an outcome that stays unknown gives `{"recovery":"check"}`.
+
+A request that stops while the store works on its commit, such as the request of a client that disconnects, gets no
+response, and its outcome is unknown. The store never gets that commit again. The next request that takes the same
+driver first starts the driver again, which settles the cut commit ([The commit driver](restore.md#the-commit-driver)).
 
 After `{"recovery":"check"}`, load the current state. For a sign-in, check the account page with the browser's existing cookie.
 Keep the original operation unresolved if its receipt is missing. Never send its one-use request again.

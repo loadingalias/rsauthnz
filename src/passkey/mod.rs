@@ -370,6 +370,18 @@ impl RelyingParty {
         &self.related
     }
 
+    /// The relying party ID.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The origin of the site.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
     /// Proposes the start of the registration of a passkey for the account of `user`, with its user handle. The options
     /// hold the name and the display name of `user`. The pending record of a sign-up holds them too, so that its finish
     /// claims the name, also on another server. The proposal writes the pending record, and

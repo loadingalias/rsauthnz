@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 
-use rscrypto::ChaCha20Rng;
+use rscrypto::{ChaCha20Rng, SecretBytes};
 
 use super::{Custody, Error, Handle, Isolation, KeyId, Report};
 use crate::clear::cleared;
@@ -20,7 +20,9 @@ use crate::crypto::secret::SecretKey;
 /// macOS, and Windows.
 ///
 /// Each key is one file in the directory: the PKCS #8 encoding of the composite key, named by the key ID and
-/// `.key`. Only the OS user account that runs the process can read it. On Linux and macOS, the file has the mode
+/// `.key`. A secret ([`Custody::secret`]) is one file of 32 bytes, named by its ID and `.secret`. A crash while the
+/// custody makes a secret can leave a file that ends in `.draft`, which no operation reads: delete it. Only the OS user
+/// account that runs the process can read a file of the custody. On Linux and macOS, the file has the mode
 /// `0600` and no extended ACL entry. On Windows, the user is its owner, and its DACL is protected and allows only
 /// the user. Each operation checks these permissions, and it refuses a key file that another account can read. It
 /// also refuses a link at the path, and a file of another owner. On Linux and macOS it refuses a FIFO or a device at
@@ -94,6 +96,17 @@ impl FileCustody {
         self.dir.join(alloc::format!("{id}.key"))
     }
 
+    /// The secret in the file `path`, after the checks of its file: the permissions and the length.
+    fn open_secret(path: &std::path::Path) -> Result<SecretBytes<32>, Error> {
+        let mut file = os::open(path).map_err(|error| match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => Error::Permissions,
+            _ => unknown(error),
+        })?;
+        os::check(&file)?;
+        (file.metadata()?.len() == 32).ok_or(Error::Mismatch)?;
+        cleared(|| SecretBytes::try_fill_with(|out| file.read_exact(out))).map_err(Error::from)
+    }
+
     /// The key of `handle`, after the checks of its file: the permissions, the length, the algorithm, and the
     /// public key.
     fn load(&self, handle: &Handle) -> Result<SecretKey, Error> {
@@ -156,6 +169,40 @@ impl Custody for FileCustody {
     fn delete(&self, id: KeyId) -> Result<(), Error> {
         fs::remove_file(self.path(id)).map_err(unknown)?;
         os::sync_dir(&self.dir)
+    }
+
+    /// Writes a new secret to a file of a random name, and then links the file of the secret to it. A link never
+    /// replaces a file, so two processes that make the secret at one time keep the secret of the first link, and a
+    /// reader never sees a part of a secret.
+    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
+        let path = self.dir.join(alloc::format!("{id}.secret"));
+        match Self::open_secret(&path) {
+            Err(Error::Unknown) => {}
+            opened => return opened,
+        }
+        let draft = self.dir.join(alloc::format!("{id}.{}.draft", KeyId::random(random)));
+        let written = cleared(|| {
+            let mut file = os::create(&draft)?;
+            os::check(&file)?;
+            let secret = SecretBytes::<32>::try_fill_with(|out| {
+                random.fill_bytes(out);
+                Ok::<_, !>(())
+            });
+            let Ok(secret) = secret;
+            file.write_all(secret.as_bytes())?;
+            file.sync_all()?;
+            // Windows links a file that no handle holds.
+            drop(file);
+            match fs::hard_link(&draft, &path) {
+                Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(Error::from(error)),
+                _ => Ok(()),
+            }
+        });
+        let removed = fs::remove_file(&draft);
+        written?;
+        removed?;
+        os::sync_dir(&self.dir)?;
+        Self::open_secret(&path)
     }
 }
 

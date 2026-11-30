@@ -12,6 +12,10 @@ the primitives, and [The commit driver](restore.md#the-commit-driver) gives each
 Each server makes its own driver on its own handle of the binding, with its own random generator. The generator gives
 the driver an identity, so the internal operations of two drivers never share an identity.
 
+An [`Auth`](quickstart.md) does these steps for each driver of its pool (`Builder::drivers`). Each driver of the pool
+is a server of this page in one process, with its own handle and a generator that the root derives. Several
+processes with one `Auth` each, on one store and one custody of the site secret, serve one site.
+
 1. Make the driver: `Driver::new(profile, limits, &mut random)`.
 2. Call `driver.start(now)`, then `driver.run(&mut binding).await`. `driver.status()` gives
    `Status::Serving`.

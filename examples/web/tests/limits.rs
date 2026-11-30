@@ -1,5 +1,5 @@
-//! The limits of the host of the web example: the queue of the application thread, the share of a credential, the
-//! commit budget, the account bound, the expiry pass, and the joined shutdown.
+//! The limits of the host of the web example: the queue of the commit drivers, the share of a credential, the commit
+//! budget, the expiry pass, and the shutdown.
 
 // `cfg(test)` marks the shared test authenticator as test code for Clippy.
 #[cfg(test)]
@@ -68,7 +68,7 @@ fn poll(request: &mut Waiting) -> Option<StatusCode> {
     }
 }
 
-/// Waits until the application thread waits for `store`.
+/// Waits until a request waits for `store`.
 async fn stalled(store: &Gated) {
     for _ in 0..10_000 {
         if store.stalled() {
@@ -76,7 +76,7 @@ async fn stalled(store: &Gated) {
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    assert!(store.stalled(), "the application thread did not reach the store");
+    assert!(store.stalled(), "no request reached the store");
 }
 
 /// A site on a gated store, 10 seconds after its start.
@@ -94,17 +94,21 @@ async fn assertion(site: &Site, passkey: &Passkey, handle: [u8; 32]) -> Vec<u8> 
     Get::new(passkey, "localhost", ORIGIN, authenticator::challenge(&options), handle).json()
 }
 
-/// Contract: at most 64 requests wait for the application thread. The next one gets `503` at once, and a
-/// request that needs no state of the application still gets its answer.
+/// Contract: at most 64 requests wait for a commit driver. The next one gets `503` at once, and a request that needs
+/// no driver still gets its answer.
 #[tokio::test]
 async fn the_request_after_the_last_waiting_place_gets_503_and_a_page_still_serves() {
     let (site, _app, store) = gated();
     store.close();
-    // The application thread takes the first request and waits for the store.
-    let mut waiting = vec![sign_up(&site, "first")];
-    assert_eq!(poll(&mut waiting[0]), None);
+    // Each driver takes a request and waits for the store.
+    let mut waiting: Vec<Waiting> = (0..web::DRIVERS.get())
+        .map(|driver| sign_up(&site, &format!("first-{driver}")))
+        .collect();
+    for request in &mut waiting {
+        assert_eq!(poll(request), None);
+    }
     stalled(&store).await;
-    for place in 0..64 {
+    for place in 0..web::PENDING_MAX {
         let mut request = sign_up(&site, &format!("user-{place}"));
         assert_eq!(poll(&mut request), None, "the place {place} of the queue");
         waiting.push(request);
@@ -121,8 +125,9 @@ async fn the_request_after_the_last_waiting_place_gets_503_and_a_page_still_serv
     assert_eq!(sign_up(&site, "late").await, StatusCode::OK);
 }
 
-/// Contract: one credential holds at most 8 places. The next sign-in of that credential gets `503` at once.
-/// A sign-in of another credential waits for its turn, and each place is free again after its sign-in.
+/// Contract: one credential holds at most 8 places, also while its sign-ins verify. The next sign-in of that credential
+/// gets `503` at once. A sign-in of another credential waits for its turn, and each place is free again after its
+/// sign-in.
 #[tokio::test]
 async fn the_sign_in_after_the_share_of_a_credential_gets_503_and_another_credential_waits() {
     let (site, _app, store) = gated();
@@ -151,7 +156,8 @@ async fn the_sign_in_after_the_share_of_a_credential_gets_503_and_another_creden
     assert_eq!(poll(&mut other), None);
 
     store.open();
-    // The first sign-in of the flood uses its challenge. Each later one has the same challenge, so it refuses.
+    // The first sign-in of the flood uses its challenge. Each later one has the same challenge, so it refuses: the one
+    // that read before the commit conflicts, and each other one finds the replay record.
     let mut flood = waiting.into_iter();
     assert_eq!(flood.next().expect("the first sign-in").await, StatusCode::OK);
     for request in flood {
@@ -161,8 +167,8 @@ async fn the_sign_in_after_the_share_of_a_credential_gets_503_and_another_creden
     site.sign_in(&mut browser, &alice, alice_handle).await;
 }
 
-/// Contract: the application takes at most 100 commits at one time, and 20 more in each second. A commit over the
-/// budget gets `503` and commits nothing.
+/// Contract: the `Auth` takes at most 100 commits at one time, and 20 more in each second. A commit over the budget
+/// gets `503` and commits nothing.
 #[tokio::test]
 async fn a_commit_over_the_budget_gets_503_and_the_same_request_commits_after_the_budget_fills() {
     let site = Site::at(ORIGIN, START);
@@ -193,8 +199,8 @@ async fn audits(memory: &Memory) -> usize {
         .len()
 }
 
-/// Contract: after the clock passes the end of a record, the next expiry pass removes the record. One pass removes
-/// at most 256 records of a kind, and the next pass continues.
+/// Contract: after the clock passes the end of a record, the next request that takes a driver first runs an expiry
+/// pass, which removes the record. One pass removes at most 256 records of a kind, and the next pass continues.
 #[tokio::test]
 async fn an_expiry_pass_removes_ended_records_in_bounded_steps() {
     let memory = Memory::new(Schedule::None).with_retention(Duration::from_secs(600));
@@ -215,13 +221,13 @@ async fn an_expiry_pass_removes_ended_records_in_bounded_steps() {
     let ended = audits(&memory).await;
     assert!((300..=512).contains(&ended), "{ended} audit records");
 
-    // Each audit record ended. A request with no session reads no record, and a pass comes before it.
+    // Each audit record ended. A pass comes before the commit of each sign-up, which adds one audit record.
     site.advance(3_600);
-    assert_eq!(status(&site, "GET", "/account", b"").await, StatusCode::FORBIDDEN);
-    assert_eq!(audits(&memory).await, ended - 256);
+    assert_eq!(sign_up(&site, "bob").await, StatusCode::OK);
+    assert_eq!(audits(&memory).await, ended - 256 + 1);
     site.advance(1);
-    assert_eq!(status(&site, "GET", "/account", b"").await, StatusCode::FORBIDDEN);
-    assert_eq!(audits(&memory).await, 0);
+    assert_eq!(sign_up(&site, "carol").await, StatusCode::OK);
+    assert_eq!(audits(&memory).await, 2);
 }
 
 /// The HTTP/1.1 response to a sign-up of `name` at `address`.
@@ -239,11 +245,11 @@ fn http1_sign_up(address: core::net::SocketAddr, name: &str) -> String {
     response
 }
 
-/// Contract: a shutdown returns the response of each request that the server took, and then joins the application
-/// thread. It does not return while a request waits for the store.
+/// Contract: a shutdown returns the response of each request that the server took, and then stops. It does not return
+/// while a request waits for the store.
 #[tokio::test]
-async fn a_shutdown_returns_the_response_of_a_request_in_flight_and_then_joins_the_application_thread() {
-    let (site, app, store) = gated();
+async fn a_shutdown_returns_the_response_of_a_request_in_flight_and_then_stops() {
+    let (site, _app, store) = gated();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("a listener");
     let address = listener.local_addr().expect("an address");
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -252,7 +258,7 @@ async fn a_shutdown_returns_the_response_of_a_request_in_flight_and_then_joins_t
         let shutdown = async {
             stopped.await.expect("the test stops the server");
         };
-        web::serve(listener, router, &app, shutdown).await
+        web::serve(listener, router, shutdown).await
     });
 
     store.close();
@@ -268,9 +274,7 @@ async fn a_shutdown_returns_the_response_of_a_request_in_flight_and_then_joins_t
     store.open();
     let response = request.await.expect("the request");
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-    server.await.expect("the server").expect("a joined shutdown");
+    server.await.expect("the server").expect("a complete shutdown");
     // The listener is closed, so the server takes no new connection.
     std::net::TcpStream::connect(address).unwrap_err();
-    // The queue is closed, so a later request gets the overload response.
-    assert_eq!(sign_up(&site, "bob").await, StatusCode::SERVICE_UNAVAILABLE);
 }

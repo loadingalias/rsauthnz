@@ -14,10 +14,17 @@ name = "sign_in"
 path = "sign_in.rs"
 harness = false
 
+# The heap of an idle `Auth` with a pool of one driver, and the time of its build:
+# `cargo bench --locked -p bench --bench auth`.
+[[bench]]
+name = "auth"
+path = "auth.rs"
+harness = false
+
 [dev-dependencies]
 # The harness (approved 2026-11-21). Its closure holds one C file, which the musl test lane cannot build.
 criterion = { version = "=0.8.2", default-features = false }
-# The sign-in that the benchmark measures.
+# The sign-in and the `Auth` that the benchmarks measure.
 rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }

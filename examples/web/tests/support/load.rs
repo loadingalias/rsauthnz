@@ -20,8 +20,8 @@ use tokio::sync::oneshot;
 /// The origin of the site of each run.
 pub(crate) const ORIGIN: &str = "http://localhost:8080";
 
-/// The example on a loopback port, as its binaries serve it: `web::serve` on a thread with its own runtime, and the
-/// clock of the system.
+/// The example on a loopback port, as its binaries serve it: `web::serve` on a thread with the runtime of
+/// `web::runtime`, and the clock of the system.
 pub(crate) struct Host {
     pub(crate) address: SocketAddr,
     stop: oneshot::Sender<()>,
@@ -50,16 +50,12 @@ impl Host {
         let address = listener.local_addr().expect("an address");
         let (stop, stopped) = oneshot::channel();
         let server = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()?;
-            runtime.block_on(async move {
+            web::runtime()?.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let shutdown = async {
                     stopped.await.expect("the run stops the server");
                 };
-                web::serve(listener, web::router(Arc::clone(&app)), &app, shutdown).await
+                web::serve(listener, web::router(app), shutdown).await
             })
         });
         Self {

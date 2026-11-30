@@ -1,5 +1,7 @@
 // The page of the web example: each action calls the server through the browser adapter of rsauthnz-http.
-import { signIn, register, change, signalDeleted, signalAccepted, signalRenamed, Problem } from "/rsauthnz.js";
+import {
+  signIn, signUp, signOut, register, change, renew, revoke, signalDeleted, signalAccepted, signalRenamed, Problem,
+} from "/rsauthnz.js";
 
 const $ = (id) => document.getElementById(id);
 const show = (text) => { $("status").textContent = text; };
@@ -69,7 +71,7 @@ async function load() {
     item.textContent = session.current ? "This browser " : "Another browser ";
     const end = document.createElement("button");
     end.textContent = "End";
-    end.onclick = () => run(() => change("/sessions/revoke", { key: session.key }));
+    end.onclick = () => run(() => revoke(session.key));
     item.append(end);
     return item;
   }));
@@ -84,9 +86,9 @@ const form = (id, action) => {
   };
 };
 
-form("sign-in", () => signIn({ options: "/sign-in/options", finish: "/sign-in/finish" }));
+form("sign-in", () => signIn());
 form("sign-up", async ({ name }) => {
-  await register({ options: "/sign-up/options", finish: "/sign-up/finish", body: { name } });
+  await signUp(name);
   show("Your passkey is ready. Sign in with it.");
 });
 form("activate", async ({ invitation }) => {
@@ -108,8 +110,8 @@ $("code").onclick = () => run(async () => {
   show(`Your recovery code, shown once: ${code}`);
 });
 $("renew").onclick = () => run(async () => {
-  await change("/sessions/renew");
+  await renew();
   show("Session renewed.");
 });
-$("sign-out").onclick = () => run(() => change("/sign-out"));
+$("sign-out").onclick = () => run(signOut);
 load();

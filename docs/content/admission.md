@@ -2,7 +2,8 @@
 
 rsauthnz puts each public operation in one cost class. The host admits each class separately, with its own bound
 on concurrent and pending work. Then a flood of cheap refusals cannot delay verification, and slow provider work
-cannot delay durable commits. rsauthnz does no admission itself. The host owns admission.
+cannot delay durable commits. The explicit path does no admission itself: the host owns admission. An `Auth` admits
+its own commits ([Admit the commits of an `Auth`](#admit-the-commits-of-an-auth)), and the host admits the rest.
 
 ## Cost classes
 
@@ -34,6 +35,21 @@ and no driver, and `sign_in.open` takes the driver. Thus a host can run the sign
 call, and they check no signature. [Run the web example](web-example.md#limits) shows a host that runs the three steps
 in one queue: one bounded queue, a share for each credential, a commit budget, and an expiry pass.
 [Check a host at its limits](host-limits.md) gives the runs that check it.
+
+## Admit the commits of an `Auth`
+
+An `Auth` runs each commit, and each passkey sign-in with its verification, on one driver of a bounded pool. A read
+takes no driver. `Builder::admission(Admission { waiting_max, share_max, budget })` sets its limits:
+
+| Field | Default | Over the limit |
+| --- | --- | --- |
+| `waiting_max` | 64 requests wait for a free driver | `auth::Error::Overload` at once |
+| `share_max` | 8 sign-ins of one passkey, waiting or running | `auth::Error::Overload` at once |
+| `budget` | None. `Budget { interval, burst }`: at most `burst` commits at one time, and one more in each `interval` | `auth::Error::Overload` before the store does work for the commit |
+
+`Builder::drivers(n)` sets the size of the pool: the most commits and the most sign-in verifications at one time. The
+default is one, for a store with one writer. The route set answers an overload with `503`, `Retry-After: 1`, and
+`{"recovery":"restart"}`. The host still bounds connections, header time, and body size.
 
 ## The limit set
 

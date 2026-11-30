@@ -10,7 +10,7 @@ use std::process::Command;
 
 use rscrypto::ChaCha20Rng;
 
-use super::KeychainCustody;
+use super::{KeychainCustody, sys};
 use crate::crypto::Algorithm;
 use crate::custody::{Custody, Error, Handle, Isolation, KeyId};
 use crate::limits::{Limits, SignatureBudget};
@@ -127,4 +127,20 @@ fn a_request_for_process_isolation_refuses_the_keychain_custody() {
         KeychainCustody::open("rsauthnz-test-isolation", Isolation::Process),
         Err(Error::Isolation)
     );
+}
+
+#[test]
+fn a_secret_is_made_once_and_a_repeat_opens_it() {
+    let mut random = ChaCha20Rng::from_seed([9; 32]);
+    let scratch = Scratch::<1>::new("secret", &mut random);
+    let [id] = scratch.ids;
+    let made = scratch.custody.secret(id, &mut random).unwrap().expose();
+    // A repeat, as after a lost response, opens the same secret.
+    let again = scratch
+        .custody
+        .secret(id, &mut ChaCha20Rng::from_seed([10; 32]))
+        .unwrap();
+    assert_eq!(again.expose(), made);
+    // The item of the secret has its own account, so the drop of the scratch deletes it with this call.
+    sys::delete(&scratch.custody.service, &format!("{id}.secret")).unwrap();
 }

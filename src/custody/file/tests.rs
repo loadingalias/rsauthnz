@@ -322,3 +322,41 @@ fn a_root_key_enrolls_signs_rotates_and_deletes_and_refuses_as_a_composite_handl
         Err(Error::Unknown)
     );
 }
+
+#[test]
+fn a_secret_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
+    let dir = scratch("secret");
+    let id = KeyId::random(&mut ChaCha20Rng::from_seed([1; 32]));
+    // Two custodies of the directory make the secret at one time, each with its own generator.
+    let made = std::thread::scope(|scope| {
+        let makers = [2, 3].map(|seed| {
+            let dir = &*dir;
+            scope.spawn(move || {
+                let custody = FileCustody::open(dir, Isolation::User).unwrap();
+                custody
+                    .secret(id, &mut ChaCha20Rng::from_seed([seed; 32]))
+                    .unwrap()
+                    .expose()
+            })
+        });
+        makers.map(|maker| maker.join().unwrap())
+    });
+    assert_eq!(made[0], made[1]);
+    // A repeat, as after a lost response, opens the same secret.
+    let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
+    let again = custody.secret(id, &mut ChaCha20Rng::from_seed([4; 32])).unwrap();
+    assert_eq!(again.expose(), made[0]);
+    // Only the file of the secret stays: no draft.
+    let names: Vec<String> = fs::read_dir(&*dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [format!("{id}.secret")]);
+
+    // A file of another length is no secret of the custody.
+    fs::write(dir.join(format!("{id}.secret")), [0; 31]).unwrap();
+    assert_eq!(
+        custody.secret(id, &mut ChaCha20Rng::from_seed([5; 32])).err(),
+        Some(Error::Mismatch)
+    );
+}

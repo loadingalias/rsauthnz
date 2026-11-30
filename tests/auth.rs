@@ -1,0 +1,490 @@
+//! The short path: the pool of commit drivers of an `Auth`, its generators, its clock, and its site secret.
+
+#[path = "passkey/authenticator.rs"]
+#[expect(dead_code, reason = "the short path uses a part of the test authenticator")]
+mod authenticator;
+
+use core::future::poll_fn;
+use core::num::NonZeroUsize;
+use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use rsauthnz::account::Name;
+use rsauthnz::auth::{Admission, Auth, Error};
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{self, Custody, Handle, KeyId, Report};
+use rsauthnz::passkey::{Assertion, Response};
+use rsauthnz::session::{IDENTIFIER_CHARS, Identifier};
+use rsauthnz::store::journal::Append;
+use rsauthnz::store::{
+    Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Raise, Record,
+    Sequence, Store,
+};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::{Key, OperationId, Proposal};
+use rsauthnz_conformance::memory::{self, Memory, Schedule};
+use rscrypto::{ChaCha20Rng, SecretBytes};
+
+use authenticator::{Get, Passkey, Registration};
+
+const ORIGIN: &str = "https://app.example";
+const RP_ID: &str = "app.example";
+const START: u64 = 1_800_000_000;
+
+/// The output of a future that is ready at its first poll.
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    let Poll::Ready(output) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("the future waits");
+    };
+    output
+}
+
+/// One poll of `future`: its output, or `None` while it waits.
+fn poll<T>(future: &mut Pin<Box<dyn Future<Output = T> + '_>>) -> Option<T> {
+    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// A custody that holds secrets in memory and no key.
+#[derive(Default)]
+struct Vault(Mutex<Vec<(KeyId, [u8; 32])>>);
+
+impl Custody for Vault {
+    fn report(&self) -> Report {
+        Report {
+            owner: "the memory of the test",
+            plaintext: "the test",
+            zeroization: "none",
+            recovery: "none",
+            isolation: custody::Isolation::User,
+        }
+    }
+
+    fn enroll(&self, _: KeyId, _: Algorithm, _: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
+        Err(custody::Error::Algorithm)
+    }
+
+    fn rotate(&self, _: &Handle, _: KeyId, _: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
+        Err(custody::Error::Algorithm)
+    }
+
+    fn sign(&self, _: &Handle, _: Algorithm, _: &[u8], _: &mut ChaCha20Rng) -> Result<Vec<u8>, custody::Error> {
+        Err(custody::Error::Algorithm)
+    }
+
+    fn delete(&self, _: KeyId) -> Result<(), custody::Error> {
+        Err(custody::Error::Unknown)
+    }
+
+    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
+        let mut secrets = self.0.lock().expect("the vault");
+        if !secrets.iter().any(|(held, _)| *held == id) {
+            let mut secret = [0; 32];
+            random.fill_bytes(&mut secret);
+            secrets.push((id, secret));
+        }
+        let (_, secret) = secrets.iter().find(|(held, _)| *held == id).expect("the secret");
+        Ok(SecretBytes::new(*secret))
+    }
+}
+
+/// The memory binding, whose commits wait while the gate is closed. Each other call answers at once.
+#[derive(Clone)]
+struct Held {
+    memory: Memory,
+    gate: Arc<Mutex<Gate>>,
+}
+
+#[derive(Default)]
+struct Gate {
+    closed: bool,
+    /// The commits that reached the gate since it closed.
+    arrived: usize,
+    /// The operation of each commit that reached the gate.
+    sent: Vec<OperationId>,
+    waiting: Vec<Waker>,
+}
+
+impl Held {
+    fn new(memory: Memory) -> Self {
+        Self {
+            memory,
+            gate: Arc::default(),
+        }
+    }
+
+    /// Closes the gate, and counts the commits from zero.
+    fn close(&self) {
+        let mut gate = self.gate.lock().expect("the gate");
+        gate.closed = true;
+        gate.arrived = 0;
+    }
+
+    fn open(&self) {
+        let waiting = {
+            let mut gate = self.gate.lock().expect("the gate");
+            gate.closed = false;
+            core::mem::take(&mut gate.waiting)
+        };
+        waiting.into_iter().for_each(Waker::wake);
+    }
+
+    fn arrived(&self) -> usize {
+        self.gate.lock().expect("the gate").arrived
+    }
+
+    fn sent(&self) -> Vec<OperationId> {
+        self.gate.lock().expect("the gate").sent.clone()
+    }
+}
+
+impl Store for Held {
+    type Error = memory::Error;
+
+    fn declaration(&self) -> Declaration {
+        self.memory.declaration()
+    }
+
+    async fn start(&mut self) -> Result<Instance, memory::Error> {
+        self.memory.start().await
+    }
+
+    async fn instance(&mut self) -> Result<Instance, memory::Error> {
+        self.memory.instance().await
+    }
+
+    async fn read(&mut self, key: &Key) -> Result<Option<Record>, memory::Error> {
+        Store::read(&mut self.memory, key).await
+    }
+
+    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], memory::Error> {
+        self.memory.read_pair(keys).await
+    }
+
+    async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, memory::Error> {
+        let mut counted = false;
+        poll_fn(|context| {
+            let mut gate = self.gate.lock().expect("the gate");
+            if !counted {
+                counted = true;
+                gate.arrived += 1;
+                gate.sent.push(proposal.operation().id.clone());
+            }
+            if gate.closed {
+                gate.waiting.push(context.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        self.memory.commit(proposal, instance).await
+    }
+
+    async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, memory::Error> {
+        self.memory.insert_replay(insert).await
+    }
+
+    async fn candidates(
+        &mut self,
+        kind: Kind,
+        before: Duration,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Key>, memory::Error> {
+        self.memory.candidates(kind, before, limit).await
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, memory::Error> {
+        self.memory.remove(keys, before, instance).await
+    }
+
+    async fn raise_clock(&mut self, latest: Duration) -> Result<Raise, memory::Error> {
+        self.memory.raise_clock(latest).await
+    }
+
+    async fn range(
+        &mut self,
+        prefix: &Key,
+        after: Option<&Key>,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(Key, Record)>, memory::Error> {
+        self.memory.range(prefix, after, limit).await
+    }
+}
+
+impl Journal for Held {
+    type Error = memory::Error;
+
+    async fn append(&mut self, append: &Append, instance: Instance) -> Result<JournalWrite, memory::Error> {
+        self.memory.append(append, instance).await
+    }
+
+    async fn sync(&mut self, instance: Instance) -> Result<JournalWrite, memory::Error> {
+        self.memory.sync(instance).await
+    }
+
+    async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, memory::Error> {
+        Journal::read(&mut self.memory, after, limit).await
+    }
+}
+
+/// The clock of a test: whole seconds that the test moves, with a bound of one second.
+#[derive(Clone)]
+struct Clock(Arc<AtomicU64>);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(START)))
+    }
+
+    fn advance(&self, seconds: u64) {
+        self.0.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    fn reading(&self) -> impl Fn() -> Reading + Send + Sync + 'static {
+        let seconds = Arc::clone(&self.0);
+        move || {
+            Reading::new(
+                Duration::from_secs(seconds.load(Ordering::SeqCst)),
+                Some(Duration::from_secs(1)),
+                ReadingSource::Caller,
+            )
+        }
+    }
+}
+
+/// The `Auth` of the site on `store` with `drivers` drivers, `admission`, the secret of `custody`, and the root seed
+/// `seed`.
+fn build<S: Store + Journal + Clone>(
+    store: S,
+    custody: &dyn Custody,
+    clock: &Clock,
+    drivers: usize,
+    admission: Admission,
+    seed: u8,
+) -> Result<Auth<S>, Error<<S as Store>::Error>> {
+    let builder = Auth::builder(ORIGIN, "Example")
+        .drivers(NonZeroUsize::new(drivers).expect("a driver"))
+        .admission(admission)
+        .random(ChaCha20Rng::from_seed([seed; 32]));
+    ready(builder.build(store, custody, clock.reading()))
+}
+
+/// The memory binding that reads the clock of the test at each commit with a deadline.
+fn memory(clock: &Clock) -> Memory {
+    Memory::new(Schedule::None).with_clock(Arc::new(clock.reading()))
+}
+
+/// The sign-up options of `name`.
+fn sign_up<'a, S: Store + Journal + Clone>(auth: &'a Auth<S>, name: &str) -> Pin<Box<dyn Future<Output = bool> + 'a>> {
+    let name = Name::new(name).expect("a name");
+    Box::pin(async move { auth.sign_up_options(&name).await.is_ok() })
+}
+
+/// Contract: a pool of two drivers commits two requests at one time, and a read runs while both commits wait on the
+/// store.
+#[test]
+fn two_concurrent_commits_on_a_pool_of_two_both_commit_while_a_read_runs() {
+    let clock = Clock::new();
+    let store = Held::new(memory(&clock));
+    let auth = build(
+        store.clone(),
+        &Vault::default(),
+        &clock,
+        2,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("an auth");
+    store.close();
+    let (mut alice, mut bob) = (sign_up(&auth, "alice"), sign_up(&auth, "bob"));
+    assert_eq!(poll(&mut alice), None);
+    assert_eq!(poll(&mut bob), None);
+    assert_eq!(store.arrived(), 2, "each commit reached the store");
+
+    let stranger = Identifier::parse(&[b'A'; IDENTIFIER_CHARS]).expect("an identifier");
+    assert_eq!(ready(auth.session(&stranger)).err(), Some(Error::SignedOut));
+
+    store.open();
+    assert_eq!(poll(&mut alice), Some(true));
+    assert_eq!(poll(&mut bob), Some(true));
+}
+
+/// Contract: a request that finds no free driver and no place in the queue refuses with overload, and commits
+/// nothing. Each waiting request commits when the store answers.
+#[test]
+fn a_request_after_the_last_waiting_place_refuses_with_overload() {
+    let clock = Clock::new();
+    let store = Held::new(memory(&clock));
+    let admission = Admission {
+        waiting_max: 2,
+        ..rsauthnz::auth::ADMISSION
+    };
+    let auth = build(store.clone(), &Vault::default(), &clock, 1, admission, 1).expect("an auth");
+    store.close();
+    let mut waiting = vec![
+        sign_up(&auth, "first"),
+        sign_up(&auth, "second"),
+        sign_up(&auth, "third"),
+    ];
+    for request in &mut waiting {
+        assert_eq!(poll(request), None);
+    }
+    let name = Name::new("late").expect("a name");
+    assert_eq!(ready(auth.sign_up_options(&name)).err(), Some(Error::Overload));
+
+    store.open();
+    for mut request in waiting {
+        assert_eq!(poll(&mut request), Some(true));
+    }
+    assert!(ready(auth.sign_up_options(&name)).is_ok(), "the refused name is free");
+}
+
+/// Contract: a request that stops while the store works on its commit, as when its client disconnects, leaves the
+/// outcome of that commit unknown. The store never gets that commit again, and the next request on the same driver
+/// commits.
+#[test]
+fn a_commit_whose_request_stops_never_reaches_the_store_again() {
+    let clock = Clock::new();
+    let store = Held::new(memory(&clock));
+    let auth = build(
+        store.clone(),
+        &Vault::default(),
+        &clock,
+        1,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("an auth");
+    store.close();
+    let mut stopped = sign_up(&auth, "alice");
+    assert_eq!(poll(&mut stopped), None);
+    assert_eq!(store.arrived(), 1, "the commit reached the store");
+    drop(stopped);
+
+    store.open();
+    assert!(ready(sign_up(&auth, "bob")), "the next request on the driver commits");
+    let sent = store.sent();
+    let mut once = sent.clone();
+    once.sort();
+    once.dedup();
+    assert_eq!(once.len(), sent.len(), "a commit reached the store twice");
+}
+
+/// Contract: the build refuses a clock whose reading has no bound, before it does any work.
+#[test]
+fn a_clock_with_no_bound_refuses_at_build() {
+    let vault = Vault::default();
+    let unbounded = || Reading::new(Duration::from_secs(START), None, ReadingSource::SystemClock);
+    let build = Auth::builder(ORIGIN, "Example").build(Memory::new(Schedule::None), &vault, unbounded);
+    assert_eq!(ready(build).err(), Some(Error::Clock));
+    assert!(vault.0.lock().expect("the vault").is_empty(), "no secret");
+}
+
+/// Contract: the drivers of a pool and the requests draw distinct streams from one root.
+#[test]
+fn the_drivers_and_the_requests_of_one_root_draw_distinct_streams() {
+    let clock = Clock::new();
+    let auth = build(
+        memory(&clock),
+        &Vault::default(),
+        &clock,
+        2,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("an auth");
+    let mut first = ready(auth.slot()).expect("a driver");
+    let mut second = ready(auth.slot()).expect("the second driver");
+    assert_ne!(first.parts().2.next_u64(), second.parts().2.next_u64());
+    let (mut one, mut two) = (auth.random().expect("a generator"), auth.random().expect("a generator"));
+    assert_ne!(one.next_u64(), two.next_u64());
+}
+
+/// Contract: in a copy of the process that a fork made, each draw of an `Auth` refuses, so the child never repeats a
+/// value of its parent. The parent still draws.
+#[cfg(unix)]
+#[test]
+fn a_draw_after_a_fork_refuses() {
+    #[expect(
+        unsafe_code,
+        reason = "the system ABI of a fork, its wait, and the exit of its child"
+    )]
+    unsafe extern "C" {
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        safe fn _exit(status: i32) -> !;
+    }
+    let clock = Clock::new();
+    let auth = build(
+        memory(&clock),
+        &Vault::default(),
+        &clock,
+        1,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("an auth");
+    // SAFETY: the child makes no allocation and takes no lock that another thread can hold: it reads atomics,
+    // compares, and exits.
+    #[expect(unsafe_code, reason = "a fork of the test process")]
+    let child = unsafe { fork() };
+    assert!(child >= 0, "a fork");
+    if child == 0 {
+        let refused = matches!(auth.random(), Err(Error::Fork)) && matches!(ready(auth.slot()), Err(Error::Fork));
+        _exit(if refused { 0 } else { 1 });
+    }
+    let mut status = 0;
+    // SAFETY: `child` is the process of the fork, and `status` is a valid place.
+    #[expect(unsafe_code, reason = "the wait for the child of the fork")]
+    let waited = unsafe { waitpid(child, &raw mut status, 0) };
+    assert_eq!(waited, child);
+    assert_eq!(status, 0, "the child refused each draw");
+    assert!(auth.random().is_ok(), "the parent draws");
+}
+
+/// Contract: two servers with one custody on one store derive one challenge key, so a sign-in that starts on one
+/// server finishes on the other. A server with another site secret refuses at build.
+#[test]
+fn two_servers_with_one_custody_finish_each_others_challenges_and_another_secret_refuses() {
+    let clock = Clock::new();
+    let store = memory(&clock);
+    let vault = Vault::default();
+    let first = build(store.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 1).expect("the first server");
+    let second = build(store.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("the second server");
+    clock.advance(10);
+
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let options = ready(first.sign_up_options(&Name::new("alice").expect("a name"))).expect("options");
+    let json = Registration::new(&passkey, RP_ID, ORIGIN, authenticator::challenge(&options)).json();
+    ready(second.sign_up(&Response::parse(&json).expect("a response"))).expect("the sign-up on the second server");
+
+    let options = second.sign_in_options().expect("sign-in options");
+    let json = Get::new(
+        &passkey,
+        RP_ID,
+        ORIGIN,
+        authenticator::challenge(&options),
+        user_id_of(&first, "alice"),
+    )
+    .json();
+    let opened = ready(first.sign_in(Assertion::parse(&json).expect("an assertion"), None)).expect("a sign-in");
+    ready(second.session(opened.session.identifier())).unwrap();
+
+    let other = build(store, &Vault::default(), &clock, 1, rsauthnz::auth::ADMISSION, 3);
+    assert_eq!(other.err(), Some(Error::Secret));
+}
+
+/// The user handle of the account `name` of `auth`.
+fn user_id_of<S: Store + Journal + Clone>(auth: &Auth<S>, name: &str) -> [u8; 32] {
+    let name = Name::new(name).expect("a name");
+    let account = ready(auth.relying_party().find(&mut auth.store(), &name))
+        .expect("a read")
+        .expect("the account");
+    account.handle().to_bytes()
+}

@@ -1,16 +1,16 @@
 //! The loopback server used by both web example binaries.
 
-use core::random::Rng as _;
 use core::time::Duration;
 use std::path::{Path, PathBuf};
-use std::random::SystemRng;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{Router, extract::Request, http, middleware, response::IntoResponse as _};
-use rsauthnz::time::{Reading, ReadingSource};
+use rsasync::clock::PhysicalClock;
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rscrypto::ChaCha20Rng;
+
+/// The bound of the system clock that the operator states, on a system that gives none: macOS and Windows. On Linux,
+/// the kernel gives its maximum error, and a clock that is not synchronized has no bound, so the start refuses.
+const STATED_BOUND: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Transport {
@@ -40,13 +40,6 @@ impl Transport {
     }
 }
 
-fn clock() -> Reading {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(time) => Reading::new(time, Some(Duration::from_secs(1)), ReadingSource::SystemClock),
-        Err(_) => Reading::new(Duration::ZERO, None, ReadingSource::SystemClock),
-    }
-}
-
 #[expect(clippy::print_stdout, reason = "the example prints the local page for the operator")]
 pub(crate) fn run(
     transport: Transport,
@@ -54,37 +47,40 @@ pub(crate) fn run(
     page: &str,
     routes: Router,
 ) -> Result<(), Box<dyn core::error::Error>> {
-    let Ok(random) = ChaCha20Rng::try_generate_with(|seed| {
-        SystemRng.fill_bytes(seed);
-        Ok::<_, !>(())
-    });
     let origin = transport.origin();
-    let clock: web::Clock = Arc::new(clock);
+    let system = PhysicalClock::new()?;
+    let system = cfg_select! {
+        target_os = "linux" => system,
+        _ => system.with_bound(STATED_BOUND),
+    };
+    let clock: web::Clock = Arc::new(move || system.read());
     let store = Memory::new(Schedule::None)
         .with_retention(web::RETENTION)
         .with_clock(Arc::clone(&clock));
-    let app = Arc::new(web::App::new(origin, store, clock, random, directory)?);
-    let router = web::router(Arc::clone(&app)).merge(routes);
+    let app = Arc::new(web::App::new(
+        origin,
+        store,
+        clock,
+        rsauthnz::random::system(),
+        directory,
+    )?);
+    let router = web::router(app).merge(routes);
     let (port, router) = match transport {
         Transport::Http => (8080, router),
         Transport::Https => (8081, router.layer(middleware::from_fn(cli_address))),
     };
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()?
-        .block_on(async {
-            let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, port)).await?;
-            println!("Serving {origin}{page}. The store is in memory: a restart of this process loses each account.");
-            println!("Stop the server with Ctrl-C. It first completes each request that it took.");
-            web::serve(listener, router, &app, async {
-                // With no signal handler, the server serves until the process ends.
-                if tokio::signal::ctrl_c().await.is_err() {
-                    core::future::pending::<()>().await;
-                }
-            })
-            .await
-        })?;
+    web::runtime()?.block_on(async {
+        let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, port)).await?;
+        println!("Serving {origin}{page}. The store is in memory: a restart of this process loses each account.");
+        println!("Stop the server with Ctrl-C. It first completes each request that it took.");
+        web::serve(listener, router, async {
+            // With no signal handler, the server serves until the process ends.
+            if tokio::signal::ctrl_c().await.is_err() {
+                core::future::pending::<()>().await;
+            }
+        })
+        .await
+    })?;
     Ok(())
 }
 

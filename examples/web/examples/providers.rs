@@ -1,7 +1,5 @@
 //! Runs the web example with an observation page for real browser passkey providers.
 
-#![feature(random)]
-
 #[path = "../src/serve.rs"]
 mod serve;
 

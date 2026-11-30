@@ -1,0 +1,180 @@
+# Quickstart: passkeys and sessions
+
+This page gives the shortest path to a site where a person signs up with a passkey, signs in, sees the session, and
+signs out. The server is one `Auth` value and the route set of `rsauthnz-http`, mounted on axum. The page is one HTML
+file that calls the browser adapter. The code is the package `examples/quickstart` of the repository.
+
+`Auth` keeps the ceremony state for one use, requires user verification at registration, writes each change and its
+audit record in one commit, and sets the session cookie only after that commit. Its parts are explained in
+[What `Auth` does](#what-auth-does).
+
+## Before you start
+
+- A checkout of the repository, and the nightly toolchain that its `rust-toolchain.toml` pins. rsauthnz has no
+  crates.io release yet.
+- A browser with a passkey provider, such as Chrome with a platform authenticator. Safari omits the `__Host-` session
+  cookie on `http://localhost` ([Run the web example](web-example.md#use-https-on-localhost) gives the HTTPS setup).
+- A new, empty directory to run the server in. The server keeps its site secret there.
+
+## Run it
+
+1. In the new directory, make the directory of the site secret. Only your user can read it:
+
+   ```sh
+   mkdir -m 700 secrets
+   ```
+
+2. From the same directory, start the server. Replace `<checkout>` with the path of the repository:
+
+   ```sh
+   cargo run --locked --manifest-path <checkout>/Cargo.toml -p quickstart
+   ```
+
+3. Open `http://localhost:8080`. Enter a name, such as `alice`, and select **Sign up**. Make the passkey in the
+   provider.
+4. Select **Sign in with a passkey**, and pick the passkey. The page shows `Signed in as alice`.
+5. Select **Sign out**. The page shows `Signed out`.
+
+The store is in memory, so a restart of the server loses each account. The site secret stays in `secrets`. Delete the
+directory when you finish.
+
+For two to three seconds after the server starts, a sign-in waits: the store accepts no sign-in challenge from before
+its start. The browser adapter asks again after each `Retry-After`, so the person sees only a short wait.
+
+## The server
+
+`examples/quickstart/src/main.rs`:
+
+```rust
+use axum::body::{Body, Bytes};
+use axum::http::{Request, request::Parts};
+use axum::{Router, response::Html, routing::get};
+use core::time::Duration;
+use rsasync::clock::PhysicalClock;
+use rsauthnz::{auth::Auth, custody::FileCustody, custody::Isolation};
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rsauthnz_http::Routes;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn core::error::Error>> {
+    let clock = PhysicalClock::new()?.with_bound(Duration::from_secs(1));
+    let custody = FileCustody::open("secrets", Isolation::User)?;
+    let auth = Auth::builder("http://localhost:8080", "Quickstart")
+        .build(Memory::new(Schedule::None), &custody, move || clock.read())
+        .await?;
+    let routes = Routes::new(auth)?;
+    let app = Router::new()
+        .route("/", get(Html(include_str!("../index.html"))))
+        .fallback(async move |parts: Parts, body: Bytes| {
+            routes.serve(Request::from_parts(parts, body)).await.map(Body::from)
+        });
+    axum::serve(tokio::net::TcpListener::bind("localhost:8080").await?, app).await?;
+    Ok(())
+}
+```
+
+- `PhysicalClock` is the system clock of rsasync, with the feature `std`. `Auth` refuses a clock with no uncertainty
+  bound. macOS and Windows give no bound, so the server states one second. On Linux, remove `.with_bound(…)`: the
+  kernel gives its maximum error, and a clock that is not synchronized refuses at the build.
+- `FileCustody` keeps the site secret in a file of the directory, readable only by your user
+  ([Hold keys in custody](custody.md)).
+- `Memory` is the memory binding of `rsauthnz-conformance`. A real site gives its own binding
+  ([Write a storage binding](storage-binding.md)).
+- `Routes::serve` takes a request whose body the framework read. The `Bytes` extractor of axum reads it within the body
+  limit of axum. The route set refuses a body over 16 KiB.
+
+## The page
+
+`examples/quickstart/index.html`:
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>Quickstart</title>
+<p id="status"></p>
+<form id="sign-up"><input name="name" required> <button>Sign up</button></form>
+<button id="sign-in">Sign in with a passkey</button>
+<button id="sign-out">Sign out</button>
+<script type="module">
+  import { signUp, signIn, signOut, session } from "/rsauthnz.js";
+  const status = document.getElementById("status");
+  const show = async () => {
+    const account = await session();
+    status.textContent = account ? `Signed in as ${account.name}` : "Signed out";
+  };
+  const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
+  document.getElementById("sign-up").onsubmit = (event) => {
+    event.preventDefault();
+    run(() => signUp(new FormData(event.target).get("name")));
+  };
+  document.getElementById("sign-in").onclick = () => run(signIn);
+  document.getElementById("sign-out").onclick = () => run(signOut);
+  show();
+</script>
+```
+
+The route set serves the browser adapter at `/rsauthnz.js`. Each call of the adapter throws a `Problem` with the
+recovery of a refusal ([Use the browser adapter](browser-adapter.md)).
+
+## Manage the sessions
+
+The same route set serves the sessions of the account. In the page:
+
+```js
+import { session, sessions, revoke, renew, signOut } from "/rsauthnz.js";
+const account = await session();                       // The account of this session, or null.
+const list = await sessions();                         // [{ key, current, started }]
+await revoke(list.find((item) => !item.current).key);  // End another session: needs a sign-in in the last 5 minutes.
+for (const item of await sessions()) if (!item.current) await revoke(item.key); // End each other session.
+await renew();                                         // A new identifier for this session.
+await signOut();                                       // End this session.
+```
+
+A sign-in always ends the session of the browser and gives a new identifier. The end of another session needs a fresh
+user verification: a sign-in with user verification at most 5 minutes old. After that, `revoke` throws a `Problem` with
+the recovery `verify`, and the person signs in again.
+
+In a route of your server, `routes.session(&request).await?` gives the session and its account, or a `Problem` whose
+response clears the cookie ([The route set](http-binding.md#the-route-set)).
+
+## What `Auth` does
+
+| Concern | Behavior |
+| --- | --- |
+| Ceremonies | A registration challenge is a pending record for 300 seconds, used once, and the registration requires user verification. A sign-in challenge holds its time under an HMAC tag, writes nothing, and serves one sign-in |
+| Commits | Each ceremony commits its changes and its audit record in one atomic commit. The session cookie comes only after the commit of the sign-in |
+| Lost replies | A commit whose reply is lost is recovered by the driver. The server never signs in a second time by itself. A request that stops during its commit, as when the client disconnects, gets no cookie, and the store never gets its commit again |
+| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key and the recovery key. The store keeps a check value, so a server with another secret refuses to start |
+| Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier |
+| Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
+| Entropy | One root generator from the operating system. A copy of the process that a fork made refuses each draw |
+| Expiry | At most once each second, a request that takes a driver first removes ended records |
+
+## Before production
+
+1. Use an HTTPS origin, such as `https://app.example`. With a relying party ID other than the host, call
+   `.rp_id("example.com")` on the builder.
+2. Give your storage binding in place of `Memory` ([Write a storage binding](storage-binding.md)). Its conformance
+   suite must pass.
+3. Keep the site secret in a custody of the host: the file custody on a protected volume, or the Keychain custody on
+   macOS. Each server of the site uses the same secret.
+4. Size the pool and the admission: `.drivers(n)` for a store that takes several writers, and `.admission(…)` for the
+   queue, the share of one passkey, and a commit budget ([Admit rsauthnz work](admission.md)).
+5. Close open sign-up with `.sign_up(SignUp::InvitationOnly)` if only invitations make accounts.
+
+## When the build refuses
+
+| Error | Cause | Correction |
+| --- | --- | --- |
+| `Error::Clock` | The clock gives no uncertainty bound | Give a bound, or synchronize the clock on Linux |
+| `Error::Secret` | The store holds the check value of another site secret | Use the custody of the site. A new secret ends each open challenge and recovery code |
+| `Error::Custody` | The custody refused the secret, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
+| `Error::Passkey` | The origin is not `https://` and a domain name, or `http://localhost` | Correct the origin |
+| `Error::Fork` | The process is a copy that a fork made | Build the `Auth` in the child |
+
+## Next steps
+
+- [Mount the HTTP binding](http-binding.md): the route set and each check of a request.
+- [Register and sign in with passkeys](passkeys.md): the explicit path of each ceremony, on the same mechanisms.
+- [Run the web example](web-example.md): the full account journey on `Auth`, with invitations, recovery, and the CLI.
+- [Run several servers on one store](servers.md).

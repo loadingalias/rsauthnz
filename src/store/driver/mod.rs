@@ -705,6 +705,9 @@ pub struct Driver {
     job: Option<Job>,
     answers: BTreeMap<Ticket, Answer>,
     tickets: u64,
+    /// While [`Driver::run`] waits for the output of an effect: the ticket that the caller of the run waits for, if
+    /// any. The next run that finds it set knows that the earlier run was dropped, and that the output is lost.
+    out: Option<Option<Ticket>>,
 }
 
 impl Driver {
@@ -761,6 +764,7 @@ impl Driver {
             job: None,
             answers: BTreeMap::new(),
             tickets: 0,
+            out: None,
         })
     }
 
@@ -1048,10 +1052,12 @@ impl Driver {
     }
 
     /// Cancels the operation `ticket`. An operation that waits ends at once. The operation in progress runs to its
-    /// commit or its refusal, and keeps the turn of its owners until then, but it gives no answer.
+    /// commit or its refusal, and keeps the turn of its owners until then, but it gives no answer. An answer that is
+    /// ready goes away.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     pub fn cancel(&mut self, ticket: Ticket) {
+        self.answers.remove(&ticket);
         self.queue.retain(|job| job.ticket != Some(ticket));
         if let Some(job) = self.job.as_mut().filter(|job| job.ticket == Some(ticket)) {
             job.cancelled = true;
@@ -1082,6 +1088,7 @@ impl Driver {
     /// [`Error::Binding`] when no effect waits for an output. A wrong output for the effect stops the driver with
     /// [`Status::Refused`].
     pub fn give(&mut self, output: Output) -> Result<(), Error> {
+        self.out = None;
         let job = self.job.as_mut().ok_or(Error::Binding)?;
         if matches!(output, Output::Failed) {
             self.crash(Status::Down);

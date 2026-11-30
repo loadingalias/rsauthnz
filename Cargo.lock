@@ -540,6 +540,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quickstart"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "rsasync",
+ "rsauthnz",
+ "rsauthnz-conformance",
+ "rsauthnz-http",
+ "tokio",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -578,6 +590,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "rsasync"
+version = "0.1.0-alpha.2"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#75ca1afe28bd39d0427b6ade62038745599b0255"
+dependencies = [
+ "rsnetwork-udp",
+ "rstypes",
+]
+
+[[package]]
 name = "rsauthnz"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -602,6 +623,7 @@ dependencies = [
  "http",
  "rsauthnz",
  "rsauthnz-conformance",
+ "rscodec",
  "rscrypto",
 ]
 
@@ -625,6 +647,11 @@ checksum = "e1e86428b080924f11b1d9176c02248ff4ef1aadbb2b1a002197b9d297371c95"
 name = "rscrypto"
 version = "0.12.0"
 source = "git+https://github.com/loadingalias/rscrypto?branch=main#0154011b1eb89ef1688f720b21b77a9ceb6d3dbf"
+
+[[package]]
+name = "rsnetwork-udp"
+version = "0.1.0-alpha.2"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#75ca1afe28bd39d0427b6ade62038745599b0255"
 
 [[package]]
 name = "rstypes"
@@ -884,6 +911,7 @@ dependencies = [
  "axum",
  "h2",
  "http",
+ "rsasync",
  "rsauthnz",
  "rsauthnz-conformance",
  "rsauthnz-http",

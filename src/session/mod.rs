@@ -125,6 +125,17 @@ pub struct Policy {
     pub grace: Duration,
 }
 
+impl Policy {
+    /// The reauthentication times of AAL2 in NIST SP 800-63B-4, section 2.2.3: a lifetime of 24 hours and an idle time
+    /// of 1 hour. The grace time after a renewal is 30 seconds. A synchronized passkey is allowed at AAL2, so a new
+    /// sign-in is one touch.
+    pub const AAL2: Self = Self {
+        lifetime: Duration::from_secs(24 * 60 * 60),
+        idle: Duration::from_secs(60 * 60),
+        grace: Duration::from_secs(30),
+    };
+}
+
 /// The sessions of one audience, whose records one authority owns.
 #[derive(Clone, Debug)]
 pub struct Sessions {

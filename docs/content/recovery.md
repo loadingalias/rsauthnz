@@ -18,7 +18,7 @@ and the new session is a [browser session](sessions.md).
   memory is cleared when it drops.
 - The **recovery key** is 32 random bytes that the host keeps in its custody, as it keeps the key of the challenges.
   Give it with `RelyingParty::with_recovery(key)`. Keep it for the life of the codes: a new key ends each code, because
-  no stored digest verifies under it. A relying party with no recovery key refuses each recovery operation with
+  no stored digest verifies under it. An `Auth` derives it from the site secret in custody. A relying party with no recovery key refuses each recovery operation with
   `Error::RecoveryKey`.
 - The **record of the code** has the kind `Kind::Recovery`. Each account has at most one. Its key is the SHA-256 digest
   of the CBOR form `["rsauthnz.recovery.1", authority, relying party ID, user handle]`, so one keyed read finds it,
