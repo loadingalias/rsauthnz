@@ -52,11 +52,11 @@ again.
 
 ## Recover
 
-1. The user gives the name of the account, such as an email address, and the code. The application finds the account
-   and its user handle by the name. The name only finds the account: the code is the proof, so a match of an email
-   address cannot start a recovery.
+1. The user gives the name of the account, such as an email address, and the code. Find the account with
+   `rp.find(&mut store, &Name::new(text)?)` ([Find an account](accounts.md#find-an-account)). The name only finds the
+   account: the code is the proof, so a match of an email address cannot start a recovery.
 2. Read the code with `Code::parse(text)`, and call `rp.recovery_options(&mut store, &user, &code, now, &mut random)`.
-   `user` is a `User`: the account, its user handle, and the names that the authenticator shows. The call computes one
+   `user` is `account.user()`: the account, its user handle, and the names that the authenticator shows. The call computes one
    keyed hash and makes one keyed read. It refuses with `Error::Code` for each code that is not the code of the
    account, also for an account with no code. It writes nothing. Send the options with `rsauthnz_http::json`. The
    page runs `register({ options, finish, body })` of the [browser adapter](browser-adapter.md#register), with the
@@ -102,6 +102,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
+use rsauthnz::account::Name;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{Error, Failure, RelyingParty, User, UserHandle};
@@ -135,7 +136,7 @@ assert_eq!(Code::parse(b"alice@app.example").err(), Some(Error::Code));
 
 // Alice gives the name of her account and a code. The application found her account and its user handle by the name.
 let alice = Id::new("acme", "alice")?;
-let user = User { account: &alice, handle: UserHandle::from_bytes([9; 32]), name: "alice@app.example", display_name: "Alice" };
+let user = User { account: &alice, handle: UserHandle::from_bytes([9; 32]), name: &Name::new("alice@app.example")?, display_name: "Alice" };
 let code = Code::parse(b"3F9A 08C1 7D2E 55B0 C4A9 1E63 F087 2B5D")?;
 let refused = ready(rp.recovery_options(&mut memory, &user, &code, now, &mut random));
 assert!(matches!(refused, Err(Failure::Refused(Error::Code))));

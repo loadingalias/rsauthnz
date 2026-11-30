@@ -171,8 +171,11 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `AccountState` | The newest recovery revision or enrollment revision of an account | `None` |
 | `AgentEnrollment` | A pending enrollment request of an agent, which its owner approves in a browser ([Enroll an agent](agent-enrollment.md)) | `Pays::Nothing` |
 | `Signature` | The replay record of one accepted HTTP signature of an agent: the share of the agent key in its audience, then the digest of the nonce ([Sign the requests of an agent](http-signatures.md#the-replay-store)) | `None` |
-| `Ended` | The dead version of a key that can name a record again: a grant, an agent identity, or an anchor. The commit that ends the key writes it, and the commit that creates the key again compares it. Its key is `store::ended_key(&key)`, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
-| `Turn` | The turn of one owner of anchors, an account or an authority: the anchor change that holds it, its attempt, and its phase. The driver writes it, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
+| `Ended` | The dead version of a key that can name a record again: a grant, an agent identity, an account name, or an anchor. The commit that ends the key writes it, and the commit that creates the key again compares it. Its key is `store::ended_key(&key)`, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
+| `Turn` | The turn of one owner of anchors, an account, an authority, or a name of the directory: the anchor change that holds it, its attempt, and its phase. The driver writes it, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
+| `BridgeCode` | An authorization code of the bearer bridge, and after its exchange the mark of its use until its end ([Bearer bridge](bearer-bridge.md)) | `Pays::Nothing` |
+| `Name` | The name record of an account name: the account that the name finds. Its key holds a digest of the relying party and the name, so it can name a record again for another account. A rename consumes it ([Manage accounts](accounts.md#the-model)) | `Pays::Anchor` |
+| `Account` | The account record of an account: its user handle, its name, and its display name. It has no end | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
 consumption that pays for an anchor, and a restore completes it when it is in doubt. A consumption that pays for
@@ -319,7 +322,7 @@ If a pass returns `ExpiryError::Superseded`, stop the job. Earlier pages can hav
 One pass of `store::expire(binding, now, limit, instance)` reads the candidates of each kind that can end
 (`kind.ends()`), and removes them in one `Store::remove` call when there are any. No call goes to the provider links, agent identities, the replay floor, the
 intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
-registrations, the account states, the owner turns, or the dead-version records, because their records have no end. Each pass removes
+registrations, the account states, the owner turns, the dead-version records, or the name and account records, because their records have no end. Each pass removes
 at most `limit` records of each kind whose end is before the earliest time of `now`, so a record that a check can still
 accept stays. The pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
 of them. A page of candidates that commits extended removes nothing and ends the pass, so a lagging index does not keep

@@ -39,6 +39,7 @@
 //! use core::task::{Context, Poll, Waker};
 //! use core::time::Duration;
 //!
+//! use rsauthnz::account::Name;
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::Limits;
 //! use rsauthnz::passkey::{Error, Failure, RelyingParty, User, UserHandle};
@@ -72,7 +73,7 @@
 //!
 //! // Alice gives the name of her account and a code. The application found her account and its user handle by the name.
 //! let alice = Id::new("acme", "alice")?;
-//! let user = User { account: &alice, handle: UserHandle::from_bytes([9; 32]), name: "alice@app.example", display_name: "Alice" };
+//! let user = User { account: &alice, handle: UserHandle::from_bytes([9; 32]), name: &Name::new("alice@app.example")?, display_name: "Alice" };
 //! let code = Code::parse(b"3F9A 08C1 7D2E 55B0 C4A9 1E63 F087 2B5D")?;
 //! let refused = ready(rp.recovery_options(&mut memory, &user, &code, now, &mut random));
 //! assert!(matches!(refused, Err(Failure::Refused(Error::Code))));
@@ -377,7 +378,6 @@ impl RelyingParty {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Failure<S::Error>> {
-        passkey::name_valid(user.name)?;
         passkey::name_valid(user.display_name)?;
         let secret = self.recovery.as_ref().ok_or(Error::RecoveryKey)?;
         let key = self.recovery_key(&user.handle);

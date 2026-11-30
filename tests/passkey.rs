@@ -8,6 +8,8 @@ mod account;
 mod agent;
 #[path = "passkey/authenticator.rs"]
 mod authenticator;
+#[path = "passkey/directory.rs"]
+mod directory;
 #[path = "passkey/enroll.rs"]
 mod enroll;
 #[path = "passkey/grant.rs"]
@@ -31,7 +33,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
-use rsauthnz::account::{FRESH_MAX, Fresh};
+use rsauthnz::account::{FRESH_MAX, Fresh, Name};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::crypto::Authentication;
@@ -240,10 +242,11 @@ impl Site {
 
     /// The start of a registration of `account` with the user handle `handle`.
     fn propose_start(&mut self, account: &Id<Human>, handle: [u8; 32]) -> Result<(Proposal, Plan), Error> {
+        let name = Name::new(&format!("{}@app.example", account.value())).expect("a name");
         let user = User {
             account,
             handle: UserHandle::from_bytes(handle),
-            name: "user@app.example",
+            name: &name,
             display_name: "User",
         };
         let start = self.rp.start(
@@ -305,10 +308,11 @@ impl Site {
     /// Commits the start of an additional passkey of alice at 12 with the verification `fresh`, and gives its options.
     fn add_options(&mut self, fresh: &Fresh) -> Vec<u8> {
         let alice = alice();
+        let name = Name::new("alice@app.example").expect("a name");
         let user = User {
             account: &alice,
             handle: UserHandle::from_bytes(HANDLE),
-            name: "user@app.example",
+            name: &name,
             display_name: "User",
         };
         let start = self.rp.start(
@@ -546,7 +550,7 @@ fn the_options_offer_the_profile_and_release_only_after_the_start_commits() {
     let expected = format!(
         concat!(
             r#"{{"rp":{{"id":"app.example","name":"Acme"}},"#,
-            r#""user":{{"id":"{handle}","name":"user@app.example","displayName":"User"}},"#,
+            r#""user":{{"id":"{handle}","name":"alice@app.example","displayName":"User"}},"#,
             r#""challenge":"{challenge}","#,
             r#""pubKeyCredParams":[{{"type":"public-key","alg":-49}},{{"type":"public-key","alg":-8}},"#,
             r#"{{"type":"public-key","alg":-7}},{{"type":"public-key","alg":-257}}],"#,

@@ -14,6 +14,10 @@ Its [repeated-key check](../../models/replica-commit/README.md#a-key-that-names-
 Its [copy fence](../../models/replica-commit/README.md#copies-of-the-instance-number) covers a store that keeps the instance number in several copies.
 The Rust driver keeps these rules for several servers on one store ([Run several servers on one store](servers.md)).
 
+The [account directory model](../../models/account-directory/README.md) checks the name of each account across renames
+and restores. A name can pass from one account to another, and a restore keeps each name that an acknowledged commit
+left, revives no ended name, gives no account two names, and leaves no account with no name.
+
 The [store clock model](../../models/store-clock/README.md) checks the deadline of a commit and of a replay insert at a
 store that reads no clock in its write. While a driver raises the clock record in time, each late write refuses. When
 every driver stops, a request in flight can land late, and the store still accepts each signature once.

@@ -203,7 +203,7 @@ async fn a_person_runs_each_step_of_the_journey_through_the_http_api() {
     );
     let bob = Passkey::new(Algorithm::Ed25519, -8, 3);
     let body = format!(r#"{{"invitation":"{invitation}","name":"bob"}}"#);
-    let ceremony = ("/invitation/options", "/invitation/finish/bob");
+    let ceremony = ("/invitation/options", "/invitation/finish");
     let bob_handle = site.register(&mut bob_browser, ceremony, body.as_bytes(), &bob).await;
     site.sign_in(&mut bob_browser, &bob, bob_handle).await;
     assert!(

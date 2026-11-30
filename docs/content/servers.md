@@ -40,7 +40,10 @@ instance fences the other servers: their next commit gives `Outcome::Unknown`, a
   new driver of a server that lost its process knows no earlier operation, so its peers settle that work.
 - **Anchor changes of one owner.** An anchor change, such as an enrollment or the removal of a passkey, holds the turn
   of each owner of its anchors (`Kind::Turn`). A second change of the same account on any server gets
-  `Outcome::Conflict` while the first one holds the turn. Propose it again. The last-anchor check reads the journal
+  `Outcome::Conflict` while the first one holds the turn. An account name is an owner of turns too, so a second claim
+  of one name by another account conflicts in the same way ([Manage accounts](accounts.md#the-model)). Under its turns
+  and before its journal entry, the change reads each record that it creates: a record that another commit made first
+  gives `Outcome::Conflict` with no entry, so a restore can complete each change that a crash left in doubt. Propose it again. The last-anchor check reads the journal
   under the turn, so two servers cannot remove the last two sign-in methods of one account.
 - **A stopped holder.** A turn whose change committed, or whose operation recovery closed, gets help at once. A held
   turn of a change that did not commit gets help after `TURN_PATIENCE` (30 seconds) after the latest audit time of

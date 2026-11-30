@@ -33,8 +33,8 @@ pub struct Entries {
 /// # Errors
 ///
 /// [`Error::Proposal`] when `replaced` names no write of a record that the proposal read at a version, `anchors`
-/// names no write, a new record of kind [`Kind::ProviderLink`], [`Kind::Recovery`], or [`Kind::Administrator`] has no
-/// role, a key of a change names no record kind, or the proposal creates an anchor and ends two values whose
+/// names no write, a new record of kind [`Kind::ProviderLink`], [`Kind::Recovery`], [`Kind::Administrator`],
+/// [`Kind::AccountState`], [`Kind::Name`], or [`Kind::Account`] has no role, a key of a change names no record kind, or the proposal creates an anchor and ends two values whose
 /// consumption pays for an anchor.
 pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -> Result<Entries, Error> {
     let read = |key: &Key| {
@@ -107,7 +107,12 @@ pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -
                     None => {
                         let anchor_kind = matches!(
                             kind,
-                            Kind::ProviderLink | Kind::Recovery | Kind::Administrator | Kind::AccountState
+                            Kind::ProviderLink
+                                | Kind::Recovery
+                                | Kind::Administrator
+                                | Kind::AccountState
+                                | Kind::Name
+                                | Kind::Account
                         );
                         (!anchor_kind || read(key).is_some()).ok_or(Error::Proposal)?;
                     }
@@ -138,8 +143,8 @@ pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -
     })
 }
 
-/// The last-anchor check of `change`: whether each owner whose anchor the change ends keeps a sign-in method, or the
-/// authority an administrator binding.
+/// The last-anchor check of `change`: whether each account whose anchor the change ends keeps a sign-in method, and
+/// the authority an administrator binding. A name of the directory is no owner of either, so the check passes it.
 ///
 /// It counts the anchors that the journal records as live and that the change does not end: each one of `held`, and
 /// each one of a creation entry of `state`, that no fact of `state` ends. It also counts each anchor that the change
@@ -162,7 +167,9 @@ pub fn keeps_anchor(change: &Entries, held: &[Anchor], state: &State) -> Result<
         if !state.ends(&anchor.key, &anchor.version)? {
             journaled.insert(&anchor.key, &anchor.role);
         }
-        if ends(&anchor.key) && !owners.contains(&anchor.role.owner()) {
+        // A name of the directory holds no sign-in method, so the check protects nothing of it.
+        let guarded = !matches!(anchor.role.owner(), Owner::Name(_));
+        if guarded && ends(&anchor.key) && !owners.contains(&anchor.role.owner()) {
             owners.push(anchor.role.owner());
         }
     }

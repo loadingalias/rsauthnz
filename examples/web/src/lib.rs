@@ -28,7 +28,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::routing::{any, get};
 use http::{Request, Response};
-use rsauthnz::account::{self, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Invitee};
+use rsauthnz::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name};
 use rsauthnz::authz::{self, Permit, Requirements};
 use rsauthnz::cbor::Value;
 use rsauthnz::id::{Action, Authority, AuthorityVersion, Human, Id, Principal, Resource};
@@ -51,13 +51,6 @@ use tokio::sync::oneshot;
 /// The most bytes of a request body: a registration response with an RSA key fits.
 pub const BODY_BYTES_MAX: usize = 16 * 1024;
 
-/// The most bytes of an account name. A name has only lowercase ASCII letters, digits, and `.`, `-`, `_`, and `@`, so
-/// it is also a path segment.
-pub const NAME_BYTES_MAX: usize = 64;
-
-/// The most account drafts this local example keeps until registration expires.
-const PENDING_SIGNUPS_MAX: usize = 128;
-
 /// The most requests that wait for the application thread. The next one gets the overload response.
 pub const PENDING_MAX: usize = 64;
 
@@ -75,9 +68,6 @@ pub const COMMIT_INTERVAL: Duration = Duration::from_millis(50);
 
 /// The most commits that the budget takes at one time.
 pub const COMMIT_BURST: u32 = 100;
-
-/// The most accounts of the directory, with each invited account.
-pub const ACCOUNTS_MAX: usize = 1024;
 
 /// The time that the store of the binaries keeps an audit record and an outcome record.
 pub const RETENTION: Duration = Duration::from_secs(60 * 60);
@@ -217,9 +207,6 @@ impl<S: Subject + Send + 'static> App<S> {
             rp: Arc::clone(&rp),
             sessions,
             random,
-            accounts: BTreeMap::new(),
-            signups: BTreeMap::new(),
-            next_account: 0,
             commit_next: Duration::ZERO,
             expiry_next: Duration::ZERO,
             policy: Invitations {
@@ -394,7 +381,7 @@ pub fn router<S: Subject + Send + 'static>(app: Arc<App<S>>) -> Router {
         ("/sessions/revoke", State::revoke),
         ("/invitations", State::invite),
         ("/invitation/options", State::activation_options),
-        ("/invitation/finish/{name}", State::activate),
+        ("/invitation/finish", State::activate),
         ("/recovery-code", State::recovery_code),
         ("/recover/options", State::recovery_options),
         ("/recover/finish", State::recover),
@@ -478,16 +465,6 @@ fn authority() -> Id<Authority> {
 /// The identifier `value` of the namespace `web`, which each caller gives in a valid form.
 fn id<K: rsauthnz::id::Kind>(value: &str) -> Id<K> {
     Id::new("web", value).expect("an identifier of the example")
-}
-
-/// An account of the directory of the application: its identifier, its user handle, its name, and its display name.
-/// The application owns the names, and it gives them to each ceremony, so the next options give a new name.
-#[derive(Clone)]
-struct Account {
-    id: Id<Human>,
-    handle: UserHandle,
-    name: String,
-    display_name: String,
 }
 
 /// The policy of the example: each account that signed in with user verification may invite on the site.
@@ -597,17 +574,9 @@ fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
     Ok(out)
 }
 
-/// A name of an account, which a path segment can hold.
-fn name(text: &str) -> Result<&str, Problem> {
-    let valid = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-_@".contains(&byte);
-    (!text.is_empty() && text.len() <= NAME_BYTES_MAX && text.bytes().all(valid))
-        .then_some(text)
-        .ok_or(Problem::Recovery(Recovery::Refuse))
-}
-
 /// The state of the application, which its one thread owns: the relying party ID, the store and its commit driver, the
-/// site, the relying party, the sessions, the generator, the directory of accounts by name, the policy of
-/// invitations, and the times of the next commit of the budget and of the next expiry pass.
+/// site, the relying party, the sessions, the generator, the policy of invitations, and the times of the next commit of
+/// the budget and of the next expiry pass. The directory of accounts is in the store.
 struct State<S> {
     rp_id: String,
     store: S,
@@ -620,9 +589,6 @@ struct State<S> {
     rp: Arc<RelyingParty>,
     sessions: Sessions,
     random: ChaCha20Rng,
-    accounts: BTreeMap<String, Account>,
-    signups: BTreeMap<Id<Human>, (Account, Duration)>,
-    next_account: u64,
     /// The time of the next commit at the rate of the budget. The budget is empty while this time is
     /// [`COMMIT_BURST`] intervals after the clock.
     commit_next: Duration,
@@ -741,9 +707,9 @@ impl<S: Subject> State<S> {
         Ok((proposal, Plan::default()))
     }
 
-    /// The session of `request`, which serves it. A request with no session refuses. A cookie that is not valid, an
-    /// unknown or ended session, and a reused identifier also clear the cookie, and a reused identifier ends its
-    /// family.
+    /// The session of `request`, which serves it, and its account. A request with no session refuses. A cookie that is
+    /// not valid, an unknown or ended session, and a reused identifier also clear the cookie, and a reused identifier
+    /// ends its family.
     fn access(&mut self, request: &Request<Bytes>, now: Reading) -> Result<(Access, Account), Problem> {
         let identifier = match SESSION.session(request.headers()) {
             Ok(Some(identifier)) => identifier,
@@ -761,11 +727,7 @@ impl<S: Subject> State<S> {
             }
             Err(failure) => return Err(failure.into()),
         };
-        let account = self
-            .accounts
-            .values()
-            .find(|account| account.id == *access.session().account())
-            .cloned()
+        let account = wait(self.rp.account(&mut self.store, access.session().account()))?
             .ok_or(Problem::Recovery(Recovery::Refuse))?;
         Ok((access, account))
     }
@@ -777,28 +739,11 @@ impl<S: Subject> State<S> {
         Ok((access, fresh, account))
     }
 
-    /// The account and its names, as the authenticator shows them.
-    fn user<'a>(account: &'a Account) -> User<'a> {
-        User {
-            account: &account.id,
-            handle: account.handle,
-            name: &account.name,
-            display_name: &account.display_name,
-        }
-    }
-
-    /// A draft for an available name. Only a committed registration or invitation claims the name.
-    fn new_account(&mut self, name: &str) -> Result<Account, Problem> {
-        (self.accounts.len() < ACCOUNTS_MAX).ok_or(Problem::Busy)?;
-        (!self.accounts.contains_key(name)).ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let serial = self.next_account;
-        self.next_account = serial.checked_add(1).ok_or(Problem::Recovery(Recovery::Refuse))?;
-        Ok(Account {
-            id: id(&format!("u-{serial}")),
-            handle: UserHandle::random(&mut self.random),
-            name: name.to_owned(),
-            display_name: name.to_owned(),
-        })
+    /// The identifier and the user handle of a new account, both random, so two servers never draw one. Only the
+    /// committed sign-up or activation claims its name.
+    fn draft(&mut self) -> (Id<Human>, UserHandle) {
+        let serial = self.random.next_u64();
+        (id(&format!("u-{serial:016x}")), UserHandle::random(&mut self.random))
     }
 
     /// The account, its passkeys, and its sessions. The current session is the one of the request. The relying party
@@ -806,14 +751,14 @@ impl<S: Subject> State<S> {
     /// `signalAccepted`, which the page calls at each load.
     fn account(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         let (access, account) = self.access(request, now)?;
-        let passkeys = wait(self.rp.passkeys(&mut self.store, &account.handle))?;
+        let passkeys = wait(self.rp.passkeys(&mut self.store, &account.handle()))?;
         let page = wait(self.sessions.list(&mut self.store, &access, None, now))?;
         reply(|place| {
             place.object(|object| {
                 object.member("rpId").str(&self.rp_id)?;
-                object.member("userId").base64url(&account.handle.to_bytes())?;
-                object.member("name").str(&account.name)?;
-                object.member("displayName").str(&account.display_name)?;
+                object.member("userId").base64url(&account.handle().to_bytes())?;
+                object.member("name").str(account.name().as_str())?;
+                object.member("displayName").str(account.display_name())?;
                 object.member("passkeys").array(|items| {
                     for passkey in &passkeys {
                         items.item().object(|item| {
@@ -839,16 +784,14 @@ impl<S: Subject> State<S> {
     /// The options of the sign-up of a new account with the name of the request.
     fn sign_up_options(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         let [text] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
-        if self.signups.len() >= PENDING_SIGNUPS_MAX {
-            self.signups.retain(|_, (_, end)| *end > now.estimate());
-            (self.signups.len() < PENDING_SIGNUPS_MAX).ok_or(Problem::Recovery(Recovery::Restart))?;
-        }
-        let end = now
-            .estimate()
-            .checked_add(passkey::REGISTRATION_LIFETIME)
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let account = self.new_account(name(&text)?)?;
-        let user = Self::user(&account);
+        let name = Name::new(&text)?;
+        let (account, handle) = self.draft();
+        let user = User {
+            account: &account,
+            handle,
+            name: &name,
+            display_name: name.as_str(),
+        };
         let start = self.rp.start(
             &mut self.store,
             &user,
@@ -858,26 +801,14 @@ impl<S: Subject> State<S> {
             &mut self.driver,
         );
         let proposal = wait(start)?;
-        let options = self.artifact(proposal, now)?;
-        self.signups.insert(account.id.clone(), (account, end));
-        Ok(json_reply(options))
+        Ok(json_reply(self.artifact(proposal, now)?))
     }
 
-    /// The first passkey of a new account.
+    /// The first passkey of a new account. Its commit claims the name of the sign-up.
     fn sign_up_finish(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let registration = wait(self.rp.finish(&mut self.store, &response, now, &mut self.driver))?;
-        let account = self
-            .signups
-            .get(registration.account())
-            .map(|(account, _)| account)
-            .filter(|account| !self.accounts.contains_key(&account.name))
-            .cloned()
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
-        (self.accounts.len() < ACCOUNTS_MAX).ok_or(Problem::Busy)?;
         self.commit(registration.propose(Decision::SignUp(&[]))?, now)?;
-        self.signups.remove(&account.id);
-        self.accounts.insert(account.name.clone(), account);
         Ok(json_reply(b"{}".to_vec()))
     }
 
@@ -941,7 +872,7 @@ impl<S: Subject> State<S> {
     /// The passkey `id` (base64url) of `account`.
     fn passkey(&mut self, account: &Account, id: &str) -> Result<account::Passkey, Problem> {
         let id = base64url(id)?;
-        let passkeys = wait(self.rp.passkeys(&mut self.store, &account.handle))?;
+        let passkeys = wait(self.rp.passkeys(&mut self.store, &account.handle()))?;
         passkeys
             .into_iter()
             .find(|passkey| passkey.credential().id() == id)
@@ -984,22 +915,31 @@ impl<S: Subject> State<S> {
     /// the page gives the new names to `signalRenamed`.
     fn rename_account(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         let [text, display_name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name", "displayName"])?;
-        let new = name(&text)?;
-        (1..=passkey::NAME_BYTES_MAX)
-            .contains(&display_name.len())
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
+        let name = Name::new(&text)?;
         let (access, account) = self.access(request, now)?;
-        if new != account.name {
-            Fresh::check(&access, FRESH_MAX, now)?;
-            (!self.accounts.contains_key(new)).ok_or(Problem::Recovery(Recovery::Refuse))?;
-        }
-        self.accounts.remove(&account.name);
-        let renamed = Account {
-            name: new.to_owned(),
-            display_name,
-            ..account
+        let proposal = if *account.name() == name {
+            self.rp.set_display_name(
+                &access,
+                &account,
+                &display_name,
+                now,
+                &mut self.random,
+                &mut self.driver,
+            )?
+        } else {
+            let fresh = Fresh::check(&access, FRESH_MAX, now)?;
+            let rename = self.rp.rename_account(
+                &mut self.store,
+                &fresh,
+                &name,
+                &display_name,
+                now,
+                &mut self.random,
+                &mut self.driver,
+            );
+            wait(rename)?
         };
-        self.accounts.insert(renamed.name.clone(), renamed);
+        self.commit(proposal, now)?;
         Ok(json_reply(b"{}".to_vec()))
     }
 
@@ -1007,7 +947,7 @@ impl<S: Subject> State<S> {
     fn add_options(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         self.site.check_change(request)?;
         let (_, fresh, account) = self.fresh(request, now)?;
-        let user = Self::user(&account);
+        let user = account.user();
         let start = self.rp.start(
             &mut self.store,
             &user,
@@ -1057,12 +997,18 @@ impl<S: Subject> State<S> {
     /// accepted commit gives its value.
     fn invite(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         let [text] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
+        let name = Name::new(&text)?;
         let (access, _) = self.access(request, now)?;
-        let recipient = self.new_account(name(&text)?)?;
+        // The activation claims the name. This read only refuses a name that an account holds already.
+        let held = wait(self.rp.find(&mut self.store, &name))?;
+        held.is_none().ok_or(passkey::Error::Taken)?;
+        let (recipient, handle) = self.draft();
         let (action, resource): (Id<Action>, Id<Resource>) = (id("account.invite"), id("site"));
         let invite = Invite {
-            recipient: &recipient.id,
-            handle: recipient.handle,
+            recipient: &recipient,
+            handle,
+            name: &name,
+            display_name: name.as_str(),
             action: &action,
             resource: &resource,
             lifetime: INVITATION_LIFETIME,
@@ -1076,54 +1022,28 @@ impl<S: Subject> State<S> {
             &mut self.driver,
         )?;
         let value = self.artifact(proposal, now)?;
-        self.accounts.insert(recipient.name.clone(), recipient);
         reply(|place| place.object(|object| object.member("invitation").base64url(&value)))
     }
 
-    /// The options of the activation of an invitation by the account that it names.
+    /// The options of the activation of an invitation, with the names of its recipient.
     fn activation_options(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
-        let [value, text] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["invitation", "name"])?;
+        let [value] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["invitation"])?;
         let value = base64url(&value)?;
         (value.len() == INVITATION_BYTES).ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let account = self
-            .accounts
-            .get(name(&text)?)
-            .cloned()
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let invitee = Invitee {
-            account: &account.id,
-            name: &account.name,
-            display_name: &account.display_name,
-        };
         let options = wait(
             self.rp
-                .activation_options(&mut self.store, &value, &invitee, now, &mut self.random),
+                .activation_options(&mut self.store, &value, now, &mut self.random),
         )?;
         Ok(json_reply(options))
     }
 
-    /// The activation of an invitation: its first passkey, in one commit that consumes the invitation. The path names
-    /// the account.
+    /// The activation of an invitation: its first passkey and the name of its recipient, in one commit that consumes
+    /// the invitation.
     fn activate(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
-        let text = request
-            .uri()
-            .path()
-            .strip_prefix("/invitation/finish/")
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let account = self
-            .accounts
-            .get(name(text)?)
-            .cloned()
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
-        let activate = self.rp.activate(
-            &mut self.store,
-            &response,
-            &account.id,
-            &self.policy,
-            now,
-            &mut self.driver,
-        );
+        let activate = self
+            .rp
+            .activate(&mut self.store, &response, &self.policy, now, &mut self.driver);
         let activation = wait(activate)?;
         self.commit(activation.propose(&[])?, now)?;
         Ok(json_reply(b"{}".to_vec()))
@@ -1136,7 +1056,7 @@ impl<S: Subject> State<S> {
         let code = wait(self.rp.recovery_code(
             &mut self.store,
             &fresh,
-            &account.handle,
+            &account.handle(),
             now,
             &mut self.random,
             &mut self.driver,
@@ -1149,16 +1069,12 @@ impl<S: Subject> State<S> {
     /// The options of a recovery of the account with the name of the request, with its code.
     fn recovery_options(&mut self, request: &Request<Bytes>, now: Reading) -> Result<Response<Vec<u8>>, Problem> {
         let [text, code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name", "code"])?;
-        let account = self
-            .accounts
-            .get(name(&text)?)
-            .cloned()
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
+        let account =
+            wait(self.rp.find(&mut self.store, &Name::new(&text)?))?.ok_or(Problem::Recovery(Recovery::Refuse))?;
         let code = Code::parse(code.as_bytes())?;
-        let user = Self::user(&account);
         let options = wait(
             self.rp
-                .recovery_options(&mut self.store, &user, &code, now, &mut self.random),
+                .recovery_options(&mut self.store, &account.user(), &code, now, &mut self.random),
         )?;
         Ok(json_reply(options))
     }

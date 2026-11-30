@@ -3,7 +3,7 @@
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use rsauthnz::account::{self, Activation, Fresh, INVITATION_BYTES, Invite, Invitee};
+use rsauthnz::account::{self, Activation, Fresh, INVITATION_BYTES, Invite, Name};
 use rsauthnz::authz::{Permit, Policy, Request, Requirements};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::evidence::Evidence;
@@ -100,9 +100,17 @@ impl Invited {
 
     /// The value of an accepted invitation of carol at 12, for one day.
     fn invite(&mut self) -> Vec<u8> {
+        self.invite_of(&carol(), CAROL, "carol@app.example")
+    }
+
+    /// The value of an accepted invitation of `recipient` with the user handle `handle` and the name `name` at 12.
+    fn invite_of(&mut self, recipient: &Id<Human>, handle: [u8; 32], name: &str) -> Vec<u8> {
+        let name = Name::new(name).expect("a name");
         let invite = Invite {
-            recipient: &carol(),
-            handle: UserHandle::from_bytes(CAROL),
+            recipient,
+            handle: UserHandle::from_bytes(handle),
+            name: &name,
+            display_name: "Carol",
             action: &invite_action(),
             resource: &team(),
             lifetime: Duration::from_secs(24 * 60 * 60),
@@ -125,29 +133,23 @@ impl Invited {
         receipt.artifact().expect("the invitation value").to_vec()
     }
 
-    /// The challenge of the options of the activation of `value` by `account` at `now`.
-    fn options(&mut self, value: &[u8], account: &Id<Human>, now: Reading) -> Result<Vec<u8>, Error> {
-        let invitee = Invitee {
-            account,
-            name: "carol@app.example",
-            display_name: "Carol",
-        };
+    /// The challenge of the options of the activation of `value` at `now`.
+    fn options(&mut self, value: &[u8], now: Reading) -> Result<Vec<u8>, Error> {
         let site = &mut self.site;
         let options = ready(
             site.rp
-                .activation_options(&mut site.node.memory, value, &invitee, now, &mut site.random),
+                .activation_options(&mut site.node.memory, value, now, &mut site.random),
         );
         Ok(authenticator::challenge(&options.map_err(refused)?))
     }
 
-    /// The activation of the response `json` for `recipient` at `now`.
-    fn activate(&mut self, json: &[u8], recipient: &Id<Human>, now: Reading) -> Result<Activation, Error> {
+    /// The activation of the response `json` at `now`.
+    fn activate(&mut self, json: &[u8], now: Reading) -> Result<Activation, Error> {
         let response = Response::parse(json)?;
         let site = &mut self.site;
         let activation = site.rp.activate(
             &mut site.node.memory,
             &response,
-            recipient,
             &self.policy,
             now,
             &mut site.node.driver,
@@ -157,7 +159,7 @@ impl Invited {
 
     /// The commit of the activation of `json` for carol at 21.
     fn propose(&mut self, json: &[u8]) -> (Proposal, Plan) {
-        let activation = self.activate(json, &carol(), at(21)).expect("an activation");
+        let activation = self.activate(json, at(21)).expect("an activation");
         assert_eq!(
             (activation.account(), activation.action(), activation.resource()),
             (&carol(), &invite_action(), &team())
@@ -187,7 +189,7 @@ fn an_invitation_activates_once_and_a_second_activation_refuses() {
     let mut invited = Invited::new();
     let value = invited.invite();
     assert_eq!(value.len(), INVITATION_BYTES);
-    let challenge = invited.options(&value, &carol(), at(20)).expect("the options");
+    let challenge = invited.options(&value, at(20)).expect("the options");
     let (first, second) = (
         Passkey::new(Algorithm::MlDsa65, -49, 1),
         Passkey::new(Algorithm::Ed25519, -8, 2),
@@ -198,11 +200,8 @@ fn an_invitation_activates_once_and_a_second_activation_refuses() {
 
     // The commit consumed the invitation: no second activation finds it, with the open challenge or with new options.
     let again = Invited::response(&second, challenge);
-    assert_eq!(
-        invited.activate(&again, &carol(), at(22)).err(),
-        Some(Error::Invitation)
-    );
-    assert_eq!(invited.options(&value, &carol(), at(22)).err(), Some(Error::Invitation));
+    assert_eq!(invited.activate(&again, at(22)).err(), Some(Error::Invitation));
+    assert_eq!(invited.options(&value, at(22)).err(), Some(Error::Invitation));
     assert!(!invited.holds(&second));
 
     // The invited account signs in with its first passkey.
@@ -222,7 +221,7 @@ fn two_concurrent_activations_of_one_invitation_commit_once() {
         Passkey::new(Algorithm::Es256, -7, 2),
     ];
     let tickets = passkeys.each_ref().map(|passkey| {
-        let challenge = invited.options(&value, &carol(), at(20)).expect("the options");
+        let challenge = invited.options(&value, at(20)).expect("the options");
         let (proposal, plan) = invited.propose(&Invited::response(passkey, challenge));
         invited.site.node.driver.submit(proposal, plan).expect("a submission")
     });
@@ -239,19 +238,25 @@ fn two_concurrent_activations_of_one_invitation_commit_once() {
     assert!(!invited.holds(&passkeys[1]));
 }
 
+/// An activation claims the name of its invitation, so a recovery finds the account by that name in any case. A second
+/// invitation of the name refuses at its options.
 #[test]
-fn an_invitation_for_one_recipient_refuses_another() {
+fn an_activation_claims_the_name_of_its_invitation() {
     let mut invited = Invited::new();
     let value = invited.invite();
-    let dave = Id::new("acme", "dave").expect("an identifier");
-    assert_eq!(invited.options(&value, &dave, at(20)).err(), Some(Error::Recipient));
-    // A response to the options of carol refuses for dave too.
-    let challenge = invited.options(&value, &carol(), at(20)).expect("the options");
+    let second = invited.invite_of(
+        &Id::new("acme", "dave").expect("an identifier"),
+        [8; 32],
+        "Carol@App.example",
+    );
+    let challenge = invited.options(&value, at(20)).expect("the options");
     let json = Invited::response(&Passkey::new(Algorithm::Ed25519, -8, 1), challenge);
-    assert_eq!(invited.activate(&json, &dave, at(21)).err(), Some(Error::Recipient));
-    // The control: carol activates it.
     let (proposal, plan) = invited.propose(&json);
     assert!(matches!(invited.site.node.commit(proposal, plan), Outcome::Accepted(_)));
+    let name = Name::new("CAROL@app.example").expect("a name");
+    let found = ready(invited.site.rp.find(&mut invited.site.node.memory, &name)).expect("a read");
+    assert_eq!(found.as_ref().map(account::Account::account), Some(&carol()));
+    assert_eq!(invited.options(&second, at(22)).err(), Some(Error::Taken));
 }
 
 /// The activation needs the current authority of the issuer: a policy that no longer permits the issuer refuses it,
@@ -260,7 +265,7 @@ fn an_invitation_for_one_recipient_refuses_another() {
 fn an_activation_needs_the_current_authority_of_the_issuer() {
     let mut invited = Invited::new();
     let value = invited.invite();
-    let challenge = invited.options(&value, &carol(), at(20)).expect("the options");
+    let challenge = invited.options(&value, at(20)).expect("the options");
     let json = Invited::response(&Passkey::new(Algorithm::Ed25519, -8, 1), challenge);
     let (proposal, plan) = invited.propose(&json);
     let first = invited.policy.version.clone();
@@ -272,7 +277,7 @@ fn an_activation_needs_the_current_authority_of_the_issuer() {
         version: second,
         issuer: Principal::Human(alice()),
     };
-    assert_eq!(invited.activate(&json, &carol(), at(22)).err(), Some(Error::Issuer));
+    assert_eq!(invited.activate(&json, at(22)).err(), Some(Error::Issuer));
     // The control: the policy permits the administrator again.
     invited.policy.issuer = Principal::Human(admin());
     let (proposal, plan) = invited.propose(&json);
@@ -284,7 +289,7 @@ fn an_activation_in_doubt_completes_once_at_restore() {
     let mut invited = Invited::new();
     let value = invited.invite();
     let snapshot = invited.site.node.memory.snapshot();
-    let challenge = invited.options(&value, &carol(), at(20)).expect("the options");
+    let challenge = invited.options(&value, at(20)).expect("the options");
     let passkey = Passkey::new(Algorithm::MlDsa65, -49, 1);
     let json = Invited::response(&passkey, challenge);
     let (proposal, plan) = invited.propose(&json);
@@ -298,7 +303,7 @@ fn an_activation_in_doubt_completes_once_at_restore() {
 
     // The restored store holds the passkey of carol, and the invitation is consumed.
     assert!(invited.holds(&passkey));
-    assert_eq!(invited.options(&value, &carol(), at(22)).err(), Some(Error::Invitation));
+    assert_eq!(invited.options(&value, at(22)).err(), Some(Error::Invitation));
     let ticket = invited.site.node.driver.lookup(operation).expect("a lookup");
     invited.site.node.run();
     assert!(matches!(

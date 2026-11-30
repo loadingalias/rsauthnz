@@ -80,15 +80,15 @@ and the handler checks it with `site.json_change` or `site.check_change` before 
 | --- | --- | --- |
 | Sign up | `/sign-up/options`, `/sign-up/finish` | `rp.start` with `Decision::SignUp`, `rp.finish`, `registration.propose` ([Register](passkeys.md#register)) |
 | Sign in | `/sign-in/options`, `/sign-in/finish` | `rp.sign_in_options`, `rp.sign_in_read`, `records.verify`, `sign_in.open`, `opening.release`, and the session cookie ([Sign in](passkeys.md#sign-in)) |
-| The account page | `GET /account` | `sessions.check`, `rp.passkeys`, and `sessions.list`. The response gives the data of `signalRenamed` and `signalAccepted`: `rpId`, `userId`, `name`, `displayName`, and the `id` of each passkey |
-| Rename the account | `/account/rename` | A change of the directory of the example, with `name` and `displayName` ([Rename an account](accounts.md#rename-an-account)). A new name needs a `Fresh`, and a new display name needs only the session. A name of another account refuses |
+| The account page | `GET /account` | `sessions.check`, `rp.account`, `rp.passkeys`, and `sessions.list`. The response gives the data of `signalRenamed` and `signalAccepted`: `rpId`, `userId`, `name`, `displayName`, and the `id` of each passkey |
+| Rename the account | `/account/rename` | `rp.rename_account` for a new `name`, with a `Fresh`, and `rp.set_display_name` for a new `displayName` alone, with the session ([Rename an account](accounts.md#rename-an-account)). A name of another account refuses with `Error::Taken` |
 | Rename a passkey | `/passkeys/rename` | `rp.rename`. It needs no fresh user verification |
 | Add a passkey | `/passkeys/add/options`, `/passkeys/add/finish` | `rp.start` and `registration.propose` with `Decision::Add` ([Add a passkey](accounts.md#add-a-passkey)) |
 | Remove a passkey | `/passkeys/remove` | `rp.remove` with a `Fresh`. Its commit writes the removal mark of the passkey ([Remove a passkey](accounts.md#remove-a-passkey)) |
 | Renew this session | `/sessions/renew` | `sessions.renew` rotates the identifier. The browser receives its replacement cookie after the commit and stays signed in to the same account. |
 | End a session | `/sessions/revoke` | `sessions.revoke` with `Revoker::Own` for the session of the request, and `Revoker::Fresh` for another one |
-| Invite | `/invitations` | `rp.invite` under the policy of the example: each account that signed in with user verification may invite ([Issue an invitation](accounts.md#issue-an-invitation)) |
-| Activate an invitation | `/invitation/options`, `/invitation/finish/{name}` | `rp.activation_options`, `rp.activate`, and `activation.propose`. The path names the account, so a name has only lowercase ASCII letters, digits, `.`, `-`, `_`, and `@` |
+| Invite | `/invitations` | `rp.find` to refuse a name that an account holds, then `rp.invite` under the policy of the example: each account that signed in with user verification may invite ([Issue an invitation](accounts.md#issue-an-invitation)) |
+| Activate an invitation | `/invitation/options`, `/invitation/finish` | `rp.activation_options`, `rp.activate`, and `activation.propose`. The invitation names the account and its name, so the page sends only the invitation value |
 | Make a recovery code | `/recovery-code` | `rp.recovery_code` with a `Fresh`. Only the accepted commit gives the code, and the page shows it once |
 | Recover | `/recover/options`, `/recover/finish` | `rp.recovery_options`, `rp.recover` with `Passkeys::End`, and one `attempt.propose` ([Recover](recovery.md#recover)) |
 | Review or approve a CLI | `/cli/request`, `/cli/approve` | Each commits a check of the user code. `authority.request` shows the device after its commit. `authority.approve` checks fresh verification and commits the approval. For a loopback request, the answer is `{"redirect":"<address>"}`, and the page goes there. |
@@ -109,7 +109,7 @@ sign-in with another passkey.
 
 ## Limits
 
-One application thread owns the state: the store, the commit driver, and the directory of accounts. A request that
+One application thread owns the state: the store and the commit driver. The directory of accounts is in the store. A request that
 needs the state waits for that thread in one queue. The pages, the browser module, and the sign-in options need no
 state, so the request path serves them. A request over a limit gets its refusal before the application does work
 for it.
@@ -120,9 +120,12 @@ for it.
 | Requests that wait for the application (`PENDING_MAX`) | 64 | `503` on the request path |
 | Places of one credential among the waiting sign-ins (`SHARE_MAX`) | 8 | `503` on the request path |
 | Commits (`COMMIT_INTERVAL`, `COMMIT_BURST`) | 20 each second, after a burst of 100 | `503` before the store does work for the commit |
-| Accounts, with each invited account (`ACCOUNTS_MAX`) | 1,024 | `503` for a sign-up or an invitation |
-| Sign-ups that wait for their finish | 128 | `409` with `{"recovery":"restart"}` |
+| Sign-ups that wait for their finish | Pending registrations in the store, each for `REGISTRATION_LIFETIME` (300 seconds). The commit budget gives at most 6,100: a burst of 100, then 20 starts each second | `503` at the commit budget |
 | Expiry (`EXPIRY_INTERVAL`, `EXPIRY_BATCH`) | One pass each second, at most 256 ended records of each kind | The next pass continues |
+
+The directory of accounts is in the store, so the number of accounts is a limit of the store, not of the example. The
+commit budget bounds the rate of sign-ups: one sign-up is two commits, so at most 10 each second. The memory binding
+keeps each account until a restart.
 | Audit and outcome records (`RETENTION`) | 1 hour | The expiry pass removes them |
 
 An overload answer is `503` with `Retry-After: 1` and the body `{"recovery":"restart"}`. Nothing committed, so the

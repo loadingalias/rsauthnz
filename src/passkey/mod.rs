@@ -48,6 +48,7 @@
 //! use core::task::{Context, Poll, Waker};
 //! use core::time::Duration;
 //!
+//! use rsauthnz::account::Name;
 //! use rsauthnz::id::{Human, Id};
 //! use rsauthnz::limits::Limits;
 //! use rsauthnz::passkey::{Decision, Error, RelyingParty, Response, User, UserHandle};
@@ -115,7 +116,7 @@
 //! let user = User {
 //!     account: &account,
 //!     handle: UserHandle::random(&mut random),
-//!     name: "alice@app.example",
+//!     name: &Name::new("alice@app.example")?,
 //!     display_name: "Alice",
 //! };
 //! let decision = can_register(&account)?;
@@ -153,7 +154,7 @@ use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use crate::account::{Fresh, generation::Epoch};
+use crate::account::{Fresh, Name, generation::Epoch};
 use crate::authz;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
@@ -261,7 +262,7 @@ const ATTESTED: u8 = 0x40;
 const EXTENSIONS: u8 = 0x80;
 
 /// The record forms.
-const PENDING_FORM: &str = "rsauthnz.passkey.registration.2";
+const PENDING_FORM: &str = "rsauthnz.passkey.registration.3";
 const SIGN_IN_FORM: &str = "rsauthnz.passkey.sign-in.1";
 pub(crate) const CREDENTIAL_FORM: &str = "rsauthnz.passkey.credential.2";
 
@@ -370,7 +371,8 @@ impl RelyingParty {
     }
 
     /// Proposes the start of the registration of a passkey for the account of `user`, with its user handle. The options
-    /// hold the name and the display name of `user`, and no record does. The proposal writes the pending record, and
+    /// hold the name and the display name of `user`. The pending record of a sign-up holds them too, so that its finish
+    /// claims the name, also on another server. The proposal writes the pending record, and
     /// its commit releases the options as the artifact of the receipt. Submit it with the plan. Its operation identity
     /// is new: after a lost response, start again, because the receipt of a lookup has no artifact.
     ///
@@ -388,10 +390,10 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`Error::Name`] if a name of `user` is empty or longer than [`NAME_BYTES_MAX`]. [`Error::Full`] if the account
-    /// has [`CREDENTIALS_MAX`] passkeys, and [`Error::Record`] if one of them has no valid form. [`Error::Fresh`] for a
-    /// [`Decision::SignUp`] of an account with a passkey, or a [`Decision::Add`] whose verification is of another
-    /// account. [`Error::Time`] if the end of the record overflows. [`Error::Driver`] if the driver does not serve, and
+    /// [`Error::Name`] if the display name of `user` is empty or longer than [`NAME_BYTES_MAX`]. [`Error::Full`] if the
+    /// account has [`CREDENTIALS_MAX`] passkeys, and [`Error::Record`] if one of them has no valid form. [`Error::Fresh`]
+    /// for a [`Decision::SignUp`] of an account with a passkey, or a [`Decision::Add`] whose verification is of another
+    /// account. [`Error::Taken`] for a [`Decision::SignUp`] whose name another account holds: the finish claims it. [`Error::Time`] if the end of the record overflows. [`Error::Driver`] if the driver does not serve, and
     /// [`Error::Transition`] for the proposal, also for a `decision` that reads more records than the limits permit.
     /// [`Error::Dit`] if this build on this CPU cannot encode the challenge with data-independent timing.
     /// [`Failure::Store`] if the read fails.
@@ -405,8 +407,8 @@ impl RelyingParty {
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         let (account, handle) = (user.account, &user.handle);
-        name_valid(user.name)?;
         name_valid(user.display_name)?;
+        let sign_up = matches!(decision, Decision::SignUp(_));
         let epoch = self.epoch(store, handle).await?;
         let records = store
             .range(&epoch.passkey_prefix(), None, CREDENTIALS)
@@ -430,12 +432,22 @@ impl RelyingParty {
         proposal.read(Dependency::Absent(key.clone())).map_err(Error::from)?;
         proposal.read(epoch.dependency()).map_err(Error::from)?;
         decision.apply(&mut proposal, account, &epoch, !records.is_empty())?;
+        if sign_up {
+            self.free(store, user.name).await?;
+        }
         let version = self.version(driver.allocate().map_err(Error::from)?);
+        // A sign-up keeps the names until its finish claims the name, which can run on another server.
+        let names = if sign_up {
+            Value::Array(vec![Value::Text(user.name.as_str()), Value::Text(user.display_name)])
+        } else {
+            Value::Null
+        };
         let form = Value::Array(vec![
             Value::Text(PENDING_FORM),
             account.to_cbor(),
             Value::Bytes(&handle.0),
             epoch.form(),
+            names,
         ]);
         proposal
             .change(Change::Write {
@@ -461,7 +473,7 @@ impl RelyingParty {
     pub(crate) fn options(&self, user: &User<'_>, challenge: &[u8], excluded: &[Credential]) -> Result<Vec<u8>, Error> {
         // Each name can grow six times by its escapes, and base64url makes each ID and the challenge less than twice as
         // long. Each passkey has less than 128 more bytes, and the rest is less than 1 KiB.
-        let names = self.id.len() + self.name.len() + user.name.len() + user.display_name.len();
+        let names = self.id.len() + self.name.len() + user.name.as_str().len() + user.display_name.len();
         let ids: usize = excluded.iter().map(|credential| 2 * credential.id.len() + 128).sum();
         let mut out = vec![0; 1024 + 6 * names + ids + 2 * challenge.len()];
         let len = rscodec::with_dit(|dit| {
@@ -473,7 +485,7 @@ impl RelyingParty {
                     })?;
                     options.member("user").object(|entity| {
                         entity.member("id").base64url(&user.handle.0)?;
-                        entity.member("name").str(user.name)?;
+                        entity.member("name").str(user.name.as_str())?;
                         entity.member("displayName").str(user.display_name)
                     })?;
                     options.member("challenge").base64url_secret(dit, challenge)?;
@@ -634,9 +646,10 @@ impl RelyingParty {
     /// # Errors
     ///
     /// The errors of [`Self::verify`]. [`Error::Challenge`] if the store has no pending record of the ceremony under
-    /// this relying party, or the record ended at `now`. [`Error::Record`] if the record has no valid form,
-    /// [`Error::Time`] if `now` has no bound, [`Error::Driver`] if the driver does not serve, and
-    /// [`Error::Transition`] for the proposal. [`Failure::Store`] if a read fails.
+    /// this relying party, or the record ended at `now`. [`Error::Taken`] if another account claimed the name of a
+    /// sign-up first. [`Error::Record`] if the record has no valid form, [`Error::Time`] if `now` has no bound,
+    /// [`Error::Driver`] if the driver does not serve, and [`Error::Transition`] for the proposal. [`Failure::Store`]
+    /// if a read fails.
     pub async fn finish<S: Store>(
         &self,
         store: &mut S,
@@ -648,7 +661,11 @@ impl RelyingParty {
         let pending = read(store, &ceremony).await?.ok_or(Error::Challenge)?;
         let end = pending.end.ok_or(Error::Record)?;
         (now.latest().map_err(Error::Time)? < end).ok_or(Error::Challenge)?;
-        let (account, handle, epoch) = pending_form(&pending.data, self.limits)?;
+        let (account, handle, epoch, names) = pending_form(&pending.data, self.limits)?;
+        if let Some((name, _)) = &names {
+            // An early answer for a name that another sign-up claimed first. The commit reads its absence too.
+            self.free(store, name).await?;
+        }
         let credential = self.verify(response, &response.client_data.challenge)?;
         (self.epoch(store, &handle).await? == epoch).ok_or(Error::Challenge)?;
         let enrollments = epoch.enrollments(store).await?;
@@ -686,6 +703,15 @@ impl RelyingParty {
             anchors: vec![(key, Role::SignIn(account.clone()))],
             ..Plan::default()
         };
+        if let Some((name, display_name)) = &names {
+            let user = User {
+                account: &account,
+                handle,
+                name,
+                display_name,
+            };
+            self.claim(&user, &version, &mut proposal, &mut plan)?;
+        }
         enrollments
             .write(&account, version, Box::default(), &mut proposal, &mut plan)
             .map_err(Error::from)?;
@@ -693,6 +719,7 @@ impl RelyingParty {
             account,
             credential,
             existing,
+            sign_up: names.is_some(),
             epoch,
             proposal,
             plan,
@@ -975,7 +1002,7 @@ impl RelyingParty {
     }
 
     /// The key of the pending record of the registration challenge `challenge`: [`Kind::Registration`] with the
-    /// SHA-256 digest of the CBOR form `["rsauthnz.passkey.registration.2", authority, relying party ID, challenge]`.
+    /// SHA-256 digest of the CBOR form `["rsauthnz.passkey.registration.3", authority, relying party ID, challenge]`.
     fn pending_key(&self, challenge: &[u8]) -> transition::Key {
         Kind::Registration
             .key(&self.digest(PENDING_FORM, challenge))
@@ -1001,8 +1028,8 @@ pub struct User<'a> {
     pub account: &'a Id<Human>,
     /// The user handle of the account.
     pub handle: UserHandle,
-    /// The name, such as an email address or a username.
-    pub name: &'a str,
+    /// The name, such as an email address or a username, which finds the account.
+    pub name: &'a Name,
     /// The display name, such as a full name.
     pub display_name: &'a str,
 }
@@ -1412,6 +1439,8 @@ pub struct Registration {
     credential: Credential,
     /// Whether the account had a passkey at the finish.
     existing: bool,
+    /// Whether the start was a sign-up, whose commit claims the name of the account.
+    sign_up: bool,
     epoch: Epoch,
     proposal: Proposal,
     plan: Plan,
@@ -1449,6 +1478,7 @@ impl Registration {
     /// verification is of another account. [`Error::Transition`] if `decision` reads a record of the registration with
     /// another result, or reads more records than the limits permit.
     pub fn propose(mut self, decision: Decision<'_>) -> Result<(Proposal, Plan), Error> {
+        (self.sign_up == matches!(decision, Decision::SignUp(_))).ok_or(Error::Fresh)?;
         decision.apply(&mut self.proposal, &self.account, &self.epoch, self.existing)?;
         Ok((self.proposal, self.plan))
     }
@@ -1806,17 +1836,38 @@ pub(crate) async fn read<S: Store>(store: &mut S, key: &transition::Key) -> Resu
 }
 
 /// The account and the user handle of the pending record form `data`.
-fn pending_form(data: &[u8], limits: Limits) -> Result<(Id<Human>, UserHandle, Epoch), Error> {
+/// The account, the user handle, the account revision, and for a sign-up the name and the display name of a pending
+/// record.
+type Pending = (Id<Human>, UserHandle, Epoch, Option<(Name, String)>);
+
+fn pending_form(data: &[u8], limits: Limits) -> Result<Pending, Error> {
     let form = cbor::decode(data, limits).map_err(|_| Error::Record)?;
     let Value::Array(items) = &form else {
         return Err(Error::Record);
     };
-    let [Value::Text(PENDING_FORM), account, Value::Bytes(handle), epoch] = items.as_slice() else {
+    let [Value::Text(PENDING_FORM), account, Value::Bytes(handle), epoch, names] = items.as_slice() else {
         return Err(Error::Record);
     };
     let account = Id::from_cbor(account).map_err(|_| Error::Record)?;
     let handle = <[u8; 32]>::try_from(*handle).map_err(|_| Error::Record)?;
-    Ok((account, UserHandle(handle), Epoch::parse(epoch).ok_or(Error::Record)?))
+    let names = match names {
+        Value::Null => None,
+        Value::Array(names) => {
+            let [Value::Text(name), Value::Text(display_name)] = names.as_slice() else {
+                return Err(Error::Record);
+            };
+            let name = Name::new(name).map_err(|_| Error::Record)?;
+            name_valid(display_name).map_err(|_| Error::Record)?;
+            Some((name, (*display_name).into()))
+        }
+        _ => return Err(Error::Record),
+    };
+    Ok((
+        account,
+        UserHandle(handle),
+        Epoch::parse(epoch).ok_or(Error::Record)?,
+        names,
+    ))
 }
 
 /// The reads of `decision`, the decision of the application, in `proposal`.
@@ -1924,8 +1975,14 @@ pub enum Error {
     /// The relying party ID or the origin of [`RelyingParty::new`] is not valid, or the authenticator data has the
     /// hash of another relying party ID.
     RelyingParty,
-    /// A name is empty or longer than [`NAME_BYTES_MAX`].
+    /// A name is empty or longer than its limit, [`NAME_BYTES_MAX`] or
+    /// [`ACCOUNT_NAME_BYTES_MAX`](crate::account::ACCOUNT_NAME_BYTES_MAX), or an account name has a byte outside its form
+    /// ([`Name`]).
     Name,
+    /// Another account holds the account name. Choose another one.
+    Taken,
+    /// The account has no account record in the directory ([`crate::account::Account`]).
+    Account,
     /// The response is not in the forms of WebAuthn Level 3.
     Malformed,
     /// The challenge is not the challenge of the ceremony, or the pending record ended.
@@ -1970,8 +2027,6 @@ pub enum Error {
     Fresh,
     /// No open invitation has the value or the challenge: the invitation ended, or an activation consumed it.
     Invitation,
-    /// The invitation names another recipient.
-    Recipient,
     /// The recipient of the invitation has a passkey, so the invitation activates nothing.
     Activated,
     /// The current policy does not permit the action of the issuer of the invitation.
@@ -2012,7 +2067,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RelyingParty => f.write_str("the relying party ID or the origin is not valid"),
-            Self::Name => f.write_str("a name is empty or too long"),
+            Self::Name => f.write_str("a name is empty, too long, or not in its form"),
+            Self::Taken => f.write_str("another account holds the name"),
+            Self::Account => f.write_str("the account has no account record"),
             Self::Malformed => f.write_str("the response is not in the forms of WebAuthn Level 3"),
             Self::Challenge => f.write_str("the challenge is not the challenge of a pending ceremony"),
             Self::Origin => f.write_str("the origin of the response is not an origin of the site"),
@@ -2034,7 +2091,6 @@ impl fmt::Display for Error {
             Self::Session(error) => write!(f, "the session refuses: {error}"),
             Self::Fresh => f.write_str("the change needs a fresh user verification of the account"),
             Self::Invitation => f.write_str("no open invitation has the value"),
-            Self::Recipient => f.write_str("the invitation names another recipient"),
             Self::Activated => f.write_str("the recipient of the invitation has a passkey"),
             Self::Issuer => f.write_str("the policy does not permit the action of the issuer of the invitation"),
             Self::Lifetime => f.write_str("the lifetime of the invitation is not valid"),

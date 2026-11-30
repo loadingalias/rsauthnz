@@ -41,7 +41,7 @@ window.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : input, location.href);
   if (url.origin !== location.origin) return response;
   const offer = offers.get(url.pathname);
-  const event = url.pathname.startsWith("/invitation/finish/") ? "activate" : results.get(url.pathname);
+  const event = url.pathname === "/invitation/finish" ? "activate" : results.get(url.pathname);
   try {
     if (offer && !response.ok) {
       const problem = await response.clone().json();

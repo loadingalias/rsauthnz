@@ -4,7 +4,7 @@
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use rsauthnz::account::{FRESH_MAX, Fresh};
+use rsauthnz::account::{FRESH_MAX, Fresh, Name};
 use rsauthnz::cbor::Value;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::evidence::Method;
@@ -81,10 +81,11 @@ impl Site {
         seconds: u64,
     ) -> Result<Vec<u8>, Error> {
         let code = Code::parse(text)?;
+        let name = Name::new("alice@app.example").expect("a name");
         let user = User {
             account,
             handle: UserHandle::from_bytes(HANDLE),
-            name: "alice@app.example",
+            name: &name,
             display_name: "Alice",
         };
         let options = self
@@ -628,10 +629,11 @@ fn the_store_the_journal_and_debug_hold_no_recovery_code() {
 fn each_check_of_a_code_costs_one_keyed_read_when_the_store_grows_100_times() {
     let Lost { mut site, text, .. } = Lost::new();
     let alice = alice();
+    let name = Name::new("alice@app.example").expect("a name");
     let user = User {
         account: &alice,
         handle: UserHandle::from_bytes(HANDLE),
-        name: "alice@app.example",
+        name: &name,
         display_name: "Alice",
     };
     let wrong = Code::parse(&[b'0'; 32]).expect("a code");

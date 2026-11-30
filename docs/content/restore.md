@@ -40,8 +40,10 @@ a session renewal or a grant change. A rotation, a recovery, and a revocation of
 [workload](workload.md#after-a-restore) are such writes too. A fact only removes authority, so a replay of the
 entries in any order, or more than once, gives the same state.
 
-An anchor has a `journal::Role`: a sign-in method, a CLI credential, or a recovery value of an account
-(`Id<Human>`), or an administrator binding of the authority (`Id<Authority>`).
+An anchor has a `journal::Role`: a sign-in method, a CLI credential, a recovery value, the account state, or the
+account record of an account (`Id<Human>`), an administrator binding of the authority (`Id<Authority>`), or the name
+record of a name of the directory, at the digest of its key ([Manage accounts](accounts.md#the-model)). The owner of
+the role is the owner of its turn. A name is no owner of the last-anchor check.
 
 ## Stored form and chain
 

@@ -23,9 +23,10 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
 - The **user handle** (`UserHandle`) is 32 random bytes with no personal data. Each passkey of an account has the
   same handle, so an authenticator keeps one passkey for each account. Draw it once for a new account
   (`UserHandle::random`), and keep it with the account.
-- The **pending registration** is a record of the kind `Kind::Registration`. It holds the account and the user
-  handle and the account revision at the start. Its key is the SHA-256 digest of the CBOR form `["rsauthnz.passkey.registration.2", authority, relying
-  party ID, challenge]`, with a challenge of 32 random bytes. It ends after `REGISTRATION_LIFETIME` (300 seconds). The
+- The **pending registration** is a record of the kind `Kind::Registration`. It holds the account, the user handle,
+  and the account revision at the start, and for a sign-up the name and the display name, which the finish claims.
+  Its key is the SHA-256 digest of the CBOR form `["rsauthnz.passkey.registration.3", authority, relying party ID,
+  challenge]`, with a challenge of 32 random bytes. It ends after `REGISTRATION_LIFETIME` (300 seconds). The
   record never holds the challenge. The response is not signed, so the challenge is the only proof that the response
   comes from the ceremony of the account. Thus the options encode the challenge with the base64url kernels of rscodec
   that have data-independent timing. The check reads the response and `clientDataJSON` with the JSON classifiers of
@@ -56,10 +57,11 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
 2. The application decides that the account can register, for example a new account of an open sign-up, or a
    signed-in account that adds a passkey. Call
    `rp.start(&mut store, &user, decision, now, &mut random, &mut driver).await`. `user` names the account, its user
-   handle, and the name and the display name that the authenticator shows. The options hold the names, and no record
-   does ([Rename an account](accounts.md#rename-an-account)). `decision` is a `passkey::Decision`.
+   handle, its account `Name`, and the display name that the authenticator shows. For a new account, draw the account
+   identifier and the user handle at random, so two servers never draw one. For an existing account, take the `User`
+   of its `Account` ([Find an account](accounts.md#find-an-account)). `decision` is a `passkey::Decision`.
    `Decision::SignUp(&reads)` is the first passkey of an account, and it refuses with `Error::Fresh` for an account
-   that has a passkey. `Decision::Add(&fresh, &reads)` adds a passkey with a fresh user verification of the account
+   that has a passkey, and with `Error::Taken` for a name that another account holds. `Decision::Add(&fresh, &reads)` adds a passkey with a fresh user verification of the account
    ([Add a passkey](accounts.md#add-a-passkey)). `reads` is a slice of
    `transition::Dependency`: each record and policy that the decision read, such as the state of the sign-up and the
    policy version. The proposal reads each one. The start reads each passkey of the account and lists it in
@@ -80,9 +82,12 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
    decision of the start: a session or a permission can end during the ceremony. Call
    `registration.propose(decision)` with `Decision::SignUp` or `Decision::Add` as in step 2, and submit the proposal
    with its plan. The commit reads each read of the
-   decision, consumes the pending record, and writes the credential record. Thus a decision that changed after its
-   read makes the commit conflict, and no credential is written. The plan names the passkey as a sign-in method of the
-   account, so a restore completes a registration that a crash left in doubt.
+   decision, consumes the pending record, and writes the credential record. The commit of a sign-up also claims the
+   name of the account ([Manage accounts](accounts.md#the-model)). The finish refuses with `Error::Taken` when another
+   account claimed the name first, and the commit conflicts when another account claims it between the finish and the
+   commit. Thus a decision that changed after its read makes the
+   commit conflict, and no credential is written. The plan names the passkey as a sign-in method of the account and
+   the name records as anchors, so a restore completes a registration that a crash left in doubt.
 8. Return the response of the outcome. The operation identity is the key of the pending record, and the request
    binds the credential record: the public key, the algorithm, the counter, and the flags. Thus the same response
    again gets the receipt of the commit. Another response of the ceremony refuses: with `transition::Error::Reuse`
@@ -170,6 +175,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
+use rsauthnz::account::Name;
 use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{Decision, Error, RelyingParty, Response, User, UserHandle};
@@ -237,7 +243,7 @@ let account = Id::new("acme", "alice")?;
 let user = User {
     account: &account,
     handle: UserHandle::random(&mut random),
-    name: "alice@app.example",
+    name: &Name::new("alice@app.example")?,
     display_name: "Alice",
 };
 let decision = can_register(&account)?;
@@ -332,7 +338,9 @@ gives its recovery, and `?` in a handler gives the `rsauthnz_http::Problem` of i
 | `Credential` | The assertion has no user handle of 32 bytes, or the store has no record of its credential under this relying party and that handle, and no removal mark | `Refuse`. A registration finish that comes late can still commit the passkey, so the provider keeps it |
 | `Removed` | The store has no record of the credential, and has its removal mark: a removal ended the passkey, and no registration writes it again | `Forget`: tell the provider to forget the passkey, and sign in with another one |
 | `Signature` | The signature of an assertion does not verify with the stored key | `Refuse` |
-| `Name` | A name is empty or has more than 256 bytes | `Refuse` |
+| `Name` | A display name is empty or has more than 256 bytes, or an account name is outside its form | `Refuse` |
+| `Taken` | Another account holds the account name | `Refuse`: choose another name |
+| `Account` | The account has no account record in the directory | `Refuse` |
 | `Record` | A record has no valid form | `Refuse` |
 | `Time` | The reading has no bound, or a time overflows | `Refuse`: give a reading with a known bound |
 | `Driver` | The commit driver does not serve | `Refuse` |
@@ -340,7 +348,6 @@ gives its recovery, and `?` in a handler gives the `rsauthnz_http::Problem` of i
 | `Session(error)` | The session of a sign-in refuses ([Keep a browser session](sessions.md#errors)) | `error.recovery()` |
 | `Fresh` | A `Decision::SignUp` of an account that has a passkey, or a fresh user verification of another account | `Verify`: verify the user again ([Manage accounts](accounts.md#fresh-user-verification)) |
 | `Invitation` | No open invitation has the value or the challenge: it ended, or an activation consumed it | `Refuse` |
-| `Recipient` | The invitation names another recipient | `Refuse` |
 | `Activated` | The recipient of the invitation has a passkey | `Refuse` |
 | `Issuer` | The current policy does not permit the action of the issuer of the invitation | `Refuse` |
 | `Lifetime` | The lifetime of an invitation is zero or longer than `INVITATION_LIFETIME_MAX` (7 days) | `Refuse` |

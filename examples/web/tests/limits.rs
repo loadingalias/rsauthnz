@@ -182,24 +182,6 @@ async fn a_commit_over_the_budget_gets_503_and_the_same_request_commits_after_th
     assert_eq!(sign_up(&site, "later").await, StatusCode::SERVICE_UNAVAILABLE);
 }
 
-/// Contract: the directory holds at most 1,024 accounts. The next sign-up gets `503`.
-#[tokio::test]
-async fn the_sign_up_after_the_last_account_gets_503() {
-    let site = Site::at(ORIGIN, START);
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    for account in 0..1_024 {
-        // One sign-up is two commits, and one second gives 20 commits.
-        if account % 10 == 0 {
-            site.advance(1);
-        }
-        let body = format!(r#"{{"name":"user-{account}"}}"#);
-        site.register(&mut Browser::default(), SIGN_UP, body.as_bytes(), &passkey)
-            .await;
-    }
-    site.advance(1);
-    assert_eq!(sign_up(&site, "late").await, StatusCode::SERVICE_UNAVAILABLE);
-}
-
 /// The audit records of `memory`.
 async fn audits(memory: &Memory) -> usize {
     let prefix = Kind::Audit.key(&[]).expect("a prefix");

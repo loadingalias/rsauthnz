@@ -172,6 +172,15 @@ pub enum Kind {
     /// An authorization code of the bearer bridge ([`crate::bridge`]), and after its exchange the mark of its use until
     /// its end. Its consumption pays for no anchor.
     BridgeCode = 31,
+    /// The name record of an account in the directory ([`crate::account::Name`]): the account and the user handle
+    /// that its name finds. Its key holds a digest of the relying party and the name, so it can name a record again,
+    /// for another account after a rename. It is an anchor of the account, and a rename consumes it: its consumption
+    /// pays for the new name.
+    Name = 32,
+    /// The account record of an account in the directory ([`crate::account::Account`]): its user handle, its name, and
+    /// its display name. It is an
+    /// anchor of the account, and its absence shows that the account has no name.
+    Account = 33,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -186,7 +195,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 33] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -218,6 +227,8 @@ impl Kind {
         Self::Turn,
         Self::Ended,
         Self::BridgeCode,
+        Self::Name,
+        Self::Account,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -229,7 +240,8 @@ impl Kind {
             | Self::CliEnrollment
             | Self::Invitation
             | Self::Recovery
-            | Self::Bootstrap => Some(Pays::Anchor),
+            | Self::Bootstrap
+            | Self::Name => Some(Pays::Anchor),
             Self::SignIn | Self::Approval | Self::AgentEnrollment | Self::BridgeCode => Some(Pays::Nothing),
             Self::Credential
             | Self::ProviderLink
@@ -251,7 +263,8 @@ impl Kind {
             | Self::AccountState
             | Self::Signature
             | Self::Turn
-            | Self::Ended => None,
+            | Self::Ended
+            | Self::Account => None,
         }
     }
 
@@ -261,7 +274,7 @@ impl Kind {
     /// The keys of the other kinds hold fresh random bytes or a fresh counter value.
     #[must_use]
     pub const fn repeats(&self) -> bool {
-        matches!(self, Self::Grant | Self::Agent)
+        matches!(self, Self::Grant | Self::Agent | Self::Name | Self::Account)
     }
 
     /// Whether the end of a record of this kind writes the dead-version record of its key ([`Kind::Ended`]): a kind
@@ -293,6 +306,8 @@ impl Kind {
                 | Self::AccountState
                 | Self::Turn
                 | Self::Ended
+                | Self::Name
+                | Self::Account
         )
     }
 
@@ -337,7 +352,9 @@ impl Kind {
             | Self::AgentEnrollment
             | Self::Signature
             | Self::Ended
-            | Self::BridgeCode => None,
+            | Self::BridgeCode
+            | Self::Name
+            | Self::Account => None,
         }
     }
 

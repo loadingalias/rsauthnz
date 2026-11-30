@@ -35,9 +35,9 @@ pub(super) struct Submitted {
     /// The end entry can be in the journal.
     ending: bool,
     /// Each new record, with its version, of a key that can name a record again: a kind that repeats, or an anchor.
-    /// Its check compares the dead-version record of the key.
+    /// Its check reads that the record is absent, and compares the dead-version record of the key.
     created: Vec<(Key, AuthorityVersion)>,
-    /// The reads of the dead-version records of `created`.
+    /// The reads of the records of `created` and of their dead-version records.
     dead: Gathering,
     /// The earliest time of the audit reading, which the patience of a held turn of a peer compares.
     time: Duration,
@@ -63,9 +63,9 @@ enum CommitPhase {
     Help(Box<Helping>),
     /// The journal entries of the peers, before the check.
     Refresh(Refreshing),
-    /// The dead-version records of the new records that `created` names.
+    /// The new records that `created` names, and their dead-version records.
     Dead,
-    /// The last-anchor check and the check of the repeated keys.
+    /// The absence of the new records, the last-anchor check, and the check of the repeated keys.
     Check,
     /// The end entry, then a sync.
     Entries(Writing),
@@ -171,7 +171,8 @@ impl Submitted {
                 proposal.mark(key, version);
             }
         }
-        let dead = Gathering::new(created.iter().map(|(key, _)| ended_key(key)));
+        // Each new record and its dead-version record, which the check reads under the held turns.
+        let dead = Gathering::new(created.iter().flat_map(|(key, _)| [key.clone(), ended_key(key)]));
         Ok(Self {
             operation: proposal.operation().clone(),
             proposal: Some(proposal),
@@ -408,6 +409,14 @@ impl Submitted {
         let state = if core.journal { core.history.state()? } else { &empty };
         if !journal::keeps_anchor(&self.entries, &self.held, state)? {
             self.answer = Some(Outcome::Refused(transition::Error::LastAnchor));
+            return self.releasing(core);
+        }
+        // A new record that another commit made first, such as an account name that another account took, makes the
+        // change conflict before its end entry. The held turns keep a new anchor absent until the commit, so a restore
+        // can complete the change when a crash leaves it in doubt. For a record that no turn covers, this is an early
+        // conflict, and the commit still reads its absence.
+        if self.created.iter().any(|(key, _)| self.dead.get(key).is_some()) {
+            self.answer = Some(Outcome::Conflict);
             return self.releasing(core);
         }
         // A new record of a key that can name a record again needs a version above its dead version. The commit compares

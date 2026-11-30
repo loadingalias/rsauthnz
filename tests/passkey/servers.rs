@@ -16,7 +16,7 @@ use super::{HANDLE, Node, ORIGIN, RP_ID, Site, at, ready};
 
 impl Node {
     /// A second server on the store of this node: a driver with its own identity, which joins the open instance.
-    fn peer(&self, seed: u8) -> Self {
+    pub(super) fn peer(&self, seed: u8) -> Self {
         let memory = self.memory.clone();
         let profile = Profile::new(memory.declaration()).expect("a profile");
         let driver =
@@ -43,7 +43,7 @@ impl Node {
     }
 
     /// Submits `proposal`, and runs the driver until the next effect is the commit of the proposal itself.
-    fn hold(&mut self, proposal: Proposal, plan: Plan) -> Ticket {
+    pub(super) fn hold(&mut self, proposal: Proposal, plan: Plan) -> Ticket {
         let operation = proposal.operation().id.clone();
         let ticket = self.driver.submit(proposal, plan).expect("a submission");
         while let Some(effect) = self.driver.effect() {
@@ -57,7 +57,7 @@ impl Node {
     }
 
     /// Runs the driver, and gives the outcome of `ticket`.
-    fn outcome(&mut self, ticket: Ticket) -> Outcome {
+    pub(super) fn outcome(&mut self, ticket: Ticket) -> Outcome {
         self.run();
         match self.driver.take(ticket) {
             Some(Answer::Outcome(outcome)) => outcome,

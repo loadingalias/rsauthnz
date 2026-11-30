@@ -31,7 +31,7 @@
 //! use core::task::{Context, Poll, Waker};
 //! use core::time::Duration;
 //!
-//! use rsauthnz::account::{INVITATION_BYTES, Invitee};
+//! use rsauthnz::account::INVITATION_BYTES;
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::Limits;
 //! use rsauthnz::passkey::{Error, Failure, RelyingParty};
@@ -58,14 +58,15 @@
 //! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 //!
 //! // Bob opens the link of an invitation with a value that the store does not hold.
-//! let bob = Id::new("acme", "bob")?;
-//! let invitee = Invitee { account: &bob, name: "bob@app.example", display_name: "Bob" };
-//! let refused = ready(rp.activation_options(&mut memory, &[1; INVITATION_BYTES], &invitee, now, &mut random));
+//! let refused = ready(rp.activation_options(&mut memory, &[1; INVITATION_BYTES], now, &mut random));
 //! assert!(matches!(refused, Err(Failure::Refused(Error::Invitation))));
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod directory;
 pub(crate) mod generation;
+
+pub use directory::{ACCOUNT_NAME_BYTES_MAX, Account, Name};
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -104,7 +105,7 @@ pub const INVITATION_LIFETIME_MAX: Duration = Duration::from_secs(7 * 24 * 60 * 
 pub const INVITATION_BYTES: usize = 32;
 
 /// The record form of an invitation, and the domain of the digest of its value.
-const INVITATION_FORM: &str = "rsauthnz.invitation.1";
+const INVITATION_FORM: &str = "rsauthnz.invitation.2";
 
 /// The record form of a removal mark.
 const REMOVAL_FORM: &str = "rsauthnz.passkey.removal.1";
@@ -200,6 +201,10 @@ pub struct Invite<'a> {
     pub recipient: &'a Id<Human>,
     /// The user handle of the account, which each passkey of the account has. Draw it for a new account.
     pub handle: UserHandle,
+    /// The name of the account, which its activation claims.
+    pub name: &'a Name,
+    /// The display name of the account, with 1 to [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX) bytes.
+    pub display_name: &'a str,
     /// The action of the issuer, such as `acme:team.invite`. The policy must permit it on `resource` at the issue and at
     /// the activation.
     pub action: &'a Id<Action>,
@@ -208,18 +213,6 @@ pub struct Invite<'a> {
     /// The time from the issue to the end of the invitation: more than zero, and at most
     /// [`INVITATION_LIFETIME_MAX`].
     pub lifetime: Duration,
-}
-
-/// The recipient of an activation ([`RelyingParty::activation_options`]), and the names that the authenticator shows.
-/// Each name has 1 to [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX) bytes.
-#[derive(Clone, Copy, Debug)]
-pub struct Invitee<'a> {
-    /// The account that the activation activates. It must be the recipient of the invitation.
-    pub account: &'a Id<Human>,
-    /// The name, such as an email address or a username.
-    pub name: &'a str,
-    /// The display name, such as a full name.
-    pub display_name: &'a str,
 }
 
 /// A checked activation that waits for the decision of the application: the account, its first passkey, the action of
@@ -332,8 +325,9 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`passkey::Error::Lifetime`] for a lifetime that is zero or longer than [`INVITATION_LIFETIME_MAX`], and
-    /// [`passkey::Error::Authorization`] if the policy refuses the issuer. [`passkey::Error::Time`] if the end overflows,
+    /// [`passkey::Error::Lifetime`] for a lifetime that is zero or longer than [`INVITATION_LIFETIME_MAX`],
+    /// [`passkey::Error::Name`] for a display name that is empty or too long, and [`passkey::Error::Authorization`] if
+    /// the policy refuses the issuer. [`passkey::Error::Time`] if the end overflows,
     /// [`passkey::Error::Driver`] if the driver does not serve, and [`passkey::Error::Transition`] for the proposal.
     pub fn invite(
         &self,
@@ -345,6 +339,7 @@ impl RelyingParty {
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), passkey::Error> {
         (!invite.lifetime.is_zero() && invite.lifetime <= INVITATION_LIFETIME_MAX).ok_or(passkey::Error::Lifetime)?;
+        passkey::name_valid(invite.display_name)?;
         let checked = authz::check(evidence, invite.action, invite.resource, policy, now)
             .map_err(passkey::Error::Authorization)?;
         let mut value = vec![0; INVITATION_BYTES];
@@ -372,6 +367,8 @@ impl RelyingParty {
             issuer.to_cbor(),
             invite.action.to_cbor(),
             invite.resource.to_cbor(),
+            Value::Text(invite.name.as_str()),
+            Value::Text(invite.display_name),
         ]));
         proposal.change(Change::Write {
             key: key.clone(),
@@ -383,7 +380,8 @@ impl RelyingParty {
         Ok((proposal, Plan::default()))
     }
 
-    /// The options of the first passkey of `invitee`, the recipient of the invitation with the value `value`:
+    /// The options of the first passkey of the recipient of the invitation with the value `value`, with the names of the
+    /// invitation:
     /// `PublicKeyCredentialCreationOptionsJSON`, for `PublicKeyCredential.parseCreationOptionsFromJSON()`. The options
     /// require what the options of a registration require, and they exclude no credential. The start writes nothing:
     /// the challenge holds the invitation key and the earliest time of `now` under an HMAC-SHA256 tag of the key of the
@@ -395,47 +393,39 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`passkey::Error::Name`] if a name of `invitee` is empty or longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX).
     /// [`passkey::Error::Invitation`] if the store has no open invitation with the value, also after its end or its activation.
-    /// [`passkey::Error::Recipient`] if the invitation is for another account, and [`passkey::Error::Activated`] if the account has a
-    /// passkey: an authenticator would replace it. [`passkey::Error::Record`] if a record has no valid form, and
+    /// [`passkey::Error::Activated`] if the account has a passkey: an authenticator would replace it. [`passkey::Error::Taken`]
+    /// if another account holds the name of the invitation. [`passkey::Error::Record`] if a record has no valid form, and
     /// [`passkey::Error::Time`] if `now` has no bound. [`passkey::Error::Dit`] if this build on this CPU cannot encode the
     /// challenge with data-independent timing. [`Failure::Store`] if a read fails.
     pub async fn activation_options<S: Store>(
         &self,
         store: &mut S,
         value: &[u8],
-        invitee: &Invitee<'_>,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Failure<S::Error>> {
-        passkey::name_valid(invitee.name)?;
-        passkey::name_valid(invitee.display_name)?;
         (value.len() == INVITATION_BYTES).ok_or(passkey::Error::Invitation)?;
         let key = self.invitation_key(value);
         let (_, invitation) = self.invitation(store, &key, now).await?;
-        (invitation.recipient == *invitee.account).ok_or(passkey::Error::Recipient)?;
         let epoch = self.epoch(store, &invitation.handle).await?;
         self.unregistered(store, &epoch).await?;
+        self.free(store, &invitation.name).await?;
         let challenge = self.bound_challenge(ACTIVATION_FORM, &key.as_bytes()[1..], now, random)?;
-        let user = User {
-            account: invitee.account,
-            handle: invitation.handle,
-            name: invitee.name,
-            display_name: invitee.display_name,
-        };
-        Ok(self.options(&user, &challenge, &[])?)
+        Ok(self.options(&invitation.user(), &challenge, &[])?)
     }
 
-    /// Checks the registration `response` of an activation for `recipient`, and gives the [`Activation`]. The check
+    /// Checks the registration `response` of an activation, and gives the [`Activation`] of the recipient of its
+    /// invitation. The check
     /// refuses a challenge that the key of the relying party did not make, or that is older than
     /// [`REGISTRATION_LIFETIME`](crate::passkey::REGISTRATION_LIFETIME), before any read. Then it reads the invitation of
-    /// the challenge, checks its recipient, checks that the recipient has no passkey, and checks the response as
+    /// the challenge, checks that the recipient has no passkey, and checks the response as
     /// [`Self::verify`] does. The policy must still permit the action of the issuer: its permit, and its policy version,
     /// are a read of the commit.
     ///
-    /// The commit consumes the invitation and writes the credential record of the first passkey of the account. Its
-    /// plan names the passkey as a sign-in method, so a restore completes an activation that a crash left in doubt.
+    /// The commit consumes the invitation, writes the credential record of the first passkey of the account, and claims
+    /// the name of the invitation for the account. Its plan names the passkey as a sign-in method and the name records
+    /// as anchors, so a restore completes an activation that a crash left in doubt.
     /// The operation identity is a digest of the invitation and the credential key, so the same response again gets
     /// the receipt of the first commit, and two passkeys for one invitation are two operations that the read of the
     /// invitation orders: one commits, and the other conflicts. The deadline is the earliest of the end of the
@@ -448,15 +438,13 @@ impl RelyingParty {
     ///
     /// The errors of [`Self::verify`]. [`passkey::Error::Challenge`] if the challenge is not an activation challenge of the key,
     /// or it ended. [`passkey::Error::Invitation`] if the store has no open invitation of the challenge, also after its end or
-    /// its activation. [`passkey::Error::Recipient`] if the invitation is for another account, and [`passkey::Error::Activated`] if the
-    /// account has a passkey. [`passkey::Error::Issuer`] if the current policy does not permit the action of the issuer.
+    /// its activation. [`passkey::Error::Activated`] if the account has a passkey. [`passkey::Error::Issuer`] if the current policy does not permit the action of the issuer.
     /// [`passkey::Error::Record`] if a record has no valid form, [`passkey::Error::Time`] if `now` has no bound, [`passkey::Error::Driver`] if the
     /// driver does not serve, and [`passkey::Error::Transition`] for the proposal. [`Failure::Store`] if a read fails.
     pub async fn activate<S: Store>(
         &self,
         store: &mut S,
         response: &Response,
-        recipient: &Id<Human>,
         policy: &impl Policy,
         now: Reading,
         driver: &mut Driver,
@@ -466,7 +454,7 @@ impl RelyingParty {
         let key = Kind::Invitation.key(bound).expect("a key of 33 bytes is valid");
         let (record, invitation) = self.invitation(store, &key, now).await?;
         let end = record.end.ok_or(passkey::Error::Record)?;
-        (invitation.recipient == *recipient).ok_or(passkey::Error::Recipient)?;
+        let recipient = &invitation.recipient;
         let epoch = self.epoch(store, &invitation.handle).await?;
         let enrollments = epoch.enrollments(store).await?;
         self.unregistered(store, &epoch).await?;
@@ -519,6 +507,7 @@ impl RelyingParty {
             anchors: vec![(credential_key, Role::SignIn(recipient.clone()))],
             ..Plan::default()
         };
+        self.claim(&invitation.user(), &version, &mut proposal, &mut plan)?;
         enrollments
             .write(recipient, version, Box::default(), &mut proposal, &mut plan)
             .map_err(passkey::Error::from)?;
@@ -733,7 +722,7 @@ impl RelyingParty {
     }
 
     /// The key of the invitation record of the value `value`: [`Kind::Invitation`] with the SHA-256 digest of the CBOR
-    /// form `["rsauthnz.invitation.1", authority, relying party ID, value]`.
+    /// form `["rsauthnz.invitation.2", authority, relying party ID, value]`.
     fn invitation_key(&self, value: &[u8]) -> Key {
         Kind::Invitation
             .key(&self.digest(INVITATION_FORM, value))
@@ -741,16 +730,29 @@ impl RelyingParty {
     }
 }
 
-/// The invitation record form `["rsauthnz.invitation.1", recipient, user handle, issuer, action, resource]`.
+/// The invitation record form `["rsauthnz.invitation.2", recipient, user handle, issuer, action, resource, name,
+/// display name]`.
 struct Invitation {
     recipient: Id<Human>,
     handle: UserHandle,
     issuer: Principal,
     action: Id<Action>,
     resource: Id<Resource>,
+    name: Name,
+    display_name: alloc::string::String,
 }
 
 impl Invitation {
+    /// The recipient and the names that the authenticator shows.
+    fn user(&self) -> User<'_> {
+        User {
+            account: &self.recipient,
+            handle: self.handle,
+            name: &self.name,
+            display_name: &self.display_name,
+        }
+    }
+
     fn decode(data: &[u8], rp: &RelyingParty) -> Result<Self, passkey::Error> {
         let form = crate::cbor::decode(data, rp.limits).map_err(|_| passkey::Error::Record)?;
         let Value::Array(items) = &form else {
@@ -763,16 +765,21 @@ impl Invitation {
             issuer,
             action,
             resource,
+            Value::Text(name),
+            Value::Text(display_name),
         ] = items.as_slice()
         else {
             return Err(passkey::Error::Record);
         };
+        passkey::name_valid(display_name).map_err(|_| passkey::Error::Record)?;
         Ok(Self {
             recipient: Id::from_cbor(recipient).map_err(|_| passkey::Error::Record)?,
             handle: UserHandle::from_bytes(<[u8; 32]>::try_from(*handle).map_err(|_| passkey::Error::Record)?),
             issuer: Principal::from_cbor(issuer).map_err(|_| passkey::Error::Record)?,
             action: Id::from_cbor(action).map_err(|_| passkey::Error::Record)?,
             resource: Id::from_cbor(resource).map_err(|_| passkey::Error::Record)?,
+            name: Name::new(name).map_err(|_| passkey::Error::Record)?,
+            display_name: (*display_name).into(),
         })
     }
 }

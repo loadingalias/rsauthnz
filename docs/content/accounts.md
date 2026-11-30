@@ -1,16 +1,26 @@
 # Manage accounts
 
-`rsauthnz::account` adds the account journeys to [passkeys](passkeys.md) and [sessions](sessions.md): an invitation
-that activates a new account, an additional passkey, the list, the rename, and the removal of passkeys, and the
-fresh user verification that each sensitive change needs. Each operation proposes one commit, and the storage binding
-of the application accepts it ([Propose a transition](transitions.md)). The rename of an account is a change of the
-records of the application ([Rename an account](#rename-an-account)).
+`rsauthnz::account` adds the account journeys to [passkeys](passkeys.md) and [sessions](sessions.md): the directory
+of account names, an invitation that activates a new account, an additional passkey, the list, the rename, and the
+removal of passkeys, and the fresh user verification that each sensitive change needs. Each operation proposes one
+commit, and the storage binding of the application accepts it ([Propose a transition](transitions.md)).
 
 ## The model
 
+- An **account name** (`Name`) finds an account, such as at a [recovery](recovery.md#recover). It has 1 to
+  `ACCOUNT_NAME_BYTES_MAX` (254) bytes of ASCII letters, digits, `.`, `-`, `_`, `+`, and `@`, and `Name::new` folds
+  each uppercase letter to lowercase. Thus `Alice@Example.com` and `alice@example.com` are one name, and an ASCII
+  email address is a name. A name in another script refuses with `Error::Name`: write it in the display name, which
+  takes any text of 1 to `passkey::NAME_BYTES_MAX` (256) bytes.
+- The **directory** is in the store. Each account has one **name record** (`Kind::Name`), whose key holds a digest of
+  the relying party and the name, and one **account record** (`Kind::Account`), with the user handle, the name, and
+  the display name. The commit that makes an account claims its name: the finish of a sign-up
+  ([Register](passkeys.md#register)) and the activation of an invitation. It reads the absence of both records, so
+  two servers never give one name to two accounts. Both records are anchors of the restore journal, so a restore
+  keeps each name that an acknowledged commit left, and it revives no name that a rename ended ([Restore](restore.md)).
 - An **invitation** lets one recipient activate one account. Its record (`Kind::Invitation`) holds the recipient
-  account, its user handle, the issuer, and the action and the resource of the issuer. Its key is the SHA-256 digest
-  of the CBOR form `["rsauthnz.invitation.1", authority, relying party ID, value]`. The **invitation value** is
+  account, its user handle, its name and display name, the issuer, and the action and the resource of the issuer. Its
+  key is the SHA-256 digest of the CBOR form `["rsauthnz.invitation.2", authority, relying party ID, value]`. The **invitation value** is
   `INVITATION_BYTES` (32) random bytes, such as in the link that the issuer sends. The store keeps only the digest,
   so a read of the store gives no usable invitation. An invitation ends after its lifetime, at most
   `INVITATION_LIFETIME_MAX` (7 days).
@@ -26,38 +36,51 @@ records of the application ([Rename an account](#rename-an-account)).
   name that finds the account also needs one ([Rename an account](#rename-an-account)). The rename of a passkey, a new
   display name, and a sign-out need none.
 
+## Find an account
+
+- `rp.find(&mut store, &name)` gives the `Account` whose name is `name`, or `None`, from two keyed reads.
+- `rp.account(&mut store, &account)` gives the `Account` of an account identifier, such as the account of a session,
+  from one keyed read. `None` is an account that is not in the directory, such as one of a store from before the
+  directory. `rename_account` refuses it with `Error::Account`.
+
+An `Account` gives its `account()`, its `handle()`, its `name()`, and its `display_name()`. `account.user()` gives the
+`User` of a ceremony of the account, such as an additional passkey or a recovery.
+
 ## Issue an invitation
 
 1. The issuer signs in, for example with a passkey, and the application has the `Evidence` of the sign-in.
-2. Draw a user handle for the new account (`UserHandle::random`).
-3. Call `rp.invite(&evidence, &policy, &invite, now, &mut random, &mut driver)`. `invite` is an `Invite`: the
-   `recipient` account, its `handle`, the `action` and the `resource` of the issuer, such as `acme:team.invite` on
-   `acme:team-1`, and the `lifetime`. `authz::check` checks that `policy` permits the action on the resource for the
+2. Draw an account identifier and a user handle for the new account (`UserHandle::random`). Draw both at random, so
+   two servers never draw one.
+3. Refuse a name that an account holds: `rp.find(&mut store, &name)` gives `None` for a free name. The activation
+   claims the name, so this read only gives the issuer an early answer.
+4. Call `rp.invite(&evidence, &policy, &invite, now, &mut random, &mut driver)`. `invite` is an `Invite`: the
+   `recipient` account, its `handle`, its `name` and `display_name`, the `action` and the `resource` of the issuer,
+   such as `acme:team.invite` on `acme:team-1`, and the `lifetime`. `authz::check` checks that `policy` permits the action on the resource for the
    subject of the evidence ([Authorize an operation](authorization.md)). The proposal reads the policy version, and its
    deadline is the deadline of the checked scope.
-4. Submit the proposal with its plan. Only the accepted commit releases the invitation value:
+5. Submit the proposal with its plan. Only the accepted commit releases the invitation value:
    `receipt.artifact()`. Encode it with base64url, and send the link to the recipient.
-5. After a lost response, issue again. The receipt of a lookup has no artifact, and the earlier invitation ends
+6. After a lost response, issue again. The receipt of a lookup has no artifact, and the earlier invitation ends
    unused.
 
 ## Activate an invitation
 
 1. The recipient opens the link. The page posts the invitation value to the options path of the server, for example
    with the `register` function of the [browser adapter](browser-adapter.md#register).
-2. Call `rp.activation_options(&mut store, &value, &invitee, now, &mut random)`. `invitee` is an `Invitee`: the
-   account that activates and the names that the authenticator shows. The call reads the invitation and checks its
-   recipient. It refuses with `Error::Activated` when the account has a passkey: an authenticator would replace that
-   passkey. It writes nothing. Send the options with `rsauthnz_http::json`.
+2. Call `rp.activation_options(&mut store, &value, now, &mut random)`. The options hold the names of the
+   invitation. The call reads the invitation. It refuses with `Error::Activated` when the account has a passkey: an
+   authenticator would replace that passkey. It refuses with `Error::Taken` when another account holds the name. It
+   writes nothing. Send the options with `rsauthnz_http::json`.
 3. The browser sends `credential.toJSON()`. Check the request with `site.json_change`, and read the body with
    `Response::parse`.
-4. Call `rp.activate(&mut store, &response, &recipient, &policy, now, &mut driver)`. It checks the tag and the
-   lifetime of the challenge before any read. Then it reads the invitation of the challenge, checks the recipient,
-   checks that the recipient has no passkey, and checks the response as a registration does. The policy must still
+4. Call `rp.activate(&mut store, &response, &policy, now, &mut driver)`. It checks the tag and the lifetime of the
+   challenge before any read. Then it reads the invitation of the challenge, checks that its recipient has no passkey,
+   and checks the response as a registration does. The policy must still
    permit the action of the issuer on its resource: an issuer that lost the authority refuses with `Error::Issuer`.
    It gives an `Activation`: `account()`, `credential()`, `action()`, and `resource()`.
 5. Call `activation.propose(&reads)` with the reads of the decision of the application, and submit the proposal with
-   its plan. The commit reads the invitation at its version and the policy version, ends the invitation, and writes
-   the credential record. Its deadline is the earliest end of the challenge, of the invitation, and of the permit of
+   its plan. The commit reads the invitation at its version and the policy version, ends the invitation, writes the
+   credential record, and claims the name of the invitation. Its deadline is the earliest end of the challenge, of the invitation, and of the permit of
    the issuer.
 
 The operation identity is a digest of the invitation key and the credential key. Thus the same response again gets
@@ -65,9 +88,9 @@ the receipt of the first commit. Two passkeys for one invitation are two operati
 invitation makes the other conflict. After the commit, each activation and each new options of the value refuse with
 `Error::Invitation`. After a lost response, look up the operation of the proposal (`proposal.operation()`).
 
-The plan names the passkey as a sign-in method of the account. So a restore from a snapshot before the commit
-completes an activation that a crash left in doubt, once, before the store serves, and the account has its sign-in
-method ([Restore](restore.md)). The account signs in with that passkey as each account does ([Sign
+The plan names the passkey as a sign-in method of the account, and the name records as anchors. So a restore from a
+snapshot before the commit completes an activation that a crash left in doubt, once, before the store serves, and the
+account has its sign-in method and its name ([Restore](restore.md)). The account signs in with that passkey as each account does ([Sign
 in](passkeys.md#sign-in)).
 
 ## Fresh user verification
@@ -131,19 +154,26 @@ Add the reads of the decision of the application to a removal or a rename with `
 
 ## Rename an account
 
-The application owns the name and the display name of an account. No record of rsauthnz holds them. Give them in
-the `User` or the `Invitee` of each ceremony, so the next options give the new names to the authenticator. Thus a
-rename changes only the records of the application:
-
-1. Check each new name: 1 to `passkey::NAME_BYTES_MAX` (256) bytes. A longer name makes the next start refuse with
-   `Error::Name`, so refuse it at the rename.
-2. Check the session of the request (`sessions.check`). A new display name needs only the session.
-3. When the name finds the account, such as at a [recovery](recovery.md#recover), also call `Fresh::check`. Without
-   it, a stolen session can rename the account and hide it from the recovery of its owner.
-4. Refuse a name that another account holds. Write the new names in one change of the records of the application.
+1. Check the session of the request (`sessions.check`), and read its account: `rp.account(&mut store, &account)`.
+2. For a new display name alone, call `rp.set_display_name(&access, &account, display_name, now, &mut random, &mut
+   driver)`. It needs only the session. The commit reads the session and the account record at their versions.
+3. For a new name, call `Fresh::check`, because the name finds the account at a [recovery](recovery.md#recover).
+   Without it, a stolen session can rename the account and hide it from the recovery of its owner. Then call
+   `rp.rename_account(&mut store, &fresh, &name, display_name, now, &mut random, &mut driver)`. It refuses with
+   `Error::Taken` when an account holds the name, also the account itself. The commit consumes the earlier name
+   record, and writes the new name record and the account record. Another account can claim the earlier name after
+   the commit.
+4. Submit the proposal with its plan. A commit that another rename or claim of one of the names overtook conflicts:
+   read the account again.
 5. On the page, call `signalRenamed({ rpId, userId, name, displayName })` of the [browser
    adapter](browser-adapter.md#keep-the-password-manager-in-step). `userId` is the user handle as base64url. Also call
    it at each sign-in, so a provider on another device learns the new names.
+
+One change of a name runs at a time, and one change of an account: the commit driver takes the turn of each name and
+of the account. Under these turns and before its journal entry, it reads the new name, so a name that another account
+took first makes the rename conflict with no entry. Thus a crash never leaves a rename in doubt toward a taken name,
+and a restore completes each rename that a crash left in doubt. A new display name alone writes no journal entry, so a
+restore can give an earlier display name.
 
 ## Example
 
@@ -157,7 +187,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
-use rsauthnz::account::{INVITATION_BYTES, Invitee};
+use rsauthnz::account::INVITATION_BYTES;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{Error, Failure, RelyingParty};
@@ -184,16 +214,14 @@ ready(driver.run(&mut memory))?;
 let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 
 // Bob opens the link of an invitation with a value that the store does not hold.
-let bob = Id::new("acme", "bob")?;
-let invitee = Invitee { account: &bob, name: "bob@app.example", display_name: "Bob" };
-let refused = ready(rp.activation_options(&mut memory, &[1; INVITATION_BYTES], &invitee, now, &mut random));
+let refused = ready(rp.activation_options(&mut memory, &[1; INVITATION_BYTES], now, &mut random));
 assert!(matches!(refused, Err(Failure::Refused(Error::Invitation))));
 ```
 
 ## Errors
 
 The account operations of `RelyingParty` refuse with `passkey::Error` ([Errors](passkeys.md#errors)): `Fresh`,
-`Invitation`, `Recipient`, `Activated`, `Issuer`, `Lifetime`, `Authorization`, and `Credential`. The operations that
+`Name`, `Taken`, `Account`, `Invitation`, `Activated`, `Issuer`, `Lifetime`, `Authorization`, and `Credential`. The operations that
 read the store return `passkey::Failure`. `Fresh::check` refuses with an `account::Error`:
 
 | `account::Error` | Cause | Recovery |
@@ -203,16 +231,20 @@ read the store return `passkey::Failure`. `Fresh::check` refuses with an `accoun
 | `Window` | The maximum age is longer than `FRESH_MAX` | `Refuse` |
 | `Time` | A reading has no bound, or a time overflows | `Refuse`: give a reading with a known bound |
 
-The cost class of `invite`, `rename`, `Fresh::check`, and `Activation::propose` is `Parse`. The cost class of
-`activation_options`, `activate`, `passkeys`, and `remove` is `Verify`. Activation reads the invitation, recovery revision, and current passkey page.
+The cost class of `invite`, `rename`, `set_display_name`, `Fresh::check`, and `Activation::propose` is `Parse`. The
+cost class of `find`, `account`, `rename_account`, `activation_options`, `activate`, `passkeys`, and `remove` is
+`Verify`. Activation reads the invitation, recovery revision, and current passkey page.
 Its finish also reads the enrollment revision. Listing reads the recovery revision and one passkey page. Removal reads one passkey page using fresh verification.
 The application supplies the policy check. [Admit rsauthnz work](admission.md)
 
 ## Support
 
 The tests on this Mac (macOS aarch64) run on the memory binding with the test authenticator of the passkey tests. They
-cover one activation of an invitation, two concurrent activations, another recipient, a policy that no longer permits
-the issuer, an activation in doubt at a restore, and a dump of the store with no invitation value. They also cover
+cover one activation of an invitation, two concurrent activations, the claim of the name of an invitation, a policy
+that no longer permits the issuer, an activation in doubt at a restore, and a dump of the store with no invitation
+value. For the directory, they cover two sign-ups of one name on two servers, the held turn of a name, a rename that
+frees a name for another account, a rename toward a name that another account took first, a restore from a snapshot
+before each of these commits, and a sign-up in doubt at a restore. They also cover
 an old and an unverified assertion, the deadline of a verification, the last passkey with a recovery value, two
 concurrent removals, a rename, a sign-in with a removed passkey and its second registration, and the end of another
 session. The [web example](web-example.md) tests the rename of an account and a sign-in with a removed passkey through

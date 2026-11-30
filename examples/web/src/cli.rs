@@ -114,8 +114,8 @@ impl<S: Subject> State<S> {
         reply(|place| {
             place.object(|out| {
                 out.member("name").str(&shown.name)?;
-                out.member("account").str(&account.name)?;
-                out.member("accountId").str(&account.id.to_string())?;
+                out.member("account").str(account.name().as_str())?;
+                out.member("accountId").str(&account.account().to_string())?;
                 out.member("fingerprint").base64url(&shown.fingerprint)?;
                 out.member("loopback").bool(shown.loopback.is_some())?;
                 out.member("approved").bool(shown.approved)
@@ -127,7 +127,7 @@ impl<S: Subject> State<S> {
         let [code, reviewed] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code", "accountId"])?;
         let code = UserCode::parse(&code)?;
         let (access, account) = self.cli_access(request, now)?;
-        (account.id.to_string() == reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
+        (account.account().to_string() == reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
         let fresh = Fresh::check(&access, FRESH_MAX, now)?;
         let serial = Serial(self.driver.allocate()?);
         let (proposal, plan, checked) =
@@ -175,15 +175,11 @@ impl<S: Subject> State<S> {
         match status {
             Status::Waiting => output(&Value::Null),
             Status::Approved(id) => {
-                let account = self
-                    .accounts
-                    .values()
-                    .find(|account| account.id == id.account)
-                    .ok_or(REFUSE)?;
+                let account = wait(self.rp.account(&mut self.store, &id.account))?.ok_or(REFUSE)?;
                 output(&Value::Array(vec![
                     id.account.to_cbor(),
                     Value::Unsigned(id.serial.0),
-                    Value::Text(&account.name),
+                    Value::Text(account.name().as_str()),
                 ]))
             }
         }

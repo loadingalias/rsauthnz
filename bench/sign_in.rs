@@ -31,6 +31,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 use criterion::{BatchSize, Criterion};
+use rsauthnz::account::Name;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
@@ -97,10 +98,11 @@ fn main() {
 
     // One ES256 passkey of one account, as a synchronized passkey registers it: the counter stays zero.
     let account = Id::new("acme", "alice").expect("an identifier");
+    let name = Name::new("alice@app.example").expect("a name");
     let user = User {
         account: &account,
         handle: UserHandle::from_bytes(HANDLE),
-        name: "user@app.example",
+        name: &name,
         display_name: "User",
     };
     let start = ready(rp.start(

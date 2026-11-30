@@ -89,8 +89,8 @@ form("sign-up", async ({ name }) => {
   await register({ options: "/sign-up/options", finish: "/sign-up/finish", body: { name } });
   show("Your passkey is ready. Sign in with it.");
 });
-form("activate", async ({ name, invitation }) => {
-  await register({ options: "/invitation/options", finish: `/invitation/finish/${name}`, body: { name, invitation } });
+form("activate", async ({ invitation }) => {
+  await register({ options: "/invitation/options", finish: "/invitation/finish", body: { invitation } });
   show("The account is active. Sign in with its passkey.");
 });
 form("recover", async ({ name, code }) => {
