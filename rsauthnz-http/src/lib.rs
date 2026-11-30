@@ -14,8 +14,8 @@
 //!   HTTP/3.
 //! - [`Site::set_session`] and [`CookieName::session`] write and read a session identifier
 //!   ([`rsauthnz::session`]) in a cookie, with the base64url of data-independent timing.
-//! - [`machine_json`] admits the JSON body of a client that is no browser, such as an agent
-//!   ([`rsauthnz::agent`]), only with no cookie and no field that a browser sends.
+//! - [`machine_json`] and [`machine_cbor`] admit the JSON or CBOR body of a client that is no browser, such as an agent
+//!   ([`rsauthnz::agent`]) or a CLI, only with no cookie and no field that a browser sends.
 //! - [`signature_draft`], [`add_signature`], and [`verify_signature`] sign the request of an agent and verify it
 //!   ([`rsauthnz::httpsig`]).
 //! - [`bridge`] serves the endpoints of the bearer bridge ([`rsauthnz::bridge`]) and reads the bearer token of a
@@ -201,6 +201,27 @@ impl Site {
 /// [`Refusal::Method`] for a safe method. [`Refusal::Origin`], [`Refusal::FetchSite`], and [`Refusal::Cookie`] if the
 /// request has that field. [`Refusal::ContentType`] and [`Refusal::BodyBytes`] as for [`Site::json_change`].
 pub fn machine_json<B: AsRef<[u8]>>(request: &Request<B>, bytes_max: usize) -> Result<&[u8], Refusal> {
+    machine(request, json_media, bytes_max)
+}
+
+/// The CBOR body of `request` from a client that is no browser, such as a CLI: the checks of [`machine_json`], with a
+/// `Content-Type` of `application/cbor`. Read the body with the body limit of the framework first.
+///
+/// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+///
+/// # Errors
+///
+/// The refusals of [`machine_json`].
+pub fn machine_cbor<B: AsRef<[u8]>>(request: &Request<B>, bytes_max: usize) -> Result<&[u8], Refusal> {
+    machine(
+        request,
+        |media| media.trim_ascii().eq_ignore_ascii_case(b"application/cbor"),
+        bytes_max,
+    )
+}
+
+/// The body of `request` from a client that is no browser, with a media type that `media` admits.
+fn machine<B: AsRef<[u8]>>(request: &Request<B>, media: fn(&[u8]) -> bool, bytes_max: usize) -> Result<&[u8], Refusal> {
     if request.method().is_safe() {
         return Err(Refusal::Method);
     }
@@ -214,7 +235,7 @@ pub fn machine_json<B: AsRef<[u8]>>(request: &Request<B>, bytes_max: usize) -> R
     if headers.contains_key(COOKIE) {
         return Err(Refusal::Cookie);
     }
-    if one(headers, CONTENT_TYPE).is_none_or(|value| !json_media(value.as_bytes())) {
+    if one(headers, CONTENT_TYPE).is_none_or(|value| !media(value.as_bytes())) {
         return Err(Refusal::ContentType);
     }
     let body = request.body().as_ref();

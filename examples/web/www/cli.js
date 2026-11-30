@@ -1,4 +1,4 @@
-import { change, Problem, signIn } from "/rsauthnz.js";
+import { cliApprove, cliRequest, Problem, signIn } from "/rsauthnz.js";
 
 const element = (id) => document.getElementById(id);
 const form = element("review");
@@ -13,7 +13,7 @@ async function review() {
   details.hidden = true;
   reviewed = undefined;
   const value = code.value.trim();
-  const request = await change("/cli/request", { code: value });
+  const request = await cliRequest(value);
   if (request.approved) {
     message.textContent = "Already approved. Check the approving account in your terminal.";
     return;
@@ -80,7 +80,7 @@ verify.onclick = () => run(async () => {
 });
 approve.onclick = () => run(async () => {
   if (!reviewed) return;
-  const answer = await change("/cli/approve", reviewed);
+  const answer = await cliApprove(reviewed.code, reviewed.accountId);
   details.hidden = form.hidden = true;
   if (answer.redirect) {
     // The CLI listens on this computer. Its listener takes the one-use redirect code from the address.

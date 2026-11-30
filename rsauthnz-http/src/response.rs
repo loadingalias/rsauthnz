@@ -20,6 +20,11 @@ pub fn json(body: Vec<u8>) -> Response<Vec<u8>> {
     response(StatusCode::OK, HeaderValue::from_static("application/json"), body)
 }
 
+/// A `200 OK` response with the CBOR `body`, such as the answer of a CLI route.
+pub(crate) fn cbor(body: Vec<u8>) -> Response<Vec<u8>> {
+    response(StatusCode::OK, HeaderValue::from_static("application/cbor"), body)
+}
+
 /// The answer to the finish of an agent whose request no account approved yet ([`Status::Waiting`]): `202 Accepted`,
 /// `Retry-After` and the body `{"interval":…}` with the seconds of [`POLL_INTERVAL`].
 ///

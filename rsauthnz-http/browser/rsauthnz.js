@@ -132,6 +132,14 @@ export const activate = (invitation, { signal, consent } = {}) =>
 /** A new recovery code of the account, which ends the earlier one. Show it once. It needs a recent sign-in. */
 export const recoveryCode = async () => (await change("/recovery-code")).code;
 
+/** The CLI of the user code `code`, for the review of the person: `{ name, account, accountId, fingerprint, loopback,
+ * approved }`. */
+export const cliRequest = (code) => change("/cli/request", { code });
+
+/** Approves the CLI of the user code `code` for the account `accountId` of the review. It gives `{ redirect }` for a
+ * CLI that listens on this computer: send the browser there. It needs a recent sign-in. */
+export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
+
 /** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
  * session of the account ends, and the code too: give the person a new one. */
 export const recover = (name, code, { signal, consent } = {}) =>

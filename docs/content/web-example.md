@@ -1,7 +1,7 @@
 # Run the web example
 
 The web example is a web application on [axum](https://docs.rs/axum/0.8.9). It builds one `Auth` and mounts its
-[route set](http-binding.md#the-route-set), as the [quickstart](quickstart.md) does, and adds the routes of the CLI
+[route set](http-binding.md#the-route-set), as the [quickstart](quickstart.md) does, and adds the status call of a CLI
 on the same `Auth`. A person signs up with a passkey, signs in, names, adds, and removes passkeys, ends
 sessions, invites a new account, and recovers the account with a code. A person can also approve a native CLI. The page calls the server through the [browser
 adapter](browser-adapter.md).
@@ -76,9 +76,9 @@ nothing of the request. After 5 wrong codes, the request is locked, and the CLI 
 
 Each browser change uses a same-origin `POST` with a JSON body. The router reads the body within `BODY_BYTES_MAX` (16 KiB),
 and the handler checks it with `site.json_change` or `site.check_change` before other work. The route set serves the
-account steps. The handlers of the example serve the CLI steps, and commit through `auth.slot()` and `slot.commit`.
-The example gives its policy of invitations to the builder (`.invitations(policy)`), and commits the record of the
-policy version at its start.
+account and CLI steps. The example serves the status call of a CLI with `auth.admit_cli`. It gives its policy of
+invitations to the builder (`.invitations(policy)`), and commits the record of the policy version at its start. One
+file custody keeps the site secret and the issuer key of the CLI (`.cli(custody, issuer)`).
 
 | Step | Routes | Operations |
 | --- | --- | --- |
@@ -95,7 +95,7 @@ policy version at its start.
 | Activate an invitation | `/invitation/options`, `/invitation/finish` | The route set: `auth.activation_options` and `auth.activate`, which run `rp.activation_options`, `rp.activate`, and `activation.propose`. The invitation names the account and its name, so the page sends only the invitation value |
 | Make a recovery code | `/recovery-code` | The route set: `auth.recovery_code`, which runs `rp.recovery_code` with a `Fresh`. Only the accepted commit gives the code, and the page shows it once |
 | Recover | `/recover/options`, `/recover/finish` | The route set: `auth.recovery_options` and `auth.recover`, which run `rp.recovery_options`, `rp.recover` with `Passkeys::End`, and one `attempt.propose` ([Recover](recovery.md#recover)) |
-| Review or approve a CLI | `/cli/request`, `/cli/approve` | Each commits a check of the user code. `authority.request` shows the device after its commit. `authority.approve` checks fresh verification and commits the approval. For a loopback request, the answer is `{"redirect":"<address>"}`, and the page goes there. |
+| Review or approve a CLI | `/cli/request`, `/cli/approve` | The route set: `auth.cli_request` and `auth.cli_approve`. Each commits a check of the user code. `authority.request` shows the device after its commit. `authority.approve` checks fresh verification and commits the approval. For a loopback request, the answer is `{"redirect":"<address>"}`, and the page goes there. |
 | Sign out | `/sign-out` | The route set: `auth.sign_out`, and the cookie ends |
 
 A sensitive change, such as a removal, a new code, a new account name, or the end of another session, needs a fresh
@@ -153,7 +153,7 @@ such bounds in front of a host that the public can reach.
 
 ## Failures and recovery
 
-The native CLI sends CBOR to `/cli/enroll`, `/cli/poll`, `/cli/finish`, `/cli/credential`, `/cli/challenge`, and `/cli/status`.
+The native CLI sends CBOR to `/cli/enroll`, `/cli/poll`, `/cli/finish`, `/cli/credential`, and `/cli/challenge` of the route set, and to `/cli/status` of the example.
 These routes take `POST` requests on loopback. The device code stays in the request body. A signed proof admits the `status` call.
 
 Browser handlers return `rsauthnz_http::Problem` when the request fails. An ended session clears the session cookie on the account page.

@@ -43,13 +43,23 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code, which ends the earlier one. Needs a fresh user verification |
 | `POST /recover/options` | `{"name":"…","code":"…"}` | The creation options of the passkey of a recovery |
 | `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit. Each other passkey and session of the account ends |
+| `POST /cli/request` | `{"code":"…"}` | The CLI of the user code, for the review: `{"name","account","accountId","fingerprint","loopback","approved"}` |
+| `POST /cli/approve` | `{"code":"…","accountId":"…"}` | `{}`, or `{"redirect":…}` for a CLI with a loopback listener. Needs a fresh user verification |
+| `POST /cli/enroll` | CBOR `[name, holder, loopback or null]` | CBOR `[user code, device code]` |
+| `POST /cli/poll` | CBOR `[user code, device code, redirect code or null]` | CBOR null while the request waits, or `[account, serial, account name]` |
+| `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, only after the commit |
+| `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
+| `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
 
 Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
 `routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is
 a sign-in with user verification at most 5 minutes old ([Fresh user verification](accounts.md#fresh-user-verification)).
 An invitation needs the policy of invitations of the application: `Auth::builder(…).invitations(policy)`. The policy
 permits `auth::invite_action()` on `auth::invite_resource()`, and the store holds the record of its version. With no
-policy, the invitation routes answer `403` with `{"recovery":"refuse"}`.
+policy, the invitation routes answer `403` with `{"recovery":"refuse"}`. The CLI routes need the issuer key of the CLI:
+`Auth::builder(…).cli(custody, issuer)`, and a CBOR route of a CLI passes `machine_cbor` and takes no session
+([Enroll the CLI from a browser](cli.md#enroll-the-cli-from-a-browser)). A call of a bound CLI to a route of the
+application goes through `auth.admit_cli(credential, proof, &call)`.
 
 | Refusal | Answer |
 | --- | --- |
@@ -63,7 +73,7 @@ policy, the invitation routes answer `403` with `{"recovery":"refuse"}`.
 In a route of the application, `routes.session(&request).await` gives the session and its account, or the `Problem`
 of the refusal. `routes.auth()` gives the `Auth` for an operation of the explicit path: `auth.slot().await` takes a
 commit driver of its pool, and `slot.commit(proposal, plan, now)` commits on it. `routes::problem(error)` gives the
-`Problem` of an error of the `Auth`. [Run the web example](web-example.md) adds the routes of the CLI this way.
+`Problem` of an error of the `Auth`. [Run the web example](web-example.md) adds the status call of a CLI this way.
 
 ## Before you start
 
@@ -161,13 +171,14 @@ than `http://localhost`.
 
 ## The check of a client that is no browser
 
-An agent is no browser, and its routes take no session ([Enroll an agent](agent-enrollment.md)). `machine_json(&request,
-bytes_max)` admits the JSON body of such a client:
+An agent or a CLI is no browser, and its routes take no session ([Enroll an agent](agent-enrollment.md)).
+`machine_json(&request, bytes_max)` admits the JSON body of such a client, and `machine_cbor(&request, bytes_max)` its
+CBOR body:
 
 - The method is not safe.
 - The request has no `Origin`, no `Sec-Fetch-Site`, and no `Cookie`.
-- `Content-Type` is `application/json`, with no parameter or with `charset=utf-8`, and the body has at most
-  `bytes_max` bytes.
+- `Content-Type` is `application/json`, with no parameter or with `charset=utf-8`, or `application/cbor` for
+  `machine_cbor`, and the body has at most `bytes_max` bytes.
 
 A browser sends `Origin` and `Sec-Fetch-Site` with each state change, and no script can remove them. Thus no page of
 any site can send this request with the cookies of a human.

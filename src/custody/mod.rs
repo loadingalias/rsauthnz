@@ -110,6 +110,40 @@ pub trait Custody {
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error>;
 }
 
+/// A custody that several owners share, such as the custody of the site secret and of the issuer key of an
+/// [`Auth`](crate::auth::Auth).
+impl<C: Custody + ?Sized> Custody for alloc::sync::Arc<C> {
+    fn report(&self) -> Report {
+        (**self).report()
+    }
+
+    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+        (**self).enroll(id, algorithm, random)
+    }
+
+    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+        (**self).rotate(from, id, random)
+    }
+
+    fn sign(
+        &self,
+        handle: &Handle,
+        algorithm: Algorithm,
+        message: &[u8],
+        random: &mut ChaCha20Rng,
+    ) -> Result<Vec<u8>, Error> {
+        (**self).sign(handle, algorithm, message, random)
+    }
+
+    fn delete(&self, id: KeyId) -> Result<(), Error> {
+        (**self).delete(id)
+    }
+
+    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
+        (**self).secret(id, random)
+    }
+}
+
 /// The ID of a key in a custody: 16 random bytes. Its text form is 32 lowercase hexadecimal digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KeyId([u8; 16]);

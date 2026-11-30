@@ -458,7 +458,7 @@ async fn status(
         &keys.custody,
         &keys.handle,
         credential,
-        &Id::new("web", "app")?,
+        &Id::new("rsauthnz", "site")?,
         &call,
         clock(),
         random,

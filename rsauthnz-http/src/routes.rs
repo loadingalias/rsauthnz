@@ -25,12 +25,20 @@
 //! | `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code. Needs a fresh user verification |
 //! | `POST /recover/options` | `{"name":…,"code":…}` | The creation options of the passkey of a recovery |
 //! | `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
+//! | `POST /cli/request` | `{"code":…}` | The CLI of the user code for the review: `{"name","account","accountId","fingerprint","loopback","approved"}` |
+//! | `POST /cli/approve` | `{"code":…,"accountId":…}` | `{}`, or `{"redirect":…}` for a loopback CLI. Needs a fresh user verification |
+//! | `POST /cli/enroll` | CBOR `[name, holder, loopback or null]` | CBOR `[user code, device code]` |
+//! | `POST /cli/poll` | CBOR `[user code, device code, redirect code or null]` | CBOR null while it waits, or `[account, serial, account name]` |
+//! | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, after the commit |
+//! | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
+//! | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
 //!
 //! Each other path gets `404`. A state change passes the checks of [`Site::check_change`], and a body has at most
 //! [`BODY_BYTES_MAX`] bytes. A fresh user verification is a sign-in with user verification at most
 //! [`FRESH_MAX`](rsauthnz::account::FRESH_MAX) ago. The session cookie is `__Host-session`. A refusal has the problem
 //! response of its recovery ([`Problem`]): an overload gives `503`, and a session that does not serve clears its
-//! cookie.
+//! cookie. The CLI routes need [`Builder::cli`](rsauthnz::auth::Builder::cli). A machine route of the CLI takes the body of
+//! [`machine_cbor`](crate::machine_cbor) and no session.
 
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
@@ -42,6 +50,8 @@ use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
+
+mod cli;
 
 use crate::{CookieName, Error, Problem, Site, browser_module, json as json_reply};
 
@@ -126,6 +136,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/recovery-code" => self.recovery_code(&request).await,
             "/recover/options" => self.recovery_options(&request).await,
             "/recover/finish" => self.recover(&request).await,
+            "/cli/request" => self.cli_request(&request).await,
+            "/cli/approve" => self.cli_approve(&request).await,
+            "/cli/enroll" => self.cli_enroll(&request).await,
+            "/cli/poll" => self.cli_poll(&request).await,
+            "/cli/finish" => self.cli_finish(&request).await,
+            "/cli/credential" => self.cli_credential(&request).await,
+            "/cli/challenge" => self.cli_challenge(&request).await,
             _ => {
                 let mut response = Response::new(Vec::new());
                 *response.status_mut() = StatusCode::NOT_FOUND;

@@ -240,14 +240,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .inner
             .rp
             .invite(access.session().evidence(), &*policy, &invite, now, random, driver)?;
-        artifact(&mut slot, proposal, now, |bytes| {
-            let filled = SecretVec::try_fill_with(bytes.len(), |out| {
-                out.copy_from_slice(bytes);
-                Ok::<_, !>(())
-            });
-            filled.ok()
-        })
-        .await
+        artifact(&mut slot, proposal, now, secret).await
     }
 
     /// The options of the activation of the invitation `value`, with the names of its recipient, for
@@ -398,6 +391,15 @@ pub(super) fn draft(random: &mut rscrypto::ChaCha20Rng) -> (Id<Human>, UserHandl
     )
     .expect("a valid identifier");
     (account, UserHandle::random(random))
+}
+
+/// A copy of the secret `bytes` in its owner, which clears it, or `None` if the allocation fails.
+pub(super) fn secret(bytes: &[u8]) -> Option<SecretVec> {
+    let filled = SecretVec::try_fill_with(bytes.len(), |out| {
+        out.copy_from_slice(bytes);
+        Ok::<_, !>(())
+    });
+    filled.ok()
 }
 
 /// Commits `proposal` on `slot`, and gives `take` of the artifact of its receipt: creation options, an invitation, or

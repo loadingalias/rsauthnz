@@ -157,6 +157,10 @@ that permits it: `Auth::builder(…).invitations(policy)`. Then `invite(name)` g
 `activate(value)` on the device of the recipient makes the account and its passkey
 ([Issue an invitation](accounts.md#issue-an-invitation)).
 
+A CLI of the account needs the issuer key of your server: `Auth::builder(…).cli(custody, issuer)`. Then the person
+approves the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
+([Enroll the CLI from a browser](cli.md#enroll-the-cli-from-a-browser)).
+
 ## What `Auth` does
 
 | Concern | Behavior |

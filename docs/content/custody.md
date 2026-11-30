@@ -14,6 +14,8 @@ A handle is not a permission. The authority of a key comes from the authority th
   `Handle::verify` checks a signature with the public key of the handle.
 - A custody also keeps **secrets** of 32 bytes. `secret(id, random)` opens the secret of an ID, or makes it. An
   [`Auth`](quickstart.md) keeps its site secret this way, at the ID `auth::SITE_SECRET`, and derives its keys from it.
+- An `Arc` of a custody is a custody too, so several owners can share one: for example, an `Auth` that reads its site
+  secret from a custody and signs CLI credentials with an issuer key of the same custody (`Builder::cli`).
 - A **report** (`Report`) states the guarantees of a custody: the owner of the key, the lifetime of the plaintext
   key, the zeroization, the recovery path, and the isolation that the OS enforces.
 - The **isolation** (`Isolation`) is `User` or `Process`. `User` keeps the key from other OS accounts. `Process`

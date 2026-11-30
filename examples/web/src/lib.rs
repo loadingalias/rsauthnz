@@ -27,21 +27,18 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::routing::get;
 use http::{Request, Response};
-use rsauthnz::account::Account;
 use rsauthnz::auth::{self, Admission, Auth, Budget, Slot};
 use rsauthnz::authz::{self, Permit, Requirements};
 use rsauthnz::cbor::Value;
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::limits::Limits;
-use rsauthnz::local;
-use rsauthnz::session::{self, Access};
+use rsauthnz::session;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::store::{self, Journal, Store};
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal, Receipt, Recovery};
 use rsauthnz_http::routes::problem;
-use rsauthnz_http::{Problem, Refusal, Routes, json as json_reply};
-use rscodec::json::{self, Profile::Rfc8259, Slot as JsonSlot};
+use rsauthnz_http::{Problem, Refusal, Routes};
 use rscrypto::ChaCha20Rng;
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
@@ -76,14 +73,9 @@ const SESSION_POLICY: session::Policy = session::Policy {
 /// The clock of the host: a time reading with a known bound.
 pub type Clock = Arc<dyn Fn() -> Reading + Send + Sync>;
 
-/// A handler's answer, or the problem response of its refusal.
-type Reply = Result<Response<Vec<u8>>, Problem>;
-
-/// The application: the route set of its `Auth`, the CLI authority, and its issuer key.
+/// The application: the route set of its `Auth`, and the status call of a CLI.
 pub struct App<S> {
     routes: Routes<S>,
-    cli: local::Authority,
-    issuer: keys::Keys,
 }
 
 impl<S> core::fmt::Debug for App<S> {
@@ -128,19 +120,16 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
             .invitations(invitations)
             .drivers(DRIVERS)
             .admission(admission)
-            .random(random)
-            .build(store.clone(), &issuer.custody, move || clock());
+            .random(random);
+        // One file custody keeps the site secret and the issuer key of the CLI.
+        let custody = Arc::new(issuer.custody);
+        let build = build
+            .cli(Arc::clone(&custody), issuer.handle)
+            .build(store, &*custody, move || clock());
         let auth = wait(build).map_err(|error| format!("the auth: {error}"))?;
-        let grant = local::HostGrant {
-            owner: id("owner"),
-            origin: id("app"),
-        };
-        let mut handle = store;
-        let cli = local::Authority::open(&mut handle, &grant, id("cli"), issuer.handle.clone(), auth.limits());
-        let cli = wait(cli).map_err(|error| format!("the CLI authority: {error}"))?;
         let now = auth.now();
         let routes = Routes::new(auth).map_err(|error| format!("the routes: {error}"))?;
-        let app = Self { routes, cli, issuer };
+        let app = Self { routes };
         let record = app.policy_record(version, now);
         wait(record).map_err(|problem| format!("the commit of the policy: {problem:?}"))?;
         Ok(app)
@@ -153,13 +142,6 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
     /// The response to `request`: a route of the application, or else a route of the route set.
     pub async fn serve(&self, request: Request<Bytes>) -> Response<Vec<u8>> {
         let served = match request.uri().path() {
-            "/cli/request" => self.cli_request(&request).await,
-            "/cli/approve" => self.cli_approve(&request).await,
-            "/cli/enroll" => self.cli_enroll(&request).await,
-            "/cli/poll" => self.cli_poll(&request).await,
-            "/cli/finish" => self.cli_finish(&request).await,
-            "/cli/credential" => self.cli_credential(&request).await,
-            "/cli/challenge" => self.cli_challenge(&request).await,
             "/cli/status" => self.cli_status(&request).await,
             _ => return self.routes.serve(request).await,
         };
@@ -310,51 +292,6 @@ fn wait<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// The most string members of the JSON body of a request.
-const MEMBERS_MAX: u32 = 8;
-
-/// The limits of the JSON body of a request: one object of at most [`MEMBERS_MAX`] string members.
-const BODY: json::Limits = json::Limits {
-    input_bytes_max: 4 * 1024,
-    depth_max: 1,
-    string_bytes_max: 1024,
-    members_max: MEMBERS_MAX,
-    elements_max: 0,
-    number_digits_max: 1,
-};
-
-/// The string members `names` of the JSON object `body`. A missing member refuses.
-fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[String; N], Problem> {
-    // The reader takes one slot for the object and one for each of its keys.
-    let mut scratch = [JsonSlot::EMPTY; 1 + MEMBERS_MAX as usize];
-    let found = json::read(body, &BODY, Rfc8259, &mut scratch, |reader| {
-        let mut found: [Option<String>; N] = [const { None }; N];
-        let mut members = reader.value().members()?;
-        while let Some((name, value)) = members.next()? {
-            if let Some(at) = names.iter().position(|wanted| name == *wanted) {
-                let mut buffer = [0; 1024];
-                found[at] = Some(value.str()?.decode(&mut buffer)?.to_owned());
-            }
-        }
-        Ok(found)
-    })
-    .map_err(|_| Problem::Recovery(Recovery::Refuse))?;
-    let mut out = [const { String::new() }; N];
-    for (out, found) in out.iter_mut().zip(found) {
-        *out = found.ok_or(Problem::Recovery(Recovery::Refuse))?;
-    }
-    Ok(out)
-}
-
-/// A JSON response that `value` writes. A handler writes it after its commit, so a refused write gives
-/// [`Recovery::Lookup`]: the client loads the current state, and never sends the request again.
-fn reply(value: impl FnOnce(json::Place<'_>) -> Result<(), json::Error>) -> Reply {
-    let mut out = vec![0; 64 * 1024];
-    let len = json::write(&mut out, value).map_err(|_| Problem::Recovery(Recovery::Lookup))?;
-    out.truncate(len);
-    Ok(json_reply(out))
-}
-
 impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
     /// A driver of the `Auth`.
     async fn slot(&self) -> Result<Slot<'_, S>, Problem> {
@@ -369,21 +306,6 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         now: Reading,
     ) -> Result<Receipt, Problem> {
         slot.commit(proposal, plan, now).await.map_err(problem)
-    }
-
-    /// The artifact of the accepted commit of `proposal`. A receipt after a lost reply has no artifact, so the client
-    /// starts again.
-    async fn artifact(
-        &self,
-        slot: &mut Slot<'_, S>,
-        proposal: (Proposal, Plan),
-        now: Reading,
-    ) -> Result<Vec<u8>, Problem> {
-        let receipt = self.commit(slot, proposal, now).await?;
-        receipt
-            .artifact()
-            .map(<[u8]>::to_vec)
-            .ok_or(Problem::Recovery(Recovery::Restart))
     }
 
     /// Commits the policy record of invitations at its version, once for the store.
@@ -415,10 +337,5 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         })?;
         self.commit(&mut slot, (proposal, Plan::default()), now).await?;
         Ok(())
-    }
-
-    /// The session of `request` and its account.
-    async fn access<B>(&self, request: &Request<B>) -> Result<(Access, Account), Problem> {
-        self.routes.session(request).await
     }
 }

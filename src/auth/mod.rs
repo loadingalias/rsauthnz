@@ -55,6 +55,7 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod cli;
 mod manage;
 mod pool;
 
@@ -71,6 +72,7 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
+use cli::{Cli, Issuer};
 use manage::Invitations;
 pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
 pub use pool::{Admission, Budget};
@@ -152,6 +154,7 @@ struct Inner<S> {
     sessions: Sessions,
     sign_up: SignUp,
     invitations: Option<Invitations>,
+    cli: Option<Cli>,
     limits: Limits,
     /// The handle that each read clones.
     store: S,
@@ -175,6 +178,7 @@ pub struct Builder {
     policy: Policy,
     sign_up: SignUp,
     invitations: Option<Invitations>,
+    cli: Option<Issuer>,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -219,6 +223,21 @@ impl Builder {
     #[must_use]
     pub fn invitations(mut self, policy: impl crate::authz::Policy + Send + Sync + 'static) -> Self {
         self.invitations = Some(Invitations(Arc::new(policy)));
+        self
+    }
+
+    /// The CLI approval, with the issuer key `issuer` in `custody`: a person approves a CLI with a passkey session, and
+    /// the key signs the credential of the CLI. The custody can be the one of the site secret, shared through an `Arc`,
+    /// or another one, such as a custody of the OS vault. The build opens the CLI authority `rsauthnz:cli`. With no
+    /// issuer, each CLI operation refuses with [`Error::Cli`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn cli(mut self, custody: impl Custody + Send + Sync + 'static, issuer: custody::Handle) -> Self {
+        self.cli = Some(Issuer {
+            custody: Box::new(custody),
+            handle: issuer,
+        });
         self
     }
 
@@ -337,12 +356,30 @@ impl Builder {
         let first = free.first_mut().expect("the pool has at least one driver");
         site(first, &form, &check, &authority, self.limits, now).await?;
         let not_before = rp.sign_in_not_before(&mut store.clone()).await?;
+        let cli = match self.cli {
+            Some(issuer) => {
+                let (mut handle, grant) = (store.clone(), cli::grant());
+                let open = crate::local::Authority::open(
+                    &mut handle,
+                    &grant,
+                    cli::authority(),
+                    issuer.handle.clone(),
+                    self.limits,
+                );
+                Some(Cli {
+                    authority: open.await?,
+                    issuer,
+                })
+            }
+            None => None,
+        };
         Ok(Auth {
             inner: Arc::new(Inner {
                 rp,
                 sessions,
                 sign_up: self.sign_up,
                 invitations: self.invitations,
+                cli,
                 limits: self.limits,
                 store,
                 clock: Box::new(clock),
@@ -462,6 +499,7 @@ impl Auth<()> {
             policy: Policy::AAL2,
             sign_up: SignUp::Open,
             invitations: None,
+            cli: None,
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),
@@ -896,6 +934,8 @@ pub enum Error<E> {
     Closed,
     /// The `Auth` has no policy of invitations ([`Builder::invitations`]), so it makes and activates no invitation.
     Invitations,
+    /// The `Auth` has no CLI approval ([`Builder::cli`]).
+    Cli,
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
     SignedOut,
@@ -911,6 +951,8 @@ pub enum Error<E> {
     Session(session::Error),
     /// An account check refused, such as a fresh user verification.
     Account(account::Error),
+    /// An operation of the CLI authority refused.
+    Local(crate::local::Error),
     /// The proposal refused.
     Transition(transition::Error),
     /// The commit did not accept the proposal: the recovery of its conflict, its refusal, or its unknown outcome.
@@ -931,6 +973,7 @@ impl<E> Recover for Error<E> {
             | Self::Secret
             | Self::Closed
             | Self::Invitations
+            | Self::Cli
             | Self::SignedOut
             | Self::Custody(_)
             | Self::Profile(_) => Recovery::Refuse,
@@ -938,6 +981,7 @@ impl<E> Recover for Error<E> {
             Self::Passkey(error) => error.recovery(),
             Self::Session(error) => error.recovery(),
             Self::Account(error) => error.recovery(),
+            Self::Local(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Outcome(recovery) => *recovery,
         }
@@ -955,6 +999,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Secret => f.write_str("the store holds the check value of another site secret"),
             Self::Closed => f.write_str("sign-up is closed"),
             Self::Invitations => f.write_str("the auth has no policy of invitations"),
+            Self::Cli => f.write_str("the auth has no CLI approval"),
             Self::SignedOut => f.write_str("the session serves no request"),
             Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),
@@ -962,6 +1007,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Passkey(error) => error.fmt(f),
             Self::Session(error) => error.fmt(f),
             Self::Account(error) => error.fmt(f),
+            Self::Local(error) => error.fmt(f),
             Self::Transition(error) => error.fmt(f),
             Self::Outcome(recovery) => write!(f, "the commit did not accept the proposal: {recovery:?}"),
             Self::Store(error) => write!(f, "a read of the store failed: {error}"),
@@ -986,6 +1032,12 @@ impl<E> From<session::Error> for Error<E> {
 impl<E> From<account::Error> for Error<E> {
     fn from(error: account::Error) -> Self {
         Self::Account(error)
+    }
+}
+
+impl<E> From<crate::local::Error> for Error<E> {
+    fn from(error: crate::local::Error) -> Self {
+        Self::Local(error)
     }
 }
 

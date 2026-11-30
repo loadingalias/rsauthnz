@@ -51,6 +51,8 @@ With the route set, each journey is one call:
 | `activate(invitation)` | `/invitation/options`, `/invitation/finish` | The account of the invitation and its first passkey. No session: sign in next |
 | `recoveryCode()` | `/recovery-code` | A new recovery code, which ends the earlier one. Show it once. Needs a fresh user verification |
 | `recover(name, code)` | `/recover/options`, `/recover/finish` | A new passkey and a session. Each other passkey and session of the account ends, and the code too |
+| `cliRequest(code)` | `/cli/request` | The CLI of the user code, for the review: `{ name, account, accountId, fingerprint, loopback, approved }` |
+| `cliApprove(code, accountId)` | `/cli/approve` | The approval by the reviewed account. `{ redirect }` for a CLI that listens on this computer: send the browser there. Needs a fresh user verification |
 
 `addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).
 [Quickstart: passkeys and sessions](quickstart.md) gives a complete page with these calls.
