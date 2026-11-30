@@ -274,7 +274,7 @@ impl Grants {
         fresh: &Fresh,
         agent: &Id<Agent>,
         draft: &Draft<'_>,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
@@ -417,7 +417,7 @@ impl Grants {
         &self,
         owner: &Id<Human>,
         draft: &Draft<'_>,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<Vec<Permission>, Error> {
         let latest = now.latest().map_err(Error::Time)?;
@@ -445,7 +445,7 @@ impl Grants {
         draft: &Draft<'_>,
         permissions: Vec<Permission>,
         deadline: Duration,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
         revision: u64,
     ) -> Grant {
@@ -555,7 +555,7 @@ fn locator(authority: &Id<Authority>, owner: &Id<Human>) -> [u8; 16] {
 /// The end of the permit of `policy` for `principal` to do `action` on `resource`, or `None` if the policy permits it
 /// at no time after `latest`, or the permit is of another request or version.
 pub(crate) fn permit(
-    policy: &impl Policy,
+    policy: &(impl Policy + ?Sized),
     principal: &Principal,
     resource: &Id<Resource>,
     action: &Id<Action>,

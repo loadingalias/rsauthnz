@@ -1,4 +1,5 @@
-//! The route set of an [`Auth`]: the passkey sign-up and sign-in, the sign-out, and the sessions of the account.
+//! The route set of an [`Auth`]: the passkey sign-up and sign-in, the sign-out, the sessions, the passkeys, and the
+//! names of the account, invitations, and recovery.
 //!
 //! | Route | Body | Answer |
 //! | --- | --- | --- |
@@ -12,16 +13,31 @@
 //! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the sessions of the account |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
+//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…}]` with each ID in base64url, and the sessions of `GET /sessions` |
+//! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
+//! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
+//! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
+//! | `POST /passkeys/remove` | `{"id":…}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
+//! | `POST /account/rename` | `{"name":…,"displayName":…}` | The names of `GET /session`. A new account name needs a fresh user verification |
+//! | `POST /invitations` | `{"name":…}` | `{"invitation":…}` after the commit: the value, in base64url, for the recipient |
+//! | `POST /invitation/options` | `{"invitation":…}` | The creation options of the first passkey of the invitation |
+//! | `POST /invitation/finish` | `credential.toJSON()` | `{}` after the commit of the activation. Then sign in |
+//! | `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code. Needs a fresh user verification |
+//! | `POST /recover/options` | `{"name":…,"code":…}` | The creation options of the passkey of a recovery |
+//! | `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 //!
 //! Each other path gets `404`. A state change passes the checks of [`Site::check_change`], and a body has at most
-//! [`BODY_BYTES_MAX`] bytes. The session cookie is `__Host-session`. A refusal has the problem response of its
-//! recovery ([`Problem`]): an overload gives `503`, and a session that does not serve clears its cookie.
+//! [`BODY_BYTES_MAX`] bytes. A fresh user verification is a sign-in with user verification at most
+//! [`FRESH_MAX`](rsauthnz::account::FRESH_MAX) ago. The session cookie is `__Host-session`. A refusal has the problem
+//! response of its recovery ([`Problem`]): an overload gives `503`, and a session that does not serve clears its
+//! cookie.
 
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::passkey::{self, Assertion};
-use rsauthnz::session::{Access, Issued};
+use rsauthnz::recovery::Code;
+use rsauthnz::session::{Access, Issued, Page};
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 use rscodec::base64::Profile::Url;
@@ -98,6 +114,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/sessions" if get => self.sessions(&request).await,
             "/sessions/revoke" => self.revoke(&request).await,
             "/sessions/renew" => self.renew(&request).await,
+            "/account" if get => self.account_page(&request).await,
+            "/passkeys/add/options" => self.add_passkey_options(&request).await,
+            "/passkeys/add/finish" => self.add_passkey(&request).await,
+            "/passkeys/rename" => self.rename_passkey(&request).await,
+            "/passkeys/remove" => self.remove_passkey(&request).await,
+            "/account/rename" => self.rename_account(&request).await,
+            "/invitations" => self.invite(&request).await,
+            "/invitation/options" => self.activation_options(&request).await,
+            "/invitation/finish" => self.activate(&request).await,
+            "/recovery-code" => self.recovery_code(&request).await,
+            "/recover/options" => self.recovery_options(&request).await,
+            "/recover/finish" => self.recover(&request).await,
             _ => {
                 let mut response = Response::new(Vec::new());
                 *response.status_mut() = StatusCode::NOT_FOUND;
@@ -125,7 +153,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     async fn sign_up_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
-        let name = field(self.site.json_change(request, BODY_BYTES_MAX)?, "name")?;
+        let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
         let options = self.auth.sign_up_options(&Name::new(&name)?).await.map_err(problem)?;
         Ok(json_reply(options))
     }
@@ -133,7 +161,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn sign_up<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         self.auth.sign_up(&response).await.map_err(problem)?;
-        Ok(json_reply(b"{}".to_vec()))
+        Ok(done())
     }
 
     fn sign_in_options<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
@@ -153,7 +181,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.site.check_change(request)?;
         let (access, _) = self.session(request).await?;
         self.auth.sign_out(&access).await.map_err(problem)?;
-        let mut response = json_reply(b"{}".to_vec());
+        let mut response = done();
         self.site.clear_cookie(response.headers_mut(), SESSION);
         Ok(response)
     }
@@ -174,29 +202,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn sessions<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let (access, _) = self.session(request).await?;
         let page = self.auth.list(&access).await.map_err(problem)?;
-        reply(|place| {
-            place.object(|object| {
-                object.member("sessions").array(|items| {
-                    for session in &page.sessions {
-                        items.item().object(|item| {
-                            item.member("key").base64url(session.key().as_bytes())?;
-                            item.member("current").bool(session.key() == access.session().key())?;
-                            item.member("started").u64(session.started().as_secs())
-                        })?;
-                    }
-                    Ok(())
-                })
-            })
-        })
+        reply(|place| place.object(|object| object.member("sessions").array(|items| sessions(items, &page, &access))))
     }
 
     async fn revoke<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
-        let key = field(self.site.json_change(request, BODY_BYTES_MAX)?, "key")?;
-        let mut bytes = vec![0; Url.decoded_len(key.as_bytes()).map_err(|_| refuse())?];
-        Url.decode(key.as_bytes(), &mut bytes).map_err(|_| refuse())?;
+        let [key] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["key"])?;
+        let bytes = base64url(&key)?;
         let (access, _) = self.session(request).await?;
         self.auth.revoke(&access, &bytes).await.map_err(problem)?;
-        let mut response = json_reply(b"{}".to_vec());
+        let mut response = done();
         if access.session().key().as_bytes() == bytes {
             self.site.clear_cookie(response.headers_mut(), SESSION);
         }
@@ -210,10 +224,130 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.with_session(&issued)
     }
 
+    /// The account page: one session check, the passkeys, and the sessions.
+    async fn account_page<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let (access, account) = self.session(request).await?;
+        let passkeys = self.auth.passkeys(&account).await.map_err(problem)?;
+        let page = self.auth.list(&access).await.map_err(problem)?;
+        let rp_id = self.auth.relying_party().id();
+        reply(|place| {
+            place.object(|object| {
+                object.member("rpId").str(rp_id)?;
+                object.member("userId").base64url(&account.handle().to_bytes())?;
+                object.member("name").str(account.name().as_str())?;
+                object.member("displayName").str(account.display_name())?;
+                object.member("passkeys").array(|items| {
+                    for passkey in &passkeys {
+                        items.item().object(|item| {
+                            item.member("id").base64url(passkey.credential().id())?;
+                            item.member("name").str(passkey.credential().name())
+                        })?;
+                    }
+                    Ok(())
+                })?;
+                object.member("sessions").array(|items| sessions(items, &page, &access))
+            })
+        })
+    }
+
+    async fn add_passkey_options<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        self.site.check_change(request)?;
+        let (access, account) = self.session(request).await?;
+        let options = self.auth.add_passkey_options(&access, &account).await;
+        Ok(json_reply(options.map_err(problem)?))
+    }
+
+    async fn add_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.add_passkey(&access, &response).await.map_err(problem)?;
+        Ok(done())
+    }
+
+    async fn rename_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [id, name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["id", "name"])?;
+        let id = base64url(&id)?;
+        let (access, account) = self.session(request).await?;
+        let renamed = self.auth.rename_passkey(&access, &account, &id, &name).await;
+        renamed.map_err(problem)?;
+        Ok(done())
+    }
+
+    async fn remove_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["id"])?;
+        let id = base64url(&id)?;
+        let (access, account) = self.session(request).await?;
+        self.auth
+            .remove_passkey(&access, &account, &id)
+            .await
+            .map_err(problem)?;
+        let rp_id = self.auth.relying_party().id();
+        reply(|place| place.object(|object| object.member("rpId").str(rp_id)))
+    }
+
+    async fn rename_account<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let body = self.site.json_change(request, BODY_BYTES_MAX)?;
+        let [name, display_name] = fields(body, ["name", "displayName"])?;
+        let name = Name::new(&name)?;
+        let (access, account) = self.session(request).await?;
+        let renamed = self.auth.rename_account(&access, &account, &name, &display_name).await;
+        renamed.map_err(problem)?;
+        let rp_id = self.auth.relying_party().id();
+        reply(|place| {
+            place.object(|object| {
+                object.member("rpId").str(rp_id)?;
+                object.member("userId").base64url(&account.handle().to_bytes())?;
+                object.member("name").str(name.as_str())?;
+                object.member("displayName").str(&display_name)
+            })
+        })
+    }
+
+    async fn invite<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
+        let name = Name::new(&name)?;
+        let (access, _) = self.session(request).await?;
+        let invitation = self.auth.invite(&access, &name).await.map_err(problem)?;
+        reply(|place| place.object(|object| object.member("invitation").base64url(&invitation)))
+    }
+
+    async fn activation_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [value] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["invitation"])?;
+        let options = self.auth.activation_options(&base64url(&value)?).await;
+        Ok(json_reply(options.map_err(problem)?))
+    }
+
+    async fn activate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        self.auth.activate(&response).await.map_err(problem)?;
+        Ok(done())
+    }
+
+    async fn recovery_code<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        self.site.check_change(request)?;
+        let (access, account) = self.session(request).await?;
+        let code = self.auth.recovery_code(&access, &account).await.map_err(problem)?;
+        reply(|place| place.object(|object| object.member("code").str(code.as_str())))
+    }
+
+    async fn recovery_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [name, code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name", "code"])?;
+        let (name, code) = (Name::new(&name)?, Code::parse(code.as_bytes())?);
+        let options = self.auth.recovery_options(&name, &code).await;
+        Ok(json_reply(options.map_err(problem)?))
+    }
+
+    /// A recovery, which opens a new session.
+    async fn recover<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let opened = self.auth.recover(&response).await.map_err(problem)?;
+        self.with_session(&opened.session)
+    }
+
     /// The answer `{}` with the cookie of the session `issued`. A commit gave it, so a refused cookie gives
     /// [`Recovery::Lookup`]: the client loads the current state, and never sends the request again.
     fn with_session(&self, issued: &Issued) -> Result<Response<Vec<u8>>, Problem> {
-        let mut response = json_reply(b"{}".to_vec());
+        let mut response = done();
         self.site
             .set_session(
                 response.headers_mut(),
@@ -241,21 +375,47 @@ const fn refuse() -> Problem {
     Problem::Recovery(Recovery::Refuse)
 }
 
-/// The string member `name` of the JSON object `body`. A missing member refuses.
-fn field(body: &[u8], name: &str) -> Result<Box<str>, Problem> {
+/// The string members `names` of the JSON object `body`, in their order. A missing member refuses.
+fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[Box<str>; N], Problem> {
     let mut scratch = [Slot::EMPTY; 1 + FIELDS.members_max as usize];
     let found = json::read(body, &FIELDS, Rfc8259, &mut scratch, |reader| {
-        let mut found = None;
+        let mut found: [Option<Box<str>>; N] = [const { None }; N];
         let mut members = reader.value().members()?;
         while let Some((key, value)) = members.next()? {
-            if key == name {
+            if let Some(at) = names.iter().position(|name| key == *name) {
                 let mut buffer = [0; FIELDS.string_bytes_max as usize];
-                found = Some(Box::from(value.str()?.decode(&mut buffer)?));
+                found[at] = Some(Box::from(value.str()?.decode(&mut buffer)?));
             }
         }
         Ok(found)
     });
-    found.map_err(|_| refuse())?.ok_or_else(refuse)
+    let found = found.map_err(|_| refuse())?;
+    found.iter().all(Option::is_some).ok_or_else(refuse)?;
+    Ok(found.map(Option::unwrap_or_default))
+}
+
+/// The bytes of the base64url text `text`. Text that is not base64url refuses.
+fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
+    let mut bytes = vec![0; Url.decoded_len(text.as_bytes()).map_err(|_| refuse())?];
+    Url.decode(text.as_bytes(), &mut bytes).map_err(|_| refuse())?;
+    Ok(bytes)
+}
+
+/// The items of the sessions of `page`, from the session of `access`: `{"key":…,"current":…,"started":…}`.
+fn sessions(items: &mut json::Array<'_>, page: &Page, access: &Access) -> Result<(), json::Error> {
+    for session in &page.sessions {
+        items.item().object(|item| {
+            item.member("key").base64url(session.key().as_bytes())?;
+            item.member("current").bool(session.key() == access.session().key())?;
+            item.member("started").u64(session.started().as_secs())
+        })?;
+    }
+    Ok(())
+}
+
+/// The answer `{}` of a change.
+fn done() -> Response<Vec<u8>> {
+    json_reply(b"{}".to_vec())
 }
 
 /// A JSON answer that `value` writes. A route writes it after its commit, so a refused write gives

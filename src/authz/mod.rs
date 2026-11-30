@@ -83,7 +83,7 @@
 //!     store: &mut S,
 //!     evidence: &Evidence,
 //!     (action, resource): (&Id<Action>, &Id<Resource>),
-//!     policy: &impl Policy,
+//!     policy: &(impl Policy + ?Sized),
 //!     mut now: impl FnMut() -> Reading,
 //!     chunks: &[&[u8]],
 //!     mut send: impl FnMut(&[u8]),
@@ -173,7 +173,7 @@ pub fn check(
     evidence: &Evidence,
     action: &Id<Action>,
     resource: &Id<Resource>,
-    policy: &impl Policy,
+    policy: &(impl Policy + ?Sized),
     now: Reading,
 ) -> Result<Checked, Refusal> {
     if let Principal::Agent(_) = evidence.subject() {
@@ -234,7 +234,7 @@ impl Checked {
         &self,
         action: &Id<Action>,
         resource: &Id<Resource>,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<(), Refusal> {
         if *action != self.permit.action || *resource != self.permit.resource {
@@ -264,7 +264,7 @@ impl Checked {
         self.deadline
     }
 
-    fn current(&self, policy: &impl Policy, now: Reading) -> Result<(), Refusal> {
+    fn current(&self, policy: &(impl Policy + ?Sized), now: Reading) -> Result<(), Refusal> {
         if self.permit.version != *policy.version() {
             return Err(Refusal::Stale);
         }

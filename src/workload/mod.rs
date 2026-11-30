@@ -1071,7 +1071,7 @@ impl Pending {
         request: Request<'_>,
         issuer: &Record,
         registration: &Record,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         driver: &mut Driver,
         now: Reading,
         limits: Limits,
@@ -1294,7 +1294,7 @@ impl Revocation<'_> {
     pub fn proposal(
         self,
         registration: &Record,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         driver: &mut Driver,
         now: Reading,
         limits: Limits,
@@ -1395,7 +1395,7 @@ impl IssuerRotation<'_> {
     pub fn proposal(
         self,
         issuer: &Record,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         driver: &mut Driver,
         now: Reading,
         limits: Limits,

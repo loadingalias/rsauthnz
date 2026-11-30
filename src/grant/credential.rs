@@ -268,7 +268,7 @@ impl Grants {
         store: &mut S,
         request: Request<'_>,
         issuer: &Handle,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
         driver: &mut Driver,
     ) -> Result<Pending, Failure<S::Error>> {

@@ -9,6 +9,9 @@ Each operation proposes one commit, and the storage binding of the application a
 transition](transitions.md)). The registration of the new passkey is a [passkey registration](passkeys.md#register),
 and the new session is a [browser session](sessions.md).
 
+For a site, start with [Manage the account](quickstart.md#manage-the-account): one `Auth` and its route set run the
+recovery code and the recovery. This page gives the explicit path, on the same mechanisms.
+
 ## The model
 
 - A **recovery code** (`Code`) is `CODE_BYTES` (16) random bytes from the generator of the caller: 128 bits. Its text

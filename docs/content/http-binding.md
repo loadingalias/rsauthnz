@@ -31,9 +31,25 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the first page of the sessions of the account, `started` in seconds since the Unix epoch |
 | `POST /sessions/revoke` | `{"key":"…"}` | `{}`. Another session than the one of the request needs a fresh user verification |
 | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
+| `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…}]` with each ID in base64url, and the `"sessions"` of `GET /sessions` |
+| `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
+| `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
+| `POST /passkeys/rename` | `{"id":"…","name":"…"}` | `{}` |
+| `POST /passkeys/remove` | `{"id":"…"}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
+| `POST /account/rename` | `{"name":"…","displayName":"…"}` | The names of `GET /session`. A new account name needs a fresh user verification |
+| `POST /invitations` | `{"name":"…"}` | `{"invitation":…}` after the commit: the value for the recipient, in base64url. Needs a policy of invitations |
+| `POST /invitation/options` | `{"invitation":"…"}` | The creation options of the first passkey of the invitation |
+| `POST /invitation/finish` | `credential.toJSON()` | `{}` after the commit of the activation. No session: sign in next |
+| `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code, which ends the earlier one. Needs a fresh user verification |
+| `POST /recover/options` | `{"name":"…","code":"…"}` | The creation options of the passkey of a recovery |
+| `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit. Each other passkey and session of the account ends |
 
 Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
-`routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`).
+`routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is
+a sign-in with user verification at most 5 minutes old ([Fresh user verification](accounts.md#fresh-user-verification)).
+An invitation needs the policy of invitations of the application: `Auth::builder(…).invitations(policy)`. The policy
+permits `auth::invite_action()` on `auth::invite_resource()`, and the store holds the record of its version. With no
+policy, the invitation routes answer `403` with `{"recovery":"refuse"}`.
 
 | Refusal | Answer |
 | --- | --- |
@@ -47,8 +63,7 @@ Each other path gets `404` with no body. Each state change passes `site.check_ch
 In a route of the application, `routes.session(&request).await` gives the session and its account, or the `Problem`
 of the refusal. `routes.auth()` gives the `Auth` for an operation of the explicit path: `auth.slot().await` takes a
 commit driver of its pool, and `slot.commit(proposal, plan, now)` commits on it. `routes::problem(error)` gives the
-`Problem` of an error of the `Auth`. [Run the web example](web-example.md) adds the routes of invitations, recovery,
-passkeys, and the CLI this way.
+`Problem` of an error of the `Auth`. [Run the web example](web-example.md) adds the routes of the CLI this way.
 
 ## Before you start
 

@@ -6,7 +6,7 @@ options from the server and calls the WebAuthn API. Then it sends `credential.to
 calls the Signals API, so that a password manager stays in step with the passkeys of the server. The browser runs each
 ceremony, and the server checks and commits it. The page of the [web example](web-example.md) uses the module.
 
-The module is under 8 KiB. The adapter needs no WebAssembly, local database, or framework.
+The module is under 12 KiB, and 3.3 KB with gzip. The adapter needs no WebAssembly, local database, or framework.
 
 ## Before you start
 
@@ -42,7 +42,17 @@ With the route set, each journey is one call:
 | `sessions()` | `GET /sessions` | The sessions of the account: `{ key, current, started }`, or `[]` with no session |
 | `revoke(key)` | `/sessions/revoke` | The session `key` ends. Another session than this one needs a fresh user verification |
 | `renew()` | `/sessions/renew` | A new identifier for this session |
+| `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions }`, each passkey `{ id, name }`, or `null` with no session |
+| `addPasskey()` | `/passkeys/add/options`, `/passkeys/add/finish` | Another passkey of the account. Needs a fresh user verification |
+| `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name` |
+| `removePasskey(id)` | `/passkeys/remove` | The server never accepts the passkey again, and the call tells the provider with `signalDeleted`. Needs a fresh user verification |
+| `renameAccount(name, displayName)` | `/account/rename` | The new names, which the call gives to the provider with `signalRenamed`. A new name needs a fresh user verification |
+| `invite(name)` | `/invitations` | The invitation of a new account with the name: a value for its recipient |
+| `activate(invitation)` | `/invitation/options`, `/invitation/finish` | The account of the invitation and its first passkey. No session: sign in next |
+| `recoveryCode()` | `/recovery-code` | A new recovery code, which ends the earlier one. Show it once. Needs a fresh user verification |
+| `recover(name, code)` | `/recover/options`, `/recover/finish` | A new passkey and a session. Each other passkey and session of the account ends, and the code too |
 
+`addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).
 [Quickstart: passkeys and sessions](quickstart.md) gives a complete page with these calls.
 
 ## Sign in
@@ -106,9 +116,9 @@ device then learns a change at the next sign-in there.
 
 | Function | When | Signals API call |
 | --- | --- | --- |
-| `signalDeleted({ rpId, credentialId })` | After the deletion of a passkey. `signIn` also calls it after `forget` | `signalUnknownCredential` |
+| `signalDeleted({ rpId, credentialId })` | After the deletion of a passkey. `removePasskey` calls it, and `signIn` calls it after `forget` | `signalUnknownCredential` |
 | `signalAccepted({ rpId, userId, credentialIds })` | After a change of the passkeys of an account, and at each sign-in. `userId` is the user handle. `credentialIds` holds each passkey of the account: the provider hides each other one | `signalAllAcceptedCredentials` |
-| `signalRenamed({ rpId, userId, name, displayName })` | After a rename of the account ([Rename an account](accounts.md#rename-an-account)), and at each sign-in | `signalCurrentUserDetails` |
+| `signalRenamed({ rpId, userId, name, displayName })` | After a rename of the account ([Rename an account](accounts.md#rename-an-account)), which `renameAccount` calls, and at each sign-in | `signalCurrentUserDetails` |
 
 `capabilities()` gives the client capabilities of the browser, such as `conditionalGet` and `conditionalCreate`.
 
@@ -129,7 +139,7 @@ browser takes the related origins of at least five registrable domains, and it c
 
 ## Support
 
-A test on this Mac checks that the module imports nothing and stays under 8 KiB. Another test checks the document of
+A test on this Mac checks that the module imports nothing and stays under 12 KiB. Another test checks the document of
 related origins in the format of WebAuthn Level 3. The ceremony tests on this Mac verify a registration and a
 sign-in from a related origin. The web example records browser and provider results for each operation that ran.
 [Web example support](web-example.md#support).

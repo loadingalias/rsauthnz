@@ -5,6 +5,9 @@ of account names, an invitation that activates a new account, an additional pass
 removal of passkeys, and the fresh user verification that each sensitive change needs. Each operation proposes one
 commit, and the storage binding of the application accepts it ([Propose a transition](transitions.md)).
 
+For a site, start with [Manage the account](quickstart.md#manage-the-account): one `Auth` and its route set run each
+journey below and its commit. This page gives the explicit path, on the same mechanisms.
+
 ## The model
 
 - An **account name** (`Name`) finds an account, such as at a [recovery](recovery.md#recover). It has 1 to

@@ -53,7 +53,7 @@ pub async fn check_agent<S: Store>(
     evidence: &Evidence,
     action: &Id<Action>,
     resource: &Id<Resource>,
-    policy: &impl Policy,
+    policy: &(impl Policy + ?Sized),
     now: Reading,
 ) -> Result<Granted, Failure<S::Error>> {
     let latest = now.latest().map_err(Error::Time)?;
@@ -155,7 +155,7 @@ impl Granted {
         store: &mut S,
         action: &Id<Action>,
         resource: &Id<Resource>,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
         (*action == self.action && *resource == self.resource).ok_or(Error::Permission)?;

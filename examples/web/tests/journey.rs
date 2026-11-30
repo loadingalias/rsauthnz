@@ -255,6 +255,38 @@ async fn a_lost_sign_in_reply_gives_a_session_only_when_the_server_finds_its_rec
     }
 }
 
+/// Contract: a recovery code and the session of a recovery leave the server only with their accepted commit. The receipt
+/// of a lost reply has no code, so the person asks for a new one. A crash before the commit of a recovery gives no
+/// session, and the code still serves.
+#[tokio::test]
+async fn a_lost_recovery_code_and_a_recovery_that_did_not_commit_give_no_secret() {
+    let site = Site::new();
+    let mut laptop = Browser::default();
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let ceremony = ("/sign-up/options", "/sign-up/finish");
+    let handle = site
+        .register(&mut laptop, ceremony, br#"{"name":"alice"}"#, &passkey)
+        .await;
+    site.sign_in(&mut laptop, &passkey, handle).await;
+    let restart = (StatusCode::CONFLICT, r#"{"recovery":"restart"}"#);
+
+    site.memory.inject_application(Fault::LostResponse);
+    let reply = site.send(&mut laptop, "POST", "/recovery-code", b"{}").await;
+    assert_eq!((reply.status, reply.body.as_str()), restart);
+    let code = member(&site.post(&mut laptop, "/recovery-code", b"{}").await, "code");
+
+    let mut new_laptop = Browser::default();
+    let recovered = Passkey::new(Algorithm::Ed25519, -8, 2);
+    let body = format!(r#"{{"name":"alice","code":"{code}"}}"#);
+    let options = site.post(&mut new_laptop, "/recover/options", body.as_bytes()).await;
+    let json = Registration::new(&recovered, RP_ID, ORIGIN, authenticator::challenge(&options)).json();
+    site.memory.inject_application(Fault::CrashBeforeCommit);
+    let reply = site.send(&mut new_laptop, "POST", "/recover/finish", &json).await;
+    assert_eq!((reply.status, reply.body.as_str()), restart);
+    assert!(new_laptop.cookie.is_none());
+    site.post(&mut new_laptop, "/recover/options", body.as_bytes()).await;
+}
+
 #[tokio::test]
 async fn a_request_of_another_site_refuses_before_any_work() {
     let site = Site::new();
@@ -321,11 +353,18 @@ async fn a_new_account_name_needs_a_fresh_verification_and_the_next_options_give
         (reply.status, reply.body)
     };
     let refused = |recovery: &str| (StatusCode::FORBIDDEN, format!(r#"{{"recovery":"{recovery}"}}"#));
+    // A rename answers the new names, which the browser module gives to `signalRenamed`.
+    let renamed = |name: &str, display_name: &str| {
+        let user = base64url(&handle);
+        let names =
+            format!(r#"{{"rpId":"localhost","userId":"{user}","name":"{name}","displayName":"{display_name}"}}"#);
+        (StatusCode::OK, names)
+    };
 
     // After the verification window, a new display name needs only the session, and a new name asks for a new sign-in.
     site.advance(301);
     let body = br#"{"name":"alice","displayName":"Alice Liddell"}"#;
-    assert_eq!(rename(&mut browser, body).await, (StatusCode::OK, "{}".to_owned()));
+    assert_eq!(rename(&mut browser, body).await, renamed("alice", "Alice Liddell"));
     assert!(
         site.account(&mut browser)
             .await
@@ -341,7 +380,7 @@ async fn a_new_account_name_needs_a_fresh_verification_and_the_next_options_give
     for wrong in [br#"{"name":"bob","displayName":"Ally"}"#.as_slice(), long.as_bytes()] {
         assert_eq!(rename(&mut browser, wrong).await, refused("refuse"));
     }
-    assert_eq!(rename(&mut browser, body).await, (StatusCode::OK, "{}".to_owned()));
+    assert_eq!(rename(&mut browser, body).await, renamed("ally", "Ally"));
 
     // The account page gives the new names to `signalRenamed`, and the recovery options of the new name give them to
     // the authenticator. The old name finds no account.
@@ -365,13 +404,10 @@ async fn a_new_account_name_needs_a_fresh_verification_and_the_next_options_give
 }
 
 #[test]
-fn the_page_calls_the_signals_api_at_each_load_and_after_the_removal_of_a_passkey() {
+fn the_page_gives_the_names_and_the_passkeys_of_the_account_to_the_signals_api_at_each_load() {
     let page = include_str!("../www/app.js");
     let (_, load) = page.split_once("async function load()").expect("the load");
     let (load, _) = load.split_once("\n}\n").expect("the end of the load");
-    let (_, after) = load.split_once(r#"change("/passkeys/remove""#).expect("the removal");
-    let (handler, _) = after.split_once("item.append").expect("the end of the handler");
-    assert!(handler.contains("signalDeleted("), "{handler}");
     let (_, tail) = load.rsplit_once("}));").expect("the lists of the account");
     assert!(
         tail.contains("signalRenamed(account)") && tail.contains("signalAccepted("),

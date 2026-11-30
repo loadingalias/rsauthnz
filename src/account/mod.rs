@@ -332,7 +332,7 @@ impl RelyingParty {
     pub fn invite(
         &self,
         evidence: &Evidence,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         invite: &Invite<'_>,
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -445,7 +445,7 @@ impl RelyingParty {
         &self,
         store: &mut S,
         response: &Response,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
         driver: &mut Driver,
     ) -> Result<Activation, Failure<S::Error>> {

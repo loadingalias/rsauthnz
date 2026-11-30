@@ -1,6 +1,7 @@
 // The page of the web example: each action calls the server through the browser adapter of rsauthnz-http.
 import {
-  signIn, signUp, signOut, register, change, renew, revoke, signalDeleted, signalAccepted, signalRenamed, Problem,
+  signIn, signUp, signOut, renew, revoke, account as read, addPasskey, renamePasskey, removePasskey, renameAccount,
+  invite, activate, recoveryCode, recover, signalAccepted, signalRenamed, Problem,
 } from "/rsauthnz.js";
 
 const $ = (id) => document.getElementById(id);
@@ -39,12 +40,10 @@ async function run(action, formId) {
  * the passkeys of the account, so a provider learns a rename or a removal at the next sign-in on its device.
  */
 async function load() {
-  const response = await fetch("/account");
-  const signedIn = response.ok;
-  $("signed-in").hidden = !signedIn;
-  $("signed-out").hidden = signedIn;
-  if (!signedIn) return;
-  const account = await response.json();
+  const account = await read();
+  $("signed-in").hidden = !account;
+  $("signed-out").hidden = !!account;
+  if (!account) return;
   $("account").textContent = `${account.displayName} (${account.name})`;
   $("rename").elements.namedItem("name").value = account.name;
   $("rename").elements.namedItem("displayName").value = account.displayName;
@@ -55,14 +54,11 @@ async function load() {
     rename.textContent = "Rename";
     rename.onclick = () => run(async () => {
       const name = prompt("New name of the passkey");
-      if (name) await change("/passkeys/rename", { id: passkey.id, name });
+      if (name) await renamePasskey(passkey.id, name);
     });
     const remove = document.createElement("button");
     remove.textContent = "Remove";
-    remove.onclick = () => run(async () => {
-      await change("/passkeys/remove", { id: passkey.id });
-      await signalDeleted({ rpId: account.rpId, credentialId: passkey.id });
-    });
+    remove.onclick = () => run(() => removePasskey(passkey.id));
     item.append(" ", rename, " ", remove);
     return item;
   }));
@@ -92,23 +88,19 @@ form("sign-up", async ({ name }) => {
   show("Your passkey is ready. Sign in with it.");
 });
 form("activate", async ({ invitation }) => {
-  await register({ options: "/invitation/options", finish: "/invitation/finish", body: { invitation } });
+  await activate(invitation);
   show("The account is active. Sign in with its passkey.");
 });
 form("recover", async ({ name, code }) => {
-  await register({ options: "/recover/options", finish: "/recover/finish", body: { name, code } });
+  await recover(name, code);
   show("Recovered. Make a new recovery code now: the old code is spent.");
 });
 form("invite", async ({ name }) => {
-  const { invitation } = await change("/invitations", { name });
-  show(`Send this invitation to ${name}: ${invitation}`);
+  show(`Send this invitation to ${name}: ${await invite(name)}`);
 });
-form("rename", (names) => change("/account/rename", names));
-$("add").onclick = () => run(() => register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish" }));
-$("code").onclick = () => run(async () => {
-  const { code } = await change("/recovery-code");
-  show(`Your recovery code, shown once: ${code}`);
-});
+form("rename", ({ name, displayName }) => renameAccount(name, displayName));
+$("add").onclick = () => run(() => addPasskey());
+$("code").onclick = () => run(async () => show(`Your recovery code, shown once: ${await recoveryCode()}`));
 $("renew").onclick = () => run(async () => {
   await renew();
   show("Session renewed.");

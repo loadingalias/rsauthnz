@@ -283,7 +283,7 @@ impl Bridge {
         store: &mut S,
         body: &[u8],
         issuer: &Handle,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
         driver: &mut Driver,
     ) -> Result<Exchange, Failure<S::Error>> {

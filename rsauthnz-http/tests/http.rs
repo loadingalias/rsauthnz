@@ -303,11 +303,11 @@ fn the_related_origins_document_is_the_webauthn_object_of_each_related_origin() 
 }
 
 #[test]
-fn the_browser_module_imports_nothing_and_stays_under_8_kib() {
+fn the_browser_module_imports_nothing_and_stays_under_12_kib() {
     let response = browser_module();
     assert_eq!(response.headers()["content-type"], "text/javascript; charset=utf-8");
     let module = str::from_utf8(response.body()).unwrap();
-    assert!(module.len() <= 8 * 1024, "{} bytes", module.len());
+    assert!(module.len() <= 12 * 1024, "{} bytes", module.len());
     // The positive control: the search sees the statements of the module.
     assert!(module.lines().any(|line| line.starts_with("export ")));
     let imports = module.lines().filter(|line| {
@@ -333,6 +333,30 @@ fn the_sign_in_of_the_module_tells_the_provider_to_forget_only_a_removed_passkey
         ]
     );
     assert!(module.contains(r#"["restart", "check", "verify", "forget"].includes(problem.recovery)"#));
+}
+
+/// A provider keeps offering a passkey until a Signals call reaches it. The removal and the rename of the module give
+/// the provider the result of their commit, so a page needs no Signals call for them.
+#[test]
+fn the_removal_and_the_rename_of_the_module_tell_the_provider_after_their_commit() {
+    let response = browser_module();
+    let module = str::from_utf8(response.body()).unwrap();
+    let (_, remove) = module
+        .split_once("export async function removePasskey(id) {")
+        .expect("the removal");
+    let (remove, _) = remove.split_once("\n}\n").expect("the end of the removal");
+    assert_eq!(
+        remove
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>(),
+        [
+            r#"const { rpId } = await change("/passkeys/remove", { id });"#,
+            "await signalDeleted({ rpId, credentialId: id });"
+        ]
+    );
+    assert!(module.contains(r#"signalRenamed(await change("/account/rename", { name, displayName }));"#));
 }
 
 #[test]

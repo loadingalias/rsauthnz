@@ -1,0 +1,417 @@
+//! The account operations of an [`Auth`]: the passkeys, the names, invitations, and recovery. Each one that commits
+//! takes a driver of the pool, and it releases its artifact, such as an invitation or a session, only after its commit.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+use core::time::Duration;
+
+use rscrypto::{SecretString, SecretVec};
+
+use super::{Auth, Error, Slot, site_id};
+use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name};
+use crate::authz::Policy;
+use crate::id::{Action, Human, Id, Resource};
+use crate::passkey::{self, Decision, Response, UserHandle};
+use crate::recovery::{Code, Passkeys};
+use crate::session::{Access, Opened};
+use crate::store::driver::Plan;
+use crate::store::{Journal, Store};
+use crate::time::Reading;
+use crate::transition::{Outcome, Proposal, Recovery};
+
+/// The lifetime of an invitation of an [`Auth`]: 24 hours. An invitation is a bearer value that makes an account, so
+/// its life is short, and the inviter can send a new one.
+pub const INVITATION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The action that an [`Auth`] asks the policy of invitations to permit at the issue and at the activation of an
+/// invitation: `rsauthnz:account.invite`.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn invite_action() -> Id<Action> {
+    Id::new("rsauthnz", "account.invite").expect("a valid identifier")
+}
+
+/// The resource of [`invite_action`]: `rsauthnz:site`.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn invite_resource() -> Id<Resource> {
+    site_id()
+}
+
+/// The policy of invitations of an [`Auth`] ([`Builder::invitations`](super::Builder::invitations)).
+#[derive(Clone)]
+pub(super) struct Invitations(pub(super) Arc<dyn Policy + Send + Sync>);
+
+impl fmt::Debug for Invitations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Invitations").field(self.0.version()).finish()
+    }
+}
+
+impl<S: Store + Journal + Clone> Auth<S> {
+    /// The passkeys of `account`.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One recovery revision and one page of credentials
+    /// ([`RelyingParty::passkeys`](crate::passkey::RelyingParty::passkeys)).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] if a record has no valid form, and [`Error::Store`] if a read fails.
+    pub async fn passkeys(&self, account: &Account) -> Result<Vec<account::Passkey>, Error<<S as Store>::Error>> {
+        Ok(self.inner.rp.passkeys(&mut self.store(), &account.handle()).await?)
+    }
+
+    /// The options of another passkey of the account of `access`, for
+    /// `PublicKeyCredential.parseCreationOptionsFromJSON()`. It needs a fresh user verification.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads and the commit of the pending registration.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with [`account::Error::Stale`] with no fresh user verification. The errors of
+    /// [`Auth::slot`] and [`Slot::commit`].
+    pub async fn add_passkey_options(
+        &self,
+        access: &Access,
+        account: &Account,
+    ) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let user = account.user();
+        let start = self
+            .inner
+            .rp
+            .start(store, &user, Decision::Add(&fresh, &[]), now, random, driver);
+        let proposal = start.await?;
+        artifact(&mut slot, proposal, now, |bytes| Some(bytes.to_vec())).await
+    }
+
+    /// Another passkey of the account of `access`, from `response`, the response of `navigator.credentials.create()`.
+    /// The fresh user verification must still hold at the commit.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The verification of the registration and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification, and [`Error::Passkey`] for each refusal of the
+    /// registration. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn add_passkey(&self, access: &Access, response: &Response) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, _) = slot.parts();
+        let registration = self.inner.rp.finish(store, response, now, driver).await?;
+        let (proposal, plan) = registration.propose(Decision::Add(&fresh, &[]))?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// A new name `name` of the passkey `id` (its credential ID) of the account of `access`. It needs the session only.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the passkeys and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] with [`passkey::Error::Credential`] if the account has no passkey `id`, and with
+    /// [`passkey::Error::Name`] for a name that is not valid. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn rename_passkey(
+        &self,
+        access: &Access,
+        account: &Account,
+        id: &[u8],
+        name: &str,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let passkey = self.passkey(account, id).await?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (_, driver, random) = slot.parts();
+        let (proposal, plan) = self.inner.rp.rename(access, &passkey, name, now, random, driver)?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The removal of the passkey `id` of the account of `access`. It needs a fresh user verification. The server never
+    /// accepts the passkey again, so the page then tells the provider to forget it (`signalUnknownCredential`).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the passkeys, the reads of the removal, and
+    /// one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification. [`Error::Passkey`] with [`passkey::Error::Credential`] if
+    /// the account has no passkey `id`, and with each refusal of
+    /// [`RelyingParty::remove`](crate::passkey::RelyingParty::remove), such as the last passkey of an account with no
+    /// recovery code. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn remove_passkey(
+        &self,
+        access: &Access,
+        account: &Account,
+        id: &[u8],
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let removed = self.passkey(account, id).await?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let (proposal, plan) = self
+            .inner
+            .rp
+            .remove(store, &fresh, &removed, now, random, driver)
+            .await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The names of the account of `access`: the account name `name` and the display name `display_name`. A new account
+    /// name needs a fresh user verification, because the name finds the account at a recovery. A new display name only
+    /// needs the session.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of a rename and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification for a new account name. [`Error::Passkey`] with
+    /// [`passkey::Error::Taken`] if another account holds `name`, and with [`passkey::Error::Name`] for a display name
+    /// that is not valid. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn rename_account(
+        &self,
+        access: &Access,
+        account: &Account,
+        name: &Name,
+        display_name: &str,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = (account.name() != name)
+            .then(|| Fresh::check(access, FRESH_MAX, now))
+            .transpose()?;
+        let rp = &self.inner.rp;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let (proposal, plan) = match &fresh {
+            None => rp.set_display_name(access, account, display_name, now, random, driver)?,
+            Some(fresh) => {
+                rp.rename_account(store, fresh, name, display_name, now, random, driver)
+                    .await?
+            }
+        };
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// An invitation of a new account with the name `name`, from the session of `access`. The policy of invitations
+    /// ([`Builder::invitations`](super::Builder::invitations)) must permit [`invite_action`] on [`invite_resource`].
+    /// Only the accepted commit gives the invitation: a value of [`INVITATION_BYTES`] that the recipient activates within
+    /// [`INVITATION_LIFETIME`]. The activation claims the name.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One read of the name, the call of the policy, and one
+    /// commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invitations`] with no policy of invitations. [`Error::Passkey`] with [`passkey::Error::Taken`] if an
+    /// account holds `name`, and with [`passkey::Error::Authorization`] if the policy refuses. The errors of
+    /// [`Auth::slot`] and [`Slot::commit`].
+    pub async fn invite(&self, access: &Access, name: &Name) -> Result<SecretVec, Error<<S as Store>::Error>> {
+        let Invitations(policy) = self.inner.invitations.clone().ok_or(Error::Invitations)?;
+        // The activation claims the name. This read only refuses a name that an account holds already.
+        let held = self.inner.rp.find(&mut self.store(), name).await?;
+        held.is_none().ok_or(passkey::Error::Taken)?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (_, driver, random) = slot.parts();
+        let (recipient, handle) = draft(random);
+        let (action, resource) = (invite_action(), invite_resource());
+        let invite = Invite {
+            recipient: &recipient,
+            handle,
+            name,
+            display_name: name.as_str(),
+            action: &action,
+            resource: &resource,
+            lifetime: INVITATION_LIFETIME,
+        };
+        let proposal = self
+            .inner
+            .rp
+            .invite(access.session().evidence(), &*policy, &invite, now, random, driver)?;
+        artifact(&mut slot, proposal, now, |bytes| {
+            let filled = SecretVec::try_fill_with(bytes.len(), |out| {
+                out.copy_from_slice(bytes);
+                Ok::<_, !>(())
+            });
+            filled.ok()
+        })
+        .await
+    }
+
+    /// The options of the activation of the invitation `value`, with the names of its recipient, for
+    /// `PublicKeyCredential.parseCreationOptionsFromJSON()`.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of
+    /// [`RelyingParty::activation_options`](crate::passkey::RelyingParty::activation_options).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] with [`passkey::Error::Invitation`] for a value that is not an open invitation.
+    /// [`Error::Fork`] in a copy of the process that a fork made.
+    pub async fn activation_options(&self, value: &[u8]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        (value.len() == INVITATION_BYTES).ok_or(passkey::Error::Invitation)?;
+        let mut random = self.random()?;
+        let options = self
+            .inner
+            .rp
+            .activation_options(&mut self.store(), value, self.now(), &mut random)
+            .await?;
+        Ok(options)
+    }
+
+    /// The activation of an invitation with `response`: the first passkey of its account and the name of its
+    /// recipient, in one commit that consumes the invitation. The policy of invitations must still permit the action
+    /// of the issuer. Then the recipient signs in.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The verification of the registration and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invitations`] with no policy of invitations. [`Error::Passkey`] for each refusal of
+    /// [`RelyingParty::activate`](crate::passkey::RelyingParty::activate), such as [`passkey::Error::Issuer`] when the
+    /// policy no longer permits it. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn activate(&self, response: &Response) -> Result<(), Error<<S as Store>::Error>> {
+        let Invitations(policy) = self.inner.invitations.clone().ok_or(Error::Invitations)?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, _) = slot.parts();
+        let activation = self.inner.rp.activate(store, response, &*policy, now, driver).await?;
+        let (proposal, plan) = activation.propose(&[])?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// A new recovery code of the account of `access`, which ends the earlier one. It needs a fresh user verification.
+    /// Only the accepted commit gives the text of the code; show it to the person once.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the code and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification. [`Error::Outcome`] with [`Recovery::Restart`] when a lost
+    /// reply leaves a receipt with no code: ask for a new code. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn recovery_code(
+        &self,
+        access: &Access,
+        account: &Account,
+    ) -> Result<SecretString, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let proposal = self
+            .inner
+            .rp
+            .recovery_code(store, &fresh, &account.handle(), now, random, driver)
+            .await?;
+        artifact(&mut slot, proposal, now, |bytes| {
+            let text = core::str::from_utf8(bytes).ok()?;
+            Some(SecretString::from_string(String::from(text)))
+        })
+        .await
+    }
+
+    /// The options of a recovery of the account with the name `name`, with its recovery code `code`, for
+    /// `PublicKeyCredential.parseCreationOptionsFromJSON()`.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of the name and the reads of
+    /// [`RelyingParty::recovery_options`](crate::passkey::RelyingParty::recovery_options).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] with [`passkey::Error::Account`] if no account has the name, and with
+    /// [`passkey::Error::Code`] for a code that is not the code of the account. [`Error::Fork`] in a copy of the
+    /// process that a fork made.
+    pub async fn recovery_options(&self, name: &Name, code: &Code) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        let mut store = self.store();
+        let account = self.inner.rp.find(&mut store, name).await?;
+        let account = account.ok_or(passkey::Error::Account)?;
+        let mut random = self.random()?;
+        let options = self
+            .inner
+            .rp
+            .recovery_options(&mut store, &account.user(), code, self.now(), &mut random)
+            .await?;
+        Ok(options)
+    }
+
+    /// A recovery with `response`: one commit consumes the code, writes the new passkey, ends each other passkey and
+    /// each session of the account, and opens a new session. Only the accepted commit gives the session. Offer a new
+    /// recovery code at once: the recovery consumed the old one.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The verification of the registration and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] for each refusal of the recovery. [`Error::Outcome`] with [`Recovery::Lookup`] when the
+    /// outcome stays unknown: no session. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn recover(&self, response: &Response) -> Result<Opened, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let attempt = self
+            .inner
+            .rp
+            .recover(
+                store,
+                response,
+                &self.inner.sessions,
+                Passkeys::End,
+                now,
+                random,
+                driver,
+            )
+            .await?;
+        let (proposal, plan, opening) = attempt.propose(&[])?;
+        let receipt = slot.commit(proposal, plan, now).await?;
+        opening
+            .release(&Outcome::Accepted(receipt))
+            .ok_or(Error::Outcome(Recovery::Lookup))
+    }
+
+    /// The passkey `id` of `account`.
+    async fn passkey(&self, account: &Account, id: &[u8]) -> Result<account::Passkey, Error<<S as Store>::Error>> {
+        let passkeys = self.passkeys(account).await?;
+        let passkey = passkeys.into_iter().find(|passkey| passkey.credential().id() == id);
+        Ok(passkey.ok_or(passkey::Error::Credential)?)
+    }
+}
+
+/// The identifier and the user handle of a new account, both random, so two servers never draw one. Only the committed
+/// sign-up or activation claims its name.
+pub(super) fn draft(random: &mut rscrypto::ChaCha20Rng) -> (Id<Human>, UserHandle) {
+    let account = Id::new(
+        "rsauthnz",
+        &alloc::format!("account-{:016x}{:016x}", random.next_u64(), random.next_u64()),
+    )
+    .expect("a valid identifier");
+    (account, UserHandle::random(random))
+}
+
+/// Commits `proposal` on `slot`, and gives `take` of the artifact of its receipt: creation options, an invitation, or
+/// the text of a recovery code. `take` puts a secret straight into its owner, which clears it. A receipt after a lost reply
+/// has no artifact, so the client starts again.
+pub(super) async fn artifact<S: Store + Journal + Clone, T>(
+    slot: &mut Slot<'_, S>,
+    (proposal, plan): (Proposal, Plan),
+    now: Reading,
+    take: impl FnOnce(&[u8]) -> Option<T>,
+) -> Result<T, Error<<S as Store>::Error>> {
+    let receipt = slot.commit(proposal, plan, now).await?;
+    receipt
+        .artifact()
+        .and_then(take)
+        .ok_or(Error::Outcome(Recovery::Restart))
+}

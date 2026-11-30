@@ -290,7 +290,7 @@ impl Bridge {
         authorization: &Authorization,
         permissions: &[Permission],
         deadline: Duration,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,

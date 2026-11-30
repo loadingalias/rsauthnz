@@ -1,8 +1,8 @@
 # Run the web example
 
 The web example is a web application on [axum](https://docs.rs/axum/0.8.9). It builds one `Auth` and mounts its
-[route set](http-binding.md#the-route-set), as the [quickstart](quickstart.md) does, and adds its own routes on the
-same `Auth`. A person signs up with a passkey, signs in, names, adds, and removes passkeys, ends
+[route set](http-binding.md#the-route-set), as the [quickstart](quickstart.md) does, and adds the routes of the CLI
+on the same `Auth`. A person signs up with a passkey, signs in, names, adds, and removes passkeys, ends
 sessions, invites a new account, and recovers the account with a code. A person can also approve a native CLI. The page calls the server through the [browser
 adapter](browser-adapter.md).
 
@@ -76,24 +76,25 @@ nothing of the request. After 5 wrong codes, the request is locked, and the CLI 
 
 Each browser change uses a same-origin `POST` with a JSON body. The router reads the body within `BODY_BYTES_MAX` (16 KiB),
 and the handler checks it with `site.json_change` or `site.check_change` before other work. The route set serves the
-sign-up, the sign-in, the renewal, the end of a session, and the sign-out. The handlers of the example serve each other
-step, and commit through `auth.slot()` and `slot.commit`.
+account steps. The handlers of the example serve the CLI steps, and commit through `auth.slot()` and `slot.commit`.
+The example gives its policy of invitations to the builder (`.invitations(policy)`), and commits the record of the
+policy version at its start.
 
 | Step | Routes | Operations |
 | --- | --- | --- |
 | Sign up | `/sign-up/options`, `/sign-up/finish` | The route set: `auth.sign_up_options` and `auth.sign_up`, which run `rp.start` with `Decision::SignUp`, `rp.finish`, and `registration.propose` ([Register](passkeys.md#register)) |
 | Sign in | `/sign-in/options`, `/sign-in/finish` | The route set: `auth.sign_in_options` and `auth.sign_in`, which run `rp.sign_in_read`, `records.verify`, `sign_in.open`, and `opening.release`, then the session cookie ([Sign in](passkeys.md#sign-in)) |
-| The account page | `GET /account` | `sessions.check`, `rp.account`, `rp.passkeys`, and `sessions.list`. The response gives the data of `signalRenamed` and `signalAccepted`: `rpId`, `userId`, `name`, `displayName`, and the `id` of each passkey |
-| Rename the account | `/account/rename` | `rp.rename_account` for a new `name`, with a `Fresh`, and `rp.set_display_name` for a new `displayName` alone, with the session ([Rename an account](accounts.md#rename-an-account)). A name of another account refuses with `Error::Taken` |
-| Rename a passkey | `/passkeys/rename` | `rp.rename`. It needs no fresh user verification |
-| Add a passkey | `/passkeys/add/options`, `/passkeys/add/finish` | `rp.start` and `registration.propose` with `Decision::Add` ([Add a passkey](accounts.md#add-a-passkey)) |
-| Remove a passkey | `/passkeys/remove` | `rp.remove` with a `Fresh`. Its commit writes the removal mark of the passkey ([Remove a passkey](accounts.md#remove-a-passkey)) |
+| The account page | `GET /account` | The route set: one session check, then `auth.passkeys` and `auth.list`. The response gives the data of `signalRenamed` and `signalAccepted`: `rpId`, `userId`, `name`, `displayName`, and the `id` of each passkey |
+| Rename the account | `/account/rename` | The route set: `auth.rename_account`, which runs `rp.rename_account` for a new `name`, with a `Fresh`, and `rp.set_display_name` for a new `displayName` alone, with the session ([Rename an account](accounts.md#rename-an-account)). A name of another account refuses with `Error::Taken` |
+| Rename a passkey | `/passkeys/rename` | The route set: `auth.rename_passkey`, which runs `rp.rename`. It needs no fresh user verification |
+| Add a passkey | `/passkeys/add/options`, `/passkeys/add/finish` | The route set: `auth.add_passkey_options` and `auth.add_passkey`, which run `rp.start` and `registration.propose` with `Decision::Add` ([Add a passkey](accounts.md#add-a-passkey)) |
+| Remove a passkey | `/passkeys/remove` | The route set: `auth.remove_passkey`, which runs `rp.remove` with a `Fresh`. Its commit writes the removal mark of the passkey ([Remove a passkey](accounts.md#remove-a-passkey)) |
 | Renew this session | `/sessions/renew` | The route set: `auth.renew` rotates the identifier. The browser receives its replacement cookie after the commit and stays signed in to the same account |
 | End a session | `/sessions/revoke` | The route set: `auth.revoke`, with `Revoker::Own` for the session of the request, and `Revoker::Fresh` for another one |
-| Invite | `/invitations` | `rp.find` to refuse a name that an account holds, then `rp.invite` under the policy of the example: each account that signed in with user verification may invite ([Issue an invitation](accounts.md#issue-an-invitation)) |
-| Activate an invitation | `/invitation/options`, `/invitation/finish` | `rp.activation_options`, `rp.activate`, and `activation.propose`. The invitation names the account and its name, so the page sends only the invitation value |
-| Make a recovery code | `/recovery-code` | `rp.recovery_code` with a `Fresh`. Only the accepted commit gives the code, and the page shows it once |
-| Recover | `/recover/options`, `/recover/finish` | `rp.recovery_options`, `rp.recover` with `Passkeys::End`, and one `attempt.propose` ([Recover](recovery.md#recover)) |
+| Invite | `/invitations` | The route set: `auth.invite`, which runs `rp.find` to refuse a name that an account holds, then `rp.invite` under the policy of the example: each account that signed in with user verification may invite ([Issue an invitation](accounts.md#issue-an-invitation)) |
+| Activate an invitation | `/invitation/options`, `/invitation/finish` | The route set: `auth.activation_options` and `auth.activate`, which run `rp.activation_options`, `rp.activate`, and `activation.propose`. The invitation names the account and its name, so the page sends only the invitation value |
+| Make a recovery code | `/recovery-code` | The route set: `auth.recovery_code`, which runs `rp.recovery_code` with a `Fresh`. Only the accepted commit gives the code, and the page shows it once |
+| Recover | `/recover/options`, `/recover/finish` | The route set: `auth.recovery_options` and `auth.recover`, which run `rp.recovery_options`, `rp.recover` with `Passkeys::End`, and one `attempt.propose` ([Recover](recovery.md#recover)) |
 | Review or approve a CLI | `/cli/request`, `/cli/approve` | Each commits a check of the user code. `authority.request` shows the device after its commit. `authority.approve` checks fresh verification and commits the approval. For a loopback request, the answer is `{"redirect":"<address>"}`, and the page goes there. |
 | Sign out | `/sign-out` | The route set: `auth.sign_out`, and the cookie ends |
 

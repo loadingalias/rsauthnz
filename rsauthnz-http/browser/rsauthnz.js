@@ -100,6 +100,43 @@ export const revoke = (key) => change("/sessions/revoke", { key });
 /** Gives this session a new identifier. */
 export const renew = () => change("/sessions/renew");
 
+/** The account page: the names of `session`, `passkeys` as `{ id, name }` with `id` in base64url, and the
+ * `sessions`. `null` with no session. */
+export const account = () => read("/account");
+
+/** Adds a passkey to the account. It needs a recent sign-in (recovery `verify`). */
+export const addPasskey = ({ signal, consent } = {}) =>
+  register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish", signal, consent });
+
+/** Gives the passkey `id` the name `name`. */
+export const renamePasskey = (id, name) => change("/passkeys/rename", { id, name });
+
+/** Removes the passkey `id`, and the provider forgets it. It needs a recent sign-in. */
+export async function removePasskey(id) {
+  const { rpId } = await change("/passkeys/remove", { id });
+  await signalDeleted({ rpId, credentialId: id });
+}
+
+/** Gives the account the name `name` and the display name `displayName`, and the provider shows them. A new name needs
+ * a recent sign-in. */
+export const renameAccount = async (name, displayName) =>
+  signalRenamed(await change("/account/rename", { name, displayName }));
+
+/** An invitation of a new account with the name `name`: a value for its recipient. */
+export const invite = async (name) => (await change("/invitations", { name })).invitation;
+
+/** Makes the account of the invitation `invitation` and its first passkey. Then sign in with it. */
+export const activate = (invitation, { signal, consent } = {}) =>
+  register({ options: "/invitation/options", finish: "/invitation/finish", body: { invitation }, signal, consent });
+
+/** A new recovery code of the account, which ends the earlier one. Show it once. It needs a recent sign-in. */
+export const recoveryCode = async () => (await change("/recovery-code")).code;
+
+/** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
+ * session of the account ends, and the code too: give the person a new one. */
+export const recover = (name, code, { signal, consent } = {}) =>
+  register({ options: "/recover/options", finish: "/recover/finish", body: { name, code }, signal, consent });
+
 /** A JSON state change with no ceremony: a `POST` of `body` to `path`. It gives the JSON of the response, or throws a
  * `Problem`. A request with no response can have committed, so its recovery is `check`. */
 export function change(path, body = {}, { signal } = {}) {

@@ -27,23 +27,20 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::routing::get;
 use http::{Request, Response};
-use rsauthnz::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name};
-use rsauthnz::auth::{Admission, Auth, Budget, Slot};
+use rsauthnz::account::Account;
+use rsauthnz::auth::{self, Admission, Auth, Budget, Slot};
 use rsauthnz::authz::{self, Permit, Requirements};
 use rsauthnz::cbor::Value;
-use rsauthnz::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
+use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::local;
-use rsauthnz::passkey::{self, Decision, UserHandle};
-use rsauthnz::recovery::{Code, Passkeys};
 use rsauthnz::session::{self, Access};
 use rsauthnz::store::driver::Plan;
 use rsauthnz::store::{self, Journal, Store};
 use rsauthnz::time::Reading;
-use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal, Receipt, Recovery};
+use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal, Receipt, Recovery};
 use rsauthnz_http::routes::problem;
 use rsauthnz_http::{Problem, Refusal, Routes, json as json_reply};
-use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot as JsonSlot};
 use rscrypto::ChaCha20Rng;
 
@@ -76,21 +73,17 @@ const SESSION_POLICY: session::Policy = session::Policy {
     grace: Duration::from_secs(30),
 };
 
-/// The lifetime of an invitation.
-const INVITATION_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// The clock of the host: a time reading with a known bound.
 pub type Clock = Arc<dyn Fn() -> Reading + Send + Sync>;
 
 /// A handler's answer, or the problem response of its refusal.
 type Reply = Result<Response<Vec<u8>>, Problem>;
 
-/// The application: the route set of its `Auth`, the CLI authority, its issuer key, and the policy of invitations.
+/// The application: the route set of its `Auth`, the CLI authority, and its issuer key.
 pub struct App<S> {
     routes: Routes<S>,
     cli: local::Authority,
     issuer: keys::Keys,
-    policy: Invitations,
 }
 
 impl<S> core::fmt::Debug for App<S> {
@@ -124,8 +117,15 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
                 burst: COMMIT_BURST,
             }),
         };
+        let version =
+            AuthorityVersion::new(auth::authority(), &[1]).map_err(|error| format!("the version: {error}"))?;
+        let invitations = Invitations {
+            version: version.clone(),
+            expires: clock().estimate() + Duration::from_secs(30 * 24 * 60 * 60),
+        };
         let build = Auth::builder(origin, "Web example")
             .policy(SESSION_POLICY)
+            .invitations(invitations)
             .drivers(DRIVERS)
             .admission(admission)
             .random(random)
@@ -139,19 +139,10 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         let cli = local::Authority::open(&mut handle, &grant, id("cli"), issuer.handle.clone(), auth.limits());
         let cli = wait(cli).map_err(|error| format!("the CLI authority: {error}"))?;
         let now = auth.now();
-        let policy = Invitations {
-            version: AuthorityVersion::new(auth.authority().clone(), &[1])
-                .map_err(|error| format!("the version: {error}"))?,
-            expires: now.estimate() + Duration::from_secs(30 * 24 * 60 * 60),
-        };
         let routes = Routes::new(auth).map_err(|error| format!("the routes: {error}"))?;
-        let app = Self {
-            routes,
-            cli,
-            issuer,
-            policy,
-        };
-        wait(app.policy_record(now)).map_err(|problem| format!("the commit of the policy: {problem:?}"))?;
+        let app = Self { routes, cli, issuer };
+        let record = app.policy_record(version, now);
+        wait(record).map_err(|problem| format!("the commit of the policy: {problem:?}"))?;
         Ok(app)
     }
 
@@ -170,18 +161,6 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
             "/cli/credential" => self.cli_credential(&request).await,
             "/cli/challenge" => self.cli_challenge(&request).await,
             "/cli/status" => self.cli_status(&request).await,
-            "/account" => self.account(&request).await,
-            "/account/rename" => self.rename_account(&request).await,
-            "/passkeys/rename" => self.rename(&request).await,
-            "/passkeys/remove" => self.remove(&request).await,
-            "/passkeys/add/options" => self.add_options(&request).await,
-            "/passkeys/add/finish" => self.add_finish(&request).await,
-            "/invitations" => self.invite(&request).await,
-            "/invitation/options" => self.activation_options(&request).await,
-            "/invitation/finish" => self.activate(&request).await,
-            "/recovery-code" => self.recovery_code(&request).await,
-            "/recover/options" => self.recovery_options(&request).await,
-            "/recover/finish" => self.recover(&request).await,
             _ => return self.routes.serve(request).await,
         };
         served.unwrap_or_else(|problem| problem.response(self.routes.site()))
@@ -290,7 +269,7 @@ impl authz::Policy for Invitations {
     }
 
     fn resolve(&self, request: &authz::Request<'_>) -> Option<Permit> {
-        (*request.action == id("account.invite") && *request.resource == id("site")).then(|| Permit {
+        (*request.action == auth::invite_action() && *request.resource == auth::invite_resource()).then(|| Permit {
             principal: request.principal.clone(),
             action: request.action.clone(),
             resource: request.resource.clone(),
@@ -376,20 +355,6 @@ fn reply(value: impl FnOnce(json::Place<'_>) -> Result<(), json::Error>) -> Repl
     Ok(json_reply(out))
 }
 
-/// The answer `{}` of a change.
-fn done() -> Reply {
-    Ok(json_reply(b"{}".to_vec()))
-}
-
-/// The bytes of the base64url text `text`.
-fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
-    let text = text.as_bytes();
-    let mut out = vec![0; Url.decoded_len(text).map_err(|_| Problem::Recovery(Recovery::Refuse))?];
-    Url.decode(text, &mut out)
-        .map_err(|_| Problem::Recovery(Recovery::Refuse))?;
-    Ok(out)
-}
-
 impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
     /// A driver of the `Auth`.
     async fn slot(&self) -> Result<Slot<'_, S>, Problem> {
@@ -422,7 +387,7 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
     }
 
     /// Commits the policy record of invitations at its version, once for the store.
-    async fn policy_record(&self, now: Reading) -> Result<(), Problem> {
+    async fn policy_record(&self, version: AuthorityVersion, now: Reading) -> Result<(), Problem> {
         let key = store::policy_key(self.auth().authority());
         if Store::read(&mut self.auth().store(), &key)
             .await
@@ -444,7 +409,7 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         proposal.read(Dependency::Absent(key.clone()))?;
         proposal.change(Change::Write {
             key,
-            version: self.policy.version.clone(),
+            version,
             end: None,
             data: Box::from(*b"each account may invite"),
         })?;
@@ -455,298 +420,5 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
     /// The session of `request` and its account.
     async fn access<B>(&self, request: &Request<B>) -> Result<(Access, Account), Problem> {
         self.routes.session(request).await
-    }
-
-    /// The account and the fresh user verification of the session of `request`.
-    async fn fresh<B>(&self, request: &Request<B>) -> Result<(Access, Fresh, Account), Problem> {
-        let (access, account) = self.access(request).await?;
-        let fresh = Fresh::check(&access, FRESH_MAX, self.auth().now())?;
-        Ok((access, fresh, account))
-    }
-
-    /// The identifier and the user handle of a new account, both random, so two servers never draw one. Only the
-    /// committed activation claims its name.
-    fn draft(random: &mut ChaCha20Rng) -> (Id<Human>, UserHandle) {
-        let serial = random.next_u64();
-        (id(&format!("u-{serial:016x}")), UserHandle::random(random))
-    }
-
-    /// The account, its passkeys, and its sessions. The current session is the one of the request. The relying party
-    /// ID, the user handle, the names, and the IDs of the passkeys are the data of `signalRenamed` and
-    /// `signalAccepted`, which the page calls at each load.
-    async fn account(&self, request: &Request<Bytes>) -> Reply {
-        let (access, account) = self.access(request).await?;
-        let auth = self.auth();
-        let passkeys = auth
-            .relying_party()
-            .passkeys(&mut auth.store(), &account.handle())
-            .await?;
-        let page = auth.list(&access).await.map_err(problem)?;
-        reply(|place| {
-            place.object(|object| {
-                object.member("rpId").str(auth.relying_party().id())?;
-                object.member("userId").base64url(&account.handle().to_bytes())?;
-                object.member("name").str(account.name().as_str())?;
-                object.member("displayName").str(account.display_name())?;
-                object.member("passkeys").array(|items| {
-                    for passkey in &passkeys {
-                        items.item().object(|item| {
-                            item.member("id").base64url(passkey.credential().id())?;
-                            item.member("name").str(passkey.credential().name())
-                        })?;
-                    }
-                    Ok(())
-                })?;
-                object.member("sessions").array(|items| {
-                    for session in &page.sessions {
-                        items.item().object(|item| {
-                            item.member("key").base64url(session.key().as_bytes())?;
-                            item.member("current").bool(session.key() == access.session().key())
-                        })?;
-                    }
-                    Ok(())
-                })
-            })
-        })
-    }
-
-    /// The passkey `id` (base64url) of `account`.
-    async fn passkey(&self, account: &Account, id: &str) -> Result<account::Passkey, Problem> {
-        let id = base64url(id)?;
-        let auth = self.auth();
-        let passkeys = auth
-            .relying_party()
-            .passkeys(&mut auth.store(), &account.handle())
-            .await?;
-        passkeys
-            .into_iter()
-            .find(|passkey| passkey.credential().id() == id)
-            .ok_or(Problem::Recovery(Recovery::Refuse))
-    }
-
-    /// A new name of a passkey of the account. A rename needs no fresh user verification, and the page makes no
-    /// Signals call: a provider keeps its own label of a passkey.
-    async fn rename(&self, request: &Request<Bytes>) -> Reply {
-        let [id, text] = fields(self.routes.site().json_change(request, BODY_BYTES_MAX)?, ["id", "name"])?;
-        let (access, account) = self.access(request).await?;
-        let passkey = self.passkey(&account, &id).await?;
-        let now = self.auth().now();
-        let mut slot = self.slot().await?;
-        let (_, driver, random) = slot.parts();
-        let proposal = self
-            .auth()
-            .relying_party()
-            .rename(&access, &passkey, &text, now, random, driver)?;
-        self.commit(&mut slot, proposal, now).await?;
-        done()
-    }
-
-    /// The removal of a passkey of the account, with a fresh user verification. The page then calls `signalDeleted`
-    /// with the ID of the passkey, and its next load calls `signalAccepted`.
-    async fn remove(&self, request: &Request<Bytes>) -> Reply {
-        let [id] = fields(self.routes.site().json_change(request, BODY_BYTES_MAX)?, ["id"])?;
-        let (_, fresh, account) = self.fresh(request).await?;
-        let removed = self.passkey(&account, &id).await?;
-        let now = self.auth().now();
-        let mut slot = self.slot().await?;
-        let (store, driver, random) = slot.parts();
-        let proposal = self
-            .auth()
-            .relying_party()
-            .remove(store, &fresh, &removed, now, random, driver)
-            .await?;
-        self.commit(&mut slot, proposal, now).await?;
-        done()
-    }
-
-    /// A new name and a new display name of the account of the session. A new name needs a fresh user verification,
-    /// because the name finds the account at a recovery. A new display name needs only the session. The next load of
-    /// the page gives the new names to `signalRenamed`.
-    async fn rename_account(&self, request: &Request<Bytes>) -> Reply {
-        let site = self.routes.site();
-        let [text, display_name] = fields(site.json_change(request, BODY_BYTES_MAX)?, ["name", "displayName"])?;
-        let name = Name::new(&text)?;
-        let (access, account) = self.access(request).await?;
-        let now = self.auth().now();
-        let rp = self.auth().relying_party();
-        let fresh = if *account.name() == name {
-            None
-        } else {
-            Some(Fresh::check(&access, FRESH_MAX, now)?)
-        };
-        let mut slot = self.slot().await?;
-        let (store, driver, random) = slot.parts();
-        let proposal = match &fresh {
-            None => rp.set_display_name(&access, &account, &display_name, now, random, driver)?,
-            Some(fresh) => {
-                rp.rename_account(store, fresh, &name, &display_name, now, random, driver)
-                    .await?
-            }
-        };
-        self.commit(&mut slot, proposal, now).await?;
-        done()
-    }
-
-    /// The options of an additional passkey of the account, with a fresh user verification.
-    async fn add_options(&self, request: &Request<Bytes>) -> Reply {
-        self.routes.site().check_change(request)?;
-        let (_, fresh, account) = self.fresh(request).await?;
-        let now = self.auth().now();
-        let mut slot = self.slot().await?;
-        let (store, driver, random) = slot.parts();
-        let user = account.user();
-        let start = self
-            .auth()
-            .relying_party()
-            .start(store, &user, Decision::Add(&fresh, &[]), now, random, driver);
-        let proposal = start.await?;
-        Ok(json_reply(self.artifact(&mut slot, proposal, now).await?))
-    }
-
-    /// An additional passkey of the account. The verification must still hold at the commit.
-    async fn add_finish(&self, request: &Request<Bytes>) -> Reply {
-        let response = passkey::Response::parse(self.routes.site().json_change(request, BODY_BYTES_MAX)?)?;
-        let (_, fresh, _) = self.fresh(request).await?;
-        let now = self.auth().now();
-        let mut slot = self.slot().await?;
-        let (store, driver, _) = slot.parts();
-        let registration = self
-            .auth()
-            .relying_party()
-            .finish(store, &response, now, driver)
-            .await?;
-        self.commit(&mut slot, registration.propose(Decision::Add(&fresh, &[]))?, now)
-            .await?;
-        done()
-    }
-
-    /// An invitation of a new account with the name of the request, from the session of the request. Only the
-    /// accepted commit gives its value.
-    async fn invite(&self, request: &Request<Bytes>) -> Reply {
-        let [text] = fields(self.routes.site().json_change(request, BODY_BYTES_MAX)?, ["name"])?;
-        let name = Name::new(&text)?;
-        let (access, _) = self.access(request).await?;
-        let auth = self.auth();
-        // The activation claims the name. This read only refuses a name that an account holds already.
-        let held = auth.relying_party().find(&mut auth.store(), &name).await?;
-        held.is_none().ok_or(passkey::Error::Taken)?;
-        let now = auth.now();
-        let mut slot = self.slot().await?;
-        let (_, driver, random) = slot.parts();
-        let (recipient, handle) = Self::draft(random);
-        let (action, resource): (Id<Action>, Id<Resource>) = (id("account.invite"), id("site"));
-        let invite = Invite {
-            recipient: &recipient,
-            handle,
-            name: &name,
-            display_name: name.as_str(),
-            action: &action,
-            resource: &resource,
-            lifetime: INVITATION_LIFETIME,
-        };
-        let proposal =
-            auth.relying_party()
-                .invite(access.session().evidence(), &self.policy, &invite, now, random, driver)?;
-        let value = self.artifact(&mut slot, proposal, now).await?;
-        reply(|place| place.object(|object| object.member("invitation").base64url(&value)))
-    }
-
-    /// The options of the activation of an invitation, with the names of its recipient.
-    async fn activation_options(&self, request: &Request<Bytes>) -> Reply {
-        let [value] = fields(self.routes.site().json_change(request, BODY_BYTES_MAX)?, ["invitation"])?;
-        let value = base64url(&value)?;
-        (value.len() == INVITATION_BYTES).ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let auth = self.auth();
-        let mut random = auth.random().map_err(problem)?;
-        let options = auth
-            .relying_party()
-            .activation_options(&mut auth.store(), &value, auth.now(), &mut random)
-            .await?;
-        Ok(json_reply(options))
-    }
-
-    /// The activation of an invitation: its first passkey and the name of its recipient, in one commit that consumes
-    /// the invitation.
-    async fn activate(&self, request: &Request<Bytes>) -> Reply {
-        let response = passkey::Response::parse(self.routes.site().json_change(request, BODY_BYTES_MAX)?)?;
-        let now = self.auth().now();
-        let mut slot = self.slot().await?;
-        let (store, driver, _) = slot.parts();
-        let activation = self
-            .auth()
-            .relying_party()
-            .activate(store, &response, &self.policy, now, driver)
-            .await?;
-        self.commit(&mut slot, activation.propose(&[])?, now).await?;
-        done()
-    }
-
-    /// A new recovery code of the account, with a fresh user verification. Only the accepted commit gives its text.
-    async fn recovery_code(&self, request: &Request<Bytes>) -> Reply {
-        self.routes.site().check_change(request)?;
-        let (_, fresh, account) = self.fresh(request).await?;
-        let now = self.auth().now();
-        let mut slot = self.slot().await?;
-        let (store, driver, random) = slot.parts();
-        let code = self
-            .auth()
-            .relying_party()
-            .recovery_code(store, &fresh, &account.handle(), now, random, driver)
-            .await?;
-        let text = self.artifact(&mut slot, code, now).await?;
-        let text = core::str::from_utf8(&text).map_err(|_| Problem::Recovery(Recovery::Restart))?;
-        reply(|place| place.object(|object| object.member("code").str(text)))
-    }
-
-    /// The options of a recovery of the account with the name of the request, with its code.
-    async fn recovery_options(&self, request: &Request<Bytes>) -> Reply {
-        let [text, code] = fields(
-            self.routes.site().json_change(request, BODY_BYTES_MAX)?,
-            ["name", "code"],
-        )?;
-        let auth = self.auth();
-        let mut store = auth.store();
-        let account = auth
-            .relying_party()
-            .find(&mut store, &Name::new(&text)?)
-            .await?
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
-        let code = Code::parse(code.as_bytes())?;
-        let mut random = auth.random().map_err(problem)?;
-        let options = auth
-            .relying_party()
-            .recovery_options(&mut store, &account.user(), &code, auth.now(), &mut random)
-            .await?;
-        Ok(json_reply(options))
-    }
-
-    /// A recovery: one commit consumes the code, writes the new passkey, ends each other passkey and each session that
-    /// fits, and opens a new session. The page offers a new code at once.
-    async fn recover(&self, request: &Request<Bytes>) -> Reply {
-        let response = passkey::Response::parse(self.routes.site().json_change(request, BODY_BYTES_MAX)?)?;
-        let auth = self.auth();
-        let now = auth.now();
-        let mut slot = self.slot().await?;
-        let (store, driver, random) = slot.parts();
-        let attempt = auth
-            .relying_party()
-            .recover(store, &response, auth.sessions(), Passkeys::End, now, random, driver)
-            .await?;
-        let (proposal, plan, opening) = attempt.propose(&[])?;
-        let receipt = self.commit(&mut slot, (proposal, plan), now).await?;
-        let opened = opening
-            .release(&Outcome::Accepted(receipt))
-            .ok_or(Problem::Recovery(Recovery::Lookup))?;
-        let mut response = json_reply(b"{}".to_vec());
-        self.routes
-            .site()
-            .set_session(
-                response.headers_mut(),
-                rsauthnz_http::routes::SESSION,
-                opened.session.identifier(),
-                opened.session.max_age(now),
-            )
-            .map_err(|_| Problem::Recovery(Recovery::Lookup))?;
-        Ok(response)
     }
 }

@@ -55,10 +55,11 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod manage;
 mod pool;
 
 use alloc::boxed::Box;
-use alloc::format;
+
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -70,6 +71,8 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
+use manage::Invitations;
+pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
 
@@ -77,9 +80,9 @@ use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::custody::{self, Custody, KeyId};
-use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
+use crate::id::{Authority, AuthorityVersion, Id, Principal};
 use crate::limits::Limits;
-use crate::passkey::{self, Assertion, Decision, RelyingParty, User, UserHandle};
+use crate::passkey::{self, Assertion, Decision, RelyingParty, User};
 use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Policy, Revoker, Sessions};
 use crate::store::driver::{self, Driver, Plan, Status};
 use crate::store::{self, Journal, Kind, Profile, Store};
@@ -148,6 +151,7 @@ struct Inner<S> {
     rp: RelyingParty,
     sessions: Sessions,
     sign_up: SignUp,
+    invitations: Option<Invitations>,
     limits: Limits,
     /// The handle that each read clones.
     store: S,
@@ -170,6 +174,7 @@ pub struct Builder {
     rp_id: Option<String>,
     policy: Policy,
     sign_up: SignUp,
+    invitations: Option<Invitations>,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -202,6 +207,18 @@ impl Builder {
     #[must_use]
     pub const fn sign_up(mut self, sign_up: SignUp) -> Self {
         self.sign_up = sign_up;
+        self
+    }
+
+    /// The policy of invitations of the application. An invitation asks it to permit [`invite_action`] on
+    /// [`invite_resource`] at its issue and at its activation. The store must hold the record of its version
+    /// ([`store::policy_key`]). With no policy, [`Auth::invite`] and [`Auth::activate`] refuse with
+    /// [`Error::Invitations`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn invitations(mut self, policy: impl crate::authz::Policy + Send + Sync + 'static) -> Self {
+        self.invitations = Some(Invitations(Arc::new(policy)));
         self
     }
 
@@ -325,6 +342,7 @@ impl Builder {
                 rp,
                 sessions,
                 sign_up: self.sign_up,
+                invitations: self.invitations,
                 limits: self.limits,
                 store,
                 clock: Box::new(clock),
@@ -344,6 +362,15 @@ fn system() -> Option<ChaCha20Rng> {
         all(target_family = "wasm", target_os = "unknown") => None,
         _ => Some(crate::random::system()),
     }
+}
+
+/// The authority of the records of each [`Auth`]: `rsauthnz:site`. A policy of the application, such as the policy of
+/// invitations, names it in its version.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn authority() -> Id<Authority> {
+    site_id()
 }
 
 /// The identifier `site` of the kind `K` in the namespace of this crate: the authority of the records of an [`Auth`],
@@ -434,6 +461,7 @@ impl Auth<()> {
             rp_id: None,
             policy: Policy::AAL2,
             sign_up: SignUp::Open,
+            invitations: None,
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),
@@ -540,14 +568,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
-        let account = Id::<Human>::new(
-            "rsauthnz",
-            &format!("account-{:016x}{:016x}", random.next_u64(), random.next_u64()),
-        )
-        .expect("a valid identifier");
+        let (account, handle) = manage::draft(random);
         let user = User {
             account: &account,
-            handle: UserHandle::random(random),
+            handle,
             name,
             display_name: name.as_str(),
         };
@@ -555,12 +579,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .inner
             .rp
             .start(store, &user, Decision::SignUp(&[]), now, random, driver);
-        let (proposal, plan) = start.await?;
-        let receipt = slot.commit(proposal, plan, now).await?;
-        receipt
-            .artifact()
-            .map(<[u8]>::to_vec)
-            .ok_or(Error::Outcome(Recovery::Restart))
+        let proposal = start.await?;
+        manage::artifact(&mut slot, proposal, now, |bytes| Some(bytes.to_vec())).await
     }
 
     /// The first passkey of a new account, from the response of `navigator.credentials.create()`. Its commit claims the
@@ -783,8 +803,8 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         let inner = &auth.inner;
         let driven = self.driven();
         driven.random.origin().is_current().ok_or(Error::Fork)?;
-        // A request that stopped while the store worked on an effect of this driver lost its output. The run gives it as
-        // a crash, so the start below settles the cut work before this request.
+        // A request that stopped while the store worked on an effect of this driver lost its output. The run gives it
+        // as a crash, so the start below settles the cut work before this request.
         driven.driver.run(&mut driven.store).await.map_err(Error::Driver)?;
         if driven.driver.status() != Status::Serving {
             start(driven, now).await?;
@@ -874,6 +894,8 @@ pub enum Error<E> {
     Secret,
     /// Sign-up is closed: an invitation makes each account.
     Closed,
+    /// The `Auth` has no policy of invitations ([`Builder::invitations`]), so it makes and activates no invitation.
+    Invitations,
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
     SignedOut,
@@ -908,6 +930,7 @@ impl<E> Recover for Error<E> {
             | Self::Fork
             | Self::Secret
             | Self::Closed
+            | Self::Invitations
             | Self::SignedOut
             | Self::Custody(_)
             | Self::Profile(_) => Recovery::Refuse,
@@ -931,6 +954,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Fork => f.write_str("this process is a copy that a fork made"),
             Self::Secret => f.write_str("the store holds the check value of another site secret"),
             Self::Closed => f.write_str("sign-up is closed"),
+            Self::Invitations => f.write_str("the auth has no policy of invitations"),
             Self::SignedOut => f.write_str("the session serves no request"),
             Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),

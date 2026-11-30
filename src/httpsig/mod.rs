@@ -694,7 +694,7 @@ impl Checked {
         store: &mut S,
         action: &Id<Action>,
         resource: &Id<Resource>,
-        policy: &impl Policy,
+        policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<Pending, Failure<S::Error>> {
         let floor = store
