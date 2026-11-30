@@ -1,5 +1,6 @@
 //! The loopback server used by both web example binaries.
 
+#[cfg(not(target_os = "linux"))]
 use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use rsauthnz_conformance::memory::{Memory, Schedule};
 
 /// The bound of the system clock that the operator states, on a system that gives none: macOS and Windows. On Linux,
 /// the kernel gives its maximum error, and a clock that is not synchronized has no bound, so the start refuses.
+#[cfg(not(target_os = "linux"))]
 const STATED_BOUND: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy)]
@@ -49,10 +51,8 @@ pub(crate) fn run(
 ) -> Result<(), Box<dyn core::error::Error>> {
     let origin = transport.origin();
     let system = PhysicalClock::new()?;
-    let system = cfg_select! {
-        target_os = "linux" => system,
-        _ => system.with_bound(STATED_BOUND),
-    };
+    #[cfg(not(target_os = "linux"))]
+    let system = system.with_bound(STATED_BOUND);
     let clock: web::Clock = Arc::new(move || system.read());
     let store = Memory::new(Schedule::None)
         .with_retention(web::RETENTION)
