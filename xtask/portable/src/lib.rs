@@ -315,7 +315,7 @@ impl HostCustody {
     }
 
     /// A new composite key.
-    fn key(&self, random: &mut ChaCha20Rng) -> Result<Handle, String> {
+    fn new_key(&self, random: &mut ChaCha20Rng) -> Result<Handle, String> {
         let id = KeyId::random(random);
         Custody::enroll(self, id, Algorithm::MlDsa65Ed25519, random).map_err(|error| format!("an enroll: {error}"))
     }
@@ -384,6 +384,21 @@ impl Custody for HostCustody {
             .ok_or(custody::Error::Unknown)?;
         keys.swap_remove(index);
         Ok(())
+    }
+
+    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
+        let held = self
+            .keys
+            .borrow()
+            .iter()
+            .find(|(handle, _)| handle.id() == id)
+            .map(|(handle, _)| handle.clone());
+        match held {
+            Some(handle) => (handle.algorithm() == algorithm)
+                .then_some(handle)
+                .ok_or(custody::Error::Mismatch),
+            None => Custody::enroll(self, id, algorithm, random),
+        }
     }
 
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
@@ -477,7 +492,7 @@ fn artifact(memory: &mut Memory, driver: &mut Driver, proposal: (Proposal, Plan)
 /// it. The audience verifies it, and the holder proves possession of the key.
 fn credential_journey(random: &mut ChaCha20Rng, now: Reading) -> Result<Journey, String> {
     let custody = HostCustody::default();
-    let (issuer, holder) = (custody.key(random)?, custody.key(random)?);
+    let (issuer, holder) = (custody.new_key(random)?, custody.new_key(random)?);
     let (issuer_key, holder_public) = (trusted(&issuer)?, holder.public_key());
     let claims = Claims::new(
         id("authority")?,
@@ -840,7 +855,7 @@ fn local_journey(random: &mut ChaCha20Rng, now: Reading) -> Result<LocalJourney,
     random.fill_bytes(&mut seed);
     let mut random = ChaCha20Rng::from_seed(seed);
     let custody = HostCustody::default();
-    let issuer = custody.key(&mut random)?;
+    let issuer = custody.new_key(&mut random)?;
     let (mut memory, driver) = started(now)?;
     let grant = HostGrant {
         owner: id("owner")?,
@@ -865,7 +880,7 @@ fn local_journey(random: &mut ChaCha20Rng, now: Reading) -> Result<LocalJourney,
         now,
     };
     let value = local.issue("alice")?;
-    let key = local.custody.key(&mut local.random)?;
+    let key = local.custody.new_key(&mut local.random)?;
     let proposal = local.propose(&value, &key)?;
     let credential = artifact(&mut local.memory, &mut local.driver, proposal)?;
     let verified = local
@@ -993,7 +1008,7 @@ fn local_inputs(journey: &mut LocalJourney) -> Verdict {
     .err();
     expect(issue == unknown, || format!("an issue with no bound gives {issue:?}"))?;
     let value = local.issue("bob")?;
-    let key = local.custody.key(&mut local.random)?;
+    let key = local.custody.new_key(&mut local.random)?;
     let holder = Local::holder(&key)?;
     let serial = Serial(
         local

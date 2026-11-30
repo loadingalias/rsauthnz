@@ -1,0 +1,475 @@
+//! The agents of an [`Auth`]: their enrollment, the grants of their owners, their credentials, the bearer bridge for
+//! OAuth clients, and the check of the request of an agent. Each request of the application that needs its authority
+//! asks the authorization policy ([`Builder::authorization`](super::Builder::authorization)), and the issuer key
+//! ([`Builder::issuer`](super::Builder::issuer)) signs each credential and token.
+
+use alloc::string::String;
+use core::time::Duration;
+
+use super::{Auth, Error, manage};
+use crate::account::{FRESH_MAX, Fresh};
+use crate::agent::{
+    DeviceCode, Enrollment, Finish, Loopback, RedirectCode, Request, Rotation, Started, Status, UserCode,
+};
+use crate::authz::{self, Granted};
+use crate::bridge::{self, Authorization, Bridge, Token};
+use crate::credential::Released;
+use crate::evidence::Evidence;
+use crate::grant::{self, Draft, Grant, Page, Permission};
+use crate::httpsig;
+use crate::id::{Action, Agent, Id, Resource};
+use crate::limits::SignatureBudget;
+use crate::session::Access;
+use crate::store::{Journal, Store};
+use crate::transition::{OperationId, Outcome, Recover as _, Recovery};
+
+impl<S: Store + Journal + Clone> Auth<S> {
+    /// A new enrollment request of a local agent, from `enrollment`: its key, its name, and its loopback address. It
+    /// gives the request, with the user code that the agent puts into the address of the approval page, and the device
+    /// code that only the agent keeps. The route set enrolls a local agent only: a remote agent has no route on the
+    /// short path, because a code that an agent shows lets an attacker start a request that a victim approves.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Remote`] for an enrollment with no loopback address or with a workload. [`Error::Agent`] for a name
+    /// that is not valid. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_enroll(
+        &self,
+        enrollment: &Enrollment,
+    ) -> Result<(Started, DeviceCode), Error<<S as Store>::Error>> {
+        let loopback = enrollment.loopback.as_ref().ok_or(Error::Remote)?;
+        enrollment.bootstrap.is_none().ok_or(Error::Remote)?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (_, _, random) = slot.parts();
+        let agents = &self.inner.grants.agents;
+        let (proposal, plan, started) =
+            agents.enroll(&enrollment.key, &enrollment.name, Some(loopback), None, now, random)?;
+        let device = manage::artifact(&mut slot, (proposal, plan), now, |bytes| {
+            Some(DeviceCode::from_bytes(bytes.try_into().ok()?))
+        });
+        Ok((started, device.await?))
+    }
+
+    /// The enrollment request of the user code `code`, for the review of the account of `access`: the name and the key
+    /// fingerprint of the agent. Its commit counts the check of the code.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the request and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for a code that is not an open request. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_request(&self, access: &Access, code: &UserCode) -> Result<Request, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let (proposal, plan, checked) = self
+            .inner
+            .grants
+            .agents
+            .request(store, access, code, now, random)
+            .await?;
+        let receipt = slot.commit(proposal, plan, now).await?;
+        checked
+            .release(&Outcome::Accepted(receipt))
+            .ok_or(Error::Outcome(Recovery::Restart))
+    }
+
+    /// The approval of the enrollment request `code` by the account of `access`, with a fresh user verification. The
+    /// owner of the agent comes only from this approval. It gives the address of the loopback listener of the agent
+    /// with the redirect code, where the page sends the browser.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the request and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification. [`Error::Agent`] for a code that is not an open request.
+    /// The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_approve(
+        &self,
+        access: &Access,
+        code: &UserCode,
+    ) -> Result<Option<String>, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let approve = self.inner.grants.agents.approve(store, &fresh, code, now, random);
+        let (proposal, plan, checked) = approve.await?;
+        let outcome = Outcome::Accepted(slot.commit(proposal, plan, now).await?);
+        let loopback: Option<Loopback> = checked.release(&outcome).ok_or(Error::Outcome(Recovery::Restart))?;
+        let (Some(loopback), Outcome::Accepted(receipt)) = (loopback, &outcome) else {
+            return Ok(None);
+        };
+        let code = receipt.artifact().and_then(|code| code.try_into().ok());
+        let code = code.ok_or(Error::Outcome(Recovery::Lookup))?;
+        Ok(Some(loopback.redirect(&RedirectCode::from_bytes(code))))
+    }
+
+    /// The finish of the enrollment request of `finish`: `false` while it waits for its approval, and `true` after the
+    /// commit that consumes it and writes the agent identity.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the request, and one commit after the approval.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for a code that is not an open request, another device code, or a loopback request with no
+    /// redirect code. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_finish(&self, finish: &Finish) -> Result<bool, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let operation = OperationId::random(random);
+        let agents = &self.inner.grants.agents;
+        let status = agents
+            .finish(
+                store,
+                &finish.code,
+                &finish.device,
+                finish.redirect.as_ref(),
+                now,
+                operation,
+            )
+            .await?;
+        let Status::Approved(proposal, plan) = status else {
+            return Ok(false);
+        };
+        slot.commit(proposal, plan, now).await?;
+        Ok(true)
+    }
+
+    /// The rotation of the key of an agent with `rotation`, which the current key and the new key both sign.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks of the two signatures and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for an agent that is not enrolled, a signature that does not verify, or a key that a rotation
+    /// replaced. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_rotate(&self, rotation: &Rotation) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let operation = OperationId::random(random);
+        let (proposal, plan) = self.inner.grants.agents.rotate(store, rotation, now, operation).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The end of the agent `agent` by its owner, the account of `access`. Its key refuses at once, and each of its
+    /// grants with it.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the identity and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for an agent that the account does not own. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn revoke_agent(&self, access: &Access, agent: &Id<Agent>) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let (proposal, plan) = self
+            .inner
+            .grants
+            .agents
+            .revoke(store, access, agent, now, random)
+            .await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The grant of `draft` to the agent `agent` by its owner, the account of `access`, with a fresh user verification,
+    /// or a change of its grant. The grant keeps only the permissions that the authorization policy permits the owner
+    /// now. It gives the grant after its commit.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Grants::issue`](grant::Grants::issue), one
+    /// policy decision for each permission, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Account`] with no fresh user verification.
+    /// [`Error::Grant`] for each refusal of the draft, such as a deadline that passed, an agent of another owner, or
+    /// permissions that the owner does not hold. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn grant(
+        &self,
+        access: &Access,
+        agent: &Id<Agent>,
+        draft: &Draft<'_>,
+    ) -> Result<Grant, Error<<S as Store>::Error>> {
+        let policy = self.authorization()?;
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let issue = self
+            .inner
+            .grants
+            .issue(store, &fresh, agent, draft, policy, now, random, driver);
+        let (proposal, plan, grant) = issue.await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(grant)
+    }
+
+    /// The first page of the grants of the owner, the account of `access`, that did not end, each with its last use:
+    /// the active-access page.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of the grants of the owner.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grant`] for a record with no valid form, and [`Error::Store`] if the read fails.
+    pub async fn grants(&self, access: &Access) -> Result<Page, Error<<S as Store>::Error>> {
+        Ok(self
+            .inner
+            .grants
+            .list(&mut self.store(), access, None, self.now())
+            .await?)
+    }
+
+    /// The end of the grant of the agent `agent` by its owner, the account of `access`. The next check of the agent
+    /// refuses.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the grant and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grant`] for an agent with no grant of the owner. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn revoke_grant(&self, access: &Access, agent: &Id<Agent>) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let (proposal, plan) = self.inner.grants.revoke(store, access, agent, now, random).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The credential of the agent of `body` under its grant, after its commit. The agent proves its current key, so
+    /// it needs no earlier credential. The issuer key signs the credential, which ends at the earlier of its lifetime
+    /// and the grant deadline.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks of
+    /// [`Grants::credential`](grant::Grants::credential), one signature of custody, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoIssuer`] with no issuer key, and [`Error::NoPolicy`] with no authorization policy. [`Error::Grant`]
+    /// for each refusal of the request. [`Error::Custody`] if the custody refuses the signature. [`Error::Outcome`]
+    /// when the commit gives no credential. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_credential(&self, body: &grant::Body) -> Result<Released, Error<<S as Store>::Error>> {
+        let (issuer, policy) = (self.issuer()?, self.authorization()?);
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let request = body.request();
+        let pending = self
+            .inner
+            .grants
+            .credential(store, request, &issuer.handle, policy, now, driver);
+        let pending = pending.await?;
+        let signature = issuer.sign(&pending.to_be_signed(), random)?;
+        let mut budget = SignatureBudget::new(&self.inner.limits);
+        let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget)?;
+        let receipt = slot.commit(proposal, plan, now).await?;
+        awaiting
+            .release(Outcome::Accepted(receipt))
+            .map_err(|release| Error::Outcome(release.recovery()))
+    }
+
+    /// The scope of the request of an agent with the HTTP message signature `checked`, for `action` on `resource`.
+    /// The replay insert of the signature comes first, so the signature serves once, and then the check of the agent,
+    /// its grant, and the authorization policy. Use it for a request that commits nothing, or whose effect is outside
+    /// the store, before that effect.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The replay insert and the reads of
+    /// [`check_agent`](authz::check_agent).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Signature`] if the replay insert refuses, or
+    /// [`Error::Outcome`] with [`Recovery::Refuse`] if its outcome is unknown. [`Error::Grant`] for each refusal of the
+    /// check.
+    pub async fn signed_agent(
+        &self,
+        checked: httpsig::Checked,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Error<<S as Store>::Error>> {
+        let evidence = checked.accept(&mut self.store()).await.map_err(|error| match error {
+            httpsig::AcceptError::Refused(error) => Error::Signature(error),
+            httpsig::AcceptError::Unknown(_) => Error::Outcome(Recovery::Refuse),
+        })?;
+        self.check_agent(&evidence, action, resource).await
+    }
+
+    /// The scope of the request of a client agent of the bearer bridge with the access token `token`, for `action` on
+    /// `resource`. The token names the audience of the site; the check reads the current grant, so a revocation refuses
+    /// the next request.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The check of the token and the reads of
+    /// [`check_agent`](authz::check_agent).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBridge`] if no resource of the bridge has the audience of the site with the native format.
+    /// [`Error::Bridge`] for a token that does not verify. [`Error::Grant`] for each refusal of the check.
+    pub async fn bearer_agent(
+        &self,
+        token: &str,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Error<<S as Store>::Error>> {
+        let (_, profile) = &**self.inner.bearer.as_ref().ok_or(Error::NoBridge)?;
+        let mut budget = SignatureBudget::new(&self.inner.limits);
+        let evidence = bridge::bearer(token, profile, self.now(), &mut budget).map_err(Error::Bridge)?;
+        self.check_agent(&evidence, action, resource).await
+    }
+
+    /// The resource of the bridge that is the site: its audience is [`audience`](super::audience), and its tokens have the
+    /// native format. A route of the site checks its bearer tokens ([`Auth::bearer_agent`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn resource(&self) -> Option<&bridge::Resource> {
+        self.inner.bearer.as_deref().map(|(resource, _)| resource)
+    }
+
+    /// The verifier of the HTTP message signatures of agents for the audience of the site, `rsauthnz:site`.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoIssuer`] with no issuer key.
+    pub fn signatures(&self) -> Result<&httpsig::Profile, Error<<S as Store>::Error>> {
+        self.inner.signatures.as_deref().ok_or(Error::NoIssuer)
+    }
+
+    /// The bearer bridge of the site.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBridge`] with no bridge ([`Builder::bridge`](super::Builder::bridge)).
+    pub fn bridge(&self) -> Result<&Bridge, Error<<S as Store>::Error>> {
+        self.inner.bridge.as_deref().ok_or(Error::NoBridge)
+    }
+
+    /// The approval of the OAuth request `authorization` by the account of `access`, with a fresh user verification:
+    /// one commit writes a client agent of the client, owned by the account, its grant of `permissions` until
+    /// `deadline`, and an authorization code. The person chooses the permissions on the consent page: each names an
+    /// action of the request, and the resource of the request where it names one. It gives the redirect to the client
+    /// with the code.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision for each permission, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Account`] with no fresh user verification.
+    /// [`Error::Bridge`] with [`bridge::Error::Scope`] for a permission that the request does not name, and for each
+    /// refusal of the approval, such as permissions that the owner does not hold. [`Error::Outcome`] when the commit
+    /// gives no redirect. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn approve_client(
+        &self,
+        access: &Access,
+        authorization: &Authorization,
+        permissions: &[Permission],
+        deadline: Duration,
+    ) -> Result<String, Error<<S as Store>::Error>> {
+        let (bridge, policy) = (self.bridge()?, self.authorization()?);
+        let requested = |permission: &Permission| {
+            authorization.requested().iter().any(|requested| {
+                requested.action == permission.action
+                    && requested
+                        .resource
+                        .as_ref()
+                        .is_none_or(|resource| *resource == permission.resource)
+            })
+        };
+        permissions
+            .iter()
+            .all(requested)
+            .ok_or(Error::Bridge(bridge::Error::Scope))?;
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (_, driver, random) = slot.parts();
+        let approve = bridge.approve(
+            &fresh,
+            authorization,
+            permissions,
+            deadline,
+            policy,
+            now,
+            random,
+            driver,
+        );
+        let (proposal, plan, approved) = approve.map_err(Error::Bridge)?;
+        let receipt = slot.commit(proposal, plan, now).await?;
+        approved
+            .release(Outcome::Accepted(receipt))
+            .map_err(|release| Error::Outcome(release.recovery()))
+    }
+
+    /// The token response of the form `body` of the token endpoint: an access token after its commit. A second use of
+    /// a code commits the revocation of its client agent and its grant, and refuses.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Bridge::exchange`], one signature of
+    /// custody, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBridge`], [`Error::NoIssuer`], and [`Error::NoPolicy`] for a missing part. [`Error::Bridge`] for each
+    /// refusal of the request, with the code of the token endpoint. [`Error::Custody`] if the custody refuses the
+    /// signature. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn token(&self, body: &[u8]) -> Result<Token, Error<<S as Store>::Error>> {
+        let (bridge, issuer, policy) = (self.bridge()?, self.issuer()?, self.authorization()?);
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let exchange = bridge
+            .exchange(store, body, &issuer.handle, policy, now, driver)
+            .await?;
+        match exchange {
+            bridge::Exchange::Issue(pending) => {
+                let signature = issuer.sign(&pending.to_be_signed(), random)?;
+                let mut budget = SignatureBudget::new(&self.inner.limits);
+                let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget).map_err(Error::Bridge)?;
+                let receipt = slot.commit(proposal, plan, now).await?;
+                awaiting
+                    .release(Outcome::Accepted(receipt))
+                    .map_err(|release| Error::Outcome(release.recovery()))
+            }
+            bridge::Exchange::Reused(proposal, plan) => {
+                slot.commit(*proposal, plan, now).await?;
+                Err(Error::Bridge(bridge::Error::Code))
+            }
+        }
+    }
+
+    /// The check of the agent of `evidence` for `action` on `resource`, under its grant and the authorization policy.
+    async fn check_agent(
+        &self,
+        evidence: &Evidence,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Error<<S as Store>::Error>> {
+        let policy = self.authorization()?;
+        let mut store = self.store();
+        let check = authz::check_agent(
+            &self.inner.grants,
+            &mut store,
+            evidence,
+            action,
+            resource,
+            policy,
+            self.now(),
+        );
+        Ok(check.await?)
+    }
+}

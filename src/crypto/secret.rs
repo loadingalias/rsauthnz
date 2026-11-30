@@ -174,6 +174,15 @@ impl SecretKey {
         })
     }
 
+    /// The public key of this key.
+    pub(crate) fn verifier(&self) -> Verifier {
+        match self {
+            Self::MlDsa65Ed25519(key) => Verifier::MlDsa65Ed25519(Box::new(key.public_key())),
+            Self::MlDsa65EcdsaP256(key) => Verifier::MlDsa65EcdsaP256(Box::new(key.public_key())),
+            Self::SlhDsaSha2_128s(key) => Verifier::SlhDsaSha2_128s(key.public_key().clone()),
+        }
+    }
+
     /// Whether `public` is the public key of this key.
     pub(crate) fn matches(&self, public: &Verifier) -> bool {
         match (self, public) {

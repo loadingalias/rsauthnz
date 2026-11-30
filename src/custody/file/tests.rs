@@ -360,3 +360,33 @@ fn a_secret_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
         Some(Error::Mismatch)
     );
 }
+
+/// Contract: a key is made once. Two custodies that make it at one time get one key, a repeat, as after a lost response,
+/// opens it, and no draft stays. A key file of another algorithm is no key of that algorithm.
+#[test]
+fn a_key_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
+    let dir = scratch("issuer");
+    let id = KeyId::random(&mut ChaCha20Rng::from_seed([1; 32]));
+    let made = std::thread::scope(|scope| {
+        let makers = [2, 3].map(|seed| {
+            let dir = &*dir;
+            scope.spawn(move || {
+                let custody = FileCustody::open(dir, Isolation::User).unwrap();
+                let mut random = ChaCha20Rng::from_seed([seed; 32]);
+                custody.key(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap()
+            })
+        });
+        makers.map(|maker| maker.join().unwrap())
+    });
+    assert_eq!(made[0], made[1]);
+    let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
+    let again = custody.key(id, Algorithm::MlDsa65Ed25519, &mut ChaCha20Rng::from_seed([4; 32]));
+    assert_eq!(again.unwrap(), made[0]);
+    let names: Vec<String> = fs::read_dir(&*dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, [format!("{id}.key")]);
+    let other = custody.key(id, Algorithm::MlDsa65EcdsaP256, &mut ChaCha20Rng::from_seed([5; 32]));
+    assert_eq!(other.err(), Some(Error::Mismatch));
+}

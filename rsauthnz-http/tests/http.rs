@@ -303,11 +303,11 @@ fn the_related_origins_document_is_the_webauthn_object_of_each_related_origin() 
 }
 
 #[test]
-fn the_browser_module_imports_nothing_and_stays_under_12_kib() {
+fn the_browser_module_imports_nothing_and_stays_under_16_kib() {
     let response = browser_module();
     assert_eq!(response.headers()["content-type"], "text/javascript; charset=utf-8");
     let module = str::from_utf8(response.body()).unwrap();
-    assert!(module.len() <= 12 * 1024, "{} bytes", module.len());
+    assert!(module.len() <= 16 * 1024, "{} bytes", module.len());
     // The positive control: the search sees the statements of the module.
     assert!(module.lines().any(|line| line.starts_with("export ")));
     let imports = module.lines().filter(|line| {

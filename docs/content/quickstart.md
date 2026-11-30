@@ -153,13 +153,81 @@ await recover("ally", code);                   // On a new device: a new passkey
 ```
 
 A recovery spends its code, so give the person a new code at once. An invitation also needs a policy of your server
-that permits it: `Auth::builder(…).invitations(policy)`. Then `invite(name)` gives a value for the recipient, and
+that permits it: `Auth::builder(…).authorization(policy)`. Then `invite(name)` gives a value for the recipient, and
 `activate(value)` on the device of the recipient makes the account and its passkey
 ([Issue an invitation](accounts.md#issue-an-invitation)).
 
-A CLI of the account needs the issuer key of your server: `Auth::builder(…).cli(custody, issuer)`. Then the person
-approves the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
+A CLI of the account needs the issuer key of your server: `Auth::builder(…).issuer(custody)`. Then the person approves
+the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
 ([Enroll the CLI from a browser](cli.md#enroll-the-cli-from-a-browser)).
+
+## Give an agent access
+
+An agent, such as a coding assistant, calls your server in the name of its owner: only for the actions that the owner
+grants, only until the deadline of the grant, and never past the authority of the owner. The agent keeps its own key,
+and it never holds the session of its owner. Add an authorization policy and an issuer key to the server:
+
+```rust
+use rsauthnz::authz::{Permit, Policy, Request, Requirements};
+use rsauthnz::id::AuthorityVersion;
+
+/// Each account may let its agents read its notes.
+struct Notes(AuthorityVersion);
+
+impl Policy for Notes {
+    fn version(&self) -> &AuthorityVersion {
+        &self.0
+    }
+
+    fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
+        (request.action.value() == "notes.read").then(|| Permit {
+            principal: request.principal.clone(),
+            action: request.action.clone(),
+            resource: request.resource.clone(),
+            version: self.0.clone(),
+            requires: Requirements { user_verified: true, phishing_resistant: true, max_age: Duration::from_secs(86_400) },
+            expires: Duration::MAX,
+        })
+    }
+}
+```
+
+```rust
+let custody = Arc::new(FileCustody::open("secrets", Isolation::User)?);
+let auth = Auth::builder("https://notes.example", "Notes")
+    .authorization(Notes(AuthorityVersion::new(auth::authority(), &[1])?))
+    .issuer(Arc::clone(&custody))
+    .build(Memory::new(Schedule::None), &*custody, move || clock.read())
+    .await?;
+```
+
+The build makes the issuer key in the custody at its first start, and writes the record of the policy version. In
+each route of your API, one call checks the request of an agent and gives its granted scope:
+
+```rust
+let granted = routes.agent(&request, &Id::new("app", "notes.read")?, &Id::new("app", "notes")?).await?;
+```
+
+The agent enrolls from its own computer: it sends its key to `/agents/enroll` and opens your page `/agent` with its
+user code in the address. There the owner approves it. After the agent finishes, the owner grants it access, sees its
+last use, and ends the grant on your page of active access:
+
+```js
+import { agentRequest, agentApprove, grant, grants, revokeGrant } from "/rsauthnz.js";
+const code = new URLSearchParams(location.search).get("code");
+const { agent, name, fingerprint, accountId } = await agentRequest(code); // Show the name and the fingerprint.
+location.assign((await agentApprove(code, accountId)).redirect);         // Back to the agent. Needs a recent sign-in.
+// After the finish of the agent, on the page of active access:
+await grant(agent, [{ resource: "app:notes", action: "app:notes.read" }], new Date(Date.now() + 86_400_000));
+const list = await grants();                                             // [{ agent, permissions, deadline, lastUse }]
+await revokeGrant(agent);                                                // The next request of the agent refuses.
+```
+
+The agent then gets a credential at `/agents/credential` and signs each request with it
+([Sign the requests of an agent](http-signatures.md)). An OAuth client, such as an MCP client, uses the bearer bridge
+of the same `Auth` instead: `.bridge(clients, resources, scopes)`, and your consent page at `/oauth/authorize` calls
+`authorization()`, `approveClient(permissions, deadline)`, or `denyClient()`
+([Serve the bearer bridge](bearer-bridge.md)).
 
 ## What `Auth` does
 
@@ -195,6 +263,8 @@ approves the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
 | `Error::Custody` | The custody refused the secret, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
 | `Error::Passkey` | The origin is not `https://` and a domain name, or `http://localhost` | Correct the origin |
 | `Error::Fork` | The process is a copy that a fork made | Build the `Auth` in the child |
+| `Error::NoIssuer` | A bearer bridge with no issuer | Give the custody of the issuer: `.issuer(custody)` |
+| `Error::Bridge` | A client, a resource, or a scope of the bridge is not of its form, or the origin is not `https://` | Correct the configuration of the bridge ([Configure the bridge](bearer-bridge.md#configure-the-bridge)) |
 
 ## Next steps
 

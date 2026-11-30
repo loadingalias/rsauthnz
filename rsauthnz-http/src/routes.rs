@@ -32,13 +32,31 @@
 //! | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, after the commit |
 //! | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 //! | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
+//! | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, with the page [`AGENT_PAGE`] |
+//! | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, `{}` after the commit of the identity |
+//! | `POST /agents/rotate` | JSON of an agent: the rotation, signed by both keys | `{}` |
+//! | `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}` | `{"credential","expires","renew_at"}` after the commit |
+//! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","name","fingerprint","loopback","approved","created","account","accountId"}` |
+//! | `POST /agents/approve` | `{"code":…,"accountId":…}` | `{"redirect":…}` to the loopback listener of the agent. Needs a fresh user verification |
+//! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end |
+//! | `GET /grants` | | `{"grants":[{"agent","permissions","deadline","issued","lastUse"}]}` |
+//! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval"}]}` | The grant after the commit. Needs a fresh user verification |
+//! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends |
+//! | `POST /oauth/authorization` | `{"query":…}` | The OAuth request of the consent page: `{"client","resource","requested"}`, or `{"redirect":…}` |
+//! | `POST /oauth/approve` | `{"query":…,"deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Needs a fresh user verification |
+//! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
+//! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
+//! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!
 //! Each other path gets `404`. A state change passes the checks of [`Site::check_change`], and a body has at most
 //! [`BODY_BYTES_MAX`] bytes. A fresh user verification is a sign-in with user verification at most
 //! [`FRESH_MAX`](rsauthnz::account::FRESH_MAX) ago. The session cookie is `__Host-session`. A refusal has the problem
 //! response of its recovery ([`Problem`]): an overload gives `503`, and a session that does not serve clears its
-//! cookie. The CLI routes need [`Builder::cli`](rsauthnz::auth::Builder::cli). A machine route of the CLI takes the body of
-//! [`machine_cbor`](crate::machine_cbor) and no session.
+//! cookie. The CLI routes need [`Builder::issuer`](rsauthnz::auth::Builder::issuer). A machine route of the CLI takes the body of
+//! [`machine_cbor`](crate::machine_cbor) and no session. The agent routes need [`Builder::issuer`](rsauthnz::auth::Builder::issuer)
+//! and [`Builder::authorization`](rsauthnz::auth::Builder::authorization), and the OAuth routes also
+//! [`Builder::bridge`](rsauthnz::auth::Builder::bridge). A route of the application checks the request of an agent with
+//! [`Routes::agent`]. The application serves the pages [`AGENT_PAGE`] and [`CONSENT_PAGE`].
 
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
@@ -51,7 +69,10 @@ use rsauthnz::transition::Recovery;
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
+mod agents;
 mod cli;
+
+pub use agents::{AGENT_PAGE, CONSENT_PAGE, TOKEN};
 
 use crate::{CookieName, Error, Problem, Site, browser_module, json as json_reply};
 
@@ -85,14 +106,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///
     /// [`Error::Origin`] if the origin of `auth` is not one that [`Site::new`] takes.
     pub fn new(auth: Auth<S>) -> Result<Self, Error> {
-        let site = Site::new(auth.relying_party().origin())?;
+        let metadata = auth.resource().map(|resource| agents::metadata_address(&resource.uri));
+        let site = Site::new(auth.relying_party().origin())?.with_metadata(metadata);
         Ok(Self { auth, site })
     }
 
     /// The routes with the site `site`, such as one with `SameSite=Strict` cookies.
     #[must_use]
     pub fn with_site(mut self, site: Site) -> Self {
-        self.site = site;
+        let metadata = self.site.metadata().map(Into::into);
+        self.site = site.with_metadata(metadata);
         self
     }
 
@@ -143,6 +166,22 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/cli/finish" => self.cli_finish(&request).await,
             "/cli/credential" => self.cli_credential(&request).await,
             "/cli/challenge" => self.cli_challenge(&request).await,
+            "/agents/enroll" => self.agent_enroll(&request).await,
+            "/agents/finish" => self.agent_finish(&request).await,
+            "/agents/rotate" => self.agent_rotate(&request).await,
+            "/agents/credential" => self.agent_credential(&request).await,
+            "/agents/request" => self.agent_request(&request).await,
+            "/agents/approve" => self.agent_approve(&request).await,
+            "/agents/revoke" => self.revoke_agent(&request).await,
+            "/grants" if get => self.list_grants(&request).await,
+            "/grants" => self.grant(&request).await,
+            "/grants/revoke" => self.revoke_grant(&request).await,
+            "/oauth/authorization" => self.authorization(&request),
+            "/oauth/approve" => self.approve_client(&request).await,
+            "/oauth/deny" => self.deny_client(&request),
+            TOKEN => return self.token(&request).await,
+            crate::bridge::SERVER_METADATA if get => self.server_metadata(),
+            path if get && agents::metadata_path(path) => self.resource_metadata(path),
             _ => {
                 let mut response = Response::new(Vec::new());
                 *response.status_mut() = StatusCode::NOT_FOUND;

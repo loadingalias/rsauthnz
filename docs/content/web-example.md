@@ -77,8 +77,8 @@ nothing of the request. After 5 wrong codes, the request is locked, and the CLI 
 Each browser change uses a same-origin `POST` with a JSON body. The router reads the body within `BODY_BYTES_MAX` (16 KiB),
 and the handler checks it with `site.json_change` or `site.check_change` before other work. The route set serves the
 account and CLI steps. The example serves the status call of a CLI with `auth.admit_cli`. It gives its policy of
-invitations to the builder (`.invitations(policy)`), and commits the record of the policy version at its start. One
-file custody keeps the site secret and the issuer key of the CLI (`.cli(custody, issuer)`).
+invitations to the builder (`.authorization(policy)`), and the first build writes the record of the policy version. One
+file custody keeps the site secret and the issuer key of the CLI (`.issuer(custody)`).
 
 | Step | Routes | Operations |
 | --- | --- | --- |

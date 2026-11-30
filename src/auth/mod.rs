@@ -23,6 +23,8 @@
 //!   check value from it, each with its own context. The application never holds the secret. The store keeps the
 //!   check value ([`Kind::Site`]), so a server with another secret refuses at build ([`Error::Secret`]), and each
 //!   server with the same secret finishes the challenges of the others.
+//! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps one key with the ID [`ISSUER_KEY`], which the
+//!   build opens or makes ([`Custody::key`]). It signs the credentials of CLIs and agents and the tokens of the bridge.
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
 //! - **Expiry.** At most once in each [`EXPIRY_INTERVAL`], the next request that takes a driver first runs one expiry
 //!   pass, which removes at most [`EXPIRY_BATCH`] ended records of each kind.
@@ -55,6 +57,7 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod agents;
 mod cli;
 mod manage;
 mod pool;
@@ -72,8 +75,6 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
-use cli::{Cli, Issuer};
-use manage::Invitations;
 pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
@@ -93,6 +94,10 @@ use crate::transition::{self, Audit, Change, Dependency, OperationId, Outcome, P
 
 /// The ID of the site secret in the custody of an [`Auth`].
 pub const SITE_SECRET: KeyId = KeyId::from_bytes(*b"rsauthnz.site.1\0");
+
+/// The ID of the issuer key in the custody of the issuer of an [`Auth`] ([`Builder::issuer`]): a composite ML-DSA-65 +
+/// Ed25519 key, which the build opens or makes ([`Custody::key`]).
+pub const ISSUER_KEY: KeyId = KeyId::from_bytes(*b"rsauthnz.issue.1");
 
 /// The time between two expiry passes.
 pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -153,8 +158,21 @@ struct Inner<S> {
     rp: RelyingParty,
     sessions: Sessions,
     sign_up: SignUp,
-    invitations: Option<Invitations>,
-    cli: Option<Cli>,
+    /// The authorization policy of the application ([`Builder::authorization`]).
+    authorization: Option<Authorization>,
+    /// The issuer key ([`Builder::issuer`]).
+    issuer: Option<Issuer>,
+    /// The CLI authority, which the issuer key opens.
+    cli: Option<Box<crate::local::Authority>>,
+    /// The agents of the site and their grants.
+    grants: crate::grant::Grants,
+    /// The bearer bridge ([`Builder::bridge`]). Each optional part is boxed, so an `Auth` with none of them stays small
+    /// for a server that holds one `Auth` for each tenant: a verifier holds a composite public key of about 2 KB.
+    bridge: Option<Box<crate::bridge::Bridge>>,
+    /// The verifier of the HTTP message signatures of agents for the audience of the site.
+    signatures: Option<Box<crate::httpsig::Profile>>,
+    /// The resource of the bridge that is the site, and the verifier of its bearer tokens.
+    bearer: Option<Box<(crate::bridge::Resource, crate::credential::Profile)>>,
     limits: Limits,
     /// The handle that each read clones.
     store: S,
@@ -177,8 +195,9 @@ pub struct Builder {
     rp_id: Option<String>,
     policy: Policy,
     sign_up: SignUp,
-    invitations: Option<Invitations>,
-    cli: Option<Issuer>,
+    authorization: Option<Authorization>,
+    issuer: Option<IssuerCustody>,
+    bridge: Option<BridgeConfig>,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -214,29 +233,50 @@ impl Builder {
         self
     }
 
-    /// The policy of invitations of the application. An invitation asks it to permit [`invite_action`] on
-    /// [`invite_resource`] at its issue and at its activation. The store must hold the record of its version
-    /// ([`store::policy_key`]). With no policy, [`Auth::invite`] and [`Auth::activate`] refuse with
-    /// [`Error::Invitations`].
+    /// The authorization policy of the application. It decides each request of the short path that needs the authority
+    /// of the application: the issue of an invitation ([`invite_action`] on [`invite_resource`]), at the issue and at
+    /// the activation, and each resource action of a grant to an agent or to an OAuth client, at the issue and at each
+    /// check. A grant keeps only what the policy permits its owner. The first build writes the record of its version
+    /// ([`store::policy_key`]); a later version is a policy change of the application, which writes the record of the
+    /// new version. With no policy, invitations and grants refuse with [`Error::NoPolicy`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn invitations(mut self, policy: impl crate::authz::Policy + Send + Sync + 'static) -> Self {
-        self.invitations = Some(Invitations(Arc::new(policy)));
+    pub fn authorization(mut self, policy: impl crate::authz::Policy + Send + Sync + 'static) -> Self {
+        self.authorization = Some(Authorization(Arc::new(policy)));
         self
     }
 
-    /// The CLI approval, with the issuer key `issuer` in `custody`: a person approves a CLI with a passkey session, and
-    /// the key signs the credential of the CLI. The custody can be the one of the site secret, shared through an `Arc`,
-    /// or another one, such as a custody of the OS vault. The build opens the CLI authority `rsauthnz:cli`. With no
-    /// issuer, each CLI operation refuses with [`Error::Cli`].
+    /// The custody of the issuer key. The build opens the key [`ISSUER_KEY`] there, or makes it at the first build, so
+    /// the application keeps no handle. The key signs the credentials of CLIs and agents and the tokens of the bearer
+    /// bridge, and each binds its own purpose. The custody can be the one of the site secret, shared through an `Arc`,
+    /// or another one, such as a custody of the OS vault. The build also opens the CLI authority `rsauthnz:cli`. With
+    /// no issuer, each of these operations refuses with [`Error::NoIssuer`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn cli(mut self, custody: impl Custody + Send + Sync + 'static, issuer: custody::Handle) -> Self {
-        self.cli = Some(Issuer {
-            custody: Box::new(custody),
-            handle: issuer,
+    pub fn issuer(mut self, custody: impl Custody + Send + Sync + 'static) -> Self {
+        self.issuer = Some(IssuerCustody(Box::new(custody)));
+        self
+    }
+
+    /// The bearer bridge for OAuth clients, such as MCP clients: its `clients`, its protected `resources`, and the
+    /// `scopes` that name actions. Its issuer is the origin of the site, which must be `https://`. A route of the site
+    /// checks the bearer token of a client for the resource whose audience is [`audience`] in the native format. It
+    /// needs [`Builder::issuer`] and [`Builder::authorization`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn bridge(
+        mut self,
+        clients: Vec<crate::bridge::Client>,
+        resources: Vec<crate::bridge::Resource>,
+        scopes: Vec<crate::bridge::Scope>,
+    ) -> Self {
+        self.bridge = Some(BridgeConfig {
+            clients,
+            resources,
+            scopes,
         });
         self
     }
@@ -355,8 +395,23 @@ impl Builder {
         }
         let first = free.first_mut().expect("the pool has at least one driver");
         site(first, &form, &check, &authority, self.limits, now).await?;
+        if let Some(Authorization(rules)) = &self.authorization {
+            policy(first, &authority, rules.version(), self.limits, now).await?;
+        }
         let not_before = rp.sign_in_not_before(&mut store.clone()).await?;
-        let cli = match self.cli {
+        let grants = crate::grant::Grants::new(authority.clone(), self.limits);
+        let issuer = match self.issuer {
+            Some(IssuerCustody(custody)) => {
+                let mut random = root.child(b"issuer\0\0", 0);
+                let algorithm = crate::crypto::Algorithm::MlDsa65Ed25519;
+                let handle = custody
+                    .key(ISSUER_KEY, algorithm, &mut random)
+                    .map_err(Error::Custody)?;
+                Some(Issuer { custody, handle })
+            }
+            None => None,
+        };
+        let cli = match &issuer {
             Some(issuer) => {
                 let (mut handle, grant) = (store.clone(), cli::grant());
                 let open = crate::local::Authority::open(
@@ -366,20 +421,53 @@ impl Builder {
                     issuer.handle.clone(),
                     self.limits,
                 );
-                Some(Cli {
-                    authority: open.await?,
-                    issuer,
-                })
+                Some(Box::new(open.await?))
             }
             None => None,
+        };
+        let key = issuer
+            .as_ref()
+            .map(|issuer| issuer.handle.trusted().ok_or(Error::NoIssuer));
+        let key = key.transpose()?;
+        let audience = audience();
+        let signatures = key.as_ref().map(|key| grants.profile(key.clone(), &audience));
+        let signatures = signatures
+            .transpose()
+            .map_err(Error::Credential)?
+            .map(crate::httpsig::Profile::new);
+        let (bridge, bearer) = match self.bridge {
+            Some(config) => {
+                let key = key.ok_or(Error::NoIssuer)?;
+                let site = config
+                    .resources
+                    .iter()
+                    .find(|resource| resource.audience == audience && resource.format == crate::bridge::Format::Native);
+                let site = site.cloned();
+                let bridge = crate::bridge::Bridge::new(
+                    grants.clone(),
+                    &self.origin,
+                    config.clients,
+                    config.resources,
+                    config.scopes,
+                )
+                .map_err(Error::Bridge)?;
+                let bearer = site.map(|site| bridge.profile(key, &site).map(|profile| (site, profile)));
+                (Some(bridge), bearer.transpose().map_err(Error::Credential)?)
+            }
+            None => (None, None),
         };
         Ok(Auth {
             inner: Arc::new(Inner {
                 rp,
                 sessions,
                 sign_up: self.sign_up,
-                invitations: self.invitations,
+                authorization: self.authorization,
+                issuer,
                 cli,
+                grants,
+                bridge: bridge.map(Box::new),
+                signatures: signatures.map(Box::new),
+                bearer: bearer.map(Box::new),
                 limits: self.limits,
                 store,
                 clock: Box::new(clock),
@@ -399,6 +487,64 @@ fn system() -> Option<ChaCha20Rng> {
         all(target_family = "wasm", target_os = "unknown") => None,
         _ => Some(crate::random::system()),
     }
+}
+
+/// The authorization policy of the application ([`Builder::authorization`]).
+#[derive(Clone)]
+struct Authorization(Arc<dyn crate::authz::Policy + Send + Sync>);
+
+impl fmt::Debug for Authorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Authorization").field(self.0.version()).finish()
+    }
+}
+
+/// The issuer key of an [`Auth`] in its custody ([`Builder::issuer`]).
+struct Issuer {
+    custody: Box<dyn Custody + Send + Sync>,
+    handle: custody::Handle,
+}
+
+impl fmt::Debug for Issuer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Issuer").field(&self.handle).finish()
+    }
+}
+
+impl Issuer {
+    /// The signature of `message` by the issuer key.
+    fn sign<E>(&self, message: &[u8], random: &mut ChaCha20Rng) -> Result<Vec<u8>, Error<E>> {
+        let algorithm = self.handle.algorithm();
+        self.custody
+            .sign(&self.handle, algorithm, message, random)
+            .map_err(Error::Custody)
+    }
+}
+
+/// The custody of the issuer key before the build ([`Builder::issuer`]).
+struct IssuerCustody(Box<dyn Custody + Send + Sync>);
+
+impl fmt::Debug for IssuerCustody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("IssuerCustody").field(&self.0.report().owner).finish()
+    }
+}
+
+/// The bearer bridge before the build ([`Builder::bridge`]).
+#[derive(Debug)]
+struct BridgeConfig {
+    clients: Vec<crate::bridge::Client>,
+    resources: Vec<crate::bridge::Resource>,
+    scopes: Vec<crate::bridge::Scope>,
+}
+
+/// The audience of the requests of agents to a site of an [`Auth`]: `rsauthnz:site`. A grant to an agent of the site
+/// names it, and a resource of the bridge of the site has it.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn audience() -> Id<crate::id::Audience> {
+    site_id()
 }
 
 /// The authority of the records of each [`Auth`]: `rsauthnz:site`. A policy of the application, such as the policy of
@@ -484,6 +630,45 @@ async fn site<S: Store + Journal>(
     Err(Error::Outcome(Recovery::Restart))
 }
 
+/// Writes the record of the version `version` of the authorization policy when the store has none, at the first start of
+/// a site. A later version is a policy change of the application, so a server with an older policy never writes an
+/// older version back. A conflict shows that a peer wrote the record first.
+async fn policy<S: Store + Journal>(
+    driven: &mut Driven<S>,
+    authority: &Id<Authority>,
+    version: &AuthorityVersion,
+    limits: Limits,
+    now: Reading,
+) -> Result<(), Error<<S as Store>::Error>> {
+    let key = store::policy_key(authority);
+    if Store::read(&mut driven.store, &key)
+        .await
+        .map_err(Error::Store)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let audit = Audit {
+        actor: Principal::Workload(site_id()),
+        action: Id::new("rsauthnz", "policy.start").expect("a valid identifier"),
+        time: now,
+    };
+    let operation = OperationId::random(&mut driven.random);
+    let mut proposal = Proposal::new(operation, audit, &Value::Bytes(key.as_bytes()), limits)?;
+    proposal.read(Dependency::Absent(key.clone()))?;
+    proposal.change(Change::Write {
+        key,
+        version: version.clone(),
+        end: None,
+        data: Box::from(*b"rsauthnz.policy.1"),
+    })?;
+    let commit = driven.driver.commit(&mut driven.store, proposal, Plan::default(), now);
+    match commit.await.map_err(Error::Driver)? {
+        Outcome::Accepted(_) | Outcome::Conflict => Ok(()),
+        outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
+    }
+}
+
 impl Auth<()> {
     /// The builder of the `Auth` of the site at `origin`, on a store that [`Builder::build`] takes. Its
     /// authenticators show the name `name`. `origin` is the origin in the form that a browser writes, such as
@@ -498,13 +683,27 @@ impl Auth<()> {
             rp_id: None,
             policy: Policy::AAL2,
             sign_up: SignUp::Open,
-            invitations: None,
-            cli: None,
+            authorization: None,
+            issuer: None,
+            bridge: None,
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),
             random: None,
         }
+    }
+}
+
+impl<S: Store + Journal + Clone> Auth<S> {
+    /// The authorization policy of the application, or [`Error::NoPolicy`].
+    fn authorization(&self) -> Result<&(dyn crate::authz::Policy + Send + Sync), Error<<S as Store>::Error>> {
+        let Authorization(policy) = self.inner.authorization.as_ref().ok_or(Error::NoPolicy)?;
+        Ok(&**policy)
+    }
+
+    /// The issuer key, or [`Error::NoIssuer`].
+    fn issuer(&self) -> Result<&Issuer, Error<<S as Store>::Error>> {
+        self.inner.issuer.as_ref().ok_or(Error::NoIssuer)
     }
 }
 
@@ -932,10 +1131,16 @@ pub enum Error<E> {
     Secret,
     /// Sign-up is closed: an invitation makes each account.
     Closed,
-    /// The `Auth` has no policy of invitations ([`Builder::invitations`]), so it makes and activates no invitation.
-    Invitations,
-    /// The `Auth` has no CLI approval ([`Builder::cli`]).
-    Cli,
+    /// The `Auth` has no authorization policy ([`Builder::authorization`]), so it makes no invitation and no grant.
+    NoPolicy,
+    /// The `Auth` has no issuer key ([`Builder::issuer`]), so it issues no credential of a CLI or an agent and no token.
+    NoIssuer,
+    /// The `Auth` has no bearer bridge, or no resource of the bridge has the audience of the site
+    /// ([`Builder::bridge`]).
+    NoBridge,
+    /// An enrollment request with no loopback address, or with a workload: the route set enrolls only a local agent,
+    /// which opens the approval page in the browser of its owner.
+    Remote,
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
     SignedOut,
@@ -953,6 +1158,16 @@ pub enum Error<E> {
     Account(account::Error),
     /// An operation of the CLI authority refused.
     Local(crate::local::Error),
+    /// An enrollment operation of an agent refused.
+    Agent(crate::agent::Error),
+    /// An operation of a grant refused.
+    Grant(crate::grant::Error),
+    /// An operation of the bearer bridge refused. A route of the token endpoint answers with its code.
+    Bridge(crate::bridge::Error),
+    /// The HTTP message signature of an agent refused.
+    Signature(crate::httpsig::Error),
+    /// The issuer key gives no verifier of credentials, such as a key that signs no credential.
+    Credential(crate::credential::Error),
     /// The proposal refused.
     Transition(transition::Error),
     /// The commit did not accept the proposal: the recovery of its conflict, its refusal, or its unknown outcome.
@@ -972,8 +1187,11 @@ impl<E> Recover for Error<E> {
             | Self::Fork
             | Self::Secret
             | Self::Closed
-            | Self::Invitations
-            | Self::Cli
+            | Self::NoPolicy
+            | Self::NoIssuer
+            | Self::NoBridge
+            | Self::Remote
+            | Self::Credential(_)
             | Self::SignedOut
             | Self::Custody(_)
             | Self::Profile(_) => Recovery::Refuse,
@@ -982,6 +1200,10 @@ impl<E> Recover for Error<E> {
             Self::Session(error) => error.recovery(),
             Self::Account(error) => error.recovery(),
             Self::Local(error) => error.recovery(),
+            Self::Agent(error) => error.recovery(),
+            Self::Grant(error) => error.recovery(),
+            Self::Bridge(error) => error.recovery(),
+            Self::Signature(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Outcome(recovery) => *recovery,
         }
@@ -998,8 +1220,10 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Fork => f.write_str("this process is a copy that a fork made"),
             Self::Secret => f.write_str("the store holds the check value of another site secret"),
             Self::Closed => f.write_str("sign-up is closed"),
-            Self::Invitations => f.write_str("the auth has no policy of invitations"),
-            Self::Cli => f.write_str("the auth has no CLI approval"),
+            Self::NoPolicy => f.write_str("the auth has no authorization policy"),
+            Self::NoIssuer => f.write_str("the auth has no issuer key"),
+            Self::NoBridge => f.write_str("the auth has no bearer bridge for the audience of the site"),
+            Self::Remote => f.write_str("the route set enrolls only a local agent with a loopback address"),
             Self::SignedOut => f.write_str("the session serves no request"),
             Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),
@@ -1008,6 +1232,11 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Session(error) => error.fmt(f),
             Self::Account(error) => error.fmt(f),
             Self::Local(error) => error.fmt(f),
+            Self::Agent(error) => error.fmt(f),
+            Self::Grant(error) => error.fmt(f),
+            Self::Bridge(error) => error.fmt(f),
+            Self::Signature(error) => error.fmt(f),
+            Self::Credential(error) => write!(f, "the issuer key gives no verifier: {error}"),
             Self::Transition(error) => error.fmt(f),
             Self::Outcome(recovery) => write!(f, "the commit did not accept the proposal: {recovery:?}"),
             Self::Store(error) => write!(f, "a read of the store failed: {error}"),
@@ -1032,6 +1261,24 @@ impl<E> From<session::Error> for Error<E> {
 impl<E> From<account::Error> for Error<E> {
     fn from(error: account::Error) -> Self {
         Self::Account(error)
+    }
+}
+
+impl<E> From<crate::agent::Error> for Error<E> {
+    fn from(error: crate::agent::Error) -> Self {
+        Self::Agent(error)
+    }
+}
+
+impl<E> From<crate::grant::Error> for Error<E> {
+    fn from(error: crate::grant::Error) -> Self {
+        Self::Grant(error)
+    }
+}
+
+impl<E> From<crate::bridge::Error> for Error<E> {
+    fn from(error: crate::bridge::Error) -> Self {
+        Self::Bridge(error)
     }
 }
 

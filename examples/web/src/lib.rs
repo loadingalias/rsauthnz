@@ -11,8 +11,6 @@
 //! its shutdown. `docs/content/web-example.md` gives the journey, the limits, and the commands.
 
 mod cli;
-#[path = "../../shared/keys.rs"]
-mod keys;
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -27,18 +25,14 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::routing::get;
 use http::{Request, Response};
-use rsauthnz::auth::{self, Admission, Auth, Budget, Slot};
+use rsauthnz::auth::{self, Admission, Auth, Budget};
 use rsauthnz::authz::{self, Permit, Requirements};
-use rsauthnz::cbor::Value;
-use rsauthnz::id::{AuthorityVersion, Id, Principal};
-use rsauthnz::limits::Limits;
+use rsauthnz::custody::{FileCustody, Isolation};
+use rsauthnz::id::AuthorityVersion;
 use rsauthnz::session;
-use rsauthnz::store::driver::Plan;
-use rsauthnz::store::{self, Journal, Store};
+use rsauthnz::store::{Journal, Store};
 use rsauthnz::time::Reading;
-use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal, Receipt, Recovery};
-use rsauthnz_http::routes::problem;
-use rsauthnz_http::{Problem, Refusal, Routes};
+use rsauthnz_http::{Refusal, Routes};
 use rscrypto::ChaCha20Rng;
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
@@ -99,8 +93,7 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         random: ChaCha20Rng,
         directory: &std::path::Path,
     ) -> Result<Self, String> {
-        let issuer = keys::Keys::open(directory, "issuer", &mut random.child(b"issuer\0\0", 0))
-            .map_err(|error| format!("the CLI issuer key: {error}"))?;
+        let custody = Arc::new(custody(directory)?);
         let admission = Admission {
             waiting_max: PENDING_MAX,
             share_max: SHARE_MAX,
@@ -112,27 +105,22 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         let version =
             AuthorityVersion::new(auth::authority(), &[1]).map_err(|error| format!("the version: {error}"))?;
         let invitations = Invitations {
-            version: version.clone(),
+            version,
             expires: clock().estimate() + Duration::from_secs(30 * 24 * 60 * 60),
         };
         let build = Auth::builder(origin, "Web example")
             .policy(SESSION_POLICY)
-            .invitations(invitations)
+            .authorization(invitations)
             .drivers(DRIVERS)
             .admission(admission)
             .random(random);
         // One file custody keeps the site secret and the issuer key of the CLI.
-        let custody = Arc::new(issuer.custody);
         let build = build
-            .cli(Arc::clone(&custody), issuer.handle)
+            .issuer(Arc::clone(&custody))
             .build(store, &*custody, move || clock());
         let auth = wait(build).map_err(|error| format!("the auth: {error}"))?;
-        let now = auth.now();
         let routes = Routes::new(auth).map_err(|error| format!("the routes: {error}"))?;
-        let app = Self { routes };
-        let record = app.policy_record(version, now);
-        wait(record).map_err(|problem| format!("the commit of the policy: {problem:?}"))?;
-        Ok(app)
+        Ok(Self { routes })
     }
 
     fn auth(&self) -> &Auth<S> {
@@ -234,9 +222,19 @@ fn page(kind: &'static str, text: &'static str) -> Response<Body> {
     response
 }
 
-/// The identifier `value` of the namespace `web`, which each caller gives in a valid form.
-fn id<K: rsauthnz::id::Kind>(value: &str) -> Id<K> {
-    Id::new("web", value).expect("an identifier of the example")
+/// The file custody of the site secret and the issuer key in `directory`, which it makes with access for the user only.
+fn custody(directory: &std::path::Path) -> Result<FileCustody, String> {
+    let made = cfg_select! {
+        unix => std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(directory),
+        _ => std::fs::create_dir(directory),
+    };
+    match made {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("the key directory: {error}"));
+        }
+        _ => {}
+    }
+    FileCustody::open(directory, Isolation::User).map_err(|error| format!("the custody: {error}"))
 }
 
 /// The policy of the example: each account that signed in with user verification may invite on the site.
@@ -289,53 +287,5 @@ fn wait<F: Future>(future: F) -> F::Output {
             Poll::Ready(output) => return output,
             Poll::Pending => thread::park(),
         }
-    }
-}
-
-impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
-    /// A driver of the `Auth`.
-    async fn slot(&self) -> Result<Slot<'_, S>, Problem> {
-        self.auth().slot().await.map_err(problem)
-    }
-
-    /// The receipt of the accepted commit of `proposal` on `slot`.
-    async fn commit(
-        &self,
-        slot: &mut Slot<'_, S>,
-        (proposal, plan): (Proposal, Plan),
-        now: Reading,
-    ) -> Result<Receipt, Problem> {
-        slot.commit(proposal, plan, now).await.map_err(problem)
-    }
-
-    /// Commits the policy record of invitations at its version, once for the store.
-    async fn policy_record(&self, version: AuthorityVersion, now: Reading) -> Result<(), Problem> {
-        let key = store::policy_key(self.auth().authority());
-        if Store::read(&mut self.auth().store(), &key)
-            .await
-            .map_err(|_| Problem::Recovery(Recovery::Restart))?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let audit = Audit {
-            actor: Principal::Human(id("operator")),
-            action: id("policy.change"),
-            time: now,
-        };
-        let mut slot = self.slot().await?;
-        let (_, _, random) = slot.parts();
-        let mut operation = [0; 16];
-        random.fill_bytes(&mut operation);
-        let mut proposal = Proposal::new(OperationId::new(&operation)?, audit, &Value::Null, Limits::default())?;
-        proposal.read(Dependency::Absent(key.clone()))?;
-        proposal.change(Change::Write {
-            key,
-            version,
-            end: None,
-            data: Box::from(*b"each account may invite"),
-        })?;
-        self.commit(&mut slot, (proposal, Plan::default()), now).await?;
-        Ok(())
     }
 }

@@ -110,18 +110,45 @@ impl FileCustody {
     /// The key of `handle`, after the checks of its file: the permissions, the length, the algorithm, and the
     /// public key.
     fn load(&self, handle: &Handle) -> Result<SecretKey, Error> {
-        let path = self.path(handle.id());
+        let key = self.read_key(handle.id(), handle.algorithm())?;
+        key.matches(&handle.key).ok_or(Error::Mismatch)?;
+        Ok(key)
+    }
+
+    /// The key of `algorithm` in the file of `id`, after the checks of the file: the permissions and the length.
+    fn read_key(&self, id: KeyId, algorithm: Algorithm) -> Result<SecretKey, Error> {
+        let path = self.path(id);
         let mut file = os::open(&path).map_err(|error| match fs::symlink_metadata(&path) {
             // The open follows no link, and a link at the path is no key file of the user.
             Ok(metadata) if metadata.file_type().is_symlink() => Error::Permissions,
             _ => unknown(error),
         })?;
         os::check(&file)?;
-        let len = SecretKey::pkcs8_len(handle.algorithm()).ok_or(Error::Algorithm)?;
+        let len = SecretKey::pkcs8_len(algorithm).ok_or(Error::Algorithm)?;
         (usize::try_from(file.metadata()?.len()) == Ok(len)).ok_or(Error::Mismatch)?;
-        let key = SecretKey::read(handle.algorithm(), |out| file.read_exact(out))?;
-        key.matches(&handle.key).ok_or(Error::Mismatch)?;
-        Ok(key)
+        SecretKey::read(algorithm, |out| file.read_exact(out))
+    }
+
+    /// Writes `bytes` to a file of a random name, and then links the file `path` to it. A link never replaces a file,
+    /// so of two processes that make the file at one time, the first link wins, and a reader never sees a part of it.
+    fn link_new(&self, path: &std::path::Path, random: &mut ChaCha20Rng, bytes: &[u8]) -> Result<(), Error> {
+        let draft = self.dir.join(alloc::format!("{}.draft", KeyId::random(random)));
+        let written = (|| {
+            let mut file = os::create(&draft)?;
+            os::check(&file)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            // Windows links a file that no handle holds.
+            drop(file);
+            match fs::hard_link(&draft, path) {
+                Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(Error::from(error)),
+                _ => Ok(()),
+            }
+        })();
+        let removed = fs::remove_file(&draft);
+        written?;
+        removed?;
+        os::sync_dir(&self.dir)
     }
 }
 
@@ -180,29 +207,38 @@ impl Custody for FileCustody {
             Err(Error::Unknown) => {}
             opened => return opened,
         }
-        let draft = self.dir.join(alloc::format!("{id}.{}.draft", KeyId::random(random)));
-        let written = cleared(|| {
-            let mut file = os::create(&draft)?;
-            os::check(&file)?;
+        cleared(|| {
             let secret = SecretBytes::<32>::try_fill_with(|out| {
                 random.fill_bytes(out);
                 Ok::<_, !>(())
             });
             let Ok(secret) = secret;
-            file.write_all(secret.as_bytes())?;
-            file.sync_all()?;
-            // Windows links a file that no handle holds.
-            drop(file);
-            match fs::hard_link(&draft, &path) {
-                Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(Error::from(error)),
-                _ => Ok(()),
-            }
-        });
-        let removed = fs::remove_file(&draft);
-        written?;
-        removed?;
-        os::sync_dir(&self.dir)?;
+            self.link_new(&path, random, secret.as_bytes())
+        })?;
         Self::open_secret(&path)
+    }
+
+    /// Opens the key file of `id`, or writes a new key to a file of a random name and links the key file to it, as
+    /// [`Custody::secret`] makes a secret.
+    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+        match self.read_key(id, algorithm) {
+            Err(Error::Unknown) => {}
+            opened => {
+                return opened.map(|key| Handle {
+                    id,
+                    key: key.verifier(),
+                });
+            }
+        }
+        cleared(|| {
+            let (key, _) = SecretKey::generate(algorithm, random)?;
+            self.link_new(&self.path(id), random, &key.to_pkcs8()?)
+        })?;
+        let key = self.read_key(id, algorithm)?;
+        Ok(Handle {
+            id,
+            key: key.verifier(),
+        })
     }
 }
 

@@ -53,6 +53,15 @@ With the route set, each journey is one call:
 | `recover(name, code)` | `/recover/options`, `/recover/finish` | A new passkey and a session. Each other passkey and session of the account ends, and the code too |
 | `cliRequest(code)` | `/cli/request` | The CLI of the user code, for the review: `{ name, account, accountId, fingerprint, loopback, approved }` |
 | `cliApprove(code, accountId)` | `/cli/approve` | The approval by the reviewed account. `{ redirect }` for a CLI that listens on this computer: send the browser there. Needs a fresh user verification |
+| `agentRequest(code)` | `/agents/request` | The agent of the user code, for the review: `{ agent, name, fingerprint, loopback, approved, created, account, accountId }` |
+| `agentApprove(code, accountId)` | `/agents/approve` | The approval by the reviewed account: `{ redirect }` to the listener of the agent. Needs a fresh user verification |
+| `revokeAgent(agent)` | `/agents/revoke` | The agent and each of its grants end |
+| `grants()` | `GET /grants` | The grants of the account: `{ agent, permissions, deadline, issued, lastUse }`, each time in Unix seconds |
+| `grant(agent, permissions, deadline)` | `/grants` | The grant of `permissions` (`[{ resource, action, approval }]`) until the `Date` `deadline`. Needs a fresh user verification |
+| `revokeGrant(agent)` | `/grants/revoke` | The grant ends, and the next request of the agent refuses |
+| `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |
+| `approveClient(permissions, deadline, query)` | `/oauth/approve` | The approval with the permissions that the person chose, then the browser goes to the client. Needs a fresh user verification |
+| `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |
 
 `addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).
 [Quickstart: passkeys and sessions](quickstart.md) gives a complete page with these calls.

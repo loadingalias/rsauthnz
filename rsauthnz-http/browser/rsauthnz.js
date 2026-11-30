@@ -140,6 +140,47 @@ export const cliRequest = (code) => change("/cli/request", { code });
  * CLI that listens on this computer: send the browser there. It needs a recent sign-in. */
 export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
 
+/** The agent of the user code `code`, for the review of the person: `{ agent, name, fingerprint, loopback,
+ * approved, created, account, accountId }`. */
+export const agentRequest = (code) => change("/agents/request", { code });
+
+/** Approves the agent of the user code `code` for the account `accountId` of the review. It gives `{ redirect }` to the
+ * listener of the agent: send the browser there. It needs a recent sign-in. */
+export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
+
+/** Ends the agent `agent` and each of its grants. */
+export const revokeAgent = (agent) => change("/agents/revoke", { agent });
+
+/** The grants of the account: `{ agent, permissions, deadline, issued, lastUse }`, each time in Unix seconds. */
+export const grants = async () => (await read("/grants"))?.grants ?? [];
+
+/** Grants the agent `agent` the `permissions` `[{ resource, action, approval }]` until the Date `deadline`. It needs
+ * a recent sign-in. */
+export const grant = (agent, permissions, deadline) =>
+  change("/grants", { agent, permissions, deadline: seconds(deadline) });
+
+/** Ends the grant of the agent `agent`. */
+export const revokeGrant = (agent) => change("/grants/revoke", { agent });
+
+/** The OAuth request of this consent page: `{ client, resource, requested }`. A request that is not valid sends the
+ * browser back to its client. */
+export async function authorization(query = location.search) {
+  const answer = await change("/oauth/authorization", { query });
+  if (answer.redirect) location.assign(answer.redirect);
+  return answer;
+}
+
+/** Approves the OAuth request of this page with the `permissions` that the person chose until the Date `deadline`,
+ * and sends the browser to the client. It needs a recent sign-in. */
+export const approveClient = async (permissions, deadline, query = location.search) =>
+  location.assign((await change("/oauth/approve", { query, permissions, deadline: seconds(deadline) })).redirect);
+
+/** Declines the OAuth request of this page, and sends the browser to the client. */
+export const denyClient = async (query = location.search) =>
+  location.assign((await change("/oauth/deny", { query })).redirect);
+
+const seconds = (date) => Math.floor(date.getTime() / 1000);
+
 /** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
  * session of the account ends, and the code too: give the person a new one. */
 export const recover = (name, code, { signal, consent } = {}) =>

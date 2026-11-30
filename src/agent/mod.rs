@@ -517,6 +517,8 @@ pub(crate) fn base64url(text: &str) -> Result<Vec<u8>, Error> {
 /// An enrollment request, as the approval page shows it to a signed-in human ([`Agents::request`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
+    /// The identifier of the agent after its finish: its owner grants it under this identifier.
+    pub agent: Id<Agent>,
     /// The name that the agent gave, such as `build-agent`. Show it as text, never as markup.
     pub name: String,
     /// The SHA-256 digest of the public key of the agent. The agent shows the same digest, so the human can compare
@@ -940,6 +942,7 @@ impl Agents {
         let right = pending.check == *code.check();
         let ends = record.end.ok_or(Error::Record)?;
         let request = right.then(|| Request {
+            agent: pending.agent.clone(),
             fingerprint: crypto::sha256(&*pending.key),
             name: pending.name.clone(),
             loopback: pending.loopback.clone(),

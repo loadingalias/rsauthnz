@@ -143,6 +143,26 @@ impl Custody for KeychainCustody {
         sys::delete(&self.service, &account(id))
     }
 
+    /// Adds an item with a new key. The keychain adds one item of an account, so a caller that adds second reads the
+    /// item of the first.
+    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+        match self.enroll(id, algorithm, random) {
+            Err(Error::Exists) => {}
+            made => return made,
+        }
+        let len = SecretKey::pkcs8_len(algorithm).ok_or(Error::Algorithm)?;
+        let key = cleared(|| {
+            let item = sys::copy(&self.service, &account(id))?;
+            let der = item.bytes();
+            (der.len() == len).ok_or(Error::Mismatch)?;
+            SecretKey::from_pkcs8(algorithm, der)
+        })?;
+        Ok(Handle {
+            id,
+            key: key.verifier(),
+        })
+    }
+
     /// Adds an item with a new secret. The keychain adds one item of an account, so a caller that adds second reads the
     /// item of the first.
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {

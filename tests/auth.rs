@@ -81,6 +81,10 @@ impl Custody for Vault {
         Err(custody::Error::Unknown)
     }
 
+    fn key(&self, _: KeyId, _: Algorithm, _: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
+        Err(custody::Error::Algorithm)
+    }
+
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
         let mut secrets = self.0.lock().expect("the vault");
         if !secrets.iter().any(|(held, _)| *held == id) {

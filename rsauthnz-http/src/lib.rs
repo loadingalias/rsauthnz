@@ -89,12 +89,16 @@ pub use response::{Problem, RELATED_ORIGINS, browser_module, json, problem, redi
 pub use routes::Routes;
 pub use signature::{add_signature, signature_draft, verify_signature};
 
-/// The site that the binding serves: its origin, and the `SameSite` value of its cookies.
+/// The site that the binding serves: its origin, the `SameSite` value of its cookies, and the address of the metadata
+/// of its protected resource, if the site is one ([`Problem::Unauthorized`]).
 #[derive(Clone, Debug)]
 pub struct Site {
     /// The origin, in the form that a browser writes in `Origin`.
     origin: HeaderValue,
     same_site: SameSite,
+    /// The address of the protected resource metadata of the site (RFC 9728), which the route set takes from its
+    /// bearer bridge.
+    metadata: Option<Box<str>>,
 }
 
 /// The `SameSite` value of the cookies of a site. `None` lets each other site send the cookies, so it is not a value.
@@ -126,7 +130,19 @@ impl Site {
         Ok(Self {
             origin,
             same_site: SameSite::Lax,
+            metadata: None,
         })
+    }
+
+    /// The site with the address `metadata` of its protected resource metadata.
+    pub(crate) fn with_metadata(mut self, metadata: Option<Box<str>>) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// The address of the protected resource metadata of the site, if the site is a protected resource.
+    pub(crate) fn metadata(&self) -> Option<&str> {
+        self.metadata.as_deref()
     }
 
     /// The site with cookies of `same_site`.

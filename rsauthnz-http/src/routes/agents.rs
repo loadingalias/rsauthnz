@@ -1,0 +1,434 @@
+//! The agent routes of the route set: the enrollment of a local agent, the approval of its owner, the grants, the agent
+//! credentials, and the bearer bridge for OAuth clients. A machine route takes the body of [`machine_json`] and no
+//! session. A browser route takes the session of the person.
+
+use core::time::Duration;
+
+use http::{Request, Response};
+use rsauthnz::agent::{Enrollment, Finish, Rotation, UserCode};
+use rsauthnz::auth;
+use rsauthnz::authz::Granted;
+use rsauthnz::grant::{self, Approval, Draft, Permission};
+use rsauthnz::id::{Action, Id, Kind, Resource};
+use rsauthnz::store::{Journal, Store};
+use rsauthnz::transition::Recovery;
+use rscodec::json::{self, Profile::Rfc8259, Slot};
+
+use super::{BODY_BYTES_MAX, Routes, done, fields, problem, refuse, reply};
+use crate::bridge::{RESOURCE_METADATA, SERVER_METADATA, bearer_token, token, token_body, token_error};
+use crate::{Problem, json as json_reply, machine_json, verify_signature, waiting};
+
+/// The path of the approval page of an agent, which the application serves: the agent opens it with its user code.
+pub const AGENT_PAGE: &str = "/agent";
+
+/// The path of the consent page of the bearer bridge, which the application serves: the authorization endpoint of the
+/// bridge (RFC 8414). An OAuth client sends the browser there with its request in the query.
+pub const CONSENT_PAGE: &str = "/oauth/authorize";
+
+/// The path of the token endpoint of the bearer bridge.
+pub const TOKEN: &str = "/oauth/token";
+
+/// The limits of the JSON body of a grant or an approval: one object of members, with an array of permission objects.
+const GRANT: json::Limits = json::Limits {
+    input_bytes_max: 16 * 1024,
+    depth_max: 3,
+    string_bytes_max: 8 * 1024,
+    members_max: 8,
+    elements_max: 64,
+    number_digits_max: 20,
+};
+
+/// The body of a grant or an approval: the agent or the query of the request, the deadline in seconds since the Unix
+/// epoch, and the permissions.
+struct GrantBody {
+    agent: Option<Box<str>>,
+    query: Option<Box<str>>,
+    deadline: Duration,
+    permissions: Vec<Permission>,
+}
+
+impl<S: Store + Journal + Clone> Routes<S> {
+    /// The scope of the request of an agent for `action` on `resource`, for a route of the application: an HTTP message
+    /// signature of an enrolled agent, or the bearer token of a client of the bridge, for the audience of the site. The
+    /// replay insert of a signature comes first. Call it before the work of the route, also before an effect outside
+    /// the store.
+    ///
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks of the signature or the token, the replay
+    /// insert, and the reads of the grant.
+    ///
+    /// # Errors
+    ///
+    /// [`Problem::Unauthorized`] for a request with no signature and no bearer token, or with a bearer token that does
+    /// not verify: its response names the resource metadata of the site. The [`Problem`] of each other refusal.
+    pub async fn agent<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Problem> {
+        if let Some(bearer) = bearer_token(request) {
+            let checked = self.auth.bearer_agent(bearer, action, resource).await;
+            return checked.map_err(|error| match error {
+                auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
+                error => problem(error),
+            });
+        }
+        if !request.headers().contains_key("signature") {
+            return Err(Problem::Unauthorized { token: false });
+        }
+        let profile = self.auth.signatures().map_err(problem)?;
+        let checked = verify_signature(profile, request, self.auth.now())?;
+        self.auth.signed_agent(checked, action, resource).await.map_err(problem)
+    }
+
+    /// A new enrollment request of a local agent: the device authorization response.
+    pub(super) async fn agent_enroll<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let enrollment = Enrollment::parse(machine_json(request, BODY_BYTES_MAX)?)?;
+        let (started, device) = self.auth.agent_enroll(&enrollment).await.map_err(problem)?;
+        let page = format!("{}{AGENT_PAGE}", self.auth.relying_party().origin());
+        Ok(json_reply(started.json(&device, &page)))
+    }
+
+    /// The finish of an enrollment request: `202` while it waits, and `{}` after the commit of the agent identity.
+    pub(super) async fn agent_finish<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let finish = Finish::parse(machine_json(request, BODY_BYTES_MAX)?)?;
+        let finished = self.auth.agent_finish(&finish).await.map_err(problem)?;
+        Ok(if finished { done() } else { waiting() })
+    }
+
+    /// The rotation of the key of an agent.
+    pub(super) async fn agent_rotate<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let rotation = Rotation::parse(machine_json(request, BODY_BYTES_MAX)?)?;
+        self.auth.agent_rotate(&rotation).await.map_err(problem)?;
+        Ok(done())
+    }
+
+    /// The credential of an agent under its grant.
+    pub(super) async fn agent_credential<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant::Body::parse(machine_json(request, BODY_BYTES_MAX)?)?;
+        let released = self.auth.agent_credential(&body).await.map_err(problem)?;
+        Ok(json_reply(released.json()))
+    }
+
+    /// The enrollment request of a user code, for the review of the account of the session.
+    pub(super) async fn agent_request<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
+        let code = UserCode::parse(&code)?;
+        let (access, account) = self.session(request).await?;
+        let shown = self.auth.agent_request(&access, &code).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("agent").str(&shown.agent.to_string())?;
+                out.member("name").str(&shown.name)?;
+                out.member("fingerprint").base64url(&shown.fingerprint)?;
+                out.member("loopback").bool(shown.loopback.is_some())?;
+                out.member("approved").bool(shown.approved)?;
+                out.member("created").u64(shown.created.as_secs())?;
+                out.member("account").str(account.name().as_str())?;
+                out.member("accountId").str(&account.account().to_string())
+            })
+        })
+    }
+
+    /// The approval of an enrollment request by the account that the person reviewed (`accountId`).
+    pub(super) async fn agent_approve<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let body = self.site.json_change(request, BODY_BYTES_MAX)?;
+        let [code, reviewed] = fields(body, ["code", "accountId"])?;
+        let code = UserCode::parse(&code)?;
+        let (access, account) = self.session(request).await?;
+        (account.account().to_string() == *reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
+        match self.auth.agent_approve(&access, &code).await.map_err(problem)? {
+            None => Ok(done()),
+            Some(redirect) => reply(|place| place.object(|out| out.member("redirect").str(&redirect))),
+        }
+    }
+
+    /// The end of an agent of the account and of each of its grants.
+    pub(super) async fn revoke_agent<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
+        let agent = id(&agent)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.revoke_agent(&access, &agent).await.map_err(problem)?;
+        Ok(done())
+    }
+
+    /// The grants of the account, each with its last use.
+    pub(super) async fn list_grants<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let (access, _) = self.session(request).await?;
+        let page = self.auth.grants(&access).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("grants").array(|items| {
+                    for grant in &page.grants {
+                        items.item().object(|item| {
+                            item.member("agent").str(&grant.agent.to_string())?;
+                            item.member("permissions")
+                                .array(|items| permissions(items, &grant.permissions))?;
+                            item.member("deadline").u64(grant.deadline.as_secs())?;
+                            item.member("issued").u64(grant.issued.as_secs())?;
+                            match grant.last_use {
+                                Some(used) => item.member("lastUse").u64(used.as_secs()),
+                                None => item.member("lastUse").null(),
+                            }
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+    }
+
+    /// The grant of permissions to an agent of the account until a deadline, with a fresh user verification.
+    pub(super) async fn grant<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let agent = id(body.agent.as_deref().ok_or_else(refuse)?)?;
+        let (access, _) = self.session(request).await?;
+        let audiences = [auth::audience()];
+        let draft = Draft {
+            audiences: &audiences,
+            permissions: &body.permissions,
+            deadline: body.deadline,
+        };
+        let grant = self.auth.grant(&access, &agent, &draft).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("agent").str(&grant.agent.to_string())?;
+                out.member("permissions")
+                    .array(|items| permissions(items, &grant.permissions))?;
+                out.member("deadline").u64(grant.deadline.as_secs())
+            })
+        })
+    }
+
+    /// The end of the grant of an agent of the account.
+    pub(super) async fn revoke_grant<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
+        let agent = id(&agent)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.revoke_grant(&access, &agent).await.map_err(problem)?;
+        Ok(done())
+    }
+
+    /// The OAuth request of the query of the consent page, for the review: the client, the resource, and the requested
+    /// actions. A request that is no longer valid gives the redirect to the client with its error.
+    pub(super) fn authorization<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
+        let bridge = self.auth.bridge().map_err(problem)?;
+        let authorization = match bridge.authorization(query.trim_start_matches('?')) {
+            Ok(authorization) => authorization,
+            Err(rsauthnz::bridge::Refusal::Redirect { location, .. }) => return redirect(&location),
+            Err(rsauthnz::bridge::Refusal::Show(_)) => return Err(refuse()),
+        };
+        reply(|place| {
+            place.object(|out| {
+                let client = authorization.client();
+                out.member("client").object(|item| {
+                    item.member("id").str(&client.id)?;
+                    item.member("name").str(&client.name)
+                })?;
+                out.member("resource").str(&authorization.resource().uri)?;
+                out.member("requested").array(|items| {
+                    for requested in authorization.requested() {
+                        items.item().object(|item| {
+                            match &requested.resource {
+                                Some(resource) => item.member("resource").str(&resource.to_string())?,
+                                None => item.member("resource").null()?,
+                            }
+                            item.member("action").str(&requested.action.to_string())
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+    }
+
+    /// The approval of the OAuth request of the query, with the permissions that the person chose and a deadline: the
+    /// redirect to the client with its code.
+    pub(super) async fn approve_client<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let query = body.query.as_deref().ok_or_else(refuse)?;
+        let (access, _) = self.session(request).await?;
+        let bridge = self.auth.bridge().map_err(problem)?;
+        let authorization = bridge
+            .authorization(query.trim_start_matches('?'))
+            .map_err(|_| refuse())?;
+        let approve = self
+            .auth
+            .approve_client(&access, &authorization, &body.permissions, body.deadline);
+        redirect(&approve.await.map_err(problem)?)
+    }
+
+    /// The denial of the OAuth request of the query: the redirect to the client with `access_denied`. It commits
+    /// nothing.
+    pub(super) fn deny_client<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
+        let bridge = self.auth.bridge().map_err(problem)?;
+        let authorization = bridge
+            .authorization(query.trim_start_matches('?'))
+            .map_err(|_| refuse())?;
+        redirect(&authorization.deny())
+    }
+
+    /// The token endpoint: the token response, or the error response of OAuth with its code.
+    pub(super) async fn token<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Response<Vec<u8>> {
+        let body = match token_body(request) {
+            Ok(body) => body,
+            Err(refusal) => return Problem::from(refusal).response(&self.site),
+        };
+        match self.auth.token(body).await {
+            Ok(issued) => token(&issued),
+            Err(auth::Error::Bridge(error)) => token_error(&error),
+            Err(error) => problem(error).response(&self.site),
+        }
+    }
+
+    /// The authorization server metadata of the bridge (RFC 8414).
+    pub(super) fn server_metadata(&self) -> Result<Response<Vec<u8>>, Problem> {
+        let bridge = self.auth.bridge().map_err(problem)?;
+        let origin = self.auth.relying_party().origin();
+        let (authorize, token) = (format!("{origin}{CONSENT_PAGE}"), format!("{origin}{TOKEN}"));
+        Ok(json_reply(bridge.server_metadata(&authorize, &token)))
+    }
+
+    /// The protected resource metadata of a resource of the bridge (RFC 9728): its path follows
+    /// [`RESOURCE_METADATA`].
+    pub(super) fn resource_metadata(&self, path: &str) -> Result<Response<Vec<u8>>, Problem> {
+        let bridge = self.auth.bridge().map_err(problem)?;
+        let suffix = path.strip_prefix(RESOURCE_METADATA).ok_or_else(refuse)?;
+        let uri = format!("{}{suffix}", self.auth.relying_party().origin());
+        let resource = bridge.resource(&uri).ok_or_else(refuse)?;
+        Ok(json_reply(bridge.resource_metadata(resource)))
+    }
+}
+
+/// Whether `path` is a path of the metadata of the bridge.
+pub(super) fn metadata_path(path: &str) -> bool {
+    path == SERVER_METADATA
+        || path
+            .strip_prefix(RESOURCE_METADATA)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The address of the protected resource metadata of the resource `uri` (RFC 9728, section 3.1): the well-known path
+/// goes between the host and the path of the resource.
+pub(super) fn metadata_address(uri: &str) -> Box<str> {
+    let rest = uri.strip_prefix("https://").unwrap_or(uri);
+    let (host, path) = rest.split_once('/').map_or((rest, ""), |(host, path)| (host, path));
+    let path = if path.is_empty() {
+        String::new()
+    } else {
+        format!("/{path}")
+    };
+    format!("https://{host}{RESOURCE_METADATA}{path}").into_boxed_str()
+}
+
+/// The answer `{"redirect":…}`: the page sends the browser to the client.
+fn redirect(location: &str) -> Result<Response<Vec<u8>>, Problem> {
+    reply(|place| place.object(|out| out.member("redirect").str(location)))
+}
+
+/// The identifier of the text form `namespace:value`.
+fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
+    let (namespace, value) = text.split_once(':').ok_or_else(refuse)?;
+    Id::new(namespace, value).map_err(|_| refuse())
+}
+
+/// The items of `permissions`: `{"resource":…,"action":…,"approval":…}`.
+fn permissions(items: &mut json::Array<'_>, permissions: &[Permission]) -> Result<(), json::Error> {
+    for permission in permissions {
+        items.item().object(|item| {
+            item.member("resource").str(&permission.resource.to_string())?;
+            item.member("action").str(&permission.action.to_string())?;
+            item.member("approval").bool(permission.approval == Approval::Required)
+        })?;
+    }
+    Ok(())
+}
+
+/// The body of a grant or an approval: `{"agent" or "query", "deadline", "permissions":[{"resource","action",
+/// "approval"}]}`. A missing deadline or permission, or a member of another type, refuses.
+fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
+    let mut scratch = [Slot::EMPTY; 32];
+    let read = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
+        let mut buffer = [0; GRANT.string_bytes_max as usize];
+        let (mut agent, mut query, mut deadline, mut permissions) = (None, None, None, Vec::new());
+        let mut members = reader.value().members()?;
+        while let Some((key, value)) = members.next()? {
+            if key == "agent" {
+                agent = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
+            } else if key == "query" {
+                query = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
+            } else if key == "deadline" {
+                deadline = Some(value.number()?.to_u64()?);
+            } else if key == "permissions" {
+                let mut elements = value.elements()?;
+                while let Some(element) = elements.next()? {
+                    let (mut resource, mut action, mut approval) = (None, None, false);
+                    let mut fields = element.members()?;
+                    while let Some((key, value)) = fields.next()? {
+                        if key == "resource" {
+                            resource = Some(String::from(value.str()?.decode(&mut buffer)?));
+                        } else if key == "action" {
+                            action = Some(String::from(value.str()?.decode(&mut buffer)?));
+                        } else if key == "approval" {
+                            approval = value.bool()?;
+                        } else {
+                            value.skip()?;
+                        }
+                    }
+                    permissions.push((resource, action, approval));
+                }
+            } else {
+                value.skip()?;
+            }
+        }
+        Ok((agent, query, deadline, permissions))
+    });
+    let (agent, query, deadline, read) = read.map_err(|_| refuse())?;
+    let mut permissions = Vec::with_capacity(read.len());
+    for (resource, action, approval) in read {
+        permissions.push(Permission {
+            resource: id(resource.as_deref().ok_or_else(refuse)?)?,
+            action: id(action.as_deref().ok_or_else(refuse)?)?,
+            approval: if approval {
+                Approval::Required
+            } else {
+                Approval::NotRequired
+            },
+        });
+    }
+    Ok(GrantBody {
+        agent,
+        query,
+        deadline: Duration::from_secs(deadline.ok_or_else(refuse)?),
+        permissions,
+    })
+}

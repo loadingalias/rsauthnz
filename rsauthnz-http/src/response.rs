@@ -189,12 +189,20 @@ pub enum Problem {
     SignedOut(CookieName),
     /// The host has no room for the request now. Nothing committed, so the client can send the request again later.
     Busy,
+    /// A request to a protected resource of the site had no valid credential of an agent: `401 Unauthorized` with the
+    /// challenge of RFC 9728, which names the resource metadata of the site, and `invalid_token` when the request had
+    /// a bearer token ([`crate::bridge::unauthorized`]).
+    Unauthorized {
+        /// Whether the request had a bearer token.
+        token: bool,
+    },
 }
 
 impl Problem {
     /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`Problem::SignedOut`] the
     /// response of [`Recovery::Refuse`] that clears the cookie ([`Site::clear_cookie`]). [`Problem::Busy`] gives `503`
-    /// with `Retry-After: 1` and the body of [`Recovery::Restart`].
+    /// with `Retry-After: 1` and the body of [`Recovery::Restart`]. [`Problem::Unauthorized`] gives `401` with the
+    /// challenge of the site.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
         match self {
@@ -213,6 +221,7 @@ impl Problem {
                     .insert(RETRY_AFTER, HeaderValue::from_static("1"));
                 response
             }
+            Self::Unauthorized { token } => crate::bridge::unauthorized(site.metadata().unwrap_or_default(), token),
         }
     }
 }

@@ -9,6 +9,10 @@ An enrolled agent has no access yet. A grant gives it access to named resource a
 agent access](grants.md)), and the agent then gets a credential of its grant with a proof of its key
 ([Get an agent credential](grants.md#get-an-agent-credential)).
 
+For a site, start with [Give an agent access](quickstart.md#give-an-agent-access): one `Auth` and its route set run
+the enrollment of a local agent on the loopback route, and the approval of its owner. This page gives the explicit
+path, on the same mechanisms.
+
 ## The model
 
 The enrollment has the shape of OAuth device authorization ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)). It

@@ -50,14 +50,29 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, only after the commit |
 | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
+| `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, whose page is `/agent` (`routes::AGENT_PAGE`). An enrollment with no loopback address refuses |
+| `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, and `{}` after the commit of the agent identity |
+| `POST /agents/rotate` | JSON of an agent: the rotation that both keys sign | `{}` |
+| `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}` | `{"credential","expires","renew_at"}` after the commit |
+| `POST /agents/request` | `{"code":"…"}` | The agent of the user code, for the review: `{"agent","name","fingerprint","loopback","approved","created","account","accountId"}` |
+| `POST /agents/approve` | `{"code":"…","accountId":"…"}` | `{"redirect":…}` to the loopback listener of the agent. Needs a fresh user verification |
+| `POST /agents/revoke` | `{"agent":"…"}` | `{}`: the agent and each of its grants end |
+| `GET /grants` | | `{"grants":[{"agent","permissions","deadline","issued","lastUse"}]}` |
+| `POST /grants` | `{"agent":"…","deadline":…,"permissions":[{"resource","action","approval"}]}` | The grant after the commit, with the permissions that the policy permits. Needs a fresh user verification |
+| `POST /grants/revoke` | `{"agent":"…"}` | `{}`: the next request of the agent refuses |
+| `POST /oauth/authorization` | `{"query":"…"}` | The OAuth request of the consent page (`routes::CONSENT_PAGE`): `{"client","resource","requested"}`, or `{"redirect":…}` for a request that is not valid |
+| `POST /oauth/approve` | `{"query":"…","deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Each permission names a requested action. Needs a fresh user verification |
+| `POST /oauth/deny` | `{"query":"…"}` | `{"redirect":…}` to the client with `access_denied` |
+| `POST /oauth/token` | The form of a token request | The token response, or the OAuth error with its code |
+| `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge (RFC 8414 and RFC 9728) |
 
 Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
 `routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is
 a sign-in with user verification at most 5 minutes old ([Fresh user verification](accounts.md#fresh-user-verification)).
-An invitation needs the policy of invitations of the application: `Auth::builder(…).invitations(policy)`. The policy
+An invitation needs the authorization policy of the application: `Auth::builder(…).authorization(policy)`. The policy
 permits `auth::invite_action()` on `auth::invite_resource()`, and the store holds the record of its version. With no
 policy, the invitation routes answer `403` with `{"recovery":"refuse"}`. The CLI routes need the issuer key of the CLI:
-`Auth::builder(…).cli(custody, issuer)`, and a CBOR route of a CLI passes `machine_cbor` and takes no session
+`Auth::builder(…).issuer(custody)`, and a CBOR route of a CLI passes `machine_cbor` and takes no session
 ([Enroll the CLI from a browser](cli.md#enroll-the-cli-from-a-browser)). A call of a bound CLI to a route of the
 application goes through `auth.admit_cli(credential, proof, &call)`.
 
@@ -303,6 +318,7 @@ itself. On `Err(problem)`, return `problem.response(&site)`.
 | --- | --- |
 | `Refusal(refusal)` | `refusal.response()` |
 | `Recovery(recovery)` | `problem(recovery)` |
+| `Unauthorized { token }` | `401` with the challenge of RFC 9728, which names the resource metadata of the site, and `invalid_token` when the request had a bearer token: `routes.agent` gives it for a request with no valid credential |
 | `Busy` | `503` with `Retry-After: 1` and the body of `problem(Recovery::Restart)`: give it when the host has no room for the request. Nothing committed, so the client can send the request again ([the limits of the web example](web-example.md#limits)) |
 | `SignedOut(name)` | `problem(Recovery::Refuse)`, and the cookie `name` cleared: give it when the session cookie is not valid, or its session is unknown, ended, or reused ([Check each request](sessions.md#check-each-request)) |
 

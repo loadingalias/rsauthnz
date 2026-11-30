@@ -129,6 +129,20 @@ fn a_request_for_process_isolation_refuses_the_keychain_custody() {
     );
 }
 
+/// Contract: a key is made once, and a repeat, as after a lost response, opens it.
+#[test]
+fn a_key_is_made_once_and_a_repeat_opens_it() {
+    let mut random = ChaCha20Rng::from_seed([11; 32]);
+    let scratch = Scratch::<1>::new("issuer", &mut random);
+    let [id] = scratch.ids;
+    let made = scratch.custody.key(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+    let again = scratch
+        .custody
+        .key(id, Algorithm::MlDsa65Ed25519, &mut ChaCha20Rng::from_seed([12; 32]))
+        .unwrap();
+    assert_eq!(again, made);
+}
+
 #[test]
 fn a_secret_is_made_once_and_a_repeat_opens_it() {
     let mut random = ChaCha20Rng::from_seed([9; 32]);

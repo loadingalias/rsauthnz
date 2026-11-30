@@ -5,6 +5,10 @@ owner issues it, changes it, and revokes it. For example, alice lets her build a
 `acme:api` until 17:00. A write, another repository, another service, and each use after 17:00 refuse. Module
 `rsauthnz::grant` gives the operations.
 
+For a site, start with [Give an agent access](quickstart.md#give-an-agent-access): one `Auth` and its route set run
+the grant, the list, the revocation, the agent credential, and the check of each request (`routes.agent`). This page
+gives the explicit path, on the same mechanisms.
+
 ## The model
 
 - An agent identity has at most one **grant** ([Enroll an agent](agent-enrollment.md)). The grant names the agent, its

@@ -9,6 +9,11 @@ Use the bridge only for a client that cannot enroll a key, such as Claude, ChatG
 that can enroll a key signs each request, so it holds no bearer secret ([Sign the requests of an
 agent](http-signatures.md)).
 
+For a site, start with [Give an agent access](quickstart.md#give-an-agent-access): one `Auth` and its route set run
+the bridge with `.bridge(clients, resources, scopes)`: the metadata, the authorization data of the consent page, the
+approval, and the token endpoint, and `routes.agent` checks a bearer token for the site. This page gives the explicit
+path, on the same mechanisms.
+
 ## How the bridge works
 
 Each approval makes one **client agent**: an agent identity with no key, named by the client identifier

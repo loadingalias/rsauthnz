@@ -46,8 +46,9 @@ The CLI of an account enrolls in the shape of OAuth device authorization ([RFC
 8628](https://www.rfc-editor.org/rfc/rfc8628)): the human approves it in a browser with a passkey. The CLI needs no
 secret from the human.
 
-On a site of the short path, the route set serves each step below. Give the issuer key of the CLI to the builder:
-`Auth::builder(…).cli(custody, issuer)`. The build opens the CLI authority `rsauthnz:cli`, whose owner and origin are
+On a site of the short path, the route set serves each step below. Give the custody of the issuer key to the builder:
+`Auth::builder(…).issuer(custody)`. The build opens or makes the issuer key `auth::ISSUER_KEY` there, and opens the
+CLI authority `rsauthnz:cli`, whose owner and origin are
 `rsauthnz:site`, so a CLI proves each call for the audience `rsauthnz:site`. The page calls `cliRequest(code)` and
 `cliApprove(code, accountId)` of the [browser adapter](browser-adapter.md#the-short-path), and a route of the
 application admits a call with `auth.admit_cli(credential, proof, &call)` ([The route set](http-binding.md#the-route-set)).

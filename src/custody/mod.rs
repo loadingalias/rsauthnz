@@ -108,6 +108,20 @@ pub trait Custody {
     /// [`Error::Mismatch`] if the item of `id` is not a secret of 32 bytes. [`Error::Permissions`] if another account
     /// can read it. [`Error::Storage`] and [`Error::Vault`] if the storage or the OS vault refuses.
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error>;
+
+    /// The handle of the key with the ID `id`. The custody opens the key, or it makes a key of `algorithm` from
+    /// `random` when it has none. The key is durable before it returns, and two callers that make it at one time get
+    /// one key. Thus a repeat after a lost response opens the same key, and the operation has no unknown outcome. An
+    /// [`Auth`](crate::auth::Auth) keeps its issuer key this way ([`crate::auth::ISSUER_KEY`]).
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Algorithm`] if the custody makes no key of `algorithm`. [`Error::Mismatch`] if the item of `id` is not
+    /// a key of `algorithm`. [`Error::Permissions`] if another account can read it. [`Error::Storage`] and
+    /// [`Error::Vault`] if the storage or the OS vault refuses.
+    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error>;
 }
 
 /// A custody that several owners share, such as the custody of the site secret and of the issuer key of an
@@ -141,6 +155,10 @@ impl<C: Custody + ?Sized> Custody for alloc::sync::Arc<C> {
 
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
         (**self).secret(id, random)
+    }
+
+    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+        (**self).key(id, algorithm, random)
     }
 }
 

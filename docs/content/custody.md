@@ -14,8 +14,10 @@ A handle is not a permission. The authority of a key comes from the authority th
   `Handle::verify` checks a signature with the public key of the handle.
 - A custody also keeps **secrets** of 32 bytes. `secret(id, random)` opens the secret of an ID, or makes it. An
   [`Auth`](quickstart.md) keeps its site secret this way, at the ID `auth::SITE_SECRET`, and derives its keys from it.
+- A custody also opens or makes a **key** at a fixed ID: `key(id, algorithm, random)`. An `Auth` keeps its issuer key
+  this way, at the ID `auth::ISSUER_KEY`, so the application keeps no handle.
 - An `Arc` of a custody is a custody too, so several owners can share one: for example, an `Auth` that reads its site
-  secret from a custody and signs CLI credentials with an issuer key of the same custody (`Builder::cli`).
+  secret from a custody and signs credentials with an issuer key of the same custody (`Builder::issuer`).
 - A **report** (`Report`) states the guarantees of a custody: the owner of the key, the lifetime of the plaintext
   key, the zeroization, the recovery path, and the isolation that the OS enforces.
 - The **isolation** (`Isolation`) is `User` or `Process`. `User` keeps the key from other OS accounts. `Process`
@@ -266,6 +268,7 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `Custody::sign(handle, algorithm, message, random)` | `External` | The signature of `message`: a composite signature, or an SLH-DSA signature of 7,856 bytes for a root key | `Algorithm`, `Unknown`, `Mismatch`, `Permissions`, `Storage`, `Vault`, `Crypto` |
 | `Custody::delete(id)` | `External` | The key file or the keychain item is gone | `Unknown`, `Storage`, `Vault` |
 | `Custody::secret(id, random)` | `External` | The secret of 32 bytes of `id`, which the custody opens or makes. It is durable first | `Mismatch`, `Permissions`, `Storage`, `Vault` |
+| `Custody::key(id, algorithm, random)` | `External` | The handle of the key of `id`, which the custody opens or makes. It is durable first, so a repeat opens the same key | `Algorithm`, `Mismatch`, `Permissions`, `Storage`, `Vault` |
 | `Handle::new(id, algorithm, public)` | `Verify` | The handle of a stored key | `Algorithm`, `Mismatch` |
 | `Handle::verify(message, signature, budget)` | `Verify` | Whether the signature is valid | `Limit::SignatureChecks` if the budget has less than the checks of the key: two for a composite key, and one for a root key |
 
