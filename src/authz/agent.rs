@@ -13,7 +13,7 @@ use crate::credential::Subject;
 use crate::crypto::{Algorithm, Authentication};
 use crate::evidence::Evidence;
 use crate::grant::{self, Approval, Error, Failure, Grant, Grants, LastUse};
-use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Resource};
+use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
 use crate::store::{Record, Store};
 use crate::time::Reading;
@@ -107,6 +107,7 @@ pub async fn check_agent<S: Store>(
         agent: agent.clone(),
         owner: owner.clone(),
         revision: grant.revision,
+        audience: claims.audience.clone(),
         action: action.clone(),
         resource: resource.clone(),
         approval: permission.approval,
@@ -130,6 +131,8 @@ pub struct Granted {
     agent: Id<Agent>,
     owner: Id<Human>,
     revision: u64,
+    /// The audience of the credential of the request.
+    audience: Id<Audience>,
     action: Id<Action>,
     resource: Id<Resource>,
     approval: Approval,
@@ -222,9 +225,20 @@ impl Granted {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, transition::Error> {
+        self.proposal(operation, self.action.clone(), request, now)
+    }
+
+    /// The proposal of [`Self::propose`] whose audit names `action`, such as the approval request of the operation.
+    pub(crate) fn proposal(
+        &self,
+        operation: OperationId,
+        action: Id<Action>,
+        request: Value<'_>,
+        now: Reading,
+    ) -> Result<Proposal, transition::Error> {
         let audit = Audit {
             actor: Principal::Agent(self.agent.clone()),
-            action: self.action.clone(),
+            action,
             time: now,
         };
         let request = Value::Array(vec![self.resource.to_cbor(), request]);
@@ -258,6 +272,24 @@ impl Granted {
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The audience of the credential of the request: the verifier that the request named.
+    #[must_use]
+    pub const fn audience(&self) -> &Id<Audience> {
+        &self.audience
+    }
+
+    /// The action of the scope.
+    #[must_use]
+    pub const fn action(&self) -> &Id<Action> {
+        &self.action
+    }
+
+    /// The resource of the scope.
+    #[must_use]
+    pub const fn resource(&self) -> &Id<Resource> {
+        &self.resource
     }
 
     /// The end of the scope: the earliest of the grant deadline, the end of the permit of the owner, and the end of the

@@ -11,6 +11,7 @@ extern crate alloc;
 
 pub mod account;
 pub mod agent;
+pub mod approval;
 pub mod auth;
 pub mod authz;
 pub mod bridge;
