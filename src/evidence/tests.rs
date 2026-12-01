@@ -68,12 +68,29 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
 }
 
 /// Evidence reads back from its encoded CBOR form with each fact: the kind of its subject, the time
-/// with a known or an unknown bound, each binding, the algorithm of a signature, each backup
-/// state of a passkey, and the credential of a proof of possession with the owner and the grant
-/// revision of an agent and the key that proved it.
+/// with a known or an unknown bound, a measured reading of a PTP hardware clock with its relative bound,
+/// each binding, the algorithm of a signature, each backup state of a passkey, and the credential of a
+/// proof of possession with the owner and the grant revision of an agent and the key that proved it.
 #[test]
 fn evidence_reads_back_from_its_cbor_form() {
     let agent = Principal::Agent(Id::<Agent>::new("acme", "u-17").unwrap());
+    let ptp = |error| {
+        let reading = Reading::measured(
+            Duration::new(1_800_000_000, 250),
+            Duration::from_micros(40),
+            error,
+            ReadingSource::PtpClock,
+        );
+        Evidence::new(
+            human(),
+            Method::Passkey,
+            reading,
+            true,
+            true,
+            None,
+            Some(Algorithm::MlDsa65),
+        )
+    };
     let passkey = |backup| {
         let mut evidence = Evidence::new(
             human(),
@@ -91,6 +108,8 @@ fn evidence_reads_back_from_its_cbor_form() {
         passkey(Backup::SingleDevice),
         passkey(Backup::Eligible),
         passkey(Backup::BackedUp),
+        ptp(Some(Duration::from_micros(100))),
+        ptp(None),
         Evidence::new(
             human(),
             Method::KeyPossession,
@@ -140,18 +159,18 @@ fn evidence_reads_back_from_its_cbor_form() {
 }
 
 /// A form that another version wrote does not read as this one: the form of A216 with no name, and a form of another
-/// name with the same items, such as the second form, whose artifact always had a key thumbprint.
+/// name with the same items, such as the fourth form, whose time had three items.
 #[test]
 fn a_stored_form_of_another_version_refuses() {
     let evidence = Evidence::new(human(), Method::Passkey, time(None), true, true, None, None);
     let cbor::Value::Array(items) = evidence.to_cbor() else {
         panic!("evidence is an array");
     };
-    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.4"));
+    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.5"));
     let unnamed = cbor::Value::Array(items[1..].to_vec());
     assert_eq!(Evidence::from_cbor(&unnamed), Err(EvidenceError::Form));
     let mut renamed = items;
-    renamed[0] = cbor::Value::Text("rsauthnz.evidence.3");
+    renamed[0] = cbor::Value::Text("rsauthnz.evidence.4");
     assert_eq!(
         Evidence::from_cbor(&cbor::Value::Array(renamed)),
         Err(EvidenceError::Form)

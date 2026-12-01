@@ -21,7 +21,7 @@ use crate::time::{Reading, ReadingSource};
 
 /// The name of the stored form of evidence. Each change of the form gets a new name. After the first release, the
 /// reader keeps each released form.
-const FORM: &str = "rsauthnz.evidence.4";
+const FORM: &str = "rsauthnz.evidence.5";
 
 /// The facts that one authentication proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,13 +272,14 @@ impl Evidence {
         self.artifact.as_ref().map(|artifact| artifact.end)
     }
 
-    /// The canonical CBOR form: the array `["rsauthnz.evidence.4", subject, method, time, user
+    /// The canonical CBOR form: the array `["rsauthnz.evidence.5", subject, method, time, user
     /// verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The
     /// name gives the version of the form. The method, the binding,
     /// the algorithm, and the backup state are numbers, with `null` for no binding, for no
     /// algorithm, and for no backup state. The time is
-    /// `[estimate, bound, source]`: the estimate of the Unix time as `[seconds, nanoseconds]`, the
-    /// bound in the same form or `null` when it is unknown, and the source as a number. The artifact
+    /// `[estimate, bound, source, relative bound]`: the estimate of the Unix time as `[seconds, nanoseconds]`, the
+    /// bound in the same form or `null` when it is unknown, the source as a number, and the bound of a measured
+    /// reading relative to its reference in the same form, or `null` for another reading. The artifact
     /// is `null`, or `[issuer, audience, subject, owner, revision, purpose, serial, not before,
     /// expires, confirmation, digest, end, algorithm]`, with `null` for no owner, for no grant revision, and for
     /// no start, each time as `[seconds, nanoseconds]`, and the algorithm of the issuer key as a number. The confirmation is the COSE Key
@@ -506,7 +507,7 @@ impl fmt::Display for EvidenceError {
 impl core::error::Error for EvidenceError {}
 
 /// The CBOR form of a reading. A source that this crate does not know is `null`, which does not
-/// read back; the pinned `rstypes` has no such source.
+/// read back. A later `rstypes` can add such a source.
 fn reading_to_cbor(reading: Reading) -> Value<'static> {
     Value::Array(vec![
         duration_to_cbor(reading.estimate()),
@@ -514,8 +515,10 @@ fn reading_to_cbor(reading: Reading) -> Value<'static> {
         match reading.source() {
             ReadingSource::SystemClock => Value::Unsigned(1),
             ReadingSource::Caller => Value::Unsigned(2),
+            ReadingSource::PtpClock => Value::Unsigned(3),
             _ => Value::Null,
         },
+        reading.relative_bound().map_or(Value::Null, duration_to_cbor),
     ])
 }
 
@@ -523,19 +526,32 @@ fn reading_from_cbor(value: &Value<'_>) -> Option<Reading> {
     let Value::Array(items) = value else {
         return None;
     };
-    let [estimate, bound, Value::Unsigned(source)] = items.as_slice() else {
+    let [estimate, bound, Value::Unsigned(source), relative] = items.as_slice() else {
         return None;
     };
     let source = match source {
         1 => ReadingSource::SystemClock,
         2 => ReadingSource::Caller,
+        3 => ReadingSource::PtpClock,
         _ => return None,
     };
+    let estimate = duration_from_cbor(estimate)?;
     let bound = match bound {
         Value::Null => None,
         bound => Some(duration_from_cbor(bound)?),
     };
-    Some(Reading::new(duration_from_cbor(estimate)?, bound, source))
+    Some(match relative {
+        Value::Null => Reading::new(estimate, bound, source),
+        relative => {
+            let relative = duration_from_cbor(relative)?;
+            // The bound of a measured reading is its relative bound plus the error of its reference.
+            let error = match bound {
+                Some(bound) => Some(bound.checked_sub(relative)?),
+                None => None,
+            };
+            Reading::measured(estimate, relative, error, source)
+        }
+    })
 }
 
 /// `[seconds, nanoseconds]`.

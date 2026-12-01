@@ -106,7 +106,7 @@ source = "git+https://github.com/loadingalias/rscrypto?branch=main#0154011b1eb89
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#75ca1afe28bd39d0427b6ade62038745599b0255"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
 
 [[package]]
 name = "shlex"

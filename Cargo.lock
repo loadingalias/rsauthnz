@@ -610,9 +610,8 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rsasync"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#75ca1afe28bd39d0427b6ade62038745599b0255"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
 dependencies = [
- "rsnetwork-udp",
  "rstypes",
 ]
 
@@ -667,14 +666,9 @@ version = "0.12.0"
 source = "git+https://github.com/loadingalias/rscrypto?branch=main#0154011b1eb89ef1688f720b21b77a9ceb6d3dbf"
 
 [[package]]
-name = "rsnetwork-udp"
-version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#75ca1afe28bd39d0427b6ade62038745599b0255"
-
-[[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#75ca1afe28bd39d0427b6ade62038745599b0255"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
 
 [[package]]
 name = "same-file"
