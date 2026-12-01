@@ -228,6 +228,37 @@ the family, one read of two keys, and its commit.
 The check accepts a bearer token only for a client agent. A bearer token that names an enrolled agent refuses with
 `grant::Error::Holder`, because an enrolled agent proves its key at each request.
 
+## Bind a token to a key of the client (DPoP)
+
+A client that supports DPoP ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) signs a proof with its own key for
+each request. A token that a key binds serves only with a new proof of that key, so a stolen token gives nothing to a
+thief who has no key.
+
+1. At the token endpoint, read the `DPoP` field with `rsauthnz_http::bridge::dpop_proof(&request)`, and check it:
+   `jose::dpop::Proof::check(proof, "POST", token_url, None, now, &mut budget)`. Give the proof to
+   `bridge.exchange(store, body, Some(&proof), …)`.
+2. The token binds the key by its JWK SHA-256 thumbprint (RFC 7638) in `cnf.jkt`: member 323 of the `cnf` claim of a
+   native token, and `"cnf":{"jkt":…}` of a JWT. The response has `"token_type":"DPoP"`.
+3. For a code, the refresh family takes the key too. Each refresh of that family needs a proof of the same key:
+   no proof, or a proof of another key, refuses with `Error::Binding` and takes nothing.
+4. At the resource, read the token with `rsauthnz_http::bridge::dpop_token(&request)`, the text after `DPoP `, and the
+   proof with `dpop_proof`. Check the proof for the method of the request, its URI with no query, and the token:
+   `Proof::check(proof, method, uri, Some(token), now, &mut budget)`. Then
+   `bridge::dpop(store, token, &proof, &profile, now, &mut budget).await` checks that the token binds the key of the
+   proof, inserts the record of the proof, and gives the `Evidence`. Give it to `authz::check_agent`.
+
+The URI of a check is the origin of your configuration and the path of the request, never the `Host` of the request,
+which a proxy can change. A proof has `typ` `dpop+jwt`, its key in `jwk`, the method in `htm`, the URI in `htu`, an
+`iat` at most 60 seconds old (`dpop::AGE_MAX`) and at most 30 seconds ahead (`dpop::SKEW`), a `jti`, and at the
+resource the digest of the token in `ath`. The bridge accepts `ES256`, `Ed25519`, `EdDSA`, and `ML-DSA-65`
+(`dpop::ALGORITHMS`) and names them in its metadata. A proof of ES256 or Ed25519 gives no post-quantum guarantee.
+
+Each proof serves once. At the token endpoint, the commit of the token inserts its record, so a request that does
+not commit leaves the proof unused. At the resource, the replay store inserts its record before the evidence comes
+out. Its identity is the key and the `jti`, so a client never uses up the identities of another. A token that a key
+binds refuses as a bearer token (`credential::Error::Bearer`). The `WWW-Authenticate` value of the resource names both
+schemes: `Bearer` with the address of the metadata, and `DPoP` with its algorithms.
+
 ## Errors
 
 Each refusal is a `bridge::Error`. `error.code()` gives its OAuth error code. No error holds a code, a verifier, a
@@ -246,6 +277,10 @@ token, or a byte of the request.
 | `Details` | `invalid_authorization_details` | The authorization details are not of the type `resource_actions` within the limits |
 | `Code` | `invalid_grant` | The code is unknown, ended, used, or of another client. A restore ends each code |
 | `Verifier` | `invalid_grant` | The code verifier is not of RFC 7636, or its digest is not the code challenge |
+| `Dpop(error)` | `invalid_dpop_proof` | The DPoP proof refused its checks: its header, key, signature, method, URI, time, or `ath` (`jose::dpop::Error`) |
+| `ProofUsed` | `invalid_dpop_proof` | The DPoP proof was used before, is from before the replay floor of the store, or ends before the store can record it. Make a new proof |
+| `ProofBusy` | `invalid_dpop_proof` | The store has no room for the record of the proof now. Send the request again later with a new proof |
+| `Binding` | `invalid_dpop_proof` | The token or the refresh token binds a DPoP key, and the request proves another key or none, or the token binds no key |
 | `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: its tag does not verify, or it is unknown, ended, used, or of another client. A token of an earlier generation revokes the grant |
 | `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |
 | `Token`, `Credential(error)`, `Jwt(error)` | `invalid_token` | The token is not of its form, or its credential or JWT refused |
@@ -261,12 +296,14 @@ token, or a byte of the request.
 | `bridge.approve(&fresh, &authorization, &permissions, deadline, &policy, now, &mut random, &mut driver)` | The proposal of the approval and its `Approved` |
 | `approved.release(outcome)` | The redirect to the client |
 | `authorization.deny()` | The redirect with `access_denied` |
-| `bridge.exchange(store, body, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token |
+| `bridge.exchange(store, body, proof, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token, with the DPoP proof `proof` or `None` |
+| `jose::dpop::Proof::check(proof, method, uri, token, now, &mut budget)` | The checked DPoP `Proof` of a request, with the thumbprint of its key |
 | `pending.finish(&signature, &mut budget)` | The proposal of the exchange and its `Awaiting` |
 | `awaiting.release(outcome)` | The `Token` |
 | `token.json()` | The body of the token response, with the refresh token. `Error::Dit` with no data-independent timing |
 | `bridge.profile(issuer_key, resource)` | The profile that verifies the native tokens of the resource |
-| `bridge::bearer(token, &profile, now, &mut budget)` | The `Evidence` of a native token |
+| `bridge::bearer(token, &profile, now, &mut budget)` | The `Evidence` of a native token that no key binds |
+| `bridge::dpop(store, token, &proof, &profile, now, &mut budget).await` | The `Evidence` of a native token that the key of `proof` binds, after the replay insert of the proof |
 | `bridge.server_metadata(authorize_url, token_url)`, `bridge.resource_metadata(resource)` | The metadata documents |
 | `bridge::challenge(metadata_url, had_token)` | The value of `WWW-Authenticate` |
 

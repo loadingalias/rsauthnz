@@ -44,7 +44,8 @@ fn a_token_request_is_a_bounded_form_post_and_its_errors_hold_only_their_code() 
 }
 
 /// A resource server reads the token of one `Authorization` field with the `Bearer` scheme, in any case (RFC 6750,
-/// 2.1), and answers a request with no valid token with `401` and the address of its metadata (RFC 9728, 5.1).
+/// 2.1), and answers a request with no valid token with `401`, the address of its metadata (RFC 9728, 5.1), and the
+/// `DPoP` scheme with its algorithms (RFC 9449, 7.1).
 #[test]
 fn a_resource_server_reads_one_bearer_token_and_names_its_metadata_in_the_challenge() {
     let with = |values: &[&str]| {
@@ -65,11 +66,11 @@ fn a_resource_server_reads_one_bearer_token_and_names_its_metadata_in_the_challe
     assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         none.headers()["www-authenticate"],
-        r#"Bearer resource_metadata="https://mcp.acme.test/.well-known/oauth-protected-resource/mcp""#
+        r#"Bearer resource_metadata="https://mcp.acme.test/.well-known/oauth-protected-resource/mcp", DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#
     );
     assert_eq!(
         unauthorized(metadata, true).headers()["www-authenticate"],
-        r#"Bearer resource_metadata="https://mcp.acme.test/.well-known/oauth-protected-resource/mcp", error="invalid_token""#
+        r#"Bearer resource_metadata="https://mcp.acme.test/.well-known/oauth-protected-resource/mcp", error="invalid_token", DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#
     );
 }
 

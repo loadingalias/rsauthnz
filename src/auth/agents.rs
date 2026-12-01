@@ -19,6 +19,7 @@ use crate::evidence::Evidence;
 use crate::grant::{self, Draft, Grant, Page, Permission};
 use crate::httpsig;
 use crate::id::{Action, Agent, Id, Resource};
+use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::store::{Journal, Store};
@@ -429,6 +430,32 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.check_agent(&evidence, action, resource).await
     }
 
+    /// The scope of the request of a client agent of the bearer bridge with the access token `token` that a DPoP key
+    /// binds, and the DPoP proof `proof` of the request, for `action` on `resource`. The caller checked the proof for
+    /// the method and the URI of the request and for `token` ([`dpop::Proof::check`]). The token must bind the key of
+    /// the proof, and the replay insert of the proof comes before the check of the grant ([`bridge::dpop`]).
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of [`Auth::bearer_agent`] and one replay insert.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBridge`] if no resource of the bridge has the audience of the site with the native format.
+    /// [`Error::Bridge`] for a token that does not verify or binds another key, and for a proof that was used before.
+    /// [`Error::Grant`] for each refusal of the check, and [`Error::Store`] if the insert fails.
+    pub async fn dpop_agent(
+        &self,
+        token: &str,
+        proof: &dpop::Proof,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Error<<S as Store>::Error>> {
+        let (_, profile) = &**self.inner.bearer.as_ref().ok_or(Error::NoBridge)?;
+        let mut budget = SignatureBudget::new(&self.inner.limits);
+        let now = self.now();
+        let evidence = bridge::dpop(&mut self.store(), token, proof, profile, now, &mut budget).await?;
+        self.check_agent(&evidence, action, resource).await
+    }
+
     /// The resource of the bridge that is the site: its audience is [`audience`](super::audience), and its tokens have the
     /// native format. A route of the site checks its bearer tokens ([`Auth::bearer_agent`]).
     ///
@@ -518,7 +545,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
 
     /// The token response of the form `body` of the token endpoint, for an authorization code or a refresh token: an
     /// access token and a new refresh token after their commit. A second use of a code, or of a refresh token of an
-    /// earlier generation, commits the revocation of its client agent and its grant, and refuses.
+    /// earlier generation, commits the revocation of its client agent and its grant, and refuses. `proof` is the DPoP
+    /// proof of the request, checked for `POST` to the token endpoint ([`dpop::Proof::check`]): its key then binds the
+    /// token, and a refresh family that a key binds needs a proof of that key ([`Bridge::exchange`]).
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Bridge::exchange`], one signature of
     /// custody, and one commit.
@@ -528,13 +557,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::NoBridge`], [`Error::NoIssuer`], and [`Error::NoPolicy`] for a missing part. [`Error::Bridge`] for each
     /// refusal of the request, with the code of the token endpoint. [`Error::Custody`] if the custody refuses the
     /// signature. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
-    pub async fn token(&self, body: &[u8]) -> Result<Token, Error<<S as Store>::Error>> {
+    pub async fn token(&self, body: &[u8], proof: Option<&dpop::Proof>) -> Result<Token, Error<<S as Store>::Error>> {
         let (bridge, issuer, policy) = (self.bridge()?, self.issuer()?, self.authorization()?);
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let exchange = bridge
-            .exchange(store, body, &issuer.handle, policy, now, random, driver)
+            .exchange(store, body, proof, &issuer.handle, policy, now, random, driver)
             .await?;
         match exchange {
             bridge::Exchange::Issue(pending) => {

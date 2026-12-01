@@ -67,7 +67,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /oauth/authorization` | `{"query":"…"}` | The OAuth request of the consent page (`routes::CONSENT_PAGE`): `{"client","resource","requested"}`, or `{"redirect":…}` for a request that is not valid |
 | `POST /oauth/approve` | `{"query":"…","deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Each permission names a requested action. Needs a fresh user verification |
 | `POST /oauth/deny` | `{"query":"…"}` | `{"redirect":…}` to the client with `access_denied` |
-| `POST /oauth/token` | The form of a token request: `authorization_code` or `refresh_token` | The token response with a new refresh token, or the OAuth error with its code ([Refresh a token](bearer-bridge.md#refresh-a-token)) |
+| `POST /oauth/token` | The form of a token request: `authorization_code` or `refresh_token`, with an optional `DPoP` field | The token response with a new refresh token, or the OAuth error with its code ([Refresh a token](bearer-bridge.md#refresh-a-token)). With a DPoP proof, the token has the type `DPoP` and the key binds it ([Bind a token to a key of the client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)) |
 | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge (RFC 8414 and RFC 9728) |
 | `POST /approvals` | JSON of an agent, signed or with a bearer token: `{"resource","action","description"}` | `{"instance","expires","page"}` after the commit of a pending instance. `page` is the address of the approval page of the application (`routes::APPROVAL_PAGE`) with `?instance=` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)) |
 | `POST /approvals/status` | JSON of an agent: `{"instance":"…"}` | `{"status":"pending"}` or `{"status":"approved"}`. An instance that ended answers `409` with `{"recovery":"restart"}` |
@@ -326,7 +326,7 @@ itself. On `Err(problem)`, return `problem.response(&site)`.
 | --- | --- |
 | `Refusal(refusal)` | `refusal.response()` |
 | `Recovery(recovery)` | `problem(recovery)` |
-| `Unauthorized { token }` | `401` with the challenge of RFC 9728, which names the resource metadata of the site, and `invalid_token` when the request had a bearer token: `routes.agent` gives it for a request with no valid credential |
+| `Unauthorized { token }` | `401` with the challenge of RFC 9728, which names the resource metadata of the site, `invalid_token` when the request had a token, and the `DPoP` scheme with its algorithms: `routes.agent` gives it for a request with no valid credential, and for a `DPoP` request whose proof refuses or whose token binds another key |
 | `Busy` | `503` with `Retry-After: 1` and the body of `problem(Recovery::Restart)`: give it when the host has no room for the request. Nothing committed, so the client can send the request again ([the limits of the web example](web-example.md#limits)) |
 | `SignedOut(name)` | `problem(Recovery::Refuse)`, and the cookie `name` cleared: give it when the session cookie is not valid, or its session is unknown, ended, or reused ([Check each request](sessions.md#check-each-request)) |
 

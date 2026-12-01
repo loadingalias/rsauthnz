@@ -6,6 +6,9 @@ use http::{Request, Response, StatusCode};
 use rsauthnz::bridge::{self, REQUEST_BYTES_MAX, Refusal as BridgeRefusal, Token};
 
 use crate::response::NO_STORE;
+
+/// The field of a DPoP proof.
+const DPOP: &str = "dpop";
 use crate::{Refusal, json, one};
 
 /// The path of the authorization server metadata (RFC 8414) at the issuer: `/.well-known/oauth-authorization-server`.
@@ -107,6 +110,27 @@ pub fn bearer_token<B>(request: &Request<B>) -> Option<&str> {
     let value = one(request.headers(), AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
+}
+
+/// The access token of a request that a DPoP key binds (RFC 9449, section 7.1): the text after `DPoP ` of its one
+/// `Authorization` field, or `None`.
+///
+/// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+#[must_use]
+pub fn dpop_token<B>(request: &Request<B>) -> Option<&str> {
+    let value = one(request.headers(), AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("DPoP") && !token.is_empty()).then_some(token)
+}
+
+/// The DPoP proof of a request (RFC 9449, section 4.1): the value of its one `DPoP` field, or `None` for a request with
+/// no such field, with more than one, or with a value that is not text. Check it with
+/// [`Proof::check`](rsauthnz::jose::dpop::Proof::check).
+///
+/// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+#[must_use]
+pub fn dpop_proof<B>(request: &Request<B>) -> Option<&str> {
+    one(request.headers(), DPOP)?.to_str().ok()
 }
 
 /// The `401 Unauthorized` response of a resource server (RFC 9728, section 5.1), with the challenge of

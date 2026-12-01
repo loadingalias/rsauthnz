@@ -38,6 +38,8 @@
 //! [RFC 9864]: https://www.rfc-editor.org/rfc/rfc9864
 //! [RFC 9964]: https://www.rfc-editor.org/rfc/rfc9964
 
+pub mod dpop;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -248,53 +250,7 @@ impl Profile {
                 }
                 let mut keys = value.elements()?;
                 while let Some(key) = keys.next()? {
-                    let mut jwk = Jwk::default();
-                    let mut members = key.members()?;
-                    while let Some((name, mut value)) = members.next()? {
-                        if PRIVATE.iter().any(|private| name == *private) {
-                            jwk.private = true;
-                            continue;
-                        }
-                        if name == "key_ops" {
-                            let mut ops: Vec<Str<'_>> = Vec::new();
-                            let mut valid = value.kind()? == json::Kind::Array;
-                            if valid {
-                                let mut items = value.elements()?;
-                                while let Some(mut item) = items.next()? {
-                                    if item.kind()? == json::Kind::String {
-                                        let op = item.str()?;
-                                        valid &= !ops.contains(&op);
-                                        ops.push(op);
-                                    } else {
-                                        valid = false;
-                                    }
-                                }
-                            }
-                            jwk.verify = Some(valid && ops.iter().any(|op| *op == "verify"));
-                            continue;
-                        }
-                        let text = (value.kind()? == json::Kind::String).then(|| value.str()).transpose()?;
-                        // A restriction that the reader cannot read keeps the key out (RFC 7517 section 5).
-                        jwk.unreadable |= text.is_none() && (name == "alg" || name == "use");
-                        let slot = [
-                            ("kty", &mut jwk.kty),
-                            ("crv", &mut jwk.crv),
-                            ("alg", &mut jwk.alg),
-                            ("use", &mut jwk.usage),
-                            ("kid", &mut jwk.kid),
-                            ("x", &mut jwk.x),
-                            ("y", &mut jwk.y),
-                            ("n", &mut jwk.n),
-                            ("e", &mut jwk.e),
-                            ("pub", &mut jwk.public),
-                        ]
-                        .into_iter()
-                        .find(|(known, _)| name == *known);
-                        if let Some((_, slot)) = slot {
-                            *slot = text;
-                        }
-                    }
-                    jwks.push(jwk);
+                    jwks.push(Jwk::read(key)?);
                 }
             }
             Ok(jwks)
@@ -478,7 +434,58 @@ struct Jwk<'a> {
     private: bool,
 }
 
-impl Jwk<'_> {
+impl<'a> Jwk<'a> {
+    /// Reads the members of the JWK object `key`.
+    fn read(key: json::Value<'_, 'a, '_>) -> Result<Self, json::Error> {
+        let mut jwk = Self::default();
+        let mut members = key.members()?;
+        while let Some((name, mut value)) = members.next()? {
+            if PRIVATE.iter().any(|private| name == *private) {
+                jwk.private = true;
+                continue;
+            }
+            if name == "key_ops" {
+                let mut ops: Vec<Str<'_>> = Vec::new();
+                let mut valid = value.kind()? == json::Kind::Array;
+                if valid {
+                    let mut items = value.elements()?;
+                    while let Some(mut item) = items.next()? {
+                        if item.kind()? == json::Kind::String {
+                            let op = item.str()?;
+                            valid &= !ops.contains(&op);
+                            ops.push(op);
+                        } else {
+                            valid = false;
+                        }
+                    }
+                }
+                jwk.verify = Some(valid && ops.iter().any(|op| *op == "verify"));
+                continue;
+            }
+            let text = (value.kind()? == json::Kind::String).then(|| value.str()).transpose()?;
+            // A restriction that the reader cannot read keeps the key out (RFC 7517 section 5).
+            jwk.unreadable |= text.is_none() && (name == "alg" || name == "use");
+            let slot = [
+                ("kty", &mut jwk.kty),
+                ("crv", &mut jwk.crv),
+                ("alg", &mut jwk.alg),
+                ("use", &mut jwk.usage),
+                ("kid", &mut jwk.kid),
+                ("x", &mut jwk.x),
+                ("y", &mut jwk.y),
+                ("n", &mut jwk.n),
+                ("e", &mut jwk.e),
+                ("pub", &mut jwk.public),
+            ]
+            .into_iter()
+            .find(|(known, _)| name == *known);
+            if let Some((_, slot)) = slot {
+                *slot = text;
+            }
+        }
+        Ok(jwk)
+    }
+
     /// The key ID and the trusted key of the JWK for `algorithm`, or `None` if its type, its `alg`, its `use` other than
     /// `usage`, or its `key_ops` does not fit.
     fn key(&self, algorithm: Algorithm, usage: &str) -> Result<Option<Entry>, Error> {

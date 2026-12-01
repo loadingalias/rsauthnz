@@ -22,6 +22,11 @@ and the kind of each JWT. A token can only match its profile:
 - A token has at most `TOKEN_BYTES_MAX` (16,384) bytes. Its header has at most 4,096 bytes of JSON, and each string of
   the header has at most 1,024 bytes as written: an escape counts with each of its bytes.
 
+A DPoP proof ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) is the one JWS that carries its key in the header,
+because the client signs it with its own key. `jose::dpop::Proof::check` takes it apart from each profile: its `typ`
+must be `dpop+jwt`, its `alg` one of `dpop::ALGORITHMS`, and its `jwk` a public key of that `alg`. It gives the JWK
+SHA-256 thumbprint of the key ([Bind a token to a key of the client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)).
+
 ## Algorithms
 
 | `Algorithm` | JOSE `alg` | Key in a key set | Use |

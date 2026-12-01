@@ -8,14 +8,19 @@ use http::{Request, Response};
 use rsauthnz::agent::{Enrollment, Finish, Pairing, Rotation, Route, UserCode};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
+use rsauthnz::bridge;
 use rsauthnz::grant::{self, Approval, Draft, Permission};
 use rsauthnz::id::{Action, Id, Kind, Resource};
+use rsauthnz::jose::dpop::{self, Proof};
+use rsauthnz::limits::SignatureBudget;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{BODY_BYTES_MAX, Routes, done, fields, problem, refuse, reply};
-use crate::bridge::{RESOURCE_METADATA, SERVER_METADATA, bearer_token, token, token_body, token_error};
+use crate::bridge::{
+    RESOURCE_METADATA, SERVER_METADATA, bearer_token, dpop_proof, dpop_token, token, token_body, token_error,
+};
 use crate::{Problem, json as json_reply, machine_json, verify_signature, waiting};
 
 /// The path of the approval page of an agent, which the application serves: the agent opens it with its user code.
@@ -49,23 +54,43 @@ struct GrantBody {
 
 impl<S: Store + Journal + Clone> Routes<S> {
     /// The scope of the request of an agent for `action` on `resource`, for a route of the application: an HTTP message
-    /// signature of an enrolled agent, or the bearer token of a client of the bridge, for the audience of the site. The
-    /// replay insert of a signature comes first. Call it before the work of the route, also before an effect outside
-    /// the store.
+    /// signature of an enrolled agent, or the token of a client of the bridge, for the audience of the site. A token
+    /// comes as a bearer token, or with the `DPoP` scheme and a DPoP proof of the key that binds it (RFC 9449), which
+    /// the check takes for the method of the request and the origin of the site with the path. The replay insert of a
+    /// signature or a proof comes first. Call it before the work of the route, also before an effect outside the
+    /// store.
     ///
-    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks of the signature or the token, the replay
-    /// insert, and the reads of the grant.
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks of the signature, the token, or the proof,
+    /// the replay insert, and the reads of the grant.
     ///
     /// # Errors
     ///
-    /// [`Problem::Unauthorized`] for a request with no signature and no bearer token, or with a bearer token that does
-    /// not verify: its response names the resource metadata of the site. The [`Problem`] of each other refusal.
+    /// [`Problem::Unauthorized`] for a request with no signature and no token, with a token that does not verify, or
+    /// with a DPoP proof that refuses or a token that binds another key: its response names the resource metadata of
+    /// the site. [`Problem::Busy`] if the store has no room for the record of a proof now. The [`Problem`] of each
+    /// other refusal.
     pub async fn agent<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
         action: &Id<Action>,
         resource: &Id<Resource>,
     ) -> Result<Granted, Problem> {
+        if let Some(token) = dpop_token(request) {
+            // The URI of the request is the origin of the site and the path: a proxy can change the authority.
+            let uri = format!("{}{}", self.auth.relying_party().origin(), request.uri().path());
+            let mut budget = SignatureBudget::new(&self.auth.limits());
+            let method = request.method().as_str();
+            let proof = dpop_proof(request)
+                .ok_or(dpop::Error::Malformed)
+                .and_then(|text| Proof::check(text, method, &uri, Some(token), self.auth.now(), &mut budget));
+            let proof = proof.map_err(|_| Problem::Unauthorized { token: true })?;
+            let checked = self.auth.dpop_agent(token, &proof, action, resource).await;
+            return checked.map_err(|error| match error {
+                auth::Error::Bridge(bridge::Error::ProofBusy) => Problem::Busy,
+                auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
+                error => problem(error),
+            });
+        }
         if let Some(bearer) = bearer_token(request) {
             let checked = self.auth.bearer_agent(bearer, action, resource).await;
             return checked.map_err(|error| match error {
@@ -357,7 +382,19 @@ impl<S: Store + Journal + Clone> Routes<S> {
             Ok(body) => body,
             Err(refusal) => return Problem::from(refusal).response(&self.site),
         };
-        match self.auth.token(body).await {
+        let mut budget = SignatureBudget::new(&self.auth.limits());
+        let uri = format!("{}{TOKEN}", self.auth.relying_party().origin());
+        let check = |text| Proof::check(text, "POST", &uri, None, self.auth.now(), &mut budget);
+        // A request with no `DPoP` field asks for a bearer token. One with a field needs exactly one valid proof.
+        let proof = if request.headers().contains_key("dpop") {
+            match dpop_proof(request).ok_or(dpop::Error::Malformed).and_then(check) {
+                Ok(proof) => Some(proof),
+                Err(error) => return token_error(&bridge::Error::Dpop(error)),
+            }
+        } else {
+            None
+        };
+        match self.auth.token(body, proof.as_ref()).await {
             Ok(issued) => token(&issued),
             Err(auth::Error::Bridge(error)) => token_error(&error),
             Err(error) => problem(error).response(&self.site),

@@ -545,8 +545,9 @@ pub fn floor_key() -> Key {
     Kind::ReplayFloor.key(&[]).expect("a key of one byte is valid")
 }
 
-/// The insert of the replay record of one HTTP message signature ([`Store::insert_replay`]). Its key is the replay
-/// identity: the digest of the share, which names the audience and the agent key, and the digest of the nonce.
+/// The insert of the replay record of one HTTP message signature or one DPoP proof ([`Store::insert_replay`]). Its key
+/// is the replay identity: the digest of the share, which names the replay scope and the key of the agent or the
+/// client, and the digest of the nonce or the `jti`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Insert {
     key: Key,

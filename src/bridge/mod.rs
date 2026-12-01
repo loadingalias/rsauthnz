@@ -41,11 +41,12 @@ use crate::credential::{self, Release};
 use crate::evidence::Evidence;
 use crate::grant::{self, Grants, Permission};
 use crate::id::{Action, Audience, Id, Kind as IdKind, Purpose};
+use crate::jose::dpop;
 use crate::limits::SignatureBudget;
-use crate::store::driver;
+use crate::store::{self, Insert, Inserted, Store, driver};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Recover, Recovery};
-use crate::{cbor, jose};
+use crate::transition::{self, Change, Dependency, Proposal, Recover, Recovery};
+use crate::{cbor, crypto, jose};
 
 mod authorize;
 mod token;
@@ -75,6 +76,9 @@ pub const DETAILS_TYPE: &str = "resource_actions";
 
 /// The most bytes of the base64url text of a native access token.
 const TOKEN_TEXT_BYTES_MAX: usize = 4 * credential::MAX_BYTES.div_ceil(3);
+
+/// The domain of the share of the replay record of a DPoP proof.
+const DPOP_FORM: &str = "rsauthnz.bridge.dpop.1";
 
 /// The purpose of each native access token of the bridge: `rsauthnz:bridge`. [`check_agent`](crate::authz::check_agent) accepts it only
 /// for a client agent, with no proof of a key.
@@ -222,7 +226,8 @@ impl Bridge {
     }
 
     /// The authorization server metadata of RFC 8414, with the addresses of the authorization endpoint `authorize` and
-    /// of the token endpoint `token`. Serve it at `/.well-known/oauth-authorization-server` of the issuer.
+    /// of the token endpoint `token`, and the DPoP algorithms ([`dpop::ALGORITHMS`], RFC 9449). Serve it at
+    /// `/.well-known/oauth-authorization-server` of the issuer.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -244,6 +249,7 @@ impl Bridge {
                 body.member("scopes_supported")
                     .array(|items| self.scopes.iter().try_for_each(|scope| items.item().str(&scope.name)))?;
                 strings(body.member("authorization_details_types_supported"), &[DETAILS_TYPE])?;
+                strings(body.member("dpop_signing_alg_values_supported"), &dpop::ALGORITHMS)?;
                 body.member("authorization_response_iss_parameter_supported").bool(true)
             })
         })
@@ -252,21 +258,22 @@ impl Bridge {
         out
     }
 
-    /// The protected resource metadata of RFC 9728 of `resource`. Serve it at the address that the challenge of the
-    /// resource names ([`challenge`]), such as `/.well-known/oauth-protected-resource` with the path of the resource.
+    /// The protected resource metadata of RFC 9728 of `resource`, with the DPoP algorithms ([`dpop::ALGORITHMS`]).
+    /// Serve it at the address that the challenge of the resource names ([`challenge`]), such as `/.well-known/oauth-protected-resource` with the path of the resource.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn resource_metadata(&self, resource: &Resource) -> Vec<u8> {
         let scopes: usize = self.scopes.iter().map(|scope| scope.name.len() + 3).sum();
-        let mut out = vec![0; 256 + 6 * (resource.uri.len() + self.issuer.len()) + scopes];
+        let mut out = vec![0; 384 + 6 * (resource.uri.len() + self.issuer.len()) + scopes];
         let len = json::write(&mut out, |place| {
             place.object(|body| {
                 body.member("resource").str(&resource.uri)?;
                 strings(body.member("authorization_servers"), &[&self.issuer])?;
                 body.member("scopes_supported")
                     .array(|items| self.scopes.iter().try_for_each(|scope| items.item().str(&scope.name)))?;
-                strings(body.member("bearer_methods_supported"), &["header"])
+                strings(body.member("bearer_methods_supported"), &["header"])?;
+                strings(body.member("dpop_signing_alg_values_supported"), &dpop::ALGORITHMS)
             })
         })
         .expect("the metadata fits its buffer");
@@ -293,7 +300,7 @@ impl Bridge {
 
 /// The value of the `WWW-Authenticate` field of a refusal of a resource server (RFC 9728, section 5.1): the `Bearer`
 /// scheme with the address `metadata` of the protected resource metadata, and the error `invalid_token` when the
-/// request had a token.
+/// request had a token, then the `DPoP` scheme with its algorithms (RFC 9449, section 7.1).
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -304,6 +311,9 @@ pub fn challenge(metadata: &str, token: bool) -> String {
     if token {
         value.push_str(", error=\"invalid_token\"");
     }
+    value.push_str(", DPoP algs=\"");
+    value.push_str(&dpop::ALGORITHMS.join(" "));
+    value.push('"');
     value
 }
 
@@ -317,18 +327,115 @@ pub fn challenge(metadata: &str, token: bool) -> String {
 ///
 /// [`Error::Token`] if `token` is not the base64url text of at most [`credential::MAX_BYTES`] bytes, and
 /// [`Error::Credential`] if the credential refuses: another issuer key, audience, or purpose, a time outside its
-/// validity, or a credential with a `cnf` key ([`credential::Error::Bearer`]).
+/// validity, or a credential with a `cnf` key or a DPoP key ([`credential::Error::Bearer`]).
 pub fn bearer(
     token: &str,
     profile: &credential::Profile,
     now: Reading,
     budget: &mut SignatureBudget,
 ) -> Result<Evidence, Error> {
+    let bytes = token_bytes(token)?;
+    let verified = profile.verify(&bytes, now, budget).map_err(Error::Credential)?;
+    verified.bearer(now).map_err(Error::Credential)
+}
+
+/// The evidence of the native access token `token` with the DPoP proof `proof` of the request (RFC 9449), for a
+/// resource of the bridge whose verifier is `profile`, at `now`. The caller checked the proof for the method and the
+/// URI of the request and for `token` ([`dpop::Proof::check`]). The token must bind the key of the proof
+/// (`cnf.jkt`). Then `store`, the replay store of the resource, inserts the record of the proof
+/// ([`Store::insert_replay`]), so a proof serves once, and only then does the evidence come out. The evidence is the
+/// evidence of [`bearer`].
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of [`bearer`] and one replay insert.
+///
+/// # Errors
+///
+/// The errors of [`bearer`] for the token, except that the token must bind a DPoP key. [`Error::Binding`] if the token
+/// binds another key or none. [`Error::ProofUsed`] for a proof that was used before, or that the store can no longer
+/// record, and [`Error::ProofBusy`] if the store has no room now. [`Failure::Store`] if the insert fails: its outcome
+/// is unknown, so refuse the request.
+pub async fn dpop<S: Store>(
+    store: &mut S,
+    token: &str,
+    proof: &dpop::Proof,
+    profile: &credential::Profile,
+    now: Reading,
+    budget: &mut SignatureBudget,
+) -> Result<Evidence, Failure<S::Error>> {
+    let bytes = token_bytes(token)?;
+    let verified = profile.verify(&bytes, now, budget).map_err(Error::Credential)?;
+    let evidence = verified.bound(proof.thumbprint(), now).map_err(|error| match error {
+        credential::Error::NoConfirmation | credential::Error::Proof => Error::Binding,
+        error => Error::Credential(error),
+    })?;
+    let refusal = match store
+        .insert_replay(&insert(proof, now)?)
+        .await
+        .map_err(Failure::Store)?
+    {
+        Inserted::Accepted => return Ok(evidence),
+        Inserted::Present | Inserted::Floor | Inserted::Expired => Error::ProofUsed,
+        Inserted::Conflict | Inserted::Full => Error::ProofBusy,
+    };
+    Err(Failure::Refused(refusal))
+}
+
+/// The bytes of the base64url access token `token`, of at most [`credential::MAX_BYTES`] bytes.
+fn token_bytes(token: &str) -> Result<Vec<u8>, Error> {
     (token.len() <= TOKEN_TEXT_BYTES_MAX).ok_or(Error::Token)?;
     let mut bytes = vec![0; Url.decoded_len(token.as_bytes()).map_err(|_| Error::Token)?];
     Url.decode(token.as_bytes(), &mut bytes).map_err(|_| Error::Token)?;
-    let verified = profile.verify(&bytes, now, budget).map_err(Error::Credential)?;
-    verified.bearer(now).map_err(Error::Credential)
+    Ok(bytes)
+}
+
+/// The replay insert of the DPoP proof `proof` at `now`. Its identity is the key of the proof and its `jti`, so a client
+/// never uses up the identities of another. It inserts only before the `iat` of the proof plus [`dpop::AGE_MAX`] and
+/// [`dpop::SKEW`], and its record stays twice the bound of `now` longer.
+fn insert(proof: &dpop::Proof, now: Reading) -> Result<Insert, Error> {
+    let share = crypto::sha256(&[DPOP_FORM.as_bytes(), proof.thumbprint()].concat());
+    let deadline = proof
+        .issued()
+        .checked_add(dpop::AGE_MAX.saturating_add(dpop::SKEW))
+        .ok_or(Error::Dpop(dpop::Error::Window))?;
+    let bound = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
+    let end = deadline
+        .checked_add(bound.saturating_mul(2))
+        .ok_or(Error::Dpop(dpop::Error::Window))?;
+    let origin = proof.issued().saturating_sub(dpop::SKEW);
+    Ok(Insert::new(&share, proof.jti(), end, deadline, origin))
+}
+
+/// Adds the replay insert of the DPoP proof `proof` at `now` to `proposal`, the commit of a token request: the read of
+/// the replay floor of `store` at its version, the absence of the record of the proof, its write, and the end of the
+/// commit before the deadline of the proof. So a proof serves one token request, and a request that does not commit
+/// leaves the proof unused.
+async fn join<S: Store>(
+    store: &mut S,
+    proposal: &mut Proposal,
+    proof: &dpop::Proof,
+    now: Reading,
+) -> Result<(), Failure<S::Error>> {
+    let insert = insert(proof, now)?;
+    let floor = store.read(&store::floor_key()).await.map_err(Failure::Store)?;
+    let floor = floor.ok_or(Error::ProofUsed)?;
+    let end = store::driver::record::floor_end(&floor.data).ok_or(Error::ProofUsed)?;
+    (insert.origin() > end).ok_or(Error::ProofUsed)?;
+    let record = insert.record();
+    let changes = [
+        proposal.read(Dependency::Version(store::floor_key(), floor.version)),
+        proposal.read(Dependency::Absent(insert.key().clone())),
+        proposal.change(Change::Write {
+            key: insert.key().clone(),
+            version: record.version,
+            end: record.end,
+            data: record.data,
+        }),
+    ];
+    changes
+        .into_iter()
+        .try_for_each(|change| change.map_err(Error::Transition))?;
+    proposal.until(insert.deadline());
+    Ok(())
 }
 
 /// Writes the array of `items` at `place`.
@@ -465,6 +572,17 @@ pub enum Error {
     Dit,
     /// The access token is not the base64url text of a credential.
     Token,
+    /// The DPoP proof of the request refused its checks ([`dpop::Proof::check`]).
+    Dpop(dpop::Error),
+    /// The DPoP proof serves no more: it was used before, or it is from before the replay floor of the store, or the
+    /// store cannot record it before its end. The client makes a new proof.
+    ProofUsed,
+    /// The store has no room for the record of the DPoP proof now, or contention stopped its insert. The client sends
+    /// the request again later with a new proof.
+    ProofBusy,
+    /// The token or the refresh token binds a DPoP key, and the request proves another key or none. Or the request
+    /// proves a key for a token that binds none.
+    Binding,
     /// The grant refused: its deadline passed, the policy changed, or a revocation ended it. The human approves again.
     Grant(grant::Error),
     /// The credential format refused the access token, or the signature of custody.
@@ -496,6 +614,7 @@ impl Error {
             Self::Details => "invalid_authorization_details",
             Self::Code | Self::Verifier | Self::Refresh | Self::Grant(_) => "invalid_grant",
             Self::Token | Self::Credential(_) | Self::Jwt(_) => "invalid_token",
+            Self::Dpop(_) | Self::ProofUsed | Self::ProofBusy | Self::Binding => "invalid_dpop_proof",
             Self::Issuer
             | Self::Config
             | Self::Dit
@@ -515,6 +634,7 @@ impl Recover for Error {
             Self::Transition(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
+            Self::ProofBusy => Recovery::Restart,
             _ => Recovery::Refuse,
         }
     }
@@ -541,6 +661,10 @@ impl fmt::Display for Error {
             }
             Self::Dit => f.write_str("this CPU cannot handle a refresh token with data-independent timing"),
             Self::Token => f.write_str("the access token is not of its form"),
+            Self::Dpop(error) => write!(f, "the DPoP proof refused: {error}"),
+            Self::ProofUsed => f.write_str("the DPoP proof was used before, or serves no more"),
+            Self::ProofBusy => f.write_str("the store cannot record the DPoP proof now"),
+            Self::Binding => f.write_str("the token binds another DPoP key, or none"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Credential(error) => write!(f, "the credential refused: {error}"),
             Self::Jwt(error) => write!(f, "the JWT refused: {error}"),

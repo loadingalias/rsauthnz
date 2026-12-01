@@ -88,7 +88,7 @@ The claims map holds these claims, and no others:
 | 5 | `nbf` | `not_before` | Whole seconds since the Unix epoch. Only when `not_before` is set |
 | 6 | `iat` | (`Verified::issued()`) | The whole seconds of the reading at issuance |
 | 7 | `cti` | `serial` | The `Serial`: 8 bytes, with the most significant byte first |
-| 8 | `cnf` | (the key of `Verified::possession`) | A `COSE_Key` member (1) with its `alg`: an `AKP` key (`kty` 7) with `pub` for ML-DSA-65 and the composites, an `OKP` key (`kty` 1) with `crv` 6 and `x` for Ed25519, or an `EC2` key (`kty` 2) with `crv` 1, `x`, and `y` for ES256. Only in a credential |
+| 8 | `cnf` | (the key of `Verified::possession`) | A `COSE_Key` member (1) with its `alg`: an `AKP` key (`kty` 7) with `pub` for ML-DSA-65 and the composites, an `OKP` key (`kty` 1) with `crv` 6 and `x` for Ed25519, or an `EC2` key (`kty` 2) with `crv` 1, `x`, and `y` for ES256. Only in a credential. Or for a token that a DPoP key binds (`Draft::bound`), the `jkt` member (323): the 32-byte JWK SHA-256 thumbprint of that key |
 | -65537 | Subject | `subject` | The CBOR form of a `Principal`: `[kind, namespace, value]` |
 | -65538 | Owner | `subject` | The CBOR form of the `Id<Human>` that owns an agent. Only when the subject is an agent |
 | -65539 | Purpose | `purpose` | The CBOR form of an `Id<Purpose>` |
@@ -130,7 +130,9 @@ proof for each check of possession.
 1. Make the claims with `Claims::new(issuer, audience, subject, purpose, serial, expires)`. Set `not_before`
    after this call, if the credential has a start.
 2. Call `Draft::credential(&issuer_key, &claims, Some(holder_public_key), now)`. Give `None` in place of the
-   holder key for a receipt. `issuer_key` is the `cose::TrustedKey` of the issuer key in custody.
+   holder key for a receipt. `issuer_key` is the `cose::TrustedKey` of the issuer key in custody. For a token that a
+   DPoP key binds, call `Draft::bound(&issuer_key, &claims, &thumbprint, now)` ([Bind a token to a key of the
+   client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)).
 3. Give the bytes of `draft.to_be_signed()` to custody. Custody signs them with the issuer key.
 4. Add the issuance record of the draft to the proposal of the transition that issues the credential:
    `draft.record(&mut proposal)`. It reads the absence of `credential::record_key(serial)` and writes the record:

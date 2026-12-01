@@ -1,0 +1,85 @@
+//! DPoP through the route set (RFC 9449): a client that proves a key at the token endpoint gets a token that the key
+//! binds, and the site accepts that token only with a new proof of the key.
+
+use rscrypto::auth::Ed25519SecretKey;
+
+use super::*;
+
+/// The proof of `key` for `method` to `uri` with the `jti` `jti` at the time of `site`, with the `ath` of `token`.
+fn proof(site: &Site, key: &Ed25519SecretKey, method: &str, uri: &str, token: Option<&str>, jti: &str) -> String {
+    let x = base64url(&key.public_key().to_bytes());
+    let header = format!(r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}}}"#);
+    let ath = token.map_or(String::new(), |token| {
+        format!(r#","ath":"{}""#, base64url(&rscrypto::Sha256::digest(token.as_bytes())))
+    });
+    let iat = site.now().estimate().as_secs();
+    let claims = format!(r#"{{"jti":"{jti}","htm":"{method}","htu":"{uri}","iat":{iat}{ath}}}"#);
+    let input = format!("{}.{}", base64url(header.as_bytes()), base64url(claims.as_bytes()));
+    format!("{input}.{}", base64url(&key.sign(input.as_bytes()).to_bytes()))
+}
+
+/// Contract: through the route set, a client that sends a DPoP proof to the token endpoint gets a token of the type
+/// `DPoP`. The site accepts the token only with the `DPoP` scheme and a new proof of the same key: as a bearer token it
+/// refuses with a challenge that names the DPoP algorithms, and a proof of another key or a repeated proof refuses.
+#[test]
+fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key() {
+    let site = Site::new("dpop");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    // The memory binding refuses each proof from before its start plus the skew and twice the bound.
+    site.advance(60);
+    let query = format!(
+        "?response_type=code&client_id={CLIENT}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&resource={}&scope=doc.read",
+        encode(REDIRECT),
+        encode(MCP)
+    );
+    let approve = format!(
+        r#"{{"query":"{query}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+        START + 3_600
+    );
+    let approved = site.post(&mut browser, "/oauth/approve", approve.as_bytes());
+    let code = parameter(member(&approved, "redirect"), "code").to_owned();
+
+    let key = Ed25519SecretKey::from_bytes([7; 32]);
+    let form = format!(
+        "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={CLIENT}&code_verifier={VERIFIER}&resource={}",
+        encode(REDIRECT),
+        encode(MCP)
+    );
+    let token_uri = format!("{ORIGIN}/oauth/token");
+    let at_token = proof(&site, &key, "POST", &token_uri, None, "t-1");
+    let media = "application/x-www-form-urlencoded";
+    let (status, issued) = site.machine_with("/oauth/token", media, form.as_bytes(), &[("dpop", &at_token)]);
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    assert_eq!(member(&issued, "token_type"), "DPoP");
+    let token = member(&issued, "access_token");
+
+    let call = |scheme: &str, proof: Option<&str>| {
+        let mut request = Request::get(MCP).header("authorization", format!("{scheme} {token}"));
+        if let Some(proof) = proof {
+            request = request.header("dpop", proof);
+        }
+        request.body(Vec::new()).expect("a request")
+    };
+    let refused = site
+        .agent(&call("Bearer", None))
+        .expect_err("a bound token as a bearer token");
+    let response = refused.response(site.routes.site());
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let challenge = response.headers()["www-authenticate"].to_str().expect("a challenge");
+    assert!(
+        challenge.contains(r#"DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#),
+        "{challenge}"
+    );
+
+    let first = proof(&site, &key, "GET", MCP, Some(token), "r-1");
+    assert_eq!(site.agent(&call("DPoP", Some(&first))), Ok(()));
+    assert!(site.agent(&call("DPoP", Some(&first))).is_err(), "a proof serves once");
+    let other = Ed25519SecretKey::from_bytes([8; 32]);
+    let stolen = proof(&site, &other, "GET", MCP, Some(token), "r-2");
+    assert_eq!(
+        site.agent(&call("DPoP", Some(&stolen))),
+        Err(Problem::Unauthorized { token: true }),
+        "a proof of another key refuses"
+    );
+}

@@ -418,6 +418,40 @@ impl Draft {
         confirmation: Option<PublicKey<'_>>,
         now: Reading,
     ) -> Result<Self, Error> {
+        if let Some(public) = &confirmation {
+            // A key whose P-256 point is not on the curve refuses here, before custody signs.
+            TrustedKey::new(
+                confirmation_algorithm(key.algorithm(), public)?,
+                &CoseKey {
+                    kid: None,
+                    alg: None,
+                    public: public.clone(),
+                },
+            )?;
+        }
+        Self::with_holder(key, claims, confirmation.as_ref().map(Holder::Key), now)
+    }
+
+    /// The draft of a token that the issuer key `key` signs and that a DPoP key of its holder binds (RFC 9449): its
+    /// `cnf` claim has the member `jkt` ([`cose::JKT`]), the JWK SHA-256 thumbprint `thumbprint` of the key. The holder
+    /// proves the key with a DPoP proof at each use, so the `cnf` claim carries no key of the class of the issuer key.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::credential`] for the claims and the issuer key.
+    pub fn bound(key: &TrustedKey, claims: &Claims, thumbprint: &[u8; 32], now: Reading) -> Result<Self, Error> {
+        Self::with_holder(key, claims, Some(Holder::Thumbprint(thumbprint)), now)
+    }
+
+    /// The draft of [`Self::credential`] and [`Self::bound`] with the holder `holder` in its `cnf` claim.
+    fn with_holder(
+        key: &TrustedKey,
+        claims: &Claims,
+        holder: Option<Holder<'_, '_>>,
+        now: Reading,
+    ) -> Result<Self, Error> {
         let issued = now.estimate().as_secs();
         let expires = claims.expires.as_secs();
         let not_before = claims
@@ -431,18 +465,7 @@ impl Draft {
         if expires <= issued || not_before.is_some_and(|nbf| nbf >= expires) {
             return Err(Error::Validity);
         }
-        if let Some(public) = &confirmation {
-            // A key whose P-256 point is not on the curve refuses here, before custody signs.
-            TrustedKey::new(
-                confirmation_algorithm(key.algorithm(), public)?,
-                &CoseKey {
-                    kid: None,
-                    alg: None,
-                    public: public.clone(),
-                },
-            )?;
-        }
-        let payload = payload(claims, issued, expires, not_before, confirmation.as_ref());
+        let payload = payload(claims, issued, expires, not_before, holder);
         Ok(Self {
             unsigned: Unsigned::new(key, payload, Some(key.kid()))?,
             issuance: Issuance::new(claims, expires),
@@ -811,15 +834,20 @@ impl Profile {
             }
             _ => return Err(Error::Claims),
         };
-        let (public, confirmation) = match cnf {
-            None => (None, None),
+        let (holder, confirmation, thumbprint) = match cnf {
+            None => (None, None, None),
             Some(Confirmation::Key(key)) => (
-                Some(&key.public),
+                Some(Holder::Key(&key.public)),
                 Some(TrustedKey::new(
                     confirmation_algorithm(self.cose.key.algorithm(), &key.public)?,
                     key,
                 )?),
+                None,
             ),
+            Some(Confirmation::Thumbprint(jkt)) => {
+                let jkt: &[u8; 32] = (*jkt).try_into().map_err(|_| Error::Claims)?;
+                (Some(Holder::Thumbprint(jkt)), None, Some(*jkt))
+            }
             Some(Confirmation::KeyId(_)) => return Err(Error::Claims),
         };
         let claims = Claims {
@@ -833,7 +861,7 @@ impl Profile {
         };
         // A time with a fraction encodes as a whole second here, so it refuses too.
         let exact = claims.not_before.map(|nbf| nbf.as_secs());
-        (payload == self::payload(&claims, issued.as_secs(), claims.expires.as_secs(), exact, public))
+        (payload == self::payload(&claims, issued.as_secs(), claims.expires.as_secs(), exact, holder))
             .ok_or(Error::Form)?;
         Ok(Verified {
             artifact,
@@ -841,6 +869,7 @@ impl Profile {
             claims,
             issued: *issued,
             confirmation,
+            thumbprint,
             until,
         })
     }
@@ -857,6 +886,8 @@ pub struct Verified<'a, 'p> {
     issued: Duration,
     /// The `cnf` key of a credential, or `None` for a receipt.
     confirmation: Option<TrustedKey>,
+    /// The `jkt` member of the `cnf` claim of a token that a DPoP key binds ([`Draft::bound`]).
+    thumbprint: Option<[u8; 32]>,
     /// The end of the previous issuer key of the profile when that key verified the artifact, or `None` for the
     /// current key.
     until: Option<Duration>,
@@ -970,10 +1001,25 @@ impl<'a> Verified<'a, '_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Bearer`] if the credential has a `cnf` key, so its request must prove the key. The validity errors of
-    /// [`Self::possession`].
+    /// [`Error::Bearer`] if the credential has a `cnf` key or a DPoP thumbprint, so its request must prove the key. The
+    /// validity errors of [`Self::possession`].
     pub(crate) fn bearer(&self, now: Reading) -> Result<Evidence, Error> {
-        self.confirmation.is_none().ok_or(Error::Bearer)?;
+        (self.confirmation.is_none() && self.thumbprint.is_none()).ok_or(Error::Bearer)?;
+        self.valid(now)?;
+        Ok(self.evidence(now, None))
+    }
+
+    /// The evidence of a token that a DPoP key binds ([`Draft::bound`]) at the physical time `now`, after its request
+    /// proved the key with the JWK SHA-256 thumbprint `thumbprint` ([`crate::bridge::dpop`]). The evidence is the
+    /// evidence of [`Self::bearer`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoConfirmation`] if the token binds no DPoP key, and [`Error::Proof`] if it binds another key. The
+    /// validity errors of [`Self::possession`].
+    pub(crate) fn bound(&self, thumbprint: &[u8; 32], now: Reading) -> Result<Evidence, Error> {
+        let bound = self.thumbprint.as_ref().ok_or(Error::NoConfirmation)?;
+        (bound == thumbprint).ok_or(Error::Proof)?;
         self.valid(now)?;
         Ok(self.evidence(now, None))
     }
@@ -1077,12 +1123,19 @@ fn protected(key: &TrustedKey, kid: Option<&[u8; 32]>) -> Result<Vec<u8>, Error>
 /// The encoded claims of a credential or a receipt with `claims`, the issue time `issued`, and the `cnf` key
 /// `confirmation`. `issued`, `expires`, and `not_before` are whole seconds. Issuance and verification encode them with
 /// this one function, so a verified artifact has exactly the encoding of its draft.
+/// The holder of a token in its `cnf` claim: its public key, or the JWK SHA-256 thumbprint of its DPoP key.
+#[derive(Clone, Copy)]
+enum Holder<'a, 'k> {
+    Key(&'a PublicKey<'k>),
+    Thumbprint(&'a [u8; 32]),
+}
+
 fn payload(
     claims: &Claims,
     issued: u64,
     expires: u64,
     not_before: Option<u64>,
-    confirmation: Option<&PublicKey<'_>>,
+    holder: Option<Holder<'_, '_>>,
 ) -> Vec<u8> {
     let issuer = claims.issuer.to_string();
     let audience = claims.audience.to_string();
@@ -1101,12 +1154,13 @@ fn payload(
         entries.push((Value::Negative(OWNER), owner.to_cbor()));
         entries.push((Value::Negative(GRANT), Value::Unsigned(*revision)));
     }
-    // The `COSE_Key` member (1) holds the key with its `alg`.
-    entries.extend(confirmation.map(|public| {
-        (
-            Value::Unsigned(8),
-            Value::Map(vec![(Value::Unsigned(1), public.to_cbor())]),
-        )
+    // The `COSE_Key` member (1) holds the key with its `alg`, and the `jkt` member the thumbprint of a DPoP key.
+    entries.extend(holder.map(|holder| {
+        let member = match holder {
+            Holder::Key(public) => (Value::Unsigned(1), public.to_cbor()),
+            Holder::Thumbprint(jkt) => (Value::Unsigned(cose::JKT), Value::Bytes(jkt)),
+        };
+        (Value::Unsigned(8), Value::Map(vec![member]))
     }));
     cbor::encode(&Value::Map(entries), Limits::FORM).expect("the claims have distinct keys and no simple value")
 }

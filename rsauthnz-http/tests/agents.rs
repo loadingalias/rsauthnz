@@ -261,10 +261,16 @@ impl Site {
 
     /// The response of the client that is no browser to a `POST` of `body` with the media type `media` to `path`.
     fn machine(&self, path: &str, media: &str, body: &[u8]) -> (StatusCode, String) {
-        let request = Request::post(path)
-            .header("content-type", media)
-            .body(body.to_vec())
-            .expect("a request");
+        self.machine_with(path, media, body, &[])
+    }
+
+    /// The response of [`Self::machine`] for a request with the fields `fields` too.
+    fn machine_with(&self, path: &str, media: &str, body: &[u8], fields: &[(&str, &str)]) -> (StatusCode, String) {
+        let mut request = Request::post(path).header("content-type", media);
+        for (name, value) in fields {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(body.to_vec()).expect("a request");
         let response = ready(self.routes.serve(request));
         let status = response.status();
         (status, String::from_utf8(response.into_body()).expect("text"))
@@ -624,3 +630,6 @@ mod hosted;
 
 #[path = "agents/approvals.rs"]
 mod approvals;
+
+#[path = "agents/dpop.rs"]
+mod dpop;

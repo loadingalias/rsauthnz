@@ -40,6 +40,7 @@ use crate::custody::Handle;
 use crate::form;
 use crate::grant::{self, Grant};
 use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, Store};
@@ -112,6 +113,7 @@ pub struct Pending {
     scope: String,
     details: Vec<(String, Vec<String>)>,
     refresh: RefreshToken,
+    bound: bool,
 }
 
 impl Pending {
@@ -148,6 +150,7 @@ impl Pending {
             scope,
             details,
             refresh,
+            bound,
         } = self;
         let prepared = match unsigned {
             Unsigned::Native(draft) => draft.finish(signature, budget).map_err(Error::Credential)?,
@@ -166,6 +169,7 @@ impl Pending {
             scope,
             details,
             refresh,
+            bound,
         };
         Ok((proposal, Plan::default(), awaiting))
     }
@@ -192,6 +196,7 @@ pub struct Awaiting {
     scope: String,
     details: Vec<(String, Vec<String>)>,
     refresh: RefreshToken,
+    bound: bool,
 }
 
 impl Awaiting {
@@ -231,6 +236,7 @@ impl Awaiting {
             scope: self.scope,
             details: self.details,
             refresh: self.refresh,
+            bound: self.bound,
         })
     }
 }
@@ -244,6 +250,8 @@ pub struct Token {
     scope: String,
     details: Vec<(String, Vec<String>)>,
     refresh: RefreshToken,
+    /// Whether a DPoP key binds the token (RFC 9449), so its type is `DPoP`.
+    bound: bool,
 }
 
 impl Token {
@@ -259,7 +267,8 @@ impl Token {
         self.expires
     }
 
-    /// The JSON body of the token response (RFC 6749, section 5.1): `access_token`, `token_type` `Bearer`,
+    /// The JSON body of the token response (RFC 6749, section 5.1): `access_token`, `token_type` `Bearer`, or `DPoP`
+    /// for a token that a DPoP key binds (RFC 9449),
     /// `expires_in` in whole seconds from the issue, `refresh_token`, `scope` when a scope value names a granted
     /// action, and the granted `authorization_details` (RFC 9396). Send it with `Cache-Control: no-store`. The
     /// refresh token is written with the secret kernels of rscodec, with data-independent timing.
@@ -276,7 +285,8 @@ impl Token {
             json::write(&mut out, |place| {
                 place.object(|body| {
                     body.member("access_token").str(&self.access)?;
-                    body.member("token_type").str("Bearer")?;
+                    body.member("token_type")
+                        .str(if self.bound { "DPoP" } else { "Bearer" })?;
                     body.member("expires_in")
                         .u64(self.expires.saturating_sub(self.issued).as_secs())?;
                     body.member("refresh_token")
@@ -313,13 +323,15 @@ struct Party<'a> {
     owner: &'a Id<Human>,
 }
 
-/// A refresh family record: `["rsauthnz.bridge.refresh.1", client, agent, owner, generation]`, with the generation of
-/// the current refresh token.
+/// A refresh family record: `["rsauthnz.bridge.refresh.1", client, agent, owner, generation, jkt]`, with the
+/// generation of the current refresh token, and the JWK SHA-256 thumbprint of the DPoP key that binds the family, or
+/// empty bytes.
 struct Family {
     client: Box<str>,
     agent: Id<Agent>,
     owner: Id<Human>,
     generation: u64,
+    jkt: Option<[u8; 32]>,
 }
 
 impl Family {
@@ -331,6 +343,7 @@ impl Family {
             self.agent.to_cbor(),
             self.owner.to_cbor(),
             Value::Unsigned(self.generation),
+            Value::Bytes(self.jkt.as_ref().map_or(&[][..], |jkt| &jkt[..])),
         ])
         .into_boxed_slice()
     }
@@ -347,15 +360,21 @@ impl Family {
             agent,
             owner,
             Value::Unsigned(generation),
+            Value::Bytes(jkt),
         ] = items.as_slice()
         else {
             return None;
+        };
+        let jkt = match jkt {
+            [] => None,
+            jkt => Some((*jkt).try_into().ok()?),
         };
         Some(Self {
             client: (*client).into(),
             agent: Id::from_cbor(agent).ok()?,
             owner: Id::from_cbor(owner).ok()?,
             generation: *generation,
+            jkt,
         })
     }
 
@@ -417,15 +436,23 @@ impl Bridge {
     /// [`Error::Credential`] if `issuer` signs no credential, [`Error::Jwt`] if its algorithm has no JOSE name,
     /// [`Error::Dit`] if this CPU cannot handle a refresh token with data-independent timing, [`Error::Record`] for a
     /// record with no valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver gives no
-    /// serial, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
+    /// serial, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails. For DPoP,
+    /// [`Error::Binding`] if the family binds another key or the request proves none, and [`Error::ProofUsed`] for a
+    /// proof from before the replay floor.
+    ///
+    /// `proof` is the DPoP proof of the request (RFC 9449), which the caller checked for `POST` to the URI of the token
+    /// endpoint with no access token ([`dpop::Proof::check`]). Its key then binds the token (`cnf.jkt`, `token_type`
+    /// `DPoP`), and for a code, the refresh family too: each refresh of that family needs a proof of the same key. The
+    /// commit inserts the record of the proof, so a proof serves one token request.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the body, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
+        reason = "the store, the body, the DPoP proof, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
     )]
     pub async fn exchange<S: Store>(
         &self,
         store: &mut S,
         body: &[u8],
+        proof: Option<&dpop::Proof>,
         issuer: &Handle,
         policy: &(impl Policy + ?Sized),
         now: Reading,
@@ -455,7 +482,9 @@ impl Bridge {
         if grant_type == Some("refresh_token") {
             let refresh = refresh.as_ref().ok_or(Error::Refresh)?;
             return self
-                .refresh(store, client, refresh, resource, issuer, policy, now, random, driver)
+                .refresh(
+                    store, client, refresh, proof, resource, issuer, policy, now, random, driver,
+                )
                 .await;
         }
         let value = form::text(&code).and_then(digest).ok_or(Error::Code)?;
@@ -515,11 +544,13 @@ impl Bridge {
         proposal.until(end.min(grant.deadline));
         let mut family_id = [0; FAMILY_BYTES];
         random.fill_bytes(&mut family_id);
+        let bound = proof.map(|proof| *proof.thumbprint());
         let family = Family {
             client: code.client.clone(),
             agent: code.agent.clone(),
             owner: code.owner.clone(),
             generation: 1,
+            jkt: bound,
         };
         let refresh = self.refresh_token(&family_id, family.generation);
         let family_key = family_key(authority, &family_id);
@@ -534,24 +565,30 @@ impl Bridge {
                 data: family.form(),
             })
             .map_err(Error::Transition)?;
+        if let Some(proof) = proof {
+            super::join(store, &mut proposal, proof, now).await?;
+        }
         let holder = Party {
             client: &code.client,
             agent: &code.agent,
             owner: &code.owner,
         };
-        Ok(self.issue(proposal, holder, &grant, resource, issuer, now, driver, refresh)?)
+        let bound = bound.as_ref();
+        Ok(self.issue(proposal, holder, &grant, resource, issuer, now, driver, bound, refresh)?)
     }
 
-    /// The refresh with the refresh token `presented` of `client`, as [`Self::exchange`] describes it.
+    /// The refresh with the refresh token `presented` of `client` and the DPoP proof `proof`, as [`Self::exchange`]
+    /// describes it.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the client, the token, the resource, the issuer key, the policy, the time, the generator, and the driver are each one input of one refresh"
+        reason = "the store, the client, the token, the proof, the resource, the issuer key, the policy, the time, the generator, and the driver are each one input of one refresh"
     )]
     async fn refresh<S: Store>(
         &self,
         store: &mut S,
         client: &Client,
         presented: &SecretString,
+        proof: Option<&dpop::Proof>,
         resource: Option<&str>,
         issuer: &Handle,
         policy: &(impl Policy + ?Sized),
@@ -578,6 +615,15 @@ impl Bridge {
                 .await;
         }
         (generation == family.generation).ok_or(Error::Refresh)?;
+        // A family that a DPoP key binds refreshes only with a proof of that key (RFC 9449, section 5).
+        let bound = match (family.jkt, proof) {
+            (Some(jkt), Some(proof)) => {
+                (jkt == *proof.thumbprint()).ok_or(Error::Binding)?;
+                Some(jkt)
+            }
+            (Some(_), None) => return Err(Error::Binding.into()),
+            (None, proof) => proof.map(|proof| *proof.thumbprint()),
+        };
         let (grant, reads) = self.granted(store, client, family.holder(), policy, latest).await?;
         let resource = self.target(resource, &grant).ok_or(Error::Target)?;
         let request = Value::Array(vec![
@@ -599,6 +645,7 @@ impl Bridge {
             client: family.client.clone(),
             agent: family.agent.clone(),
             owner: family.owner.clone(),
+            jkt: family.jkt,
         };
         let refresh = self.refresh_token(family_id, next.generation);
         // The family follows the current grant: a change of the deadline moves its end at the next refresh.
@@ -611,7 +658,21 @@ impl Bridge {
             })
             .map_err(Error::Transition)?;
         proposal.until(end.min(grant.deadline));
-        Ok(self.issue(proposal, next.holder(), &grant, resource, issuer, now, driver, refresh)?)
+        if let Some(proof) = proof {
+            super::join(store, &mut proposal, proof, now).await?;
+        }
+        let bound = bound.as_ref();
+        Ok(self.issue(
+            proposal,
+            next.holder(),
+            &grant,
+            resource,
+            issuer,
+            now,
+            driver,
+            bound,
+            refresh,
+        )?)
     }
 
     /// The current grant of the client agent of `holder`, which must be a client agent of `client`, at `latest`, and
@@ -648,10 +709,10 @@ impl Bridge {
     }
 
     /// The access token of `proposal` for the client agent of `holder` under `grant` at `resource`, which the issuer
-    /// key `issuer` signs, with the new refresh token `refresh`.
+    /// key `issuer` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the proposal, the client agent, the grant, the resource, the issuer key, the time, the driver, and the refresh token are each one input of one token"
+        reason = "the proposal, the client agent, the grant, the resource, the issuer key, the time, the driver, the DPoP key, and the refresh token are each one input of one token"
     )]
     fn issue(
         &self,
@@ -662,6 +723,7 @@ impl Bridge {
         issuer: &Handle,
         now: Reading,
         driver: &mut Driver,
+        bound: Option<&[u8; 32]>,
         refresh: RefreshToken,
     ) -> Result<Exchange, Error> {
         let issued = Duration::from_secs(now.estimate().as_secs());
@@ -684,14 +746,18 @@ impl Bridge {
         let scope = self.scope_of(&grant.permissions);
         let unsigned = match resource.format {
             Format::Native => {
-                let draft = credential::Draft::credential(&key, &claims, None, now).map_err(Error::Credential)?;
+                let draft = match bound {
+                    Some(jkt) => credential::Draft::bound(&key, &claims, jkt, now),
+                    None => credential::Draft::credential(&key, &claims, None, now),
+                };
+                let draft = draft.map_err(Error::Credential)?;
                 draft.record(&mut proposal).map_err(Error::Transition)?;
                 Unsigned::Native(draft)
             }
             Format::Jwt => {
                 let issuance = Issuance::new(&claims, expires.as_secs());
                 issuance.record(&mut proposal).map_err(Error::Transition)?;
-                let payload = self.payload(&claims, holder, resource, &scope, &details, issued);
+                let payload = self.payload(&claims, holder, resource, &scope, &details, issued, bound);
                 let input = jose::signing_input(key.algorithm(), None, Some("at+jwt"), &payload).map_err(Error::Jwt)?;
                 Unsigned::Jwt { input, key, issuance }
             }
@@ -706,6 +772,7 @@ impl Bridge {
             scope,
             details,
             refresh,
+            bound: bound.is_some(),
         })))
     }
 
@@ -800,7 +867,12 @@ impl Bridge {
 
     /// The claims of a JWT access token of RFC 9068 for the claims `claims` of `resource` and the client agent of
     /// `holder`, issued at `issued`: `iss`, `sub` (the owner), `aud` (the resource URI), `exp`, `iat`, `jti` (the
-    /// serial), `client_id`, `act` (the agent, RFC 8693), `scope`, and `authorization_details`.
+    /// serial), `client_id`, `act` (the agent, RFC 8693), `scope`, `authorization_details`, and for a token that a DPoP
+    /// key binds, `cnf` with the thumbprint `bound` in `jkt` (RFC 9449).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the claims, the client agent, the resource, the scope, the details, the time, and the DPoP key are each one part of the claims"
+    )]
     fn payload(
         &self,
         claims: &Claims,
@@ -809,6 +881,7 @@ impl Bridge {
         scope: &str,
         details: &[(String, Vec<String>)],
         issued: Duration,
+        bound: Option<&[u8; 32]>,
     ) -> Vec<u8> {
         let (agent, owner, client) = (holder.agent.to_string(), holder.owner.to_string(), holder.client);
         let texts = self.issuer.len() + resource.uri.len() + client.len() + scope.len() + agent.len() + owner.len();
@@ -825,6 +898,9 @@ impl Bridge {
                 body.member("act").object(|act| act.member("sub").str(&agent))?;
                 if !scope.is_empty() {
                     body.member("scope").str(scope)?;
+                }
+                if let Some(jkt) = bound {
+                    body.member("cnf").object(|cnf| cnf.member("jkt").base64url(jkt))?;
                 }
                 write_details(body.member("authorization_details"), details)
             })

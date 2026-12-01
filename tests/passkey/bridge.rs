@@ -8,6 +8,7 @@ use rsauthnz::bridge::{self, Bridge, Client, Error as BridgeError, Exchange, For
 use rsauthnz::credential::{Claims, Draft as CredentialDraft, Serial, Subject};
 use rsauthnz::grant::{Error, Grants};
 use rsauthnz::id::{Agent, Id};
+use rsauthnz::jose::dpop::Proof;
 use rsauthnz::jose::{self, Kind as JwtKind};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::driver::Plan;
@@ -17,8 +18,9 @@ use rsauthnz_conformance::suite::Subject as _;
 use super::{Grantor, action, audience, budget, permission, refused, resource, time};
 use crate::{alice, at, ready};
 
-/// The issuer URI of the bridge.
+/// The issuer URI of the bridge, and the URI of its token endpoint.
 const ISSUER: &str = "https://acme.test";
+const TOKEN_URI: &str = "https://acme.test/oauth/token";
 
 /// The MCP server: a resource that verifies native tokens.
 const MCP: &str = "https://mcp.acme.test/mcp";
@@ -167,11 +169,21 @@ impl Mcp {
 
     /// The answer of the token endpoint to the form body `body` at `seconds`.
     fn post(&mut self, body: &str, seconds: u64) -> Result<Exchange, BridgeError> {
+        self.post_with(body, None, seconds)
+    }
+
+    /// The answer of the token endpoint to the form body `body` with the DPoP proof `proof` at `seconds`.
+    fn post_with(&mut self, body: &str, proof: Option<&str>, seconds: u64) -> Result<Exchange, BridgeError> {
+        let proof = proof
+            .map(|proof| Proof::check(proof, "POST", TOKEN_URI, None, at(seconds), &mut budget()))
+            .transpose()
+            .map_err(BridgeError::Dpop)?;
         let handle = self.grantor.issuer.handle();
         let site = &mut self.grantor.world.site;
         let exchange = self.bridge.exchange(
             &mut site.node.memory,
             body.as_bytes(),
+            proof.as_ref(),
             &handle,
             &self.grantor.policy,
             at(seconds),
@@ -839,4 +851,188 @@ fn a_refresh_family_follows_an_extension_of_its_grant() {
     let second = member(&refreshed, "refresh_token");
     let later = mcp.refreshed(&second, 700);
     assert!(later.contains(r#""access_token":""#), "{later}");
+}
+
+/// A DPoP key of a client: an Ed25519 key, which signs each proof (RFC 9449).
+struct DpopKey(rscrypto::auth::Ed25519SecretKey);
+
+impl DpopKey {
+    fn new(seed: u8) -> Self {
+        Self(rscrypto::auth::Ed25519SecretKey::from_bytes([seed; 32]))
+    }
+
+    /// The proof of `method` to `uri` with the `jti` `jti` at `seconds`, with the `ath` of `token`.
+    fn proof(&self, method: &str, uri: &str, token: Option<&str>, jti: &str, seconds: u64) -> String {
+        let text = |bytes: &[u8]| {
+            let mut out = vec![
+                0;
+                rscodec::base64::Profile::Url
+                    .encoded_len(bytes.len())
+                    .expect("a length")
+            ];
+            rscodec::base64::Profile::Url
+                .encode(bytes, &mut out)
+                .expect("base64url");
+            String::from_utf8(out).expect("ASCII")
+        };
+        let x = text(&self.0.public_key().to_bytes());
+        let header = format!(r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}}}"#);
+        let ath = token.map_or(String::new(), |token| {
+            format!(r#","ath":"{}""#, text(&rscrypto::Sha256::digest(token.as_bytes())))
+        });
+        let iat = time(seconds).as_secs();
+        let claims = format!(r#"{{"jti":"{jti}","htm":"{method}","htu":"{uri}","iat":{iat}{ath}}}"#);
+        let input = format!("{}.{}", text(header.as_bytes()), text(claims.as_bytes()));
+        let signature = self.0.sign(input.as_bytes()).to_bytes();
+        format!("{input}.{}", text(&signature))
+    }
+}
+
+impl Mcp {
+    /// The check of the read of `repo-x` at `seconds` by the request to `MCP` with the native token `token` and the
+    /// proof of `key` with the `jti` `jti`.
+    fn check_dpop(&mut self, token: &str, key: &DpopKey, jti: &str, seconds: u64) -> Result<Granted, Refused> {
+        let text = key.proof("GET", MCP, Some(token), jti, seconds);
+        let proof = Proof::check(&text, "GET", MCP, Some(token), at(seconds), &mut budget())
+            .map_err(|error| Refused::Token(BridgeError::Dpop(error)))?;
+        let configured = self.bridge.resource(MCP).expect("a resource");
+        let profile = self
+            .bridge
+            .profile(self.grantor.issuer.key(), configured)
+            .expect("a profile");
+        let memory = &mut self.grantor.world.site.node.memory;
+        let evidence = ready(bridge::dpop(
+            memory,
+            token,
+            &proof,
+            &profile,
+            at(seconds),
+            &mut budget(),
+        ));
+        let evidence = evidence.map_err(|failure| match failure {
+            rsauthnz::store::Failure::Refused(error) => Refused::Token(error),
+            rsauthnz::store::Failure::Store(error) => panic!("the insert failed: {error:?}"),
+        })?;
+        let (read, repository) = (action("repo.read"), resource("repo-x"));
+        let check = authz::check_agent(
+            &self.grantor.grants,
+            &mut self.grantor.world.site.node.memory,
+            &evidence,
+            &read,
+            &repository,
+            &self.grantor.policy,
+            at(seconds),
+        );
+        ready(check).map_err(|failure| Refused::Grant(refused(failure)))
+    }
+
+    /// The token of the code of a new approval for `at_resource` at `seconds`, exchanged with a proof of `key`.
+    fn connect_dpop(&mut self, at_resource: &str, key: &DpopKey, seconds: u64) -> Token {
+        let (redirect, _) = self.approve(at_resource, time(3600), seconds);
+        let code = parameter(&redirect, "code").expect("a code").to_owned();
+        let body = format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={}&code_verifier={VERIFIER}&resource={}",
+            encode(REDIRECT),
+            encode(CLIENT),
+            encode(at_resource),
+        );
+        let proof = key.proof("POST", TOKEN_URI, None, "token-1", seconds + 1);
+        let exchange = self.post_with(&body, Some(&proof), seconds + 1).expect("an exchange");
+        self.token(exchange)
+    }
+}
+
+/// Contract: a token that the DPoP proof of the code exchange binds has the type `DPoP`, and serves only with a new
+/// proof of the same key (RFC 9449): as a bearer token it refuses, a proof of another key refuses, and a proof serves
+/// once.
+#[test]
+fn a_token_that_a_dpop_key_binds_serves_only_with_a_new_proof_of_that_key() {
+    let mut mcp = Mcp::new();
+    let key = DpopKey::new(5);
+    let token = mcp.connect_dpop(MCP, &key, 100);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    assert!(json.contains(r#""token_type":"DPoP""#), "{json}");
+    let access = token.access_token().to_owned();
+
+    assert_eq!(
+        mcp.check(&access, MCP, 110).err(),
+        Some(Refused::Token(BridgeError::Credential(
+            rsauthnz::credential::Error::Bearer
+        )))
+    );
+    let scope = mcp.check_dpop(&access, &key, "use-1", 110).expect("a use");
+    assert_eq!(scope.owner(), &alice());
+    assert_eq!(
+        mcp.check_dpop(&access, &key, "use-1", 111).err(),
+        Some(Refused::Token(BridgeError::ProofUsed)),
+        "a proof serves once"
+    );
+    assert_eq!(
+        mcp.check_dpop(&access, &DpopKey::new(6), "use-2", 111).err(),
+        Some(Refused::Token(BridgeError::Binding)),
+        "a proof of another key refuses"
+    );
+}
+
+/// Contract: a refresh family that a DPoP key binds refreshes only with a proof of that key: with no proof, or with a
+/// proof of another key, it refuses and takes nothing. A proof that served a token request refuses a second time.
+#[test]
+fn a_refresh_family_that_a_dpop_key_binds_refreshes_only_with_a_proof_of_that_key() {
+    let mut mcp = Mcp::new();
+    let key = DpopKey::new(5);
+    let token = mcp.connect_dpop(MCP, &key, 100);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let refresh = member(&json, "refresh_token");
+    let body = format!(
+        "grant_type=refresh_token&refresh_token={refresh}&client_id={}",
+        encode(CLIENT)
+    );
+    assert_eq!(mcp.post(&body, 110).err(), Some(BridgeError::Binding));
+    let other = DpopKey::new(6).proof("POST", TOKEN_URI, None, "refresh-1", 110);
+    assert_eq!(
+        mcp.post_with(&body, Some(&other), 110).err(),
+        Some(BridgeError::Binding)
+    );
+    let proof = key.proof("POST", TOKEN_URI, None, "refresh-1", 110);
+    let exchange = mcp.post_with(&body, Some(&proof), 110).expect("a refresh");
+    let refreshed = String::from_utf8(mcp.token(exchange).json().expect("a body")).expect("UTF-8");
+    assert!(refreshed.contains(r#""token_type":"DPoP""#), "{refreshed}");
+    let next = member(&refreshed, "refresh_token");
+    let body = format!(
+        "grant_type=refresh_token&refresh_token={next}&client_id={}",
+        encode(CLIENT)
+    );
+    let Exchange::Issue(pending) = mcp.post_with(&body, Some(&proof), 111).expect("an exchange") else {
+        panic!("an exchange that issues a token");
+    };
+    let signature = mcp.grantor.issuer.sign(&pending.to_be_signed());
+    let (proposal, plan, _) = pending.finish(&signature, &mut budget()).expect("a signed token");
+    assert!(
+        matches!(mcp.grantor.world.commit((proposal, plan)), Outcome::Conflict),
+        "the commit of a second use of a proof conflicts"
+    );
+}
+
+/// Contract: a JWT access token that a DPoP key binds names the JWK SHA-256 thumbprint of the key in `cnf.jkt`, so a
+/// verifier outside the family checks the proof of each request against it.
+#[test]
+fn a_jwt_that_a_dpop_key_binds_names_the_thumbprint_of_the_key() {
+    let mut mcp = Mcp::new();
+    let key = DpopKey::new(5);
+    let token = mcp.connect_dpop(REPORTS, &key, 100);
+    let proof = key.proof("POST", TOKEN_URI, None, "any", 101);
+    let proof = Proof::check(&proof, "POST", TOKEN_URI, None, at(101), &mut budget()).expect("a proof");
+    let mut jkt = [0; 43];
+    let jkt = rscodec::base64::Profile::Url
+        .encode(proof.thumbprint(), &mut jkt)
+        .expect("base64url");
+    let (_, payload) = token.access_token().split_once('.').expect("a JWS");
+    let (payload, _) = payload.split_once('.').expect("a JWS");
+    let mut claims = vec![0; payload.len()];
+    let claims = rscodec::base64::Profile::Url
+        .decode(payload.as_bytes(), &mut claims)
+        .expect("base64url");
+    let claims = String::from_utf8(claims.to_vec()).expect("UTF-8");
+    let jkt = core::str::from_utf8(jkt).expect("ASCII");
+    assert!(claims.contains(&format!(r#""cnf":{{"jkt":"{jkt}"}}"#)), "{claims}");
 }

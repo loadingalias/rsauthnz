@@ -419,3 +419,148 @@ fn a_jwt_svid_names_a_workload_of_the_trust_domain_of_its_profile() {
         assert_eq!(profile.err(), Some(Error::Issuer), "{issuer}");
     }
 }
+
+/// Contract: a DPoP proof (RFC 9449) gives the JWK SHA-256 thumbprint of its key (RFC 7638): for the Ed25519 key of RFC
+/// 8037, appendix A.1, the thumbprint of its appendix A.3. A proof with another header, or of another method, URI,
+/// time, or token, refuses.
+#[test]
+fn a_dpop_proof_gives_the_thumbprint_of_its_key_and_refuses_for_another_request() {
+    use rsauthnz::jose::dpop::{Error as Refused, Proof};
+
+    const URI: &str = "https://api.example/notes";
+    const TOKEN: &str = "an-access-token";
+    let mut d = [0; 32];
+    Url.decode(b"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A", &mut d)
+        .expect("the key of RFC 8037");
+    let key = Ed25519SecretKey::from_bytes(d);
+    let x = b64(&key.public_key().to_bytes());
+    let jwk = format!(r#"{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}"#);
+    let header = format!(r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{jwk}}}"#);
+    let ath = b64(&rscrypto::Sha256::digest(TOKEN.as_bytes()));
+    let claims = |method: &str, uri: &str, iat: u64, ath: &str| {
+        format!(r#"{{"jti":"p-1","htm":"{method}","htu":"{uri}","iat":{iat}{ath}}}"#)
+    };
+    let signed = |header: &str, claims: &str| {
+        let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
+        format!("{input}.{}", b64(&key.sign(input.as_bytes()).to_bytes()))
+    };
+    let with_ath = format!(r#","ath":"{ath}""#);
+    let check = |proof: &str| {
+        let mut budget = rsauthnz::limits::SignatureBudget::new(&Limits::default());
+        Proof::check(proof, "GET", URI, Some(TOKEN), at(1_000), &mut budget)
+    };
+
+    let proof = signed(&header, &claims("GET", &format!("{URI}?page=2"), 1_000, &with_ath));
+    let checked = check(&proof).expect("a proof");
+    assert_eq!(b64(checked.thumbprint()), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
+
+    let private =
+        format!(r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{{"kty":"OKP","crv":"Ed25519","x":"{x}","d":"x"}}}}"#);
+    let certificate = format!(r#"{{"typ":"dpop+jwt","alg":"EdDSA","jwk":{jwk},"x5c":["MIIB"]}}"#);
+    let other_token = format!(r#","ath":"{}""#, b64(&rscrypto::Sha256::digest(b"another-token")));
+    let cases = [
+        (
+            header.replace("dpop+jwt", "JWT"),
+            claims("GET", URI, 1_000, &with_ath),
+            Refused::Header,
+        ),
+        (certificate, claims("GET", URI, 1_000, &with_ath), Refused::Header),
+        (
+            header.replace("EdDSA", "none"),
+            claims("GET", URI, 1_000, &with_ath),
+            Refused::Algorithm,
+        ),
+        (
+            header.replace("EdDSA", "HS256"),
+            claims("GET", URI, 1_000, &with_ath),
+            Refused::Algorithm,
+        ),
+        (private, claims("GET", URI, 1_000, &with_ath), Refused::Key),
+        (header.clone(), claims("POST", URI, 1_000, &with_ath), Refused::Method),
+        (
+            header.clone(),
+            claims("GET", "https://api.example/other", 1_000, &with_ath),
+            Refused::Uri,
+        ),
+        (
+            header.clone(),
+            claims("GET", URI, 1_000 - 91, &with_ath),
+            Refused::Window,
+        ),
+        (
+            header.clone(),
+            claims("GET", URI, 1_000 + 32, &with_ath),
+            Refused::Window,
+        ),
+        (header.clone(), claims("GET", URI, 1_000, ""), Refused::TokenHash),
+        (
+            header.clone(),
+            claims("GET", URI, 1_000, &other_token),
+            Refused::TokenHash,
+        ),
+        (
+            header.clone(),
+            claims("GET", URI, 1_000, &with_ath).replace(r#""jti":"p-1","#, ""),
+            Refused::Claims,
+        ),
+    ];
+    for (header, claims, refusal) in cases {
+        assert_eq!(
+            check(&signed(&header, &claims)).err(),
+            Some(refusal),
+            "{header} {claims}"
+        );
+    }
+}
+
+/// Contract: a DPoP proof of each key type of `dpop::ALGORITHMS` other than the Ed25519 type checks: an ES256 key, and
+/// an ML-DSA-65 key, whose `pub` is the longest member of a proof header. Each gives the thumbprint of its required
+/// members in RFC 7638 order (RFC 9964, section 6, for the AKP type).
+#[test]
+fn a_dpop_proof_of_an_es256_key_or_an_ml_dsa_65_key_checks() {
+    use rsauthnz::jose::dpop::Proof;
+    use rscrypto::auth::{EcdsaP256SecretKey, MlDsa65Seed};
+
+    const URI: &str = "https://api.example/token";
+    let es256 = EcdsaP256SecretKey::from_bytes([3; 32]).expect("a P-256 scalar");
+    let point = es256.public_key().to_sec1_bytes();
+    let (x, y) = (b64(&point[1..33]), b64(&point[33..]));
+    let (public, ml_dsa) = MlDsa65Seed::from_bytes([4; 32]).keypair().expect("an ML-DSA-65 key");
+    let public = b64(&public.to_bytes());
+    let claims = format!(r#"{{"jti":"p-1","htm":"POST","htu":"{URI}","iat":1000}}"#);
+    let signed = |header: &str, sign: &dyn Fn(&[u8]) -> Vec<u8>| {
+        let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
+        format!("{input}.{}", b64(&sign(input.as_bytes())))
+    };
+    let es256_header =
+        format!(r#"{{"typ":"dpop+jwt","alg":"ES256","jwk":{{"kty":"EC","crv":"P-256","x":"{x}","y":"{y}"}}}}"#);
+    let ml_dsa_header =
+        format!(r#"{{"typ":"dpop+jwt","alg":"ML-DSA-65","jwk":{{"kty":"AKP","alg":"ML-DSA-65","pub":"{public}"}}}}"#);
+    let sign_es256 = |input: &[u8]| es256.try_sign(input).expect("a signature").to_bytes().to_vec();
+    let sign_ml_dsa = |input: &[u8]| {
+        ml_dsa
+            .sign_deterministic(input, &[])
+            .expect("a signature")
+            .to_bytes()
+            .to_vec()
+    };
+    let cases = [
+        (
+            signed(&es256_header, &sign_es256),
+            format!(r#"{{"crv":"P-256","kty":"EC","x":"{x}","y":"{y}"}}"#),
+        ),
+        (
+            signed(&ml_dsa_header, &sign_ml_dsa),
+            format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{public}"}}"#),
+        ),
+    ];
+    for (proof, members) in cases {
+        let mut budget = rsauthnz::limits::SignatureBudget::new(&Limits::default());
+        let checked = Proof::check(&proof, "POST", URI, None, at(1_000), &mut budget).expect("a proof");
+        assert_eq!(
+            checked.thumbprint(),
+            &rscrypto::Sha256::digest(members.as_bytes()),
+            "{members}"
+        );
+    }
+}

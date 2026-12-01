@@ -38,6 +38,10 @@ pub struct Claims<'a> {
     pub other: Vec<(Value<'a>, Value<'a>)>,
 }
 
+/// The member `jkt` of a `cnf` claim in the IANA registry of CWT confirmation methods (CTA-5007): the JWK SHA-256
+/// thumbprint of a key (RFC 7638), such as the DPoP key of a client (RFC 9449).
+pub const JKT: u64 = 323;
+
 /// The proof-of-possession key of the `cnf` claim (RFC 8747).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirmation<'a> {
@@ -45,6 +49,8 @@ pub enum Confirmation<'a> {
     Key(Key<'a>),
     /// The `kid` (3) member: the identifier of a key that the recipient knows.
     KeyId(&'a [u8]),
+    /// The `jkt` ([`JKT`]) member: the JWK SHA-256 thumbprint of the key.
+    Thumbprint(&'a [u8]),
 }
 
 impl<'a> Claims<'a> {
@@ -112,10 +118,11 @@ impl<'a> Confirmation<'a> {
                 .find(|(key, _)| *key == Value::Unsigned(member))
                 .map(|(_, value)| value)
         };
-        match (get(1), get(2), get(3)) {
-            (Some(key), None, None) => Ok(Self::Key(Key::from_value(key)?)),
-            (None, None, Some(Value::Bytes(kid))) => Ok(Self::KeyId(kid)),
-            (None, Some(_), None) => Err(Error::Unsupported),
+        match (get(1), get(2), get(3), get(JKT)) {
+            (Some(key), None, None, None) => Ok(Self::Key(Key::from_value(key)?)),
+            (None, None, Some(Value::Bytes(kid)), None) => Ok(Self::KeyId(kid)),
+            (None, None, None, Some(Value::Bytes(jkt))) => Ok(Self::Thumbprint(jkt)),
+            (None, Some(_), None, None) => Err(Error::Unsupported),
             _ => Err(Error::Malformed),
         }
     }
