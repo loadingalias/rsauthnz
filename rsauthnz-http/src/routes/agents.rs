@@ -421,7 +421,7 @@ const fn route(route: Route) -> &'static str {
 }
 
 /// The identifier of the text form `namespace:value`.
-fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
+pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
     let (namespace, value) = text.split_once(':').ok_or_else(refuse)?;
     Id::new(namespace, value).map_err(|_| refuse())
 }

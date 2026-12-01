@@ -236,7 +236,9 @@ The agent then gets a credential at `/agents/credential` and signs each request 
 ([Sign the requests of an agent](http-signatures.md)). An OAuth client, such as an MCP client, uses the bearer bridge
 of the same `Auth` instead: `.bridge(clients, resources, scopes)`, and your consent page at `/oauth/authorize` calls
 `authorization()`, `approveClient(permissions, deadline)`, or `denyClient()`
-([Serve the bearer bridge](bearer-bridge.md)).
+([Serve the bearer bridge](bearer-bridge.md)). A permission with `approval: true` needs the approval of its owner for
+each operation: the agent asks at `/approvals`, and your page at `/approve` calls `approvalReview()` and
+`approvalApprove(review)` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)).
 
 ## What `Auth` does
 

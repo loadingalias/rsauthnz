@@ -373,6 +373,15 @@ impl Approved {
     }
 }
 
+/// The status of an approval instance ([`Approvals::status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The instance waits for the approval of its owner.
+    Pending,
+    /// The owner approved the instance, and no operation consumed the approval yet.
+    Approved,
+}
+
 /// The consumption of an approval by the operation that it approved ([`Approvals::consume`]): the scope holds it, and
 /// its proposal reads the approval at its version and ends it ([`Granted::propose`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -677,6 +686,30 @@ impl Approvals {
         Ok(self.read(store, id, now).await?.0)
     }
 
+    /// The status of the instance `id` at `now`, for the agent that waits for the approval of its owner. The identity of
+    /// an instance is a capability for its status: it has [`INSTANCE_BYTES`] random bytes, which only the agent and the
+    /// owner know, and the status tells nothing else.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Self::approved`], and for a pending
+    /// instance the read of [`Self::instance`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Instance`] if the store holds no instance `id`: no commit wrote it, a consumption or its end ended it,
+    /// or a restore ended it. [`Error::Expired`] at or after its end. The other errors of [`Self::approved`].
+    pub async fn status<S: Store>(
+        &self,
+        store: &mut S,
+        id: &InstanceId,
+        now: Reading,
+    ) -> Result<Status, Failure<S::Error>> {
+        match self.read(store, id, now).await {
+            Ok(_) => Ok(Status::Approved),
+            Err(Failure::Refused(Error::Approval)) => self.instance(store, id, now).await.map(|_| Status::Pending),
+            Err(failure) => Err(failure),
+        }
+    }
+
     /// The checks of [`Self::approved`], with the approval record and the read of the retired set.
     async fn read<S: Store>(
         &self,
@@ -871,7 +904,8 @@ pub enum Error {
     Operation,
     /// The passkey assertion refuses. The error gives the recovery.
     Passkey(passkey::Error),
-    /// The passkey is of another account than the owner of the instance.
+    /// The passkey, or the session of a review or an approval through an [`Auth`](crate::auth::Auth), is of another
+    /// account than the owner of the instance.
     Owner,
     /// The grant of the instance is not current, or the owner does not hold the permission now. The error gives the
     /// cause.
@@ -919,7 +953,7 @@ impl fmt::Display for Error {
             Self::Expired => f.write_str("the approval instance or the scope ended"),
             Self::Approval => f.write_str("the store holds no approval of the instance"),
             Self::Passkey(error) => write!(f, "the passkey assertion refused: {error}"),
-            Self::Owner => f.write_str("the passkey is of another account than the owner"),
+            Self::Owner => f.write_str("the passkey or the session is of another account than the owner"),
             Self::Operation => f.write_str("the operation is not the operation of the approval"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}"),

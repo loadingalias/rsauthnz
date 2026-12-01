@@ -189,6 +189,18 @@ export const denyClient = async (query = location.search) =>
 
 const seconds = (date) => Math.floor(date.getTime() / 1000);
 
+/** The pending operation approval `instance` (from `?instance=` of this page) for its owner: `{ instance, agent,
+ * audience, action, resource, description, expires, options }`. Show `description` in full before the approval. */
+export const approvalReview = (instance = new URLSearchParams(location.search).get("instance")) =>
+  post("/approvals/review", { instance }, undefined, "restart");
+
+/** Approves the operation of `review`, the answer of `approvalReview`, with a passkey and user verification. */
+export async function approvalApprove(review, { signal } = {}) {
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(review.options);
+  const credential = await navigator.credentials.get({ publicKey, signal });
+  return change(`/approvals/approve?instance=${review.instance}`, credential.toJSON(), { signal });
+}
+
 /** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
  * session of the account ends, and the code too: give the person a new one. */
 export const recover = (name, code, { signal, consent } = {}) =>

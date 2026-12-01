@@ -314,6 +314,65 @@ impl Site {
         self.machine("/agents/credential", "application/json", body.as_bytes())
     }
 
+    /// The agent of `key`, which the owner of `browser` approves on the loopback route and grants the permission items
+    /// `permissions` until an hour after the start, and the bytes of its credential.
+    fn granted(&self, browser: &mut Browser, key: &AgentKey, permissions: &str) -> (String, Vec<u8>) {
+        let enroll = format!(
+            r#"{{"name":"build-agent","key":"{}","loopback":"{LOOPBACK}"}}"#,
+            base64url(&key.public)
+        );
+        let (status, started) = self.machine("/agents/enroll", "application/json", enroll.as_bytes());
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let (agent, code, device) = (
+            member(&started, "agent"),
+            member(&started, "user_code"),
+            member(&started, "device_code"),
+        );
+        assert_eq!(member(&started, "verification_uri"), "https://app.example/agent");
+        let shown = self.post(browser, "/agents/request", format!(r#"{{"code":"{code}"}}"#).as_bytes());
+        assert_eq!(
+            (member(&shown, "agent"), member(&shown, "name")),
+            (agent, "build-agent")
+        );
+        let approve = format!(r#"{{"code":"{code}","accountId":"{}"}}"#, member(&shown, "accountId"));
+        let approved = self.post(browser, "/agents/approve", approve.as_bytes());
+        let redirect = parameter(member(&approved, "redirect"), "code");
+        let finish = format!(r#"{{"user_code":"{code}","device_code":"{device}","redirect_code":"{redirect}"}}"#);
+        let (status, finished) = self.machine("/agents/finish", "application/json", finish.as_bytes());
+        assert_eq!((status, finished.as_str()), (StatusCode::OK, "{}"));
+
+        let deadline = START + 3_600;
+        let draft = format!(r#"{{"agent":"{agent}","deadline":{deadline},"permissions":[{permissions}]}}"#);
+        let granted = self.post(browser, "/grants", draft.as_bytes());
+        assert!(granted.contains(r#""action":"test:doc.read""#), "{granted}");
+
+        let (status, released) = self.credential(key, agent, 5);
+        assert_eq!(status, StatusCode::OK, "{released}");
+        let credential = member(&released, "credential");
+        let mut bytes = vec![0; Url.decoded_len(credential.as_bytes()).expect("base64url")];
+        Url.decode(credential.as_bytes(), &mut bytes).expect("base64url");
+        (agent.to_owned(), bytes)
+    }
+
+    /// `request`, signed by the agent key `key` with its credential `credential` and a nonce of the byte `nonce`.
+    fn signed(&self, key: &AgentKey, credential: &[u8], mut request: Request<Vec<u8>>, nonce: u8) -> Request<Vec<u8>> {
+        let draft = signature_draft(
+            &key.trusted(),
+            credential,
+            &request,
+            &[nonce; 16],
+            LIFETIME_DEFAULT,
+            self.now(),
+        );
+        let draft = draft.expect("a signature draft");
+        let signature = key.sign(draft.to_be_signed());
+        let signed = draft
+            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
+            .expect("the fields");
+        add_signature(request.headers_mut(), &signed);
+        request
+    }
+
     /// The scope of the request `request` of an agent for the read of `test:doc-1`.
     fn agent(&self, request: &Request<Vec<u8>>) -> Result<(), Problem> {
         let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
@@ -335,70 +394,17 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     let site = Site::new("agents");
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     let key = AgentKey::new(9);
-
-    let enroll = format!(
-        r#"{{"name":"build-agent","key":"{}","loopback":"{LOOPBACK}"}}"#,
-        base64url(&key.public)
-    );
-    let (status, started) = site.machine("/agents/enroll", "application/json", enroll.as_bytes());
-    assert_eq!(status, StatusCode::OK, "{started}");
-    let (agent, code, device) = (
-        member(&started, "agent"),
-        member(&started, "user_code"),
-        member(&started, "device_code"),
-    );
-    assert_eq!(member(&started, "verification_uri"), "https://app.example/agent");
-    let shown = site.post(
-        &mut browser,
-        "/agents/request",
-        format!(r#"{{"code":"{code}"}}"#).as_bytes(),
-    );
-    assert_eq!(
-        (member(&shown, "agent"), member(&shown, "name")),
-        (agent, "build-agent")
-    );
-    let approve = format!(r#"{{"code":"{code}","accountId":"{}"}}"#, member(&shown, "accountId"));
-    let approved = site.post(&mut browser, "/agents/approve", approve.as_bytes());
-    let redirect = parameter(member(&approved, "redirect"), "code");
-    let finish = format!(r#"{{"user_code":"{code}","device_code":"{device}","redirect_code":"{redirect}"}}"#);
-    let (status, finished) = site.machine("/agents/finish", "application/json", finish.as_bytes());
-    assert_eq!((status, finished.as_str()), (StatusCode::OK, "{}"));
-
-    let deadline = START + 3_600;
-    let draft = format!(
-        r#"{{"agent":"{agent}","deadline":{deadline},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#
-    );
-    let granted = site.post(&mut browser, "/grants", draft.as_bytes());
-    assert!(granted.contains(r#""action":"test:doc.read""#), "{granted}");
-
-    let (status, released) = site.credential(&key, agent, 5);
-    assert_eq!(status, StatusCode::OK, "{released}");
-    let credential = member(&released, "credential");
-    let mut credential_bytes = vec![0; Url.decoded_len(credential.as_bytes()).expect("base64url")];
-    Url.decode(credential.as_bytes(), &mut credential_bytes)
-        .expect("base64url");
+    let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
+    let (agent, credential) = site.granted(&mut browser, &key, permissions);
+    let agent = agent.as_str();
 
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
     let signed = |nonce: u8| {
-        let mut request = Request::get("https://app.example/docs/doc-1")
+        let request = Request::get("https://app.example/docs/doc-1")
             .body(Vec::new())
             .expect("a request");
-        let draft = signature_draft(
-            &key.trusted(),
-            &credential_bytes,
-            &request,
-            &[nonce; 16],
-            LIFETIME_DEFAULT,
-            site.now(),
-        );
-        let draft = draft.expect("a signature draft");
-        let signature = key.sign(draft.to_be_signed());
-        let signed = draft
-            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
-            .expect("the fields");
-        add_signature(request.headers_mut(), &signed);
-        request
+        site.signed(&key, &credential, request, nonce)
     };
     let first = signed(1);
     assert_eq!(site.agent(&first), Ok(()));
@@ -615,3 +621,6 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
 
 #[path = "agents/hosted.rs"]
 mod hosted;
+
+#[path = "agents/approvals.rs"]
+mod approvals;

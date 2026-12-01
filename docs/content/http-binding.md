@@ -69,6 +69,10 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /oauth/deny` | `{"query":"…"}` | `{"redirect":…}` to the client with `access_denied` |
 | `POST /oauth/token` | The form of a token request: `authorization_code` or `refresh_token` | The token response with a new refresh token, or the OAuth error with its code ([Refresh a token](bearer-bridge.md#refresh-a-token)) |
 | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge (RFC 8414 and RFC 9728) |
+| `POST /approvals` | JSON of an agent, signed or with a bearer token: `{"resource","action","description"}` | `{"instance","expires","page"}` after the commit of a pending instance. `page` is the address of the approval page of the application (`routes::APPROVAL_PAGE`) with `?instance=` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)) |
+| `POST /approvals/status` | JSON of an agent: `{"instance":"…"}` | `{"status":"pending"}` or `{"status":"approved"}`. An instance that ended answers `409` with `{"recovery":"restart"}` |
+| `POST /approvals/review` | `{"instance":"…"}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","description","expires","options"}`, with the request options of a passkey assertion over its challenge. A session of another account gets `403` |
+| `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval. The passkey is of the owner, with user verification |
 
 Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
 `routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is

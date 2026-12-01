@@ -50,6 +50,10 @@
 //! | `POST /oauth/approve` | `{"query":…,"deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Needs a fresh user verification |
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
+//! | `POST /approvals` | JSON of an agent: `{"resource","action","description"}` | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. The request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
+//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}` or `{"status":"approved"}`. The identity of the instance is a capability for its status |
+//! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","description","expires","options"}`, with the request options of the passkey assertion over its challenge |
+//! | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval by the owner, with user verification |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!
 //! Each other path gets `404`. A state change passes the checks of [`Site::check_change`], and a body has at most
@@ -60,7 +64,8 @@
 //! [`machine_cbor`](crate::machine_cbor) and no session. The agent routes need [`Builder::issuer`](rsauthnz::auth::Builder::issuer)
 //! and [`Builder::authorization`](rsauthnz::auth::Builder::authorization), and the OAuth routes also
 //! [`Builder::bridge`](rsauthnz::auth::Builder::bridge). A route of the application checks the request of an agent with
-//! [`Routes::agent`]. The application serves the pages [`AGENT_PAGE`] and [`CONSENT_PAGE`].
+//! [`Routes::agent`], and consumes an approval with [`Auth::approval_consume`]. The application serves the pages
+//! [`AGENT_PAGE`], [`CONSENT_PAGE`], and [`APPROVAL_PAGE`].
 
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
@@ -75,9 +80,11 @@ use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 mod agents;
+mod approvals;
 mod cli;
 
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, TOKEN};
+pub use approvals::APPROVAL_PAGE;
 
 use crate::{CookieName, Error, Problem, Site, browser_module, json as json_reply};
 
@@ -87,12 +94,15 @@ pub const BODY_BYTES_MAX: usize = 16 * 1024;
 /// The session cookie of the route set: `__Host-session`.
 pub const SESSION: CookieName = CookieName::new("session").expect("a token");
 
+/// The most members of the JSON object of a route that [`fields_within`] reads.
+const MEMBERS_MAX: u32 = 8;
+
 /// The limits of a JSON body of a route: one object of string members.
 const FIELDS: json::Limits = json::Limits {
     input_bytes_max: 4 * 1024,
     depth_max: 1,
     string_bytes_max: 1024,
-    members_max: 8,
+    members_max: MEMBERS_MAX,
     elements_max: 0,
     number_digits_max: 1,
 };
@@ -188,6 +198,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/oauth/authorization" => self.authorization(&request),
             "/oauth/approve" => self.approve_client(&request).await,
             "/oauth/deny" => self.deny_client(&request),
+            "/approvals" => self.approval_request(&request).await,
+            "/approvals/status" => self.approval_status(&request).await,
+            "/approvals/review" => self.approval_review(&request).await,
+            "/approvals/approve" => self.approval_approve(&request).await,
             TOKEN => return self.token(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
             path if get && agents::metadata_path(path) => self.resource_metadata(path),
@@ -453,13 +467,25 @@ const fn refuse() -> Problem {
 
 /// The string members `names` of the JSON object `body`, in their order. A missing member refuses.
 fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[Box<str>; N], Problem> {
-    let mut scratch = [Slot::EMPTY; 1 + FIELDS.members_max as usize];
-    let found = json::read(body, &FIELDS, Rfc8259, &mut scratch, |reader| {
+    fields_within::<N, { FIELDS.string_bytes_max as usize }>(body, &FIELDS, names)
+}
+
+/// The string members `names` of the JSON object `body` within `limits`, whose `members_max` is at most
+/// [`MEMBERS_MAX`], in their order. Each decodes into at most `BYTES` bytes. A missing member or a longer string
+/// refuses.
+fn fields_within<const N: usize, const BYTES: usize>(
+    body: &[u8],
+    limits: &json::Limits,
+    names: [&str; N],
+) -> Result<[Box<str>; N], Problem> {
+    assert!(limits.members_max <= MEMBERS_MAX, "the scratch holds each member");
+    let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
+    let found = json::read(body, limits, Rfc8259, &mut scratch, |reader| {
         let mut found: [Option<Box<str>>; N] = [const { None }; N];
         let mut members = reader.value().members()?;
         while let Some((key, value)) = members.next()? {
             if let Some(at) = names.iter().position(|name| key == *name) {
-                let mut buffer = [0; FIELDS.string_bytes_max as usize];
+                let mut buffer = [0; BYTES];
                 found[at] = Some(Box::from(value.str()?.decode(&mut buffer)?));
             }
         }

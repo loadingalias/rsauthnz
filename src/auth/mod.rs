@@ -59,6 +59,7 @@
 //! ```
 
 mod agents;
+mod approvals;
 mod cli;
 mod hosted;
 mod manage;
@@ -1252,6 +1253,8 @@ pub enum Error<E> {
     Agent(crate::agent::Error),
     /// An operation of a grant refused.
     Grant(crate::grant::Error),
+    /// An operation approval refused.
+    Approval(crate::approval::Error),
     /// A retirement of an algorithm refused.
     Retire(crate::retire::Error),
     /// The authorization policy refused the request of the person.
@@ -1296,6 +1299,7 @@ impl<E> Recover for Error<E> {
             Self::Local(error) => error.recovery(),
             Self::Agent(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
+            Self::Approval(error) => error.recovery(),
             Self::Retire(error) => error.recovery(),
             Self::Authorization(_) => Recovery::Refuse,
             Self::Bridge(error) => error.recovery(),
@@ -1330,6 +1334,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Local(error) => error.fmt(f),
             Self::Agent(error) => error.fmt(f),
             Self::Grant(error) => error.fmt(f),
+            Self::Approval(error) => error.fmt(f),
             Self::Retire(error) => error.fmt(f),
             Self::Authorization(refusal) => write!(f, "the authorization policy refused: {refusal}"),
             Self::Bridge(error) => error.fmt(f),
@@ -1371,6 +1376,12 @@ impl<E> From<crate::agent::Error> for Error<E> {
 impl<E> From<crate::grant::Error> for Error<E> {
     fn from(error: crate::grant::Error) -> Self {
         Self::Grant(error)
+    }
+}
+
+impl<E> From<crate::approval::Error> for Error<E> {
+    fn from(error: crate::approval::Error) -> Self {
+        Self::Approval(error)
     }
 }
 

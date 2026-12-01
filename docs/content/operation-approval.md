@@ -28,6 +28,51 @@ WebAuthn does not show the operation to the person: your approval page does. The
 is the digest of the operation that executes, not that the person read it. Show the description in full, in a form
 that a person can read.
 
+## Serve approvals through `Auth`
+
+With `Auth` and its route set ([HTTP binding](http-binding.md)), the journey needs one page and one call in the route
+of the operation. The routes need the issuer key and the authorization policy of `Auth`.
+
+1. The agent sends `POST /approvals` with `{"resource","action","description"}`, signed or with its bearer token. The
+   route checks the request for the action on the resource, as `routes.agent` does, and commits a pending instance
+   that ends after 5 minutes. The answer is `{"instance","expires","page"}`. The agent gives `page` to its owner, for
+   example as a link in a notification.
+2. Serve your approval page at `routes::APPROVAL_PAGE` (`/approve`). The owner signs in, and the page calls the
+   browser adapter:
+
+   ```js
+   import { approvalReview, approvalApprove } from "/rsauthnz.js";
+   const review = await approvalReview();          // The instance of ?instance= of this page.
+   show(review.description, review.action, review.resource, review.agent);
+   await approvalApprove(review);                  // A passkey with user verification. Then {}.
+   ```
+
+   A session of another account than the owner gets `403`. A second approval refuses.
+3. The agent asks `POST /approvals/status` with `{"instance"}` until the answer is `{"status":"approved"}`. The
+   identity of the instance is a capability for its status: 16 random bytes that only the agent and the owner know,
+   and the status tells nothing else. An instance that ended answers `409` with `{"recovery":"restart"}`: the agent
+   asks again.
+4. The agent sends the operation with the identity of the instance, in a form that your route defines. In the route,
+   check the request, consume the approval, and commit the operation with its changes:
+
+   ```rust
+   let mut scope = routes.agent(&request, &action, &resource).await?;
+   let auth = routes.auth();
+   auth.approval_consume(&mut scope, &instance, description).await.map_err(routes::problem)?;
+   let mut proposal = scope.propose(operation, value, now)?;
+   // Add the changes of the operation to the proposal.
+   let mut slot = auth.slot().await.map_err(routes::problem)?;
+   slot.commit(proposal, Plan::default(), now).await.map_err(routes::problem)?;
+   ```
+
+   `operation` is a new `OperationId` of the operation, and `value` is the CBOR value of its request, which the audit
+   keeps.
+
+   `description` is the canonical description of the operation that the route executes, not the text of the agent.
+   A changed operation refuses with `Error::Approval(approval::Error::Operation)`.
+
+The sections below give the same steps on the explicit path, with the store and the driver of your application.
+
 ## Ask for an approval
 
 1. Check the request of the agent for the action on the resource: `let scope = authz::check_agent(...)`. When
@@ -153,6 +198,11 @@ you can calculate the challenge of bytes that nobody checked.
 
 | Operation | Result |
 | --- | --- |
+| `auth.approval_request(&scope, description).await` | The pending `Instance` after its commit, on the short path |
+| `auth.approval_review(&access, &id).await` | The pending `Instance` for its owner, the account of the session |
+| `auth.approval_approve(&access, &id, &assertion).await` | The `Approved` receipt after the commit of the approval by the owner |
+| `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved` |
+| `auth.approval_consume(&mut scope, &id, description).await` | The consumption of [`approvals.consume`](#run-the-approved-operation) with the store of `Auth` |
 | `Approvals::new(grants)` | The approvals of the grants of one authority |
 | `approvals.request(&scope, description, lifetime, now, random)` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it |
 | `approvals.instance(store, &id, now)` | The pending `Instance` of the identity, for the approval page. One keyed read |
@@ -182,7 +232,7 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
 | `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical description, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
-| `Error::Owner` | The passkey is of another account than the owner of the instance | Refuse |
+| `Error::Owner` | The passkey, or on the short path the session, is of another account than the owner of the instance | Refuse |
 | `Error::Operation` | The operation is not the approved one: another agent, owner, audience, action, resource, or description | Refuse |
 | `transition::Error::Approval` | `scope.propose` of a permission with the approval mark, with no consumption | Consume the approval first |
 | `Error::Grant` | The grant of the request is not current: `grant::Error::NoGrant` after a revocation, `Revision` after a change, `Expired` after its deadline, `Permission` without the approval mark, `Policy` for another policy version, or `Authority` when the owner does not hold the permission now | Follow its recovery |
