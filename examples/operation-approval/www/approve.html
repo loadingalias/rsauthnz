@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Approve a payment</title>
+<h1>Approve a payment</h1>
+<p id="status">Sign in on the <a href="/">page of the bank</a> first.</p>
+<dl id="payment" hidden>
+  <dt>Amount</dt><dd id="amount"></dd>
+  <dt>Payee</dt><dd id="payee"></dd>
+  <dt>Agent</dt><dd id="agent"></dd>
+  <dt>Exact operation</dt><dd><code id="description"></code></dd>
+</dl>
+<button id="approve" hidden>Approve with a passkey</button>
+<script type="module">
+  import { approvalReview, approvalApprove } from "/rsauthnz.js";
+  const status = document.getElementById("status");
+  try {
+    const review = await approvalReview();
+    // The passkey signs the digest of this exact description: show it in full.
+    const payment = JSON.parse(review.description);
+    document.getElementById("amount").textContent = `${payment.amount} ${payment.currency}`;
+    document.getElementById("payee").textContent = payment.payee;
+    document.getElementById("agent").textContent = review.agent;
+    document.getElementById("description").textContent = review.description;
+    document.getElementById("payment").hidden = false;
+    const approve = document.getElementById("approve");
+    approve.hidden = false;
+    status.textContent = `The request ends at ${new Date(review.expires * 1000).toLocaleTimeString()}.`;
+    approve.onclick = () =>
+      approvalApprove(review).then(
+        () => { approve.hidden = true; status.textContent = "Approved. The agent sends the payment now."; },
+        (error) => { status.textContent = error.message; },
+      );
+  } catch (error) {
+    status.textContent = `${status.textContent} (${error.message})`;
+  }
+</script>

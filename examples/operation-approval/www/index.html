@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bank</title>
+<h1>Bank</h1>
+<p id="status"></p>
+<form id="sign-up"><input name="name" required> <button>Sign up</button></form>
+<button id="sign-in">Sign in with a passkey</button>
+<section id="agents" hidden>
+  <h2>Agents</h2>
+  <button id="pair">Make a pairing code</button> <code id="code"></code>
+  <ul id="list"></ul>
+</section>
+<script type="module">
+  import { signUp, signIn, session, pairingCode, agents, grant } from "/rsauthnz.js";
+  const status = document.getElementById("status");
+  // Each payment of the agent needs the approval of its owner.
+  const payments = [{ resource: "bank:account-1", action: "bank:payments.send", approval: true }];
+  const show = async () => {
+    const account = await session();
+    status.textContent = account ? `Signed in as ${account.name}` : "Signed out";
+    document.getElementById("agents").hidden = !account;
+    if (!account) return;
+    const list = document.getElementById("list");
+    list.replaceChildren();
+    for (const agent of await agents()) {
+      const item = document.createElement("li");
+      item.textContent = `${agent.name} (${agent.agent}): ${agent.grant ? "payments with approval" : "no access"} `;
+      const allow = document.createElement("button");
+      allow.textContent = "Allow payments with approval for 1 hour";
+      allow.onclick = () => run(() => grant(agent.agent, payments, new Date(Date.now() + 3_600_000)));
+      item.append(allow);
+      list.append(item);
+    }
+  };
+  const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
+  document.getElementById("sign-up").onsubmit = (event) => {
+    event.preventDefault();
+    run(() => signUp(new FormData(event.target).get("name")));
+  };
+  document.getElementById("sign-in").onclick = () => run(signIn);
+  document.getElementById("pair").onclick = () =>
+    run(async () => { document.getElementById("code").textContent = await pairingCode(); });
+  show();
+</script>

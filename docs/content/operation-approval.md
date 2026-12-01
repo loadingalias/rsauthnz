@@ -4,6 +4,8 @@ A permission of a grant can require approval ([the approval mark](grants.md)). T
 approve one exact operation, and the owner approves it with a passkey. Module `rsauthnz::approval` gives the
 operations: the request, its pending instance, the approval with a passkey, and the consumption of the approval in
 the commit of the operation.
+[Run the operation approval example](operation-approval-example.md) shows the journey in a bank: an agent asks for the
+approval of a payment, and a changed amount or payee refuses.
 
 ## The model
 

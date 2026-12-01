@@ -509,6 +509,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "operation-approval"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "h2",
+ "http",
+ "rsasync",
+ "rsauthnz",
+ "rsauthnz-conformance",
+ "rsauthnz-http",
+ "rscodec",
+ "rscrypto",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
