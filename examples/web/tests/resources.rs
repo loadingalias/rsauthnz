@@ -16,7 +16,9 @@
 #[path = "../../../tests/passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the runs use a part of the test authenticator of the core")]
 mod authenticator;
-#[path = "support/load.rs"]
+#[path = "support/host.rs"]
+mod host;
+#[path = "../../shared/load.rs"]
 mod load;
 #[expect(dead_code, reason = "the runs use a part of the support of the journeys")]
 mod support;
@@ -27,8 +29,9 @@ use std::sync::Arc;
 
 use authenticator::{Get, Passkey, Registration};
 use axum::body::Bytes;
+use host::{Host, ORIGIN};
 use http::StatusCode;
-use load::{Client, Host, ORIGIN, Sample, ending, percentile, records, times};
+use load::{Client, Sample, ending, percentile, records, times};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use support::{Browser, Site};
@@ -44,13 +47,23 @@ const FLOOD_RATE: u32 = 40_000;
 /// bounds of the clock after its start, 3 s, and each ask waits the `Retry-After` of 1 s.
 const EARLY_ASKS_MAX: u32 = 10;
 
+/// The headers of a `POST` of JSON from a page of the site `origin`.
+fn from(origin: &str) -> [(&'static str, &str); 3] {
+    let site = if origin == ORIGIN { "same-origin" } else { "cross-site" };
+    [
+        ("origin", origin),
+        ("sec-fetch-site", site),
+        ("content-type", "application/json"),
+    ]
+}
+
 /// Waits until the site gives sign-in options. Just after a start, the options answer `503` with `Retry-After: 1`,
 /// and the client asks again after it, as the browser module does.
 async fn admitted(client: &Client) {
     let mut asks = 0;
     loop {
         let status = client
-            .post("/sign-in/options", ORIGIN, Bytes::from_static(b"{}"))
+            .post("/sign-in/options", &from(ORIGIN), Bytes::from_static(b"{}"))
             .await
             .0;
         if status == StatusCode::OK {
@@ -73,11 +86,11 @@ fn passkey(seed: u8) -> Arc<Passkey> {
 /// Signs up the account `name` with `passkey`, and gives its user handle.
 async fn sign_up(client: &Client, name: &str, passkey: &Passkey) -> [u8; 32] {
     let body = format!(r#"{{"name":"{name}"}}"#);
-    let (status, options) = client.post("/sign-up/options", ORIGIN, body.into()).await;
+    let (status, options) = client.post("/sign-up/options", &from(ORIGIN), body.into()).await;
     assert_eq!(status, StatusCode::OK);
     let json = Registration::new(passkey, "localhost", ORIGIN, authenticator::challenge(&options)).json();
     assert_eq!(
-        client.post("/sign-up/finish", ORIGIN, json.into()).await.0,
+        client.post("/sign-up/finish", &from(ORIGIN), json.into()).await.0,
         StatusCode::OK
     );
     support::user_id(&options)
@@ -85,7 +98,9 @@ async fn sign_up(client: &Client, name: &str, passkey: &Passkey) -> [u8; 32] {
 
 /// The body of a sign-in of `passkey` of the account `handle`, for new options of the site.
 async fn assertion(client: &Client, passkey: &Passkey, handle: [u8; 32]) -> Bytes {
-    let (status, options) = client.post("/sign-in/options", ORIGIN, Bytes::from_static(b"{}")).await;
+    let (status, options) = client
+        .post("/sign-in/options", &from(ORIGIN), Bytes::from_static(b"{}"))
+        .await;
     assert_eq!(status, StatusCode::OK);
     Get::new(passkey, "localhost", ORIGIN, authenticator::challenge(&options), handle)
         .json()
@@ -95,7 +110,7 @@ async fn assertion(client: &Client, passkey: &Passkey, handle: [u8; 32]) -> Byte
 /// One complete sign-in of `passkey` of the account `handle`: the status of its finish.
 async fn sign_in(client: &Client, passkey: &Passkey, handle: [u8; 32]) -> StatusCode {
     let body = assertion(client, passkey, handle).await;
-    client.post("/sign-in/finish", ORIGIN, body).await.0
+    client.post("/sign-in/finish", &from(ORIGIN), body).await.0
 }
 
 /// The body of a sign-in with the credential of `passkey` and a signature of another key. The site verifies the
@@ -116,7 +131,7 @@ fn malformed(
     let (client, body) = (client.clone(), body.clone());
     load::load(2_000, Duration::from_secs(3), move |_| {
         let (client, body) = (client.clone(), body.clone());
-        async move { client.post(path, origin, body).await.0 }
+        async move { client.post(path, &from(origin), body).await.0 }
     })
 }
 
@@ -132,7 +147,7 @@ fn flood(address: SocketAddr, time: Duration, body: Bytes) -> std::thread::JoinH
             let client = Client::connect(address).await;
             load::load(FLOOD_RATE, time, |_| {
                 let (client, body) = (client.clone(), body.clone());
-                async move { client.post("/sign-in/finish", ORIGIN, body).await.0 }
+                async move { client.post("/sign-in/finish", &from(ORIGIN), body).await.0 }
             })
             .await
         })

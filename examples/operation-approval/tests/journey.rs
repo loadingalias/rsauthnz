@@ -7,72 +7,20 @@
 #[path = "../../../tests/passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the journey uses a part of the test authenticator of the core")]
 mod authenticator;
+mod support;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
-use authenticator::{Get, Passkey, Registration};
-use axum::Router;
-use axum::body::Body;
-use http::{Request, StatusCode};
-use operation_approval::agent::{Agent, Client};
+use authenticator::Passkey;
+use http::StatusCode;
 use operation_approval::{Bank, Clock, ORIGIN, Payment};
-use rsauthnz::account::Name;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
-use rscodec::base64::Profile::Url;
-use rscrypto::ChaCha20Rng;
-use tower::ServiceExt as _;
+use support::Owner;
 
-const RP_ID: &str = "localhost";
 const START: u64 = 1_800_000_000;
-
-/// A browser: the session cookie that the bank gave it.
-#[derive(Default)]
-struct Browser(Option<String>);
-
-impl Browser {
-    /// The status and the body of the answer of `router` to `method` `path` with `body` from a page of the bank.
-    async fn send(&mut self, router: &Router, method: &str, path: &str, body: &[u8]) -> (StatusCode, String) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("origin", ORIGIN)
-            .header("sec-fetch-site", "same-origin")
-            .header("content-type", "application/json");
-        if let Some(cookie) = &self.0 {
-            request = request.header("cookie", format!("__Host-session={cookie}"));
-        }
-        let request = request.body(Body::from(body.to_vec())).expect("a request");
-        let response = router.clone().oneshot(request).await.expect("an answer");
-        if let Some(set) = response.headers().get("set-cookie") {
-            let set = set.to_str().expect("a cookie");
-            self.0 = set
-                .strip_prefix("__Host-session=")
-                .and_then(|rest| rest.split_once(';'))
-                .map(|(value, _)| value.to_owned());
-        }
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("a body");
-        (status, String::from_utf8(body.to_vec()).expect("text"))
-    }
-
-    /// The body of an accepted `POST`.
-    async fn accepted(&mut self, router: &Router, path: &str, body: &[u8]) -> String {
-        let (status, text) = self.send(router, "POST", path, body).await;
-        assert_eq!(status, StatusCode::OK, "{path} gives {text}");
-        text
-    }
-}
-
-/// The string member `name` of the JSON text `json`, which holds no escape in it.
-fn member<'a>(json: &'a str, name: &str) -> &'a str {
-    let (_, rest) = json.split_once(&format!(r#""{name}":""#)).expect("the member");
-    rest.split_once('"').expect("the end of the member").0
-}
 
 /// Contract: through the bank of the example, the owner pairs the agent and allows its payments with approval. The
 /// agent asks for the approval of one payment, the owner approves it with a passkey, and the payment consumes the
@@ -100,52 +48,12 @@ async fn a_payment_that_its_owner_approves_runs_once_and_a_changed_payment_refus
     seconds.fetch_add(10, Ordering::SeqCst);
 
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let mut owner = Browser::default();
-    let options = owner
-        .accepted(&router, "/sign-up/options", br#"{"name":"alice"}"#)
+    let mut owner = Owner::sign_up(&bank, &router, "alice", passkey).await;
+    let agent_directory = directory.join("agent");
+    let clock_agent = Arc::clone(&clock);
+    let mut agent = owner
+        .pair(&router, address, &agent_directory, 2, clock_agent, START + 3_600)
         .await;
-    let created = Registration::new(&passkey, RP_ID, ORIGIN, authenticator::challenge(options.as_bytes())).json();
-    owner.accepted(&router, "/sign-up/finish", &created).await;
-    let auth = bank.routes().auth();
-    let (mut store, name) = (auth.store(), Name::new("alice").expect("a name"));
-    let handle = auth
-        .relying_party()
-        .find(&mut store, &name)
-        .await
-        .expect("a read")
-        .expect("the account")
-        .handle()
-        .to_bytes();
-    let options = owner.accepted(&router, "/sign-in/options", b"{}").await;
-    let signed = Get::new(
-        &passkey,
-        RP_ID,
-        ORIGIN,
-        authenticator::challenge(options.as_bytes()),
-        handle,
-    )
-    .json();
-    owner.accepted(&router, "/sign-in/finish", &signed).await;
-
-    let offer = owner.accepted(&router, "/agents/offer", b"{}").await;
-    let client = Client::connect(address).await.expect("a connection");
-    let random = ChaCha20Rng::from_seed([2; 32]);
-    let mut agent = Agent::pair(
-        &directory.join("agent"),
-        client,
-        member(&offer, "code"),
-        random,
-        Arc::clone(&clock),
-    )
-    .await
-    .expect("a pairing");
-    let (_, list) = owner.send(&router, "GET", "/agents", b"").await;
-    let grant = format!(
-        r#"{{"agent":"{}","deadline":{},"permissions":[{{"resource":"bank:account-1","action":"bank:payments.send","approval":true}}]}}"#,
-        member(&list, "agent"),
-        START + 3_600
-    );
-    owner.accepted(&router, "/grants", grant.as_bytes()).await;
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     seconds.fetch_add(60, Ordering::SeqCst);
 
@@ -153,20 +61,11 @@ async fn a_payment_that_its_owner_approves_runs_once_and_a_changed_payment_refus
     let asked = agent.ask(&payment).await.expect("an approval request");
     let instance = asked.instance.as_str();
     assert_eq!(asked.page, format!("{ORIGIN}/approve?instance={instance}"));
-    let review = owner
-        .accepted(
-            &router,
-            "/approvals/review",
-            format!(r#"{{"instance":"{instance}"}}"#).as_bytes(),
-        )
-        .await;
+    let review = owner.review(&router, instance).await;
     assert!(review.contains(r#""amount\":\"120.00\""#), "{review}");
-    let mut challenge = [0; 32];
-    Url.decode(member(&review, "challenge").as_bytes(), &mut challenge)
-        .expect("base64url");
-    let approval = Get::new(&passkey, RP_ID, ORIGIN, challenge.to_vec(), handle).json();
+    let approval = owner.approval(&review, &owner.passkey);
     let approve = format!("/approvals/approve?instance={instance}");
-    assert_eq!(owner.accepted(&router, &approve, &approval).await, "{}");
+    assert_eq!(owner.browser.accepted(&router, &approve, &approval).await, "{}");
     agent.wait(instance).await.expect("the approval");
 
     let more = Payment::new("1200.00", "EUR", "DE89370400440532013000").expect("a payment");

@@ -2,7 +2,8 @@
 
 A host of rsauthnz admits its work at declared limits ([Admit rsauthnz work](admission.md)). Six commands check the
 web example at [its limits](web-example.md#limits): floods, a store that does not answer, retained records, and
-shutdown. Run them again after a change of the host, of a passkey operation, or of the store.
+shutdown. Two more commands check the [approvals of the bank](#the-approvals-of-the-bank). Run them again after a
+change of the host, of a passkey operation, or of the store.
 
 ## Run the checks
 
@@ -55,6 +56,30 @@ test, with a clock that the test moves, so 5,400 seconds of the host clock take 
 
 The legitimate sign-in and the flood use ES256 passkeys of the test authenticator. No run uses a browser or a real
 authenticator.
+
+## The approvals of the bank
+
+An approval of an operation verifies a passkey assertion, as a sign-in does. Two runs check the bank of the
+[operation approval example](operation-approval-example.md) at the default limits of its `Auth`: one commit driver,
+64 waiting places, and 8 places of one passkey. Run each one alone, in a release build, on a quiet host:
+
+```sh
+cargo xtask test --release -p operation-approval --run-ignored only --no-capture -E 'test(a_flood_of_approval_verifications_stays_in_its_share_and_keeps_no_state)'
+cargo xtask test --release -p operation-approval --run-ignored only --no-capture -E 'test(an_approval_of_another_owner_keeps_its_latency_during_a_flood_of_verifications)'
+```
+
+| Check | Load | Bounds |
+| --- | --- | --- |
+| Flood of approval verifications | 40,000 approvals in each second for 3 seconds, by one signed-in owner, of a pending instance of its agent, with its credential and a wrong signature | Each response is `403` after the signature check, or `503` over the share of the passkey. The 99th percentile of a `503` is at most 50 ms. The store has no new record. The owner approves the instance with the passkey after the flood |
+| An approval of another owner during a flood | The flood above for 12 seconds. Another owner approves 10 pending instances of its agent in each second for 10 seconds | Each approval commits with `200`. The 99th percentile, from the planned start to the answer, is at most 50 ms |
+
+The bank serves on its own thread, on a runtime with a worker for each core, as its binary does. Its clock is the
+clock of the system, ahead by 70 seconds after the start, so that the agents sign after the replay floor of the
+store. The two owners sign up, pair their agents, and review each instance in the process of the run, before the load.
+The load is the open-loop load of the web runs. The approval routes read their bodies with the same bounded readers as
+the sign-in routes, and they commit on the same pool of `Auth`. The runs of the web example check those readers and
+that pool for malformed input, a store that does not answer, retained records, and the shutdown. A pending instance
+ends after at most 5 minutes, and the expiry pass removes it.
 
 ## Observed results
 

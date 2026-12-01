@@ -49,7 +49,10 @@ of the operation. The routes need the issuer key and the authorization policy of
    await approvalApprove(review);                  // A passkey with user verification. Then {}.
    ```
 
-   A session of another account than the owner gets `403`. A second approval refuses.
+   A session of another account than the owner gets `403`. A second approval refuses. An approval takes a place of
+   its passkey in the admission of `Auth`, as a sign-in does ([Admit rsauthnz work](admission.md#admit-the-commits-of-an-auth)):
+   when 8 approvals and sign-ins of one passkey wait or run (`share_max`), the next one gets `503`. A flood with one
+   passkey thus leaves places for the approvals of each other owner.
 3. The agent asks `POST /approvals/status` with `{"instance"}` until the answer is `{"status":"approved"}`. The
    identity of the instance is a capability for its status: 16 random bytes that only the agent and the owner know,
    and the status tells nothing else. An instance that ended answers `409` with `{"recovery":"restart"}`: the agent
@@ -261,7 +264,8 @@ and the test authenticator of the passkey tests. The request cases are two reque
 calculation of the challenge from the fields and the description, a description over its bound and an empty one,
 lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The approval cases
 are an assertion for another instance with an identical description, a second approval, an assertion with no user
-verification, a passkey of another account, an instance past its end, a revoked grant, a restore, and a retirement of
-the algorithm of the passkey with and without a time of compromise. The consumption cases are a proposal with no
-consumption, a changed description, a replay, another agent, an approval past its end, a restore, a crash before the
-commit, a revocation, and a change of the mark before the commit. No real browser or authenticator ran an approval.
+verification, a passkey of another account, an instance past its end, a revoked grant, a new policy version, an approval
+over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a time of
+compromise. The consumption cases are a proposal with no consumption, a changed description, a replay, another agent, an
+approval past its end, a restore, a crash before the commit, a revocation, and a change of the mark before the commit.
+No real browser or authenticator ran an approval.

@@ -10,8 +10,8 @@
 //!   commit takes one driver of a bounded pool ([`Builder::drivers`]). Each driver is an independent committer under
 //!   the rules of several application servers, so a pool adds no rule to the commit protocol. A request that finds no
 //!   free driver waits in a queue of [`Admission::waiting_max`] places, and at that limit it refuses with
-//!   [`Error::Overload`]. A sign-in also takes a place of its passkey, at most [`Admission::share_max`]. A store with
-//!   one writer has a pool of one.
+//!   [`Error::Overload`]. A sign-in and an approval also take a place of their passkey, at most
+//!   [`Admission::share_max`]. A store with one writer has a pool of one.
 //! - **Entropy.** `Auth` takes one root generator ([`Builder::random`], by default [`random::system`](crate::random::system)). It derives the
 //!   generator of each driver and of each request from it with [`ChaCha20Rng::child`], so one seed replays the whole
 //!   stack. In a copy of the process that a fork made, each draw refuses with [`Error::Fork`], so a child never repeats

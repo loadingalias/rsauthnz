@@ -388,6 +388,23 @@ fn a_revoked_grant_or_a_restore_refuses_a_pending_instance() {
     );
 }
 
+/// Contract: an approval checks the policy of its grant at the approval: after a new version of the policy, the pending
+/// instance of the grant cannot be approved.
+#[test]
+fn a_new_policy_version_refuses_the_approval_of_a_pending_instance() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    let signed = grantor.alice(instance.challenge().expect("a challenge"));
+
+    let earlier = grantor.policy.version.clone();
+    grantor.policy.version = grantor.world.site.node.policy(Some(&earlier), 2);
+    assert_eq!(
+        grantor.approve(&instance.id, &signed, 32).err(),
+        Some(approval::Error::Grant(Error::Policy))
+    );
+}
+
 /// Contract: an approval whose passkey has a retired algorithm refuses at its next check, and an approval from before
 /// the time of compromise of the retirement keeps its validity.
 #[test]

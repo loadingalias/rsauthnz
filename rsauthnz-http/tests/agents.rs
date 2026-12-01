@@ -59,6 +59,20 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     .expect("the memory binding does no I/O")
 }
 
+/// The request of `browser` of `method` `path` with `body` from a page of the site, with its session cookie.
+fn page(browser: &Browser, method: &str, path: &str, body: &[u8]) -> Request<Vec<u8>> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("origin", ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("content-type", "application/json");
+    if let Some(cookie) = &browser.0 {
+        request = request.header("cookie", format!("__Host-session={cookie}"));
+    }
+    request.body(body.to_vec()).expect("a request")
+}
+
 /// The identifier of the text form `namespace:value`.
 fn id<K: Kind>(text: &str) -> Id<K> {
     let (namespace, value) = text.split_once(':').expect("a text form");
@@ -229,16 +243,7 @@ impl Site {
 
     /// The response to `browser` of `method` `path` with `body` from a page of the site. The browser keeps the cookie.
     fn send(&self, browser: &mut Browser, method: &str, path: &str, body: &[u8]) -> (StatusCode, String) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("origin", ORIGIN)
-            .header("sec-fetch-site", "same-origin")
-            .header("content-type", "application/json");
-        if let Some(cookie) = &browser.0 {
-            request = request.header("cookie", format!("__Host-session={cookie}"));
-        }
-        let response = ready(self.routes.serve(request.body(body.to_vec()).expect("a request")));
+        let response = ready(self.routes.serve(page(browser, method, path, body)));
         if let Some(set) = response.headers().get("set-cookie") {
             let set = set.to_str().expect("a cookie");
             let value = set

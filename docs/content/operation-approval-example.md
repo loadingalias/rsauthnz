@@ -83,6 +83,10 @@ The check runs the same journey with the test authenticator of the core in place
 the agent over HTTP/2, and the steps of the page in process. It checks that a changed amount and a changed payee
 refuse, that the approved payment serves once, and that a second payment refuses.
 
+Two resource runs check the bank at the limits of its `Auth`: a flood of approvals with one passkey, and the approvals
+of another owner during that flood. [Check a host at its limits](host-limits.md#the-approvals-of-the-bank) gives their
+commands and bounds.
+
 ## Clean up
 
 Stop the bank with Ctrl-C. To pair a new agent, remove `.rsauthnz-payment-agent` in your home directory. To start

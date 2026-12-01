@@ -68,9 +68,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Approval`] for each refusal of
-    /// [`Approvals::approve`], and with [`approval::Error::Owner`] for a session of another account than the owner.
-    /// The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Overload`] also when the passkey of `assertion` holds
+    /// [`Admission::share_max`](super::Admission::share_max) places, as in [`Auth::sign_in`]. [`Error::Approval`] for
+    /// each refusal of [`Approvals::approve`], and with [`approval::Error::Owner`] for a session of another account
+    /// than the owner. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn approval_approve(
         &self,
         access: &Access,
@@ -79,7 +80,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ) -> Result<Approved, Error<<S as Store>::Error>> {
         let policy = self.authorization()?;
         let now = self.now();
-        let mut slot = self.take(None, now).await?;
+        // The verification takes a place of its passkey, so a flood of one passkey leaves places for each other one.
+        let mut slot = self.take(Some(assertion.id()), now).await?;
         let (store, driver, _) = slot.parts();
         let approvals = self.approvals();
         let approve = approvals.approve(store, &self.inner.rp, id, assertion, policy, now, driver);

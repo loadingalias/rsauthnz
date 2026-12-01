@@ -1,0 +1,314 @@
+//! The resource runs of the operation approval example at the limits of its `Auth`: a flood of approval verifications
+//! with one passkey, and the latency of the approvals of another owner during that flood. The runs of the web example
+//! (`docs/content/host-limits.md`) hold the other items: malformed input, a store that does not answer, retained
+//! records, and the shutdown.
+//!
+//! A run measures, so it does not run with the other tests. Run each one alone, in a release build, on a quiet host:
+//!
+//! ```sh
+//! cargo xtask test --release -p operation-approval --run-ignored only --no-capture -E 'test(<name>)'
+//! ```
+//!
+//! Each run first prints its risk, its budget, its bounds, and its stop condition. Then it prints its results.
+
+// `cfg(test)` marks the shared test authenticator as test code for Clippy.
+#[cfg(test)]
+#[path = "../../../tests/passkey/authenticator.rs"]
+#[expect(dead_code, reason = "the runs use a part of the test authenticator of the core")]
+mod authenticator;
+#[path = "../../shared/load.rs"]
+#[expect(dead_code, reason = "the runs use a part of the load generator of the examples")]
+mod load;
+mod support;
+
+use core::net::SocketAddr;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use authenticator::Passkey;
+use axum::body::Bytes;
+use http::StatusCode;
+use load::{Client, Sample, percentile, records, times};
+use operation_approval::{Bank, Clock, ORIGIN, Payment};
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::time::{Reading, ReadingSource};
+use support::Owner;
+
+/// The most time of the 99th percentile of a refusal over the share, and of an approval of another owner during a
+/// flood. Each run declares its bound before it starts.
+const P99_MAX: Duration = Duration::from_millis(50);
+
+/// The offered rate of a flood of approval verifications, in requests in each second. One thread verifies fewer.
+const FLOOD_RATE: u32 = 40_000;
+
+/// The bank on a loopback port, as its binary serves it: `axum::serve` of its router on a thread with a runtime of a
+/// worker for each core. Its clock is the clock of the system, ahead by the seconds of `offset`.
+struct Host {
+    bank: Bank,
+    address: SocketAddr,
+    offset: Arc<AtomicU64>,
+    clock: Clock,
+    directory: std::path::PathBuf,
+}
+
+impl Host {
+    /// Starts the bank. The server serves until the process of the run ends.
+    async fn start() -> Self {
+        let directory = std::env::temp_dir().join(format!("rsauthnz-approval-load-{}", std::process::id()));
+        std::fs::create_dir(&directory).expect("a run directory");
+        let offset = Arc::new(AtomicU64::new(0));
+        let ahead = Arc::clone(&offset);
+        let clock: Clock = Arc::new(move || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("a time after 1970");
+            let now = now + Duration::from_secs(ahead.load(Ordering::SeqCst));
+            Reading::new(now, Some(Duration::from_secs(1)), ReadingSource::Caller)
+        });
+        let bank = Bank::start(ORIGIN, &directory.join("bank"), Arc::clone(&clock))
+            .await
+            .expect("a bank");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        listener.set_nonblocking(true).expect("a listener that does not block");
+        let address = listener.local_addr().expect("an address");
+        let router = bank.router();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("a listener");
+                axum::serve(listener, router).await
+            })
+        });
+        Self {
+            bank,
+            address,
+            offset,
+            clock,
+            directory,
+        }
+    }
+
+    /// Moves the clock of the bank `seconds` ahead.
+    fn advance(&self, seconds: u64) {
+        self.offset.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    /// The time of the clock of the bank, in seconds.
+    fn seconds(&self) -> u64 {
+        (self.clock)().estimate().as_secs()
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.directory).expect("the removal of the run directory");
+    }
+}
+
+/// The session of an owner and the body of an approval of one instance: one request to the approval route.
+#[derive(Clone)]
+struct Approval {
+    cookie: Arc<str>,
+    path: Arc<str>,
+    body: Bytes,
+}
+
+impl Approval {
+    /// The approval of the instance `instance` with `body`, from the browser of `owner`.
+    fn new(owner: &Owner, instance: &str, body: Vec<u8>) -> Self {
+        let session = owner.browser.0.as_deref().expect("a session");
+        Self {
+            cookie: format!("__Host-session={session}").into(),
+            path: format!("/approvals/approve?instance={instance}").into(),
+            body: body.into(),
+        }
+    }
+
+    /// The status of the answer of the bank to the approval over `client`.
+    async fn send(self, client: Client) -> StatusCode {
+        let headers = [
+            ("origin", ORIGIN),
+            ("sec-fetch-site", "same-origin"),
+            ("content-type", "application/json"),
+            ("cookie", &*self.cookie),
+        ];
+        client.post(&self.path, &headers, self.body).await.0
+    }
+}
+
+/// The bank with two owners and their agents. Each pending instance asks to pay the same amount to the same payee.
+struct World {
+    host: Host,
+    /// The approval of the one instance of the attacker, with a signature of another key over its challenge: the bank
+    /// verifies the signature, and then refuses it.
+    forged: Approval,
+    /// The approval of the same instance with the passkey of the attacker.
+    attacker: Approval,
+    /// The approvals of the instances of the tenant, with the passkey of the tenant.
+    tenant: Vec<Approval>,
+}
+
+impl World {
+    /// The bank, the attacker with one pending instance, and the tenant with `instances` pending instances.
+    async fn start(instances: usize) -> Self {
+        let host = Host::start().await;
+        let router = host.bank.router();
+        // The first sign-in challenge comes after the replay floor of the start.
+        host.advance(10);
+        let passkey = |seed| Passkey::new(Algorithm::Es256, -7, seed);
+        let mut attacker = Owner::sign_up(&host.bank, &router, "attacker", passkey(1)).await;
+        let mut tenant = Owner::sign_up(&host.bank, &router, "tenant", passkey(2)).await;
+        let deadline = host.seconds() + 3_600;
+        let (address, clock) = (host.address, &host.clock);
+        let (attacker_directory, tenant_directory) = (host.directory.join("attacker"), host.directory.join("tenant"));
+        let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock), deadline);
+        let mut attacker_agent = attacker_agent.await;
+        let tenant_agent = tenant.pair(&router, address, &tenant_directory, 4, Arc::clone(clock), deadline);
+        let mut tenant_agent = tenant_agent.await;
+        // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+        host.advance(60);
+
+        let payment = Payment::new("120.00", "EUR", "DE89370400440532013000").expect("a payment");
+        let instance = attacker_agent
+            .ask(&payment)
+            .await
+            .expect("an approval request")
+            .instance;
+        let review = attacker.review(&router, &instance).await;
+        let mut forger = Passkey::new(Algorithm::Es256, -7, 200);
+        forger.id.clone_from(&attacker.passkey.id);
+        let forged = Approval::new(&attacker, &instance, attacker.approval(&review, &forger));
+        let real = Approval::new(&attacker, &instance, attacker.approval(&review, &attacker.passkey));
+        let mut approvals = Vec::with_capacity(instances);
+        for _ in 0..instances {
+            let instance = tenant_agent.ask(&payment).await.expect("an approval request").instance;
+            let review = tenant.review(&router, &instance).await;
+            approvals.push(Approval::new(
+                &tenant,
+                &instance,
+                tenant.approval(&review, &tenant.passkey),
+            ));
+        }
+        Self {
+            host,
+            forged,
+            attacker: real,
+            tenant: approvals,
+        }
+    }
+
+    /// The number of records in the store of the bank.
+    async fn records(&self) -> usize {
+        records(&self.host.bank.routes().auth().store()).await
+    }
+
+    /// A flood on its own thread and connection: `FLOOD_RATE` forged approvals in each second for `time`.
+    fn flood(&self, time: Duration) -> std::thread::JoinHandle<Vec<Sample>> {
+        let (address, forged) = (self.host.address, self.forged.clone());
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async move {
+                let client = Client::connect(address).await;
+                load::load(FLOOD_RATE, time, |_| forged.clone().send(client.clone())).await
+            })
+        })
+    }
+}
+
+/// Contract: a flood of approval verifications with one passkey holds at most its share of the queue. Each approval
+/// over the share gets `503` within the declared time. The flood leaves no record, and its owner approves the instance
+/// with the passkey after it.
+#[tokio::test]
+#[ignore = "a resource run: run it alone, in a release build, on a quiet host"]
+async fn a_flood_of_approval_verifications_stays_in_its_share_and_keeps_no_state() {
+    println!("risk: a flood of approval verifications with one passkey fills the queue, or leaves state");
+    println!("budget: {FLOOD_RATE} approvals with a wrong signature in each second, for 3 seconds");
+    println!("bounds: each response is 403 or 503; the 99th percentile of a 503 is at most {P99_MAX:?}; no new record");
+    println!("stop: one result");
+    let world = World::start(0).await;
+    let before = world.records().await;
+
+    let samples = world.flood(Duration::from_secs(3)).join().expect("the flood");
+    let (verified, over) = (
+        times(&samples, |status| status == StatusCode::FORBIDDEN),
+        times(&samples, |status| status == StatusCode::SERVICE_UNAVAILABLE),
+    );
+    assert_eq!(
+        verified.len() + over.len(),
+        samples.len(),
+        "a response that is not 403 or 503"
+    );
+    println!(
+        "result: {} approvals verified and refused (403), p50 {:?}, p99 {:?}",
+        verified.len(),
+        percentile(&verified, 50),
+        percentile(&verified, 99)
+    );
+    println!(
+        "result: {} approvals over the share (503), p50 {:?}, p99 {:?}",
+        over.len(),
+        percentile(&over, 50),
+        percentile(&over, 99)
+    );
+    assert!(
+        !verified.is_empty() && !over.is_empty(),
+        "the flood did not reach the share"
+    );
+    assert!(percentile(&over, 99) <= P99_MAX);
+    assert_eq!(world.records().await, before, "the flood left a record");
+    println!("result: {before} records before and after the flood");
+    // Each place of the passkey is free again, and the instance is still pending.
+    let client = Client::connect(world.host.address).await;
+    assert_eq!(world.attacker.clone().send(client).await, StatusCode::OK);
+}
+
+/// Contract: during a flood of approval verifications with one passkey, each approval of another owner commits, within
+/// the declared time.
+#[tokio::test]
+#[ignore = "a resource run: run it alone, in a release build, on a quiet host"]
+async fn an_approval_of_another_owner_keeps_its_latency_during_a_flood_of_verifications() {
+    println!("risk: a flood of approval verifications with one passkey delays the approval of another owner");
+    println!(
+        "budget: the flood of {FLOOD_RATE} approvals in each second for 12 seconds; 10 approvals of another owner in each second for 10 seconds"
+    );
+    println!(
+        "bounds: each approval of the other owner gets 200; its 99th percentile, from the planned start to the answer, is at most {P99_MAX:?}"
+    );
+    println!("stop: one result");
+    let world = World::start(100).await;
+    let client = Client::connect(world.host.address).await;
+
+    let flood = world.flood(Duration::from_secs(12));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let tenant = Arc::new(world.tenant);
+    let samples = load::load(10, Duration::from_secs(10), |number| {
+        let at = usize::try_from(number).expect("a small number");
+        tenant[at].clone().send(client.clone())
+    })
+    .await;
+    let flood = flood.join().expect("the flood");
+
+    let over = times(&flood, |status| status == StatusCode::SERVICE_UNAVAILABLE).len();
+    println!(
+        "result: the flood: {} approvals, {over} of them over the share (503)",
+        flood.len()
+    );
+    assert!(over > 0, "the flood did not reach the share");
+    let approved = times(&samples, |status| status == StatusCode::OK);
+    let (p50, p99) = (percentile(&approved, 50), percentile(&approved, 99));
+    println!(
+        "result: {} of {} approvals of the other owner committed, p50 {p50:?}, p99 {p99:?}, most {:?}",
+        approved.len(),
+        samples.len(),
+        percentile(&approved, 100)
+    );
+    assert_eq!((approved.len(), samples.len()), (100, 100));
+    assert!(p99 <= P99_MAX, "p99 {p99:?}");
+}

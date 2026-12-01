@@ -1,6 +1,8 @@
 //! Operation approval through the route set: an agent asks for the approval of one operation, its owner reviews it and
 //! approves it with a passkey, and the operation of the application consumes it in its own commit.
 
+use core::pin::Pin;
+
 use rsauthnz::approval::{self, InstanceId};
 use rsauthnz::cbor::Value;
 use rsauthnz::store::driver::Plan;
@@ -10,6 +12,17 @@ use super::*;
 
 /// The canonical description of the operation that the agent asks for.
 const PUBLISH: &str = "publish doc-1 version 7 to production";
+
+/// The permission of an approval of the read of `doc-1`.
+const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
+
+/// The output of `future` if it completes at this poll.
+fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
+    match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
 
 /// Contract: through the routes, an agent asks for the approval of one operation, its owner reviews it and approves it
 /// with a passkey, the agent reads the status `approved`, and the operation of the application consumes the approval in
@@ -21,8 +34,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
     let key = AgentKey::new(9);
-    let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
-    let (agent, credential) = site.granted(&mut alice, &key, permissions);
+    let (agent, credential) = site.granted(&mut alice, &key, PERMISSIONS);
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
 
@@ -118,4 +130,62 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         br#"{"instance":"AAAAAAAAAAAAAAAAAAAAAA"}"#,
     );
     assert_eq!(unknown.0, StatusCode::CONFLICT);
+}
+
+/// Contract: an approval takes a place of its passkey, as a sign-in does. While the one driver is busy, 8 approvals with
+/// one passkey wait, the next one gets `503` at once, and an approval with another passkey waits for its turn. Each
+/// waiting approval completes when the driver is free.
+#[test]
+fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits() {
+    let site = Site::new("approval-share");
+    let owners = [(1, "alice"), (2, "bob")].map(|(seed, name)| {
+        let passkey = Passkey::new(Algorithm::Ed25519, -8, seed);
+        let (mut browser, handle) = site.signed_in(name, &passkey);
+        let key = AgentKey::new(seed);
+        let (_, credential) = site.granted(&mut browser, &key, PERMISSIONS);
+        (passkey, browser, handle, key, credential)
+    });
+    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+    site.advance(60);
+    // The browser, the path, and the body of the approval of the instance of the agent of each owner.
+    let [alice, bob] = owners.map(|(passkey, mut browser, handle, key, credential)| {
+        let body = format!(r#"{{"resource":"test:doc-1","action":"test:doc.read","description":"{PUBLISH}"}}"#);
+        let request = Request::post("https://app.example/approvals")
+            .header("content-type", "application/json")
+            .body(body.into_bytes())
+            .expect("a request");
+        let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 1)));
+        let asked = String::from_utf8(asked.into_body()).expect("text");
+        let instance = member(&asked, "instance").to_owned();
+        let review = format!(r#"{{"instance":"{instance}"}}"#);
+        let reviewed = site.post(&mut browser, "/approvals/review", review.as_bytes());
+        let mut challenge = [0; 32];
+        Url.decode(member(&reviewed, "challenge").as_bytes(), &mut challenge)
+            .expect("base64url");
+        let body = Get::new(&passkey, RP_ID, ORIGIN, challenge.to_vec(), handle).json();
+        (browser, format!("/approvals/approve?instance={instance}"), body)
+    });
+    let approve = |(browser, path, body): &(Browser, String, Vec<u8>)| {
+        Box::pin(site.routes.serve(page(browser, "POST", path, body)))
+    };
+
+    let held = ready(site.routes.auth().slot()).expect("the one driver");
+    let mut waiting: Vec<_> = (0..8).map(|_| approve(&alice)).collect();
+    for request in &mut waiting {
+        assert!(poll(request).is_none(), "an approval within the share waits");
+    }
+    let ninth = poll(&mut approve(&alice)).map(|response| response.status());
+    assert_eq!(ninth, Some(StatusCode::SERVICE_UNAVAILABLE));
+    let mut other = approve(&bob);
+    assert!(poll(&mut other).is_none(), "an approval with another passkey waits");
+
+    drop(held);
+    // The first approval commits. Each later one finds no pending instance, because that approval consumed it.
+    let statuses: Vec<_> = waiting.into_iter().map(|request| ready(request).status()).collect();
+    assert_eq!(statuses[0], StatusCode::OK);
+    assert!(
+        statuses[1..].iter().all(|status| *status == StatusCode::CONFLICT),
+        "{statuses:?}"
+    );
+    assert_eq!(ready(other).status(), StatusCode::OK);
 }

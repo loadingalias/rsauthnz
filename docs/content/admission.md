@@ -38,16 +38,16 @@ in one queue: one bounded queue, a share for each credential, a commit budget, a
 
 ## Admit the commits of an `Auth`
 
-An `Auth` runs each commit, and each passkey sign-in with its verification, on one driver of a bounded pool. A read
+An `Auth` runs each commit, and each passkey sign-in and approval with its verification, on one driver of a bounded pool. A read
 takes no driver. `Builder::admission(Admission { waiting_max, share_max, budget })` sets its limits:
 
 | Field | Default | Over the limit |
 | --- | --- | --- |
 | `waiting_max` | 64 requests wait for a free driver | `auth::Error::Overload` at once |
-| `share_max` | 8 sign-ins of one passkey, waiting or running | `auth::Error::Overload` at once |
+| `share_max` | 8 sign-ins and approvals of one passkey, waiting or running | `auth::Error::Overload` at once |
 | `budget` | None. `Budget { interval, burst }`: at most `burst` commits at one time, and one more in each `interval` | `auth::Error::Overload` before the store does work for the commit |
 
-`Builder::drivers(n)` sets the size of the pool: the most commits and the most sign-in verifications at one time. The
+`Builder::drivers(n)` sets the size of the pool: the most commits and the most passkey verifications at one time. The
 default is one, for a store with one writer. The route set answers an overload with `503`, `Retry-After: 1`, and
 `{"recovery":"restart"}`. The host still bounds connections, header time, and body size.
 
