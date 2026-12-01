@@ -730,6 +730,14 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// The scope of the request, for the consumption of the approval of its operation before the proposal
+    /// ([`Approvals::consume`](crate::approval::Approvals::consume)), when its permission has the approval mark.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    pub const fn scope_mut(&mut self) -> &mut Granted {
+        &mut self.scope
+    }
+
     /// The scope of the request, and the proposal of [`Granted::propose`] with the replay insert of the signature. The
     /// commit reads the replay floor at the version that the check read and the absence of the replay record, writes
     /// the record, and ends at `expires` plus the skew. Thus a repetition conflicts, a full store refuses with

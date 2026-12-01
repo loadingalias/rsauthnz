@@ -2,8 +2,8 @@
 
 A permission of a grant can require approval ([the approval mark](grants.md)). Then the agent asks its owner to
 approve one exact operation, and the owner approves it with a passkey. Module `rsauthnz::approval` gives the
-operations. This release gives the request, its pending instance, the approval with a passkey, and the check of the
-approval. The consumption of the approval with the operation is not in this release.
+operations: the request, its pending instance, the approval with a passkey, and the consumption of the approval in
+the commit of the operation.
 
 ## The model
 
@@ -18,6 +18,8 @@ approval. The consumption of the approval with the operation is not in this rele
 4. The owner approves with a passkey assertion with user verification over the challenge. One commit consumes the
    pending instance and records a one-use **approval** of its digest, with the algorithm of the passkey and the time of
    the approval. The receipt (`Approved`) binds the instance identity, the nonce, and the digest.
+5. The operation **consumes** the approval in its own commit. The check compares the digest of the operation that
+   executes with the approved digest. So the approval and the operation commit together or not at all.
 
 The complete request names the grant (the authority, the agent, its owner, and the revision of the grant), the
 audience of the credential of the agent, the action on the resource, the end of the instance, and the description.
@@ -87,13 +89,42 @@ owner, the credential record, and the retired set. A change of each before the c
 identity is a digest of the instance identity, so two approvals of one instance commit at most once, and the server
 looks up a lost reply by it. The audit names the owner and the request `[id, nonce, digest]`.
 
-## Check an approval
+## Run the approved operation
 
-Before the operation runs, read its approval: `approvals.approved(store, &id, now).await?`. It gives the `Approved`
-receipt: `approved.instance` with the complete request, `approved.digest`, `approved.algorithm`, and
-`approved.approved`, the time of the approval. The check reads the retired set of the authority in the same store
-call. An approval whose passkey has a retired algorithm refuses with `Error::Retired`, unless the retirement names a
-time of compromise after the approval ([Retire a broken algorithm](algorithm-retirement.md)).
+A scope of a permission with the approval mark proposes no operation alone: `scope.propose` refuses with
+`transition::Error::Approval`. Consume the approval first, then propose:
+
+1. Check the request of the agent again for the operation: `let mut scope = authz::check_agent(...)`.
+2. Write the canonical description of the operation that executes, with the same bytes as the request.
+3. Consume the approval into the scope, then propose the operation and add its changes:
+
+   ```rust
+   approvals.consume(store, &mut scope, &id, description, now).await?;
+   let mut proposal = scope.propose(operation, request, now)?;
+   // Add the changes of the operation, then commit the proposal with `Plan::default()`.
+   ```
+
+   For a signed request that commits ([HTTP message signatures](http-signatures.md)), consume into
+   `pending.scope_mut()` before `pending.propose`.
+
+`consume` reads the approval and the retired set in one store call. The approval must be of the agent, the owner, the
+revision of the grant, the audience, and the action on the resource of the scope. The SHA-256 digest of its request
+with the executed description must be the approved digest. The proposal then reads the approval at its version, ends
+it, and ends at the end of the approval. So:
+
+- The approval and the operation commit together or not at all. A crash before the commit leaves the approval and no
+  operation, and the next attempt consumes it.
+- A second consumption, also at the same time, refuses or conflicts.
+- A revocation of the grant, or a change of the grant that removes the mark, between the check and the commit makes
+  the commit conflict: the proposal reads the grant at its version.
+
+To read an approval without a consumption, such as for a page of the owner, call `approvals.approved(store, &id,
+now).await?`. It gives the `Approved` receipt: `approved.instance` with the complete request, `approved.digest`,
+`approved.algorithm`, and `approved.approved`, the time of the approval.
+
+Each check of an approval reads the retired set of the authority in the same store call. An approval whose passkey has
+a retired algorithm refuses with `Error::Retired`, unless the retirement names a time of compromise after the approval
+([Retire a broken algorithm](algorithm-retirement.md)).
 
 ## Calculate a challenge again
 
@@ -121,6 +152,9 @@ challenge is the SHA-256 digest of the canonical CBOR array `["rsauthnz.approval
 | `instance.challenge()`, `approval::challenge(&id, &nonce, &form)` | The 32 bytes of the WebAuthn challenge |
 | `approvals.approve(store, &rp, &id, &assertion, &policy, now, &mut driver)` | `(Proposal, Plan, Approved)`: the approval and the proposal that consumes the instance |
 | `approvals.approved(store, &id, now)` | The `Approved` receipt of the instance, after the check of the retired set. One read of two keys |
+| `approvals.consume(store, &mut scope, &id, description, now)` | Puts the consumption of the approval into the scope after its checks. One read of two keys and one digest |
+| `scope.propose(operation, request, now)` | The proposal of the operation, with the end of the consumed approval |
+| `pending.scope_mut()` | The scope of a signed request that commits, for its consumption |
 | `instance.id`, `instance.nonce`, `instance.request` | The identity, the nonce, and the complete `Request` |
 | `InstanceId::parse(text)`, `id.text()` | The identity and its base64url text of 22 characters |
 | `request.form()`, `Request::parse(form)` | The canonical form of a request, and its fields |
@@ -142,6 +176,8 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
 | `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical description, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
 | `Error::Owner` | The passkey is of another account than the owner of the instance | Refuse |
+| `Error::Operation` | The operation is not the approved one: another agent, owner, audience, action, resource, or description | Refuse |
+| `transition::Error::Approval` | `scope.propose` of a permission with the approval mark, with no consumption | Consume the approval first |
 | `Error::Grant` | The grant of the request is not current: `grant::Error::NoGrant` after a revocation, `Revision` after a change, `Expired` after its deadline, `Permission` without the approval mark, `Policy` for another policy version, or `Authority` when the owner does not hold the permission now | Follow its recovery |
 | `Error::Retired` | The authority retired the algorithm of the passkey of the approval after its time of compromise | The agent asks again, and the owner approves with another passkey |
 | `Error::Record` | A record has no valid form | Restore the store from a snapshot |
@@ -167,4 +203,6 @@ calculation of the challenge from the fields and the description, a description 
 lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The approval cases
 are an assertion for another instance with an identical description, a second approval, an assertion with no user
 verification, a passkey of another account, an instance past its end, a revoked grant, a restore, and a retirement of
-the algorithm of the passkey with and without a time of compromise. No real browser or authenticator ran an approval.
+the algorithm of the passkey with and without a time of compromise. The consumption cases are a proposal with no
+consumption, a changed description, a replay, another agent, an approval past its end, a restore, a crash before the
+commit, a revocation, and a change of the mark before the commit. No real browser or authenticator ran an approval.

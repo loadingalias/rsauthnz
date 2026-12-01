@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use super::Policy;
 use crate::agent::Identity;
+use crate::approval::Consumption;
 use crate::bridge;
 use crate::cbor::Value;
 use crate::cose::PublicKey;
@@ -119,6 +120,7 @@ pub async fn check_agent<S: Store>(
         retired: (retired_key.clone(), retired.dependency(retired_key)),
         algorithms: (evidence.algorithm(), artifact.algorithm),
         authentication,
+        consumption: None,
         limits: grants.limits,
     })
 }
@@ -151,6 +153,9 @@ pub struct Granted {
     algorithms: (Option<Algorithm>, Algorithm),
     /// The authentication of the proof that the retired set leaves.
     authentication: Option<Authentication>,
+    /// The consumption of the approval of the operation, for a permission with the approval mark
+    /// ([`Approvals::consume`](crate::approval::Approvals::consume)).
+    pub(crate) consumption: Option<Consumption>,
     limits: Limits,
 }
 
@@ -214,10 +219,16 @@ impl Granted {
     /// revocation, a change, or a relevant policy change before the commit refuses it, and it refuses at or after the
     /// deadline. Add the changes of the operation to the proposal. Its request is `[resource, request]`.
     ///
+    /// A permission with the approval mark needs the consumption of a one-use approval of the owner in the scope
+    /// ([`Approvals::consume`](crate::approval::Approvals::consume)). The proposal then reads the approval at its
+    /// version and ends it, so the approval and the operation commit together or not at all, and it ends at the end of
+    /// the approval.
+    ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
+    /// [`transition::Error::Approval`] for a permission with the approval mark and no consumption in the scope.
     /// [`transition::Error::Request`] if the request has no CBOR encoding within the limits of the grants.
     pub fn propose(
         &self,
@@ -225,7 +236,15 @@ impl Granted {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, transition::Error> {
-        self.proposal(operation, self.action.clone(), request, now)
+        let consumption = match (self.approval, &self.consumption) {
+            (Approval::Required, None) => return Err(transition::Error::Approval),
+            (_, consumption) => consumption,
+        };
+        let mut proposal = self.proposal(operation, self.action.clone(), request, now)?;
+        if let Some(consumption) = consumption {
+            consumption.apply(&mut proposal)?;
+        }
+        Ok(proposal)
     }
 
     /// The proposal of [`Self::propose`] whose audit names `action`, such as the approval request of the operation.

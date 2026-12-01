@@ -223,6 +223,7 @@ The caller can submit the signed request for verification again while its window
 | `checked.accept(store).await` | The `Evidence` of the agent, after the replay insert |
 | `checked.check_agent(&grants, store, &action, &resource, &policy, now).await` | The `httpsig::Pending` scope of a request that commits |
 | `pending.propose(operation, request, now)` | The `Granted` scope, and the proposal with the replay insert |
+| `pending.scope_mut()` | The scope, for the consumption of the approval of an operation with the approval mark before `pending.propose` ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
 
 The cost class of a draft is `Parse`, and of `finish` and a verification is `Verify`
 ([Admit rsauthnz work](admission.md)). A draft makes one SHA-256 digest of the body. A verification makes one SHA-256

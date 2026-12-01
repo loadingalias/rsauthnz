@@ -845,6 +845,9 @@ pub enum Error {
     /// Recovery closed the operation identity after a lost reply: the operation did not commit, and it can never
     /// commit. Start the request again with a fresh identity.
     Closed,
+    /// The permission of the scope needs a one-use approval of its owner, and the scope holds no consumption of one.
+    /// Consume the approval of the operation first ([`Approvals::consume`](crate::approval::Approvals::consume)).
+    Approval,
 }
 
 /// The recovery of a refusal: the action of its caller. Each error that a request can reach implements it, so a
@@ -871,7 +874,8 @@ impl Recover for Error {
             | Self::LastAnchor
             | Self::Prepared
             | Self::Expired
-            | Self::Agent => Recovery::Refuse,
+            | Self::Agent
+            | Self::Approval => Recovery::Refuse,
         }
     }
 }
@@ -895,6 +899,7 @@ impl fmt::Display for Error {
             Self::Full => f.write_str("the replay record of the signature does not fit the capacity of the store"),
             Self::Agent => f.write_str("the actor is an agent, which acts only under the scope of its grant"),
             Self::Closed => f.write_str("recovery closed the operation, which did not commit and never commits"),
+            Self::Approval => f.write_str("the permission needs a one-use approval, and the scope consumes none"),
         }
     }
 }

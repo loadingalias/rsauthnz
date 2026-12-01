@@ -7,6 +7,7 @@ use rsauthnz::approval::{
 use rsauthnz::crypto::Primitive;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::retire::Retirement;
+use rsauthnz_conformance::suite::Fault;
 
 use super::super::authenticator::{BACKUP_ELIGIBLE, BACKUP_STATE, Get, Passkey, USER_PRESENT};
 use super::super::session::BOB;
@@ -351,4 +352,169 @@ fn an_approval_of_a_retired_algorithm_refuses_unless_it_is_from_before_the_compr
         };
         assert_eq!(grantor.approval(&instance.id, 41), expected, "{compromise:?}");
     }
+}
+
+impl Grantor {
+    /// Consumes the approval of the instance `id` with the operation of `scope`, whose description is `description`,
+    /// at `seconds`.
+    fn consume(
+        &mut self,
+        scope: &mut Granted,
+        id: &InstanceId,
+        description: &[u8],
+        seconds: u64,
+    ) -> Result<(), approval::Error> {
+        let approvals = Approvals::new(self.grants.clone());
+        let consume = approvals.consume(&mut self.world.site.node.memory, scope, id, description, at(seconds));
+        ready(consume).map_err(|failure| match failure {
+            approval::Failure::Refused(error) => error,
+            approval::Failure::Store(error) => panic!("the read failed: {error}"),
+        })
+    }
+
+    /// The deploy of [`DEPLOY`] by `scope` under the operation identity `operation` at `seconds`, with its approval.
+    fn deploy(&mut self, scope: &Granted, operation: &str, seconds: u64) -> Outcome {
+        let operation = OperationId::new(operation.as_bytes()).expect("an operation identity");
+        let proposal = scope
+            .propose(operation, Value::Bytes(DEPLOY), at(seconds))
+            .expect("a proposal");
+        self.world.commit((proposal, Plan::default()))
+    }
+
+    /// Whether the operation `operation` committed: the store holds its audit record.
+    fn deployed(&mut self, operation: &str) -> bool {
+        let key = Kind::Audit.key(operation.as_bytes()).expect("a key");
+        self.world.site.node.read(&key).is_some()
+    }
+}
+
+/// Contract: a scope of a permission with the approval mark proposes no operation without the consumption of an
+/// approval. The operation consumes the approval of its exact description in its own commit, once: a changed
+/// description and a replay refuse.
+#[test]
+fn an_operation_consumes_its_approval_in_its_own_commit_once() {
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    grantor.approved_by_alice(&instance, 32);
+
+    let operation = OperationId::new(b"deploy-1").expect("an operation identity");
+    assert_eq!(
+        scope.propose(operation, Value::Null, at(33)).err(),
+        Some(transition::Error::Approval)
+    );
+    let changed = br#"{"deploy":"repo-x","ref":"v2.1.1","to":"production"}"#;
+    assert_eq!(
+        grantor.consume(&mut scope, &instance.id, changed, 33),
+        Err(approval::Error::Operation)
+    );
+    grantor
+        .consume(&mut scope, &instance.id, DEPLOY, 33)
+        .expect("a consumption");
+    assert!(matches!(grantor.deploy(&scope, "deploy-1", 33), Outcome::Accepted(_)));
+    assert!(grantor.deployed("deploy-1"));
+    assert_eq!(
+        grantor.approval(&instance.id, 34).err(),
+        Some(approval::Error::Approval)
+    );
+
+    let mut replay = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
+    assert_eq!(
+        grantor.consume(&mut replay, &instance.id, DEPLOY, 34),
+        Err(approval::Error::Approval)
+    );
+}
+
+/// Contract: the approval and the operation commit together or not at all. A crash before the commit leaves the
+/// approval and no operation, and the next attempt consumes it with the operation.
+#[test]
+fn the_approval_and_the_operation_commit_together_or_not_at_all() {
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    let approved = grantor.approved_by_alice(&instance, 32);
+
+    grantor
+        .consume(&mut scope, &instance.id, DEPLOY, 33)
+        .expect("a consumption");
+    grantor
+        .world
+        .site
+        .node
+        .memory
+        .inject_application(Fault::CrashBeforeCommit);
+    assert!(matches!(grantor.deploy(&scope, "deploy-1", 33), Outcome::Unknown(_)));
+    grantor.world.site.node.start();
+    assert!(!grantor.deployed("deploy-1"));
+    assert_eq!(grantor.approval(&instance.id, 34), Ok(approved));
+
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
+    grantor
+        .consume(&mut scope, &instance.id, DEPLOY, 34)
+        .expect("a consumption");
+    assert!(matches!(grantor.deploy(&scope, "deploy-2", 34), Outcome::Accepted(_)));
+    assert!(grantor.deployed("deploy-2"));
+    assert_eq!(
+        grantor.approval(&instance.id, 35).err(),
+        Some(approval::Error::Approval)
+    );
+}
+
+/// Contract: the approval of one agent does not serve another agent, an approval past its end refuses, and so does an
+/// approval from before a restore.
+#[test]
+fn another_agent_an_ended_approval_or_a_restore_refuses_the_consumption() {
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    grantor.approved_by_alice(&instance, 32);
+    assert_eq!(
+        grantor.consume(&mut scope, &instance.id, DEPLOY, 31 + 60),
+        Err(approval::Error::Expired)
+    );
+
+    let first = core::mem::replace(&mut grantor.agent, grantor.world.enrolled_at(4, 40));
+    grantor.holder = 4;
+    let (_, fresh) = grantor.world.session();
+    grantor.issue(&fresh, &[deploy()], time(3600), 45);
+    let mut other = grantor.check(API, "repo-x", "repo.deploy", 46).expect("a use");
+    assert_eq!(
+        grantor.consume(&mut other, &instance.id, DEPLOY, 46),
+        Err(approval::Error::Operation)
+    );
+    assert_ne!(other.agent(), &first.started.agent);
+
+    let restored = grantor.committed(&other, 47);
+    grantor.approved_by_alice(&restored, 48);
+    let node = &mut grantor.world.site.node;
+    let snapshot = node.memory.snapshot();
+    node.memory.restore(&snapshot);
+    node.driver.restore(at(49)).expect("a restore");
+    node.run();
+    assert_eq!(
+        grantor.consume(&mut other, &restored.id, DEPLOY, 50),
+        Err(approval::Error::Approval)
+    );
+}
+
+/// Contract: a revocation of the grant, or a change of the grant that removes the approval mark, between the
+/// consumption and the commit makes the commit conflict, and the approval stays.
+#[test]
+fn a_revocation_or_a_change_of_the_mark_before_the_commit_conflicts() {
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    grantor.approved_by_alice(&instance, 32);
+    grantor
+        .consume(&mut scope, &instance.id, DEPLOY, 33)
+        .expect("a consumption");
+
+    let (access, fresh) = grantor.world.session();
+    grantor.issue(&fresh, &[permission("repo-x", "repo.deploy")], time(3600), 34);
+    assert!(matches!(grantor.deploy(&scope, "deploy-1", 35), Outcome::Conflict));
+    let revocation = grantor.revocation(&access, 36).expect("a revocation");
+    assert!(matches!(grantor.world.commit(revocation), Outcome::Accepted(_)));
+    assert!(matches!(grantor.deploy(&scope, "deploy-2", 37), Outcome::Conflict));
+    assert!(!grantor.deployed("deploy-1") && !grantor.deployed("deploy-2"));
+    grantor.approval(&instance.id, 38).unwrap();
 }

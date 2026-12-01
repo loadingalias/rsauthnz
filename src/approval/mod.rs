@@ -25,6 +25,10 @@
 //! 5. Each later check of the approval ([`Approvals::approved`]) reads the retired set of the authority: an approval
 //!    whose passkey has a retired algorithm refuses, unless it is from before the time of compromise of the
 //!    retirement.
+//! 6. The operation consumes the approval in its own commit ([`Approvals::consume`]): the check compares the digest
+//!    of the operation that executes with the approved digest, and the scope then proposes the operation with the end
+//!    of the approval ([`Granted::propose`]). So the approval and the operation commit together or not at all, and a
+//!    scope of a permission with the mark proposes nothing without one.
 //!
 //! WebAuthn does not show the operation to the human: the page of the application does. The guarantee is that the
 //! signed digest is the digest of the operation that executes, not that the human read it.
@@ -347,6 +351,28 @@ impl Approved {
     }
 }
 
+/// The consumption of an approval by the operation that it approved ([`Approvals::consume`]): the scope holds it, and
+/// its proposal reads the approval at its version and ends it ([`Granted::propose`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Consumption {
+    key: Key,
+    version: AuthorityVersion,
+    retired: Dependency,
+    expires: Duration,
+}
+
+impl Consumption {
+    /// Adds to `proposal` the read of the approval at its version and of the retired set, the end of the approval, and
+    /// the end of the proposal at the end of the approval.
+    pub(crate) fn apply(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
+        proposal.read(Dependency::Version(self.key.clone(), self.version.clone()))?;
+        proposal.read(self.retired.clone())?;
+        proposal.change(Change::End(self.key.clone()))?;
+        proposal.until(self.expires);
+        Ok(())
+    }
+}
+
 /// The WebAuthn challenge of the instance `id` with the nonce `nonce` for the canonical request `request`
 /// ([`Request::form`]): the SHA-256 digest of the canonical CBOR form `["rsauthnz.approval.challenge.1", id, nonce,
 /// request]`. An auditor with the description and the fields of the instance calculates it again.
@@ -612,14 +638,27 @@ impl Approvals {
         id: &InstanceId,
         now: Reading,
     ) -> Result<Approved, Failure<S::Error>> {
+        Ok(self.read(store, id, now).await?.0)
+    }
+
+    /// The checks of [`Self::approved`], with the approval record and the read of the retired set.
+    async fn read<S: Store>(
+        &self,
+        store: &mut S,
+        id: &InstanceId,
+        now: Reading,
+    ) -> Result<(Approved, Record, Dependency), Failure<S::Error>> {
         let latest = now.latest().map_err(Error::Time)?;
         let retired_key = retire::key(&self.grants.authority);
         let [record, retired] = store
             .read_keys([&self.key(id), &retired_key])
             .await
             .map_err(Failure::Store)?;
-        let record: Record = record.ok_or(Error::Approval)?;
-        let approved = Approved::parse(&record.data).ok_or(Error::Approval)?;
+        let record = record.ok_or(Error::Approval)?;
+        let approved = Approved::parse(&record.data).ok_or_else(|| match Instance::parse(&record.data) {
+            Some(_) => Error::Approval,
+            None => Error::Record,
+        })?;
         let request = &approved.instance.request;
         (approved.instance.id == *id && request.authority == self.grants.authority).ok_or(Error::Record)?;
         (latest < request.expires).ok_or(Error::Expired)?;
@@ -627,7 +666,58 @@ impl Approvals {
         retired
             .check(approved.algorithm, Some(approved.approved))
             .map_err(Error::Retired)?;
-        Ok(approved)
+        Ok((approved, record, retired.dependency(retired_key)))
+    }
+
+    /// Consumes the approval of the instance `id` with the operation of `scope`, whose canonical description is
+    /// `description`: the bytes of the operation that executes. The check reads the approval and the retired set in
+    /// one store call. The approval must be of the agent, the owner, the revision of the grant, the audience, and the
+    /// action on the resource of the scope, and the digest of its request with `description` must be the approved
+    /// digest. Then the scope holds the consumption, and its proposal ([`Granted::propose`]) reads the approval at its
+    /// version and ends it with the changes of the operation, in one commit. So a second consumption, also at the same
+    /// time, conflicts, and a crash before the commit leaves the approval and no operation.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys and one SHA-256 digest of the
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRequired`] if the permission of the scope needs no approval, and [`Error::Description`] for a
+    /// description that is empty or longer than [`DESCRIPTION_BYTES_MAX`]. The errors of [`Self::approved`].
+    /// [`Error::Operation`] if the operation is not the approved one: another agent, owner, audience, action, resource,
+    /// or description. [`Error::Grant`] with [`grant::Error::Revision`] for another revision of the grant.
+    pub async fn consume<S: Store>(
+        &self,
+        store: &mut S,
+        scope: &mut Granted,
+        id: &InstanceId,
+        description: &[u8],
+        now: Reading,
+    ) -> Result<(), Failure<S::Error>> {
+        (scope.approval() == Approval::Required).ok_or(Error::NotRequired)?;
+        description_valid(description)?;
+        let (approved, record, retired) = self.read(store, id, now).await?;
+        let request = &approved.instance.request;
+        let same = request.agent == *scope.agent()
+            && request.owner == *scope.owner()
+            && request.audience == *scope.audience()
+            && request.action == *scope.action()
+            && request.resource == *scope.resource();
+        same.ok_or(Error::Operation)?;
+        (request.revision == scope.revision()).ok_or(Error::Grant(grant::Error::Revision))?;
+        let executed = Request {
+            description: description.into(),
+            ..request.clone()
+        };
+        let digest = challenge(id, &approved.instance.nonce, &executed.form());
+        (digest == approved.digest).ok_or(Error::Operation)?;
+        scope.consumption = Some(Consumption {
+            key: self.key(id),
+            version: record.version,
+            retired,
+            expires: request.expires,
+        });
+        Ok(())
     }
 
     /// Checks that `grant` is still the grant of `request` at `latest`, and that `policy` permits its owner the action
@@ -739,6 +829,9 @@ pub enum Error {
     /// The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended
     /// it.
     Approval,
+    /// The operation is not the operation of the approval: another agent, owner, audience, action, resource, or
+    /// description.
+    Operation,
     /// The passkey assertion refuses. The error gives the recovery.
     Passkey(passkey::Error),
     /// The passkey is of another account than the owner of the instance.
@@ -766,6 +859,7 @@ impl Recover for Error {
             Self::Passkey(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
             Self::Owner
+            | Self::Operation
             | Self::Retired(_)
             | Self::NotRequired
             | Self::Description
@@ -789,6 +883,7 @@ impl fmt::Display for Error {
             Self::Approval => f.write_str("the store holds no approval of the instance"),
             Self::Passkey(error) => write!(f, "the passkey assertion refused: {error}"),
             Self::Owner => f.write_str("the passkey is of another account than the owner"),
+            Self::Operation => f.write_str("the operation is not the operation of the approval"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}"),
             Self::Record => f.write_str("an approval record has no valid form"),

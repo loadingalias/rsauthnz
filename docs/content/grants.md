@@ -198,7 +198,7 @@ reviews the agents on this page and revokes each one that they did not add.
 | `grants.list(store, &access, after, now)` | The `Page` of the agents of the owner, each with its grant or none |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
 | `scope.enforce(store, &action, &resource, &policy, now)` | Checks the scope again at one use, such as one chunk of a stream |
-| `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner |
+| `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner. A permission with the approval mark needs its consumed approval ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
 | `scope.agent()`, `scope.owner()`, `scope.revision()`, `scope.audience()`, `scope.action()`, `scope.resource()`, `scope.approval()` | The fields of the scope: the agent, its owner, the revision of the grant, the audience of the credential, the action on the resource, and the approval mark |
 | `grant::statement(&authority, &agent, &audience, lifetime)` | The bytes that the proof of a credential request binds |
 | `grant::Body::parse(json)`, `body.request()` | The JSON body of a credential request, and its `grant::Request` |
@@ -255,9 +255,8 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 - Grants go directly from a human to an agent. An agent cannot create a grant: `grants.issue` takes the fresh user
   verification of a passkey session.
 - One grant has one deadline. Two deadlines for one agent need two grants, so they need two agents.
-- The approval mark is in the grant and in the check. The request of an approval and its pending instance are in this
-  release ([Approve one operation of an agent](operation-approval.md)). The approval with a passkey and its consumption
-  with the operation are not.
+- The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
+  with the consumption of a one-use approval ([Approve one operation of an agent](operation-approval.md)).
 - A host records last use at the start of a window. The page can thus show a use up to one granularity before the
   latest one, and a restore from an older snapshot can show an earlier one. Last use gives no authority.
 
