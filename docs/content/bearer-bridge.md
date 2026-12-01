@@ -100,8 +100,11 @@ let mcp = Resource {
     format: Format::Native,
 };
 let read = Scope { name: "repo.read".into(), action: Id::new("acme", "repo.read")? };
-let bridge = Bridge::new(grants, "https://acme.example", vec![client], vec![mcp], vec![read])?;
+let bridge = Bridge::new(grants, "https://acme.example", refresh_key, vec![client], vec![mcp], vec![read])?;
 ```
+
+`refresh_key` is the secret key of the refresh tokens: 32 random bytes that custody keeps, the same on each server of
+the authority. A new key ends each refresh token of the earlier key. `Auth` derives it from its site secret.
 
 `Bridge::new` refuses with `Error::Issuer` for an issuer that is not `https://` with no query and no fragment. It
 refuses with `Error::Config` for no client or no resource, more than 32 of a kind (`CONFIGURED_MAX`), or a value that
@@ -171,8 +174,8 @@ no redirect is safe. Each later refusal goes to the redirect URI of the client w
    `pending.finish(&signature, &mut budget)`, and commit the proposal. `awaiting.release(outcome)` gives the
    `Token`. Answer with `rsauthnz_http::bridge::token(&token)`.
 4. For `Exchange::Reused(proposal, plan, error)`, commit the proposal, and answer with
-   `rsauthnz_http::bridge::token_error(&error)`. The code or the previous refresh token was used before, so the commit
-   revokes the client agent and its grant ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)).
+   `rsauthnz_http::bridge::token_error(&error)`. The code or a refresh token of an earlier generation was used before,
+   so the commit revokes the client agent and its grant ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)).
 5. Answer each error with `rsauthnz_http::bridge::token_error(&error)`.
 
 The token response is `200 OK` with `Cache-Control: no-store` and the body of
@@ -191,22 +194,26 @@ approves again.
 The client sends `grant_type=refresh_token`, its `refresh_token`, its `client_id`, and an optional `resource` to the
 token endpoint. The answer is a token response with a new access token and a new refresh token.
 
-- **Rotation.** Each approval has one refresh family: one record that holds the SHA-256 digest of the secret of the
-  current refresh token and of the previous one. The store holds no refresh token. Each refresh reads the family at
-  its version, and its commit writes the digest of the new token with the new access token. So two refreshes with one
-  token at one time commit at most once, and only one of them gets a token.
-- **Reuse.** A second use of the previous refresh token shows that two parties hold it. The answer is
+- **Rotation.** Each approval has one refresh family: one record that holds the generation of the current refresh
+  token. The store holds no refresh token and no digest of one. Each refresh reads the family at its version, and its
+  commit writes the next generation with the new access token. So two refreshes with one token at one time commit at
+  most once, and only one of them gets a token.
+- **Reuse.** A refresh token of each earlier generation shows that two parties hold the family. The answer is
   `Exchange::Reused` with `Error::Refresh`: its commit revokes the client agent and its grant, and the human approves
-  again (RFC 9700, section 4.14.2).
+  again (RFC 9700, section 4.14.2). Thus a thief who refreshes before the client loses the grant at the next refresh
+  of the client. A refresh at the same time does not stop the revocation.
 - **End.** The family ends at the grant deadline, and each refresh reads the current grant and moves the end of the
   family to its deadline. So an extension of the grant serves from the next refresh. A refresh after a revocation of
   the grant or of the client agent refuses. A restore ends each family: the client asks the human again.
 - **Lost response.** After a lost response, the outcome is unknown. Do not send the same refresh token again: if the
   first refresh committed, the second use revokes the grant.
 
-A refresh token is the base64url text of 48 bytes: a family identifier of 16 bytes and 32 random bytes. The bridge
-reads and writes it with the secret kernels of rscodec, which have data-independent timing, and keeps it in memory that
-clears. A refresh costs one keyed read of the family, one read of two keys, and its commit.
+A refresh token is the base64url text of 56 bytes: its head, which is a family identifier of 16 bytes and the
+generation in 8 bytes, and the HMAC-SHA256 tag of the refresh key over the head. The tag proves that the bridge issued
+the token, so only a real token of an earlier generation revokes a grant. A text with a wrong tag refuses before any
+read, and revokes nothing. The bridge reads and writes a token with the secret kernels of rscodec, which have
+data-independent timing, and keeps it in memory that clears. A refresh costs one HMAC-SHA256 tag, one keyed read of
+the family, one read of two keys, and its commit.
 
 ## Check a request at the resource
 
@@ -239,7 +246,7 @@ token, or a byte of the request.
 | `Details` | `invalid_authorization_details` | The authorization details are not of the type `resource_actions` within the limits |
 | `Code` | `invalid_grant` | The code is unknown, ended, used, or of another client. A restore ends each code |
 | `Verifier` | `invalid_grant` | The code verifier is not of RFC 7636, or its digest is not the code challenge |
-| `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: unknown, ended, used, or of another client. A second use of the previous token revokes the grant |
+| `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: its tag does not verify, or it is unknown, ended, used, or of another client. A token of an earlier generation revokes the grant |
 | `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |
 | `Token`, `Credential(error)`, `Jwt(error)` | `invalid_token` | The token is not of its form, or its credential or JWT refused |
 | `Time`, `Record`, `Driver`, `Transition` | `server_error` | The reading, a record, the commit driver, or the proposal refused. `error.recovery()` gives the recovery |
@@ -249,7 +256,7 @@ token, or a byte of the request.
 
 | Operation | Gives |
 | --- | --- |
-| `Bridge::new(grants, issuer, clients, resources, scopes)` | The bridge |
+| `Bridge::new(grants, issuer, refresh_key, clients, resources, scopes)` | The bridge |
 | `bridge.authorization(query)` | The checked `Authorization`, or a `Refusal` |
 | `bridge.approve(&fresh, &authorization, &permissions, deadline, &policy, now, &mut random, &mut driver)` | The proposal of the approval and its `Approved` |
 | `approved.release(outcome)` | The redirect to the client |

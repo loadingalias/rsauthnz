@@ -13,8 +13,9 @@
 //!    accepted commit gives the redirect to the client, with the code, the state, and the issuer (RFC 9207).
 //! 3. The client exchanges the code with its code verifier at the token endpoint ([`Bridge::exchange`]). The commit
 //!    marks the code as used and issues an access token for the resource, which ends at the earlier of
-//!    [`grant::LIFETIME_DEFAULT`] after its issue and the grant deadline. A second use of the code refuses, and its
-//!    commit revokes the client agent and its grant (OAuth 2.1, RFC 9700).
+//!    [`grant::LIFETIME_DEFAULT`] after its issue and the grant deadline, and a refresh token. A second use of the
+//!    code refuses, and its commit revokes the client agent and its grant (OAuth 2.1, RFC 9700). A refresh token
+//!    rotates at each refresh, and a reuse of an earlier one revokes the grant too.
 //! 4. The resource server reads the token ([`bearer`]) and checks each request with [`check_agent`](crate::authz::check_agent). The check
 //!    reads the current grant, so the next request after a revocation refuses.
 //!
@@ -25,6 +26,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -32,6 +34,7 @@ use core::time::Duration;
 
 use rscodec::base64::Profile::Url;
 use rscodec::json;
+use rscrypto::SecretBytes;
 
 use crate::cose::TrustedKey;
 use crate::credential::{self, Release};
@@ -125,12 +128,14 @@ pub struct Scope {
     pub action: Id<Action>,
 }
 
-/// The bearer bridge of one authority: the grants of its agents, its issuer URI, and its clients, resources, and
-/// scopes.
+/// The bearer bridge of one authority: the grants of its agents, its issuer URI, the key of its refresh tokens, and
+/// its clients, resources, and scopes.
 #[derive(Clone, Debug)]
 pub struct Bridge {
     grants: Grants,
     issuer: Box<str>,
+    /// The HMAC-SHA256 key of the tags of the refresh tokens. Each clone shares it.
+    refresh: Arc<SecretBytes<32>>,
     clients: Vec<Client>,
     resources: Vec<Resource>,
     scopes: Vec<Scope>,
@@ -138,7 +143,8 @@ pub struct Bridge {
 
 impl Bridge {
     /// The bridge of the authority of `grants`, with the issuer URI `issuer` (RFC 8414): an `https://` URI with no query
-    /// and no fragment.
+    /// and no fragment. `refresh` is the secret key of the tags of the refresh tokens: 32 random bytes from custody,
+    /// the same on each server of the authority. A new key ends each refresh token of the earlier key.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -150,6 +156,7 @@ impl Bridge {
     pub fn new(
         grants: Grants,
         issuer: &str,
+        refresh: [u8; 32],
         clients: Vec<Client>,
         resources: Vec<Resource>,
         scopes: Vec<Scope>,
@@ -180,6 +187,7 @@ impl Bridge {
         Ok(Self {
             grants,
             issuer: issuer.into(),
+            refresh: Arc::new(SecretBytes::new(refresh)),
             clients,
             resources,
             scopes,
@@ -449,8 +457,9 @@ pub enum Error {
     Code,
     /// The code verifier is not of RFC 7636, or its digest is not the code challenge.
     Verifier,
-    /// The refresh token is not the current token of an open family of the client: unknown, ended, used, or of another
-    /// client. A second use of the previous token revokes the grant of its family. The client asks the human again.
+    /// The refresh token is not the current token of an open family of the client: its tag does not verify, or it is
+    /// unknown, ended, used, or of another client. A token of an earlier generation revokes the grant of its family.
+    /// The client asks the human again.
     Refresh,
     /// This build on this CPU cannot handle a refresh token with data-independent timing.
     Dit,
@@ -527,7 +536,9 @@ impl fmt::Display for Error {
             Self::Details => f.write_str("the authorization details are not of their form"),
             Self::Code => f.write_str("the code is unknown, ended, or used"),
             Self::Verifier => f.write_str("the code verifier does not match the code challenge"),
-            Self::Refresh => f.write_str("the refresh token is unknown, ended, used, or of another client"),
+            Self::Refresh => {
+                f.write_str("the refresh token has no valid tag, or is unknown, ended, used, or of another client")
+            }
             Self::Dit => f.write_str("this CPU cannot handle a refresh token with data-independent timing"),
             Self::Token => f.write_str("the access token is not of its form"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),

@@ -189,8 +189,8 @@ pub enum Kind {
     /// The retired set of an authority ([`crate::retire`]): each retired signature primitive and its time of
     /// compromise. It is an anchor of the authority, so a restore keeps it, and it has no end.
     Retired = 35,
-    /// The refresh family of a client agent of the bearer bridge ([`crate::bridge`]): the digests of its current and
-    /// previous refresh token. It ends at the grant deadline. Each refresh consumes the current token, and the
+    /// The refresh family of a client agent of the bearer bridge ([`crate::bridge`]): the generation of its current
+    /// refresh token. It ends at the grant deadline. Each refresh consumes the current token, and the
     /// consumption pays for no anchor, so a restore ends each family.
     BridgeRefresh = 36,
 }

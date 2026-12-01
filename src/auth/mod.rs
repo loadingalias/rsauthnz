@@ -20,9 +20,10 @@
 //!   no bound ([`Error::Clock`]).
 //! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`SITE_SECRET`], and makes it at the first
 //!   build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the recovery codes, the key
-//!   of the pairing codes of agents, and a check value from it, each with its own context. The application never holds the secret. The store keeps the
-//!   check value ([`Kind::Site`]), so a server with another secret refuses at build ([`Error::Secret`]), and each
-//!   server with the same secret finishes the challenges of the others.
+//!   of the pairing codes of agents, the key of the refresh tokens of the bridge, and a check value from it, each with
+//!   its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so a
+//!   server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
+//!   the challenges of the others.
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps one key with the ID [`ISSUER_KEY`], which the
 //!   build opens or makes ([`Custody::key`]). It signs the credentials of CLIs and agents and the tokens of the bridge.
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
@@ -434,7 +435,7 @@ impl Builder {
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
         let secret = custody.secret(SITE_SECRET, &mut setup).map_err(Error::Custody)?;
-        let (rp, check, pairing) = cleared(|| {
+        let (rp, check, pairing, refresh) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
                 hkdf.expand_array::<32>(info)
@@ -448,7 +449,10 @@ impl Builder {
                 key(b"challenge"),
                 self.limits,
             );
-            rp.map(|rp| (rp.with_recovery(key(b"recovery")), key(b"check"), key(b"pairing")))
+            rp.map(|rp| {
+                let rp = rp.with_recovery(key(b"recovery"));
+                (rp, key(b"check"), key(b"pairing"), key(b"refresh"))
+            })
         })?;
         drop(secret);
         let sessions = Sessions::new(authority.clone(), site_id(), self.policy, self.limits)?;
@@ -523,6 +527,7 @@ impl Builder {
                 let bridge = crate::bridge::Bridge::new(
                     grants.clone(),
                     &self.origin,
+                    refresh,
                     config.clients,
                     config.resources,
                     config.scopes,

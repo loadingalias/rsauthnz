@@ -67,7 +67,7 @@ fn bridge(grants: &Grants) -> Bridge {
             action: action(name),
         })
         .to_vec();
-    Bridge::new(grants.clone(), ISSUER, vec![client], resources, scopes).expect("a bridge")
+    Bridge::new(grants.clone(), ISSUER, [7; 32], vec![client], resources, scopes).expect("a bridge")
 }
 
 /// The form encoding of `text`: each byte other than a letter, a digit, `-`, `.`, `_`, and `~` as `%XX`.
@@ -605,7 +605,7 @@ fn a_refresh_rotates_its_token_and_a_reuse_of_the_previous_token_revokes_the_fam
     let (token, agent) = mcp.connect(MCP, time(3600), 30);
     let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
     let first = member(&json, "refresh_token");
-    assert_eq!(first.len(), 64);
+    assert_eq!(first.len(), 75);
     assert!(!format!("{token:?}").contains(&first));
 
     let refreshed = mcp.refreshed(&first, 40);
@@ -628,6 +628,62 @@ fn a_refresh_rotates_its_token_and_a_reuse_of_the_previous_token_revokes_the_fam
     );
     assert_eq!(
         mcp.refresh(&second, 43).err(),
+        Some(BridgeError::Grant(Error::NotEnrolled))
+    );
+}
+
+/// Contract: a refresh token of each earlier generation revokes the family, not only the previous one. So a thief who
+/// refreshes twice before the client does not keep the grant. A text with the head of a real token and a wrong tag
+/// refuses and revokes nothing, so a part of a token in a log cannot end a grant.
+#[test]
+fn a_token_of_each_earlier_generation_revokes_the_family_and_a_wrong_tag_revokes_nothing() {
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let first = member(&json, "refresh_token");
+    let second = member(&mcp.refreshed(&first, 40), "refresh_token");
+    let refreshed = mcp.refreshed(&second, 41);
+    let (third, access) = (member(&refreshed, "refresh_token"), member(&refreshed, "access_token"));
+
+    // A character of the tag of the first token changes: the head stays, and the tag no longer verifies.
+    let mut forged = first.clone().into_bytes();
+    forged[50] = if forged[50] == b'A' { b'B' } else { b'A' };
+    let forged = String::from_utf8(forged).expect("UTF-8");
+    assert_eq!(mcp.refresh(&forged, 42).err(), Some(BridgeError::Refresh));
+    mcp.check(&access, MCP, 42).unwrap();
+
+    let Exchange::Reused(proposal, plan, BridgeError::Refresh) = mcp.refresh(&first, 43).expect("a reuse") else {
+        panic!("a token two generations earlier revokes the family");
+    };
+    assert!(matches!(
+        mcp.grantor.world.commit((*proposal, plan)),
+        Outcome::Accepted(_)
+    ));
+    assert_eq!(
+        mcp.refresh(&third, 44).err(),
+        Some(BridgeError::Grant(Error::NotEnrolled))
+    );
+}
+
+/// Contract: a refresh that commits between the check of a reuse and its commit does not stop the revocation.
+#[test]
+fn a_refresh_at_the_same_time_does_not_stop_the_revocation_of_a_reuse() {
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let first = member(&json, "refresh_token");
+    let second = member(&mcp.refreshed(&first, 40), "refresh_token");
+
+    let Exchange::Reused(proposal, plan, _) = mcp.refresh(&first, 41).expect("a reuse") else {
+        panic!("the previous token revokes the family");
+    };
+    let third = member(&mcp.refreshed(&second, 41), "refresh_token");
+    assert!(matches!(
+        mcp.grantor.world.commit((*proposal, plan)),
+        Outcome::Accepted(_)
+    ));
+    assert_eq!(
+        mcp.refresh(&third, 42).err(),
         Some(BridgeError::Grant(Error::NotEnrolled))
     );
 }
@@ -715,11 +771,10 @@ fn a_refresh_token_leaves_no_secret_in_freed_memory() {
     os::open();
     let (_, expected) = std::thread::spawn(|| journey(&mut Mcp::new())).join().unwrap();
     let text = member(&expected, "refresh_token");
-    let mut raw = [0; 48];
+    let mut raw = [0; 56];
     rscodec::base64::Profile::Url.decode(text.as_bytes(), &mut raw).unwrap();
-    // The secret is the part after the identifier of the family: 32 bytes, and the base64url characters after the
-    // first 22.
-    KEY.set([&raw[16..], &text.as_bytes()[22..]].concat()).unwrap();
+    // The secret is the tag after the head of 24 bytes: 32 bytes, and the base64url characters after the first 32.
+    KEY.set([&raw[24..], &text.as_bytes()[32..]].concat()).unwrap();
     assert_eq!(freed_with_key(|| drop(black_box(text.clone()))), 1);
 
     let mut mcp = Mcp::new();

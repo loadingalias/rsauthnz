@@ -517,8 +517,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The token response of the form `body` of the token endpoint, for an authorization code or a refresh token: an
-    /// access token and a new refresh token after their commit. A second use of a code, or of the previous refresh
-    /// token of a family, commits the revocation of its client agent and its grant, and refuses.
+    /// access token and a new refresh token after their commit. A second use of a code, or of a refresh token of an
+    /// earlier generation, commits the revocation of its client agent and its grant, and refuses.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Bridge::exchange`], one signature of
     /// custody, and one commit.

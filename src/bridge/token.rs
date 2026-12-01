@@ -2,12 +2,17 @@
 //! refresh token, and the release of both after their commit.
 //!
 //! Each approval has one refresh family: one record at the digest of a random family identifier, which holds the client
-//! agent, the SHA-256 digest of the secret of the current refresh token, and the digest of the previous one. A refresh
-//! token is the base64url text of the family identifier and 32 random bytes. The store holds no token. Each refresh
-//! reads the family at its version and writes it again with the digest of a new token, in the commit of the access
-//! token, so two refreshes with one token commit at most once. A second use of the previous token revokes the client
-//! agent and its grant, as a second use of a code does (RFC 9700, section 4.14.2). The family ends at the grant
-//! deadline, and each refresh reads the current grant, so a refresh after a revocation refuses.
+//! agent and the generation of its current refresh token. A refresh token is the base64url text of its head, the family
+//! identifier and the generation, and of the HMAC-SHA256 tag of the refresh key of the bridge over the head. The store
+//! holds no token and no digest of a token. Each refresh checks the tag first. Then it reads the family at its version
+//! and writes it again at the next generation, in the commit of the access token, so two refreshes with one token
+//! commit at most once.
+//!
+//! A token of an earlier generation is a reuse (RFC 9700, section 4.14.2). Its tag proves that a client held it, so it
+//! revokes the client agent and its grant, as a second use of a code does. Thus a thief who refreshes before the client
+//! does not keep the grant: the next refresh of the client revokes it. A text with a wrong tag revokes nothing. The
+//! family ends at the grant deadline, and each refresh reads the current grant, so a refresh after a revocation
+//! refuses.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -37,7 +42,7 @@ use crate::grant::{self, Grant};
 use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
-use crate::store::{Kind, Record, Store};
+use crate::store::{Kind, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use crate::{crypto, jose};
@@ -54,14 +59,20 @@ const REUSE_FORM: &str = "rsauthnz.bridge.reuse.1";
 /// The name of the form of a refresh family record, and the domain of its key.
 const FAMILY_FORM: &str = "rsauthnz.bridge.refresh.1";
 
+/// The domain of the tag of a refresh token.
+const TAG_FORM: &str = "rsauthnz.bridge.refresh-token.1";
+
 /// The bytes of the identifier of a refresh family.
 const FAMILY_BYTES: usize = 16;
 
-/// The bytes of a refresh token: the family identifier and 32 random bytes.
-const REFRESH_BYTES: usize = FAMILY_BYTES + 32;
+/// The bytes of the head of a refresh token: the family identifier and the generation, big-endian.
+const HEAD_BYTES: usize = FAMILY_BYTES + 8;
+
+/// The bytes of a refresh token: the head and the tag.
+const REFRESH_BYTES: usize = HEAD_BYTES + 32;
 
 /// The characters of the base64url text of a refresh token.
-const REFRESH_CHARS: usize = 64;
+const REFRESH_CHARS: usize = 75;
 
 /// A refresh token in its own allocation that clears, so a move of a pending token moves the box, never the bytes of
 /// the token.
@@ -73,8 +84,8 @@ pub enum Exchange {
     /// The code is valid. Custody signs the token ([`Pending::to_be_signed`]), and the commit of its proposal releases
     /// it.
     Issue(Box<Pending>),
-    /// The code or the previous refresh token was used before. The proposal revokes the client agent and its grant:
-    /// commit it, then answer the client with the error, [`Error::Code`] or [`Error::Refresh`].
+    /// The code or a refresh token of an earlier generation was used before. The proposal revokes the client agent and
+    /// its grant: commit it, then answer the client with the error, [`Error::Code`] or [`Error::Refresh`].
     Reused(Box<Proposal>, Plan, Error),
 }
 
@@ -302,29 +313,23 @@ struct Party<'a> {
     owner: &'a Id<Human>,
 }
 
-/// A refresh family record: `["rsauthnz.bridge.refresh.1", client, agent, owner, current, previous, generation]`, with
-/// the SHA-256 digest of the secret of the current refresh token and of the previous one, or an empty previous digest
-/// before the first refresh.
+/// A refresh family record: `["rsauthnz.bridge.refresh.1", client, agent, owner, generation]`, with the generation of
+/// the current refresh token.
 struct Family {
     client: Box<str>,
     agent: Id<Agent>,
     owner: Id<Human>,
-    current: [u8; 32],
-    previous: Option<[u8; 32]>,
     generation: u64,
 }
 
 impl Family {
     /// The record form.
     fn form(&self) -> Box<[u8]> {
-        let previous = self.previous.as_ref().map_or(&[][..], |digest| &digest[..]);
         encode(&[
             Value::Text(FAMILY_FORM),
             Value::Text(&self.client),
             self.agent.to_cbor(),
             self.owner.to_cbor(),
-            Value::Bytes(&self.current),
-            Value::Bytes(previous),
             Value::Unsigned(self.generation),
         ])
         .into_boxed_slice()
@@ -341,23 +346,15 @@ impl Family {
             Value::Text(client),
             agent,
             owner,
-            Value::Bytes(current),
-            Value::Bytes(previous),
             Value::Unsigned(generation),
         ] = items.as_slice()
         else {
             return None;
         };
-        let previous = match previous {
-            [] => None,
-            digest => Some((*digest).try_into().ok()?),
-        };
         Some(Self {
             client: (*client).into(),
             agent: Id::from_cbor(agent).ok()?,
             owner: Id::from_cbor(owner).ok()?,
-            current: (*current).try_into().ok()?,
-            previous,
             generation: *generation,
         })
     }
@@ -394,26 +391,27 @@ impl Bridge {
     /// challenge (RFC 7636). The proposal writes the code again as used, and makes the refresh family of the client
     /// agent. Its operation identity is a digest of the code, so two exchanges of one code commit at most once.
     ///
-    /// For `refresh_token`, the refresh token is the current token of an open family of the client. The previous token
-    /// of the family gives [`Exchange::Reused`], which revokes the client agent and its grant. The proposal reads the
-    /// family at its version and writes it again with the digest of the new refresh token, so two refreshes with one
-    /// token commit at most once.
+    /// For `refresh_token`, the tag of the refresh token verifies with the refresh key of the bridge, and its family is
+    /// an open family of the client. A token of an earlier generation gives [`Exchange::Reused`], which revokes the
+    /// client agent and its grant. The proposal reads the family at its version and writes it again at the next
+    /// generation, so two refreshes with one token commit at most once.
     ///
     /// Then, for each grant type: the client agent and its grant are current, the grant deadline did not pass, and the
     /// grant binds the version of `policy`. The resource is `resource`, which must be an audience of the grant, or the
     /// only audience of the grant. The token names the authority, the audience of the resource, the client agent, its
     /// owner, and the revision of its grant, with the purpose [`purpose`] and no `cnf` key. It ends at the earlier of
     /// [`grant::LIFETIME_DEFAULT`] after its issue and the grant deadline. `driver` gives its serial, and `random` the
-    /// new refresh token. The proposal reads the identity, the grant, and the policy version, and writes the issuance
+    /// identifier of a new refresh family and the operation identity of a refresh. The proposal reads the identity, the grant, and the policy version, and writes the issuance
     /// record of the token. Its audit names the agent and its owner.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, one read of two keys, and the commit.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One HMAC-SHA256 tag of a refresh token, one keyed lookup,
+    /// one read of two keys, and the commit.
     ///
     /// # Errors
     ///
     /// [`Error::Malformed`], [`Error::GrantType`], and [`Error::Client`] for the request. [`Error::Code`],
     /// [`Error::Redirect`], [`Error::Verifier`] for a code, [`Error::Refresh`] for a refresh token that is not the
-    /// current token of an open family of the client, and [`Error::Target`] for the resource. [`Error::Grant`] with
+    /// current token of an open family of the client, also for a wrong tag, and [`Error::Target`] for the resource. [`Error::Grant`] with
     /// [`grant::Error::NotEnrolled`] or [`grant::Error::NoGrant`] if a revocation ended the client agent or its grant,
     /// [`grant::Error::Expired`] after the grant deadline, and [`grant::Error::Policy`] for another policy version.
     /// [`Error::Credential`] if `issuer` signs no credential, [`Error::Jwt`] if its algorithm has no JOSE name,
@@ -473,7 +471,11 @@ impl Bridge {
             owner: &code.owner,
         };
         if code.used {
-            return self.reused(store, &value, key, &record, holder, Error::Code, now).await;
+            let read = Dependency::Version(key.clone(), record.version.clone());
+            let operation = operation(REUSE_FORM, authority, &value);
+            return self
+                .reused(store, operation, &key, Some(read), end, holder, Error::Code, now)
+                .await;
         }
         (*code.client == *client.id).ok_or(Error::Code)?;
         (form::text(&redirect_uri) == Some(&*code.redirect)).ok_or(Error::Redirect)?;
@@ -513,15 +515,13 @@ impl Bridge {
         proposal.until(end.min(grant.deadline));
         let mut family_id = [0; FAMILY_BYTES];
         random.fill_bytes(&mut family_id);
-        let (refresh, current) = new_token(&family_id, random)?;
         let family = Family {
             client: code.client.clone(),
             agent: code.agent.clone(),
             owner: code.owner.clone(),
-            current,
-            previous: None,
             generation: 1,
         };
+        let refresh = self.refresh_token(&family_id, family.generation);
         let family_key = family_key(authority, &family_id);
         proposal
             .read(Dependency::Absent(family_key.clone()))
@@ -560,20 +560,24 @@ impl Bridge {
         driver: &mut Driver,
     ) -> Result<Exchange, Failure<S::Error>> {
         let latest = now.latest().map_err(Error::Time)?;
-        let (family_id, digest) = presented_token(presented)?;
+        let head = self.presented(presented)?;
+        let (family_id, generation) = head.split_first_chunk::<FAMILY_BYTES>().ok_or(Error::Refresh)?;
+        let generation = u64::from_be_bytes(generation.try_into().map_err(|_| Error::Refresh)?);
         let authority = &self.grants.authority;
-        let key = family_key(authority, &family_id);
+        let key = family_key(authority, family_id);
         let record = store.read(&key).await.map_err(Failure::Store)?.ok_or(Error::Refresh)?;
         let end = record.end.ok_or(Error::Record)?;
         (latest < end).ok_or(Error::Refresh)?;
         let family = Family::parse(&record.data, self.grants.limits).ok_or(Error::Record)?;
         (*family.client == *client.id).ok_or(Error::Refresh)?;
-        if family.previous == Some(digest) {
+        if generation < family.generation {
+            // No read of the family: a refresh at the same time, also by a thief, does not make the revocation conflict.
+            let operation = operation(REUSE_FORM, authority, &head);
             return self
-                .reused(store, &digest, key, &record, family.holder(), Error::Refresh, now)
+                .reused(store, operation, &key, None, end, family.holder(), Error::Refresh, now)
                 .await;
         }
-        (family.current == digest).ok_or(Error::Refresh)?;
+        (generation == family.generation).ok_or(Error::Refresh)?;
         let (grant, reads) = self.granted(store, client, family.holder(), policy, latest).await?;
         let resource = self.target(resource, &grant).ok_or(Error::Target)?;
         let request = Value::Array(vec![
@@ -590,15 +594,13 @@ impl Bridge {
             .chain(reads)
             .try_for_each(|read| proposal.read(read))
             .map_err(Error::Transition)?;
-        let (refresh, current) = new_token(&family_id, random)?;
         let next = Family {
-            current,
-            previous: Some(family.current),
             generation: family.generation.checked_add(1).ok_or(Error::Record)?,
             client: family.client.clone(),
             agent: family.agent.clone(),
             owner: family.owner.clone(),
         };
+        let refresh = self.refresh_token(family_id, next.generation);
         // The family follows the current grant: a change of the deadline moves its end at the next refresh.
         proposal
             .change(Change::Write {
@@ -707,20 +709,22 @@ impl Bridge {
         })))
     }
 
-    /// The second use of the code or of the previous refresh token with the digest `value`, whose record `record` at
-    /// `key` names the client agent of `holder`: the proposal that ends the client agent, its entry, and its grant, and
-    /// `error`, the answer to the client. It reads the record at its version, so it commits only while the record is
-    /// open. Its operation identity is a digest of `value`, so two second uses commit at most once.
+    /// The second use of a code or of a refresh token of an earlier generation, whose record at `key` ends at `end` and
+    /// names the client agent of `holder`: the proposal that ends the client agent, its entry, and its grant, and
+    /// `error`, the answer to the client. `read` is the read of the record of a code, so that revocation commits only
+    /// while the code is open. The operation identity `operation` is a digest of the code or of the head of the token,
+    /// so two second uses of one commit at most once.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the digest, the key, the record, the client agent, the answer, and the time are each one input of one revocation"
+        reason = "the store, the operation, the key, the read, the end, the client agent, the answer, and the time are each one input of one revocation"
     )]
     async fn reused<S: Store>(
         &self,
         store: &mut S,
-        value: &[u8; 32],
-        key: Key,
-        record: &Record,
+        operation: OperationId,
+        key: &Key,
+        read: Option<Dependency>,
+        end: Duration,
         holder: Party<'_>,
         error: Error,
         now: Reading,
@@ -735,11 +739,10 @@ impl Bridge {
         let entry_key = grant::entry_key(authority, holder.owner, holder.agent);
         let entry = store.read(&entry_key).await.map_err(Failure::Store)?;
         let request = Value::Array(vec![authority.to_cbor(), Value::Bytes(key.as_bytes())]);
-        let operation = operation(REUSE_FORM, authority, value);
         let mut proposal = self.proposal(operation, REUSE, &request, holder, now)?;
-        proposal
-            .read(Dependency::Version(key, record.version.clone()))
-            .map_err(Error::Transition)?;
+        if let Some(read) = read {
+            proposal.read(read).map_err(Error::Transition)?;
+        }
         let records = [
             (identity_key, identity),
             (grant_key, record_of_grant),
@@ -753,7 +756,7 @@ impl Bridge {
                 proposal.change(Change::End(key)).map_err(Error::Transition)?;
             }
         }
-        proposal.until(record.end.ok_or(Error::Record)?);
+        proposal.until(end);
         Ok(Exchange::Reused(Box::new(proposal), Plan::default(), error))
     }
 
@@ -843,41 +846,58 @@ fn family_key(authority: &Id<Authority>, family: &[u8; FAMILY_BYTES]) -> Key {
     Kind::BridgeRefresh.key(&digest).expect("a key of 33 bytes is valid")
 }
 
-/// A new refresh token of the family `family` from `random`, and the SHA-256 digest of its secret.
-fn new_token(family: &[u8; FAMILY_BYTES], random: &mut ChaCha20Rng) -> Result<(RefreshToken, [u8; 32]), Error> {
-    cleared(|| {
-        let Ok(token) = SecretBytes::<REFRESH_BYTES>::try_fill_with(|token| {
-            let (head, secret) = token.split_at_mut(FAMILY_BYTES);
-            head.copy_from_slice(family);
-            random.fill_bytes(secret);
-            Ok::<_, !>(())
-        });
-        let token = Box::new(token);
-        let digest = crypto::sha256(&token.as_bytes()[FAMILY_BYTES..]);
-        Ok((token, digest))
-    })
+impl Bridge {
+    /// The refresh token of the generation `generation` of the family `family`: the head, which is the family and the
+    /// generation, and the HMAC-SHA256 tag of the refresh key over it ([`Self::tagged`]).
+    fn refresh_token(&self, family: &[u8; FAMILY_BYTES], generation: u64) -> RefreshToken {
+        cleared(|| {
+            let Ok(token) = SecretBytes::<REFRESH_BYTES>::try_fill_with(|token| {
+                let (head, tag) = token.split_at_mut(HEAD_BYTES);
+                let (id, count) = head.split_at_mut(FAMILY_BYTES);
+                id.copy_from_slice(family);
+                count.copy_from_slice(&generation.to_be_bytes());
+                tag.copy_from_slice(&crypto::hmac_sha256(self.refresh.as_bytes(), &self.tagged(head)));
+                Ok::<_, !>(())
+            });
+            Box::new(token)
+        })
+    }
+
+    /// The head of the refresh token text `presented`, read with the secret kernels of rscodec, after the check of its
+    /// tag with the refresh key, which takes the same time for each tag.
+    fn presented(&self, presented: &SecretString) -> Result<[u8; HEAD_BYTES], Error> {
+        let text = presented.as_str().as_bytes();
+        (text.len() == REFRESH_CHARS).ok_or(Error::Refresh)?;
+        cleared(|| {
+            let token = SecretBytes::<REFRESH_BYTES>::try_fill_with(|token| {
+                rscodec::with_dit(|dit| Url.decode_secret(dit, text, token).map(drop))
+                    .map_err(|_| Error::Dit)?
+                    .map_err(|_| Error::Refresh)
+            })?;
+            let (head, tag) = token
+                .as_bytes()
+                .split_first_chunk::<HEAD_BYTES>()
+                .ok_or(Error::Refresh)?;
+            let tag = tag.try_into().map_err(|_| Error::Refresh)?;
+            crypto::hmac_sha256_verify(self.refresh.as_bytes(), &self.tagged(head), tag).ok_or(Error::Refresh)?;
+            Ok(*head)
+        })
+    }
+
+    /// The bytes that the tag of a refresh token with the head `head` covers:
+    /// `["rsauthnz.bridge.refresh-token.1", authority, head]`.
+    fn tagged(&self, head: &[u8]) -> Vec<u8> {
+        encode(&[
+            Value::Text(TAG_FORM),
+            self.grants.authority.to_cbor(),
+            Value::Bytes(head),
+        ])
+    }
 }
 
-/// The family and the SHA-256 digest of the secret of the refresh token text `presented`, read with the secret
-/// kernels of rscodec.
-fn presented_token(presented: &SecretString) -> Result<([u8; FAMILY_BYTES], [u8; 32]), Error> {
-    let text = presented.as_str().as_bytes();
-    (text.len() == REFRESH_CHARS).ok_or(Error::Refresh)?;
-    cleared(|| {
-        let token = SecretBytes::<REFRESH_BYTES>::try_fill_with(|token| {
-            rscodec::with_dit(|dit| Url.decode_secret(dit, text, token).map(drop))
-                .map_err(|_| Error::Dit)?
-                .map_err(|_| Error::Refresh)
-        })?;
-        let (family, secret) = token.as_bytes().split_at(FAMILY_BYTES);
-        let family: [u8; FAMILY_BYTES] = family.try_into().map_err(|_| Error::Refresh)?;
-        Ok((family, crypto::sha256(secret)))
-    })
-}
-
-/// The operation identity of the domain `form` for the code `value` of `authority`: the SHA-256 digest of
-/// `[form, authority, value]`.
-fn operation(form: &str, authority: &Id<crate::id::Authority>, value: &[u8; 32]) -> OperationId {
+/// The operation identity of the domain `form` for the code or the token head `value` of `authority`: the SHA-256
+/// digest of `[form, authority, value]`.
+fn operation(form: &str, authority: &Id<crate::id::Authority>, value: &[u8]) -> OperationId {
     let digest = crypto::sha256(&encode(&[Value::Text(form), authority.to_cbor(), Value::Bytes(value)]));
     OperationId::new(&digest).expect("a digest of 32 bytes is a valid operation identity")
 }
