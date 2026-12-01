@@ -906,6 +906,51 @@ impl RelyingParty {
         })
     }
 
+    /// Reads and verifies `assertion` for `challenge`, a challenge that the server keeps, such as the challenge of an
+    /// approval instance. The one-use rule of the challenge is the duty of its owner: the commit consumes the record
+    /// of the challenge. The checks and the reads are those of a sign-in, with no replay record and no floor: the
+    /// challenge, the origin, the credential of the user handle, the retired set, and the signature.
+    ///
+    /// Errors: [`Error::Challenge`] for another challenge, and each error of [`Self::sign_in_read`] and of
+    /// [`SignInRecords::verify`] for the same cause.
+    pub(crate) async fn assert<S: Store>(
+        &self,
+        store: &mut S,
+        assertion: &Assertion,
+        challenge: &[u8],
+        now: Reading,
+    ) -> Result<Asserted, Failure<S::Error>> {
+        (*assertion.client_data.challenge == *challenge).ok_or(Error::Challenge)?;
+        assertion.client_data.check(self)?;
+        let handle = assertion.user_handle.as_deref().ok_or(Error::Credential)?;
+        let handle = UserHandle(<[u8; 32]>::try_from(handle).map_err(|_| Error::Credential)?);
+        let epoch = self.epoch(store, &handle).await?;
+        let key = epoch.credential(&assertion.id);
+        let retired_key = retire::key(&self.authority);
+        let [record, retired] = store.read_keys([&key, &retired_key]).await.map_err(Failure::Store)?;
+        let Some(record) = record else {
+            let removed = read(store, &self.removal_key(&handle, &assertion.id)).await?.is_some();
+            return Err(Failure::Refused(if removed {
+                Error::Removed
+            } else {
+                Error::Credential
+            }));
+        };
+        let retired = retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
+        let checked = Checked::verify(&self.id_hash, assertion, &record, &retired, self.limits)?;
+        let evidence = checked.evidence(&retired, now)?;
+        Ok(Asserted {
+            checked,
+            evidence,
+            handle,
+            epoch,
+            key,
+            record,
+            retired,
+            authority: self.authority.clone(),
+        })
+    }
+
     /// A registration challenge of `form` that writes nothing and serves the ceremony that consumes one record: 32 random
     /// bytes, the earliest time of `now` in nanoseconds since the Unix epoch, and `bound`, which names the record,
     /// under the HMAC-SHA256 tag of the key. The ceremony checks it with [`Self::bound_end`].
@@ -1649,24 +1694,50 @@ impl SignInRecords {
     /// registration, and for each other difference from the forms of WebAuthn Level 3. [`Error::Record`] if the
     /// credential record has no valid form.
     pub fn verify(self) -> Result<SignIn, Error> {
+        let checked = Checked::verify(&self.id_hash, &self.assertion, &self.record, &self.retired, self.limits)?;
+        Ok(SignIn { records: self, checked })
+    }
+}
+
+/// The checks of an assertion against its credential record: the account and the algorithm of the passkey, the flags
+/// and the backup state of the assertion, the possible-clone signal, and the credential record that a commit writes
+/// when the counter advances or the backup state changes.
+#[derive(Debug)]
+struct Checked {
+    account: Id<Human>,
+    algorithm: Algorithm,
+    flags: u8,
+    reported: Backup,
+    possible_clone: bool,
+    update: Option<Credential>,
+}
+
+impl Checked {
+    /// Verifies `assertion` against the credential `record` of a relying party with the ID digest `id_hash`: the
+    /// authenticator data, the backup eligibility of the registration, the extensions, and the signature with the stored
+    /// key. A retired algorithm of `retired` refuses before the signature work.
+    fn verify(
+        id_hash: &[u8; 32],
+        assertion: &Assertion,
+        record: &Record,
+        retired: &Retired,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         // The key binds the user handle, so the record is of the account of the assertion.
-        let stored = Form::read(&self.record.data, self.limits)?;
-        // A retired algorithm refuses before the signature work.
-        self.retired.check(stored.algorithm, None).map_err(Error::Retired)?;
-        let assertion = &self.assertion;
-        let (flags, reported, count, rest) =
-            RelyingParty::authenticator_data(&self.id_hash, &assertion.authenticator_data)?;
+        let stored = Form::read(&record.data, limits)?;
+        retired.check(stored.algorithm, None).map_err(Error::Retired)?;
+        let (flags, reported, count, rest) = RelyingParty::authenticator_data(id_hash, &assertion.authenticator_data)?;
         let single = |backup| backup == Backup::SingleDevice;
         (single(reported) == single(stored.backup) && flags & ATTESTED == 0).ok_or(Error::Malformed)?;
-        RelyingParty::extensions(flags, rest, self.limits)?;
+        RelyingParty::extensions(flags, rest, limits)?;
         let message = [
             &assertion.authenticator_data[..],
             &crypto::sha256(&assertion.client_data_json),
         ]
         .concat();
-        let public = Key::decode(stored.public_key, self.limits).map_err(|_| Error::Record)?;
+        let public = Key::decode(stored.public_key, limits).map_err(|_| Error::Record)?;
         let verifier = cose::verifier(stored.algorithm, &public).map_err(|_| Error::Record)?;
-        let budget = &mut SignatureBudget::new(&self.limits);
+        let budget = &mut SignatureBudget::new(&limits);
         matches!(verifier.verify_der(&message, &assertion.signature, budget), Ok(true)).ok_or(Error::Signature)?;
         let advances = count > stored.sign_count;
         // The record keeps the counter that advanced and the backup state of this assertion (WebAuthn Level 3, section
@@ -1676,17 +1747,100 @@ impl SignInRecords {
             backup: reported,
             ..stored.credential()
         });
-        let possible_clone = !advances && (count | stored.sign_count) != 0;
-        let (account, algorithm) = (stored.account, stored.algorithm);
-        Ok(SignIn {
-            records: self,
-            account,
-            algorithm,
+        Ok(Self {
+            account: stored.account,
+            algorithm: stored.algorithm,
             flags,
             reported,
-            possible_clone,
+            possible_clone: !advances && (count | stored.sign_count) != 0,
             update,
         })
+    }
+
+    /// The evidence of the assertion at `now`, narrowed by `retired`. No attestation proves where the key lives, so the
+    /// evidence has no binding, and only the reported flags.
+    fn evidence(&self, retired: &Retired, now: Reading) -> Result<Evidence, Error> {
+        let mut evidence = Evidence::new(
+            Principal::Human(self.account.clone()),
+            Method::Passkey,
+            now,
+            self.flags & USER_VERIFIED != 0,
+            true,
+            None,
+            Some(self.algorithm),
+        );
+        evidence.retirement(retired, None).map_err(Error::Retired)?;
+        evidence.backup = Some(self.reported);
+        evidence.possible_clone = self.possible_clone;
+        Ok(evidence)
+    }
+
+    /// Adds to `proposal` the write of the credential record at `key` after `previous` when the counter advanced or the
+    /// backup state changed.
+    fn record(
+        self,
+        owner: Owner<'_>,
+        key: transition::Key,
+        previous: &AuthorityVersion,
+        handle: &UserHandle,
+        proposal: &mut Proposal,
+        driver: &mut Driver,
+    ) -> Result<(), Error> {
+        if let Some(credential) = self.update {
+            let version = owner.version(driver.allocate_after(previous)?);
+            let data = credential.record(&self.account, handle);
+            proposal.change(Change::Write {
+                key,
+                version,
+                end: None,
+                data,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// An assertion for a challenge that the server keeps, such as the challenge of an approval instance
+/// ([`crate::approval`]), which [`RelyingParty::assert`] read and verified. Its proposal reads the account revision, the
+/// credential record, and the retired set ([`Self::propose`]).
+#[derive(Debug)]
+pub(crate) struct Asserted {
+    checked: Checked,
+    evidence: Evidence,
+    handle: UserHandle,
+    epoch: Epoch,
+    key: transition::Key,
+    record: Record,
+    retired: Retired,
+    authority: Id<Authority>,
+}
+
+impl Asserted {
+    /// The account of the passkey.
+    pub(crate) const fn account(&self) -> &Id<Human> {
+        &self.checked.account
+    }
+
+    /// The algorithm of the passkey.
+    pub(crate) const fn algorithm(&self) -> Algorithm {
+        self.checked.algorithm
+    }
+
+    /// The evidence of the assertion.
+    pub(crate) const fn evidence(&self) -> &Evidence {
+        &self.evidence
+    }
+
+    /// Adds to `proposal` the reads of the account revision, of the credential record at its version, and of the
+    /// retired set, so a recovery, a removal, or a retirement before the commit makes it conflict. It writes the
+    /// credential record when the counter advanced or the backup state changed.
+    pub(crate) fn propose(self, rp: &RelyingParty, proposal: &mut Proposal, driver: &mut Driver) -> Result<(), Error> {
+        proposal.read(self.epoch.dependency())?;
+        proposal.read(Dependency::Version(self.key.clone(), self.record.version.clone()))?;
+        proposal.read(self.retired.dependency(retire::key(&self.authority)))?;
+        let (handle, previous) = (self.handle, self.record.version);
+        self.checked
+            .record(rp.owner(), self.key, &previous, &handle, proposal, driver)
     }
 }
 
@@ -1696,12 +1850,7 @@ impl SignInRecords {
 #[derive(Debug)]
 pub struct SignIn {
     records: SignInRecords,
-    account: Id<Human>,
-    algorithm: Algorithm,
-    flags: u8,
-    reported: Backup,
-    possible_clone: bool,
-    update: Option<Credential>,
+    checked: Checked,
 }
 
 impl SignIn {
@@ -1734,15 +1883,8 @@ impl SignIn {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Opening), Error> {
-        let Self {
-            records,
-            account,
-            algorithm,
-            flags,
-            reported,
-            possible_clone,
-            update,
-        } = self;
+        let Self { records, checked } = self;
+        let account = checked.account.clone();
         let owner = Owner {
             authority: &records.authority,
             id: &records.id,
@@ -1753,42 +1895,19 @@ impl SignIn {
             Value::Bytes(&assertion.id),
             Value::Bytes(&assertion.client_data.challenge),
         ]);
-        let action = if possible_clone { SIGN_IN_CLONE } else { SIGN_IN };
-        let actor = Principal::Human(account.clone());
+        let action = if checked.possible_clone { SIGN_IN_CLONE } else { SIGN_IN };
+        let actor = Principal::Human(account);
         let mut proposal = owner.proposal_by(OperationId::random(random), actor, action, &request, records.now)?;
         proposal.read(records.epoch.dependency()).map_err(Error::from)?;
         let previous = records.record.version;
         proposal
             .read(Dependency::Version(records.key.clone(), previous.clone()))
             .map_err(Error::from)?;
-        // No attestation proves where the key lives, so the evidence has no binding, and only the reported flags.
-        let mut evidence = Evidence::new(
-            Principal::Human(account.clone()),
-            Method::Passkey,
-            records.now,
-            flags & USER_VERIFIED != 0,
-            true,
-            None,
-            Some(algorithm),
-        );
-        evidence.retirement(&records.retired, None).map_err(Error::Retired)?;
+        let evidence = checked.evidence(&records.retired, records.now)?;
         proposal
             .read(records.retired.dependency(retire::key(&records.authority)))
             .map_err(Error::from)?;
-        evidence.backup = Some(reported);
-        evidence.possible_clone = possible_clone;
-        if let Some(credential) = update {
-            let version = owner.version(driver.allocate_after(&previous).map_err(Error::from)?);
-            let data = credential.record(&account, &records.handle);
-            proposal
-                .change(Change::Write {
-                    key: records.key,
-                    version,
-                    end: None,
-                    data,
-                })
-                .map_err(Error::from)?;
-        }
+        checked.record(owner, records.key, &previous, &records.handle, &mut proposal, driver)?;
         proposal.read(records.floor).map_err(Error::from)?;
         proposal
             .read(Dependency::Absent(records.replay.clone()))

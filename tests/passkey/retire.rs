@@ -22,7 +22,7 @@ use super::{API, Error, Grantor, permission, resource, time};
 impl Grantor {
     /// Commits the retirement `retirement` of the retired set of `authority` by alice, whose session is `access`, at
     /// `seconds`. The policy of the tests permits it to alice.
-    fn retire(
+    pub(super) fn retire(
         &mut self,
         authority: &Id<Authority>,
         access: &Access,

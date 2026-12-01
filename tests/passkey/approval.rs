@@ -1,8 +1,16 @@
 //! The approval request of an agent: a pending instance with its own identity and nonce, and the challenge that binds
 //! the instance, the nonce, and the complete request.
 
-use rsauthnz::approval::{self, Approvals, DESCRIPTION_BYTES_MAX, Instance, InstanceId, LIFETIME_MAX, Request};
+use rsauthnz::approval::{
+    self, Approvals, Approved, DESCRIPTION_BYTES_MAX, Instance, InstanceId, LIFETIME_MAX, Request,
+};
+use rsauthnz::crypto::Primitive;
+use rsauthnz::passkey::{self, Assertion};
+use rsauthnz::retire::Retirement;
 
+use super::super::authenticator::{BACKUP_ELIGIBLE, BACKUP_STATE, Get, Passkey, USER_PRESENT};
+use super::super::session::BOB;
+use super::super::{HANDLE, ORIGIN, RP_ID};
 use super::*;
 
 /// The description of a deploy, as the application writes it.
@@ -38,13 +46,77 @@ impl Grantor {
         lifetime: Duration,
         seconds: u64,
     ) -> Result<(Proposal, Plan, Instance), approval::Error> {
-        let approvals = Approvals::new(authority());
+        let approvals = Approvals::new(self.grants.clone());
         approvals.request(scope, description, lifetime, at(seconds), &mut self.world.site.random)
+    }
+
+    /// The pending instance of the approval of [`DEPLOY`] for `scope`, committed at `seconds`.
+    fn committed(&mut self, scope: &Granted, seconds: u64) -> Instance {
+        let (proposal, plan, instance) = self.ask(scope, DEPLOY, MINUTE, seconds).expect("a request");
+        assert!(matches!(self.world.commit((proposal, plan)), Outcome::Accepted(_)));
+        instance
+    }
+
+    /// The assertion of `passkey` of the user handle `handle` over `challenge`, with the flags of the authenticator data
+    /// `flags`, or the flags of a synchronized passkey that verified the user.
+    fn assertion(&self, passkey: &Passkey, handle: [u8; 32], challenge: [u8; 32], flags: Option<u8>) -> Assertion {
+        let mut get = Get::new(passkey, RP_ID, ORIGIN, challenge.to_vec(), handle);
+        if let Some(flags) = flags {
+            get.flags = flags;
+        }
+        Assertion::parse(&get.json()).expect("an assertion")
+    }
+
+    /// The assertion of the passkey of alice over `challenge`.
+    fn alice(&self, challenge: [u8; 32]) -> Assertion {
+        self.assertion(&self.world.passkey, HANDLE, challenge, None)
+    }
+
+    /// The proposal of the approval of the instance `id` with `assertion` at `seconds`.
+    fn approve(
+        &mut self,
+        id: &InstanceId,
+        assertion: &Assertion,
+        seconds: u64,
+    ) -> Result<(Proposal, Plan, Approved), approval::Error> {
+        let approvals = Approvals::new(self.grants.clone());
+        let node = &mut self.world.site.node;
+        let approve = approvals.approve(
+            &mut node.memory,
+            &self.world.site.rp,
+            id,
+            assertion,
+            &self.policy,
+            at(seconds),
+            &mut node.driver,
+        );
+        ready(approve).map_err(|failure| match failure {
+            approval::Failure::Refused(error) => error,
+            approval::Failure::Store(error) => panic!("the read failed: {error}"),
+        })
+    }
+
+    /// Commits the approval of `instance` by alice at `seconds`, and gives its receipt.
+    fn approved_by_alice(&mut self, instance: &Instance, seconds: u64) -> Approved {
+        let assertion = self.alice(instance.challenge());
+        let (proposal, plan, approved) = self.approve(&instance.id, &assertion, seconds).expect("an approval");
+        assert!(matches!(self.world.commit((proposal, plan)), Outcome::Accepted(_)));
+        approved
+    }
+
+    /// The approval of the instance `id` at `seconds`, as its consumption checks it.
+    fn approval(&mut self, id: &InstanceId, seconds: u64) -> Result<Approved, approval::Error> {
+        let approvals = Approvals::new(self.grants.clone());
+        let read = approvals.approved(&mut self.world.site.node.memory, id, at(seconds));
+        ready(read).map_err(|failure| match failure {
+            approval::Failure::Refused(error) => error,
+            approval::Failure::Store(error) => panic!("the read failed: {error}"),
+        })
     }
 
     /// The pending instance `id` at `seconds`.
     fn pending(&mut self, id: &InstanceId, seconds: u64) -> Result<Instance, approval::Error> {
-        let approvals = Approvals::new(authority());
+        let approvals = Approvals::new(self.grants.clone());
         let read = approvals.instance(&mut self.world.site.node.memory, id, at(seconds));
         ready(read).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
@@ -161,4 +233,122 @@ fn a_description_over_its_bound_refuses_and_an_instance_ends_with_its_scope() {
     let late = grantor.check(API, "repo-x", "repo.deploy", 3_590).expect("a use");
     let (_, _, instance) = grantor.ask(&late, DEPLOY, LIFETIME_MAX, 3_590).expect("a request");
     assert_eq!(instance.request.expires, time(3_600));
+}
+
+/// Contract: an assertion for one instance cannot approve another instance with an identical description, and the
+/// approval of its own instance commits once. Its receipt binds the identity, the nonce, and the digest that the
+/// assertion signed, and a second approval of the instance refuses.
+#[test]
+fn an_assertion_for_one_instance_cannot_approve_another_with_an_identical_description() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let first = grantor.committed(&scope, 31);
+    let second = grantor.committed(&scope, 31);
+    let signed = grantor.alice(first.challenge());
+
+    assert_eq!(
+        grantor.approve(&second.id, &signed, 33).err(),
+        Some(approval::Error::Passkey(passkey::Error::Challenge))
+    );
+    let (proposal, plan, approved) = grantor.approve(&first.id, &signed, 33).expect("an approval");
+    assert_eq!((&approved.instance, approved.digest), (&first, first.challenge()));
+    assert_eq!(approved.approved, time(33));
+    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    assert_eq!(grantor.approval(&first.id, 34), Ok(approved));
+    assert_eq!(grantor.approval(&second.id, 34).err(), Some(approval::Error::Approval));
+
+    let again = grantor.alice(first.challenge());
+    assert_eq!(
+        grantor.approve(&first.id, &again, 34).err(),
+        Some(approval::Error::Instance)
+    );
+    assert_eq!(grantor.pending(&first.id, 34).err(), Some(approval::Error::Instance));
+}
+
+/// Contract: an approval needs user verification, a passkey of the owner of the instance, and an instance that did not
+/// end.
+#[test]
+fn an_approval_needs_user_verification_a_passkey_of_its_owner_and_an_open_instance() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    let challenge = instance.challenge();
+
+    let present = USER_PRESENT | BACKUP_ELIGIBLE | BACKUP_STATE;
+    let unverified = grantor.assertion(&grantor.world.passkey, HANDLE, challenge, Some(present));
+    assert_eq!(
+        grantor.approve(&instance.id, &unverified, 33).err(),
+        Some(approval::Error::Passkey(passkey::Error::UserVerification))
+    );
+    let bob = grantor.world.site.register_bob();
+    let of_bob = grantor.assertion(&bob, BOB, challenge, None);
+    assert_eq!(
+        grantor.approve(&instance.id, &of_bob, 33).err(),
+        Some(approval::Error::Owner)
+    );
+    let signed = grantor.alice(challenge);
+    assert_eq!(
+        grantor.approve(&instance.id, &signed, 31 + 60).err(),
+        Some(approval::Error::Expired)
+    );
+    grantor.approve(&instance.id, &signed, 33).expect("an approval");
+}
+
+/// Contract: a revocation of the grant refuses the approval of its pending instance, and a restore ends each pending
+/// instance and each approval, so neither serves after it.
+#[test]
+fn a_revoked_grant_or_a_restore_refuses_a_pending_instance() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let restored = grantor.committed(&scope, 31);
+    let approved = grantor.committed(&scope, 31);
+    grantor.approved_by_alice(&approved, 32);
+
+    let (access, _) = grantor.world.session();
+    let revocation = grantor.revocation(&access, 33).expect("a revocation");
+    assert!(matches!(grantor.world.commit(revocation), Outcome::Accepted(_)));
+    let signed = grantor.alice(restored.challenge());
+    assert_eq!(
+        grantor.approve(&restored.id, &signed, 34).err(),
+        Some(approval::Error::Grant(Error::NoGrant))
+    );
+
+    let node = &mut grantor.world.site.node;
+    let snapshot = node.memory.snapshot();
+    node.memory.restore(&snapshot);
+    node.driver.restore(at(35)).expect("a restore");
+    node.run();
+    assert_eq!(
+        grantor.approve(&restored.id, &signed, 36).err(),
+        Some(approval::Error::Instance)
+    );
+    assert_eq!(
+        grantor.approval(&approved.id, 36).err(),
+        Some(approval::Error::Approval)
+    );
+}
+
+/// Contract: an approval whose passkey has a retired algorithm refuses at its next check, and an approval from before
+/// the time of compromise of the retirement keeps its validity.
+#[test]
+fn an_approval_of_a_retired_algorithm_refuses_unless_it_is_from_before_the_compromise() {
+    for (compromise, kept) in [(None, false), (Some(time(35)), true)] {
+        let mut grantor = Grantor::deployer();
+        let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+        let instance = grantor.committed(&scope, 31);
+        let approved = grantor.approved_by_alice(&instance, 33);
+        let (access, _) = grantor.world.session();
+        let retirement = Retirement {
+            primitive: Primitive::Ed25519,
+            compromise,
+        };
+        let retired = grantor.retire(&authority(), &access, retirement, 40);
+        assert!(matches!(retired, Ok(Outcome::Accepted(_))));
+        let expected = if kept {
+            Ok(approved)
+        } else {
+            Err(approval::Error::Retired(Primitive::Ed25519))
+        };
+        assert_eq!(grantor.approval(&instance.id, 41), expected, "{compromise:?}");
+    }
 }
