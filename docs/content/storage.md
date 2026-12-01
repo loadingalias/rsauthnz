@@ -52,7 +52,7 @@ handle. The binding gives its own error type, `Store::Error` or `Journal::Error`
 | `Store::start()` | Writes the next store instance number (`Instance`) durably, before reconciliation, and gives it. Keep the number where a restore cannot lower it, for example in the failure domain of the journal. A restored lower number lets a delayed commit of the abandoned history land. The driver calls it only to activate the store |
 | `Store::instance()` | Gives the number that the latest start installed, or `Instance(0)` before the first start, and writes nothing. A server joins the store with it ([Run several servers on one store](servers.md)) |
 | `Store::read(&key)` | Gives the current `Record` of the key (`version`, `end`, and `data`), or `None`. It is a keyed read: it never scans other records |
-| `Store::read_pair([&first, &second])` | Looks up both keys in one store state. Returns two results in request order. Each absent key gives `None`. A repeated key gives the same result twice |
+| `Store::read_keys([&first, &second, …])` | Looks up each key in one store state, in one round trip, such as one `IN` query or one batch read. Returns the results in request order. Each absent key gives `None`. A repeated key gives the same result again. The core reads at most `store::READ_KEYS_MAX` (4) keys at once |
 | `Store::commit(&proposal, instance)` | The conditional atomic commit. See [Commit](#commit) |
 | `Store::insert_replay(&insert)` | The atomic insert of the replay record of one HTTP signature, with no audit record. See [The replay insert](#the-replay-insert) |
 | `Store::raise_clock(latest)` | Raises the clock record of a binding with `Clock::Record`, each copy of it included, to at least `latest`, and never lowers it. Gives `Raise::Done`, or `Raise::Conflict` when contention aborted a write. A binding with `Clock::Step` gives `Raise::Done`, and the driver never calls it |
@@ -176,6 +176,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `BridgeCode` | An authorization code of the bearer bridge, and after its exchange the mark of its use until its end ([Bearer bridge](bearer-bridge.md)) | `Pays::Nothing` |
 | `Name` | The name record of an account name: the account that the name finds. Its key holds a digest of the relying party and the name, so it can name a record again for another account. A rename consumes it ([Manage accounts](accounts.md#the-model)) | `Pays::Anchor` |
 | `Account` | The account record of an account: its user handle, its name, and its display name. It has no end | `None` |
+| `Retired` | The retired set of an authority: each retired signature primitive and its time of compromise. It is an anchor of the authority, so a restore keeps it, and it has no end ([Retire a broken algorithm](algorithm-retirement.md)) | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
 consumption that pays for an anchor, and a restore completes it when it is in doubt. A consumption that pays for

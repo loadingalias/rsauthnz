@@ -4,7 +4,9 @@
 //! The authority publishes a snapshot. [`Draft::read`] reads each issuer record and each registration record of the
 //! store, custody signs [`Draft::to_be_signed`] with the trust root, and [`Draft::finish`] gives the snapshot: a
 //! `COSE_Sign1` whose payload holds the authority, the time of the issue, each issuer with its current and previous
-//! key, its audiences, and its ceiling, and the generation and the revoked credentials of each workload. The root is a
+//! key, its audiences, and its ceiling, the generation and the revoked credentials of each workload, and the retired
+//! set of the authority ([`crate::retire`]). A verifier refuses a snapshot whose set retires its root, and a credential
+//! whose issuer key or `cnf` key has a retired algorithm, from its next snapshot. The root is a
 //! [`Handle`]: an SLH-DSA root or a composite key. The signed bytes start with the CBOR array `["Signature1", ...]`, so
 //! they never parse as the DER `TBSCertificate` that the same root signs.
 //!
@@ -38,18 +40,19 @@ use core::time::Duration;
 use crate::cbor::{self, Value};
 use crate::cose::{self, Key, Sign1};
 use crate::credential::{self, Serial, Subject};
-use crate::crypto;
+use crate::crypto::{self, Primitive};
 use crate::custody::Handle;
 use crate::id::{Authority, Id, Workload};
 use crate::jose;
 use crate::limits::{Limit, Limits, SignatureBudget};
+use crate::retire::{self, Retired};
 use crate::store::driver::PAGE;
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::workload::{self, Admitted, Issuer, Registration};
 
 /// The name of the payload form of a snapshot.
-const FORM: &str = "rsauthnz.trust.snapshot.1";
+const FORM: &str = "rsauthnz.trust.snapshot.2";
 
 /// The tag of a `COSE_Sign1` (RFC 9052 section 2).
 const SIGN1_TAG: u64 = 18;
@@ -245,10 +248,14 @@ impl Trust {
             Value::Unsigned(issued),
             Value::Array(issuers),
             Value::Array(workloads),
+            Value::Bytes(retired),
         ] = items.as_slice()
         else {
             return Err(Error::Form);
         };
+        let retired = Retired::from_form(retired, *limits).ok_or(Error::Form)?;
+        // The set of the snapshot can retire its own root: then no snapshot of that root installs.
+        retired.check(root.algorithm(), None).map_err(Error::Retired)?;
         (Id::from_cbor(named).map_err(|_| Error::Form)? == *authority).ok_or(Error::Authority)?;
         let issued = Duration::from_nanos(*issued);
         let digest = crypto::sha256(bytes);
@@ -260,7 +267,7 @@ impl Trust {
         }
         (issued <= now).ok_or(Error::Future)?;
         (now < self.schedule.end(issued)?).ok_or(Error::Stale)?;
-        let snapshot = Snapshot::read(issued, digest, issuers, workloads, *limits)?;
+        let snapshot = Snapshot::read(issued, digest, issuers, workloads, retired, *limits)?;
         self.schedule.raise(issued);
         self.installed = Some(snapshot);
         Ok(())
@@ -466,6 +473,7 @@ struct Snapshot {
     digest: [u8; 32],
     issuers: BTreeMap<Id<Authority>, Issuer>,
     workloads: BTreeMap<Id<Workload>, Member>,
+    retired: Retired,
 }
 
 /// A workload of a snapshot.
@@ -484,6 +492,7 @@ impl Snapshot {
         digest: [u8; 32],
         issuers: &[Value<'_>],
         workloads: &[Value<'_>],
+        retired: Retired,
         limits: Limits,
     ) -> Result<Self, Error> {
         // Each issuer has one or two keys, so the count bounds the work before the first trusted key.
@@ -517,6 +526,7 @@ impl Snapshot {
             digest,
             issuers: by_authority,
             workloads: by_workload,
+            retired,
         })
     }
 }
@@ -584,11 +594,13 @@ impl View<'_> {
     /// # Errors
     ///
     /// [`workload::Error::Unregistered`] if the snapshot has no registration of the workload, and the errors of
-    /// [`workload::admits`].
+    /// [`workload::admits`]. [`workload::Error::Retired`] if the retired set of the snapshot retires the issuer key or
+    /// the `cnf` key of the credential.
     pub fn admits(&self, verified: &credential::Verified<'_, '_>) -> Result<(), workload::Error> {
         let Subject::Workload(name) = &verified.claims().subject else {
             return Err(workload::Error::Possession);
         };
+        workload::accepted(&self.snapshot.retired, verified)?;
         let member = self.snapshot.workloads.get(name).ok_or(workload::Error::Unregistered)?;
         Admitted {
             issuer: &member.issuer,
@@ -598,6 +610,13 @@ impl View<'_> {
             revoked: &member.revoked,
         }
         .admits(verified)
+    }
+
+    /// The retired set of the authority at the issue of the snapshot. A verifier of another credential of the authority
+    /// checks its algorithms with [`Retired::check`].
+    #[must_use]
+    pub const fn retired(&self) -> &Retired {
+        &self.snapshot.retired
     }
 
     /// The time of the issue of the snapshot, since the Unix epoch.
@@ -645,6 +664,8 @@ impl Draft {
         let earliest = issued.earliest().map_err(Error::Time)?;
         let issued = u64::try_from(earliest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         let issuers = records(store, Kind::Issuer, limits.keys, Limit::Keys).await?;
+        let retired = store.read(&retire::key(authority)).await.map_err(Failure::Store)?;
+        let retired = Retired::parse(retired.as_ref(), limits).ok_or(Error::Form)?.form();
         let registrations = records(store, Kind::Workload, limits.items, Limit::Items).await?;
         let mut keys = 0_usize;
         let mut authorities = Vec::with_capacity(issuers.len());
@@ -687,6 +708,7 @@ impl Draft {
             Value::Unsigned(issued),
             Value::Array(issuers.iter().map(|record| Value::Bytes(&record.data)).collect()),
             Value::Array(members),
+            Value::Bytes(&retired),
         ]);
         let payload = cbor::encode(&payload, limits).map_err(|error| Error::Cose(cose::Error::Cbor(error)))?;
         let protected = match cose::alg(root.algorithm()) {
@@ -783,6 +805,8 @@ pub enum Error {
     Missing,
     /// The snapshot is at or after the end of its maximum age. Refresh.
     Stale,
+    /// The retired set of the snapshot retires the algorithm of the root. Configure a root of an accepted algorithm.
+    Retired(Primitive),
     /// The snapshot is older than the installed one.
     Rollback,
     /// The snapshot has the time of issue of the installed one and other bytes, or two members with one name, or a
@@ -814,6 +838,9 @@ impl fmt::Display for Error {
             Self::Uncertain => f.write_str("the time reading is less certain than the declared uncertainty"),
             Self::Missing => f.write_str("no trust snapshot is installed"),
             Self::Stale => f.write_str("the trust snapshot is past its maximum age"),
+            Self::Retired(primitive) => {
+                write!(f, "the trust snapshot retires {primitive:?}, the algorithm of its root")
+            }
             Self::Rollback => f.write_str("the trust snapshot is older than the installed one"),
             Self::Inconsistent => f.write_str("the trust snapshot is not consistent"),
             Self::Future => f.write_str("the trust snapshot is from after the time of the check"),

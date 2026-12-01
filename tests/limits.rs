@@ -26,7 +26,8 @@ fn named_classes(lines: &[&str], at: usize) -> Vec<String> {
         .iter()
         .rev()
         .map(|line| line.trim_start())
-        .skip_while(|line| line.starts_with("#["))
+        // An attribute can take several lines, such as an `#[expect]` with its reason. An item or a blank line ends it.
+        .skip_while(|line| !line.is_empty() && !line.starts_with("///") && !line.ends_with(['}', ';']))
         .take_while(|line| line.starts_with("///"))
         .filter_map(|line| line.split("Cost class: [`").nth(1))
         .map(|rest| rest.split('`').next().unwrap_or_default().to_owned())

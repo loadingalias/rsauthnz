@@ -169,6 +169,7 @@ fn anchor(anchor: &Anchor) -> Value<'_> {
         Role::AccountState(account) => (5, account.to_cbor()),
         Role::Account(account) => (6, account.to_cbor()),
         Role::Name(digest) => (7, Value::Bytes(digest)),
+        Role::Retired(authority) => (8, authority.to_cbor()),
     };
     let end = anchor.end.map_or(Value::Null, |end| {
         Value::Array(vec![
@@ -200,6 +201,7 @@ fn read_anchor(value: &Value<'_>) -> Option<Anchor> {
         [Value::Unsigned(5), owner] => Role::AccountState(Id::from_cbor(owner).ok()?),
         [Value::Unsigned(6), owner] => Role::Account(Id::from_cbor(owner).ok()?),
         [Value::Unsigned(7), Value::Bytes(digest)] => Role::Name(<[u8; 32]>::try_from(*digest).ok()?),
+        [Value::Unsigned(8), owner] => Role::Retired(Id::from_cbor(owner).ok()?),
         _ => return None,
     };
     let end = match end {

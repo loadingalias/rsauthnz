@@ -228,6 +228,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Authority` | The owner holds none of the requested permissions, or does not hold the permission of a use now | Refuse |
 | `Error::NotEnrolled` | The store holds no identity of the agent, or the agent has another owner | Refuse |
 | `Error::NoGrant` | The agent has no grant of the owner: none was given, it was revoked, or the agent was revoked | Refuse |
+| `Error::Retired(primitive)` | The authority retired each component of the key of the agent, of the issuer key, or of the proof ([Retire a broken algorithm](algorithm-retirement.md)) | The agent rotates its key under an accepted composite, or enrolls again |
 | `Error::Principal` | The evidence of a request is not of an agent credential | Refuse |
 | `Error::Issuer` | Another authority issued the credential of the request | Refuse |
 | `Error::Owner` | The credential names another owner than the identity of the agent | Refuse |

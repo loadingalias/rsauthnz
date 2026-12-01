@@ -147,16 +147,17 @@ start returned. Keep the count of each shard in its copy, so that an insert writ
 Implement [`Store::read`]. It gives the current [`Record`] of a [`Key`]: its version, its end, and its record form.
 It gives `None` when no record has the key. It is a keyed read, and it never scans other records.
 
-Implement [`Store::read_pair`] when you upgrade an existing binding. Read both keys under one lock or in one database snapshot.
-One indexed database query can return both rows in one round trip. Map the rows back to the two requested positions.
-Return `None` at each missing position. If both keys match, return the same result twice.
+Implement [`Store::read_keys`]. It reads up to 4 keys in one store state: under one lock, or in one database snapshot.
+One indexed query, such as `WHERE key IN (…)`, or one batch read returns the rows in one round trip. Map the rows back
+to the requested positions. Return `None` at each missing position. If two keys match, return the same result at
+both positions.
 
 Store each key and each record form as opaque bytes. The first byte of a key names the [`Kind`] of its record, and
 [`Kind::of`] gives it. The binding stores the records of every kind in the same way. These include the records that
 the driver writes for itself: the mark record ([`Kind::Mark`]) and the replay floor ([`Kind::ReplayFloor`]).
 
 [`Store::read`]: rsauthnz::store::Store::read
-[`Store::read_pair`]: rsauthnz::store::Store::read_pair
+[`Store::read_keys`]: rsauthnz::store::Store::read_keys
 [`Record`]: rsauthnz::store::Record
 [`Key`]: rsauthnz::transition::Key
 [`Kind`]: rsauthnz::store::Kind

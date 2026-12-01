@@ -99,9 +99,9 @@ impl Store for Gated {
         Store::read(&mut self.memory, key).await
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], Error> {
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], Error> {
         self.pass().await;
-        self.memory.read_pair(keys).await
+        self.memory.read_keys(keys).await
     }
 
     async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, Error> {

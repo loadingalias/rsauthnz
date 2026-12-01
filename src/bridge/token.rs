@@ -324,7 +324,7 @@ impl Bridge {
         (form_valid && challenged == code.challenge).ok_or(Error::Verifier)?;
         let (identity_key, grant_key) = self.keys(&code);
         let [identity, record_of_grant] = store
-            .read_pair([&identity_key, &grant_key])
+            .read_keys([&identity_key, &grant_key])
             .await
             .map_err(Failure::Store)?;
         let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
@@ -423,7 +423,7 @@ impl Bridge {
     ) -> Result<Exchange, Failure<S::Error>> {
         let (identity_key, grant_key) = self.keys(code);
         let [identity, record_of_grant] = store
-            .read_pair([&identity_key, &grant_key])
+            .read_keys([&identity_key, &grant_key])
             .await
             .map_err(Failure::Store)?;
         (identity.is_some() || record_of_grant.is_some()).ok_or(Error::Code)?;

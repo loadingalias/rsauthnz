@@ -247,6 +247,7 @@ of the same `Auth` instead: `.bridge(clients, resources, scopes)`, and your cons
 | Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
 | Entropy | One root generator from the operating system. A copy of the process that a fork made refuses each draw |
 | Expiry | At most once each second, a request that takes a driver first removes ended records |
+| Algorithm retirement | `auth.retire(&access, retirement)` retires a broken signature primitive. Each passkey, session, CLI, and agent request that depends only on it refuses at its next check ([Retire a broken algorithm](algorithm-retirement.md)) |
 
 ## Before production
 

@@ -449,7 +449,8 @@ fn full_recovery_reads_one_code_and_one_revision_at_any_cli_count() {
             &mut site.node.driver,
         ))
         .unwrap();
-        assert_eq!((store.reads, store.ranges), (1, 1));
+        // The record of the code and the retired set, in one call.
+        assert_eq!((store.reads, store.pairs, store.ranges), (2, 1, 1));
         let (proposal, plan, opening) = attempt.propose(&[]).unwrap();
         let work = (proposal.dependencies().len(), proposal.changes().len());
         assert_eq!(*size.get_or_insert(work), work);

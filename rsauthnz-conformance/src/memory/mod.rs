@@ -773,7 +773,7 @@ impl Store for Memory {
         Ok(binding.store.records.get(key).cloned())
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], Error> {
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], Error> {
         let binding = self.serving()?;
         Ok(keys.map(|key| binding.store.records.get(key).cloned()))
     }

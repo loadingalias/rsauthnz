@@ -13,7 +13,7 @@
 //! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the sessions of the account |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…}]` with each ID in base64url, and the sessions of `GET /sessions` |
+//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
@@ -293,6 +293,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, account) = self.session(request).await?;
         let passkeys = self.auth.passkeys(&account).await.map_err(problem)?;
         let page = self.auth.list(&access).await.map_err(problem)?;
+        let retired = self.auth.retired().await.map_err(problem)?;
         let rp_id = self.auth.relying_party().id();
         reply(|place| {
             place.object(|object| {
@@ -303,13 +304,23 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 object.member("passkeys").array(|items| {
                     for passkey in &passkeys {
                         items.item().object(|item| {
-                            item.member("id").base64url(passkey.credential().id())?;
-                            item.member("name").str(passkey.credential().name())
+                            let credential = passkey.credential();
+                            item.member("id").base64url(credential.id())?;
+                            item.member("name").str(credential.name())?;
+                            item.member("retired").bool(!retired.accepts(credential.algorithm()))
                         })?;
                     }
                     Ok(())
                 })?;
-                object.member("sessions").array(|items| sessions(items, &page, &access))
+                object
+                    .member("sessions")
+                    .array(|items| sessions(items, &page, &access))?;
+                object.member("retired").array(|items| {
+                    for retirement in retired.retirements() {
+                        items.item().str(retirement.primitive.name())?;
+                    }
+                    Ok(())
+                })
             })
         })
     }

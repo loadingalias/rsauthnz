@@ -49,11 +49,14 @@ verifier.
 
 ## Issue the first credential
 
-1. Read the issuer record and the registration record of the workload with `Store::read`.
+1. Read the issuer record, the registration record of the workload, and the record of the retired set of the issuer
+   (`retire::key(&issuer_authority)`) with one `Store::read_keys`.
 2. Make the `Request`: the `OperationId` of the operation, `By::Issue(&evidence)` with the evidence of the
    principal that asks, the audience, the lifetime, and `replace: None`. A `None` lifetime is one hour
    (`workload::LIFETIME_DEFAULT`), or `lifetime_max` when it is shorter.
-3. Call `Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, now, limits)`.
+3. Call `Pending::new(request, &issuer_record, &registration_record, retired_record.as_ref(), &policy, &mut driver,
+   now, limits)`. A retired algorithm of the issuer key, of the registered key, or of a new key issues nothing
+   ([Retire a broken algorithm](algorithm-retirement.md)).
 4. Give the bytes of `pending.to_be_signed()` to custody. Custody signs them with the current issuer key.
 5. Call `pending.finish(&signature, &mut budget)`. It verifies the signature with the issuer key, and it puts the
    credential into the proposal. It gives the `Proposal`, its `Plan`, and a `credential::Awaiting` value, which holds
@@ -257,8 +260,10 @@ A verifier chooses what it reads:
 | Reads a trust snapshot | The issuers and the registrations of a signed snapshot of the authority ([Refresh trust with snapshots](trust-snapshots.md)) | After the refresh that installs a snapshot issued after the change |
 | Reads nothing | Its configuration, to make `Issuer` with `Issuer::new`. During a routine issuer rotation, it adds the previous key with `profile.with_previous(previous_key, until)` | When the credential ends |
 
-A verifier that reads the current state makes two keyed reads, and then calls
-`workload::admits(&verified, registration_record.as_ref(), limits)`. The credential must be a workload credential of
+A verifier that reads the current state reads the registration record and the record of the retired set of the issuer
+in one `Store::read_keys`, and then calls `workload::admits(&verified, registration_record.as_ref(),
+retired_record.as_ref(), limits)`. It gives `Error::Retired` when each component of the issuer key or of the `cnf`
+key is retired. The credential must be a workload credential of
 the issuer of the registration, for its workload, with the registered key as its `cnf` key. It gives
 `Error::Possession` for another purpose, issuer, workload, or `cnf` key, such as a signed receipt with no `cnf` key.
 It gives `Error::Revoked` for a serial below the generation or revoked, and `Error::Unregistered` for no record. The
@@ -382,7 +387,7 @@ let registration_record = ready(memory.read(&Registration::store_key(&runner)))?
 let operation = OperationId::new(b"issue-1")?;
 let request = Request { operation, by: By::Issue(&operator), audience: &build, lifetime: None, replace: None };
 let pending =
-    Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, now, Limits::default())?;
+    Pending::new(request, &issuer_record, &registration_record, None, &policy, &mut driver, now, Limits::default())?;
 
 // 3. Custody signs, and `finish` puts the credential into the proposal. Only the accepted commit releases it.
 let budget = || SignatureBudget::new(&Limits::default());
@@ -403,7 +408,7 @@ let verified = profile.verify(credential.as_bytes(), now, &mut budget())?;
 let evidence = verified.possession(&prove(b"challenge-1", now)?, b"challenge-1", now, &mut budget())?;
 assert_eq!(evidence.subject(), &Principal::Workload(runner.clone()));
 let current = ready(memory.read(&Registration::store_key(&runner)))?;
-workload::admits(&verified, current.as_ref(), Limits::default())?;
+workload::admits(&verified, current.as_ref(), None, Limits::default())?;
 
 // 5. At half its lifetime, the workload renews with its credential and a proof over the binding of the challenge of
 // the issuer to its request. Each issuance writes the registration, so read it again.
@@ -414,7 +419,7 @@ let by = By::Renew { credential: credential.as_bytes(), proof: &proof, challenge
 let request = Request { operation, by, audience: &build, lifetime: None, replace: None };
 let registration_record = current.ok_or("no registration")?;
 let pending =
-    Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, later, Limits::default())?;
+    Pending::new(request, &issuer_record, &registration_record, None, &policy, &mut driver, later, Limits::default())?;
 let signature = issuer_secret.sign_deterministic(&pending.to_be_signed(), &[])?;
 let (proposal, plan, awaiting) = pending.finish(signature.as_bytes(), &mut budget())?;
 let renewed = awaiting.release(commit(&mut driver, &mut memory, proposal, plan)?)?;
@@ -437,7 +442,7 @@ let by = By::Issue(&operator);
 let request = Request { operation, by, audience: &build, lifetime: None, replace: Some(replace) };
 let registration_record = ready(memory.read(&Registration::store_key(&runner)))?.ok_or("no registration")?;
 let pending =
-    Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, later, Limits::default())?;
+    Pending::new(request, &issuer_record, &registration_record, None, &policy, &mut driver, later, Limits::default())?;
 let signature = issuer_secret.sign_deterministic(&pending.to_be_signed(), &[])?;
 let (proposal, plan, awaiting) = pending.finish(signature.as_bytes(), &mut budget())?;
 let replacement = awaiting.release(commit(&mut driver, &mut memory, proposal, plan)?)?;
@@ -445,9 +450,9 @@ let replacement = awaiting.release(commit(&mut driver, &mut memory, proposal, pl
 // A verifier that reads the current registration admits the new host and refuses the old one.
 let current = ready(memory.read(&Registration::store_key(&runner)))?;
 let verified = profile.verify(replacement.as_bytes(), later, &mut budget())?;
-workload::admits(&verified, current.as_ref(), Limits::default())?;
+workload::admits(&verified, current.as_ref(), None, Limits::default())?;
 let verified = profile.verify(renewed.as_bytes(), later, &mut budget())?;
-assert_eq!(workload::admits(&verified, current.as_ref(), Limits::default()), Err(workload::Error::Revoked));
+assert_eq!(workload::admits(&verified, current.as_ref(), None, Limits::default()), Err(workload::Error::Revoked));
 ```
 
 ## Errors
@@ -464,6 +469,7 @@ release of a credential refuses with a `credential::Release` ([Release a credent
 | `Ceiling` | The lifetime is past `lifetime_max`, or the end is past `not_after` | Ask for a shorter lifetime, or give the issuer a new ceiling |
 | `Possession` | The current credential of a renewal names another workload or another `cnf` key than the registration, or `admits` got a credential of another purpose, issuer, workload, or `cnf` key | Refuse |
 | `Revoked` | The serial of the credential is below the generation or revoked: a rotation, a recovery, or a revocation ended it | An operator issues a new credential |
+| `Retired(primitive)` | The authority retired each component of the issuer key, of the registered key, of the new key, or of the `cnf` key ([Retire a broken algorithm](algorithm-retirement.md)) | The workload renews under a rotated issuer key, or registers a key of an accepted algorithm |
 | `Unregistered` | `admits` got no registration record | An operator registers the workload again ([After a restore](#after-a-restore)) |
 | `Target` | The issuance record of a revocation of one credential names another issuer, workload, or purpose, the credential ended, or a revocation ended it | Name a live credential of the workload, or `Target::All` |
 | `Revocations` | The registration holds `REVOKED_MAX` revoked credentials that did not end | Revoke all credentials, or wait for one of them to end |

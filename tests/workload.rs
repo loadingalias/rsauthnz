@@ -21,6 +21,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::evidence::Evidence;
 use rsauthnz::id::{Audience, Authority, AuthorityVersion, Human, Id, Principal, Workload};
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::retire;
 use rsauthnz::store::driver::{Answer, Driver, Lookup, PAGE, Plan};
 use rsauthnz::store::{self, Journal, Kind, Profile, Record, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -163,7 +164,7 @@ fn ceiling() -> Ceiling {
 }
 
 /// The policy of the tests: the operator can issue, recover, and revoke on the resource of the workload, and rotate the
-/// key of the issuer. The workload can renew and rotate on its resource.
+/// key of the issuer and retire an algorithm. The workload can renew and rotate on its resource.
 struct Permits;
 
 impl Policy for Permits {
@@ -182,7 +183,7 @@ impl Policy for Permits {
             && modes.iter().any(|mode| mode.action() == *request.action);
         let on_issuer = *request.resource == workload::issuer_resource(&authority())
             && *request.principal == Principal::Human(operator())
-            && *request.action == Mode::RotateIssuer.action();
+            && (*request.action == Mode::RotateIssuer.action() || *request.action == retire::action());
         (on_workload || on_issuer).then(|| Permit {
             principal: request.principal.clone(),
             action: request.action.clone(),
@@ -341,17 +342,25 @@ impl Host {
         let profile = self.issuer().profile(&self::audience(audience), Limits::default())?;
         let verified = profile.verify(credential.as_bytes(), now, &mut budget())?;
         let registration = self.registration();
-        workload::admits(&verified, registration.as_ref(), Limits::default())
+        let retired = self.retired();
+        workload::admits(&verified, registration.as_ref(), retired.as_ref(), Limits::default())
+    }
+
+    /// The record of the retired set of the issuer.
+    fn retired(&mut self) -> Option<Record> {
+        self.node.read(&retire::key(&authority()))
     }
 
     /// The pending issuance of `request` at `now`, from the current records.
     fn pending(&mut self, request: Request<'_>, now: Reading) -> Result<Pending, Error> {
         let issuer = self.node.read(&Issuer::store_key(&authority())).unwrap();
         let registration = self.registration().unwrap();
+        let retired = self.retired();
         Pending::new(
             request,
             &issuer,
             &registration,
+            retired.as_ref(),
             &Permits,
             &mut self.node.driver,
             now,
@@ -1156,7 +1165,7 @@ fn a_verifier_admits_only_a_credential_of_the_issuer_with_the_registered_key() {
     let verified = profile.verify(&receipt, at(1), &mut budget()).unwrap();
     let registration = host.registration();
     assert_eq!(
-        workload::admits(&verified, registration.as_ref(), Limits::default()),
+        workload::admits(&verified, registration.as_ref(), None, Limits::default()),
         Err(Error::Possession)
     );
 
@@ -1179,7 +1188,7 @@ fn a_verifier_admits_only_a_credential_of_the_issuer_with_the_registered_key() {
     .unwrap();
     let verified = profile.verify(&foreign, at(1), &mut budget()).unwrap();
     assert_eq!(
-        workload::admits(&verified, registration.as_ref(), Limits::default()),
+        workload::admits(&verified, registration.as_ref(), None, Limits::default()),
         Err(Error::Possession)
     );
     // The control: the credential of the issuer with the registered key is admitted.
@@ -1254,6 +1263,7 @@ fn the_same_request_under_two_issuers_binds_two_requests() {
         issuance("i-1", &operator, &build),
         &issuer,
         &registration,
+        None,
         &Permits,
         &mut host.node.driver,
         at(1),

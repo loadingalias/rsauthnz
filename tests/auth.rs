@@ -166,8 +166,8 @@ impl Store for Held {
         Store::read(&mut self.memory, key).await
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], memory::Error> {
-        self.memory.read_pair(keys).await
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], memory::Error> {
+        self.memory.read_keys(keys).await
     }
 
     async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, memory::Error> {

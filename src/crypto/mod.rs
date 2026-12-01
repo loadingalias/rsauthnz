@@ -136,6 +136,44 @@ impl Algorithm {
         }
     }
 
+    /// The signature primitives of the profile: one, or the two components of a composite, the post-quantum one
+    /// first. A retirement names a primitive ([`crate::retire`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn primitives(self) -> &'static [Primitive] {
+        match self {
+            Self::Ed25519 => &[Primitive::Ed25519],
+            Self::Es256 => &[Primitive::EcdsaP256],
+            Self::Es384 => &[Primitive::EcdsaP384],
+            Self::Rs256 | Self::Ps256 => &[Primitive::Rsa],
+            Self::MlDsa65 => &[Primitive::MlDsa65],
+            Self::MlDsa65Ed25519 => &[Primitive::MlDsa65, Primitive::Ed25519],
+            Self::MlDsa65EcdsaP256 => &[Primitive::MlDsa65, Primitive::EcdsaP256],
+            Self::SlhDsaSha2_128s => &[Primitive::SlhDsaSha2_128s],
+        }
+    }
+
+    /// The number of the profile in a record.
+    pub(crate) const fn number(self) -> u64 {
+        match self {
+            Self::Ed25519 => 1,
+            Self::Es256 => 2,
+            Self::Es384 => 3,
+            Self::Rs256 => 4,
+            Self::Ps256 => 5,
+            Self::MlDsa65 => 6,
+            Self::MlDsa65Ed25519 => 7,
+            Self::MlDsa65EcdsaP256 => 8,
+            Self::SlhDsaSha2_128s => 9,
+        }
+    }
+
+    /// The profile of the number `number` of a record, or `None` for another number.
+    pub(crate) fn from_number(number: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|algorithm| algorithm.number() == number)
+    }
+
     /// The signature checks of one signature: one for each component.
     const fn checks(self) -> usize {
         match self {
@@ -200,6 +238,77 @@ pub enum Authentication {
     PostQuantum,
     /// A classical signature only. It gives no post-quantum authentication.
     Classical,
+}
+
+/// A signature primitive of the registry: a profile alone, or a component of a composite ([`Algorithm::primitives`]).
+/// An operator retires a primitive when it breaks ([`crate::retire`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Primitive {
+    /// Ed25519.
+    Ed25519,
+    /// ECDSA with P-256.
+    EcdsaP256,
+    /// ECDSA with P-384.
+    EcdsaP384,
+    /// RSA, with each padding of the registry.
+    Rsa,
+    /// ML-DSA-65.
+    MlDsa65,
+    /// SLH-DSA-SHA2-128s.
+    SlhDsaSha2_128s,
+}
+
+impl Primitive {
+    /// Each primitive of the registry.
+    pub const ALL: [Self; 6] = [
+        Self::Ed25519,
+        Self::EcdsaP256,
+        Self::EcdsaP384,
+        Self::Rsa,
+        Self::MlDsa65,
+        Self::SlhDsaSha2_128s,
+    ];
+
+    /// The name of the primitive in a page or a log: `ed25519`, `ecdsa-p256`, `ecdsa-p384`, `rsa`, `ml-dsa-65`, or
+    /// `slh-dsa-sha2-128s`.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::EcdsaP256 => "ecdsa-p256",
+            Self::EcdsaP384 => "ecdsa-p384",
+            Self::Rsa => "rsa",
+            Self::MlDsa65 => "ml-dsa-65",
+            Self::SlhDsaSha2_128s => "slh-dsa-sha2-128s",
+        }
+    }
+
+    /// Whether the primitive gives post-quantum authentication.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn post_quantum(self) -> bool {
+        matches!(self, Self::MlDsa65 | Self::SlhDsaSha2_128s)
+    }
+
+    /// The number of the primitive in a record.
+    pub(crate) const fn number(self) -> u64 {
+        match self {
+            Self::Ed25519 => 1,
+            Self::EcdsaP256 => 2,
+            Self::EcdsaP384 => 3,
+            Self::Rsa => 4,
+            Self::MlDsa65 => 5,
+            Self::SlhDsaSha2_128s => 6,
+        }
+    }
+
+    /// The primitive of the number `number` of a record, or `None` for another number.
+    pub(crate) fn from_number(number: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|primitive| primitive.number() == number)
+    }
 }
 
 /// A public key that verifies the signatures of one algorithm.

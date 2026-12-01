@@ -55,9 +55,14 @@ async function load() {
   $("account").textContent = `${account.displayName} (${account.name})`;
   $("rename").elements.namedItem("name").value = account.name;
   $("rename").elements.namedItem("displayName").value = account.displayName;
+  // A retired algorithm signs in no more. The recovery code depends on no algorithm, so it is the path back.
+  $("retired").hidden = account.retired.length === 0;
+  $("retired").textContent = `This site retired ${account.retired.join(", ")}. A passkey of a retired algorithm `
+    + "no longer signs in. If each of your authenticators offers only retired algorithms, you can recover with your "
+    + "recovery code, but you cannot add a passkey.";
   $("passkeys").replaceChildren(...account.passkeys.map((passkey) => {
     const item = document.createElement("li");
-    item.textContent = passkey.name || "(no name)";
+    item.textContent = (passkey.name || "(no name)") + (passkey.retired ? " (retired algorithm: no longer signs in)" : "");
     const rename = document.createElement("button");
     rename.textContent = "Rename";
     rename.onclick = () => run(async () => {

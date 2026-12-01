@@ -244,8 +244,8 @@ impl Store for Ended {
         Ok(None)
     }
 
-    async fn read_pair(&mut self, _: [&Key; 2]) -> Result<[Option<Record>; 2], !> {
-        Ok([None, None])
+    async fn read_keys<const N: usize>(&mut self, _: [&Key; N]) -> Result<[Option<Record>; N], !> {
+        Ok([const { None }; N])
     }
 
     async fn commit(&mut self, _: &Proposal, _: Instance) -> Result<Commit, !> {
@@ -392,7 +392,7 @@ impl Store for Records {
         Ok(self.0.get(key).cloned())
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], !> {
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], !> {
         Ok(keys.map(|key| self.0.get(key).cloned()))
     }
 

@@ -1002,5 +1002,7 @@ fn a_page_that_ends_within_the_records_of_an_agent_gives_it_on_the_next_page() {
 
 #[path = "bridge.rs"]
 mod bridge;
+#[path = "retire.rs"]
+mod retire;
 #[path = "signature.rs"]
 mod signature;

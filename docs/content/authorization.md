@@ -137,8 +137,12 @@ agent never asserts its own owner.
 4. For an operation that commits, take the proposal from `scope.propose(operation, request, now)`. Add the changes of
    the operation, and commit it ([Make a transition](transitions.md)).
 
-The check reads the identity of the agent and its grant from one store state (`Store::read_pair`). Then it refuses
-with a `grant::Error` ([Errors](grants.md#errors)) in this order:
+The check reads the identity of the agent, its grant, and the retired set of the authority from one store state
+(`Store::read_keys`). Then it refuses with a `grant::Error` ([Errors](grants.md#errors)) in this order:
+
+0. `Retired`: each component of the algorithm of the proof, or of the issuer key of the credential, is retired
+   ([Retire a broken algorithm](algorithm-retirement.md)). With one retired component of a composite, the check
+   serves, and `granted.authentication()` names the remaining guarantee, such as `Authentication::PostQuantum`.
 
 1. `Principal`: the evidence is not of an agent credential of the purpose `rsauthnz:agent` (`grant::purpose()`), or of
    a bearer token of the purpose `rsauthnz:bridge` (`bridge::purpose()`).
@@ -164,7 +168,7 @@ the grant deadline, the end of the permit of the owner, and the end of the crede
 
 `Granted::enforce` keeps no copy of the state. It refuses another action or resource with `Permission`, another
 policy version with `Policy`, and a time at or after the deadline with `Expired`. Then it reads the identity and the
-grant again with one `Store::read_pair`. It refuses with `NotEnrolled` after a revocation of the agent, `Key` after a
+grant again with one `Store::read_keys`. It refuses with `NotEnrolled` after a revocation of the agent, `Key` after a
 rotation, `NoGrant` after a revocation of the grant, and `Revision` after a change. Thus pending work and a streamed
 response stop at their next use.
 

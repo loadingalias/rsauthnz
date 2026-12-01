@@ -343,6 +343,7 @@ gives its recovery, and `?` in a handler gives the `rsauthnz_http::Problem` of i
 | `Credential` | The assertion has no user handle of 32 bytes, or the store has no record of its credential under this relying party and that handle, and no removal mark | `Refuse`. A registration finish that comes late can still commit the passkey, so the provider keeps it |
 | `Removed` | The store has no record of the credential, and has its removal mark: a removal ended the passkey, and no registration writes it again | `Forget`: tell the provider to forget the passkey, and sign in with another one |
 | `Signature` | The signature of an assertion does not verify with the stored key | `Refuse` |
+| `Retired(primitive)` | The authority retired the algorithm of the passkey. The registration options no longer offer it, and a registration of it refuses ([Retire a broken algorithm](algorithm-retirement.md)) | `Refuse`: sign in with another passkey, or recover |
 | `Name` | A display name is empty or has more than 256 bytes, or an account name is outside its form | `Refuse` |
 | `Taken` | Another account holds the account name | `Refuse`: choose another name |
 | `Account` | The account has no account record in the directory | `Refuse` |

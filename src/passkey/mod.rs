@@ -159,10 +159,11 @@ use crate::authz;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::cose::{self, Key, TrustedKey};
-use crate::crypto::{self, Algorithm};
+use crate::crypto::{self, Algorithm, Primitive};
 use crate::evidence::{Backup, Evidence, Method};
 use crate::id::{Action, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
+use crate::retire::{self, Retired};
 use crate::session::{self, Access, Opening, Sessions};
 use crate::store::driver::{self, Driver, Plan, record};
 use crate::store::journal::Role;
@@ -427,6 +428,7 @@ impl RelyingParty {
             .await
             .map_err(Failure::Store)?;
         (records.len() < CREDENTIALS_MAX).ok_or(Error::Full)?;
+        let retired = self.retired(store).await?;
         let mut excluded = Vec::with_capacity(records.len());
         for (_, record) in &records {
             let (_, _, credential) = credential_form(&record.data, self.limits)?;
@@ -469,7 +471,7 @@ impl RelyingParty {
                 data: encode(&form),
             })
             .map_err(Error::from)?;
-        let options = self.options(user, &challenge, &excluded)?;
+        let options = self.options(user, &challenge, &excluded, &retired)?;
         proposal
             .prepare(Prepared::new(options, key, version))
             .map_err(Error::from)?;
@@ -482,7 +484,13 @@ impl RelyingParty {
     /// # Errors
     ///
     /// [`Error::Dit`] if this build on this CPU cannot encode the challenge with data-independent timing.
-    pub(crate) fn options(&self, user: &User<'_>, challenge: &[u8], excluded: &[Credential]) -> Result<Vec<u8>, Error> {
+    pub(crate) fn options(
+        &self,
+        user: &User<'_>,
+        challenge: &[u8],
+        excluded: &[Credential],
+        retired: &Retired,
+    ) -> Result<Vec<u8>, Error> {
         // Each name can grow six times by its escapes, and base64url makes each ID and the challenge less than twice as
         // long. Each passkey has less than 128 more bytes, and the rest is less than 1 KiB.
         let names = self.id.len() + self.name.len() + user.name.as_str().len() + user.display_name.len();
@@ -502,7 +510,9 @@ impl RelyingParty {
                     })?;
                     options.member("challenge").base64url_secret(dit, challenge)?;
                     options.member("pubKeyCredParams").array(|params| {
-                        for alg in OFFERED {
+                        // A retired algorithm is not offered, so a new passkey has an accepted one.
+                        let offered = ALGORITHMS.iter().zip(OFFERED);
+                        for (_, alg) in offered.filter(|(algorithm, _)| retired.accepts(**algorithm)) {
                             params.item().object(|param| {
                                 param.member("type").str("public-key")?;
                                 param.member("alg").i64(alg)
@@ -679,6 +689,7 @@ impl RelyingParty {
             self.free(store, name).await?;
         }
         let credential = self.verify(response, &response.client_data.challenge)?;
+        let retired = self.retired(store).await?;
         (self.epoch(store, &handle).await? == epoch).ok_or(Error::Challenge)?;
         let enrollments = epoch.enrollments(store).await?;
         let records = store
@@ -697,6 +708,7 @@ impl RelyingParty {
             .read(Dependency::Version(ceremony.clone(), pending.version))
             .map_err(Error::from)?;
         proposal.change(Change::End(ceremony)).map_err(Error::from)?;
+        self.accept(&retired, credential.algorithm, &mut proposal)?;
         proposal.read(Dependency::Absent(key.clone())).map_err(Error::from)?;
         proposal
             .read(Dependency::Absent(self.removal_key(&handle, &credential.id)))
@@ -860,7 +872,12 @@ impl RelyingParty {
         let replay = Kind::Replay
             .key(&crypto::sha256(&[SIGN_IN_FORM.as_bytes(), challenge].concat()))
             .expect("a key of 33 bytes is valid");
-        let [floor, used] = store.read_pair([&floor_key, &replay]).await.map_err(Failure::Store)?;
+        let retired_key = retire::key(&self.authority);
+        let [floor, used, retired] = store
+            .read_keys([&floor_key, &replay, &retired_key])
+            .await
+            .map_err(Failure::Store)?;
+        let retired = retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         let floor = match floor {
             Some(floor) => {
                 let end = record::floor_end(&floor.data).ok_or(Error::Record)?;
@@ -885,6 +902,7 @@ impl RelyingParty {
             record,
             floor,
             replay,
+            retired,
         })
     }
 
@@ -1011,6 +1029,22 @@ impl RelyingParty {
         Kind::Removal
             .key(&[self.scope(handle), crypto::sha256(id)].concat())
             .expect("a removal key has 65 bytes")
+    }
+
+    /// The current retired set of the authority ([`crate::retire`]).
+    pub(crate) async fn retired<S: Store>(&self, store: &mut S) -> Result<Retired, Failure<S::Error>> {
+        let record = read(store, &retire::key(&self.authority)).await?;
+        Ok(retire::read(record.as_ref(), self.limits).map_err(|_| Error::Record)?)
+    }
+
+    /// Refuses a new passkey of `algorithm` that `retired` refuses, and adds the read of the set to `proposal`, so a
+    /// retirement before the commit makes it conflict.
+    pub(crate) fn accept(&self, retired: &Retired, algorithm: Algorithm, proposal: &mut Proposal) -> Result<(), Error> {
+        retired
+            .accepts(algorithm)
+            .ok_or(Error::Retired(algorithm.primitives()[0]))?;
+        proposal.read(retired.dependency(retire::key(&self.authority)))?;
+        Ok(())
     }
 
     /// The key of the pending record of the registration challenge `challenge`: [`Kind::Registration`] with the
@@ -1592,6 +1626,8 @@ pub struct SignInRecords {
     /// The read of the replay floor, and the key of the replay record of the challenge.
     floor: Dependency,
     replay: transition::Key,
+    /// The retired set of the authority, which the read gives with the replay floor.
+    retired: Retired,
 }
 
 impl SignInRecords {
@@ -1615,6 +1651,8 @@ impl SignInRecords {
     pub fn verify(self) -> Result<SignIn, Error> {
         // The key binds the user handle, so the record is of the account of the assertion.
         let stored = Form::read(&self.record.data, self.limits)?;
+        // A retired algorithm refuses before the signature work.
+        self.retired.check(stored.algorithm, None).map_err(Error::Retired)?;
         let assertion = &self.assertion;
         let (flags, reported, count, rest) =
             RelyingParty::authenticator_data(&self.id_hash, &assertion.authenticator_data)?;
@@ -1731,8 +1769,12 @@ impl SignIn {
             flags & USER_VERIFIED != 0,
             true,
             None,
-            Some(algorithm.report().authentication),
+            Some(algorithm),
         );
+        evidence.retirement(&records.retired, None).map_err(Error::Retired)?;
+        proposal
+            .read(records.retired.dependency(retire::key(&records.authority)))
+            .map_err(Error::from)?;
         evidence.backup = Some(reported);
         evidence.possible_clone = possible_clone;
         if let Some(credential) = update {
@@ -2009,6 +2051,9 @@ pub enum Error {
     UserVerification,
     /// The credential key has an algorithm outside the profile ([`ALGORITHMS`], Ed25519, and ESP256).
     Algorithm,
+    /// The authority retired the primitive of the algorithm of the passkey ([`crate::retire`]). Sign in with a passkey
+    /// of an accepted algorithm, or recover with the recovery code, which installs one.
+    Retired(Primitive),
     /// The credential key is not a valid key of its algorithm.
     Key,
     /// The credential ID is too long, or the response and the authenticator data have two IDs.
@@ -2089,6 +2134,7 @@ impl fmt::Display for Error {
             Self::UserPresence => f.write_str("the authenticator did not report the presence of the user"),
             Self::UserVerification => f.write_str("the authenticator did not verify the user"),
             Self::Algorithm => f.write_str("the credential key has an algorithm outside the profile"),
+            Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, the algorithm of the passkey"),
             Self::Key => f.write_str("the credential key is not valid"),
             Self::CredentialId => f.write_str("the credential ID is too long or not consistent"),
             Self::NotDiscoverable => f.write_str("the credential is not discoverable"),

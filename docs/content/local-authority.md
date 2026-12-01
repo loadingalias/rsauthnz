@@ -234,6 +234,7 @@ of the full log bound such an administrator, an issue refuses with `Error::Full`
 | Operation | Reads | Result |
 | --- | --- | --- |
 | `Authority::open(store, &grant, id, issuer, limits)` | The record of the authority | `Authority` |
+| `authority.with_retired(&site)` | — | The `Authority` that reads the retired set of `site`, such as the site that serves it, at each admission ([Retire a broken algorithm](algorithm-retirement.md)) |
 | `authority.issue(store, &grant, administrator, now, random, operation)` | The record of the authority, the current value, and the bindings of the authority | `(Proposal, Plan)`. The receipt gives the text of the value |
 | `authority.bootstrap(store, &value, holder, serial, now)` | The value record, and the bindings of the administrator | `Pending` |
 | `pending.to_be_signed()` | — | The bytes that custody signs |
@@ -260,6 +261,7 @@ administrator is one range read of its prefix, and it gives at most `ADMINISTRAT
 | `Form` | The text is not `rsauthnz-bootstrap-1-` and 64 lowercase hexadecimal digits | Refuse it |
 | `Dit` | This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on an AArch64 target where rscodec cannot detect DIT | Build with `-C target-feature=+dit` |
 | `Grant` | The host grant has another owner or origin than the authority or its bindings | Open the authority with its grant |
+| `Retired(primitive)` | The authority retired each component of the CLI key or of the issuer key of a call | Refuse the call. The CLI enrolls again with a key of an accepted algorithm |
 | `Issuer` | The custody key is not the issuer key of the authority or of its bindings | Open the authority with its issuer key |
 | `Unknown` | No valid record of the value: it is consumed or ended, or it is a value of another authority or issuer key | Ask the owner to issue a new value |
 | `Expired` | The end of the value passed | Ask the owner to issue a new value |

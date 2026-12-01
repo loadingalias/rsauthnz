@@ -34,7 +34,7 @@ use super::{HANDLE, ORIGIN, RP_ID, START, Site, alice, at, ready, wrong};
 /// The site of alice with her passkey, and the agent enrollment of the site.
 pub(super) struct World {
     pub(super) site: Site,
-    passkey: Passkey,
+    pub(super) passkey: Passkey,
     agents: Agents,
 }
 

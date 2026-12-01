@@ -33,6 +33,7 @@ pub mod oidc;
 pub mod passkey;
 pub mod random;
 pub mod recovery;
+pub mod retire;
 pub mod session;
 pub mod store;
 pub mod transition;

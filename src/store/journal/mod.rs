@@ -319,6 +319,9 @@ pub enum Role {
     /// The name record of a name in the directory ([`Kind::Name`]), with the digest of its key. The name is the owner of
     /// its turn, so two accounts never change one name at one time. It is no sign-in method.
     Name([u8; 32]),
+    /// The retired set of the authority ([`Kind::Retired`]). A restore keeps its current version, so no restore makes a
+    /// retired algorithm valid again. It is no sign-in method.
+    Retired(Id<Authority>),
 }
 
 /// The owner of an anchor: an account, the authority, or a name of the directory.
@@ -355,7 +358,7 @@ impl Role {
             | Self::Recovery(account)
             | Self::AccountState(account)
             | Self::Account(account) => Owner::Account(account),
-            Self::Administrator(authority) => Owner::Authority(authority),
+            Self::Administrator(authority) | Self::Retired(authority) => Owner::Authority(authority),
             Self::Name(digest) => Owner::Name(digest),
         }
     }

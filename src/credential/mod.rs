@@ -886,6 +886,11 @@ impl<'a> Verified<'a, '_> {
         self.confirmation.as_ref()
     }
 
+    /// The algorithm of the issuer key that verified the artifact.
+    pub(crate) fn algorithm(&self) -> Algorithm {
+        self.profile.cose.key.algorithm()
+    }
+
     /// The report of the profile of the issuer signature. Its `authentication` says if the artifact has post-quantum
     /// authentication. A `cnf` key has the same class, so the evidence of [`Self::possession`] has the same
     /// authentication.
@@ -986,9 +991,9 @@ impl<'a> Verified<'a, '_> {
 
     /// The evidence of the credential at `now`, which the `cnf` key `key` proved, or no key for a bearer token.
     fn evidence(&self, now: Reading, key: Option<&TrustedKey>) -> Evidence {
-        let (method, authentication) = match key {
-            Some(key) => (Method::KeyPossession, key.algorithm().report().authentication),
-            None => (Method::Bearer, self.report().authentication),
+        let (method, algorithm) = match key {
+            Some(key) => (Method::KeyPossession, key.algorithm()),
+            None => (Method::Bearer, self.profile.cose.key.algorithm()),
         };
         let mut evidence = Evidence::new(
             self.claims.subject.principal(),
@@ -997,7 +1002,7 @@ impl<'a> Verified<'a, '_> {
             false,
             false,
             None,
-            Some(authentication),
+            Some(algorithm),
         );
         evidence.artifact = Some(Artifact {
             claims: self.claims.clone(),
@@ -1006,6 +1011,8 @@ impl<'a> Verified<'a, '_> {
             end: self
                 .until
                 .map_or(self.claims.expires, |until| until.min(self.claims.expires)),
+            // A previous issuer key has the algorithm of the key of the profile.
+            algorithm: self.profile.cose.key.algorithm(),
         });
         evidence
     }

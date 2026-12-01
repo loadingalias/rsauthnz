@@ -199,7 +199,7 @@ pub(super) struct Counting<'m> {
     pub(super) reads: usize,
     pub(super) ranges: usize,
     pub(super) replay_fault: Option<ReplayFault>,
-    pairs: usize,
+    pub(super) pairs: usize,
     commits: usize,
 }
 
@@ -236,10 +236,10 @@ impl Store for Counting<'_> {
         Store::read(self.memory, key).await
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], memory::Error> {
-        self.reads += 2;
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], memory::Error> {
+        self.reads += N;
         self.pairs += 1;
-        self.memory.read_pair(keys).await
+        self.memory.read_keys(keys).await
     }
 
     async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, memory::Error> {
@@ -648,7 +648,8 @@ fn each_check_of_a_code_costs_one_keyed_read_when_the_store_grows_100_times() {
                 .recovery_options(&mut counting, &user, code, at(20), &mut site.random);
             refused += usize::from(ready(options).is_err());
         }
-        assert_eq!((refused, counting.reads, counting.ranges), (2, 3, 0));
+        // One keyed read for each check, and one more for the retired set of the options of the right code.
+        assert_eq!((refused, counting.reads, counting.ranges), (2, 4, 0));
     }
 }
 
@@ -678,14 +679,15 @@ fn a_code_is_its_32_digits_in_either_case_and_proves_only_its_own_account() {
 }
 
 #[test]
-fn a_valid_session_uses_one_paired_read_and_zero_writes_before_and_after_recovery() {
+fn a_valid_session_uses_one_store_call_and_zero_writes_before_and_after_recovery() {
     let check = |site: &mut Site, opened: &Opened, time| {
         let mut count = Counting::new(&mut site.node.memory);
         assert!(matches!(
             ready(site.sessions.check(&mut count, opened.session.identifier(), at(time))),
             Ok(Check::Active(_))
         ));
-        assert_eq!((count.reads, count.pairs, count.ranges, count.commits), (2, 1, 0, 0));
+        // The family, the account recovery number, and the retired set, in one call.
+        assert_eq!((count.reads, count.pairs, count.ranges, count.commits), (3, 1, 0, 0));
     };
     let mut lost = Lost::new();
     check(&mut lost.site, &lost.opened, 18);

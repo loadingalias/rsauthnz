@@ -23,12 +23,14 @@ use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource as BridgeResource, Scope};
 use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::credential::ProofDraft;
-use rsauthnz::crypto::Algorithm;
+use rsauthnz::crypto::{Algorithm, Primitive};
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::grant;
 use rsauthnz::httpsig::LIFETIME_DEFAULT;
 use rsauthnz::id::{Action, AuthorityVersion, Id, Kind, Resource};
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::retire::{self, Retirement};
+use rsauthnz::session::Access;
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
@@ -95,7 +97,8 @@ fn parameter<'a>(location: &'a str, name: &str) -> &'a str {
         .expect("the parameter")
 }
 
-/// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1`, and may invite.
+/// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1`, and may retire an algorithm
+/// of the site within 30 seconds of a sign-in.
 struct Docs {
     version: AuthorityVersion,
 }
@@ -107,7 +110,9 @@ impl Policy for Docs {
 
     fn resolve(&self, request: &rsauthnz::authz::Request<'_>) -> Option<Permit> {
         let read = *request.action == id::<Action>("test:doc.read") && *request.resource == id("test:doc-1");
-        read.then(|| Permit {
+        let retire = *request.action == retire::action() && *request.resource == auth::invite_resource();
+        let max_age = Duration::from_secs(if retire { 30 } else { 24 * 60 * 60 });
+        (read || retire).then(|| Permit {
             principal: request.principal.clone(),
             action: request.action.clone(),
             resource: request.resource.clone(),
@@ -115,7 +120,7 @@ impl Policy for Docs {
             requires: Requirements {
                 user_verified: true,
                 phishing_resistant: true,
-                max_age: Duration::from_secs(24 * 60 * 60),
+                max_age,
             },
             expires: Duration::from_secs(START + 365 * 24 * 60 * 60),
         })
@@ -464,6 +469,50 @@ fn a_remote_agent_pairs_with_the_code_of_its_owner_and_has_no_access_until_a_gra
     );
     site.post(&mut browser, "/grants", draft.as_bytes());
     assert_eq!(site.credential(&key, agent, 2).0, StatusCode::OK);
+}
+
+/// The session of the cookie of `browser` at the routes of `site`.
+fn access(site: &Site, browser: &Browser) -> Access {
+    let cookie = format!("__Host-session={}", browser.0.as_deref().expect("a cookie"));
+    let request = Request::get("/account")
+        .header("cookie", cookie)
+        .body(Vec::<u8>::new())
+        .expect("a request");
+    ready(site.routes.session(&request)).expect("a session").0
+}
+
+/// Contract: a person whom the policy permits retires Ed25519 through the `Auth` of the site. The session of an Ed25519
+/// sign-in then signs out, and the account page of an ES256 session names the retirement. A retirement outside the
+/// permit of the policy refuses.
+#[test]
+fn a_retirement_through_auth_signs_out_the_sessions_of_its_algorithm() {
+    let site = Site::new("retire");
+    let (mut bob, _) = site.signed_in("bob", &Passkey::new(Algorithm::Es256, -7, 2));
+    let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let ed25519 = Retirement {
+        primitive: Primitive::Ed25519,
+        compromise: None,
+    };
+    ready(site.routes.auth().retire(&access(&site, &alice), ed25519)).expect("a retirement");
+
+    let (status, _) = site.send(&mut alice, "GET", "/account", b"");
+    assert!(
+        status != StatusCode::OK && alice.0.is_none(),
+        "the Ed25519 session signs out"
+    );
+    let (status, account) = site.send(&mut bob, "GET", "/account", b"");
+    assert!(
+        status == StatusCode::OK && account.contains(r#""retired":["ed25519"]"#),
+        "{account}"
+    );
+
+    site.advance(60);
+    let p256 = Retirement {
+        primitive: Primitive::EcdsaP256,
+        compromise: None,
+    };
+    let refused = ready(site.routes.auth().retire(&access(&site, &bob), p256));
+    assert!(matches!(refused, Err(auth::Error::Authorization(_))), "{refused:?}");
 }
 
 /// Contract: an OAuth client that the owner approves on the consent page gets a token that the site checks. The

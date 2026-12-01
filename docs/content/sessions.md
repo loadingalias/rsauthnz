@@ -95,8 +95,8 @@ session ([Lost responses](http-binding.md#lost-responses)).
 3. On `Check::Active(access)`, serve the request as `access.session().account()`.
 4. On `Check::Reused(proposal, plan)`, submit the proposal: it ends the family. Then clear the cookie with
    `site.clear_cookie`, and refuse the request.
-5. On `Error::Unknown` or `Error::Ended`, or a refusal of the cookie read, clear the cookie and treat the request as
-   signed out. The browser cannot change an `HttpOnly` cookie, so only the server can clear it.
+5. On `Error::Unknown`, `Error::Ended`, or `Error::Retired`, or a refusal of the cookie read, clear the cookie and treat
+   the request as signed out. The browser cannot change an `HttpOnly` cookie, so only the server can clear it.
 
 `access.generation()` is `Generation::Current`, or `Generation::Replaced` within the grace time after a renewal. Both
 serve the request.
@@ -193,7 +193,7 @@ let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::defaul
 driver.start(now);
 ready(driver.run(&mut memory))?;
 
-// An identifier of no session refuses after one paired read.
+// An identifier of no session refuses after one read.
 let stranger = Identifier::parse(&[b'A'; rsauthnz::session::IDENTIFIER_CHARS])?;
 let refused = ready(sessions.check(&mut memory, &stranger, now)).unwrap_err();
 assert_eq!(refused, Failure::Refused(Error::Unknown));
@@ -211,6 +211,7 @@ gives `Refuse`, `Verify` for `Fresh`, or the recovery of the proposal for `Trans
 | `Identifier` | The cookie value is not the base64url text of 64 bytes | Clear the cookie, and treat the request as signed out |
 | `Unknown` | No session of this audience has the identifier, also after a revocation or a sign-in that replaced the family | Clear the cookie, and treat the request as signed out |
 | `Ended` | Account recovery, idle expiry, or lifetime expiry. `confirm` also detects revocation and replacement at sign-in | Clear the cookie, and treat the request as signed out |
+| `Retired(primitive)` | The authority retired the algorithm of the sign-in, with no time of compromise, or one at or before the sign-in. `check` and `confirm` read the retired set in the same store call as the family ([Retire a broken algorithm](algorithm-retirement.md)) | Clear the cookie, and treat the request as signed out. The person signs in with a passkey of an accepted algorithm, or recovers |
 | `Replaced` | A renewal of a replaced identifier | Serve the request with no renewal |
 | `Principal` | The subject of the evidence of a sign-in is not a human | Refuse |
 | `Record` | A record has no valid form | Refuse |
@@ -223,8 +224,8 @@ gives `Refuse`, `Verify` for `Fresh`, or the recovery of the proposal for `Trans
 `Store(error)` for a failed read, which is a crash of the binding. A sign-in gives a refusal of its session as
 `passkey::Error::Session(error)`.
 
-The cost class of `check`, `list`, and `confirm` is `Verify` ([Admit rsauthnz work](admission.md)). `check` makes two keyed lookups in one round trip and writes nothing for a valid session.
-`confirm` uses the same paired read. `list` also reads one page of up to 64 families.
+The cost class of `check`, `list`, and `confirm` is `Verify` ([Admit rsauthnz work](admission.md)). `check` makes three keyed lookups in one round trip, the family, the recovery number of the account, and the retired
+set of the authority, and writes nothing for a valid session. `confirm` uses the same read. `list` also reads one page of up to 64 families.
 The cost class of `renew`, `revoke`, `Identifier::parse`, and `Identifier::encode` is `Parse`.
 
 ## Support

@@ -875,7 +875,7 @@ impl Authority {
         let latest = now.latest().map_err(Error::Time)?;
         let rows = self.devices(store, session.account(), &session.epoch).await?;
         let [family, guard] = store
-            .read_pair([session.key(), &session.epoch.key()])
+            .read_keys([session.key(), &session.epoch.key()])
             .await
             .map_err(Failure::Store)?;
         (family
@@ -932,7 +932,7 @@ impl Authority {
         (latest < fresh.deadline()).ok_or(Error::Expired)?;
         let binding = self.account_binding(fresh.account(), serial);
         let device = device_key(&self.devices_prefix(fresh.account(), &fresh.epoch), serial);
-        let [bound, listed] = store.read_pair([&binding, &device]).await.map_err(Failure::Store)?;
+        let [bound, listed] = store.read_keys([&binding, &device]).await.map_err(Failure::Store)?;
         let bound = bound.ok_or(Error::NotEnrolled)?;
         let listed = listed.ok_or(Error::NotEnrolled)?;
         (self.decode_account(&bound)?.epoch == fresh.epoch && latest < bound.end.ok_or(Error::Record)?)

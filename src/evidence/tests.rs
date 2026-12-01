@@ -3,7 +3,7 @@ use core::time::Duration;
 use super::{Artifact, Backup, Binding, Evidence, EvidenceError, Method};
 use crate::cbor;
 use crate::credential::{Claims, Serial, Subject};
-use crate::crypto::Authentication;
+use crate::crypto::Algorithm;
 use crate::id::{Agent, Human, Id, Principal, Workload};
 use crate::limits::Limits;
 use crate::time::{Reading, ReadingSource};
@@ -46,7 +46,7 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
         false,
         false,
         None,
-        Some(Authentication::Hybrid),
+        Some(Algorithm::MlDsa65Ed25519),
     );
     let mut claims = Claims::new(
         Id::new("acme", "agents").unwrap(),
@@ -62,12 +62,13 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
         confirmation: Some([3; 32]),
         digest: [4; 32],
         end: Duration::from_secs(1_800_001_800),
+        algorithm: Algorithm::MlDsa65EcdsaP256,
     });
     evidence
 }
 
 /// Evidence reads back from its encoded CBOR form with each fact: the kind of its subject, the time
-/// with a known or an unknown bound, each binding, each authentication of a signature, each backup
+/// with a known or an unknown bound, each binding, the algorithm of a signature, each backup
 /// state of a passkey, and the credential of a proof of possession with the owner and the grant
 /// revision of an agent and the key that proved it.
 #[test]
@@ -81,7 +82,7 @@ fn evidence_reads_back_from_its_cbor_form() {
             true,
             true,
             None,
-            Some(Authentication::PostQuantum),
+            Some(Algorithm::MlDsa65),
         );
         evidence.backup = Some(backup);
         evidence
@@ -97,7 +98,7 @@ fn evidence_reads_back_from_its_cbor_form() {
             false,
             false,
             Some(Binding::Device),
-            Some(Authentication::Classical),
+            Some(Algorithm::Es256),
         ),
         Evidence::new(
             agent.clone(),
@@ -106,7 +107,7 @@ fn evidence_reads_back_from_its_cbor_form() {
             false,
             false,
             Some(Binding::Hardware),
-            Some(Authentication::Hybrid),
+            Some(Algorithm::MlDsa65EcdsaP256),
         ),
         Evidence::new(
             human(),
@@ -115,7 +116,7 @@ fn evidence_reads_back_from_its_cbor_form() {
             false,
             false,
             None,
-            Some(Authentication::Classical),
+            Some(Algorithm::Rs256),
         ),
         Evidence::new(human(), Method::Provider, time(None), false, false, None, None),
         possession(
@@ -146,11 +147,11 @@ fn a_stored_form_of_another_version_refuses() {
     let cbor::Value::Array(items) = evidence.to_cbor() else {
         panic!("evidence is an array");
     };
-    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.3"));
+    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.4"));
     let unnamed = cbor::Value::Array(items[1..].to_vec());
     assert_eq!(Evidence::from_cbor(&unnamed), Err(EvidenceError::Form));
     let mut renamed = items;
-    renamed[0] = cbor::Value::Text("rsauthnz.evidence.2");
+    renamed[0] = cbor::Value::Text("rsauthnz.evidence.3");
     assert_eq!(
         Evidence::from_cbor(&cbor::Value::Array(renamed)),
         Err(EvidenceError::Form)

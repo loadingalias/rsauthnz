@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::{Error, Failure, Grant, Grants, encode, key, read};
+use super::{Error, Failure, Grant, Grants, encode, key};
 use crate::agent;
 use crate::authz::Policy;
 use crate::cbor::Value;
@@ -302,7 +302,17 @@ impl Grants {
         )
         .map_err(Error::Credential)?;
         let grant_key = key(&self.authority, &identity.owner, agent);
-        let record = read(store, &grant_key).await?.ok_or(Error::NoGrant)?;
+        let retired_key = crate::retire::key(&self.authority);
+        let [record, retired] = store
+            .read_keys([&grant_key, &retired_key])
+            .await
+            .map_err(Failure::Store)?;
+        // A retired algorithm of the key of the agent or of the issuer key issues no credential.
+        let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
+        for algorithm in [holder.algorithm(), issuer.algorithm()] {
+            retired.check(algorithm, None).map_err(Error::Retired)?;
+        }
+        let record = record.ok_or(Error::NoGrant)?;
         let grant = Grant::parse(&record, self.limits)
             .filter(|grant| grant.agent == *agent && grant.owner == identity.owner)
             .ok_or(Error::Record)?;
@@ -347,6 +357,7 @@ impl Grants {
             Dependency::Version(self.agents.identity_key(agent), identity.version),
             Dependency::Version(grant_key, record.version),
             Dependency::Policy(grant.policy),
+            retired.dependency(retired_key),
         ];
         reads
             .into_iter()

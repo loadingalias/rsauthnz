@@ -94,6 +94,11 @@ of the new passkey: the passkey profile requires it. Thus a permit that requires
 recovery session ([Authorize an operation](authorization.md)), and the session is a fresh user verification for
 `FRESH_MAX` (300 seconds).
 
+A recovery code is a keyed digest, so it depends on no public-key algorithm. After a retirement of an algorithm
+([Retire a broken algorithm](algorithm-retirement.md)), the recovery options offer only accepted algorithms, a
+recovery with a passkey of a retired algorithm refuses with `Error::Retired`, and the session of a recovery depends on
+no signature algorithm. So the code is the path back for a person whose passkeys all use a retired algorithm.
+
 ## Example
 
 This example is also the example of the `rsauthnz::recovery` module documentation, and `cargo xtask test` runs it. It

@@ -186,6 +186,9 @@ pub enum Kind {
     /// The check value of the site secret of a relying party ([`crate::auth`]): a key that the secret derives. A server
     /// whose secret gives another value refuses to start.
     Site = 34,
+    /// The retired set of an authority ([`crate::retire`]): each retired signature primitive and its time of
+    /// compromise. It is an anchor of the authority, so a restore keeps it, and it has no end.
+    Retired = 35,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -200,7 +203,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -235,6 +238,7 @@ impl Kind {
         Self::Name,
         Self::Account,
         Self::Site,
+        Self::Retired,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -271,7 +275,8 @@ impl Kind {
             | Self::Turn
             | Self::Ended
             | Self::Account
-            | Self::Site => None,
+            | Self::Site
+            | Self::Retired => None,
         }
     }
 
@@ -291,7 +296,12 @@ impl Kind {
         self.repeats()
             || matches!(
                 self,
-                Self::Credential | Self::ProviderLink | Self::Recovery | Self::Administrator | Self::AccountState
+                Self::Credential
+                    | Self::ProviderLink
+                    | Self::Recovery
+                    | Self::Administrator
+                    | Self::AccountState
+                    | Self::Retired
             )
     }
 
@@ -316,6 +326,7 @@ impl Kind {
                 | Self::Name
                 | Self::Account
                 | Self::Site
+                | Self::Retired
         )
     }
 
@@ -364,7 +375,8 @@ impl Kind {
             | Self::BridgeCode
             | Self::Name
             | Self::Account
-            | Self::Site => None,
+            | Self::Site
+            | Self::Retired => None,
         }
     }
 
@@ -680,9 +692,14 @@ pub trait Store {
     /// never scans other records. The proposal lists the result as a dependency: a version, or an absence.
     fn read(&mut self, key: &Key) -> impl Future<Output = Result<Option<Record>, Self::Error>>;
 
-    /// Reads both keys from one store state. Each result occupies the position of its key, including an absent
-    /// or repeated key. Use one indexed query or hold one read lock across both lookups.
-    fn read_pair(&mut self, keys: [&Key; 2]) -> impl Future<Output = Result<[Option<Record>; 2], Self::Error>>;
+    /// Reads each of the `N` keys from one store state. Each result occupies the position of its key, including an
+    /// absent or repeated key. Use one indexed query, such as one `IN` list or one batch read, or hold one read lock
+    /// across the lookups. The core reads at most [`READ_KEYS_MAX`] keys at once: the records of a check and the
+    /// retired set of its authority ([`crate::retire`]).
+    fn read_keys<const N: usize>(
+        &mut self,
+        keys: [&Key; N],
+    ) -> impl Future<Output = Result<[Option<Record>; N], Self::Error>>;
 
     /// The atomic insert of the replay record of one HTTP message signature, in one step, with no audit record and no
     /// outcome record. In that step, in this order:
@@ -875,6 +892,10 @@ pub enum Raise {
     /// keeps its earlier raise, and the next raise writes again.
     Conflict,
 }
+
+/// The most keys that the core reads at once with [`Store::read_keys`]: the records of a check, and the retired set of
+/// its authority.
+pub const READ_KEYS_MAX: usize = 4;
 
 /// The time after the latest time of a reading that a raise of a clock record ([`Clock::Record`]) covers. A commit with
 /// a deadline at a binding with a clock record refuses from this long before its deadline.

@@ -1355,7 +1355,7 @@ impl Agents {
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
         let grant = grant::key(&self.authority, owner, agent);
         let entry = grant::entry_key(&self.authority, owner, agent);
-        let records = store.read_pair([&grant, &entry]).await.map_err(Failure::Store)?;
+        let records = store.read_keys([&grant, &entry]).await.map_err(Failure::Store)?;
         for (key, record) in [grant, entry].into_iter().zip(records) {
             if let Some(record) = record {
                 proposal

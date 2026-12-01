@@ -296,10 +296,22 @@ pub struct Authority {
     issuer: Handle,
     key: TrustedKey,
     profile: credential::Profile,
+    /// The key of the retired set that each admission reads ([`Self::with_retired`]).
+    retired: Key,
     limits: Limits,
 }
 
 impl Authority {
+    /// The authority that reads the retired set of `authority` ([`crate::retire`]) in place of its own, such as the
+    /// set of the site that serves it. By default it reads its own set.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn with_retired(mut self, authority: &Id<AuthorityKind>) -> Self {
+        self.retired = crate::retire::key(authority);
+        self
+    }
+
     /// Opens the local authority `id` under `grant`, with the issuer key `issuer` in custody. The proposals and the
     /// decode of each record use `limits`: give the limits of the commit driver.
     ///
@@ -323,6 +335,7 @@ impl Authority {
         let profile = credential::Profile::new(key.clone(), id.clone(), grant.origin.clone(), cli(), limits)
             .map_err(Error::Credential)?;
         let authority = Self {
+            retired: crate::retire::key(&id),
             id,
             grant: grant.clone(),
             issuer,
@@ -834,18 +847,25 @@ impl Authority {
             Holder::Administrator => cli::key(&self.id, subject),
             Holder::Account => cli::binding_key(&self.id, &binding),
         };
-        let pending = read(store, &key).await?.ok_or(Error::Challenge)?;
+        let [pending, retired] = store.read_keys([&key, &self.retired]).await.map_err(Failure::Store)?;
+        let pending = pending.ok_or(Error::Challenge)?;
         let challenge = cli::challenge(&pending, self.limits).ok_or(Error::Record)?;
         let end = pending.end.ok_or(Error::Record)?;
         (challenge == call.challenge() && now.latest().map_err(Error::Time)? < end).ok_or(Error::Challenge)?;
-        let evidence = verified
+        let mut evidence = verified
             .possession(proof, call.binding(), now, &mut SignatureBudget::new(&self.limits))
             .map_err(Error::Credential)?;
+        // A retired algorithm of the CLI key or of the issuer key admits no call.
+        let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
+        evidence.retirement(&retired, None).map_err(Error::Retired)?;
         let request = Value::Bytes(call.binding());
         let mut proposal = self.proposal(call.operation().clone(), subject, action, request, now)?;
         if let Some(epoch) = epoch {
             proposal.read(epoch).map_err(Error::Transition)?;
         }
+        proposal
+            .read(retired.dependency(self.retired.clone()))
+            .map_err(Error::Transition)?;
         proposal
             .read(Dependency::Version(binding.clone(), record.version))
             .map_err(Error::Transition)?;
@@ -1496,6 +1516,9 @@ pub enum Status {
 pub enum Error {
     /// The text is not `rsauthnz-bootstrap-1-` and 64 lowercase hexadecimal digits. Refuse it.
     Form,
+    /// The authority retired each primitive of the CLI key or of the issuer key ([`crate::retire`]). The CLI enrolls
+    /// again with a key of an accepted algorithm.
+    Retired(crate::crypto::Primitive),
     /// This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on an AArch64
     /// target where rscodec cannot detect DIT. Build with `-C target-feature=+dit` for a CPU with DIT.
     Dit,
@@ -1571,6 +1594,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Form => f.write_str("the text is not a bootstrap value"),
+            Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, an algorithm of the call"),
             Self::Dit => f.write_str("this build cannot handle a bootstrap value with data-independent timing"),
             Self::Grant => f.write_str("the host grant is not the grant of the authority"),
             Self::Issuer => f.write_str("the custody key is not the issuer key of the authority"),

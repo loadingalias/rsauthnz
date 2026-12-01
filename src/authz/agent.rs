@@ -10,6 +10,7 @@ use crate::bridge;
 use crate::cbor::Value;
 use crate::cose::PublicKey;
 use crate::credential::Subject;
+use crate::crypto::{Algorithm, Authentication};
 use crate::evidence::Evidence;
 use crate::grant::{self, Approval, Error, Failure, Grant, Grants, LastUse};
 use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Resource};
@@ -24,7 +25,7 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// the revision of its grant, and the audience, or the evidence of a bearer token of a client agent of the bearer bridge
 /// ([`bridge::bearer`]). Each holder has one proof: an enrolled agent proves its key with a credential of the
 /// purpose [`grant::purpose`], and a client agent presents a bearer token of the purpose [`bridge::purpose`]. The check reads the identity of the agent and its grant from one store
-/// state ([`Store::read_pair`]). Then the credential must be of the authority of `grants`, and must name the owner of
+/// state ([`Store::read_keys`]). Then the credential must be of the authority of `grants`, and must name the owner of
 /// the identity and the current revision of the grant. The key that proved the possession must be the current key of
 /// the agent. The grant must name the audience of the credential and the action on the resource, and `policy` must
 /// permit the owner the action on the resource now, under the policy version of the grant. Thus effective access is
@@ -33,7 +34,11 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// The requirements of the permit of the owner do not apply: they are requirements on the evidence of the owner, and
 /// the issue of the grant took a fresh user verification of the owner.
 ///
-/// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys, one SHA-256 digest of the key of the
+/// The check also reads the retired set of the authority in the same store call ([`crate::retire`]): a retired
+/// algorithm of the proof or of the issuer key refuses, and the scope names the remaining guarantee of a composite
+/// ([`Granted::authentication`]).
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify). One read of three keys, one SHA-256 digest of the key of the
 /// agent, and one policy decision.
 ///
 /// # Errors
@@ -66,10 +71,13 @@ pub async fn check_agent<S: Store>(
     (claims.issuer == grants.authority).ok_or(Error::Issuer)?;
     let identity_key = grants.agents.identity_key(agent);
     let grant_key = grant::key(&grants.authority, owner, agent);
-    let [identity, record] = store
-        .read_pair([&identity_key, &grant_key])
+    let retired_key = crate::retire::key(&grants.authority);
+    let [identity, record, retired] = store
+        .read_keys([&identity_key, &grant_key, &retired_key])
         .await
         .map_err(Failure::Store)?;
+    let retired = crate::retire::read(retired.as_ref(), grants.limits).map_err(|_| Error::Record)?;
+    let authentication = evidence.remaining(&retired, None).map_err(Error::Retired)?;
     let identity = identity.ok_or(Error::NotEnrolled)?;
     let current = Identity::parse(agent, &identity, grants.limits).ok_or(Error::Record)?;
     (current.owner == *owner).ok_or(Error::Owner)?;
@@ -107,6 +115,9 @@ pub async fn check_agent<S: Store>(
         policy: grant.policy,
         identity: (identity_key, identity.version),
         grant: (grant_key, record.version),
+        retired: (retired_key.clone(), retired.dependency(retired_key)),
+        algorithms: (evidence.algorithm(), artifact.algorithm),
+        authentication,
         limits: grants.limits,
     })
 }
@@ -131,6 +142,12 @@ pub struct Granted {
     identity: (Key, AuthorityVersion),
     /// The key and the version of the grant record that the check read.
     grant: (Key, AuthorityVersion),
+    /// The key of the retired set of the authority, and its read.
+    retired: (Key, Dependency),
+    /// The algorithm of the proof of the request, and of the issuer key of its credential.
+    algorithms: (Option<Algorithm>, Algorithm),
+    /// The authentication of the proof that the retired set leaves.
+    authentication: Option<Authentication>,
     limits: Limits,
 }
 
@@ -138,18 +155,19 @@ impl Granted {
     /// Checks that the operation does the action on the resource of the scope, that `policy` is at the version of the
     /// grant, that `now` is before the deadline, and that the identity of the agent and its grant are still the
     /// records that the check read. Call it at each use, for example before each chunk of a streamed response: a
-    /// revocation, a change of the grant, or a rotation of the key then stops the work at its next use. The scope keeps
-    /// no copy of the state, so each call reads it from one store state ([`Store::read_pair`]).
+    /// revocation, a change of the grant, a rotation of the key, or a retirement of its algorithm then stops the work
+    /// at its next use. The scope keeps no copy of the state, so each call reads it from one store state
+    /// ([`Store::read_keys`]).
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of three keys.
     ///
     /// # Errors
     ///
     /// [`Error::Permission`] for another action or resource, [`Error::Policy`] for another policy version,
     /// [`Error::Expired`] if `now` permits a time at or after the deadline, and [`Error::Time`] if `now` has no known
     /// bound. [`Error::NotEnrolled`] if the identity ended, [`Error::Key`] if a rotation changed it,
-    /// [`Error::NoGrant`] if the grant ended, and [`Error::Revision`] if a change replaced it. [`Failure::Store`] if
-    /// the read fails.
+    /// [`Error::NoGrant`] if the grant ended, and [`Error::Revision`] if a change replaced it. [`Error::Retired`] if
+    /// the authority retired an algorithm of the request. [`Failure::Store`] if the read fails.
     pub async fn enforce<S: Store>(
         &self,
         store: &mut S,
@@ -161,8 +179,8 @@ impl Granted {
         (*action == self.action && *resource == self.resource).ok_or(Error::Permission)?;
         (*policy.version() == self.policy).ok_or(Error::Policy)?;
         (now.latest().map_err(Error::Time)? < self.deadline).ok_or(Error::Expired)?;
-        let [identity, grant] = store
-            .read_pair([&self.identity.0, &self.grant.0])
+        let [identity, grant, retired] = store
+            .read_keys([&self.identity.0, &self.grant.0, &self.retired.0])
             .await
             .map_err(Failure::Store)?;
         let same = |record: Option<Record>, (_, read): &(Key, AuthorityVersion), ended, changed| {
@@ -170,7 +188,21 @@ impl Granted {
         };
         same(identity, &self.identity, Error::NotEnrolled, Error::Key)?;
         same(grant, &self.grant, Error::NoGrant, Error::Revision)?;
+        let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
+        let (proof, issuer) = self.algorithms;
+        retired.check(issuer, None).map_err(Error::Retired)?;
+        if let Some(proof) = proof {
+            retired.check(proof, None).map_err(Error::Retired)?;
+        }
         Ok(())
+    }
+
+    /// The authentication of the proof of the request that the retired set of the authority leaves at the check: the
+    /// full authentication of its algorithm, or the remaining guarantee of a composite with a retired component, such
+    /// as [`Authentication::PostQuantum`]. `None` for a request whose proof has no signature of the agent.
+    #[must_use]
+    pub const fn authentication(&self) -> Option<Authentication> {
+        self.authentication
     }
 
     /// The proposal of an operation of the agent that commits, with the operation identity `operation` and the request
@@ -201,6 +233,7 @@ impl Granted {
         for read in [
             Dependency::Version(self.identity.0.clone(), self.identity.1.clone()),
             Dependency::Version(self.grant.0.clone(), self.grant.1.clone()),
+            self.retired.1.clone(),
             Dependency::Policy(self.policy.clone()),
         ] {
             proposal.read(read)?;

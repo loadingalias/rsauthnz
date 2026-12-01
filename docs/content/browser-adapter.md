@@ -42,7 +42,7 @@ With the route set, each journey is one call:
 | `sessions()` | `GET /sessions` | The sessions of the account: `{ key, current, started }`, or `[]` with no session |
 | `revoke(key)` | `/sessions/revoke` | The session `key` ends. Another session than this one needs a fresh user verification |
 | `renew()` | `/sessions/renew` | A new identifier for this session |
-| `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions }`, each passkey `{ id, name }`, or `null` with no session |
+| `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions, retired }`, each passkey `{ id, name, retired }`, and `retired` the names of the primitives that the site retired, or `null` with no session |
 | `addPasskey()` | `/passkeys/add/options`, `/passkeys/add/finish` | Another passkey of the account. Needs a fresh user verification |
 | `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name` |
 | `removePasskey(id)` | `/passkeys/remove` | The server never accepts the passkey again, and the call tells the provider with `signalDeleted`. Needs a fresh user verification |

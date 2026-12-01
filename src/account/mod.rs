@@ -411,8 +411,9 @@ impl RelyingParty {
         let epoch = self.epoch(store, &invitation.handle).await?;
         self.unregistered(store, &epoch).await?;
         self.free(store, &invitation.name).await?;
+        let retired = self.retired(store).await?;
         let challenge = self.bound_challenge(ACTIVATION_FORM, &key.as_bytes()[1..], now, random)?;
-        Ok(self.options(&invitation.user(), &challenge, &[])?)
+        Ok(self.options(&invitation.user(), &challenge, &[], &retired)?)
     }
 
     /// Checks the registration `response` of an activation, and gives the [`Activation`] of the recipient of its
@@ -459,6 +460,7 @@ impl RelyingParty {
         let enrollments = epoch.enrollments(store).await?;
         self.unregistered(store, &epoch).await?;
         let credential = self.verify(response, challenge)?;
+        let retired = self.retired(store).await?;
         let request = authz::Request {
             principal: &invitation.issuer,
             action: &invitation.action,
@@ -485,6 +487,7 @@ impl RelyingParty {
         proposal
             .read(Dependency::Policy(permit.version))
             .map_err(passkey::Error::from)?;
+        self.accept(&retired, credential.algorithm(), &mut proposal)?;
         proposal
             .read(Dependency::Absent(credential_key.clone()))
             .map_err(passkey::Error::from)?;

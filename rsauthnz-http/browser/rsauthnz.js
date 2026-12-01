@@ -100,8 +100,8 @@ export const revoke = (key) => change("/sessions/revoke", { key });
 /** Gives this session a new identifier. */
 export const renew = () => change("/sessions/renew");
 
-/** The account page: the names of `session`, `passkeys` as `{ id, name }` with `id` in base64url, and the
- * `sessions`. `null` with no session. */
+/** The account page: the names of `session`, `passkeys` as `{ id, name, retired }` with `id` in base64url, the
+ * `sessions`, and `retired`, the primitives that the site retired. `null` with no session. */
 export const account = () => read("/account");
 
 /** Adds a passkey to the account. It needs a recent sign-in (recovery `verify`). */

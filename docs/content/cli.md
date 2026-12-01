@@ -321,6 +321,7 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
 | `cli::Error::Custody` | Custody refused to sign | Follow the recovery of the `custody::Error` |
 | `cli::Error::Credential` | The proof can be longer than its bound, or the signature of custody does not verify with the key of the handle | A refused signature shows a fault of custody or another key |
 | `local::Error::Challenge` | The binding holds no pending challenge, another one, or one whose end passed | Refuse the call. The CLI asks for a new challenge, and makes a new call |
+| `local::Error::Retired` | The authority retired each component of the CLI key or of the issuer key. The admission reads the retired set with the challenge ([Retire a broken algorithm](algorithm-retirement.md)) | Refuse the call. The CLI enrolls again with a key of an accepted algorithm |
 | `local::Error::NotEnrolled` | No binding with a valid CLI credential holds the credential, the administrator, or the account and key, or the binding of its serial holds another credential. Also an unlink by the CLI of an account | Refuse the call |
 | `local::Error::Name` | The name of the CLI is empty, longer than 64 bytes, or holds a control character | Give another name |
 | `local::Error::Request` | No open request has the user code and the device code: it ended, a finish consumed it, the codes differ, or it has the form of an earlier version | Make a new request |

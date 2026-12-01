@@ -94,6 +94,7 @@ use crate::crypto;
 use crate::evidence::{Evidence, Method};
 use crate::id::{Human, Id, Principal};
 use crate::passkey::{self, CREDENTIALS_MAX, Credential, Error, Failure, RelyingParty, Response, User, UserHandle};
+use crate::retire;
 use crate::session::{Opening, Sessions};
 use crate::store::driver::{Driver, Plan};
 use crate::store::journal::{Anchor, Role};
@@ -389,7 +390,7 @@ impl RelyingParty {
         let version = <&[u8; 8]>::try_from(record.version.coordinate()).map_err(|_| Error::Record)?;
         let bound = [&key.as_bytes()[1..], version].concat();
         let challenge = self.bound_challenge(CHALLENGE_FORM, &bound, now, random)?;
-        Ok(self.options(user, &challenge, &[])?)
+        Ok(self.options(user, &challenge, &[], &self.retired(store).await?)?)
     }
 
     /// Checks the registration `response` of a recovery, and gives the [`Attempt`]. The check refuses a challenge that
@@ -431,7 +432,10 @@ impl RelyingParty {
         let (bound, expires) = self.bound_end(CHALLENGE_FORM, challenge, 40, now)?;
         let (id, version) = bound.split_at(32);
         let key = Kind::Recovery.key(id).expect("a key of 33 bytes is valid");
-        let record = passkey::read(store, &key).await?.ok_or(Error::Code)?;
+        let retired_key = retire::key(&self.authority);
+        let [record, retired] = store.read_keys([&key, &retired_key]).await.map_err(Failure::Store)?;
+        let retired = retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
+        let record = record.ok_or(Error::Code)?;
         (record.version.coordinate() == version).ok_or(Error::Code)?;
         let (account, handle, _) = self.code_form(&record.data)?;
         let credential = self.verify(response, challenge)?;
@@ -457,6 +461,7 @@ impl RelyingParty {
             .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::from)?;
         proposal.change(Change::End(key)).map_err(Error::from)?;
+        self.accept(&retired, credential.algorithm(), &mut proposal)?;
         proposal
             .read(Dependency::Absent(credential_key.clone()))
             .map_err(Error::from)?;

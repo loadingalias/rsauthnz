@@ -438,7 +438,8 @@ impl Builder {
                     issuer.handle.clone(),
                     self.limits,
                 );
-                Some(Box::new(open.await?))
+                // One retirement of the site also ends the CLIs of the site.
+                Some(Box::new(open.await?.with_retired(&authority)))
             }
             None => None,
         };
@@ -910,11 +911,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The session of `identifier` and its account. A replaced identifier after its grace time ends its family in one
     /// commit, and then signs out.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The paired read of [`Sessions::check`] and one keyed read.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Sessions::check`] and one keyed read.
     ///
     /// # Errors
     ///
-    /// [`Error::SignedOut`] for an unknown, ended, or reused session, or an account that is not in the directory. Clear
+    /// [`Error::SignedOut`] for an unknown, ended, or reused session, a session whose sign-in algorithm the site retired,
+    /// or an account that is not in the directory. Clear
     /// the cookie. [`Error::Session`] and [`Error::Store`] for each other failure of the check.
     pub async fn session(&self, identifier: &Identifier) -> Result<(Access, Account), Error<<S as Store>::Error>> {
         let now = self.now();
@@ -926,7 +928,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 slot.commit(proposal, plan, now).await?;
                 return Err(Error::SignedOut);
             }
-            Err(session::Failure::Refused(session::Error::Unknown | session::Error::Ended)) => {
+            Err(session::Failure::Refused(
+                session::Error::Unknown | session::Error::Ended | session::Error::Retired(_),
+            )) => {
                 return Err(Error::SignedOut);
             }
             Err(failure) => return Err(failure.into()),
@@ -1180,6 +1184,10 @@ pub enum Error<E> {
     Agent(crate::agent::Error),
     /// An operation of a grant refused.
     Grant(crate::grant::Error),
+    /// A retirement of an algorithm refused.
+    Retire(crate::retire::Error),
+    /// The authorization policy refused the request of the person.
+    Authorization(crate::authz::Refusal),
     /// An operation of the bearer bridge refused. A route of the token endpoint answers with its code.
     Bridge(crate::bridge::Error),
     /// The HTTP message signature of an agent refused.
@@ -1220,6 +1228,8 @@ impl<E> Recover for Error<E> {
             Self::Local(error) => error.recovery(),
             Self::Agent(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
+            Self::Retire(error) => error.recovery(),
+            Self::Authorization(_) => Recovery::Refuse,
             Self::Bridge(error) => error.recovery(),
             Self::Signature(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
@@ -1252,6 +1262,8 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Local(error) => error.fmt(f),
             Self::Agent(error) => error.fmt(f),
             Self::Grant(error) => error.fmt(f),
+            Self::Retire(error) => error.fmt(f),
+            Self::Authorization(refusal) => write!(f, "the authorization policy refused: {refusal}"),
             Self::Bridge(error) => error.fmt(f),
             Self::Signature(error) => error.fmt(f),
             Self::Credential(error) => write!(f, "the issuer key gives no verifier: {error}"),
@@ -1291,6 +1303,12 @@ impl<E> From<crate::agent::Error> for Error<E> {
 impl<E> From<crate::grant::Error> for Error<E> {
     fn from(error: crate::grant::Error) -> Self {
         Self::Grant(error)
+    }
+}
+
+impl<E> From<crate::retire::Error> for Error<E> {
+    fn from(error: crate::retire::Error) -> Self {
+        Self::Retire(error)
     }
 }
 

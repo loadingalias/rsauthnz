@@ -4,16 +4,19 @@
 use core::time::Duration;
 
 use rsauthnz::agent::{self, KEY_BYTES};
+use rsauthnz::authz;
 use rsauthnz::credential::{self, Released};
-use rsauthnz::crypto::Algorithm;
+use rsauthnz::crypto::{Algorithm, Primitive};
 use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::id::{Authority, Id};
 use rsauthnz::limits::Limits;
+use rsauthnz::retire::{self, Retirement, Retirements};
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
 use rsauthnz::transition::Outcome;
 use rsauthnz::trust::{Draft, Error, Freshness, Profile, Refresh, Trust};
 use rsauthnz::workload::{self, Target};
-use rscrypto::auth::SlhDsaSha2_128s;
+use rscrypto::ChaCha20Rng;
+use rscrypto::auth::{SlhDsaSha2_128s, SlhDsaSha2_128sSecretKey};
 
 use super::{Custody, Host, START, at, audience, authority, budget, ceiling, issuance, minutes, ready, runner_id};
 
@@ -55,6 +58,65 @@ impl Host {
         let signature = root.sign(&draft.to_be_signed());
         draft.finish(&signature, &mut budget()).unwrap()
     }
+}
+
+impl Host {
+    /// Commits the retirement of `primitive` in the retired set of the authority of the snapshots by the operator at
+    /// `now`.
+    fn retire(&mut self, primitive: Primitive, now: Reading) -> Outcome {
+        let resource = workload::issuer_resource(&authority());
+        let checked = authz::check(&self.operator, &retire::action(), &resource, &super::Permits, now).unwrap();
+        let retirement = Retirement {
+            primitive,
+            compromise: None,
+        };
+        let retirements = Retirements::new(domain(), Limits::default());
+        // Each primitive gives the generator of its own operation identity.
+        let seed = Primitive::ALL.iter().position(|each| *each == primitive).unwrap();
+        let mut random = ChaCha20Rng::from_seed([u8::try_from(seed).unwrap(); 32]);
+        let retire = retirements.retire(
+            &mut self.node.memory,
+            &checked,
+            retirement,
+            now,
+            &mut random,
+            &mut self.node.driver,
+        );
+        let (proposal, plan) = ready(retire).unwrap();
+        self.node.commit(proposal, plan)
+    }
+
+    /// The snapshot of the store at `now` that the SLH-DSA root `root` with the secret key `key` signs.
+    fn slh_snapshot(&mut self, root: &Handle, key: &SlhDsaSha2_128sSecretKey, now: Reading) -> Vec<u8> {
+        let draft = ready(Draft::read(
+            &mut self.node.memory,
+            &domain(),
+            root,
+            now,
+            Limits::default(),
+        ))
+        .unwrap();
+        let mut signature = [0; SlhDsaSha2_128s::SIGNATURE_LENGTH];
+        key.sign_deterministic(&draft.to_be_signed(), &[], &mut signature)
+            .unwrap();
+        draft.finish(&signature, &mut budget()).unwrap()
+    }
+}
+
+/// An SLH-DSA trust root: its handle, and its secret key.
+fn slh_root() -> (Handle, SlhDsaSha2_128sSecretKey) {
+    let (public, key) = SlhDsaSha2_128s::generate_keypair(|out| {
+        out.fill(9);
+        Ok(())
+    })
+    .unwrap();
+    let root = Handle::new(
+        KeyId::from_bytes([9; 16]),
+        Algorithm::SlhDsaSha2_128s,
+        public.as_bytes(),
+    )
+    .unwrap();
+    (root, key)
 }
 
 /// Installs `snapshot` in `trust` at `now`, through the one fetch that the refresh gives.
@@ -240,34 +302,47 @@ fn ten_concurrent_refresh_requests_make_one_fetch() {
 #[test]
 fn a_snapshot_that_an_slh_dsa_root_signs_installs() {
     let mut host = Host::new(ceiling());
-    let (public, key) = SlhDsaSha2_128s::generate_keypair(|out| {
-        out.fill(9);
-        Ok(())
-    })
-    .unwrap();
-    let root = Handle::new(
-        KeyId::from_bytes([9; 16]),
-        Algorithm::SlhDsaSha2_128s,
-        public.as_bytes(),
-    )
-    .unwrap();
-    let draft = ready(Draft::read(
-        &mut host.node.memory,
-        &domain(),
-        &root,
-        at(0),
-        Limits::default(),
-    ))
-    .unwrap();
-    let mut signature = [0; SlhDsaSha2_128s::SIGNATURE_LENGTH];
-    key.sign_deterministic(&draft.to_be_signed(), &[], &mut signature)
-        .unwrap();
-    let snapshot = draft.finish(&signature, &mut budget()).unwrap();
+    let (root, key) = slh_root();
+    let snapshot = host.slh_snapshot(&root, &key, at(0));
     let mut trust = Trust::new(Profile::new(domain(), root, FRESHNESS, Limits::default()).unwrap());
     install(&mut trust, &snapshot, at(0)).unwrap();
     // A credential of the registration in the snapshot passes the check.
     let build = host.first("i-1");
     admits(&trust, &build, "build-api", at(1)).unwrap();
+}
+
+/// Contract: a remote verifier refuses a credential whose composite keys have only retired components from its next
+/// snapshot, and a snapshot whose set retires its root does not install.
+#[test]
+fn a_remote_verifier_refuses_a_retired_algorithm_from_its_next_snapshot() {
+    let mut host = Host::new(ceiling());
+    let (root, key) = slh_root();
+    let mut trust = Trust::new(Profile::new(domain(), root.clone(), FRESHNESS, Limits::default()).unwrap());
+    install(&mut trust, &host.slh_snapshot(&root, &key, at(0)), at(0)).unwrap();
+    let build = host.first("i-1");
+    admits(&trust, &build, "build-api", at(1)).unwrap();
+
+    for primitive in [Primitive::Ed25519, Primitive::MlDsa65] {
+        let retired = host.retire(primitive, at(1));
+        assert!(matches!(retired, Outcome::Accepted(_)), "{retired:?}");
+    }
+    // The residual window: the snapshot from before the retirement still admits the credential until a refresh.
+    admits(&trust, &build, "build-api", at(2)).unwrap();
+    install(&mut trust, &host.slh_snapshot(&root, &key, at(5)), at(5)).unwrap();
+    assert_eq!(
+        admits(&trust, &build, "build-api", at(6)),
+        Err(workload::Error::Retired(Primitive::MlDsa65))
+    );
+
+    assert!(matches!(
+        host.retire(Primitive::SlhDsaSha2_128s, at(6)),
+        Outcome::Accepted(_)
+    ));
+    let snapshot = host.slh_snapshot(&root, &key, at(10));
+    assert_eq!(
+        install(&mut trust, &snapshot, at(10)),
+        Err(Error::Retired(Primitive::SlhDsaSha2_128s))
+    );
 }
 
 /// A hosted agent gives the credential of its workload and a proof by the registered key over the agent key, and the

@@ -12,11 +12,14 @@ A `KeySet` gives the same refresh to the JWK set of an outside issuer, such as a
 
 ## The model
 
-- A **snapshot** is a `COSE_Sign1` with the tag 18. Its payload is the CBOR array `["rsauthnz.trust.snapshot.1",
-  authority, issued, issuers, workloads]`. `issued` is the time of the issue in nanoseconds since the Unix epoch.
-  Each issuer is its record form, with its current and previous key, its audiences, and its ceiling. Each workload is
-  `[workload, issuer, thumbprint, generation, revoked]`. The thumbprint is the COSE Key Thumbprint of its registered
-  key. The generation and the revoked credentials are those of its registration.
+- A **snapshot** is a `COSE_Sign1` with the tag 18. Its payload is the CBOR array `["rsauthnz.trust.snapshot.2",
+  authority, issued, issuers, workloads, retired]`. `issued` is the time of the issue in nanoseconds since the Unix
+  epoch. Each issuer is its record form, with its current and previous key, its audiences, and its ceiling. Each
+  workload is `[workload, issuer, thumbprint, generation, revoked]`. The thumbprint is the COSE Key Thumbprint of its
+  registered key. The generation and the revoked credentials are those of its registration. `retired` is the record
+  form of the retired set of the authority ([Retire a broken algorithm](algorithm-retirement.md)): `view.retired()`
+  gives it, `view.admits` refuses a credential whose issuer key or `cnf` key has only retired components, and a
+  snapshot whose set retires its own root does not install.
 - The **trust root** signs each snapshot. It is a `custody::Handle`: an SLH-DSA-SHA2-128s root, or a composite key.
   The protected bucket holds the `alg` of the root, or no `alg` for SLH-DSA, which has no COSE identifier. The header
   only matches the algorithm of the trusted root: it never selects one. The signed bytes are the `Sig_structure`
@@ -121,13 +124,14 @@ Each `trust::Error` is a small `Copy` value with no secret.
 | `Future` | The time of issue is after the check | Check the clock of the authority |
 | `Authority` | The snapshot is of another authority | Fetch from the right authority |
 | `Signature` | The root did not sign the snapshot, or its `alg` is not the algorithm of the root | Refuse the snapshot |
+| `Retired(primitive)` | The retired set of the snapshot retires the algorithm of the root | Configure a root of an accepted algorithm |
 | `Cose(error)` | The snapshot is not a `COSE_Sign1` within the limits | Refuse the snapshot |
 | `Form` | The payload or a record is not its form | Refuse the snapshot |
 | `Limit(limit)` | The snapshot or the store is larger than a bound of the limits | Raise the limits on both sides |
 | `Ticket` | The ticket is not the fetch in flight | Drop the answer of the earlier fetch |
 | `KeySet(error)` | The fetched JWK set is not valid within its bounds, or has no key of the algorithm of its profile | Keep the installed set. Check the address of the issuer |
 
-`view.admits` gives the errors of `workload::admits`: `Unregistered`, `Possession`, and `Revoked`.
+`view.admits` gives the errors of `workload::admits`: `Unregistered`, `Possession`, `Revoked`, and `Retired`.
 `Draft::read` returns `trust::Failure`: `Refused(error)`, or `Store(error)` for a failed read.
 
 The cost class of `Trust::install` and `Draft::read` is `Verify` ([Admit rsauthnz work](admission.md)). Each makes one

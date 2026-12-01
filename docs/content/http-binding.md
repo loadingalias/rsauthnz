@@ -31,7 +31,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the first page of the sessions of the account, `started` in seconds since the Unix epoch |
 | `POST /sessions/revoke` | `{"key":"…"}` | `{}`. Another session than the one of the request needs a fresh user verification |
 | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-| `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…}]` with each ID in base64url, and the `"sessions"` of `GET /sessions` |
+| `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the `"sessions"` of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired ([Retire a broken algorithm](algorithm-retirement.md)) |
 | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 | `POST /passkeys/rename` | `{"id":"…","name":"…"}` | `{}` |

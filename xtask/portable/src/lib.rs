@@ -1133,8 +1133,11 @@ impl Store for Defective {
         Store::read(&mut self.memory, key).await
     }
 
-    async fn read_pair(&mut self, keys: [&rsauthnz::transition::Key; 2]) -> Result<[Option<Record>; 2], memory::Error> {
-        let mut pair = self.memory.read_pair(keys).await?;
+    async fn read_keys<const N: usize>(
+        &mut self,
+        keys: [&rsauthnz::transition::Key; N],
+    ) -> Result<[Option<Record>; N], memory::Error> {
+        let mut pair = self.memory.read_keys(keys).await?;
         if self.defect == Defect::LostOutcomes {
             for (key, record) in keys.into_iter().zip(&mut pair) {
                 if Kind::of(key) == Some(Kind::Outcome) {

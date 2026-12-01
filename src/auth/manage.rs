@@ -9,9 +9,11 @@ use rscrypto::{SecretString, SecretVec};
 
 use super::{Auth, Error, Slot, site_id};
 use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name};
+use crate::authz;
 use crate::id::{Action, Human, Id, Resource};
 use crate::passkey::{self, Decision, Response, UserHandle};
 use crate::recovery::{Code, Passkeys};
+use crate::retire::{self, Retired, Retirement, Retirements};
 use crate::session::{Access, Opened};
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
@@ -228,6 +230,49 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .rp
             .invite(access.session().evidence(), policy, &invite, now, random, driver)?;
         artifact(&mut slot, proposal, now, secret).await
+    }
+
+    /// The retirement of `retirement` by the person of `access`, with a fresh user verification: the authorization
+    /// policy must permit the person [`retire::action`] on [`invite_resource`], the site. The commit writes the
+    /// retired set of the site. Each passkey, session, CLI, and agent request of the site that depends only on the
+    /// retired primitive then refuses at its next check, and the registration options no longer offer it. A retirement
+    /// only removes authority, and it cannot be undone.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision, one keyed lookup, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, [`Error::Account`] with no fresh user verification, and
+    /// [`Error::Authorization`] if the policy does not permit the person. [`Error::Retire`] for a primitive that the
+    /// site retired already, or a time of compromise in the future. The errors of [`Auth::slot`] and [`Slot::commit`].
+    pub async fn retire(&self, access: &Access, retirement: Retirement) -> Result<(), Error<<S as Store>::Error>> {
+        let policy = self.authorization()?;
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let evidence = access.session().evidence();
+        let checked = authz::check(evidence, &retire::action(), &invite_resource(), policy, now);
+        let checked = checked.map_err(Error::Authorization)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let retirements = Retirements::new(self.inner.rp.authority.clone(), self.inner.limits);
+        let (mut proposal, plan) = retirements
+            .retire(store, &checked, retirement, now, random, driver)
+            .await?;
+        fresh.gate(&mut proposal)?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The retired set of the site, for the account page and the page of the operator.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Retire`] for a record with no valid form, and [`Error::Store`] if the read fails.
+    pub async fn retired(&self) -> Result<Retired, Error<<S as Store>::Error>> {
+        let retirements = Retirements::new(self.inner.rp.authority.clone(), self.inner.limits);
+        Ok(retirements.read(&mut self.store()).await?)
     }
 
     /// The options of the activation of the invitation `value`, with the names of its recipient, for

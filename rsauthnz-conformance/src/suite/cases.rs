@@ -56,20 +56,20 @@ pub(super) async fn commit<S: Subject>(mut binding: S) -> Checked {
     let second = Build::new("w-2").ends(&ended, 1).writes(&written, 1).intends().done();
     let mut reader = binding.clone();
     let (pair, commit) = both(
-        reader.read_pair([&ended, &written]),
+        reader.read_keys([&ended, &written]),
         committed(&mut binding, &second, instance),
     )
     .await;
-    let [old, new] = pair.map_err(failed("read_pair"))?;
+    let [old, new] = pair.map_err(failed("read_keys"))?;
     ensure(
         old.is_some() != new.is_some(),
         "a paired read saw records from two sides of one commit",
     )?;
     ensure(commit? == Commit::Accepted, "a commit whose dependencies hold refused")?;
     let [record, removed] = binding
-        .read_pair([&written, &ended])
+        .read_keys([&written, &ended])
         .await
-        .map_err(failed("read_pair"))?;
+        .map_err(failed("read_keys"))?;
     ensure(
         record.is_some_and(|record| record.version == version(1) && *record.data == *DATA),
         "a commit did not write its record",
@@ -82,9 +82,9 @@ pub(super) async fn commit<S: Subject>(mut binding: S) -> Checked {
     )?;
     let (audit_key, audit) = audit_record(&second);
     let copies = binding
-        .read_pair([&audit_key, &audit_key])
+        .read_keys([&audit_key, &audit_key])
         .await
-        .map_err(failed("read_pair"))?;
+        .map_err(failed("read_keys"))?;
     ensure(
         copies.iter().all(|record| same(record.as_ref(), &audit)),
         "a paired read of one audit key did not give the committed audit twice",

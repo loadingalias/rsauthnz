@@ -199,8 +199,8 @@ impl Store for Broken {
         Store::read(&mut self.memory, key).await
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], Error> {
-        let mut pair = self.memory.read_pair(keys).await?;
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], Error> {
+        let mut pair = self.memory.read_keys(keys).await?;
         if self.defect == Defect::LostOutcomes {
             for (key, record) in keys.into_iter().zip(&mut pair) {
                 if Kind::of(key) == Some(Kind::Outcome) {
@@ -438,8 +438,8 @@ impl Store for Measured {
         Store::read(&mut self.memory, key).await
     }
 
-    async fn read_pair(&mut self, keys: [&Key; 2]) -> Result<[Option<Record>; 2], Error> {
-        self.memory.read_pair(keys).await
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], Error> {
+        self.memory.read_keys(keys).await
     }
 
     /// Measures each record that the commit stores: the record form of each write, and each intent, audit, and

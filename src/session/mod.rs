@@ -62,7 +62,7 @@
 //! driver.start(now);
 //! ready(driver.run(&mut memory))?;
 //!
-//! // An identifier of no session refuses after one paired read.
+//! // An identifier of no session refuses after one read.
 //! let stranger = Identifier::parse(&[b'A'; rsauthnz::session::IDENTIFIER_CHARS])?;
 //! let refused = ready(sessions.check(&mut memory, &stranger, now)).unwrap_err();
 //! assert_eq!(refused, Failure::Refused(Error::Unknown));
@@ -83,7 +83,7 @@ use crate::account::Fresh;
 use crate::account::generation::{self, Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
-use crate::crypto;
+use crate::crypto::{self, Primitive};
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
@@ -140,6 +140,8 @@ impl Policy {
 #[derive(Clone, Debug)]
 pub struct Sessions {
     authority: Id<Authority>,
+    /// The key of the retired set of the authority ([`crate::retire`]), which each check reads.
+    retired: Key,
     audience: Id<Audience>,
     namespace: [u8; 32],
     policy: Policy,
@@ -170,6 +172,7 @@ impl Sessions {
         let form = Value::Array(vec![Value::Text(FORM), authority.to_cbor(), audience.to_cbor()]);
         let namespace = crypto::sha256(&cbor::encode(&form, Limits::FORM).map_err(|_| Error::Record)?);
         Ok(Self {
+            retired: crate::retire::key(&authority),
             authority,
             audience,
             namespace,
@@ -178,17 +181,19 @@ impl Sessions {
         })
     }
 
-    /// The session of `identifier` at `now`, after one paired read of `store`: [`Check::Active`] for the current
+    /// The session of `identifier` at `now`, after one read of `store`: [`Check::Active`] for the current
     /// generation, and for the replaced generation within the grace time. [`Check::Reused`] for the replaced generation
-    /// after the grace time: submit its proposal, which ends the family, and clear the cookie.
+    /// after the grace time: submit its proposal, which ends the family, and clear the cookie. The evidence of the
+    /// session names the remaining guarantee of its sign-in under the retired set of the authority.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed lookups in one store call, one SHA-256 digest, and at most two
-    /// HMAC-SHA256 tags.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed lookups in one store call, one SHA-256 digest,
+    /// and at most two HMAC-SHA256 tags.
     ///
     /// # Errors
     ///
     /// [`Error::Unknown`] if no session of this audience has the identifier, also after a revocation or a sign-in that
-    /// replaced the family. [`Error::Ended`] after recovery, idle expiry, or lifetime expiry. [`Error::Record`] if
+    /// replaced the family. [`Error::Ended`] after recovery, idle expiry, or lifetime expiry. [`Error::Retired`] if the
+    /// authority retired the algorithm of the sign-in, with no time of compromise or one at or before the sign-in. [`Error::Record`] if
     /// the record has no valid form, and [`Error::Time`] if `now` has no bound.
     /// [`Failure::Store`] if the read fails.
     pub async fn check<S: Store>(
@@ -200,12 +205,12 @@ impl Sessions {
         let latest = now.latest().map_err(Error::Time)?;
         let key = self.key(identifier.locator(), identifier.family());
         let (scope, number) = identifier.recovery();
-        let [record, generation] = store
-            .read_pair([&key, &generation::key(scope, number)])
+        let [record, generation, retired] = store
+            .read_keys([&key, &generation::key(scope, number), &self.retired])
             .await
             .map_err(Failure::Store)?;
         let record = record.ok_or(Error::Unknown)?;
-        let (session, previous) = self.session(key, &record)?;
+        let (mut session, previous) = self.session(key, &record)?;
         (session.epoch.scope == *scope && session.epoch.number == number && session.epoch.holds(generation.as_ref()))
             .ok_or(Error::Ended)?;
         let signed = tagged(&session.key);
@@ -217,6 +222,7 @@ impl Sessions {
         });
         (current || replaced).ok_or(Error::Unknown)?;
         (latest < session.end).ok_or(Error::Ended)?;
+        self.retirement(&mut session, retired.as_ref())?;
         let (generation, deadline) = if current {
             (Generation::Current, session.end)
         } else {
@@ -382,11 +388,13 @@ impl Sessions {
     /// keeps the family, so a stream that started before it continues. Call it before each part of a stream and before
     /// queued output.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One paired read of the family and its account recovery number.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of the family, its account recovery number, and
+    /// the retired set.
     ///
     /// # Errors
     ///
     /// [`Error::Ended`] after account recovery, revocation, a sign-in that replaced the family, idle expiry, or lifetime expiry.
+    /// [`Error::Retired`] after a retirement of the algorithm of the sign-in, as for [`Self::check`].
     /// [`Error::Record`] if the record has no valid form, and [`Error::Time`] if `now` has no bound. [`Failure::Store`]
     /// if the read fails.
     pub async fn confirm<S: Store>(
@@ -397,15 +405,27 @@ impl Sessions {
     ) -> Result<(), Failure<S::Error>> {
         let latest = now.latest().map_err(Error::Time)?;
         (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Ended)?;
-        let [record, guard] = store
-            .read_pair([&session.key, &session.epoch.key()])
+        let [record, guard, retired] = store
+            .read_keys([&session.key, &session.epoch.key(), &self.retired])
             .await
             .map_err(Failure::Store)?;
         let record = record.ok_or(Error::Ended)?;
         session.epoch.holds(guard.as_ref()).ok_or(Error::Ended)?;
-        let (current, _) = self.session(session.key.clone(), &record)?;
+        let (mut current, _) = self.session(session.key.clone(), &record)?;
         (current.account == session.account && latest < current.end).ok_or(Error::Ended)?;
-        Ok(())
+        Ok(self.retirement(&mut current, retired.as_ref())?)
+    }
+
+    /// Checks the algorithm of the sign-in of `session` against the retired set of the record `retired`, and narrows
+    /// its evidence to the remaining guarantee. The sign-in established the session at the latest time of its reading,
+    /// so a sign-in that can be after a time of compromise counts as after it.
+    fn retirement(&self, session: &mut Session, retired: Option<&Record>) -> Result<(), Error> {
+        let retired = crate::retire::read(retired, self.limits).map_err(|_| Error::Record)?;
+        let established = session.evidence.time().latest().ok();
+        session
+            .evidence
+            .retirement(&retired, established)
+            .map_err(Error::Retired)
     }
 
     /// Adds a new family of the subject of `evidence` to `proposal`, the proposal of a sign-in, and ends the family of
@@ -1009,6 +1029,9 @@ pub enum Error {
     Unknown,
     /// The session expired or account recovery ended it. A revocation or a new sign-in also ends its family. Treat the request as signed out, and clear the cookie.
     Ended,
+    /// The authority retired the primitive of the algorithm of the sign-in ([`crate::retire`]). Treat the request as
+    /// signed out, and clear the cookie. The person signs in with a passkey of an accepted algorithm, or recovers.
+    Retired(Primitive),
     /// The identifier holds the replaced generation, so it cannot renew. Serve the request with no renewal.
     Replaced,
     /// The subject of the evidence of a sign-in is not a human.
@@ -1046,6 +1069,7 @@ impl fmt::Display for Error {
             Self::Identifier => f.write_str("the cookie value is not a session identifier"),
             Self::Unknown => f.write_str("no session has the identifier"),
             Self::Ended => f.write_str("the session ended"),
+            Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, the algorithm of the sign-in"),
             Self::Replaced => f.write_str("the identifier holds a replaced generation"),
             Self::Principal => f.write_str("the subject of a sign-in is not a human"),
             Self::Record => f.write_str("a record has no valid form"),

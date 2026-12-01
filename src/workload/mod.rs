@@ -173,7 +173,7 @@
 //! let operation = OperationId::new(b"issue-1")?;
 //! let request = Request { operation, by: By::Issue(&operator), audience: &build, lifetime: None, replace: None };
 //! let pending =
-//!     Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, now, Limits::default())?;
+//!     Pending::new(request, &issuer_record, &registration_record, None, &policy, &mut driver, now, Limits::default())?;
 //!
 //! // 3. Custody signs, and `finish` puts the credential into the proposal. Only the accepted commit releases it.
 //! let budget = || SignatureBudget::new(&Limits::default());
@@ -182,7 +182,8 @@
 //! let credential = awaiting.release(commit(&mut driver, &mut memory, proposal, plan)?)?;
 //!
 //! // 4. The audience verifies the credential locally and checks a proof by the registered key. A verifier that reads
-//! // the current registration also refuses a credential that a rotation, a recovery, or a revocation ended.
+//! // the current registration also refuses a credential that a rotation, a recovery, or a revocation ended. With no
+//! // retired set (`retire::key` of the issuer has no record), it gives `None` for the set.
 //! let runner_key = trusted(PublicKey::MlDsa65Ed25519(&runner_public))?;
 //! let prove = |challenge: &[u8], now: Reading| -> Result<Vec<u8>, Failure> {
 //!     let draft = ProofDraft::new(&runner_key, credential.as_bytes(), &build, challenge, now)?;
@@ -194,7 +195,7 @@
 //! let evidence = verified.possession(&prove(b"challenge-1", now)?, b"challenge-1", now, &mut budget())?;
 //! assert_eq!(evidence.subject(), &Principal::Workload(runner.clone()));
 //! let current = ready(memory.read(&Registration::store_key(&runner)))?;
-//! workload::admits(&verified, current.as_ref(), Limits::default())?;
+//! workload::admits(&verified, current.as_ref(), None, Limits::default())?;
 //!
 //! // 5. At half its lifetime, the workload renews with its credential and a proof over the binding of the challenge of
 //! // the issuer to its request. Each issuance writes the registration, so read it again.
@@ -205,7 +206,7 @@
 //! let request = Request { operation, by, audience: &build, lifetime: None, replace: None };
 //! let registration_record = current.ok_or("no registration")?;
 //! let pending =
-//!     Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, later, Limits::default())?;
+//!     Pending::new(request, &issuer_record, &registration_record, None, &policy, &mut driver, later, Limits::default())?;
 //! let signature = issuer_secret.sign_deterministic(&pending.to_be_signed(), &[])?;
 //! let (proposal, plan, awaiting) = pending.finish(signature.as_bytes(), &mut budget())?;
 //! let renewed = awaiting.release(commit(&mut driver, &mut memory, proposal, plan)?)?;
@@ -228,7 +229,7 @@
 //! let request = Request { operation, by, audience: &build, lifetime: None, replace: Some(replace) };
 //! let registration_record = ready(memory.read(&Registration::store_key(&runner)))?.ok_or("no registration")?;
 //! let pending =
-//!     Pending::new(request, &issuer_record, &registration_record, &policy, &mut driver, later, Limits::default())?;
+//!     Pending::new(request, &issuer_record, &registration_record, None, &policy, &mut driver, later, Limits::default())?;
 //! let signature = issuer_secret.sign_deterministic(&pending.to_be_signed(), &[])?;
 //! let (proposal, plan, awaiting) = pending.finish(signature.as_bytes(), &mut budget())?;
 //! let replacement = awaiting.release(commit(&mut driver, &mut memory, proposal, plan)?)?;
@@ -236,9 +237,9 @@
 //! // A verifier that reads the current registration admits the new host and refuses the old one.
 //! let current = ready(memory.read(&Registration::store_key(&runner)))?;
 //! let verified = profile.verify(replacement.as_bytes(), later, &mut budget())?;
-//! workload::admits(&verified, current.as_ref(), Limits::default())?;
+//! workload::admits(&verified, current.as_ref(), None, Limits::default())?;
 //! let verified = profile.verify(renewed.as_bytes(), later, &mut budget())?;
-//! assert_eq!(workload::admits(&verified, current.as_ref(), Limits::default()), Err(workload::Error::Revoked));
+//! assert_eq!(workload::admits(&verified, current.as_ref(), None, Limits::default()), Err(workload::Error::Revoked));
 //! # Ok::<(), Failure>(())
 //! ```
 
@@ -258,6 +259,7 @@ use crate::crypto;
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Id, Principal, Purpose, Resource, Workload};
 use crate::limits::{Limits, SignatureBudget};
+use crate::retire::{self, Retired};
 use crate::store::driver::{self, Driver, Plan};
 use crate::store::{Kind, Record};
 use crate::time::Reading;
@@ -866,10 +868,11 @@ impl fmt::Debug for Registration {
 }
 
 /// Checks the verified credential `verified` against `registration`, the current registration record of its workload,
-/// which the application reads with a keyed read of [`Registration::store_key`]. Give `None` when the store has no
-/// record. A verifier that makes this check after [`credential::Profile::verify`] refuses each credential that a
-/// rotation, a recovery, or a revocation ended. The check is local: it reads only `registration`. The decode uses
-/// `limits`.
+/// which the application reads with a keyed read of [`Registration::store_key`], and `retired`, the record of the
+/// retired set of the issuer ([`retire::key`]), in the same store call ([`crate::store::Store::read_keys`]). Give
+/// `None` when the store has no record. A verifier that makes this check after [`credential::Profile::verify`] refuses
+/// each credential that a rotation, a recovery, a revocation, or a retirement of its algorithm ended. The check is
+/// local: it reads only the records. The decode uses `limits`.
 ///
 /// The credential must be a workload credential ([`purpose`]) of the issuer of the registration, for its workload,
 /// with the registered key as its `cnf` key. Its serial must be at or above the generation, and not revoked. Thus a
@@ -882,12 +885,16 @@ impl fmt::Debug for Registration {
 ///
 /// [`Error::Unregistered`] for no record, [`Error::Record`] for a record that is not the form of a registration,
 /// [`Error::Possession`] if the credential is of another purpose, issuer, workload, or `cnf` key, and
-/// [`Error::Revoked`] if its serial is below the generation or revoked.
+/// [`Error::Revoked`] if its serial is below the generation or revoked. [`Error::Retired`] if the set retires the
+/// issuer key or the `cnf` key, and [`Error::Record`] for a set with no valid form.
 pub fn admits(
     verified: &credential::Verified<'_, '_>,
     registration: Option<&Record>,
+    retired: Option<&Record>,
     limits: Limits,
 ) -> Result<(), Error> {
+    let retired = retire::read(retired, limits).map_err(|_| Error::Record)?;
+    accepted(&retired, verified)?;
     let registration = registration.ok_or(Error::Unregistered)?;
     let (workload, key, generation, revoked) = Registration::fields(&registration.data, limits)?;
     let registered = Key::decode(key, limits).map_err(|_| Error::Record)?.public.thumbprint();
@@ -899,6 +906,18 @@ pub fn admits(
         revoked: &revoked,
     };
     member.admits(verified)
+}
+
+/// Refuses the credential `verified` if `retired` retires its issuer key or its `cnf` key.
+pub(crate) fn accepted(retired: &Retired, verified: &credential::Verified<'_, '_>) -> Result<(), Error> {
+    let keys = [
+        Some(verified.algorithm()),
+        verified.confirmation().map(TrustedKey::algorithm),
+    ];
+    for algorithm in keys.into_iter().flatten() {
+        retired.check(algorithm, None).map_err(Error::Retired)?;
+    }
+    Ok(())
 }
 
 /// What a verifier knows of a registration: its issuer, its workload, the COSE Key Thumbprint of its key, its
@@ -1034,8 +1053,11 @@ pub struct Pending {
 
 impl Pending {
     /// The issuance of `request`. `issuer` and `registration` are the current records of the issuer and of the
-    /// workload, as the store holds them. `driver` gives the serial of the credential, so that a restore never gives
-    /// one serial twice. The decode, the proof checks, and the proposal use `limits`.
+    /// workload, as the store holds them, and `retired` the record of the retired set of the issuer ([`retire::key`]),
+    /// or `None` when the store has none. `driver` gives the serial of the credential, so that a restore never gives
+    /// one serial twice. The decode, the proof checks, and the proposal use `limits`. A retired algorithm of the issuer
+    /// key, of the registered key, of the new key, or of the current credential issues nothing, and the proposal reads
+    /// the set, so a retirement before the commit makes it conflict.
     ///
     /// The issuance checks that the registration names this issuer, and it checks the audience and the ceiling of the
     /// issuer. For a renewal or a rotation, it verifies the current credential with [`Issuer::profile`]. The
@@ -1067,10 +1089,15 @@ impl Pending {
     /// if it is dead or revoked. [`Error::Key`] if the new key refuses as a trusted key, and [`Error::Unchanged`] if it
     /// is the registered key. [`Error::Refusal`] if the policy refuses, [`Error::Driver`] if the driver gives no
     /// serial, and [`Error::Transition`] if the proposal refuses.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the request, the three records, the policy, the commit driver, time, and the limits are distinct inputs"
+    )]
     pub fn new(
         request: Request<'_>,
         issuer: &Record,
         registration: &Record,
+        retired: Option<&Record>,
         policy: &(impl Policy + ?Sized),
         driver: &mut Driver,
         now: Reading,
@@ -1095,6 +1122,16 @@ impl Pending {
         let issuer = Issuer::from_record(&issuer_record.data, limits)?;
         let mut registration = Registration::from_record(&registration_record.data, limits)?;
         (*registration_record.version.owner() == issuer.authority).ok_or(Error::Issuer)?;
+        let retired_set = retire::read(retired, limits).map_err(|_| Error::Record)?;
+        let new_algorithm = replace.as_ref().map(|replace| replace.key.algorithm());
+        let keys = [
+            Some(issuer.current.trusted.algorithm()),
+            Some(registration.key.trusted.algorithm()),
+            new_algorithm,
+        ];
+        for algorithm in keys.into_iter().flatten() {
+            retired_set.check(algorithm, None).map_err(Error::Retired)?;
+        }
         let profile = issuer.profile(audience, limits)?;
         let ceiling = issuer.ceiling;
         let new_key = replace
@@ -1194,6 +1231,7 @@ impl Pending {
             time: now,
         };
         let mut proposal = Proposal::new(operation, audit, &asked, limits)?;
+        proposal.read(retired_set.dependency(retire::key(&issuer.authority)))?;
         proposal.read(Dependency::Policy(checked.permit().version.clone()))?;
         proposal.until(checked.deadline());
         proposal.read(Dependency::Version(
@@ -1496,6 +1534,9 @@ fn digest_key(kind: Kind, form: &Value<'_>) -> transition::Key {
 pub enum Error {
     /// The key refuses as a trusted key.
     Key(cose::Error),
+    /// The authority retired each primitive of the issuer key or of the `cnf` key of the credential
+    /// ([`crate::retire`]). The workload renews under a rotated issuer key, or registers a key of an accepted algorithm.
+    Retired(crate::crypto::Primitive),
     /// An issuer has more than [`AUDIENCES_MAX`] audiences.
     Audiences,
     /// A record is not the record form of its kind, or rsauthnz did not write its version.
@@ -1557,6 +1598,9 @@ impl fmt::Display for Error {
             }
             Self::Revoked => f.write_str("the credential is of an earlier generation of the workload"),
             Self::Unregistered => f.write_str("the store has no registration of the workload"),
+            Self::Retired(primitive) => {
+                write!(f, "the authority retired {primitive:?}, an algorithm of the credential")
+            }
             Self::Target => f.write_str("the revocation names no live credential of the workload from its issuer"),
             Self::Revocations => write!(
                 f,

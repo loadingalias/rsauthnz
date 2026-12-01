@@ -704,6 +704,9 @@ pub enum Error {
     Deadline,
     /// The owner holds none of the requested permissions now, or does not hold the permission of a use now.
     Authority,
+    /// The authority retired each primitive of the key of the agent, of the issuer key of its credential, or of its
+    /// proof ([`crate::retire`]). The agent rotates its key under an accepted composite, or enrolls again.
+    Retired(crate::crypto::Primitive),
     /// The store holds no identity of the agent, or the agent has another owner. The answer is the same, so it tells
     /// no other human that the agent exists.
     NotEnrolled,
@@ -773,6 +776,7 @@ impl fmt::Display for Error {
             Self::Limit(limit) => write!(f, "the draft passes a bound: {limit:?}"),
             Self::Deadline => f.write_str("the deadline of the grant is not after the time of the reading"),
             Self::Authority => f.write_str("the owner does not hold the permission now"),
+            Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, an algorithm of the request"),
             Self::NotEnrolled => f.write_str("the store holds no identity of the agent"),
             Self::NoGrant => f.write_str("the agent has no grant"),
             Self::Principal => f.write_str("the evidence is not of the credential of an agent"),

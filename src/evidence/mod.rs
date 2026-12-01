@@ -15,13 +15,13 @@ use core::time::Duration;
 
 use crate::cbor::Value;
 use crate::credential::{Claims, Serial, Subject};
-use crate::crypto::Authentication;
+use crate::crypto::{Algorithm, Authentication, Primitive};
 use crate::id::{Id, IdError, Principal};
 use crate::time::{Reading, ReadingSource};
 
 /// The name of the stored form of evidence. Each change of the form gets a new name. After the first release, the
 /// reader keeps each released form.
-const FORM: &str = "rsauthnz.evidence.3";
+const FORM: &str = "rsauthnz.evidence.4";
 
 /// The facts that one authentication proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,10 @@ pub struct Evidence {
     user_verified: bool,
     phishing_resistant: bool,
     binding: Option<Binding>,
+    /// The algorithm of the signature that proved the principal.
+    algorithm: Option<Algorithm>,
+    /// The authentication that the signature gives: the report of the algorithm, which a check narrows to the
+    /// authentication of the components that no retirement refuses.
     authentication: Option<Authentication>,
     /// The credential of the authentication, or `None` when it used no credential.
     pub(crate) artifact: Option<Artifact>,
@@ -53,6 +57,8 @@ pub struct Artifact {
     pub(crate) digest: [u8; 32],
     /// The end of the credential, or the end of the previous issuer key that verified it when that is earlier.
     pub(crate) end: Duration,
+    /// The algorithm of the issuer key that verified the credential.
+    pub(crate) algorithm: Algorithm,
 }
 
 impl Artifact {
@@ -124,7 +130,7 @@ pub enum Backup {
 impl Evidence {
     /// Makes the evidence of one authentication. `phishing_resistant` is true when the proof binds
     /// the origin, as a passkey assertion does; the evidence of a recovery drops it.
-    /// `authentication` is the authentication of the signature that proved the principal.
+    /// `algorithm` is the algorithm of the signature that proved the principal.
     pub(crate) fn new(
         subject: Principal,
         method: Method,
@@ -132,7 +138,7 @@ impl Evidence {
         user_verified: bool,
         phishing_resistant: bool,
         binding: Option<Binding>,
-        authentication: Option<Authentication>,
+        algorithm: Option<Algorithm>,
     ) -> Self {
         Self {
             subject,
@@ -141,7 +147,8 @@ impl Evidence {
             user_verified,
             phishing_resistant: phishing_resistant && method != Method::Recovery,
             binding,
-            authentication,
+            algorithm,
+            authentication: algorithm.map(|algorithm| algorithm.report().authentication),
             artifact: None,
             backup: None,
             possible_clone: false,
@@ -194,10 +201,46 @@ impl Evidence {
     /// The authentication of the signature that proved the principal, or `None` when this crate
     /// verified no signature of the principal, as for a recovery value. A classical signature gives
     /// no post-quantum authentication. Post-quantum key exchange is a separate guarantee of the
-    /// transport.
+    /// transport. After a retirement of one component of a composite, a check gives the remaining
+    /// guarantee, such as [`Authentication::PostQuantum`] ([`crate::retire`]).
     #[must_use]
     pub const fn authentication(&self) -> Option<Authentication> {
         self.authentication
+    }
+
+    /// The algorithm of the signature that proved the principal, or `None` when this crate verified
+    /// no signature of the principal, as for a recovery value.
+    #[must_use]
+    pub const fn algorithm(&self) -> Option<Algorithm> {
+        self.algorithm
+    }
+
+    /// Checks the algorithm of the signature that proved the principal, and the issuer key of its
+    /// credential, against `retired`, and narrows the authentication to the remaining guarantee.
+    /// `established` is the time at which the signature established a stored authority, such as a
+    /// session, or `None` for a signature that the caller verified now.
+    pub(crate) fn retirement(
+        &mut self,
+        retired: &crate::retire::Retired,
+        established: Option<Duration>,
+    ) -> Result<(), Primitive> {
+        self.authentication = self.remaining(retired, established)?;
+        Ok(())
+    }
+
+    /// The authentication that remains under `retired`, as [`Self::retirement`] checks it, with no change of the
+    /// evidence.
+    pub(crate) fn remaining(
+        &self,
+        retired: &crate::retire::Retired,
+        established: Option<Duration>,
+    ) -> Result<Option<Authentication>, Primitive> {
+        if let Some(artifact) = &self.artifact {
+            retired.check(artifact.algorithm, None)?;
+        }
+        self.algorithm
+            .map(|algorithm| retired.check(algorithm, established))
+            .transpose()
     }
 
     /// The backup state that the authenticator of a passkey reports, or `None` for another method.
@@ -229,16 +272,16 @@ impl Evidence {
         self.artifact.as_ref().map(|artifact| artifact.end)
     }
 
-    /// The canonical CBOR form: the array `["rsauthnz.evidence.3", subject, method, time, user
-    /// verified, phishing resistant, binding, authentication, artifact, backup, possible clone]`. The
+    /// The canonical CBOR form: the array `["rsauthnz.evidence.4", subject, method, time, user
+    /// verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The
     /// name gives the version of the form. The method, the binding,
-    /// the authentication, and the backup state are numbers, with `null` for no binding, for no
-    /// authentication, and for no backup state. The time is
+    /// the algorithm, and the backup state are numbers, with `null` for no binding, for no
+    /// algorithm, and for no backup state. The time is
     /// `[estimate, bound, source]`: the estimate of the Unix time as `[seconds, nanoseconds]`, the
     /// bound in the same form or `null` when it is unknown, and the source as a number. The artifact
     /// is `null`, or `[issuer, audience, subject, owner, revision, purpose, serial, not before,
-    /// expires, confirmation, digest, end]`, with `null` for no owner, for no grant revision, and for
-    /// no start, and each time as `[seconds, nanoseconds]`. The confirmation is the COSE Key
+    /// expires, confirmation, digest, end, algorithm]`, with `null` for no owner, for no grant revision, and for
+    /// no start, each time as `[seconds, nanoseconds]`, and the algorithm of the issuer key as a number. The confirmation is the COSE Key
     /// Thumbprint of the `cnf` key, or `null` for a bearer token.
     #[must_use]
     pub fn to_cbor(&self) -> Value<'_> {
@@ -261,18 +304,15 @@ impl Evidence {
                 Some(Binding::Device) => Value::Unsigned(1),
                 Some(Binding::Hardware) => Value::Unsigned(2),
             },
-            match self.authentication {
-                None => Value::Null,
-                Some(Authentication::Hybrid) => Value::Unsigned(1),
-                Some(Authentication::PostQuantum) => Value::Unsigned(2),
-                Some(Authentication::Classical) => Value::Unsigned(3),
-            },
+            self.algorithm
+                .map_or(Value::Null, |algorithm| Value::Unsigned(algorithm.number())),
             self.artifact.as_ref().map_or(Value::Null, |artifact| {
                 let Artifact {
                     claims,
                     confirmation,
                     digest,
                     end,
+                    algorithm,
                 } = artifact;
                 let (owner, revision) = match &claims.subject {
                     Subject::Agent { owner, revision, .. } => (owner.to_cbor(), Value::Unsigned(*revision)),
@@ -293,6 +333,7 @@ impl Evidence {
                         .map_or(Value::Null, |confirmation| Value::Bytes(confirmation)),
                     Value::Bytes(digest),
                     duration_to_cbor(*end),
+                    Value::Unsigned(algorithm.number()),
                 ])
             }),
             match self.backup {
@@ -327,7 +368,7 @@ impl Evidence {
             Value::Bool(user_verified),
             Value::Bool(phishing_resistant),
             binding,
-            authentication,
+            algorithm,
             artifact,
             backup,
             Value::Bool(possible_clone),
@@ -350,11 +391,9 @@ impl Evidence {
             Value::Unsigned(2) => Some(Binding::Hardware),
             _ => return Err(EvidenceError::Form),
         };
-        let authentication = match authentication {
+        let algorithm = match algorithm {
             Value::Null => None,
-            Value::Unsigned(1) => Some(Authentication::Hybrid),
-            Value::Unsigned(2) => Some(Authentication::PostQuantum),
-            Value::Unsigned(3) => Some(Authentication::Classical),
+            Value::Unsigned(number) => Some(Algorithm::from_number(*number).ok_or(EvidenceError::Form)?),
             _ => return Err(EvidenceError::Form),
         };
         let backup = match backup {
@@ -374,7 +413,8 @@ impl Evidence {
             user_verified: *user_verified,
             phishing_resistant: *phishing_resistant,
             binding,
-            authentication,
+            algorithm,
+            authentication: algorithm.map(|algorithm| algorithm.report().authentication),
             artifact: match artifact {
                 Value::Null => None,
                 artifact => Some(artifact_from_cbor(artifact).ok_or(EvidenceError::Form)?),
@@ -403,6 +443,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         confirmation,
         Value::Bytes(digest),
         end,
+        Value::Unsigned(algorithm),
     ] = items.as_slice()
     else {
         return None;
@@ -440,6 +481,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         },
         digest: (*digest).try_into().ok()?,
         end,
+        algorithm: Algorithm::from_number(*algorithm)?,
     })
 }
 
