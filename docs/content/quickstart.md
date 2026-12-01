@@ -245,7 +245,7 @@ of the same `Auth` instead: `.bridge(clients, resources, scopes)`, and your cons
 | Ceremonies | A registration challenge is a pending record for 300 seconds, used once, and the registration requires user verification. A sign-in challenge holds its time under an HMAC tag, writes nothing, and serves one sign-in |
 | Commits | Each ceremony commits its changes and its audit record in one atomic commit. The session cookie comes only after the commit of the sign-in |
 | Lost replies | A commit whose reply is lost is recovered by the driver. The server never signs in a second time by itself. A request that stops during its commit, as when the client disconnects, gets no cookie, and the store never gets its commit again |
-| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the recovery key, and the key of the pairing codes. The store keeps a check value, so a server with another secret refuses to start |
+| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the recovery key, the key of the pairing codes, and the key of the refresh tokens of the bridge. The store keeps a check value, so a server with another secret refuses to start |
 | Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier |
 | Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
 | Entropy | One root generator from the operating system. A copy of the process that a fork made refuses each draw |
