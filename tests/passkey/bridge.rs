@@ -747,3 +747,41 @@ fn a_restore_ends_each_refresh_family() {
     node.run();
     assert_eq!(mcp.refresh(&refresh, 40).err(), Some(BridgeError::Refresh));
 }
+
+/// Contract: a refresh family follows the current grant: after its owner extends the grant, a refresh after the
+/// earlier deadline serves.
+#[test]
+fn a_refresh_family_follows_an_extension_of_its_grant() {
+    let mut mcp = Mcp::new();
+    let (token, agent) = mcp.connect(MCP, time(600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let first = member(&json, "refresh_token");
+
+    let (_, fresh) = mcp.grantor.world.session();
+    let draft = rsauthnz::grant::Draft {
+        audiences: &[audience("mcp")],
+        permissions: &[permission("repo-x", "repo.read")],
+        deadline: time(3_600),
+    };
+    let site = &mut mcp.grantor.world.site;
+    let issue = mcp.grantor.grants.issue(
+        &mut site.node.memory,
+        &fresh,
+        &agent,
+        &draft,
+        &mcp.grantor.policy,
+        at(40),
+        &mut site.random,
+        &mut site.node.driver,
+    );
+    let (proposal, plan, _) = ready(issue).expect("an extension");
+    assert!(matches!(
+        mcp.grantor.world.commit((proposal, plan)),
+        Outcome::Accepted(_)
+    ));
+
+    let refreshed = mcp.refreshed(&first, 100);
+    let second = member(&refreshed, "refresh_token");
+    let later = mcp.refreshed(&second, 700);
+    assert!(later.contains(r#""access_token":""#), "{later}");
+}

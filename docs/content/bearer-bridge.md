@@ -198,8 +198,9 @@ token endpoint. The answer is a token response with a new access token and a new
 - **Reuse.** A second use of the previous refresh token shows that two parties hold it. The answer is
   `Exchange::Reused` with `Error::Refresh`: its commit revokes the client agent and its grant, and the human approves
   again (RFC 9700, section 4.14.2).
-- **End.** The family ends at the grant deadline, and each refresh reads the current grant. A refresh after a
-  revocation of the grant or of the client agent refuses. A restore ends each family: the client asks the human again.
+- **End.** The family ends at the grant deadline, and each refresh reads the current grant and moves the end of the
+  family to its deadline. So an extension of the grant serves from the next refresh. A refresh after a revocation of
+  the grant or of the client agent refuses. A restore ends each family: the client asks the human again.
 - **Lost response.** After a lost response, the outcome is unknown. Do not send the same refresh token again: if the
   first refresh committed, the second use revokes the grant.
 

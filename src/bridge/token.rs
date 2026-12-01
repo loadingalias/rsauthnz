@@ -599,11 +599,12 @@ impl Bridge {
             agent: family.agent.clone(),
             owner: family.owner.clone(),
         };
+        // The family follows the current grant: a change of the deadline moves its end at the next refresh.
         proposal
             .change(Change::Write {
                 key,
                 version: next.version(authority),
-                end: Some(end),
+                end: Some(grant.deadline),
                 data: next.form(),
             })
             .map_err(Error::Transition)?;
