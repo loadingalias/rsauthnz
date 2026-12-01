@@ -99,7 +99,7 @@ impl Grantor {
 
     /// Commits the approval of `instance` by alice at `seconds`, and gives its receipt.
     fn approved_by_alice(&mut self, instance: &Instance, seconds: u64) -> Approved {
-        let assertion = self.alice(instance.challenge());
+        let assertion = self.alice(instance.challenge().expect("a challenge"));
         let (proposal, plan, approved) = self.approve(&instance.id, &assertion, seconds).expect("an approval");
         assert!(matches!(self.world.commit((proposal, plan)), Outcome::Accepted(_)));
         approved
@@ -139,7 +139,10 @@ fn two_requests_with_identical_descriptions_get_different_instances_and_challeng
     assert_eq!(first.request, second.request);
     assert_ne!(first.id, second.id);
     assert_ne!(first.nonce, second.nonce);
-    assert_ne!(first.challenge(), second.challenge());
+    assert_ne!(
+        first.challenge().expect("a challenge"),
+        second.challenge().expect("a challenge")
+    );
 
     for (proposal, plan, instance) in [
         (first_proposal, first_plan, &first),
@@ -148,7 +151,10 @@ fn two_requests_with_identical_descriptions_get_different_instances_and_challeng
         assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
         let pending = grantor.pending(&instance.id, 32).expect("the pending instance");
         assert_eq!(pending, *instance);
-        assert_eq!(pending.challenge(), instance.challenge());
+        assert_eq!(
+            pending.challenge().expect("a challenge"),
+            instance.challenge().expect("a challenge")
+        );
     }
     assert_eq!(
         grantor.pending(&first.id, 31 + 60).err(),
@@ -191,7 +197,7 @@ fn the_challenge_recomputes_from_the_fields_of_the_instance_and_the_description(
         Value::Bytes(DEPLOY),
     ]);
     let form = cbor::encode(&form, Limits::default()).expect("a request form");
-    assert_eq!(request.form(), form);
+    assert_eq!(request.form(), Ok(form.clone()));
     assert_eq!(Request::parse(&form), Ok(request));
     let signed = Value::Array(vec![
         Value::Text("rsauthnz.approval.challenge.1"),
@@ -201,8 +207,28 @@ fn the_challenge_recomputes_from_the_fields_of_the_instance_and_the_description(
     ]);
     let signed = cbor::encode(&signed, Limits::default()).expect("a challenge form");
     let expected: [u8; 32] = rscrypto::Sha256::digest(&signed);
-    assert_eq!(instance.challenge(), expected);
-    assert_eq!(approval::challenge(&instance.id, &instance.nonce, &form), expected);
+    assert_eq!(instance.challenge().expect("a challenge"), expected);
+    assert_eq!(approval::challenge(&instance.id, &instance.nonce, &form), Ok(expected));
+}
+
+/// Contract: a form longer than any request form, and a request with a description over its bound, refuse with a typed
+/// error, never a panic. So an auditor can calculate the challenge of bytes that nobody checked.
+#[test]
+fn a_form_or_a_description_over_its_bound_refuses_with_a_typed_error() {
+    let id = InstanceId::from_bytes([0; 16]);
+    assert_eq!(
+        approval::challenge(&id, &[0; 32], &vec![0; 20_000]),
+        Err(approval::Error::Form)
+    );
+
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let (_, _, instance) = grantor.ask(&scope, DEPLOY, MINUTE, 31).expect("a request");
+    let long = Request {
+        description: vec![b'x'; DESCRIPTION_BYTES_MAX + 1].into(),
+        ..instance.request
+    };
+    assert_eq!(long.form(), Err(approval::Error::Description));
 }
 
 /// Contract: a description over its bound, an empty one, and a lifetime past [`LIFETIME_MAX`] refuse before any digest
@@ -245,25 +271,58 @@ fn an_assertion_for_one_instance_cannot_approve_another_with_an_identical_descri
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let first = grantor.committed(&scope, 31);
     let second = grantor.committed(&scope, 31);
-    let signed = grantor.alice(first.challenge());
+    let signed = grantor.alice(first.challenge().expect("a challenge"));
 
     assert_eq!(
         grantor.approve(&second.id, &signed, 33).err(),
         Some(approval::Error::Passkey(passkey::Error::Challenge))
     );
     let (proposal, plan, approved) = grantor.approve(&first.id, &signed, 33).expect("an approval");
-    assert_eq!((&approved.instance, approved.digest), (&first, first.challenge()));
+    assert_eq!(
+        (&approved.instance, approved.digest),
+        (&first, first.challenge().expect("a challenge"))
+    );
     assert_eq!(approved.approved, time(33));
     assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     assert_eq!(grantor.approval(&first.id, 34), Ok(approved));
     assert_eq!(grantor.approval(&second.id, 34).err(), Some(approval::Error::Approval));
 
-    let again = grantor.alice(first.challenge());
+    let again = grantor.alice(first.challenge().expect("a challenge"));
     assert_eq!(
         grantor.approve(&first.id, &again, 34).err(),
         Some(approval::Error::Instance)
     );
     assert_eq!(grantor.pending(&first.id, 34).err(), Some(approval::Error::Instance));
+}
+
+/// Contract: an approval whose passkey counter did not advance records the possible-clone signal in its receipt and in
+/// the action of its audit, as a sign-in does. It still approves: the application decides the response.
+#[test]
+fn an_approval_with_a_counter_that_did_not_advance_records_the_possible_clone_signal() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let mut signals = Vec::new();
+    for seconds in [31, 34] {
+        let instance = grantor.committed(&scope, seconds);
+        let challenge = instance.challenge().expect("a challenge").to_vec();
+        let mut get = Get::new(&grantor.world.passkey, RP_ID, ORIGIN, challenge, HANDLE);
+        get.sign_count = 5;
+        let assertion = Assertion::parse(&get.json()).expect("an assertion");
+        let (proposal, plan, approved) = grantor
+            .approve(&instance.id, &assertion, seconds + 1)
+            .expect("an approval");
+        let action = proposal.audit().action.value().to_owned();
+        assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+        assert_eq!(grantor.approval(&instance.id, seconds + 2), Ok(approved.clone()));
+        signals.push((approved.possible_clone, action));
+    }
+    assert_eq!(
+        signals,
+        [
+            (false, "approval.approve".to_owned()),
+            (true, "approval.approve.possible-clone".to_owned())
+        ]
+    );
 }
 
 /// Contract: an approval needs user verification, a passkey of the owner of the instance, and an instance that did not
@@ -273,7 +332,7 @@ fn an_approval_needs_user_verification_a_passkey_of_its_owner_and_an_open_instan
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let instance = grantor.committed(&scope, 31);
-    let challenge = instance.challenge();
+    let challenge = instance.challenge().expect("a challenge");
 
     let present = USER_PRESENT | BACKUP_ELIGIBLE | BACKUP_STATE;
     let unverified = grantor.assertion(&grantor.world.passkey, HANDLE, challenge, Some(present));
@@ -308,7 +367,7 @@ fn a_revoked_grant_or_a_restore_refuses_a_pending_instance() {
     let (access, _) = grantor.world.session();
     let revocation = grantor.revocation(&access, 33).expect("a revocation");
     assert!(matches!(grantor.world.commit(revocation), Outcome::Accepted(_)));
-    let signed = grantor.alice(restored.challenge());
+    let signed = grantor.alice(restored.challenge().expect("a challenge"));
     assert_eq!(
         grantor.approve(&restored.id, &signed, 34).err(),
         Some(approval::Error::Grant(Error::NoGrant))

@@ -20,8 +20,9 @@
 //! 4. The owner reads the instance on the approval page of the application ([`Approvals::instance`]), and approves
 //!    with a passkey assertion with user verification over the challenge ([`Approvals::approve`]). The check takes the
 //!    assertion, the current grant, and the current authority of the owner. One commit consumes the pending instance
-//!    and records the one-use approval of its digest, with the algorithm of the passkey and the time of the approval.
-//!    The receipt ([`Approved`]) binds the instance identity, the nonce, and the digest.
+//!    and records the one-use approval of its digest, with the algorithm of the passkey, the time of the approval, and
+//!    the possible-clone signal of the passkey. The receipt ([`Approved`]) binds the instance identity, the nonce, and
+//!    the digest.
 //! 5. Each later check of the approval ([`Approvals::approved`]) reads the retired set of the authority: an approval
 //!    whose passkey has a retired algorithm refuses, unless it is from before the time of compromise of the
 //!    retirement.
@@ -87,9 +88,10 @@ const APPROVED_FORM: &str = "rsauthnz.approval.approved.1";
 /// The domain of the operation identity of an approval.
 const OPERATION_FORM: &str = "rsauthnz.approval.operation.1";
 
-/// The actions of the audit records of a request and of an approval.
+/// The actions of the audit records of a request, of an approval, and of an approval with the possible-clone signal.
 const REQUEST_ACTION: &str = "approval.request";
 const APPROVE_ACTION: &str = "approval.approve";
+const APPROVE_CLONE_ACTION: &str = "approval.approve.possible-clone";
 
 /// The identity of an approval instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -172,8 +174,14 @@ impl Request {
     /// resource, expires, description]`, with `expires` in seconds since the Unix epoch.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
-    #[must_use]
-    pub fn form(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Description`] for a description that is empty or longer than [`DESCRIPTION_BYTES_MAX`], and
+    /// [`Error::Form`] for a request with no form within [`Limits::default`], such as one with identifiers that are
+    /// too long.
+    pub fn form(&self) -> Result<Vec<u8>, Error> {
+        description_valid(&self.description)?;
         let form = Value::Array(vec![
             Value::Text(REQUEST_FORM),
             self.authority.to_cbor(),
@@ -186,7 +194,7 @@ impl Request {
             Value::Unsigned(self.expires.as_secs()),
             Value::Bytes(&self.description),
         ]);
-        cbor::encode(&form, Limits::default()).expect("a request of a bounded description fits its limits")
+        cbor::encode(&form, Limits::default()).map_err(|_| Error::Form)
     }
 
     /// The request of the canonical form `form`.
@@ -247,22 +255,26 @@ impl Instance {
     /// The WebAuthn challenge of the instance ([`challenge`]).
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest of the request.
-    #[must_use]
-    pub fn challenge(&self) -> [u8; 32] {
-        challenge(&self.id, &self.nonce, &self.request.form())
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Request::form`] and [`challenge`].
+    pub fn challenge(&self) -> Result<[u8; 32], Error> {
+        challenge(&self.id, &self.nonce, &self.request.form()?)
     }
 
-    /// The record form `[form, id, nonce, request]`.
-    fn record(&self) -> Box<[u8]> {
-        let form = self.request.form();
+    /// The record form `[form, id, nonce, request]`, or [`Error::Form`] if it is not within [`Limits::default`],
+    /// which each read of it takes.
+    fn record(&self) -> Result<Box<[u8]>, Error> {
+        let form = self.request.form()?;
         let record = Value::Array(vec![
             Value::Text(PENDING_FORM),
             Value::Bytes(self.id.as_bytes()),
             Value::Bytes(&self.nonce),
             Value::Bytes(&form),
         ]);
-        let record = cbor::encode(&record, Limits::default()).expect("a record of a bounded request fits its limits");
-        record.into_boxed_slice()
+        let record = cbor::encode(&record, Limits::default()).map_err(|_| Error::Form)?;
+        Ok(record.into_boxed_slice())
     }
 
     /// The instance of the record form `data`, or `None` for another form.
@@ -289,8 +301,9 @@ impl Instance {
 }
 
 /// A one-use approval of an instance by its owner, as its commit records it: the receipt that binds the instance
-/// identity, the nonce, and the digest that the assertion signed, with the algorithm of the passkey and the time of the
-/// approval. An auditor with the description calculates the digest again ([`challenge`]).
+/// identity, the nonce, and the digest that the assertion signed, with the algorithm of the passkey, the time of the
+/// approval, and the possible-clone signal. An auditor with the description calculates the digest again
+/// ([`challenge`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approved {
     /// The approved instance: its identity, its nonce, and its complete request.
@@ -301,12 +314,18 @@ pub struct Approved {
     pub algorithm: Algorithm,
     /// The time of the approval, as the time since the Unix epoch in whole seconds.
     pub approved: Duration,
+    /// The signature counter of the passkey did not advance: a cloned credential, a faulty authenticator, or two
+    /// ceremonies out of order ([`Evidence::possible_clone`](crate::evidence::Evidence::possible_clone)). The audit
+    /// action of the approval is then `rsauthnz:approval.approve.possible-clone`. The application decides the response,
+    /// for example a refusal at the consumption.
+    pub possible_clone: bool,
 }
 
 impl Approved {
-    /// The record form `[form, id, nonce, request, digest, algorithm, approved]`.
-    fn record(&self) -> Box<[u8]> {
-        let form = self.instance.request.form();
+    /// The record form `[form, id, nonce, request, digest, algorithm, approved, possible_clone]`, or [`Error::Form`]
+    /// if it is not within [`Limits::default`].
+    fn record(&self) -> Result<Box<[u8]>, Error> {
+        let form = self.instance.request.form()?;
         let record = Value::Array(vec![
             Value::Text(APPROVED_FORM),
             Value::Bytes(self.instance.id.as_bytes()),
@@ -315,9 +334,10 @@ impl Approved {
             Value::Bytes(&self.digest),
             Value::Unsigned(self.algorithm.number()),
             Value::Unsigned(self.approved.as_secs()),
+            Value::Bool(self.possible_clone),
         ]);
-        let record = cbor::encode(&record, Limits::default()).expect("a record of a bounded request fits its limits");
-        record.into_boxed_slice()
+        let record = cbor::encode(&record, Limits::default()).map_err(|_| Error::Form)?;
+        Ok(record.into_boxed_slice())
     }
 
     /// The approval of the record form `data`, or `None` for another form.
@@ -334,6 +354,7 @@ impl Approved {
             Value::Bytes(digest),
             Value::Unsigned(algorithm),
             Value::Unsigned(approved),
+            Value::Bool(possible_clone),
         ] = items.as_slice()
         else {
             return None;
@@ -347,6 +368,7 @@ impl Approved {
             digest: (*digest).try_into().ok()?,
             algorithm: Algorithm::from_number(*algorithm)?,
             approved: Duration::from_secs(*approved),
+            possible_clone: *possible_clone,
         })
     }
 }
@@ -378,16 +400,20 @@ impl Consumption {
 /// request]`. An auditor with the description and the fields of the instance calculates it again.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest of the request.
-#[must_use]
-pub fn challenge(id: &InstanceId, nonce: &[u8; NONCE_BYTES], request: &[u8]) -> [u8; 32] {
+///
+/// # Errors
+///
+/// [`Error::Form`] if the challenge form is not within [`Limits::default`]: the request is longer than any request
+/// form.
+pub fn challenge(id: &InstanceId, nonce: &[u8; NONCE_BYTES], request: &[u8]) -> Result<[u8; 32], Error> {
     let form = Value::Array(vec![
         Value::Text(CHALLENGE_FORM),
         Value::Bytes(id.as_bytes()),
         Value::Bytes(nonce),
         Value::Bytes(request),
     ]);
-    let form = cbor::encode(&form, Limits::default()).expect("the challenge form of a bounded request fits its limits");
-    crypto::sha256(&form)
+    let form = cbor::encode(&form, Limits::default()).map_err(|_| Error::Form)?;
+    Ok(crypto::sha256(&form))
 }
 
 /// The operation approvals of the grants of one authority.
@@ -420,7 +446,8 @@ impl Approvals {
     /// [`Error::NotRequired`] if the permission of the scope needs no approval. [`Error::Description`] for a
     /// description that is empty or longer than [`DESCRIPTION_BYTES_MAX`], and [`Error::Lifetime`] for a lifetime that
     /// is zero or longer than [`LIFETIME_MAX`]. [`Error::Expired`] if the scope ends at or before `now`.
-    /// [`Error::Time`] for a reading with no bound, and [`Error::Transition`] for the proposal.
+    /// [`Error::Form`] for a request with no record within [`Limits::default`], such as one with identifiers that are
+    /// too long. [`Error::Time`] for a reading with no bound, and [`Error::Transition`] for the proposal.
     pub fn request(
         &self,
         granted: &Granted,
@@ -460,7 +487,7 @@ impl Approvals {
         proposal
             .read(Dependency::Absent(key.clone()))
             .map_err(Error::Transition)?;
-        let data = instance.record();
+        let data = instance.record()?;
         let version = self.version(1, &data);
         proposal
             .change(Change::Write {
@@ -510,8 +537,9 @@ impl Approvals {
     /// the policy version, the account revision of the owner, the credential record, and the retired set, so a change
     /// of each before the commit refuses it. It writes the credential record when its counter advances. Its operation
     /// identity is a digest of the instance identity, so two approvals of one instance commit at most once, and a server
-    /// looks up a lost reply by it. Its audit names the owner and the request `[id, nonce, digest]`. The receipt
-    /// ([`Approved`]) is valid only after the accepted commit.
+    /// looks up a lost reply by it. Its audit names the owner and the request `[id, nonce, digest]`, with the action
+    /// `rsauthnz:approval.approve`, or `rsauthnz:approval.approve.possible-clone` when the signature counter of the
+    /// passkey did not advance. The receipt ([`Approved`]) is valid only after the accepted commit.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check of the passkey, the reads of the
     /// instance, of the account revision, of the credential and the retired set, of the identity and the grant, one
@@ -555,7 +583,7 @@ impl Approvals {
         (instance.id == *id && instance.request.authority == *authority).ok_or(Error::Record)?;
         let request = &instance.request;
         (latest < request.expires).ok_or(Error::Expired)?;
-        let digest = instance.challenge();
+        let digest = instance.challenge()?;
         let asserted = rp
             .assert(store, assertion, &digest, now)
             .await
@@ -563,8 +591,10 @@ impl Approvals {
                 crate::store::Failure::Refused(error) => Failure::Refused(Error::Passkey(error)),
                 crate::store::Failure::Store(error) => Failure::Store(error),
             })?;
-        let verified = asserted.evidence().user_verified();
+        let evidence = asserted.evidence();
+        let verified = evidence.user_verified();
         verified.ok_or(Error::Passkey(passkey::Error::UserVerification))?;
+        let possible_clone = evidence.possible_clone();
         (*asserted.account() == request.owner).ok_or(Error::Owner)?;
         let identity_key = self.grants.agents.identity_key(&request.agent);
         let grant_key = grant::key(authority, &request.owner, &request.agent);
@@ -584,11 +614,17 @@ impl Approvals {
             digest,
             algorithm: asserted.algorithm(),
             approved: Duration::from_secs(now.estimate().as_secs()),
+            possible_clone,
             instance: instance.clone(),
+        };
+        let action = if possible_clone {
+            APPROVE_CLONE_ACTION
+        } else {
+            APPROVE_ACTION
         };
         let audit = Audit {
             actor: Principal::Human(request.owner.clone()),
-            action: Id::new("rsauthnz", APPROVE_ACTION).expect("the action is a valid identifier"),
+            action: Id::new("rsauthnz", action).expect("each action is a valid identifier"),
             time: now,
         };
         let value = Value::Array(vec![
@@ -607,7 +643,7 @@ impl Approvals {
         .try_for_each(|read| proposal.read(read))
         .map_err(Error::Transition)?;
         asserted.propose(rp, &mut proposal, driver).map_err(Error::Passkey)?;
-        let data = approved.record();
+        let data = approved.record()?;
         proposal
             .change(Change::Write {
                 key,
@@ -709,7 +745,7 @@ impl Approvals {
             description: description.into(),
             ..request.clone()
         };
-        let digest = challenge(id, &approved.instance.nonce, &executed.form());
+        let digest = challenge(id, &approved.instance.nonce, &executed.form()?)?;
         (digest == approved.digest).ok_or(Error::Operation)?;
         scope.consumption = Some(Consumption {
             key: self.key(id),
@@ -820,7 +856,8 @@ pub enum Error {
     Description,
     /// The lifetime is zero or longer than [`LIFETIME_MAX`].
     Lifetime,
-    /// The bytes are not the canonical form of a request.
+    /// The bytes are not the canonical form of a request, or a request or its record has no form within
+    /// [`Limits::default`], such as for identifiers that are too long.
     Form,
     /// No pending instance has the identity, or its text is not of its form. The agent asks again.
     Instance,
@@ -877,7 +914,7 @@ impl fmt::Display for Error {
             Self::NotRequired => f.write_str("the permission needs no approval"),
             Self::Description => f.write_str("the description is empty or too long"),
             Self::Lifetime => f.write_str("the lifetime is zero or too long"),
-            Self::Form => f.write_str("the bytes are not the form of an approval request"),
+            Self::Form => f.write_str("the bytes are not the form of an approval request, or a form is too long"),
             Self::Instance => f.write_str("no pending approval instance has the identity"),
             Self::Expired => f.write_str("the approval instance or the scope ended"),
             Self::Approval => f.write_str("the store holds no approval of the instance"),

@@ -60,7 +60,7 @@ that a person can read.
 
 1. Read the instance on the approval page: `approvals.instance(store, &InstanceId::parse(text)?, now).await?`.
 2. Show `instance.request.description` in full, with the agent and the action on the resource. Use
-   `instance.challenge()` as the challenge of the WebAuthn assertion of the owner, with `userVerification` set to
+   `instance.challenge()?` as the challenge of the WebAuthn assertion of the owner, with `userVerification` set to
    `required`:
 
    ```js
@@ -88,6 +88,11 @@ The commit reads the instance, the identity of the agent, the grant, the policy 
 owner, the credential record, and the retired set. A change of each before the commit refuses it. The operation
 identity is a digest of the instance identity, so two approvals of one instance commit at most once, and the server
 looks up a lost reply by it. The audit names the owner and the request `[id, nonce, digest]`.
+
+A passkey whose signature counter did not advance gives the possible-clone signal, as at a sign-in
+([Sign in](passkeys.md#sign-in)). The approval still commits. Its audit action is `rsauthnz:approval.approve.possible-clone`,
+and the receipt has `approved.possible_clone`. Your policy decides the response: for example, refuse the operation at
+its consumption, or ask the owner to approve again with another passkey.
 
 ## Run the approved operation
 
@@ -120,7 +125,7 @@ it, and ends at the end of the approval. So:
 
 To read an approval without a consumption, such as for a page of the owner, call `approvals.approved(store, &id,
 now).await?`. It gives the `Approved` receipt: `approved.instance` with the complete request, `approved.digest`,
-`approved.algorithm`, and `approved.approved`, the time of the approval.
+`approved.algorithm`, `approved.approved`, the time of the approval, and `approved.possible_clone`.
 
 Each check of an approval reads the retired set of the authority in the same store call. An approval whose passkey has
 a retired algorithm refuses with `Error::Retired`, unless the retirement names a time of compromise after the approval
@@ -134,13 +139,15 @@ An auditor with the description and the fields of the instance calculates the ch
 use rsauthnz::approval::{self, Request};
 
 let request = Request { authority, agent, owner, revision, audience, action, resource, expires, description };
-let challenge = approval::challenge(&id, &nonce, &request.form());
+let challenge = approval::challenge(&id, &nonce, &request.form()?)?;
 ```
 
 `request.form()` is the canonical CBOR array `["rsauthnz.approval.request.1", authority, agent, owner, revision,
 audience, action, resource, expires, description]`, with `expires` in whole seconds since the Unix epoch. The
 challenge is the SHA-256 digest of the canonical CBOR array `["rsauthnz.approval.challenge.1", id, nonce, request]`.
-`Request::parse(form)` reads the form again.
+`Request::parse(form)` reads the form again. Each of these functions refuses with a typed error, never a panic: a
+description that is empty or too long gives `Error::Description`, and a form that is too long gives `Error::Form`. So
+you can calculate the challenge of bytes that nobody checked.
 
 ## Operations
 
@@ -149,7 +156,7 @@ challenge is the SHA-256 digest of the canonical CBOR array `["rsauthnz.approval
 | `Approvals::new(grants)` | The approvals of the grants of one authority |
 | `approvals.request(&scope, description, lifetime, now, random)` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it |
 | `approvals.instance(store, &id, now)` | The pending `Instance` of the identity, for the approval page. One keyed read |
-| `instance.challenge()`, `approval::challenge(&id, &nonce, &form)` | The 32 bytes of the WebAuthn challenge |
+| `instance.challenge()`, `approval::challenge(&id, &nonce, &form)` | The 32 bytes of the WebAuthn challenge, or `Error::Form` |
 | `approvals.approve(store, &rp, &id, &assertion, &policy, now, &mut driver)` | `(Proposal, Plan, Approved)`: the approval and the proposal that consumes the instance |
 | `approvals.approved(store, &id, now)` | The `Approved` receipt of the instance, after the check of the retired set. One read of two keys |
 | `approvals.consume(store, &mut scope, &id, description, now)` | Puts the consumption of the approval into the scope after its checks. One read of two keys and one digest |
@@ -157,7 +164,7 @@ challenge is the SHA-256 digest of the canonical CBOR array `["rsauthnz.approval
 | `pending.scope_mut()` | The scope of a signed request that commits, for its consumption |
 | `instance.id`, `instance.nonce`, `instance.request` | The identity, the nonce, and the complete `Request` |
 | `InstanceId::parse(text)`, `id.text()` | The identity and its base64url text of 22 characters |
-| `request.form()`, `Request::parse(form)` | The canonical form of a request, and its fields |
+| `request.form()`, `Request::parse(form)` | The canonical form of a request, or `Error::Description` or `Error::Form`; and its fields |
 
 The checks of the bounds come first, before any digest or commit.
 
@@ -170,7 +177,7 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::NotRequired` | The permission of the scope has no approval mark | Run the operation with its scope |
 | `Error::Description` | The description is empty or longer than `DESCRIPTION_BYTES_MAX` (4,096) bytes | Refuse |
 | `Error::Lifetime` | The lifetime is zero or longer than `LIFETIME_MAX` (5 minutes) | Refuse |
-| `Error::Form` | The bytes are not the canonical form of a request | Refuse |
+| `Error::Form` | The bytes are not the canonical form of a request, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
 | `Error::Instance` | No pending instance has the identity: no commit wrote it, its approval consumed it, or a restore ended it. Also a text that is not of its form | The agent asks again |
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
