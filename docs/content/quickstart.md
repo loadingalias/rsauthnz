@@ -211,6 +211,9 @@ let granted = routes.agent(&request, &Id::new("app", "notes.read")?, &Id::new("a
 An agent on the computer of its owner enrolls on the loopback route: it sends its key to `/agents/enroll` and opens
 your page `/agent` with its user code in the address. There the owner approves it. Each other agent pairs: the owner
 makes a pairing code on your page, and copies it into the agent, which sends its key and the code to `/agents/pair`.
+A hosted agent, such as a job in a cluster, sends a token of its workload to `/agents/enroll`, and your page shows the
+verified workload first: give the platform of its tokens with `.platform(platform, fetch)`
+([Serve the workload route through `Auth`](agent-enrollment.md#serve-the-workload-route-through-auth)).
 A new agent has no access. The owner grants it access, sees its last use, and ends the grant on your page of active
 access:
 

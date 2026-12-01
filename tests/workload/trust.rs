@@ -1,13 +1,16 @@
 //! The trust snapshots of a remote verifier: one signed snapshot of the issuers and the workload generations, installed
 //! monotonically, and fresh only from its signed time of issue.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+use std::sync::{Arc, Mutex};
 
-use rsauthnz::agent::{self, KEY_BYTES};
+use rsauthnz::agent::{self, Bootstrap, Enrollment, KEY_BYTES};
+use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz;
 use rsauthnz::credential::{self, Released};
 use rsauthnz::crypto::{Algorithm, Primitive};
-use rsauthnz::custody::{Handle, KeyId};
+use rsauthnz::custody::{FileCustody, Handle, Isolation, KeyId};
 use rsauthnz::id::{Authority, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::retire::{self, Retirement, Retirements};
@@ -15,6 +18,7 @@ use rsauthnz::time::{Reading, ReadingSource, TimeError};
 use rsauthnz::transition::Outcome;
 use rsauthnz::trust::{Draft, Error, Freshness, Profile, Refresh, Trust};
 use rsauthnz::workload::{self, Target};
+use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
 use rscrypto::auth::{SlhDsaSha2_128s, SlhDsaSha2_128sSecretKey};
 
@@ -380,4 +384,70 @@ fn a_workload_credential_with_a_proof_over_the_agent_key_gives_its_workload() {
     assert!(matches!(revoked, Outcome::Accepted(_)));
     install(&mut trust, &host.snapshot(&root, at(5)), at(5)).unwrap();
     assert_eq!(hosted(&trust, &agent_key, at(6)).err(), Some(agent::Error::Admission));
+}
+
+/// Contract: an `Auth` with the workload authority of its snapshots enrolls a hosted agent with a workload credential
+/// and a proof over the agent key. A proof over another agent key refuses. A credential that a revocation ended
+/// refuses from the snapshot that the next due fetch installs.
+#[test]
+fn an_auth_enrolls_a_hosted_agent_with_a_credential_of_its_workload_authority() {
+    let (mut host, root) = (Host::new(ceiling()), Custody::new(20));
+    let build = audience("build-api");
+    let credential = host.first("i-1");
+    let agent_key = [7; KEY_BYTES];
+    let proof = host.runner.prove(
+        credential.as_bytes(),
+        &build,
+        &agent::Workload::challenge(&agent_key),
+        at(1),
+    );
+    let served = Arc::new(Mutex::new(host.snapshot(&root, at(0))));
+    let fetch = {
+        let served = Arc::clone(&served);
+        move || {
+            let snapshot = served.lock().unwrap().clone();
+            async move { Some(snapshot) }
+        }
+    };
+    let minute = Arc::new(AtomicU64::new(1));
+    let clock = {
+        let minute = Arc::clone(&minute);
+        move || at(minute.load(Ordering::SeqCst))
+    };
+    let dir = std::env::temp_dir().join(format!("rsauthnz-workload-auth-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let custody = FileCustody::open(&dir, Isolation::User).unwrap();
+    let builder = Auth::builder("https://app.example", "Example")
+        .random(ChaCha20Rng::from_seed([1; 32]))
+        .workloads(verifier(&root), authority(), build, fetch);
+    let auth = ready(builder.build(Memory::new(Schedule::None), &custody, clock)).unwrap();
+    let enroll = |key: [u8; KEY_BYTES]| {
+        let enrollment = Enrollment {
+            key: Box::new(key),
+            name: "builder".into(),
+            loopback: None,
+            bootstrap: Some(Bootstrap::Credential {
+                credential: credential.as_bytes().to_vec(),
+                proof: proof.clone(),
+            }),
+        };
+        ready(auth.agent_enroll(&enrollment)).map(|_| ())
+    };
+
+    enroll(agent_key).unwrap();
+    assert!(matches!(
+        enroll([8; KEY_BYTES]),
+        Err(auth::Error::Agent(agent::Error::Credential(credential::Error::Proof)))
+    ));
+    let record = host.record(&credential);
+    let revoked = host.revoke("rv-0", Target::Credential(credential.serial(), &record), at(1));
+    assert!(matches!(revoked, Outcome::Accepted(_)));
+    *served.lock().unwrap() = host.snapshot(&root, at(5));
+    enroll(agent_key).unwrap();
+    minute.store(6, Ordering::SeqCst);
+    assert!(matches!(
+        enroll(agent_key),
+        Err(auth::Error::Agent(agent::Error::Admission))
+    ));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

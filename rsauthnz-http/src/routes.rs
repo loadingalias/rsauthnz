@@ -64,6 +64,7 @@
 
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
+use rsauthnz::agent;
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
@@ -435,12 +436,12 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 }
 
-/// The problem of a refusal of an [`Auth`], for a route of the application: [`Problem::Busy`] for an overload and an
-/// early sign-in, [`Problem::SignedOut`] with [`SESSION`] for a session that does not serve, and else the recovery of
-/// the error.
+/// The problem of a refusal of an [`Auth`], for a route of the application: [`Problem::Busy`] for an overload, an
+/// early sign-in, and a key set or a snapshot of workload trust that the server cannot use now, [`Problem::SignedOut`]
+/// with [`SESSION`] for a session that does not serve, and else the recovery of the error.
 pub fn problem<E>(error: auth::Error<E>) -> Problem {
     match error {
-        auth::Error::Overload | auth::Error::Early(_) => Problem::Busy,
+        auth::Error::Overload | auth::Error::Early(_) | auth::Error::Agent(agent::Error::Trust(_)) => Problem::Busy,
         auth::Error::SignedOut => Problem::SignedOut(SESSION),
         error => Problem::from(error),
     }

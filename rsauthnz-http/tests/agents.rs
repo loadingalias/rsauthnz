@@ -174,6 +174,11 @@ struct Browser(Option<String>);
 
 impl Site {
     fn new(name: &str) -> Self {
+        Self::with(name, |build| build)
+    }
+
+    /// The site, with the values of `more` in its builder.
+    fn with(name: &str, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
         let dir = std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("a directory");
         let seconds = Arc::new(AtomicU64::new(START));
@@ -206,8 +211,8 @@ impl Site {
             .random(ChaCha20Rng::from_seed([1; 32]))
             .authorization(Docs { version })
             .issuer(Arc::clone(&custody))
-            .bridge(vec![client], vec![resource], vec![scope])
-            .build(store, &*custody, clock);
+            .bridge(vec![client], vec![resource], vec![scope]);
+        let build = more(build).build(store, &*custody, clock);
         let routes = Routes::new(ready(build).expect("an auth")).expect("the routes");
         // The first sign-in challenge comes after the replay floor of the start.
         seconds.fetch_add(10, Ordering::SeqCst);
@@ -600,3 +605,6 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
         "the reuse of the code revokes the grant"
     );
 }
+
+#[path = "agents/hosted.rs"]
+mod hosted;

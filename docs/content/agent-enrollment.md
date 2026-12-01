@@ -10,8 +10,8 @@ agent access](grants.md)), and the agent then gets a credential of its grant wit
 ([Get an agent credential](grants.md#get-an-agent-credential)).
 
 For a site, start with [Give an agent access](quickstart.md#give-an-agent-access): one `Auth` and its route set run
-the loopback route, the pairing route, and the approval of the owner. This page gives the explicit path, on the same
-mechanisms.
+the loopback route, the workload route, the pairing route, and the approval of the owner. This page gives the explicit
+path, on the same mechanisms.
 
 ## Choose a route
 
@@ -167,6 +167,44 @@ admits nothing: the finish also needs the device code.
 A hosted agent, such as a job in a cluster, proves the identity of its workload in its request. The human approves as
 in [Enroll with the user code](#enroll-with-the-user-code), and sees the verified workload on the approval page.
 
+### Serve the workload route through `Auth`
+
+On the short path, `Auth` checks the workload, and `POST /agents/enroll` takes the body of
+[Request with a token](#request-with-a-token) or of [Request with a workload credential](#request-with-a-workload-credential).
+
+1. Make each `Platform` as in [Configure a platform](#configure-a-platform), and give it to the builder with a fetch of
+   its key set: `Auth::builder(…).platform(platform, fetch)`. The issuer of a token selects its platform: `iss`, or
+   the trust domain of `sub` for a JWT-SVID. Give one platform for each issuer.
+2. For workload credentials of rsauthnz, give the trust of the snapshots of the workload authority, the issuer of the
+   credentials, and the audience of the site: `.workloads(trust, issuer, audience, fetch)`
+   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)).
+3. Write each `fetch` as a function that gives a future of `Option<Vec<u8>>`: the complete body that the host fetched
+   over TLS, within its own body limit and deadline, or `None` for a failure. Fetch from the address that you configure
+   for the issuer, never from an address in a token. Log the failure in the fetch, because `Auth` sees only `None`.
+
+```rust
+/// The JWT bundle of the trust domain from the address that you configure, with your HTTP client over TLS, its body
+/// limit, and its deadline. `None` for a failure.
+async fn bundle() -> Option<Vec<u8>> {
+    // …
+}
+
+let auth = Auth::builder("https://app.example", "Example")
+    .platform(platform, bundle)
+    .build(store, &*custody, clock)
+    .await?;
+```
+
+`Auth` fetches only in a request that finds the key set or the snapshot due: with none installed, and after half of the
+maximum age of the installed one. One fetch runs at a time, and after a failure, the next waits for the retry time of
+the `Freshness`. So a flood of requests makes no flood of fetches. A body that does not install keeps the installed
+value, and counts as a failed fetch. While the key set or the snapshot does not serve, the route answers `503` with
+`Retry-After: 1` and `{"recovery":"restart"}`: the agent asks again later. A token of an issuer with no platform, or a
+credential with no workload authority, refuses with `auth::Error::Workload` and `403`.
+
+`POST /agents/request` gives `"workload":{"issuer","subject"}` and `"route":"workload"` for the review page. Show the
+workload first, and the name only as the claim of the agent.
+
 ### Configure a platform
 
 A `Platform` is an outside issuer of workload identity tokens that the host trusts: its fetched key set, and the
@@ -186,8 +224,9 @@ binding of its tokens to the agent key.
    - `Binding::Bearer`: the audience of a token is the audience of the platform. A stolen token labels each key until
      the token ends. Use it only for a platform that fixes the audience, such as a managed identity of Azure or a
      projected service account token of Kubernetes.
-4. Make the platform: `Platform { keys, binding }`. A host with more than one platform selects the platform of a
-   request itself, for example by the route of the request.
+4. Make the platform: `Platform { keys, binding }`. On the explicit path, a host with more than one platform selects
+   the platform of a request itself, for example by the route of the request. `Auth` selects it by the issuer of the
+   token.
 
 ### Request with a token
 
@@ -433,6 +472,8 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
   token labels each key, so the approval page can show a true workload with the key of another party. The human still
   compares the fingerprint.
 - The host fetches each key set from the address that it configures for the issuer, never from an address in a token.
+  An unauthenticated request can start a fetch of `Auth` when the key set is due, but never more than one at a time,
+  and after a failure never more than one in each retry time.
 - A pairing code has 128 random bits, so a guess of a code has no useful chance. Each guess is one keyed hash and one
   keyed read, and writes nothing. Limit the rate of pairings of one client with the admission of the host.
 - A pairing code is a bearer secret until its offer ends or an agent uses it. Do not log the pairing body.
@@ -456,6 +497,13 @@ bundle and of JWT-SVIDs. They cover a token of the configured trust domain, a cl
 trust domain, another key of the agent, an ended token, a bearer platform, and a missing or stale key set. A workload
 credential with its proof runs with a trust snapshot, also after a revocation. No token of a SPIRE server or of a
 cloud platform ran.
+
+The workload route of `Auth` runs in the HTTP tests of `rsauthnz-http` on the same trust domain: a token enrolls through
+`POST /agents/enroll`, the review gives the workload, and the owner approves. A token of another trust domain, of
+another key of the trust domain, of another agent key, or past its end answers `403`. A missing or stale key set
+answers `503`, one fetch serves each request until a refresh is due, and a failed fetch holds the next one for the
+retry time. A workload credential enrolls through `Auth` with a fetched snapshot, and refuses after a revocation from
+the next due snapshot.
 
 The rotation and the revocation run in the same tests. They cover a rotation with one key, with another key, and with
 a statement of another generation, a repeated rotation, the old key after a rotation, and a rotation back to an

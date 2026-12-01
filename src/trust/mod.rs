@@ -358,6 +358,11 @@ impl KeySet {
         Ok(profile)
     }
 
+    /// The profile with no key, which fixes the algorithm, the kind, the issuer, and the audience.
+    pub(crate) const fn profile(&self) -> &jose::Profile {
+        &self.profile
+    }
+
     /// The checks of [`Self::install`] for a fetch that started at `start`.
     fn accept(&mut self, start: Duration, bytes: &[u8], now: Reading) -> Result<(), Error> {
         let now = self.schedule.time(now)?;

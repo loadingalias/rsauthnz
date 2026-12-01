@@ -419,14 +419,7 @@ impl Profile {
             Kind::Svid => typ.is_none_or(|typ| typ == "jwt" || typ == "jose").ok_or(Error::Type)?,
         }
         let claims = Claims::parse(&jws.payload)?;
-        if self.kind == Kind::Svid {
-            let sub = claims.sub.as_deref().ok_or(Error::Claims)?;
-            let path = spiffe_path(sub).ok_or(Error::Claims)?;
-            (!path.is_empty()).ok_or(Error::Claims)?;
-            (sub.strip_suffix(path) == Some(&*self.issuer)).ok_or(Error::Issuer)?;
-        } else {
-            (claims.iss.as_deref() == Some(&*self.issuer)).ok_or(Error::Issuer)?;
-        }
+        self.issued(&claims)?;
         claims.aud.iter().any(|aud| **aud == *audience).ok_or(Error::Audience)?;
         let exp = claims.exp.ok_or(Error::Claims)?;
         (now.latest().map_err(Error::Time)? < Duration::from_secs(exp)).ok_or(Error::Expired)?;
@@ -438,6 +431,27 @@ impl Profile {
                 .ok_or(Error::Claims)?;
         }
         Ok(Jwt { jws, claims })
+    }
+
+    /// Whether the claims of the token `token`, before a check of its signature, name the issuer of the profile. It
+    /// only selects one profile of the host from several: [`Self::verify_jwt`] checks the token.
+    pub(crate) fn is_issuer_of(&self, token: &str) -> bool {
+        let payload = token.split('.').nth(1).filter(|_| token.len() <= TOKEN_BYTES_MAX);
+        let payload = payload.and_then(|payload| base64url(payload.as_bytes()).ok());
+        let claims = payload.and_then(|payload| Claims::parse(&payload).ok());
+        claims.is_some_and(|claims| self.issued(&claims).is_ok())
+    }
+
+    /// Checks that `claims` name the issuer of the profile: `iss`, or for [`Kind::Svid`] the trust domain of `sub`.
+    fn issued(&self, claims: &Claims) -> Result<(), Error> {
+        if self.kind == Kind::Svid {
+            let sub = claims.sub.as_deref().ok_or(Error::Claims)?;
+            let path = spiffe_path(sub).ok_or(Error::Claims)?;
+            (!path.is_empty()).ok_or(Error::Claims)?;
+            (sub.strip_suffix(path) == Some(&*self.issuer)).ok_or(Error::Issuer)
+        } else {
+            (claims.iss.as_deref() == Some(&*self.issuer)).ok_or(Error::Issuer)
+        }
     }
 }
 

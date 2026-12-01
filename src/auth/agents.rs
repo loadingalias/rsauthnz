@@ -26,31 +26,48 @@ use crate::transition::{OperationId, Outcome, Recover as _, Recovery};
 use rscrypto::SecretString;
 
 impl<S: Store + Journal + Clone> Auth<S> {
-    /// A new enrollment request of an agent, from `enrollment`: its key, its name, and the loopback address of a local
-    /// agent. It gives the request, with the user code that the agent puts into the address of the approval page, and
-    /// the device code that only the agent keeps. A request with no loopback address is the agent-shown code, which
-    /// needs [`Builder::remote_agents`](super::Builder::remote_agents): a code that an agent shows lets an attacker
-    /// start a request that a victim approves. Each other remote agent pairs ([`Auth::agent_offer`]).
+    /// A new enrollment request of an agent, from `enrollment`: its key, its name, the loopback address of a local
+    /// agent, and the workload of a hosted agent. It gives the request, with the user code that the agent puts into the
+    /// address of the approval page, and the device code that only the agent keeps. A request with no loopback address
+    /// and no workload is the agent-shown code, which needs [`Builder::remote_agents`](super::Builder::remote_agents): a
+    /// code that an agent shows lets an attacker start a request that a victim approves. Each other remote agent pairs
+    /// ([`Auth::agent_offer`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One commit.
+    /// A hosted agent gives a token of a platform ([`Builder::platform`](super::Builder::platform)), or a workload
+    /// credential of the workload authority ([`Builder::workloads`](super::Builder::workloads)). The request keeps the
+    /// verified workload, and the review of the request gives it. The workload names no owner: only the approval does.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). For a hosted agent, the signature checks of its token or
+    /// its credential and proof, and a fetch of the key set or the snapshot when it is due. One commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Workload`] for an enrollment with a workload. [`Error::Agent`] for a request with no loopback address
-    /// when the agent-shown code is off, and for a name that is not valid. The errors of [`Auth::slot`] and
-    /// [`Slot::commit`](super::Slot::commit).
+    /// [`Error::Workload`] for a workload that the `Auth` does not trust. [`Error::Agent`] with
+    /// [`agent::Error::Trust`](crate::agent::Error::Trust) for a key set or a snapshot that is missing or stale, also
+    /// after a failed fetch, and with each other refusal of the token or the credential. [`Error::Agent`] for a request
+    /// with no loopback address and no workload when the agent-shown code is off, and for a name that is not valid. The
+    /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn agent_enroll(
         &self,
         enrollment: &Enrollment,
     ) -> Result<(Started, DeviceCode), Error<<S as Store>::Error>> {
-        enrollment.bootstrap.is_none().ok_or(Error::Workload)?;
+        let workload = match &enrollment.bootstrap {
+            Some(bootstrap) => Some(self.workload(bootstrap, &enrollment.key).await?),
+            None => None,
+        };
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (_, _, random) = slot.parts();
         let agents = &self.inner.grants.agents;
         let loopback = enrollment.loopback.as_ref();
-        let (proposal, plan, started) =
-            agents.enroll(&enrollment.key, &enrollment.name, loopback, None, now, random)?;
+        let (proposal, plan, started) = agents.enroll(
+            &enrollment.key,
+            &enrollment.name,
+            loopback,
+            workload.as_ref(),
+            now,
+            random,
+        )?;
         let device = manage::artifact(&mut slot, (proposal, plan), now, |bytes| {
             Some(DeviceCode::from_bytes(bytes.try_into().ok()?))
         });

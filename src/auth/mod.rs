@@ -59,6 +59,7 @@
 
 mod agents;
 mod cli;
+mod hosted;
 mod manage;
 mod pool;
 
@@ -75,6 +76,7 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
+use hosted::{Fetched, Workloads};
 pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
@@ -173,6 +175,10 @@ struct Inner<S> {
     signatures: Option<Box<crate::httpsig::Profile>>,
     /// The resource of the bridge that is the site, and the verifier of its bearer tokens.
     bearer: Option<Box<(crate::bridge::Resource, crate::credential::Profile)>>,
+    /// The platforms of hosted agents ([`Builder::platform`]).
+    platforms: Vec<Fetched<crate::agent::Platform>>,
+    /// The workload authority of hosted agents ([`Builder::workloads`]).
+    workloads: Option<Box<Workloads>>,
     limits: Limits,
     /// The handle that each read clones.
     store: S,
@@ -199,6 +205,8 @@ pub struct Builder {
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
     remote: crate::agent::Remote,
+    platforms: Vec<Fetched<crate::agent::Platform>>,
+    workloads: Option<Box<Workloads>>,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -292,6 +300,57 @@ impl Builder {
     #[must_use]
     pub const fn remote_agents(mut self, remote: crate::agent::Remote) -> Self {
         self.remote = remote;
+        self
+    }
+
+    /// A platform of hosted agents: an outside issuer of workload identity tokens, such as a SPIFFE trust domain or a
+    /// cloud OpenID Connect issuer. A hosted agent enrolls with a token of the platform for its key
+    /// ([`Auth::agent_enroll`]), and the review of its request gives the verified workload first. The issuer of a token
+    /// selects its platform, so give one platform for each issuer.
+    ///
+    /// `fetch` fetches the key set of the platform with the I/O of the host: over TLS, from the address that the host
+    /// configures for the issuer, never from an address in a token. It gives the complete body within the limits of
+    /// the host, or `None` for a failure. The request that finds the key set due fetches it
+    /// ([`KeySet::refresh`](crate::trust::KeySet::refresh)): one fetch at a time, and after a failure, at most one in
+    /// each retry time of the freshness. A body that does not install counts as a failed fetch.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn platform<F, R>(mut self, platform: crate::agent::Platform, fetch: F) -> Self
+    where
+        F: Fn() -> R + Send + Sync + 'static,
+        R: Future<Output = Option<Vec<u8>>> + Send + 'static,
+    {
+        self.platforms.push(Fetched::new(platform, fetch));
+        self
+    }
+
+    /// The workload authority of hosted agents: a hosted agent enrolls with a workload credential of this library that
+    /// `issuer` issued for `audience`, and a proof by its registered key ([`Workload::credential`]). The snapshots of
+    /// `trust` admit the credential, so a rotation, a recovery, or a revocation ends it at the next snapshot. `fetch`
+    /// fetches a snapshot of the authority, as [`Builder::platform`] fetches a key set.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// [`Workload::credential`]: crate::agent::Workload::credential
+    #[must_use]
+    pub fn workloads<F, R>(
+        mut self,
+        trust: crate::trust::Trust,
+        issuer: Id<Authority>,
+        audience: Id<crate::id::Audience>,
+        fetch: F,
+    ) -> Self
+    where
+        F: Fn() -> R + Send + Sync + 'static,
+        R: Future<Output = Option<Vec<u8>>> + Send + 'static,
+    {
+        let trust = Fetched::new(trust, fetch);
+        self.workloads = Some(Box::new(Workloads {
+            trust,
+            issuer,
+            audience,
+        }));
         self
     }
 
@@ -486,6 +545,8 @@ impl Builder {
                 bridge: bridge.map(Box::new),
                 signatures: signatures.map(Box::new),
                 bearer: bearer.map(Box::new),
+                platforms: self.platforms,
+                workloads: self.workloads,
                 limits: self.limits,
                 store,
                 clock: Box::new(clock),
@@ -705,6 +766,8 @@ impl Auth<()> {
             issuer: None,
             bridge: None,
             remote: crate::agent::Remote::Pairing,
+            platforms: Vec::new(),
+            workloads: None,
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),
@@ -1160,8 +1223,8 @@ pub enum Error<E> {
     /// The `Auth` has no bearer bridge, or no resource of the bridge has the audience of the site
     /// ([`Builder::bridge`]).
     NoBridge,
-    /// An enrollment request with a workload: the `Auth` has no trust of workload platforms. A hosted agent pairs with a
-    /// code of its owner ([`Auth::agent_offer`]).
+    /// An enrollment request with a workload that the `Auth` does not trust: no platform has the issuer of its token
+    /// ([`Builder::platform`]), or the `Auth` has no workload authority ([`Builder::workloads`]).
     Workload,
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
@@ -1251,7 +1314,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::NoPolicy => f.write_str("the auth has no authorization policy"),
             Self::NoIssuer => f.write_str("the auth has no issuer key"),
             Self::NoBridge => f.write_str("the auth has no bearer bridge for the audience of the site"),
-            Self::Workload => f.write_str("the auth has no trust of workload platforms"),
+            Self::Workload => f.write_str("the auth trusts no platform or workload authority of the workload"),
             Self::SignedOut => f.write_str("the session serves no request"),
             Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),

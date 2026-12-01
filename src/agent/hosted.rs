@@ -91,6 +91,12 @@ impl Platform {
         let subject = jwt.claims().sub.as_deref().ok_or(Error::Token(jose::Error::Claims))?;
         Workload::new(profile.issuer(), subject)
     }
+
+    /// Whether the claims of `token`, before a check, name the issuer of the platform. It selects the platform of a
+    /// token: [`Self::verify`] checks it.
+    pub(crate) fn is_issuer_of(&self, token: &str) -> bool {
+        self.keys.profile().is_issuer_of(token)
+    }
 }
 
 /// The verified workload of a hosted agent at its enrollment request ([`Platform::verify`],

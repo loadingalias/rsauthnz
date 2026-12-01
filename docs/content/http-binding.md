@@ -50,7 +50,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, only after the commit |
 | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
-| `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, whose page is `/agent` (`routes::AGENT_PAGE`). An enrollment with no loopback address needs `Builder::remote_agents(Remote::ShownCode)`, and an enrollment with a workload refuses |
+| `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}`, and for a hosted agent `"token"`, or `"credential"` and `"proof"` | The device authorization response, whose page is `/agent` (`routes::AGENT_PAGE`). A token needs `Builder::platform` for its issuer, and a credential needs `Builder::workloads` ([Bootstrap a hosted agent](agent-enrollment.md#bootstrap-a-hosted-agent-from-its-workload)). An enrollment with no loopback address and no workload needs `Builder::remote_agents(Remote::ShownCode)` |
 | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, and `{}` after the commit of the agent identity |
 | `POST /agents/offer` | `{}` | `{"code":…}` after the commit: a pairing code that the person gives their agent. Needs a fresh user verification |
 | `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the agent identity |
@@ -82,7 +82,7 @@ application goes through `auth.admit_cli(credential, proof, &call)`.
 
 | Refusal | Answer |
 | --- | --- |
-| No free commit driver and no place in the queue, the share of one passkey is full, the commit budget is empty, or the sign-in options wait for the replay floor | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
+| No free commit driver and no place in the queue, the share of one passkey is full, the commit budget is empty, the sign-in options wait for the replay floor, or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
 | A cookie that serves no session: unknown, ended, or reused | `403`, `{"recovery":"refuse"}`, and the cookie ends |
 | No session cookie | `403`, `{"recovery":"refuse"}` |
 | A commit that conflicts, or whose lost reply the driver proves uncommitted | `409`, `{"recovery":"restart"}` |
