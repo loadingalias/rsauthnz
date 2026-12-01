@@ -516,8 +516,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .map_err(|release| Error::Outcome(release.recovery()))
     }
 
-    /// The token response of the form `body` of the token endpoint: an access token after its commit. A second use of
-    /// a code commits the revocation of its client agent and its grant, and refuses.
+    /// The token response of the form `body` of the token endpoint, for an authorization code or a refresh token: an
+    /// access token and a new refresh token after their commit. A second use of a code, or of the previous refresh
+    /// token of a family, commits the revocation of its client agent and its grant, and refuses.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Bridge::exchange`], one signature of
     /// custody, and one commit.
@@ -533,7 +534,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let exchange = bridge
-            .exchange(store, body, &issuer.handle, policy, now, driver)
+            .exchange(store, body, &issuer.handle, policy, now, random, driver)
             .await?;
         match exchange {
             bridge::Exchange::Issue(pending) => {
@@ -545,9 +546,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
                     .release(Outcome::Accepted(receipt))
                     .map_err(|release| Error::Outcome(release.recovery()))
             }
-            bridge::Exchange::Reused(proposal, plan) => {
+            bridge::Exchange::Reused(proposal, plan, error) => {
                 slot.commit(*proposal, plan, now).await?;
-                Err(Error::Bridge(bridge::Error::Code))
+                Err(Error::Bridge(error))
             }
         }
     }

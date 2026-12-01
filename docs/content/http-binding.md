@@ -67,7 +67,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /oauth/authorization` | `{"query":"…"}` | The OAuth request of the consent page (`routes::CONSENT_PAGE`): `{"client","resource","requested"}`, or `{"redirect":…}` for a request that is not valid |
 | `POST /oauth/approve` | `{"query":"…","deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Each permission names a requested action. Needs a fresh user verification |
 | `POST /oauth/deny` | `{"query":"…"}` | `{"redirect":…}` to the client with `access_denied` |
-| `POST /oauth/token` | The form of a token request | The token response, or the OAuth error with its code |
+| `POST /oauth/token` | The form of a token request: `authorization_code` or `refresh_token` | The token response with a new refresh token, or the OAuth error with its code ([Refresh a token](bearer-bridge.md#refresh-a-token)) |
 | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge (RFC 8414 and RFC 9728) |
 
 Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most

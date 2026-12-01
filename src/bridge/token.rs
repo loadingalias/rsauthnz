@@ -1,5 +1,13 @@
-//! The token endpoint: the exchange of an authorization code for an access token, and the release of the token after
-//! its commit.
+//! The token endpoint: the exchange of an authorization code, or of a refresh token, for an access token and a new
+//! refresh token, and the release of both after their commit.
+//!
+//! Each approval has one refresh family: one record at the digest of a random family identifier, which holds the client
+//! agent, the SHA-256 digest of the secret of the current refresh token, and the digest of the previous one. A refresh
+//! token is the base64url text of the family identifier and 32 random bytes. The store holds no token. Each refresh
+//! reads the family at its version and writes it again with the digest of a new token, in the commit of the access
+//! token, so two refreshes with one token commit at most once. A second use of the previous token revokes the client
+//! agent and its grant, as a second use of a code does (RFC 9700, section 4.14.2). The family ends at the grant
+//! deadline, and each refresh reads the current grant, so a refresh after a revocation refuses.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -10,12 +18,14 @@ use core::time::Duration;
 
 use rscodec::base64::Profile::Url;
 use rscodec::json;
+use rscrypto::{ChaCha20Rng, SecretBytes, SecretString};
 
 use super::authorize::{Code, code_key, digest};
 use super::{
-    Bridge, Error, Failure, Format, REQUEST_BYTES_MAX, Resource, details, details_bytes, encode, purpose, write_details,
+    Bridge, Client, Error, Failure, Format, REQUEST_BYTES_MAX, Resource, details, details_bytes, encode, purpose,
+    write_details,
 };
-use crate::agent::{Holder, Identity};
+use crate::agent::{self, Identity};
 use crate::authz::Policy;
 use crate::cbor::Value;
 use crate::clear::cleared;
@@ -24,21 +34,38 @@ use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
 use crate::custody::Handle;
 use crate::form;
 use crate::grant::{self, Grant};
-use crate::id::{Id, Principal};
+use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
-use crate::store::{Record, Store};
+use crate::store::{Kind, Record, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use crate::{crypto, jose};
 
-/// The actions of the audit records of an exchange and of a second use of a code.
+/// The actions of the audit records of an exchange, of a refresh, and of a second use of a code or a refresh token.
 const TOKEN: &str = "bridge.token";
+const REFRESH: &str = "bridge.refresh";
 const REUSE: &str = "bridge.reuse";
 
-/// The domains of the operation identities of an exchange and of a second use of a code.
+/// The domains of the operation identities of an exchange and of a second use of a code or a refresh token.
 const TOKEN_FORM: &str = "rsauthnz.bridge.token.1";
 const REUSE_FORM: &str = "rsauthnz.bridge.reuse.1";
+
+/// The name of the form of a refresh family record, and the domain of its key.
+const FAMILY_FORM: &str = "rsauthnz.bridge.refresh.1";
+
+/// The bytes of the identifier of a refresh family.
+const FAMILY_BYTES: usize = 16;
+
+/// The bytes of a refresh token: the family identifier and 32 random bytes.
+const REFRESH_BYTES: usize = FAMILY_BYTES + 32;
+
+/// The characters of the base64url text of a refresh token.
+const REFRESH_CHARS: usize = 64;
+
+/// A refresh token in its own allocation that clears, so a move of a pending token moves the box, never the bytes of
+/// the token.
+type RefreshToken = Box<SecretBytes<REFRESH_BYTES>>;
 
 /// What a token request gives ([`Bridge::exchange`]).
 #[derive(Debug)]
@@ -46,9 +73,9 @@ pub enum Exchange {
     /// The code is valid. Custody signs the token ([`Pending::to_be_signed`]), and the commit of its proposal releases
     /// it.
     Issue(Box<Pending>),
-    /// The code was used before. The proposal revokes the client agent and the grant of the code: commit it, then
-    /// answer the client with [`Error::Code`].
-    Reused(Box<Proposal>, Plan),
+    /// The code or the previous refresh token was used before. The proposal revokes the client agent and its grant:
+    /// commit it, then answer the client with the error, [`Error::Code`] or [`Error::Refresh`].
+    Reused(Box<Proposal>, Plan, Error),
 }
 
 /// The bytes that custody signs for one format.
@@ -73,6 +100,7 @@ pub struct Pending {
     format: Format,
     scope: String,
     details: Vec<(String, Vec<String>)>,
+    refresh: RefreshToken,
 }
 
 impl Pending {
@@ -108,6 +136,7 @@ impl Pending {
             format,
             scope,
             details,
+            refresh,
         } = self;
         let prepared = match unsigned {
             Unsigned::Native(draft) => draft.finish(signature, budget).map_err(Error::Credential)?,
@@ -125,6 +154,7 @@ impl Pending {
             issued,
             scope,
             details,
+            refresh,
         };
         Ok((proposal, Plan::default(), awaiting))
     }
@@ -141,7 +171,8 @@ impl fmt::Debug for Pending {
     }
 }
 
-/// An access token whose exchange waits for its commit. It holds no token, only the digest of its token.
+/// An access token whose exchange waits for its commit. It holds the digest of its access token, and its new refresh
+/// token in memory that clears, which only the accepted commit releases.
 #[derive(Debug)]
 pub struct Awaiting {
     awaiting: credential::Awaiting,
@@ -149,10 +180,12 @@ pub struct Awaiting {
     issued: Duration,
     scope: String,
     details: Vec<(String, Vec<String>)>,
+    refresh: RefreshToken,
 }
 
 impl Awaiting {
-    /// The token that the accepted commit of the exchange releases. Each other outcome gives no token.
+    /// The token that the accepted commit of the exchange releases, with its refresh token. Each other outcome gives no
+    /// token.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -186,19 +219,20 @@ impl Awaiting {
             expires: released.expires(),
             scope: self.scope,
             details: self.details,
+            refresh: self.refresh,
         })
     }
 }
 
-/// An access token that a commit released: the text of the token, its validity, and what its grant holds. `Debug`
-/// never shows the token.
-#[derive(Clone, PartialEq, Eq)]
+/// An access token that a commit released: the text of the token, its validity, what its grant holds, and the next
+/// refresh token. `Debug` never shows a token.
 pub struct Token {
     access: String,
     issued: Duration,
     expires: Duration,
     scope: String,
     details: Vec<(String, Vec<String>)>,
+    refresh: RefreshToken,
 }
 
 impl Token {
@@ -215,29 +249,38 @@ impl Token {
     }
 
     /// The JSON body of the token response (RFC 6749, section 5.1): `access_token`, `token_type` `Bearer`,
-    /// `expires_in` in whole seconds from the issue, `scope` when a scope value names a granted action, and the
-    /// granted `authorization_details` (RFC 9396). Send it with `Cache-Control: no-store`.
+    /// `expires_in` in whole seconds from the issue, `refresh_token`, `scope` when a scope value names a granted
+    /// action, and the granted `authorization_details` (RFC 9396). Send it with `Cache-Control: no-store`. The
+    /// refresh token is written with the secret kernels of rscodec, with data-independent timing.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
-    #[must_use]
-    pub fn json(&self) -> Vec<u8> {
-        let bytes = 256 + self.access.len() + 6 * self.scope.len() + details_bytes(&self.details);
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Dit`] if this build on this CPU cannot write the refresh token with data-independent timing.
+    pub fn json(&self) -> Result<Vec<u8>, Error> {
+        let bytes = 256 + self.access.len() + REFRESH_CHARS + 6 * self.scope.len() + details_bytes(&self.details);
         let mut out = vec![0; bytes];
-        let len = json::write(&mut out, |place| {
-            place.object(|body| {
-                body.member("access_token").str(&self.access)?;
-                body.member("token_type").str("Bearer")?;
-                body.member("expires_in")
-                    .u64(self.expires.saturating_sub(self.issued).as_secs())?;
-                if !self.scope.is_empty() {
-                    body.member("scope").str(&self.scope)?;
-                }
-                write_details(body.member("authorization_details"), &self.details)
+        let len = rscodec::with_dit(|dit| {
+            json::write(&mut out, |place| {
+                place.object(|body| {
+                    body.member("access_token").str(&self.access)?;
+                    body.member("token_type").str("Bearer")?;
+                    body.member("expires_in")
+                        .u64(self.expires.saturating_sub(self.issued).as_secs())?;
+                    body.member("refresh_token")
+                        .base64url_secret(dit, self.refresh.as_bytes())?;
+                    if !self.scope.is_empty() {
+                        body.member("scope").str(&self.scope)?;
+                    }
+                    write_details(body.member("authorization_details"), &self.details)
+                })
             })
+            .expect("the body fits its buffer")
         })
-        .expect("the body fits its buffer");
+        .map_err(|_| Error::Dit)?;
         out.truncate(len);
-        out
+        Ok(out)
     }
 }
 
@@ -251,33 +294,136 @@ impl fmt::Debug for Token {
     }
 }
 
+/// The client agent of a code or of a refresh family: its client, the agent, and its owner.
+#[derive(Clone, Copy)]
+struct Party<'a> {
+    client: &'a str,
+    agent: &'a Id<Agent>,
+    owner: &'a Id<Human>,
+}
+
+/// A refresh family record: `["rsauthnz.bridge.refresh.1", client, agent, owner, current, previous, generation]`, with
+/// the SHA-256 digest of the secret of the current refresh token and of the previous one, or an empty previous digest
+/// before the first refresh.
+struct Family {
+    client: Box<str>,
+    agent: Id<Agent>,
+    owner: Id<Human>,
+    current: [u8; 32],
+    previous: Option<[u8; 32]>,
+    generation: u64,
+}
+
+impl Family {
+    /// The record form.
+    fn form(&self) -> Box<[u8]> {
+        let previous = self.previous.as_ref().map_or(&[][..], |digest| &digest[..]);
+        encode(&[
+            Value::Text(FAMILY_FORM),
+            Value::Text(&self.client),
+            self.agent.to_cbor(),
+            self.owner.to_cbor(),
+            Value::Bytes(&self.current),
+            Value::Bytes(previous),
+            Value::Unsigned(self.generation),
+        ])
+        .into_boxed_slice()
+    }
+
+    /// The family of the record form `data` within `limits`, or `None` for another form.
+    fn parse(data: &[u8], limits: crate::limits::Limits) -> Option<Self> {
+        let value = crate::cbor::decode(data, limits).ok()?;
+        let Value::Array(items) = &value else {
+            return None;
+        };
+        let [
+            Value::Text(FAMILY_FORM),
+            Value::Text(client),
+            agent,
+            owner,
+            Value::Bytes(current),
+            Value::Bytes(previous),
+            Value::Unsigned(generation),
+        ] = items.as_slice()
+        else {
+            return None;
+        };
+        let previous = match previous {
+            [] => None,
+            digest => Some((*digest).try_into().ok()?),
+        };
+        Some(Self {
+            client: (*client).into(),
+            agent: Id::from_cbor(agent).ok()?,
+            owner: Id::from_cbor(owner).ok()?,
+            current: (*current).try_into().ok()?,
+            previous,
+            generation: *generation,
+        })
+    }
+
+    /// The client agent of the family.
+    fn holder(&self) -> Party<'_> {
+        Party {
+            client: &self.client,
+            agent: &self.agent,
+            owner: &self.owner,
+        }
+    }
+
+    /// The version of the record under `authority`: the generation, then the digest of the form. Thus each version is
+    /// unique.
+    fn version(&self, authority: &Id<Authority>) -> AuthorityVersion {
+        let digest = crypto::sha256(&self.form());
+        AuthorityVersion::new(
+            authority.clone(),
+            &[self.generation.to_be_bytes().as_slice(), &digest].concat(),
+        )
+        .expect("a coordinate of 40 bytes is valid")
+    }
+}
+
 impl Bridge {
-    /// Exchanges the authorization code of the token request `body`, the form body of a `POST` to the token endpoint,
-    /// for an access token that the issuer key `issuer` signs in custody. In order: the body is form encoding within
-    /// [`REQUEST_BYTES_MAX`], the grant type is `authorization_code`, the client is a configured client, and the code
-    /// is open. A code that was used gives [`Exchange::Reused`]. Then the code is of the client, `redirect_uri` is the
-    /// redirect URI of the code, and the digest of the code verifier is the code challenge (RFC 7636). The client agent
-    /// and its grant are current, the grant deadline did not pass, and the grant binds the version of `policy`. The
-    /// resource is `resource`, which must be an audience of the grant, or the only audience of the grant.
+    /// Answers the token request `body`, the form body of a `POST` to the token endpoint, with an access token that the
+    /// issuer key `issuer` signs in custody, and a new refresh token. The body is form encoding within
+    /// [`REQUEST_BYTES_MAX`], and the client is a configured client. Its grant type is `authorization_code` or
+    /// `refresh_token`.
     ///
-    /// The token names the authority, the audience of the resource, the client agent, its owner, and the revision of
-    /// its grant, with the purpose [`purpose`] and no `cnf` key. It ends at the earlier of [`grant::LIFETIME_DEFAULT`]
-    /// after its issue and the grant deadline. `driver` gives its serial. The proposal reads the code, the identity, the
-    /// grant, and the policy version, and writes the code again as used and the issuance record of the token. Its
-    /// operation identity is a digest of the code, so two exchanges of one code commit at most once. Its audit names the
-    /// agent and its owner.
+    /// For `authorization_code`, the code is open: a code that was used gives [`Exchange::Reused`]. Then the code is of
+    /// the client, `redirect_uri` is the redirect URI of the code, and the digest of the code verifier is the code
+    /// challenge (RFC 7636). The proposal writes the code again as used, and makes the refresh family of the client
+    /// agent. Its operation identity is a digest of the code, so two exchanges of one code commit at most once.
+    ///
+    /// For `refresh_token`, the refresh token is the current token of an open family of the client. The previous token
+    /// of the family gives [`Exchange::Reused`], which revokes the client agent and its grant. The proposal reads the
+    /// family at its version and writes it again with the digest of the new refresh token, so two refreshes with one
+    /// token commit at most once.
+    ///
+    /// Then, for each grant type: the client agent and its grant are current, the grant deadline did not pass, and the
+    /// grant binds the version of `policy`. The resource is `resource`, which must be an audience of the grant, or the
+    /// only audience of the grant. The token names the authority, the audience of the resource, the client agent, its
+    /// owner, and the revision of its grant, with the purpose [`purpose`] and no `cnf` key. It ends at the earlier of
+    /// [`grant::LIFETIME_DEFAULT`] after its issue and the grant deadline. `driver` gives its serial, and `random` the
+    /// new refresh token. The proposal reads the identity, the grant, and the policy version, and writes the issuance
+    /// record of the token. Its audit names the agent and its owner.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, one read of two keys, and the commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`], [`Error::GrantType`], [`Error::Client`], [`Error::Code`], [`Error::Redirect`],
-    /// [`Error::Verifier`], and [`Error::Target`] for the request. [`Error::Grant`] with [`grant::Error::NotEnrolled`]
-    /// or [`grant::Error::NoGrant`] if a revocation ended the client agent or its grant, [`grant::Error::Expired`]
-    /// after the grant deadline, and [`grant::Error::Policy`] for another policy version. [`Error::Credential`] if
-    /// `issuer` signs no credential, [`Error::Jwt`] if its algorithm has no JOSE name, [`Error::Record`] for a record
-    /// with no valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver gives no
+    /// [`Error::Malformed`], [`Error::GrantType`], and [`Error::Client`] for the request. [`Error::Code`],
+    /// [`Error::Redirect`], [`Error::Verifier`] for a code, [`Error::Refresh`] for a refresh token that is not the
+    /// current token of an open family of the client, and [`Error::Target`] for the resource. [`Error::Grant`] with
+    /// [`grant::Error::NotEnrolled`] or [`grant::Error::NoGrant`] if a revocation ended the client agent or its grant,
+    /// [`grant::Error::Expired`] after the grant deadline, and [`grant::Error::Policy`] for another policy version.
+    /// [`Error::Credential`] if `issuer` signs no credential, [`Error::Jwt`] if its algorithm has no JOSE name,
+    /// [`Error::Dit`] if this CPU cannot handle a refresh token with data-independent timing, [`Error::Record`] for a
+    /// record with no valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver gives no
     /// serial, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the body, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
+    )]
     pub async fn exchange<S: Store>(
         &self,
         store: &mut S,
@@ -285,9 +431,12 @@ impl Bridge {
         issuer: &Handle,
         policy: &(impl Policy + ?Sized),
         now: Reading,
+        random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<Exchange, Failure<S::Error>> {
         let latest = now.latest().map_err(Error::Time)?;
+        // A refresh token is a secret, so the work needs the kernels of data-independent timing.
+        rscodec::with_dit(|_| ()).map_err(|_| Error::Dit)?;
         let names = [
             "grant_type",
             "code",
@@ -295,13 +444,22 @@ impl Bridge {
             "client_id",
             "code_verifier",
             "resource",
+            "refresh_token",
         ];
-        let [grant_type, code, redirect_uri, client, verifier, resource] =
+        let [grant_type, code, redirect_uri, client, verifier, resource, refresh] =
             form::parameters(body, names, REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
-        (form::text(&grant_type) == Some("authorization_code")).ok_or(Error::GrantType)?;
+        let grant_type = form::text(&grant_type);
+        matches!(grant_type, Some("authorization_code" | "refresh_token")).ok_or(Error::GrantType)?;
         let client = form::text(&client)
             .and_then(|id| self.client(id))
             .ok_or(Error::Client)?;
+        let resource = form::text(&resource);
+        if grant_type == Some("refresh_token") {
+            let refresh = refresh.as_ref().ok_or(Error::Refresh)?;
+            return self
+                .refresh(store, client, refresh, resource, issuer, policy, now, random, driver)
+                .await;
+        }
         let value = form::text(&code).and_then(digest).ok_or(Error::Code)?;
         let authority = &self.grants.authority;
         let key = code_key(authority, &value);
@@ -309,8 +467,13 @@ impl Bridge {
         let end = record.end.ok_or(Error::Record)?;
         (latest < end).ok_or(Error::Code)?;
         let mut code = Code::parse(&record.data, self.grants.limits).ok_or(Error::Record)?;
+        let holder = Party {
+            client: &code.client,
+            agent: &code.agent,
+            owner: &code.owner,
+        };
         if code.used {
-            return self.reused(store, &value, key, &record, &code, now).await;
+            return self.reused(store, &value, key, &record, holder, Error::Code, now).await;
         }
         (*code.client == *client.id).ok_or(Error::Code)?;
         (form::text(&redirect_uri) == Some(&*code.redirect)).ok_or(Error::Redirect)?;
@@ -322,64 +485,197 @@ impl Bridge {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte));
         let challenged = cleared(|| crypto::sha256(verifier.as_bytes()));
         (form_valid && challenged == code.challenge).ok_or(Error::Verifier)?;
-        let (identity_key, grant_key) = self.keys(&code);
-        let [identity, record_of_grant] = store
-            .read_keys([&identity_key, &grant_key])
-            .await
-            .map_err(Failure::Store)?;
-        let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
-        let current = Identity::parse(&code.agent, &identity, self.grants.limits).ok_or(Error::Record)?;
-        let holder = Holder::Client(client.id.as_str().into());
-        (current.holder == holder && current.owner == code.owner).ok_or(Error::Record)?;
-        let record_of_grant = record_of_grant.ok_or(Error::Grant(grant::Error::NoGrant))?;
-        let grant = Grant::parse(&record_of_grant, self.grants.limits)
-            .filter(|grant| grant.agent == code.agent && grant.owner == code.owner)
-            .ok_or(Error::Record)?;
-        (latest < grant.deadline).ok_or(Error::Grant(grant::Error::Expired))?;
-        (*policy.version() == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
-        let resource = self.target(form::text(&resource), &grant).ok_or(Error::Target)?;
-        let issued = Duration::from_secs(now.estimate().as_secs());
-        let expires = issued.saturating_add(grant::LIFETIME_DEFAULT).min(grant.deadline);
-        let serial = Serial(driver.allocate().map_err(Error::Driver)?);
-        let claims = Claims::new(
-            authority.clone(),
-            resource.audience.clone(),
-            Subject::Agent {
-                agent: code.agent.clone(),
-                owner: code.owner.clone(),
-                revision: grant.revision,
-            },
-            purpose(),
-            serial,
-            expires,
-        );
+        let (grant, reads) = self.granted(store, client, holder, policy, latest).await?;
+        let resource = self.target(resource, &grant).ok_or(Error::Target)?;
         let operation = operation(TOKEN_FORM, authority, &value);
         let request = Value::Array(vec![
             authority.to_cbor(),
             Value::Bytes(key.as_bytes()),
             Value::Text(&resource.uri),
         ]);
-        let mut proposal = self.proposal(operation, TOKEN, &request, &code, now)?;
-        let reads = [
-            Dependency::Version(key.clone(), record.version.clone()),
-            Dependency::Version(identity_key, identity.version),
-            Dependency::Version(grant_key, record_of_grant.version),
-            Dependency::Policy(grant.policy.clone()),
-        ];
-        reads
+        let mut proposal = self.proposal(operation, TOKEN, &request, holder, now)?;
+        let read = Dependency::Version(key.clone(), record.version.clone());
+        [read]
             .into_iter()
+            .chain(reads)
             .try_for_each(|read| proposal.read(read))
             .map_err(Error::Transition)?;
         code.used = true;
+        let version = code.version(authority, 2);
         proposal
             .change(Change::Write {
                 key,
-                version: code.version(authority, 2),
+                version,
                 end: Some(end),
                 data: code.form(),
             })
             .map_err(Error::Transition)?;
         proposal.until(end.min(grant.deadline));
+        let mut family_id = [0; FAMILY_BYTES];
+        random.fill_bytes(&mut family_id);
+        let (refresh, current) = new_token(&family_id, random)?;
+        let family = Family {
+            client: code.client.clone(),
+            agent: code.agent.clone(),
+            owner: code.owner.clone(),
+            current,
+            previous: None,
+            generation: 1,
+        };
+        let family_key = family_key(authority, &family_id);
+        proposal
+            .read(Dependency::Absent(family_key.clone()))
+            .map_err(Error::Transition)?;
+        proposal
+            .change(Change::Write {
+                key: family_key,
+                version: family.version(authority),
+                end: Some(grant.deadline),
+                data: family.form(),
+            })
+            .map_err(Error::Transition)?;
+        let holder = Party {
+            client: &code.client,
+            agent: &code.agent,
+            owner: &code.owner,
+        };
+        Ok(self.issue(proposal, holder, &grant, resource, issuer, now, driver, refresh)?)
+    }
+
+    /// The refresh with the refresh token `presented` of `client`, as [`Self::exchange`] describes it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the client, the token, the resource, the issuer key, the policy, the time, the generator, and the driver are each one input of one refresh"
+    )]
+    async fn refresh<S: Store>(
+        &self,
+        store: &mut S,
+        client: &Client,
+        presented: &SecretString,
+        resource: Option<&str>,
+        issuer: &Handle,
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+        random: &mut ChaCha20Rng,
+        driver: &mut Driver,
+    ) -> Result<Exchange, Failure<S::Error>> {
+        let latest = now.latest().map_err(Error::Time)?;
+        let (family_id, digest) = presented_token(presented)?;
+        let authority = &self.grants.authority;
+        let key = family_key(authority, &family_id);
+        let record = store.read(&key).await.map_err(Failure::Store)?.ok_or(Error::Refresh)?;
+        let end = record.end.ok_or(Error::Record)?;
+        (latest < end).ok_or(Error::Refresh)?;
+        let family = Family::parse(&record.data, self.grants.limits).ok_or(Error::Record)?;
+        (*family.client == *client.id).ok_or(Error::Refresh)?;
+        if family.previous == Some(digest) {
+            return self
+                .reused(store, &digest, key, &record, family.holder(), Error::Refresh, now)
+                .await;
+        }
+        (family.current == digest).ok_or(Error::Refresh)?;
+        let (grant, reads) = self.granted(store, client, family.holder(), policy, latest).await?;
+        let resource = self.target(resource, &grant).ok_or(Error::Target)?;
+        let request = Value::Array(vec![
+            authority.to_cbor(),
+            Value::Bytes(key.as_bytes()),
+            Value::Unsigned(family.generation),
+            Value::Text(&resource.uri),
+        ]);
+        let operation = OperationId::random(random);
+        let mut proposal = self.proposal(operation, REFRESH, &request, family.holder(), now)?;
+        let read = Dependency::Version(key.clone(), record.version.clone());
+        [read]
+            .into_iter()
+            .chain(reads)
+            .try_for_each(|read| proposal.read(read))
+            .map_err(Error::Transition)?;
+        let (refresh, current) = new_token(&family_id, random)?;
+        let next = Family {
+            current,
+            previous: Some(family.current),
+            generation: family.generation.checked_add(1).ok_or(Error::Record)?,
+            client: family.client.clone(),
+            agent: family.agent.clone(),
+            owner: family.owner.clone(),
+        };
+        proposal
+            .change(Change::Write {
+                key,
+                version: next.version(authority),
+                end: Some(end),
+                data: next.form(),
+            })
+            .map_err(Error::Transition)?;
+        proposal.until(end.min(grant.deadline));
+        Ok(self.issue(proposal, next.holder(), &grant, resource, issuer, now, driver, refresh)?)
+    }
+
+    /// The current grant of the client agent of `holder`, which must be a client agent of `client`, at `latest`, and
+    /// the reads of its identity, its grant, and the policy version.
+    async fn granted<S: Store>(
+        &self,
+        store: &mut S,
+        client: &Client,
+        holder: Party<'_>,
+        policy: &(impl Policy + ?Sized),
+        latest: Duration,
+    ) -> Result<(Grant, [Dependency; 3]), Failure<S::Error>> {
+        let (identity_key, grant_key) = self.keys(holder);
+        let [identity, record_of_grant] = store
+            .read_keys([&identity_key, &grant_key])
+            .await
+            .map_err(Failure::Store)?;
+        let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
+        let current = Identity::parse(holder.agent, &identity, self.grants.limits).ok_or(Error::Record)?;
+        let client_holder = agent::Holder::Client(client.id.as_str().into());
+        (current.holder == client_holder && current.owner == *holder.owner).ok_or(Error::Record)?;
+        let record_of_grant = record_of_grant.ok_or(Error::Grant(grant::Error::NoGrant))?;
+        let grant = Grant::parse(&record_of_grant, self.grants.limits)
+            .filter(|grant| grant.agent == *holder.agent && grant.owner == *holder.owner)
+            .ok_or(Error::Record)?;
+        (latest < grant.deadline).ok_or(Error::Grant(grant::Error::Expired))?;
+        (*policy.version() == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
+        let reads = [
+            Dependency::Version(identity_key, identity.version),
+            Dependency::Version(grant_key, record_of_grant.version),
+            Dependency::Policy(grant.policy.clone()),
+        ];
+        Ok((grant, reads))
+    }
+
+    /// The access token of `proposal` for the client agent of `holder` under `grant` at `resource`, which the issuer
+    /// key `issuer` signs, with the new refresh token `refresh`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the proposal, the client agent, the grant, the resource, the issuer key, the time, the driver, and the refresh token are each one input of one token"
+    )]
+    fn issue(
+        &self,
+        mut proposal: Proposal,
+        holder: Party<'_>,
+        grant: &Grant,
+        resource: &Resource,
+        issuer: &Handle,
+        now: Reading,
+        driver: &mut Driver,
+        refresh: RefreshToken,
+    ) -> Result<Exchange, Error> {
+        let issued = Duration::from_secs(now.estimate().as_secs());
+        let expires = issued.saturating_add(grant::LIFETIME_DEFAULT).min(grant.deadline);
+        let serial = Serial(driver.allocate().map_err(Error::Driver)?);
+        let claims = Claims::new(
+            self.grants.authority.clone(),
+            resource.audience.clone(),
+            Subject::Agent {
+                agent: holder.agent.clone(),
+                owner: holder.owner.clone(),
+                revision: grant.revision,
+            },
+            purpose(),
+            serial,
+            expires,
+        );
         let key = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
         let details = details(&grant.permissions);
         let scope = self.scope_of(&grant.permissions);
@@ -392,7 +688,7 @@ impl Bridge {
             Format::Jwt => {
                 let issuance = Issuance::new(&claims, expires.as_secs());
                 issuance.record(&mut proposal).map_err(Error::Transition)?;
-                let payload = self.payload(&claims, &code, resource, client.id.as_str(), &scope, &details, issued);
+                let payload = self.payload(&claims, holder, resource, &scope, &details, issued);
                 let input = jose::signing_input(key.algorithm(), None, Some("at+jwt"), &payload).map_err(Error::Jwt)?;
                 Unsigned::Jwt { input, key, issuance }
             }
@@ -406,33 +702,40 @@ impl Bridge {
             format: resource.format,
             scope,
             details,
+            refresh,
         })))
     }
 
-    /// The exchange of the code `value` at `key`, of the record `record`, that its first exchange used: a proposal that
-    /// ends the client agent, its entry, and the grant of the code. It reads the code at its version, so it commits only while the
-    /// code is open.
+    /// The second use of the code or of the previous refresh token with the digest `value`, whose record `record` at
+    /// `key` names the client agent of `holder`: the proposal that ends the client agent, its entry, and its grant, and
+    /// `error`, the answer to the client. It reads the record at its version, so it commits only while the record is
+    /// open. Its operation identity is a digest of `value`, so two second uses commit at most once.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the digest, the key, the record, the client agent, the answer, and the time are each one input of one revocation"
+    )]
     async fn reused<S: Store>(
         &self,
         store: &mut S,
         value: &[u8; 32],
         key: Key,
         record: &Record,
-        code: &Code,
+        holder: Party<'_>,
+        error: Error,
         now: Reading,
     ) -> Result<Exchange, Failure<S::Error>> {
-        let (identity_key, grant_key) = self.keys(code);
+        let (identity_key, grant_key) = self.keys(holder);
         let [identity, record_of_grant] = store
             .read_keys([&identity_key, &grant_key])
             .await
             .map_err(Failure::Store)?;
-        (identity.is_some() || record_of_grant.is_some()).ok_or(Error::Code)?;
+        (identity.is_some() || record_of_grant.is_some()).ok_or(error)?;
         let authority = &self.grants.authority;
-        let entry_key = grant::entry_key(authority, &code.owner, &code.agent);
+        let entry_key = grant::entry_key(authority, holder.owner, holder.agent);
         let entry = store.read(&entry_key).await.map_err(Failure::Store)?;
         let request = Value::Array(vec![authority.to_cbor(), Value::Bytes(key.as_bytes())]);
         let operation = operation(REUSE_FORM, authority, value);
-        let mut proposal = self.proposal(operation, REUSE, &request, code, now)?;
+        let mut proposal = self.proposal(operation, REUSE, &request, holder, now)?;
         proposal
             .read(Dependency::Version(key, record.version.clone()))
             .map_err(Error::Transition)?;
@@ -450,33 +753,33 @@ impl Bridge {
             }
         }
         proposal.until(record.end.ok_or(Error::Record)?);
-        Ok(Exchange::Reused(Box::new(proposal), Plan::default()))
+        Ok(Exchange::Reused(Box::new(proposal), Plan::default(), error))
     }
 
-    /// The keys of the identity record and of the grant record of the client agent of `code`.
-    fn keys(&self, code: &Code) -> (Key, Key) {
+    /// The keys of the identity record and of the grant record of the client agent of `holder`.
+    fn keys(&self, holder: Party<'_>) -> (Key, Key) {
         (
-            self.grants.agents.identity_key(&code.agent),
-            grant::key(&self.grants.authority, &code.owner, &code.agent),
+            self.grants.agents.identity_key(holder.agent),
+            grant::key(&self.grants.authority, holder.owner, holder.agent),
         )
     }
 
-    /// The proposal of the client agent of `code` for `action` with `request`, which names its owner.
+    /// The proposal of the client agent of `holder` for `action` with `request`, which names its owner.
     fn proposal(
         &self,
         operation: OperationId,
         action: &str,
         request: &Value<'_>,
-        code: &Code,
+        holder: Party<'_>,
         now: Reading,
     ) -> Result<Proposal, Error> {
         let audit = Audit {
-            actor: Principal::Agent(code.agent.clone()),
+            actor: Principal::Agent(holder.agent.clone()),
             action: Id::new("rsauthnz", action).expect("each action of this module is a valid identifier"),
             time: now,
         };
         let mut proposal = Proposal::start(operation, audit, request, self.grants.limits).map_err(Error::Transition)?;
-        proposal.attribute(code.owner.clone());
+        proposal.attribute(holder.owner.clone());
         Ok(proposal)
     }
 
@@ -492,23 +795,18 @@ impl Bridge {
     }
 
     /// The claims of a JWT access token of RFC 9068 for the claims `claims` of `resource` and the client agent of
-    /// `code`, issued at `issued` to the client `client`: `iss`, `sub` (the owner), `aud` (the resource URI), `exp`, `iat`, `jti` (the serial),
-    /// `client_id`, `act` (the agent, RFC 8693), `scope`, and `authorization_details`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the claims, the code, the resource, the client, the scope, the details, and the issue time are each one input of the claims"
-    )]
+    /// `holder`, issued at `issued`: `iss`, `sub` (the owner), `aud` (the resource URI), `exp`, `iat`, `jti` (the
+    /// serial), `client_id`, `act` (the agent, RFC 8693), `scope`, and `authorization_details`.
     fn payload(
         &self,
         claims: &Claims,
-        code: &Code,
+        holder: Party<'_>,
         resource: &Resource,
-        client: &str,
         scope: &str,
         details: &[(String, Vec<String>)],
         issued: Duration,
     ) -> Vec<u8> {
-        let (agent, owner) = (code.agent.to_string(), code.owner.to_string());
+        let (agent, owner, client) = (holder.agent.to_string(), holder.owner.to_string(), holder.client);
         let texts = self.issuer.len() + resource.uri.len() + client.len() + scope.len() + agent.len() + owner.len();
         let mut out = vec![0; 256 + 6 * texts + details_bytes(details)];
         let len = json::write(&mut out, |place| {
@@ -531,6 +829,49 @@ impl Bridge {
         out.truncate(len);
         out
     }
+}
+
+/// The key of the refresh family `family` of `authority`: [`Kind::BridgeRefresh`] with the SHA-256 digest of
+/// `["rsauthnz.bridge.refresh.1", authority, family]`.
+fn family_key(authority: &Id<Authority>, family: &[u8; FAMILY_BYTES]) -> Key {
+    let digest = crypto::sha256(&encode(&[
+        Value::Text(FAMILY_FORM),
+        authority.to_cbor(),
+        Value::Bytes(family),
+    ]));
+    Kind::BridgeRefresh.key(&digest).expect("a key of 33 bytes is valid")
+}
+
+/// A new refresh token of the family `family` from `random`, and the SHA-256 digest of its secret.
+fn new_token(family: &[u8; FAMILY_BYTES], random: &mut ChaCha20Rng) -> Result<(RefreshToken, [u8; 32]), Error> {
+    cleared(|| {
+        let Ok(token) = SecretBytes::<REFRESH_BYTES>::try_fill_with(|token| {
+            let (head, secret) = token.split_at_mut(FAMILY_BYTES);
+            head.copy_from_slice(family);
+            random.fill_bytes(secret);
+            Ok::<_, !>(())
+        });
+        let token = Box::new(token);
+        let digest = crypto::sha256(&token.as_bytes()[FAMILY_BYTES..]);
+        Ok((token, digest))
+    })
+}
+
+/// The family and the SHA-256 digest of the secret of the refresh token text `presented`, read with the secret
+/// kernels of rscodec.
+fn presented_token(presented: &SecretString) -> Result<([u8; FAMILY_BYTES], [u8; 32]), Error> {
+    let text = presented.as_str().as_bytes();
+    (text.len() == REFRESH_CHARS).ok_or(Error::Refresh)?;
+    cleared(|| {
+        let token = SecretBytes::<REFRESH_BYTES>::try_fill_with(|token| {
+            rscodec::with_dit(|dit| Url.decode_secret(dit, text, token).map(drop))
+                .map_err(|_| Error::Dit)?
+                .map_err(|_| Error::Refresh)
+        })?;
+        let (family, secret) = token.as_bytes().split_at(FAMILY_BYTES);
+        let family: [u8; FAMILY_BYTES] = family.try_into().map_err(|_| Error::Refresh)?;
+        Ok((family, crypto::sha256(secret)))
+    })
 }
 
 /// The operation identity of the domain `form` for the code `value` of `authority`: the SHA-256 digest of

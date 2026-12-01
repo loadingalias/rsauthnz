@@ -590,6 +590,13 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
     };
     let token = member(&issued, "access_token");
     assert_eq!(site.agent(&bearer(token)), Ok(()));
+    let refresh = format!(
+        "grant_type=refresh_token&refresh_token={}&client_id={CLIENT}",
+        member(&issued, "refresh_token")
+    );
+    let (status, refreshed) = site.machine("/oauth/token", media, refresh.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(site.agent(&bearer(member(&refreshed, "access_token"))), Ok(()));
     assert_eq!(
         site.agent(&bearer("not-a-token")),
         Err(Problem::Unauthorized { token: true })

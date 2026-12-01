@@ -80,10 +80,13 @@ pub fn token_body<B: AsRef<[u8]>>(request: &Request<B>) -> Result<&[u8], Refusal
 }
 
 /// The token response of `token` (RFC 6749, section 5.1): `200 OK` with the JSON of [`Token::json`] and
-/// `Cache-Control: no-store`.
+/// `Cache-Control: no-store`, or the error response of [`token_error`] when the JSON refuses.
 #[must_use]
 pub fn token(token: &Token) -> Response<Vec<u8>> {
-    json(token.json())
+    match token.json() {
+        Ok(body) => json(body),
+        Err(error) => token_error(&error),
+    }
 }
 
 /// The error response of the token endpoint for `error` (RFC 6749, section 5.2): `401 Unauthorized` for

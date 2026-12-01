@@ -189,6 +189,10 @@ pub enum Kind {
     /// The retired set of an authority ([`crate::retire`]): each retired signature primitive and its time of
     /// compromise. It is an anchor of the authority, so a restore keeps it, and it has no end.
     Retired = 35,
+    /// The refresh family of a client agent of the bearer bridge ([`crate::bridge`]): the digests of its current and
+    /// previous refresh token. It ends at the grant deadline. Each refresh consumes the current token, and the
+    /// consumption pays for no anchor, so a restore ends each family.
+    BridgeRefresh = 36,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -203,7 +207,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -239,6 +243,7 @@ impl Kind {
         Self::Account,
         Self::Site,
         Self::Retired,
+        Self::BridgeRefresh,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -252,7 +257,9 @@ impl Kind {
             | Self::Recovery
             | Self::Bootstrap
             | Self::Name => Some(Pays::Anchor),
-            Self::SignIn | Self::Approval | Self::AgentEnrollment | Self::BridgeCode => Some(Pays::Nothing),
+            Self::SignIn | Self::Approval | Self::AgentEnrollment | Self::BridgeCode | Self::BridgeRefresh => {
+                Some(Pays::Nothing)
+            }
             Self::Credential
             | Self::ProviderLink
             | Self::Session
@@ -373,6 +380,7 @@ impl Kind {
             | Self::Signature
             | Self::Ended
             | Self::BridgeCode
+            | Self::BridgeRefresh
             | Self::Name
             | Self::Account
             | Self::Site

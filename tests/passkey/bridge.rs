@@ -162,15 +162,21 @@ impl Mcp {
             encode(CLIENT),
             encode(at_resource),
         );
+        self.post(&body, seconds)
+    }
+
+    /// The answer of the token endpoint to the form body `body` at `seconds`.
+    fn post(&mut self, body: &str, seconds: u64) -> Result<Exchange, BridgeError> {
         let handle = self.grantor.issuer.handle();
-        let node = &mut self.grantor.world.site.node;
+        let site = &mut self.grantor.world.site;
         let exchange = self.bridge.exchange(
-            &mut node.memory,
+            &mut site.node.memory,
             body.as_bytes(),
             &handle,
             &self.grantor.policy,
             at(seconds),
-            &mut node.driver,
+            &mut site.random,
+            &mut site.node.driver,
         );
         ready(exchange).map_err(|failure| match failure {
             rsauthnz::store::Failure::Refused(error) => error,
@@ -238,9 +244,10 @@ fn an_approved_client_exchanges_its_code_once_for_a_token_that_the_resource_chec
     let token = mcp.token(exchange);
     // The default lifetime of 15 minutes ends before the grant deadline.
     assert_eq!(token.expires(), time(31 + 900));
-    let json = String::from_utf8(token.json()).expect("UTF-8");
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
     assert!(
-        json.contains(r#""token_type":"Bearer","expires_in":900,"scope":"repo.read""#),
+        json.contains(r#""token_type":"Bearer","expires_in":900,"refresh_token":""#)
+            && json.contains(r#","scope":"repo.read","#),
         "{json}"
     );
     assert!(
@@ -264,7 +271,9 @@ fn a_second_use_of_a_code_revokes_the_grant_of_the_code() {
     let first = mcp.exchange(&code, VERIFIER, MCP, 31).expect("an exchange");
     let token = mcp.token(first);
 
-    let Exchange::Reused(proposal, plan) = mcp.exchange(&code, VERIFIER, MCP, 32).expect("a second use") else {
+    let Exchange::Reused(proposal, plan, BridgeError::Code) =
+        mcp.exchange(&code, VERIFIER, MCP, 32).expect("a second use")
+    else {
         panic!("a second use revokes the grant");
     };
     assert!(matches!(
@@ -304,20 +313,7 @@ fn an_exchange_refuses_a_wrong_verifier_redirect_client_resource_or_an_ended_cod
             BridgeError::GrantType,
         ),
     ] {
-        let handle = mcp.grantor.issuer.handle();
-        let node = &mut mcp.grantor.world.site.node;
-        let exchange = mcp.bridge.exchange(
-            &mut node.memory,
-            body.as_bytes(),
-            &handle,
-            &mcp.grantor.policy,
-            at(31),
-            &mut node.driver,
-        );
-        assert!(
-            matches!(ready(exchange), Err(rsauthnz::store::Failure::Refused(error)) if error == refusal),
-            "{refusal:?}"
-        );
+        assert_eq!(mcp.post(&body, 31).err(), Some(refusal), "{refusal:?}");
     }
     assert_eq!(
         mcp.exchange(&code, VERIFIER, MCP, 30 + 60).err(),
@@ -574,4 +570,180 @@ fn the_metadata_advertises_s256_the_issuer_parameter_and_the_authorization_serve
             .starts_with(r#"{"resource":"https://mcp.acme.test/mcp","authorization_servers":["https://acme.test"]"#),
         "{metadata}"
     );
+}
+
+impl Mcp {
+    /// The answer of the token endpoint to a refresh with the refresh token `refresh` at `seconds`.
+    fn refresh(&mut self, refresh: &str, seconds: u64) -> Result<Exchange, BridgeError> {
+        let body = format!(
+            "grant_type=refresh_token&refresh_token={refresh}&client_id={}",
+            encode(CLIENT)
+        );
+        self.post(&body, seconds)
+    }
+
+    /// The JSON body of the token that a refresh with `refresh` at `seconds` releases.
+    fn refreshed(&mut self, refresh: &str, seconds: u64) -> String {
+        let exchange = self.refresh(refresh, seconds).expect("a refresh");
+        let token = self.token(exchange);
+        String::from_utf8(token.json().expect("a body")).expect("UTF-8")
+    }
+}
+
+/// The value of the string member `name` of the JSON body `json`, which holds no escape in it.
+fn member(json: &str, name: &str) -> String {
+    let (_, rest) = json.split_once(&format!(r#""{name}":""#)).expect("the member");
+    rest.split_once('"').expect("the end of the member").0.to_owned()
+}
+
+/// Contract: a refresh with the current refresh token gives a new access token and a new refresh token, and the
+/// earlier refresh token is no longer current. A second use of the previous token revokes the client agent and its
+/// grant: each later request and refresh refuses. `Debug` shows no refresh token.
+#[test]
+fn a_refresh_rotates_its_token_and_a_reuse_of_the_previous_token_revokes_the_family() {
+    let mut mcp = Mcp::new();
+    let (token, agent) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let first = member(&json, "refresh_token");
+    assert_eq!(first.len(), 64);
+    assert!(!format!("{token:?}").contains(&first));
+
+    let refreshed = mcp.refreshed(&first, 40);
+    let second = member(&refreshed, "refresh_token");
+    assert_ne!(second, first);
+    let access = member(&refreshed, "access_token");
+    let scope = mcp.check(&access, MCP, 41).expect("a use");
+    assert_eq!((scope.agent(), scope.owner()), (&agent, &alice()));
+
+    let Exchange::Reused(proposal, plan, BridgeError::Refresh) = mcp.refresh(&first, 42).expect("a reuse") else {
+        panic!("a reuse revokes the family");
+    };
+    assert!(matches!(
+        mcp.grantor.world.commit((*proposal, plan)),
+        Outcome::Accepted(_)
+    ));
+    assert_eq!(
+        mcp.check(&access, MCP, 43).err(),
+        Some(Refused::Grant(Error::NotEnrolled))
+    );
+    assert_eq!(
+        mcp.refresh(&second, 43).err(),
+        Some(BridgeError::Grant(Error::NotEnrolled))
+    );
+}
+
+/// Contract: a refresh token dies with its grant: a refresh after a revocation of the grant, or at the grant deadline,
+/// refuses. A token of another client, or a text that is not a refresh token, refuses.
+#[test]
+fn a_refresh_after_a_revocation_or_at_the_grant_deadline_refuses() {
+    let mut mcp = Mcp::new();
+    let (token, agent) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let refresh = member(&json, "refresh_token");
+    let other = format!(
+        "grant_type=refresh_token&refresh_token={refresh}&client_id={}",
+        encode("https://other.example/client.json")
+    );
+    assert_eq!(mcp.post(&other, 40).err(), Some(BridgeError::Client));
+    assert_eq!(mcp.refresh("not-a-refresh-token", 40).err(), Some(BridgeError::Refresh));
+    assert_eq!(mcp.refresh(&refresh, 3_600).err(), Some(BridgeError::Refresh));
+
+    let (access, _) = mcp.grantor.world.session();
+    let revoke = mcp.grantor.grants.revoke(
+        &mut mcp.grantor.world.site.node.memory,
+        &access,
+        &agent,
+        at(41),
+        &mut mcp.grantor.world.site.random,
+    );
+    let revocation = ready(revoke).expect("a revocation");
+    assert!(matches!(mcp.grantor.world.commit(revocation), Outcome::Accepted(_)));
+    assert_eq!(
+        mcp.refresh(&refresh, 42).err(),
+        Some(BridgeError::Grant(Error::NoGrant))
+    );
+}
+
+/// Contract: two refreshes with one refresh token at one time commit at most once, so at most one of them releases a
+/// token, and only the token that it releases refreshes again.
+#[test]
+fn two_refreshes_with_one_token_at_one_time_release_at_most_one_token() {
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let first = member(&json, "refresh_token");
+
+    let racing = [mcp.refresh(&first, 40), mcp.refresh(&first, 40)];
+    let mut released = Vec::new();
+    for exchange in racing {
+        let Exchange::Issue(pending) = exchange.expect("a refresh") else {
+            panic!("a refresh that issues a token");
+        };
+        let signature = mcp.grantor.issuer.sign(&pending.to_be_signed());
+        let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget()).expect("a signed token");
+        let outcome = mcp.grantor.world.commit((proposal, plan));
+        if let Ok(token) = awaiting.release(outcome) {
+            released.push(member(
+                &String::from_utf8(token.json().expect("a body")).expect("UTF-8"),
+                "refresh_token",
+            ));
+        }
+    }
+    let [second] = released.as_slice() else {
+        panic!("{} refreshes released a token", released.len());
+    };
+    mcp.refreshed(second, 41);
+}
+
+/// Contract: a refresh leaves no part of its new refresh token in freed memory: the token stays in memory that
+/// clears until the response body takes its text. An identical world on another thread learns the token first.
+#[test]
+fn a_refresh_token_leaves_no_secret_in_freed_memory() {
+    use core::hint::black_box;
+
+    use crate::scan::{KEY, freed_with_key, os};
+
+    /// The refresh token of the connection at 30, and the body of its refresh at 40.
+    fn journey(mcp: &mut Mcp) -> (String, String) {
+        let (token, _) = mcp.connect(MCP, time(3600), 30);
+        let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+        let first = member(&json, "refresh_token");
+        let refreshed = mcp.refreshed(&first, 40);
+        (first, refreshed)
+    }
+
+    os::open();
+    let (_, expected) = std::thread::spawn(|| journey(&mut Mcp::new())).join().unwrap();
+    let text = member(&expected, "refresh_token");
+    let mut raw = [0; 48];
+    rscodec::base64::Profile::Url.decode(text.as_bytes(), &mut raw).unwrap();
+    // The secret is the part after the identifier of the family: 32 bytes, and the base64url characters after the
+    // first 22.
+    KEY.set([&raw[16..], &text.as_bytes()[22..]].concat()).unwrap();
+    assert_eq!(freed_with_key(|| drop(black_box(text.clone()))), 1);
+
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let first = member(&json, "refresh_token");
+    let mut body = None;
+    let found = freed_with_key(|| body = Some(mcp.refreshed(&first, 40)));
+    assert_eq!(body.unwrap(), expected, "two identical worlds give one refresh");
+    assert_eq!(found, 0);
+}
+
+/// Contract: a refresh family pays for no anchor, so a restore ends it: a refresh token from before a restore refuses
+/// after it.
+#[test]
+fn a_restore_ends_each_refresh_family() {
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(MCP, time(3600), 30);
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let refresh = member(&json, "refresh_token");
+    let node = &mut mcp.grantor.world.site.node;
+    let snapshot = node.memory.snapshot();
+    node.memory.restore(&snapshot);
+    node.driver.restore(at(35)).expect("a restore");
+    node.run();
+    assert_eq!(mcp.refresh(&refresh, 40).err(), Some(BridgeError::Refresh));
 }

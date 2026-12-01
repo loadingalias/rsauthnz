@@ -227,7 +227,10 @@ impl Bridge {
                 body.member("authorization_endpoint").str(authorize)?;
                 body.member("token_endpoint").str(token)?;
                 strings(body.member("response_types_supported"), &["code"])?;
-                strings(body.member("grant_types_supported"), &["authorization_code"])?;
+                strings(
+                    body.member("grant_types_supported"),
+                    &["authorization_code", "refresh_token"],
+                )?;
                 strings(body.member("code_challenge_methods_supported"), &["S256"])?;
                 strings(body.member("token_endpoint_auth_methods_supported"), &["none"])?;
                 body.member("scopes_supported")
@@ -432,7 +435,7 @@ pub enum Error {
     Redirect,
     /// The response type is not `code`.
     ResponseType,
-    /// The grant type of a token request is not `authorization_code`.
+    /// The grant type of a token request is not `authorization_code` or `refresh_token`.
     GrantType,
     /// The code challenge is missing, or its method is not `S256`.
     Challenge,
@@ -446,6 +449,11 @@ pub enum Error {
     Code,
     /// The code verifier is not of RFC 7636, or its digest is not the code challenge.
     Verifier,
+    /// The refresh token is not the current token of an open family of the client: unknown, ended, used, or of another
+    /// client. A second use of the previous token revokes the grant of its family. The client asks the human again.
+    Refresh,
+    /// This build on this CPU cannot handle a refresh token with data-independent timing.
+    Dit,
     /// The access token is not the base64url text of a credential.
     Token,
     /// The grant refused: its deadline passed, the policy changed, or a revocation ended it. The human approves again.
@@ -477,11 +485,15 @@ impl Error {
             Self::Target => "invalid_target",
             Self::Scope => "invalid_scope",
             Self::Details => "invalid_authorization_details",
-            Self::Code | Self::Verifier | Self::Grant(_) => "invalid_grant",
+            Self::Code | Self::Verifier | Self::Refresh | Self::Grant(_) => "invalid_grant",
             Self::Token | Self::Credential(_) | Self::Jwt(_) => "invalid_token",
-            Self::Issuer | Self::Config | Self::Time(_) | Self::Record | Self::Driver(_) | Self::Transition(_) => {
-                "server_error"
-            }
+            Self::Issuer
+            | Self::Config
+            | Self::Dit
+            | Self::Time(_)
+            | Self::Record
+            | Self::Driver(_)
+            | Self::Transition(_) => "server_error",
         }
     }
 }
@@ -508,13 +520,15 @@ impl fmt::Display for Error {
             Self::Client => f.write_str("the client is not a client of the bridge, or the code is of another client"),
             Self::Redirect => f.write_str("the redirect URI is not the redirect URI of the client or of the code"),
             Self::ResponseType => f.write_str("the response type is not code"),
-            Self::GrantType => f.write_str("the grant type is not authorization_code"),
+            Self::GrantType => f.write_str("the grant type is not authorization_code or refresh_token"),
             Self::Challenge => f.write_str("the code challenge is missing, or its method is not S256"),
             Self::Target => f.write_str("the resource is not a resource of the request or of the grant"),
             Self::Scope => f.write_str("a scope value is not a scope of the bridge"),
             Self::Details => f.write_str("the authorization details are not of their form"),
             Self::Code => f.write_str("the code is unknown, ended, or used"),
             Self::Verifier => f.write_str("the code verifier does not match the code challenge"),
+            Self::Refresh => f.write_str("the refresh token is unknown, ended, used, or of another client"),
+            Self::Dit => f.write_str("this CPU cannot handle a refresh token with data-independent timing"),
             Self::Token => f.write_str("the access token is not of its form"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Credential(error) => write!(f, "the credential refused: {error}"),

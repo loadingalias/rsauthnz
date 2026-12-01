@@ -27,9 +27,11 @@ agent. So the active-access page lists each connection apart, and a revocation o
 3. The browser goes back to the client with the code, the `state`, and the issuer (`iss`,
    [RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)).
 4. The client exchanges the code and its code verifier at the token endpoint. The commit marks the code as used and
-   issues the access token.
+   issues the access token and the first refresh token.
 5. The client sends the token in `Authorization: Bearer <token>`. The resource checks each request against the grant
    and the current authority of the human.
+6. Before the token ends, the client sends its refresh token to the token endpoint. The commit replaces the refresh
+   token, and issues a new access token and a new refresh token ([Refresh a token](#refresh-a-token)).
 
 | Item | Value |
 | --- | --- |
@@ -39,7 +41,7 @@ agent. So the active-access page lists each connection apart, and a revocation o
 | Resources of one request | One `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)); a token has one audience |
 | Client authentication | None (`token_endpoint_auth_methods_supported: ["none"]`): PKCE binds the code to the client |
 | Clients | Configured clients only |
-| Refresh tokens | None. When the token ends, the client sends the human to the authorization endpoint again |
+| Refresh tokens | One for each token response. Each refresh replaces it, and it ends at the grant deadline |
 
 ## Formats and the revocation window
 
@@ -163,26 +165,47 @@ no redirect is safe. Each later refusal goes to the redirect URI of the client w
 
 1. Read the form body with `rsauthnz_http::bridge::token_body(&request)`: a `POST` of
    `application/x-www-form-urlencoded` of at most 8 KiB (`bridge::REQUEST_BYTES_MAX`).
-2. Call `bridge.exchange(store, body, &issuer_handle, &policy, now, &mut driver).await`. It gives a
-   `bridge::Exchange`.
+2. Call `bridge.exchange(store, body, &issuer_handle, &policy, now, &mut random, &mut driver).await`. It gives a
+   `bridge::Exchange`. The grant type of the body is `authorization_code` or `refresh_token`.
 3. For `Exchange::Issue(pending)`, sign `pending.to_be_signed()` with the issuer key in custody, call
    `pending.finish(&signature, &mut budget)`, and commit the proposal. `awaiting.release(outcome)` gives the
    `Token`. Answer with `rsauthnz_http::bridge::token(&token)`.
-4. For `Exchange::Reused(proposal, plan)`, commit the proposal, and answer with
-   `rsauthnz_http::bridge::token_error(&Error::Code)`. The code was used before, so the commit revokes the client agent
-   and its grant ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)).
+4. For `Exchange::Reused(proposal, plan, error)`, commit the proposal, and answer with
+   `rsauthnz_http::bridge::token_error(&error)`. The code or the previous refresh token was used before, so the commit
+   revokes the client agent and its grant ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)).
 5. Answer each error with `rsauthnz_http::bridge::token_error(&error)`.
 
 The token response is `200 OK` with `Cache-Control: no-store` and the body of
 [RFC 6749, section 5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1):
 
 ```json
-{"access_token":"…","token_type":"Bearer","expires_in":900,"scope":"repo.read","authorization_details":[…]}
+{"access_token":"…","token_type":"Bearer","expires_in":900,"refresh_token":"…","scope":"repo.read","authorization_details":[…]}
 ```
 
 The operation of an exchange is a digest of the code, so two exchanges of one code commit at most once. After a lost
 response, the outcome is unknown. Do not exchange the code again: a second exchange revokes the grant, and the human
 approves again.
+
+## Refresh a token
+
+The client sends `grant_type=refresh_token`, its `refresh_token`, its `client_id`, and an optional `resource` to the
+token endpoint. The answer is a token response with a new access token and a new refresh token.
+
+- **Rotation.** Each approval has one refresh family: one record that holds the SHA-256 digest of the secret of the
+  current refresh token and of the previous one. The store holds no refresh token. Each refresh reads the family at
+  its version, and its commit writes the digest of the new token with the new access token. So two refreshes with one
+  token at one time commit at most once, and only one of them gets a token.
+- **Reuse.** A second use of the previous refresh token shows that two parties hold it. The answer is
+  `Exchange::Reused` with `Error::Refresh`: its commit revokes the client agent and its grant, and the human approves
+  again (RFC 9700, section 4.14.2).
+- **End.** The family ends at the grant deadline, and each refresh reads the current grant. A refresh after a
+  revocation of the grant or of the client agent refuses. A restore ends each family: the client asks the human again.
+- **Lost response.** After a lost response, the outcome is unknown. Do not send the same refresh token again: if the
+  first refresh committed, the second use revokes the grant.
+
+A refresh token is the base64url text of 48 bytes: a family identifier of 16 bytes and 32 random bytes. The bridge
+reads and writes it with the secret kernels of rscodec, which have data-independent timing, and keeps it in memory that
+clears. A refresh costs one keyed read of the family, one read of two keys, and its commit.
 
 ## Check a request at the resource
 
@@ -208,16 +231,18 @@ token, or a byte of the request.
 | `Client` | `invalid_client` | The client is not a configured client. The token endpoint answers `401` |
 | `Redirect` | `invalid_request` | The redirect URI is not a redirect URI of the client, or not the redirect URI of the code |
 | `ResponseType` | `unsupported_response_type` | The response type is not `code` |
-| `GrantType` | `unsupported_grant_type` | The grant type is not `authorization_code` |
+| `GrantType` | `unsupported_grant_type` | The grant type is not `authorization_code` or `refresh_token` |
 | `Challenge` | `invalid_request` | The code challenge is missing, or its method is not `S256` |
 | `Target` | `invalid_target` | The resource is missing, or is not a resource of the request or of the grant |
 | `Scope` | `invalid_scope` | A scope value is not a configured scope |
 | `Details` | `invalid_authorization_details` | The authorization details are not of the type `resource_actions` within the limits |
 | `Code` | `invalid_grant` | The code is unknown, ended, used, or of another client. A restore ends each code |
 | `Verifier` | `invalid_grant` | The code verifier is not of RFC 7636, or its digest is not the code challenge |
+| `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: unknown, ended, used, or of another client. A second use of the previous token revokes the grant |
 | `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |
 | `Token`, `Credential(error)`, `Jwt(error)` | `invalid_token` | The token is not of its form, or its credential or JWT refused |
 | `Time`, `Record`, `Driver`, `Transition` | `server_error` | The reading, a record, the commit driver, or the proposal refused. `error.recovery()` gives the recovery |
+| `Dit` | `server_error` | This build on this CPU cannot handle a refresh token with data-independent timing |
 
 ## Operations
 
@@ -228,10 +253,10 @@ token, or a byte of the request.
 | `bridge.approve(&fresh, &authorization, &permissions, deadline, &policy, now, &mut random, &mut driver)` | The proposal of the approval and its `Approved` |
 | `approved.release(outcome)` | The redirect to the client |
 | `authorization.deny()` | The redirect with `access_denied` |
-| `bridge.exchange(store, body, &issuer, &policy, now, &mut driver).await` | An `Exchange` |
+| `bridge.exchange(store, body, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token |
 | `pending.finish(&signature, &mut budget)` | The proposal of the exchange and its `Awaiting` |
 | `awaiting.release(outcome)` | The `Token` |
-| `token.json()` | The body of the token response |
+| `token.json()` | The body of the token response, with the refresh token. `Error::Dit` with no data-independent timing |
 | `bridge.profile(issuer_key, resource)` | The profile that verifies the native tokens of the resource |
 | `bridge::bearer(token, &profile, now, &mut budget)` | The `Evidence` of a native token |
 | `bridge.server_metadata(authorize_url, token_url)`, `bridge.resource_metadata(resource)` | The metadata documents |
@@ -245,9 +270,9 @@ work](admission.md).
 ## Security
 
 - The token response and each response of the endpoints have `Cache-Control: no-store`. `Debug` of a `Token` shows
-  its length, never its text.
-- A code travels only in the redirect, and an access token only in a response body and an `Authorization` field.
-  Never put either in a log or a URL of your own.
+  the length of its access token, never a token.
+- A code travels only in the redirect, an access token only in a response body and an `Authorization` field, and a
+  refresh token only in a response body and a token request. Never put one in a log or a URL of your own.
 - PKCE binds the code to the client that started the request, and the redirect URI must match exactly.
 - The `iss` parameter in each redirect lets a client that uses several authorization servers detect a mix-up.
 - A native token gives access only while its grant and the authority of its owner hold. A JWT gives access until it
