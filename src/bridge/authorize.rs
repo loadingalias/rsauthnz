@@ -13,6 +13,7 @@ use rscrypto::ChaCha20Rng;
 
 use super::{Bridge, Client, DETAILS_TYPE, Error, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id, release};
 use crate::account::Fresh;
+use crate::agent::Route;
 use crate::authz::Policy;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
@@ -335,6 +336,7 @@ impl Bridge {
                 data: identity.form(),
             })
             .map_err(Error::Transition)?;
+        grant::enter(&mut proposal, &self.grants.authority, &identity, Route::Client).map_err(Error::Transition)?;
         let revision = driver.allocate().map_err(Error::Driver)?;
         let grant = self.grants.revision(
             owner,

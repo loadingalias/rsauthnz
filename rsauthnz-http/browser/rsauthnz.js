@@ -140,19 +140,27 @@ export const cliRequest = (code) => change("/cli/request", { code });
  * CLI that listens on this computer: send the browser there. It needs a recent sign-in. */
 export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
 
-/** The agent of the user code `code`, for the review of the person: `{ agent, name, fingerprint, loopback,
- * approved, created, account, accountId }`. */
+/** The agent of the user code `code`, for the review of the person: `{ agent, workload, name, fingerprint, route,
+ * loopback, approved, created, ends, account, accountId }`. Show the verified `workload` `{ issuer, subject }` first,
+ * and the `name` as the claim of the agent. */
 export const agentRequest = (code) => change("/agents/request", { code });
 
 /** Approves the agent of the user code `code` for the account `accountId` of the review. It gives `{ redirect }` to the
  * listener of the agent: send the browser there. It needs a recent sign-in. */
 export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
 
+/** Declines the agent of the user code `code`: its request ends. */
+export const agentDecline = (code) => change("/agents/decline", { code });
+
+/** A new pairing code, which the person copies into their own agent. Show it once. It needs a recent sign-in. */
+export const pairingCode = async () => (await change("/agents/offer")).code;
+
 /** Ends the agent `agent` and each of its grants. */
 export const revokeAgent = (agent) => change("/agents/revoke", { agent });
 
-/** The grants of the account: `{ agent, permissions, deadline, issued, lastUse }`, each time in Unix seconds. */
-export const grants = async () => (await read("/grants"))?.grants ?? [];
+/** The agents of the account: `{ agent, name, route, created, grant }`, with `grant` `{ permissions, deadline,
+ * issued, lastUse }`, or null for an agent with no access. Each time is in Unix seconds. */
+export const agents = async () => (await read("/agents"))?.agents ?? [];
 
 /** Grants the agent `agent` the `permissions` `[{ resource, action, approval }]` until the Date `deadline`. It needs
  * a recent sign-in. */

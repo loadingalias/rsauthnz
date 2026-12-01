@@ -38,9 +38,28 @@
 //! before an enrollment loses the identity: the agent enrolls again. The restore journal keeps each rotation and each
 //! revocation, so no restore gives a revoked identity or an earlier key again. [`Agents::identity`] gives the current
 //! identity of an agent, with its owner and its key.
+//!
+//! # Routes
+//!
+//! A user code that an agent shows is a cross-device flow ([RFC 10027](https://www.rfc-editor.org/info/rfc10027)): an
+//! attacker can start a request and send its code to a victim, who then approves the key of the attacker. The name of
+//! the agent and the fingerprint of its key do not let a person see this. So each agent enrolls on one of four
+//! [`Route`]s, the strongest first:
+//!
+//! 1. A local agent gives a [`Loopback`] address. Only the browser of the approving human brings the redirect code to
+//!    it.
+//! 2. A hosted agent gives the verified identity of its workload, which the approval page shows first.
+//! 3. Each other remote agent pairs with a code that its owner makes ([`Agents::offer`]). An attacker cannot start a
+//!    pairing.
+//! 4. An agent that cannot take input shows a user code, only when the application turns it on ([`Remote::ShownCode`]).
+//!
+//! On each route, the new identity has no access until its owner grants it ([`crate::grant`]). The commit that binds an
+//! identity also writes its entry under its owner, so the active-access page of the owner lists it
+//! ([`Grants::list`](crate::grant::Grants::list)).
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -66,8 +85,10 @@ use crate::transition::{
 use crate::{credential, grant, jose, trust};
 
 mod hosted;
+mod pairing;
 
 pub use hosted::{Binding, Bootstrap, Platform, WORKLOAD_BYTES_MAX, Workload};
+pub use pairing::{PAIRING_CODE_BYTES, PAIRING_CODE_CHARS, PAIRING_LIFETIME, Pairing, PairingCode};
 
 /// The lifetime of an enrollment request: 10 minutes. An approval gives the agent the same time again to finish.
 pub const ENROLLMENT_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -116,6 +137,7 @@ const REQUEST: &str = "agent.request";
 const CHECK: &str = "agent.code";
 const APPROVE: &str = "agent.approve";
 const ENROLL: &str = "agent.enroll";
+const DECLINE: &str = "agent.decline";
 const ROTATE: &str = "agent.rotate";
 const REVOKE: &str = "agent.revoke";
 
@@ -295,12 +317,79 @@ impl Loopback {
     }
 }
 
-/// The enrollment of agents under one authority: its requests, approvals, and agent identities. The authority
-/// separates the records of two sites in one store, and its namespace is the namespace of each agent identifier.
+/// The enrollment of agents under one authority: its requests, approvals, pairing offers, and agent identities. The
+/// authority separates the records of two sites in one store, and its namespace is the namespace of each agent
+/// identifier.
 #[derive(Clone, Debug)]
 pub struct Agents {
     authority: Id<Authority>,
     limits: Limits,
+    remote: Remote,
+    /// The key of the keyed digests of pairing codes ([`Self::with_pairing`]). Each clone shares it.
+    pairing: Option<Arc<SecretBytes<32>>>,
+}
+
+/// What a remote agent with no workload identity can use to enroll ([`Agents::with_remote`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Remote {
+    /// Only a pairing code that its owner makes ([`Agents::offer`]). An enrollment request with no loopback address and
+    /// no workload refuses with [`Error::ShownCode`]. The default.
+    #[default]
+    Pairing,
+    /// Also a user code that the agent shows, for an agent that cannot take input (RFC 10027, section 6.2.1). The
+    /// approval page gives the time and the route of the request, asks whether the human started it on another
+    /// device, and gives decline ([`Agents::decline`]) the same weight as approve.
+    ShownCode,
+}
+
+/// The route on which an agent enrolled ([`crate::agent`] module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Route {
+    /// A local agent with a [`Loopback`] address.
+    Loopback,
+    /// A hosted agent with the verified identity of its workload.
+    Workload,
+    /// A remote agent with a pairing code of its owner.
+    Pairing,
+    /// An agent that showed a user code ([`Remote::ShownCode`]).
+    ShownCode,
+    /// An OAuth client of the bearer bridge ([`crate::bridge`]).
+    Client,
+}
+
+impl Route {
+    /// The route of a request with `loopback` and `workload`: the workload first, because the approval page shows it
+    /// first.
+    const fn of(loopback: bool, workload: bool) -> Self {
+        match (loopback, workload) {
+            (_, true) => Self::Workload,
+            (true, false) => Self::Loopback,
+            (false, false) => Self::ShownCode,
+        }
+    }
+
+    /// The number of the route in a record.
+    pub(crate) const fn number(self) -> u64 {
+        match self {
+            Self::Loopback => 0,
+            Self::Workload => 1,
+            Self::Pairing => 2,
+            Self::ShownCode => 3,
+            Self::Client => 4,
+        }
+    }
+
+    /// The route of the number `number` of a record, or `None` for another number.
+    pub(crate) const fn from_number(number: u64) -> Option<Self> {
+        match number {
+            0 => Some(Self::Loopback),
+            1 => Some(Self::Workload),
+            2 => Some(Self::Pairing),
+            3 => Some(Self::ShownCode),
+            4 => Some(Self::Client),
+            _ => None,
+        }
+    }
 }
 
 /// A new enrollment request, as the agent gets it at once ([`Agents::enroll`]).
@@ -534,6 +623,17 @@ pub struct Request {
     pub ends: Duration,
     /// Whether an account approved the request.
     pub approved: bool,
+}
+
+impl Request {
+    /// The route of the request: [`Route::Workload`] for a request with a workload, [`Route::Loopback`] for a request
+    /// with a loopback address, and else [`Route::ShownCode`]. Show it with the time of the request.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn route(&self) -> Route {
+        Route::of(self.loopback.is_some(), self.workload.is_some())
+    }
 }
 
 /// The answer of a check of a user code, which the commit of its proposal releases ([`Self::release`]). The proposal
@@ -842,7 +942,34 @@ impl Agents {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub const fn new(authority: Id<Authority>, limits: Limits) -> Self {
-        Self { authority, limits }
+        Self {
+            authority,
+            limits,
+            remote: Remote::Pairing,
+            pairing: None,
+        }
+    }
+
+    /// The enrollment with `remote`, what a remote agent with no workload identity can use. The default is
+    /// [`Remote::Pairing`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn with_remote(mut self, remote: Remote) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// The enrollment with `key`, the key of the keyed digests of pairing codes ([`Self::offer`]). The store keeps only
+    /// these digests, so a dump of the store gives no code, and a writer of the store with no key cannot make an offer
+    /// whose code it knows. Derive the key from a secret of the site, apart from each other key. A new key ends each
+    /// open offer.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn with_pairing(mut self, key: [u8; 32]) -> Self {
+        self.pairing = Some(Arc::new(SecretBytes::new(key)));
+        self
     }
 
     /// Proposes an enrollment request of an agent with the public key `key` and the name `name`, for a local agent with
@@ -852,12 +979,14 @@ impl Agents {
     /// once, and the device code from the artifact of the accepted commit: [`DeviceCode::from_bytes`]. A request
     /// authenticates no caller, so its audit names the agent, and no field names an owner. The operation identity is
     /// new: after a lost response, the agent asks again, and the earlier request ends unused. Two open requests with
-    /// the first 4 letters of one user code conflict: ask again.
+    /// the first 4 letters of one user code conflict: ask again. A request with no loopback address and no workload
+    /// is the agent-shown code, which needs [`Remote::ShownCode`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse), and its commit. Limit the rate of requests of one client.
     ///
     /// # Errors
     ///
+    /// [`Error::ShownCode`] for a request with no loopback address and no workload under [`Remote::Pairing`].
     /// [`Error::Name`] if `name` is empty, longer than [`NAME_BYTES_MAX`], or holds a control character.
     /// [`Error::Time`] if `now` has no bound or the end overflows, and [`Error::Transition`] for the proposal.
     pub fn enroll(
@@ -869,8 +998,9 @@ impl Agents {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, Started), Error> {
-        let valid = (1..=NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control);
-        valid.ok_or(Error::Name)?;
+        let route = Route::of(loopback.is_some(), workload.is_some());
+        (route != Route::ShownCode || self.remote == Remote::ShownCode).ok_or(Error::ShownCode)?;
+        name_valid(name)?;
         now.latest().map_err(Error::Time)?;
         let end = now
             .estimate()
@@ -1062,7 +1192,7 @@ impl Agents {
         epoch
             .holds(read(store, &epoch.key()).await?.as_ref())
             .ok_or(Error::Request)?;
-        let identity = self.agent_key(&pending.agent);
+        let route = Route::of(pending.loopback.is_some(), pending.workload.is_some());
         let request = Value::Array(vec![Value::Bytes(key.as_bytes()), pending.agent.to_cbor()]);
         let mut proposal = self.proposal(operation, Principal::Human(owner.clone()), ENROLL, request, now)?;
         proposal.read(epoch.dependency()).map_err(Error::Transition)?;
@@ -1071,9 +1201,6 @@ impl Agents {
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
         proposal.until(record.end.ok_or(Error::Record)?);
-        proposal
-            .read(Dependency::Absent(identity.clone()))
-            .map_err(Error::Transition)?;
         let enrolled = Identity {
             agent: pending.agent.clone(),
             owner: owner.clone(),
@@ -1084,15 +1211,47 @@ impl Agents {
             generation: 1,
             version: self.version(1, &crypto::sha256(&*pending.key)),
         };
-        proposal
-            .change(Change::Write {
-                key: identity,
-                version: enrolled.version.clone(),
-                end: None,
-                data: enrolled.form(),
-            })
-            .map_err(Error::Transition)?;
+        self.bind(&mut proposal, &enrolled, route)?;
         Ok(Status::Approved(proposal, Plan::default()))
+    }
+
+    /// Proposes the end of the request of `code` by the signed-in human of `access`, who declines it, also after an
+    /// approval. Then each check and each finish of the request refuses with [`Error::Request`], so nobody can approve
+    /// it later by mistake. A decline needs no fresh user verification, so it has the same weight as an approval.
+    ///
+    /// The decline is also a check of `code`: for a wrong code, the proposal counts the wrong check and ends nothing.
+    /// [`Checked::release`] of the accepted commit gives `Some(())` for a right code.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One request lookup, and its commit.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::request`].
+    pub async fn decline<S: Store>(
+        &self,
+        store: &mut S,
+        access: &Access,
+        code: &UserCode,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<(Proposal, Plan, Checked<()>), Failure<S::Error>> {
+        let actor = access.session().account();
+        let (key, record, pending) = self.open(store, code, now).await?;
+        if pending.check != *code.check() {
+            let proposal = self.check(key, &record, pending, actor, false, now, random)?;
+            let checked = Checked::new(&proposal, None);
+            return Ok((proposal, Plan::default(), checked));
+        }
+        let request = Value::Bytes(key.as_bytes());
+        let actor = Principal::Human(actor.clone());
+        let mut proposal = self.proposal(OperationId::random(random), actor, DECLINE, request, now)?;
+        access.gate(&mut proposal).map_err(Error::Transition)?;
+        proposal
+            .read(Dependency::Version(key.clone(), record.version))
+            .map_err(Error::Transition)?;
+        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        let checked = Checked::new(&proposal, Some(()));
+        Ok((proposal, Plan::default(), checked))
     }
 
     /// Proposes the rotation of the key of the agent of `rotation` to its new key. The current key and the new key
@@ -1160,12 +1319,13 @@ impl Agents {
     }
 
     /// Proposes the revocation of `agent` by the signed-in human of `access`, who must be its owner. The commit ends
-    /// the identity and its grant ([`crate::grant`]) at the versions that the proposal read, so the restore journal
-    /// keeps both ends, and each later check of the agent refuses with [`Error::NotEnrolled`]. The proposal reads the
+    /// the identity, its grant ([`crate::grant`]), and its entry under the owner at the versions that the proposal
+    /// read, so the restore journal keeps each end, and each later check of the agent refuses with
+    /// [`Error::NotEnrolled`]. The proposal reads the
     /// session, so a revocation from a session that ended refuses. To change the owner, revoke the agent, and enroll it
     /// again: the new enrollment gives a new agent identifier.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed lookups, and the commit.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed lookups, and the commit.
     ///
     /// # Errors
     ///
@@ -1194,11 +1354,15 @@ impl Agents {
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
         let grant = grant::key(&self.authority, owner, agent);
-        if let Some(record) = read(store, &grant).await? {
-            proposal
-                .read(Dependency::Version(grant.clone(), record.version))
-                .map_err(Error::Transition)?;
-            proposal.change(Change::End(grant)).map_err(Error::Transition)?;
+        let entry = grant::entry_key(&self.authority, owner, agent);
+        let records = store.read_pair([&grant, &entry]).await.map_err(Failure::Store)?;
+        for (key, record) in [grant, entry].into_iter().zip(records) {
+            if let Some(record) = record {
+                proposal
+                    .read(Dependency::Version(key.clone(), record.version))
+                    .map_err(Error::Transition)?;
+                proposal.change(Change::End(key)).map_err(Error::Transition)?;
+            }
         }
         Ok((proposal, Plan::default()))
     }
@@ -1330,14 +1494,37 @@ impl Agents {
         Kind::AgentEnrollment.key(&digest).expect("a key of 33 bytes is valid")
     }
 
-    /// A new agent identifier of the authority: the base64url text of 16 random bytes from `random`.
+    /// A new agent identifier of the authority from 16 random bytes of `random`.
     fn new_agent(&self, random: &mut ChaCha20Rng) -> Id<Agent> {
+        self.agent_id(&draw(random))
+    }
+
+    /// The agent identifier of the authority with the base64url text of `bytes`.
+    fn agent_id(&self, bytes: &[u8; 16]) -> Id<Agent> {
         let mut value = [0; 22];
         let value = Url
-            .encode(&draw::<16>(random), &mut value)
+            .encode(bytes, &mut value)
             .expect("16 bytes have 22 base64url characters");
         let value = core::str::from_utf8(value).expect("base64url is ASCII");
         Id::new(self.authority.namespace(), value).expect("base64url text is a valid value")
+    }
+
+    /// Adds to `proposal` the new identity `identity`, which enrolled on `route`, and its entry under its owner, each
+    /// read as absent.
+    fn bind(&self, proposal: &mut Proposal, identity: &Identity, route: Route) -> Result<(), Error> {
+        let key = self.agent_key(&identity.agent);
+        proposal
+            .read(Dependency::Absent(key.clone()))
+            .map_err(Error::Transition)?;
+        proposal
+            .change(Change::Write {
+                key,
+                version: identity.version.clone(),
+                end: None,
+                data: identity.form(),
+            })
+            .map_err(Error::Transition)?;
+        grant::enter(proposal, &self.authority, identity, route).map_err(Error::Transition)
     }
 
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
@@ -1388,6 +1575,12 @@ impl Agents {
     }
 }
 
+/// Checks the name `name` of an agent.
+fn name_valid(name: &str) -> Result<(), Error> {
+    let valid = (1..=NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control);
+    valid.ok_or(Error::Name)
+}
+
 /// `N` random bytes from `random`.
 fn draw<const N: usize>(random: &mut ChaCha20Rng) -> [u8; N] {
     let mut bytes = [0; N];
@@ -1415,11 +1608,23 @@ pub enum Error {
     Name,
     /// The text is not a loopback address ([`Loopback`]).
     Loopback,
-    /// No open enrollment request has the user code and the device code: the request ended, a finish consumed it, or
-    /// a recovery of the account of the approval ended the approval. The agent makes a new request.
+    /// No open enrollment request has the user code and the device code: the request ended, a finish consumed it, a
+    /// human declined it, or a recovery of the account of the approval ended the approval. The agent makes a new
+    /// request.
     Request,
-    /// The end of the enrollment request passed. The agent makes a new request.
+    /// The end of the enrollment request or of the pairing offer passed. The agent makes a new request, or the owner a
+    /// new offer.
     Expired,
+    /// The application did not turn on the agent-shown user code ([`Remote::ShownCode`]). The agent pairs with a code of
+    /// its owner ([`Agents::offer`]), or, on the computer of its owner, gives a loopback address.
+    ShownCode,
+    /// No open pairing offer has the code: the code is wrong, an agent used it, or a recovery of the account of the
+    /// owner ended the offer. The owner makes a new offer.
+    Offer,
+    /// The enrollment has no pairing key ([`Agents::with_pairing`]).
+    PairingKey,
+    /// This build on this CPU cannot encode or decode a pairing code with data-independent timing.
+    Dit,
     /// The request had [`ATTEMPTS_MAX`] wrong checks of its user code. The agent makes a new request.
     Locked,
     /// An account approved the enrollment request already.
@@ -1458,10 +1663,13 @@ impl Recover for Error {
     /// Make a new request, or read the current state again, when the enrollment request changes.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Request | Self::Expired | Self::Locked | Self::Approved => Recovery::Restart,
+            Self::Request | Self::Expired | Self::Locked | Self::Approved | Self::Offer => Recovery::Restart,
             Self::Transition(error) => error.recovery(),
             Self::Malformed
             | Self::Name
+            | Self::ShownCode
+            | Self::PairingKey
+            | Self::Dit
             | Self::Loopback
             | Self::Redirect
             | Self::NotEnrolled
@@ -1486,7 +1694,11 @@ impl fmt::Display for Error {
             Self::Name => f.write_str("the name of the agent is not valid"),
             Self::Loopback => f.write_str("the text is not a loopback address"),
             Self::Request => f.write_str("no open enrollment request has the codes"),
-            Self::Expired => f.write_str("the enrollment request expired"),
+            Self::Expired => f.write_str("the enrollment request or the pairing offer expired"),
+            Self::ShownCode => f.write_str("the application did not turn on the agent-shown user code"),
+            Self::Offer => f.write_str("no open pairing offer has the code"),
+            Self::PairingKey => f.write_str("the enrollment has no pairing key"),
+            Self::Dit => f.write_str("this CPU cannot encode the pairing code with data-independent timing"),
             Self::Locked => f.write_str("the enrollment request had too many wrong checks of its user code"),
             Self::Approved => f.write_str("an account approved the enrollment request already"),
             Self::Redirect => f.write_str("the redirect code is missing, wrong, or not expected"),

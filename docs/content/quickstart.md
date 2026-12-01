@@ -208,20 +208,26 @@ each route of your API, one call checks the request of an agent and gives its gr
 let granted = routes.agent(&request, &Id::new("app", "notes.read")?, &Id::new("app", "notes")?).await?;
 ```
 
-The agent enrolls from its own computer: it sends its key to `/agents/enroll` and opens your page `/agent` with its
-user code in the address. There the owner approves it. After the agent finishes, the owner grants it access, sees its
-last use, and ends the grant on your page of active access:
+An agent on the computer of its owner enrolls on the loopback route: it sends its key to `/agents/enroll` and opens
+your page `/agent` with its user code in the address. There the owner approves it. Each other agent pairs: the owner
+makes a pairing code on your page, and copies it into the agent, which sends its key and the code to `/agents/pair`.
+A new agent has no access. The owner grants it access, sees its last use, and ends the grant on your page of active
+access:
 
 ```js
-import { agentRequest, agentApprove, grant, grants, revokeGrant } from "/rsauthnz.js";
+import { agentRequest, agentApprove, pairingCode, grant, agents, revokeGrant } from "/rsauthnz.js";
 const code = new URLSearchParams(location.search).get("code");
 const { agent, name, fingerprint, accountId } = await agentRequest(code); // Show the name and the fingerprint.
 location.assign((await agentApprove(code, accountId)).redirect);         // Back to the agent. Needs a recent sign-in.
-// After the finish of the agent, on the page of active access:
+// On the page of active access:
+const pairing = await pairingCode();                                      // Show once: "pair_…". Needs a recent sign-in.
+const list = await agents();                                              // [{ agent, name, route, created, grant }]
 await grant(agent, [{ resource: "app:notes", action: "app:notes.read" }], new Date(Date.now() + 86_400_000));
-const list = await grants();                                             // [{ agent, permissions, deadline, lastUse }]
-await revokeGrant(agent);                                                // The next request of the agent refuses.
+await revokeGrant(agent);                                                 // The next request of the agent refuses.
 ```
+
+An agent with `grant: null` has no access: mark it, so the owner sees an agent that they did not add
+([Enroll an agent](agent-enrollment.md#choose-a-route)).
 
 The agent then gets a credential at `/agents/credential` and signs each request with it
 ([Sign the requests of an agent](http-signatures.md)). An OAuth client, such as an MCP client, uses the bearer bridge
@@ -236,7 +242,7 @@ of the same `Auth` instead: `.bridge(clients, resources, scopes)`, and your cons
 | Ceremonies | A registration challenge is a pending record for 300 seconds, used once, and the registration requires user verification. A sign-in challenge holds its time under an HMAC tag, writes nothing, and serves one sign-in |
 | Commits | Each ceremony commits its changes and its audit record in one atomic commit. The session cookie comes only after the commit of the sign-in |
 | Lost replies | A commit whose reply is lost is recovered by the driver. The server never signs in a second time by itself. A request that stops during its commit, as when the client disconnects, gets no cookie, and the store never gets its commit again |
-| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key and the recovery key. The store keeps a check value, so a server with another secret refuses to start |
+| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the recovery key, and the key of the pairing codes. The store keeps a check value, so a server with another secret refuses to start |
 | Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier |
 | Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
 | Entropy | One root generator from the operating system. A copy of the process that a fork made refuses each draw |

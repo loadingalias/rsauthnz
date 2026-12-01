@@ -8,8 +8,8 @@ use core::time::Duration;
 use rsauthnz::account::{FRESH_MAX, Fresh};
 use rsauthnz::agent::{
     ATTEMPTS_MAX, Agents, Binding, Bootstrap, Checked, DeviceCode, ENROLLMENT_LIFETIME, Enrollment, Error, Failure,
-    Finish, Identity, KEY_BYTES, Loopback, Platform, RedirectCode, Request, Rotation, Started, Status, UserCode,
-    Workload,
+    Finish, Identity, KEY_BYTES, Loopback, Platform, RedirectCode, Remote, Request, Rotation, Started, Status,
+    UserCode, Workload,
 };
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
@@ -56,7 +56,10 @@ impl World {
         Self {
             site,
             passkey,
-            agents: Agents::new(authority, Limits::default()),
+            // The agents of these cases show their user codes.
+            agents: Agents::new(authority, Limits::default())
+                .with_remote(Remote::ShownCode)
+                .with_pairing([9; 32]),
         }
     }
 
@@ -887,3 +890,6 @@ fn a_new_owner_comes_only_from_a_new_enrollment_and_the_audit_keeps_the_earlier_
     assert_eq!(world.actor("finish-23"), Principal::Human(super::alice()));
     assert_eq!(world.actor("finish-45"), Principal::Human(identity.owner));
 }
+
+#[path = "pairing.rs"]
+mod pairing;

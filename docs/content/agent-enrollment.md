@@ -10,13 +10,35 @@ agent access](grants.md)), and the agent then gets a credential of its grant wit
 ([Get an agent credential](grants.md#get-an-agent-credential)).
 
 For a site, start with [Give an agent access](quickstart.md#give-an-agent-access): one `Auth` and its route set run
-the enrollment of a local agent on the loopback route, and the approval of its owner. This page gives the explicit
-path, on the same mechanisms.
+the loopback route, the pairing route, and the approval of the owner. This page gives the explicit path, on the same
+mechanisms.
+
+## Choose a route
+
+A user code that an agent shows is a cross-device flow ([RFC 10027](https://www.rfc-editor.org/info/rfc10027)). An
+attacker can start a request and send its code to a person, who then approves the key of the attacker. The name of the
+agent and the fingerprint of its key do not let the person see this. So each agent uses the strongest route that it
+can use:
+
+| Route | Use it for | What binds the agent to its owner |
+| --- | --- | --- |
+| Loopback | An agent on the computer of its owner, such as a desktop agent | The browser of the owner brings a one-use redirect code to the loopback address of the agent ([Enroll a local agent](#enroll-a-local-agent-with-a-loopback-address)) |
+| Workload | A hosted agent with a workload identity, such as a job in a cluster | The approval page shows the verified workload first ([Bootstrap a hosted agent](#bootstrap-a-hosted-agent-from-its-workload)) |
+| Pairing | Each other remote agent. This is the default | The owner makes a pairing code and copies it into the agent ([Pair a remote agent](#pair-a-remote-agent)) |
+| Agent-shown code | Only an agent that cannot take input, after the application turns it on | The owner gives the code that the agent shows, and declines a request that they did not start ([Enroll with the user code](#enroll-with-the-user-code)) |
+
+An attacker cannot start a pairing: to get a code, the attacker must ask the owner for a secret that the page tells the
+owner to keep. `Agents::new(authority, limits)` takes `Remote::Pairing`: a request with no loopback address and no
+workload refuses with `Error::ShownCode`. `agents.with_remote(Remote::ShownCode)` turns on the agent-shown code.
+
+On each route, the new identity has no access until its owner grants it. The commit that binds an identity also writes
+its entry under its owner, so the active-access page lists the new agent with no access
+([The active-access page](grants.md#the-active-access-page)). `request.route()` and `listed.route` name the `Route`.
 
 ## The model
 
-The enrollment has the shape of OAuth device authorization ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)). It
-has three commits:
+On the loopback, workload, and agent-shown code routes, the enrollment has the shape of OAuth device authorization
+([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)). It has three commits:
 
 1. **Request.** The agent sends its public key and a name. The commit writes an enrollment request. The agent gets its
    agent identifier, a user code such as `WDJB-MJHT`, and a secret device code.
@@ -38,8 +60,12 @@ After the enrollment, the agent rotates its key with signatures by its current k
 owner revokes it. No operation changes the owner of an identity: the owner revokes it, and a new enrollment gives a
 new agent identifier.
 
-An agent identity is not an authority anchor. A restore ends each pending request, and a restore from a snapshot
-before an enrollment loses the identity. The agent then enrolls again. The restore journal keeps each rotation and each
+A pairing has two commits. The owner makes an offer with a fresh user verification, and the offer gives a pairing
+code. The agent sends its key, its name, and the code, and one commit consumes the offer and writes the agent identity,
+with the account of the offer as its owner.
+
+An agent identity is not an authority anchor. A restore ends each pending request and offer, and a restore from a
+snapshot before an enrollment loses the identity. The agent then enrolls again. The restore journal keeps each rotation and each
 revocation, so no restore gives a revoked identity or an earlier key again.
 
 ## Before you start
@@ -49,10 +75,16 @@ revocation, so no restore gives a revoked identity or an earlier key again.
 - A commit driver on a storage binding ([Storage contract](storage.md)).
 - An `Agents` value: `Agents::new(authority, limits)`. The authority separates the records of two sites in one store,
   and its namespace is the namespace of each agent identifier.
+- For pairing, a pairing key: `agents.with_pairing(key)`, 32 bytes that the server derives from a secret of the site,
+  apart from each other key. `Auth` derives it from its site secret with HKDF-SHA256. A new key ends each open offer.
 - An agent key in custody: a composite ML-DSA-65 + Ed25519 key of 1,984 bytes, from
   `custody.enroll(id, Algorithm::MlDsa65Ed25519, random)` ([Hold keys in custody](custody.md)).
 
 ## Enroll with the user code
+
+The steps of this section serve each request route. A request with no loopback address and no workload is the
+agent-shown code: it needs `Remote::ShownCode`. Its approval page gives the time and the route of the request, asks
+whether the person started the request on another device, and gives decline the same weight as approve.
 
 1. The agent stores its key in custody, then sends the enrollment body to the request route:
 
@@ -85,6 +117,10 @@ revocation, so no restore gives a revoked identity or an earlier key again.
 5. To approve, get a fresh user verification with `Fresh::check(&access, max_age, now)`, and call
    `agents.approve(store, &fresh, &code, now, random)`. Commit its proposal and plan as in step 4. `checked.release(&outcome)`
    gives `Some(loopback)` when the approval committed, and `None` for a wrong code or another outcome.
+
+   To decline, call `agents.decline(store, &access, &code, now, random)`, and commit as in step 4.
+   `checked.release(&outcome)` gives `Some(())` when the decline committed. The request then ends, so a later
+   approval and the finish refuse with `Error::Request`. A decline needs no fresh user verification.
 6. The agent sends its finish body to the finish route every `interval` seconds:
 
    ```json
@@ -196,6 +232,33 @@ a proof by its registered key.
 `Workload::credential` refuses a credential that a rotation, a recovery, or a revocation in the snapshot ended. The
 workload is the authority of the credential and its workload identifier.
 
+## Pair a remote agent
+
+1. On a page of the owner, get a fresh user verification with `Fresh::check(&access, max_age, now)`, and call
+   `agents.offer(&fresh, now, random)`. Commit the proposal and its plan. The artifact of the accepted commit is the
+   text of the pairing code, such as `pair_3f9a08c17d2e55b0c4a91e63f0872b5d`: `pair_` and the 32 hexadecimal digits
+   of 128 random bits. Show it once, and tell the owner to give it only to their own agent. The offer ends after
+   `PAIRING_LIFETIME` (10 minutes).
+2. The owner copies the code into the agent. The agent stores its key in custody, then sends its pairing body:
+
+   ```json
+   {"code":"pair_3f9a08c17d2e55b0c4a91e63f0872b5d","key":"<base64url of the 1,984-byte public key>","name":"build-agent"}
+   ```
+
+3. The route reads it with `machine_json` and `agent::Pairing::parse(body)`, and calls
+   `agents.pair(store, &pairing, now)`. It gives `(proposal, plan, identity)`. Commit the proposal and its plan: one
+   commit consumes the offer, and writes the identity and its entry under the owner. Then answer with
+   `rsauthnz_http::json(identity.json())`: `{"agent":"acme:…","owner":"acme:alice","generation":1}`.
+
+The store keeps only the keyed BLAKE3 digest of the code, as the key of the offer. So a dump of the store gives no code,
+and a writer of the store with no pairing key cannot make an offer whose code it knows. `PairingCode::parse` takes the
+code in either case, with spaces and line breaks around it. Send the code only in a request body, never in an address:
+an address goes into logs and the history of a browser. `Debug` shows no code.
+
+The operation identity and the agent identifier of a pairing are keyed digests of the code and of the agent key. So the
+server looks up a lost reply of the commit itself, and the agent reads its identity with the same body after a lost
+answer ([Lost responses and restore](#lost-responses-and-restore)).
+
 ## Rotate the key of an agent
 
 A rotation replaces the key of an agent identity. The owner, the name, the workload, the time of creation, and the
@@ -231,8 +294,8 @@ The owner revokes an agent from a signed-in session. A revocation only removes a
 verification.
 
 1. Check the session of the owner, and call `agents.revoke(store, &access, &agent, now, random)` with its `Access`.
-2. Commit the proposal and its plan. The commit ends the identity and its grant at the versions that the proposal
-   read.
+2. Commit the proposal and its plan. The commit ends the identity, its grant, and its entry under the owner at the
+   versions that the proposal read.
 
 After the commit, `agents.identity`, a rotation, and a second revocation refuse with `Error::NotEnrolled`. The
 proposal reads the session, so a revocation from a session that ended refuses at the commit. A revocation by another
@@ -259,13 +322,19 @@ The JSON readers ignore each member that they do not name. A member such as `"ow
 - **A lost response of a request.** The agent makes a new request. The earlier request ends unused.
 - **A lost response of a check or an approval.** The server looks up the operation, and `checked.release` takes the
   receipt of the lookup. For a loopback request whose redirect code is lost, the agent makes a new request.
+- **A lost response of an offer.** Make a new offer. The receipt of a lookup has no code, and the earlier offer ends
+  unused.
+- **A lost response of a pairing.** The server looks up the operation itself. When the answer to the agent is lost,
+  the agent sends the same body to the lookup: `agents.paired(store, &pairing)` gives the identity, and
+  `Error::NotEnrolled` shows that the pairing did not commit. A second submit of the code refuses with `Error::Offer`.
 - **A lost response of a finish.** The agent reads its identity: `agents.identity(store, &agent)` with the agent
   identifier of step 2. `Error::NotEnrolled` shows that the finish did not commit.
 - **A lost response of a rotation.** The agent sends the same body again. `Error::Rotated` shows that the rotation
   committed: the new key is current, and the generation is one more.
 - **A lost response of a revocation.** The server looks up the operation. A new revocation refuses with
   `Error::NotEnrolled` when the earlier one committed.
-- **A restore.** A restore ends each pending request: a finish refuses with `Error::Request`. A restore from a snapshot
+- **A restore.** A restore ends each pending request and offer: a finish refuses with `Error::Request`, and a pairing
+  with `Error::Offer`. A restore from a snapshot
   before a finish loses the identity: `agents.identity` refuses with `Error::NotEnrolled`, and the agent enrolls
   again. A restore from a snapshot before a rotation or a revocation gives no identity: the journal ends the version
   of the snapshot, so neither the earlier key nor the revoked identity serves again. The agent enrolls again.
@@ -274,9 +343,16 @@ The JSON readers ignore each member that they do not name. A member such as `"ow
 
 | Operation | Side | Result |
 | --- | --- | --- |
-| `Agents::new(authority, limits)` | Server | The enrollment of agents under one authority |
+| `Agents::new(authority, limits)` | Server | The enrollment of agents under one authority, with `Remote::Pairing` |
+| `agents.with_remote(remote)`, `agents.with_pairing(key)` | Server | The agents with `Remote::ShownCode`, and with the key of the pairing codes |
+| `agents.offer(&fresh, now, random)` | Server | `(Proposal, Plan)` of a pairing offer. The receipt gives the text of the `PairingCode` |
+| `Pairing::parse(json)`, `PairingCode::parse(text)` | Server | The pairing body of an agent, and a pairing code. `Debug` shows no code |
+| `agents.pair(store, &pairing, now)` | Server | `(Proposal, Plan, Identity)` of the pairing |
+| `agents.paired(store, &pairing)` | Server | The `Identity` of a pairing, after a lost answer. It commits nothing |
+| `agents.decline(store, &access, &code, now, random)` | Server | `(Proposal, Plan, Checked<()>)` that ends the request |
+| `request.route()` | Server | The `Route` of the request, for the approval page |
 | `agents.enroll(&key, name, loopback, workload, now, random)` | Server | `(Proposal, Plan, Started)`. `started.code` and `started.agent` at once. The receipt gives the 32 bytes of the `DeviceCode` |
-| `agents.request(store, &access, &code, now, random)` | Server | `(Proposal, Plan, Checked<Request>)`. The `Request` has `name`, `fingerprint`, `loopback`, `workload`, `created`, `ends`, and `approved` |
+| `agents.request(store, &access, &code, now, random)` | Server | `(Proposal, Plan, Checked<Request>)`. The `Request` has `agent`, `name`, `fingerprint`, `loopback`, `workload`, `created`, `ends`, and `approved` |
 | `agents.approve(store, &fresh, &code, now, random)` | Server | `(Proposal, Plan, Checked<Option<Loopback>>)`. For a loopback request, the receipt gives the 32 bytes of the `RedirectCode` |
 | `checked.release(&outcome)` | Server | The answer of a right code from the accepted commit of its check, also after a lookup. `None` for a wrong code and each other outcome |
 | `agents.finish(store, &code, &device, redirect, now, operation)` | Server | `Status::Waiting`, or `Status::Approved(proposal, plan)` |
@@ -295,7 +371,9 @@ The JSON readers ignore each member that they do not name. A member such as `"ow
 | `Loopback::parse(text)`, `loopback.redirect(&code)` | Both | The loopback address, and the address of the redirect |
 | `rsauthnz_http::machine_json(&request, bytes_max)`, `rsauthnz_http::waiting()` | Server | The check of a request of an agent, and the answer to a finish that waits |
 
-A request, a check, an approval, and a finish each read the request with one keyed lookup. A rotation and a
+A request, a check, an approval, a decline, and a finish each read the request with one keyed lookup. An offer computes
+one keyed hash and commits. A pairing computes three keyed hashes, reads the offer and the account revision of the
+owner, and commits. A lookup of a pairing reads the identity. A rotation and a
 revocation each read the identity with one keyed lookup and commit. A rotation also checks two composite signatures. A check and an approval
 also commit. A finish of an approved
 request also reads the account revision of the approval, so a recovery of the account between the approval and the
@@ -310,8 +388,12 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 | `Error::Malformed` | A body is not of its form, or is longer than `BODY_BYTES_MAX` (32,768 bytes). A body with a token and a credential, or with a credential and no proof, is not of its form | Refuse |
 | `Error::Name` | The name is empty, longer than 64 bytes, or holds a control character | Give another name |
 | `Error::Loopback` | The text is not a loopback address | Give a loopback address |
-| `Error::Request` | No open request has the codes: it ended, a finish consumed it, a restore ended it, or a recovery of the account of the approval ended the approval | Make a new request |
-| `Error::Expired` | The end of the request passed | Make a new request |
+| `Error::Request` | No open request has the codes: it ended, a finish consumed it, a human declined it, a restore ended it, or a recovery of the account of the approval ended the approval | Make a new request |
+| `Error::Expired` | The end of the request or of the offer passed | Make a new request, or a new offer |
+| `Error::ShownCode` | A request with no loopback address and no workload, and the application did not turn on the agent-shown code | Pair the agent, or give a loopback address |
+| `Error::Offer` | No open offer has the pairing code: the code is wrong, an agent used it, a restore ended it, or a recovery of the account of the owner ended it | The owner makes a new offer |
+| `Error::PairingKey` | The `Agents` value has no pairing key | Call `agents.with_pairing(key)` |
+| `Error::Dit` | This build on this CPU cannot encode or decode a pairing code with data-independent timing | Refuse |
 | `Error::Locked` | The request had `ATTEMPTS_MAX` (5) wrong checks of its user code | Make a new request |
 | `Error::Approved` | An account approved the request already | Show the approval |
 | `Error::Redirect` | A loopback request has no redirect code or another one, or a request with no loopback address has one | Refuse |
@@ -344,21 +426,30 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
   and writes nothing.
 - A user code proves nothing. Anyone can send a human the code of a request of their own agent. So the page shows the
   name and the fingerprint, and asks the human to approve only an agent on their own screen. The loopback flow binds no
-  key of a remote agent.
+  key of a remote agent, and the agent-shown code is off until the application turns it on.
 - The redirect code is in the address of the loopback redirect, as an OAuth authorization code is in RFC 8252. It is
   one-use, it goes only to the loopback interface, and it admits nothing without the device code.
 - A workload token is a bearer secret until it ends. Do not log the enrollment body. With `Binding::Bearer`, a stolen
   token labels each key, so the approval page can show a true workload with the key of another party. The human still
   compares the fingerprint.
 - The host fetches each key set from the address that it configures for the issuer, never from an address in a token.
+- A pairing code has 128 random bits, so a guess of a code has no useful chance. Each guess is one keyed hash and one
+  keyed read, and writes nothing. Limit the rate of pairings of one client with the admission of the host.
+- A pairing code is a bearer secret until its offer ends or an agent uses it. Do not log the pairing body.
 
 ## Support
 
 The enrollment runs in the tests on this Mac (macOS aarch64), on the memory binding, with the test authenticator of the
 passkey tests. They cover the journey with the JSON bodies and answers, the substituted owner, a session that ended, two
 approvals, the attempt bound, an ended request, the loopback flow, the loopback address rule, a recovery of the owner
-between the approval and the finish, and a restore. No browser
-or example host runs the approval page yet.
+between the approval and the finish, and a restore. The web example serves the approval page, the pairing, and the list
+of agents, but no browser test runs them.
+
+The pairing runs in the same tests. They cover a code that pairs once, a code past its end, a code with uppercase
+letters and a line break, two pairings with one code at one time, a lost reply and the lookup, an offer past its fresh
+user verification, a restore, a recovery of the owner, and a scan of each record, `Debug` output, and error for the
+code. The agent-shown code runs off and on, and a decline ends a request. The HTTP journey of `rsauthnz-http` pairs an
+agent through the routes, and shows that the agent has no access until a grant.
 
 The hosted bootstrap runs in the same tests with an ES256 trust domain that the tests sign for, in the form of a SPIFFE
 bundle and of JWT-SVIDs. They cover a token of the configured trust domain, a claim that names an owner, another

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect an agent</title>
+<main>
+  <h1>Connect an agent</h1>
+  <form id="review">
+    <label>Code from your agent <input id="code" required maxlength="16" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX"></label>
+    <button>Review request</button>
+  </form>
+  <p id="message" role="status"></p>
+  <button id="verify" hidden>Sign in with a passkey</button>
+  <section id="details" hidden>
+    <p id="workload" hidden>Verified workload: <strong id="subject"></strong> from <strong id="issuer"></strong></p>
+    <h2>The agent calls itself <q id="name"></q></h2>
+    <p>Requested <span id="created"></span>. <span id="route"></span></p>
+    <p>Account <strong id="owner"></strong></p>
+    <p>Check that this key fingerprint matches your agent.</p>
+    <code id="fingerprint" style="overflow-wrap:anywhere"></code>
+    <p id="question" hidden><strong>Did you start this request yourself, on another device?</strong> If someone sent you
+      this code, decline: approving gives that person an agent in your account.</p>
+    <p><button id="approve">Approve this agent</button> <button id="decline">Decline</button></p>
+  </section>
+  <p><a href="/">Account</a></p>
+</main>
+<script type="module" src="/agent.js"></script>

@@ -410,7 +410,7 @@ impl Bridge {
     }
 
     /// The exchange of the code `value` at `key`, of the record `record`, that its first exchange used: a proposal that
-    /// ends the client agent and the grant of the code. It reads the code at its version, so it commits only while the
+    /// ends the client agent, its entry, and the grant of the code. It reads the code at its version, so it commits only while the
     /// code is open.
     async fn reused<S: Store>(
         &self,
@@ -428,13 +428,20 @@ impl Bridge {
             .map_err(Failure::Store)?;
         (identity.is_some() || record_of_grant.is_some()).ok_or(Error::Code)?;
         let authority = &self.grants.authority;
+        let entry_key = grant::entry_key(authority, &code.owner, &code.agent);
+        let entry = store.read(&entry_key).await.map_err(Failure::Store)?;
         let request = Value::Array(vec![authority.to_cbor(), Value::Bytes(key.as_bytes())]);
         let operation = operation(REUSE_FORM, authority, value);
         let mut proposal = self.proposal(operation, REUSE, &request, code, now)?;
         proposal
             .read(Dependency::Version(key, record.version.clone()))
             .map_err(Error::Transition)?;
-        for (key, record) in [(identity_key, identity), (grant_key, record_of_grant)] {
+        let records = [
+            (identity_key, identity),
+            (grant_key, record_of_grant),
+            (entry_key, entry),
+        ];
+        for (key, record) in records {
             if let Some(record) = record {
                 proposal
                     .read(Dependency::Version(key.clone(), record.version))

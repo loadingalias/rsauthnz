@@ -12,11 +12,13 @@
 //! until the owner approves a new revision. A key rotation of the agent keeps its grant. A revocation of the grant
 //! ([`Grants::revoke`]) or of the agent ([`crate::agent::Agents::revoke`]) ends it.
 //!
-//! The active-access page of an owner shows the sessions of [`crate::session::Sessions::list`] and the grants of
-//! [`Grants::list`] together. Only a human gives a grant: [`Grants::issue`] takes the [`Fresh`] user verification of a
-//! passkey session, and no agent has one.
+//! The active-access page of an owner shows the sessions of [`crate::session::Sessions::list`] and the agents of
+//! [`Grants::list`] together. Each commit that binds an agent identity also writes its entry under its owner, next to
+//! its grant, so the page lists each agent: a new agent with no access, and each agent with its grant. Only a human
+//! gives a grant: [`Grants::issue`] takes the [`Fresh`] user verification of a passkey session, and no agent has one.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -44,7 +46,7 @@ pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 mod credential;
 mod usage;
 
-/// The most records of one page of [`Grants::list`]: grants and their last uses.
+/// The most records of one page of [`Grants::list`]: for each agent, its entry, its grant, and the last use of the grant.
 pub const PAGE_MAX: usize = 64;
 
 /// The bytes of the key of a grant: its kind, the locator of its owner, and 16 bytes of the digest of its agent.
@@ -58,6 +60,9 @@ const FORM: &str = "rsauthnz.grant.1";
 
 /// The domain of the locator of an owner, which starts the key of each grant of the owner.
 const OWNER: &str = "rsauthnz.grant.owner.1";
+
+/// The first item of the record form of the entry of an agent under its owner.
+const ENTRY_FORM: &str = "rsauthnz.grant.agent.1";
 
 /// The actions of the audit records.
 const ISSUE: &str = "grant.issue";
@@ -216,11 +221,28 @@ impl Grant {
     }
 }
 
-/// One page of the grants of an owner ([`Grants::list`]).
+/// An agent of an owner on the active-access page ([`Grants::list`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    /// The agent.
+    pub agent: Id<Agent>,
+    /// The name that the agent gave at its enrollment, or the name of the OAuth client. Show it as text, never as
+    /// markup.
+    pub name: String,
+    /// The route of the enrollment.
+    pub route: agent::Route,
+    /// The time of the enrollment, as the time since the Unix epoch.
+    pub created: Duration,
+    /// The grant of the agent that did not end, with the last use of its revision, or `None`: the agent has no access.
+    /// Mark an agent with no grant, such as a new agent, so its owner sees it.
+    pub grant: Option<Grant>,
+}
+
+/// One page of the agents of an owner ([`Grants::list`]).
 #[derive(Clone, Debug)]
 pub struct Page {
-    /// The grants that did not end.
-    pub grants: Vec<Grant>,
+    /// The agents, in the order of their keys.
+    pub agents: Vec<Listed>,
     /// The key after which the next page starts, or `None` when no records remain.
     pub next: Option<Key>,
 }
@@ -343,18 +365,19 @@ impl Grants {
         Ok((proposal, Plan::default()))
     }
 
-    /// Lists the grants of the owner, the signed-in human of `access`, that did not end at `now`, each with the last use
-    /// of its revision ([`Grant::last_use`]). The page starts after `after`, or at the first key. Show it on the
-    /// active-access page with the sessions of [`crate::session::Sessions::list`].
+    /// Lists the agents of the owner, the signed-in human of `access`: each agent with its entry, and with its grant
+    /// that did not end at `now` and the last use of its revision ([`Grant::last_use`]). The page starts after `after`,
+    /// or at the first key. Show it on the active-access page with the sessions of
+    /// [`crate::session::Sessions::list`].
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PAGE_MAX`] records: each
-    /// grant, and the record of its last use next to it. A full page that ends at a grant leaves that grant to the
-    /// next page, with its last use.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PAGE_MAX`] records: for each
+    /// agent, its grant, the last use of the grant, and its entry, next to each other. A full page that ends within the
+    /// records of an agent leaves that agent to the next page.
     ///
     /// # Errors
     ///
-    /// [`Error::Record`] if a record has no valid form, [`Error::Time`] if `now` has no bound, and [`Failure::Store`]
-    /// if the read fails.
+    /// [`Error::Record`] if a record has no valid form, or a grant has no entry. [`Error::Time`] if `now` has no bound,
+    /// and [`Failure::Store`] if the read fails.
     pub async fn list<S: Store>(
         &self,
         store: &mut S,
@@ -367,32 +390,44 @@ impl Grants {
         let prefix = store::prefix(Kind::Grant, &locator(&self.authority, owner));
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
         let full = records.len() == PAGE_MAX;
-        let grant_key = |key: &Key| key.as_bytes().len() == GRANT_KEY_BYTES;
-        // The last use of the last grant of a full page can be the first record of the next page.
-        let records = match records.split_last() {
-            Some(((key, _), rest)) if full && grant_key(key) => rest,
-            _ => &records[..],
-        };
-        let next = full.then(|| records.last().map(|(key, _)| key.clone())).flatten();
-        let mut grants = Vec::with_capacity(records.len());
-        let mut records = records.iter().peekable();
-        while let Some((key, record)) = records.next() {
-            // A last use whose grant ended stays until its own end.
-            if !grant_key(key) {
-                continue;
-            }
-            let mut grant = Grant::parse(record, self.limits)
-                .filter(|grant| grant.owner == *owner)
-                .ok_or(Error::Record)?;
-            if let Some((_, used)) = records.next_if(|(next, _)| *next == usage::use_key(key)) {
-                let (revision, window) = usage::parse_use(used, self.limits).ok_or(Error::Record)?;
-                grant.last_use = (revision == grant.revision).then_some(window);
-            }
-            if latest < grant.deadline {
-                grants.push(grant);
-            }
+        let mut records = &records[..];
+        if full && let Some((last, _)) = records.last() {
+            // An agent has at most 3 records, so a full page holds another agent.
+            let kept = records.iter().rposition(|(key, _)| agent_of(key) != agent_of(last));
+            records = &records[..kept.map_or(records.len(), |at| at + 1)];
         }
-        Ok(Page { grants, next })
+        let next = full.then(|| records.last().map(|(key, _)| key.clone())).flatten();
+        let mut agents = Vec::new();
+        for group in records.chunk_by(|(a, _), (b, _)| agent_of(a) == agent_of(b)) {
+            let (mut grant, mut used, mut entry) = (None, None, None);
+            for (key, record) in group {
+                match key.as_bytes().get(GRANT_KEY_BYTES..) {
+                    Some([]) => grant = Some(Grant::parse(record, self.limits).ok_or(Error::Record)?),
+                    Some(USE) => used = Some(usage::parse_use(record, self.limits).ok_or(Error::Record)?),
+                    Some(ENTRY) => entry = Some(entry_parse(record, self.limits).ok_or(Error::Record)?),
+                    _ => return Err(Error::Record.into()),
+                }
+            }
+            let Some((agent, name, route, created)) = entry else {
+                // A last use whose agent ended stays until its own end.
+                grant.is_none().ok_or(Error::Record)?;
+                continue;
+            };
+            if let Some(grant) = &mut grant {
+                (grant.agent == agent && grant.owner == *owner).ok_or(Error::Record)?;
+                if let Some((revision, window)) = used {
+                    grant.last_use = (revision == grant.revision).then_some(window);
+                }
+            }
+            agents.push(Listed {
+                agent,
+                name,
+                route,
+                created,
+                grant: grant.filter(|grant| latest < grant.deadline),
+            });
+        }
+        Ok(Page { agents, next })
     }
 
     /// The deadline of `draft` in whole seconds, after the checks of its bounds.
@@ -543,6 +578,75 @@ pub(crate) fn key(authority: &Id<Authority>, owner: &Id<Human>, agent: &Id<Agent
     bytes[..16].copy_from_slice(&locator(authority, owner));
     bytes[16..].copy_from_slice(&digest[..16]);
     Kind::Grant.key(&bytes).expect("a key of 33 bytes is valid")
+}
+
+/// The suffix of the key of the last use of a grant, after the key of the grant.
+const USE: &[u8] = &[0];
+
+/// The part of `key` that names its agent: the key of the grant of the agent, which starts the key of each record of the
+/// agent under its owner.
+fn agent_of(key: &Key) -> Option<&[u8]> {
+    key.as_bytes().get(..GRANT_KEY_BYTES)
+}
+
+/// The suffix of the key of the entry of an agent, after the key of its grant.
+const ENTRY: &[u8] = &[1];
+
+/// The key of the entry of `agent` under its owner `owner`: the key of its grant and the byte 1, so the entry comes
+/// after the grant and its last use.
+pub(crate) fn entry_key(authority: &Id<Authority>, owner: &Id<Human>, agent: &Id<Agent>) -> Key {
+    Key::new(&[key(authority, owner, agent).as_bytes(), ENTRY].concat()).expect("a key of 34 bytes is valid")
+}
+
+/// Adds to `proposal` the entry of the new agent `identity` under its owner, which enrolled on `route`, read as absent.
+/// Its form is `["rsauthnz.grant.agent.1", agent, name, created, route]`, with `created` in whole seconds and the number
+/// of the route. A revocation of the agent ends it.
+pub(crate) fn enter(
+    proposal: &mut Proposal,
+    authority: &Id<Authority>,
+    identity: &agent::Identity,
+    route: agent::Route,
+) -> Result<(), transition::Error> {
+    let key = entry_key(authority, &identity.owner, &identity.agent);
+    proposal.read(Dependency::Absent(key.clone()))?;
+    let data = encode(&[
+        Value::Text(ENTRY_FORM),
+        identity.agent.to_cbor(),
+        Value::Text(&identity.name),
+        Value::Unsigned(identity.created.as_secs()),
+        Value::Unsigned(route.number()),
+    ]);
+    proposal.change(Change::Write {
+        key,
+        version: identity.version.clone(),
+        end: None,
+        data: data.into_boxed_slice(),
+    })
+}
+
+/// The agent, the name, the route, and the time of the entry record `record`, or `None` for another form within
+/// `limits`.
+fn entry_parse(record: &Record, limits: Limits) -> Option<(Id<Agent>, String, agent::Route, Duration)> {
+    let value = cbor::decode(&record.data, limits).ok()?;
+    let Value::Array(items) = &value else {
+        return None;
+    };
+    let [
+        Value::Text(ENTRY_FORM),
+        agent,
+        Value::Text(name),
+        Value::Unsigned(created),
+        Value::Unsigned(route),
+    ] = items.as_slice()
+    else {
+        return None;
+    };
+    Some((
+        Id::from_cbor(agent).ok()?,
+        (*name).into(),
+        agent::Route::from_number(*route)?,
+        Duration::from_secs(*created),
+    ))
 }
 
 /// The locator of `owner` under `authority`: 16 bytes of the SHA-256 digest of `["rsauthnz.grant.owner.1", authority,

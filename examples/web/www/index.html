@@ -5,7 +5,7 @@
 <h1>rsauthnz web example</h1>
 <p>The store is in memory: a restart of the server loses each account.</p>
 <p id="status" role="status"></p>
-<p><a href="/cli">Connect a CLI</a></p>
+<p><a href="/cli">Connect a CLI</a> · <a href="/agent">Connect an agent with its code</a></p>
 
 <section id="signed-out">
   <h2>Sign in</h2>
@@ -31,6 +31,11 @@
   <form id="invite"><input name="name" required placeholder="name"> <button>Invite</button></form>
   <h3>Recovery code</h3>
   <button id="code">Make a new code</button>
+  <h3>Agents</h3>
+  <ul id="agents"></ul>
+  <button id="pair">Pair an agent</button>
+  <p id="pairing" hidden>Give this code only to your own agent. It works once, for 10 minutes:
+    <code id="pairing-code" style="overflow-wrap:anywhere"></code></p>
   <p><button id="sign-out">Sign out</button></p>
 </section>
 

@@ -1,11 +1,19 @@
 // The page of the web example: each action calls the server through the browser adapter of rsauthnz-http.
 import {
   signIn, signUp, signOut, renew, revoke, account as read, addPasskey, renamePasskey, removePasskey, renameAccount,
-  invite, activate, recoveryCode, recover, signalAccepted, signalRenamed, Problem,
+  invite, activate, recoveryCode, recover, agents, pairingCode, revokeAgent, signalAccepted, signalRenamed, Problem,
 } from "/rsauthnz.js";
 
 const $ = (id) => document.getElementById(id);
 const show = (text) => { $("status").textContent = text; };
+
+const routes = {
+  loopback: "on its computer",
+  workload: "from a verified workload",
+  pairing: "with a pairing code",
+  code: "with a code that it showed",
+  client: "as an OAuth client",
+};
 
 const told = {
   verify: "Sign in again to confirm this change, then try again.",
@@ -71,6 +79,19 @@ async function load() {
     item.append(end);
     return item;
   }));
+  // An agent with no grant has no access, such as a new agent. Mark it, so the person sees an agent that they did not add.
+  $("agents").replaceChildren(...(await agents()).map((agent) => {
+    const item = document.createElement("li");
+    const added = new Date(agent.created * 1000).toLocaleString();
+    item.textContent = `${agent.name}, added ${added} ${routes[agent.route] ?? ""}: `;
+    const access = document.createElement("strong");
+    access.textContent = agent.grant ? `access until ${new Date(agent.grant.deadline * 1000).toLocaleString()}` : "No access";
+    const remove = document.createElement("button");
+    remove.textContent = "Remove";
+    remove.onclick = () => run(() => revokeAgent(agent.agent));
+    item.append(access, " ", remove);
+    return item;
+  }));
   await signalRenamed(account);
   await signalAccepted({ ...account, credentialIds: account.passkeys.map((passkey) => passkey.id) });
 }
@@ -101,6 +122,10 @@ form("invite", async ({ name }) => {
 form("rename", ({ name, displayName }) => renameAccount(name, displayName));
 $("add").onclick = () => run(() => addPasskey());
 $("code").onclick = () => run(async () => show(`Your recovery code, shown once: ${await recoveryCode()}`));
+$("pair").onclick = () => run(async () => {
+  $("pairing-code").textContent = await pairingCode();
+  $("pairing").hidden = false;
+});
 $("renew").onclick = () => run(async () => {
   await renew();
   show("Session renewed.");

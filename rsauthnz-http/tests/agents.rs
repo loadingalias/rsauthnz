@@ -286,6 +286,24 @@ impl Site {
         (browser, handle)
     }
 
+    /// The answer to the credential request of the agent `agent` with the key `key` and a nonce of the byte `nonce`.
+    fn credential(&self, key: &AgentKey, agent: &str, nonce: u8) -> (StatusCode, String) {
+        let audience = auth::audience();
+        let nonce = [nonce; 32];
+        let statement = grant::statement(&auth::authority(), &id(agent), &audience, None);
+        let draft = ProofDraft::new(&key.trusted(), &statement, &audience, &nonce, self.now()).expect("a proof draft");
+        let signature = key.sign(&draft.to_be_signed());
+        let proof = draft
+            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
+            .expect("a proof");
+        let body = format!(
+            r#"{{"agent":"{agent}","audience":"{audience}","nonce":"{}","proof":"{}"}}"#,
+            base64url(&nonce),
+            base64url(&proof)
+        );
+        self.machine("/agents/credential", "application/json", body.as_bytes())
+    }
+
     /// The scope of the request `request` of an agent for the read of `test:doc-1`.
     fn agent(&self, request: &Request<Vec<u8>>) -> Result<(), Problem> {
         let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
@@ -343,20 +361,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     let granted = site.post(&mut browser, "/grants", draft.as_bytes());
     assert!(granted.contains(r#""action":"test:doc.read""#), "{granted}");
 
-    let audience = auth::audience();
-    let nonce = [5; 32];
-    let statement = grant::statement(&auth::authority(), &id(agent), &audience, None);
-    let draft = ProofDraft::new(&key.trusted(), &statement, &audience, &nonce, site.now()).expect("a proof draft");
-    let signature = key.sign(&draft.to_be_signed());
-    let proof = draft
-        .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
-        .expect("a proof");
-    let body = format!(
-        r#"{{"agent":"{agent}","audience":"{audience}","nonce":"{}","proof":"{}"}}"#,
-        base64url(&nonce),
-        base64url(&proof)
-    );
-    let (status, released) = site.machine("/agents/credential", "application/json", body.as_bytes());
+    let (status, released) = site.credential(&key, agent, 5);
     assert_eq!(status, StatusCode::OK, "{released}");
     let credential = member(&released, "credential");
     let mut credential_bytes = vec![0; Url.decoded_len(credential.as_bytes()).expect("base64url")];
@@ -400,7 +405,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
         "{challenge}"
     );
 
-    let (status, list) = site.send(&mut browser, "GET", "/grants", b"");
+    let (status, list) = site.send(&mut browser, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);
     assert!(list.contains(agent) && list.contains(r#""lastUse":"#), "{list}");
     site.post(
@@ -412,6 +417,53 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
         site.agent(&signed(2)).is_err(),
         "the revoked grant refuses the next request"
     );
+    let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
+    assert!(
+        list.contains(agent) && list.contains(r#""grant":null"#),
+        "the agent stays with no access: {list}"
+    );
+}
+
+/// Contract: a remote agent pairs with a code that its owner makes on the page, once. The page lists the new agent with
+/// no access, and its credential request refuses until its owner grants it. An agent-shown code refuses, because the
+/// site did not turn it on.
+#[test]
+fn a_remote_agent_pairs_with_the_code_of_its_owner_and_has_no_access_until_a_grant() {
+    let site = Site::new("pairing");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let shown = format!(r#"{{"name":"build-agent","key":"{}"}}"#, base64url(&key.public));
+    let (status, _) = site.machine("/agents/enroll", "application/json", shown.as_bytes());
+    assert_eq!(status, StatusCode::FORBIDDEN, "an agent-shown code refuses");
+
+    let offered = site.post(&mut browser, "/agents/offer", b"{}");
+    let code = member(&offered, "code");
+    let body = format!(
+        r#"{{"code":"{code}","key":"{}","name":"build-agent"}}"#,
+        base64url(&key.public)
+    );
+    let (status, paired) = site.machine("/agents/pair", "application/json", body.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{paired}");
+    let agent = member(&paired, "agent");
+    let (status, _) = site.machine("/agents/pair", "application/json", body.as_bytes());
+    assert_eq!(status, StatusCode::CONFLICT, "a code pairs once");
+    let (status, looked) = site.machine("/agents/paired", "application/json", body.as_bytes());
+    assert_eq!((status, member(&looked, "agent")), (StatusCode::OK, agent));
+
+    let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
+    let new = format!(r#"{{"agent":"{agent}","name":"build-agent","route":"pairing""#);
+    assert!(list.contains(&new) && list.contains(r#""grant":null"#), "{list}");
+    assert_eq!(
+        site.credential(&key, agent, 1).0,
+        StatusCode::FORBIDDEN,
+        "no access before a grant"
+    );
+    let draft = format!(
+        r#"{{"agent":"{agent}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+        START + 3_600
+    );
+    site.post(&mut browser, "/grants", draft.as_bytes());
+    assert_eq!(site.credential(&key, agent, 2).0, StatusCode::OK);
 }
 
 /// Contract: an OAuth client that the owner approves on the consent page gets a token that the site checks. The

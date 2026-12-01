@@ -19,8 +19,8 @@
 //! - **Time.** `Auth` reads the clock of the host at each operation. The build reads it once and refuses a clock with
 //!   no bound ([`Error::Clock`]).
 //! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`SITE_SECRET`], and makes it at the first
-//!   build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the recovery codes, and a
-//!   check value from it, each with its own context. The application never holds the secret. The store keeps the
+//!   build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the recovery codes, the key
+//!   of the pairing codes of agents, and a check value from it, each with its own context. The application never holds the secret. The store keeps the
 //!   check value ([`Kind::Site`]), so a server with another secret refuses at build ([`Error::Secret`]), and each
 //!   server with the same secret finishes the challenges of the others.
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps one key with the ID [`ISSUER_KEY`], which the
@@ -198,6 +198,7 @@ pub struct Builder {
     authorization: Option<Authorization>,
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
+    remote: crate::agent::Remote,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -281,6 +282,19 @@ impl Builder {
         self
     }
 
+    /// What a remote agent with no workload identity can use to enroll. The default is
+    /// [`Remote::Pairing`](crate::agent::Remote::Pairing): the agent pairs with a code that its owner makes
+    /// ([`Auth::agent_offer`]). [`Remote::ShownCode`](crate::agent::Remote::ShownCode) also takes a user code that the
+    /// agent shows, for an agent that cannot take input: turn it on only for such agents, because an attacker can send
+    /// a code that the attacker started to a victim.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn remote_agents(mut self, remote: crate::agent::Remote) -> Self {
+        self.remote = remote;
+        self
+    }
+
     /// The drivers of the pool: the most commits at one time. The default is one, for a store with one writer.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -361,7 +375,7 @@ impl Builder {
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
         let secret = custody.secret(SITE_SECRET, &mut setup).map_err(Error::Custody)?;
-        let (rp, check) = cleared(|| {
+        let (rp, check, pairing) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
                 hkdf.expand_array::<32>(info)
@@ -375,7 +389,7 @@ impl Builder {
                 key(b"challenge"),
                 self.limits,
             );
-            rp.map(|rp| (rp.with_recovery(key(b"recovery")), key(b"check")))
+            rp.map(|rp| (rp.with_recovery(key(b"recovery")), key(b"check"), key(b"pairing")))
         })?;
         drop(secret);
         let sessions = Sessions::new(authority.clone(), site_id(), self.policy, self.limits)?;
@@ -399,7 +413,10 @@ impl Builder {
             policy(first, &authority, rules.version(), self.limits, now).await?;
         }
         let not_before = rp.sign_in_not_before(&mut store.clone()).await?;
-        let grants = crate::grant::Grants::new(authority.clone(), self.limits);
+        let mut grants = crate::grant::Grants::new(authority.clone(), self.limits);
+        grants.agents = crate::agent::Agents::new(authority.clone(), self.limits)
+            .with_remote(self.remote)
+            .with_pairing(pairing);
         let issuer = match self.issuer {
             Some(IssuerCustody(custody)) => {
                 let mut random = root.child(b"issuer\0\0", 0);
@@ -686,6 +703,7 @@ impl Auth<()> {
             authorization: None,
             issuer: None,
             bridge: None,
+            remote: crate::agent::Remote::Pairing,
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),
@@ -1138,9 +1156,9 @@ pub enum Error<E> {
     /// The `Auth` has no bearer bridge, or no resource of the bridge has the audience of the site
     /// ([`Builder::bridge`]).
     NoBridge,
-    /// An enrollment request with no loopback address, or with a workload: the route set enrolls only a local agent,
-    /// which opens the approval page in the browser of its owner.
-    Remote,
+    /// An enrollment request with a workload: the `Auth` has no trust of workload platforms. A hosted agent pairs with a
+    /// code of its owner ([`Auth::agent_offer`]).
+    Workload,
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
     SignedOut,
@@ -1190,7 +1208,7 @@ impl<E> Recover for Error<E> {
             | Self::NoPolicy
             | Self::NoIssuer
             | Self::NoBridge
-            | Self::Remote
+            | Self::Workload
             | Self::Credential(_)
             | Self::SignedOut
             | Self::Custody(_)
@@ -1223,7 +1241,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::NoPolicy => f.write_str("the auth has no authorization policy"),
             Self::NoIssuer => f.write_str("the auth has no issuer key"),
             Self::NoBridge => f.write_str("the auth has no bearer bridge for the audience of the site"),
-            Self::Remote => f.write_str("the route set enrolls only a local agent with a loopback address"),
+            Self::Workload => f.write_str("the auth has no trust of workload platforms"),
             Self::SignedOut => f.write_str("the session serves no request"),
             Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),

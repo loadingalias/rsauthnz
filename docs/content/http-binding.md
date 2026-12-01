@@ -50,14 +50,18 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, only after the commit |
 | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
-| `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, whose page is `/agent` (`routes::AGENT_PAGE`). An enrollment with no loopback address refuses |
+| `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, whose page is `/agent` (`routes::AGENT_PAGE`). An enrollment with no loopback address needs `Builder::remote_agents(Remote::ShownCode)`, and an enrollment with a workload refuses |
 | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, and `{}` after the commit of the agent identity |
+| `POST /agents/offer` | `{}` | `{"code":…}` after the commit: a pairing code that the person gives their agent. Needs a fresh user verification |
+| `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the agent identity |
+| `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the pairing, after a lost answer. It commits nothing |
 | `POST /agents/rotate` | JSON of an agent: the rotation that both keys sign | `{}` |
 | `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}` | `{"credential","expires","renew_at"}` after the commit |
-| `POST /agents/request` | `{"code":"…"}` | The agent of the user code, for the review: `{"agent","name","fingerprint","loopback","approved","created","account","accountId"}` |
-| `POST /agents/approve` | `{"code":"…","accountId":"…"}` | `{"redirect":…}` to the loopback listener of the agent. Needs a fresh user verification |
+| `POST /agents/request` | `{"code":"…"}` | The agent of the user code, for the review: `{"agent","workload","name","fingerprint","route","loopback","approved","created","ends","account","accountId"}`. `workload` is `{"issuer","subject"}` or null, and `route` is `loopback`, `workload`, or `code` |
+| `POST /agents/approve` | `{"code":"…","accountId":"…"}` | `{"redirect":…}` to the loopback listener of the agent, or `{}`. Needs a fresh user verification |
+| `POST /agents/decline` | `{"code":"…"}` | `{}`: the request ends |
 | `POST /agents/revoke` | `{"agent":"…"}` | `{}`: the agent and each of its grants end |
-| `GET /grants` | | `{"grants":[{"agent","permissions","deadline","issued","lastUse"}]}` |
+| `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse"}`, or null for an agent with no access. `route` is also `pairing` or `client` |
 | `POST /grants` | `{"agent":"…","deadline":…,"permissions":[{"resource","action","approval"}]}` | The grant after the commit, with the permissions that the policy permits. Needs a fresh user verification |
 | `POST /grants/revoke` | `{"agent":"…"}` | `{}`: the next request of the agent refuses |
 | `POST /oauth/authorization` | `{"query":"…"}` | The OAuth request of the consent page (`routes::CONSENT_PAGE`): `{"client","resource","requested"}`, or `{"redirect":…}` for a request that is not valid |

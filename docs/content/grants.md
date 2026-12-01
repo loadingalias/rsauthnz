@@ -157,17 +157,24 @@ in the same commit.
 
 ## The active-access page
 
-The active-access page of the owner shows the sessions and the grants together:
+The active-access page of the owner shows the sessions and the agents together:
 
 - The sessions: `sessions.list(store, &access, after, now)` ([Sign out, list, and revoke](sessions.md#sign-out-list-and-revoke)).
-- The grants: `grants.list(store, &access, after, now)`. It gives one `Page` of the grants of the owner that did not
-  end, each with its agent, audiences, permissions, deadline, revision, and `last_use`. `last_use` is the start of the
-  window of the last recorded use of the current revision, or `None`: a change shows no use until the next one. One
-  range read gives at most `PAGE_MAX` (64) records, each grant and its last use next to it, so a page has at most 64
-  grants. A full page that ends at a grant leaves that grant to the next page, with its last use. `page.next` is the key after which the next page starts, or `None`.
+- The agents: `grants.list(store, &access, after, now)`. It gives one `Page` of the agents of the owner, each a
+  `Listed` with its `agent`, `name`, `route`, `created`, and `grant`. `grant` is the grant that did not end, with its
+  audiences, permissions, deadline, revision, and `last_use`, or `None`: the agent has no access. `last_use` is the
+  start of the window of the last recorded use of the current revision, or `None`: a change shows no use until the
+  next one. One range read gives at most `PAGE_MAX` (64) records: for each agent, its grant, the last use of the grant,
+  and its entry, next to each other. A full page that ends within the records of an agent leaves that agent to the
+  next page. `page.next` is the key after which the next page starts, or `None`.
+
+Each commit that binds an agent identity also writes its entry under its owner, on each route of
+[Enroll an agent](agent-enrollment.md#choose-a-route) and for each client of the bearer bridge. A revocation of the
+agent ends the entry. So the page lists a new agent before any grant: mark each agent with no grant, so the owner sees
+an agent that they did not add, and revokes it.
 
 A recovery of the owner account ends the sessions of the account and keeps each grant. After a recovery, the owner
-reviews the grants on this page and revokes each one that they did not give.
+reviews the agents on this page and revokes each one that they did not add.
 
 ## Lost responses and restore
 
@@ -187,6 +194,7 @@ reviews the grants on this page and revokes each one that they did not give.
 | `Grants::new(authority, limits)` | The grants of the agents of one authority |
 | `grants.issue(store, &fresh, &agent, &draft, &policy, now, random, &mut driver)` | `(Proposal, Plan, Grant)`: an issue, or a change with a new revision |
 | `grants.revoke(store, &access, &agent, now, random)` | `(Proposal, Plan)` of the revocation by the owner |
+| `grants.list(store, &access, after, now)` | The `Page` of the agents of the owner, each with its grant or none |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
 | `scope.enforce(store, &action, &resource, &policy, now)` | Checks the scope again at one use, such as one chunk of a stream |
 | `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner |

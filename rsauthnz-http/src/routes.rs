@@ -32,14 +32,18 @@
 //! | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, after the commit |
 //! | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 //! | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
-//! | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, with the page [`AGENT_PAGE`] |
+//! | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, with the page [`AGENT_PAGE`]. With no loopback address, it needs [`Builder::remote_agents`](rsauthnz::auth::Builder::remote_agents) |
 //! | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, `{}` after the commit of the identity |
+//! | `POST /agents/offer` | `{}` | `{"code":…}` after the commit: a pairing code that the person gives the agent. Needs a fresh user verification |
+//! | `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the identity |
+//! | `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the identity of the pairing, after a lost reply. It commits nothing |
 //! | `POST /agents/rotate` | JSON of an agent: the rotation, signed by both keys | `{}` |
 //! | `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}` | `{"credential","expires","renew_at"}` after the commit |
-//! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","name","fingerprint","loopback","approved","created","account","accountId"}` |
-//! | `POST /agents/approve` | `{"code":…,"accountId":…}` | `{"redirect":…}` to the loopback listener of the agent. Needs a fresh user verification |
+//! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","workload","name","fingerprint","route","loopback","approved","created","ends","account","accountId"}` |
+//! | `POST /agents/approve` | `{"code":…,"accountId":…}` | `{"redirect":…}` to the loopback listener of the agent, or `{}`. Needs a fresh user verification |
+//! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
 //! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end |
-//! | `GET /grants` | | `{"grants":[{"agent","permissions","deadline","issued","lastUse"}]}` |
+//! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse"}`, or null for an agent with no access |
 //! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval"}]}` | The grant after the commit. Needs a fresh user verification |
 //! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends |
 //! | `POST /oauth/authorization` | `{"query":…}` | The OAuth request of the consent page: `{"client","resource","requested"}`, or `{"redirect":…}` |
@@ -168,12 +172,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/cli/challenge" => self.cli_challenge(&request).await,
             "/agents/enroll" => self.agent_enroll(&request).await,
             "/agents/finish" => self.agent_finish(&request).await,
+            "/agents/offer" => self.agent_offer(&request).await,
+            "/agents/pair" => self.agent_pair(&request).await,
+            "/agents/paired" => self.agent_paired(&request).await,
             "/agents/rotate" => self.agent_rotate(&request).await,
             "/agents/credential" => self.agent_credential(&request).await,
             "/agents/request" => self.agent_request(&request).await,
             "/agents/approve" => self.agent_approve(&request).await,
+            "/agents/decline" => self.agent_decline(&request).await,
             "/agents/revoke" => self.revoke_agent(&request).await,
-            "/grants" if get => self.list_grants(&request).await,
+            "/agents" if get => self.list_agents(&request).await,
             "/grants" => self.grant(&request).await,
             "/grants/revoke" => self.revoke_grant(&request).await,
             "/oauth/authorization" => self.authorization(&request),

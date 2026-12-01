@@ -113,7 +113,7 @@ impl Default for Usage {
 /// The key of the record of the last use of the grant at `grant`: the key of the grant with one more byte, 0. Thus
 /// one range read of the grants of an owner gives each grant and its last use next to it.
 pub(super) fn use_key(grant: &Key) -> Key {
-    Key::new(&[grant.as_bytes(), &[0]].concat()).expect("a key of 34 bytes is valid")
+    Key::new(&[grant.as_bytes(), super::USE].concat()).expect("a key of 34 bytes is valid")
 }
 
 /// The grant revision and the start of the window of the record `record` of a last use, or `None` for another form.

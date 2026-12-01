@@ -155,7 +155,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Bootstrap` | A bootstrap value of an authority | `Pays::Anchor` |
 | `Administrator` | An administrator binding of an authority. It ends with its CLI credential, so expiry removes it | `None` |
 | `Agent` | An agent identity: its owner, its public key, its name, and the verified workload of a hosted agent ([Enroll an agent](agent-enrollment.md)) | `None` |
-| `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)) | `None` |
+| `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: its name, route, and time of enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
 | `Approval` | A one-use approval of an operation | `Pays::Nothing` |
 | `Replay` | The replay record of the challenge of one passkey sign-in | `None` |
 | `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in reads it as a dependency, and a replay insert reads it in its step | `None` |
@@ -169,7 +169,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Workload` | The registration of a workload: the workload, its registered proof key, and its generation | `None` |
 | `Removal` | The removal mark of a passkey, at the identifier of its credential key. It ends after 400 days, and a restore can lose it: a sign-in then refuses, which is safe ([Remove a passkey](accounts.md#remove-a-passkey)) | `None` |
 | `AccountState` | The newest recovery revision or enrollment revision of an account | `None` |
-| `AgentEnrollment` | A pending enrollment request of an agent, which its owner approves in a browser ([Enroll an agent](agent-enrollment.md)) | `Pays::Nothing` |
+| `AgentEnrollment` | A pending enrollment request of an agent, which its owner approves in a browser, or a pairing offer of an owner, at the keyed digest of its code ([Enroll an agent](agent-enrollment.md)) | `Pays::Nothing` |
 | `Signature` | The replay record of one accepted HTTP signature of an agent: the share of the agent key in its audience, then the digest of the nonce ([Sign the requests of an agent](http-signatures.md#the-replay-store)) | `None` |
 | `Ended` | The dead version of a key that can name a record again: a grant, an agent identity, an account name, or an anchor. The commit that ends the key writes it, and the commit that creates the key again compares it. Its key is `store::ended_key(&key)`, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
 | `Turn` | The turn of one owner of anchors, an account, an authority, or a name of the directory: the anchor change that holds it, its attempt, and its phase. The driver writes it, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
@@ -248,7 +248,7 @@ index serves it without a scan of other records. The core reads these prefixes:
 | `Kind::Credential` and the device prefix for the issuer, account, and recovery number (33 bytes) | Connected account CLIs | [List and disconnect a CLI](cli.md#list-and-disconnect-a-cli) |
 | `Kind::AccountState` and the 32-byte scope | Newest account recovery revision or newest passkey or CLI enrollment revision | [Recover](recovery.md#recover) and [enroll a CLI](cli.md) |
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
-| `Kind::Grant` and the 16-byte locator of the authority and the owner | The grants of an owner | [The active-access page](grants.md#the-active-access-page) |
+| `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#the-active-access-page) |
 | `Kind::Issuer.key(&[])` and `Kind::Workload.key(&[])`: the kind byte | The workload issuers and registrations | The issue of a [trust snapshot](trust-snapshots.md) |
 
 Recovery keys end with the bitwise complement of the big-endian revision number. A range of one record gives the newest revision.

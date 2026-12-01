@@ -9,7 +9,8 @@ use core::time::Duration;
 use super::{Auth, Error, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
-    DeviceCode, Enrollment, Finish, Loopback, RedirectCode, Request, Rotation, Started, Status, UserCode,
+    DeviceCode, Enrollment, Finish, Identity, Loopback, Pairing, RedirectCode, Request, Rotation, Started, Status,
+    UserCode,
 };
 use crate::authz::{self, Granted};
 use crate::bridge::{self, Authorization, Bridge, Token};
@@ -22,31 +23,34 @@ use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::store::{Journal, Store};
 use crate::transition::{OperationId, Outcome, Recover as _, Recovery};
+use rscrypto::SecretString;
 
 impl<S: Store + Journal + Clone> Auth<S> {
-    /// A new enrollment request of a local agent, from `enrollment`: its key, its name, and its loopback address. It
-    /// gives the request, with the user code that the agent puts into the address of the approval page, and the device
-    /// code that only the agent keeps. The route set enrolls a local agent only: a remote agent has no route on the
-    /// short path, because a code that an agent shows lets an attacker start a request that a victim approves.
+    /// A new enrollment request of an agent, from `enrollment`: its key, its name, and the loopback address of a local
+    /// agent. It gives the request, with the user code that the agent puts into the address of the approval page, and
+    /// the device code that only the agent keeps. A request with no loopback address is the agent-shown code, which
+    /// needs [`Builder::remote_agents`](super::Builder::remote_agents): a code that an agent shows lets an attacker
+    /// start a request that a victim approves. Each other remote agent pairs ([`Auth::agent_offer`]).
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Remote`] for an enrollment with no loopback address or with a workload. [`Error::Agent`] for a name
-    /// that is not valid. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    /// [`Error::Workload`] for an enrollment with a workload. [`Error::Agent`] for a request with no loopback address
+    /// when the agent-shown code is off, and for a name that is not valid. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
     pub async fn agent_enroll(
         &self,
         enrollment: &Enrollment,
     ) -> Result<(Started, DeviceCode), Error<<S as Store>::Error>> {
-        let loopback = enrollment.loopback.as_ref().ok_or(Error::Remote)?;
-        enrollment.bootstrap.is_none().ok_or(Error::Remote)?;
+        enrollment.bootstrap.is_none().ok_or(Error::Workload)?;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (_, _, random) = slot.parts();
         let agents = &self.inner.grants.agents;
+        let loopback = enrollment.loopback.as_ref();
         let (proposal, plan, started) =
-            agents.enroll(&enrollment.key, &enrollment.name, Some(loopback), None, now, random)?;
+            agents.enroll(&enrollment.key, &enrollment.name, loopback, None, now, random)?;
         let device = manage::artifact(&mut slot, (proposal, plan), now, |bytes| {
             Some(DeviceCode::from_bytes(bytes.try_into().ok()?))
         });
@@ -54,7 +58,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The enrollment request of the user code `code`, for the review of the account of `access`: the name and the key
-    /// fingerprint of the agent. Its commit counts the check of the code.
+    /// fingerprint of the agent, and the time and the route of the request. Its commit counts the check of the code.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the request and one commit.
     ///
@@ -107,6 +111,85 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let code = receipt.artifact().and_then(|code| code.try_into().ok());
         let code = code.ok_or(Error::Outcome(Recovery::Lookup))?;
         Ok(Some(loopback.redirect(&RedirectCode::from_bytes(code))))
+    }
+
+    /// The end of the enrollment request `code` by the account of `access`, who declines it. It needs no fresh user
+    /// verification, so a decline has the same weight as an approval. Then the request refuses each approval and each
+    /// finish. Its commit counts the check of the code.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the request and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for a code that is not an open request. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_decline(&self, access: &Access, code: &UserCode) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let decline = self.inner.grants.agents.decline(store, access, code, now, random);
+        let (proposal, plan, checked) = decline.await?;
+        let receipt = slot.commit(proposal, plan, now).await?;
+        checked
+            .release(&Outcome::Accepted(receipt))
+            .ok_or(Error::Outcome(Recovery::Restart))
+    }
+
+    /// A new pairing code of the account of `access`, with a fresh user verification. The person copies it into the
+    /// agent, which pairs with it for [`PAIRING_LIFETIME`](crate::agent::PAIRING_LIFETIME) ([`Auth::agent_pair`]). Only
+    /// the accepted commit gives the text of the code: show it to the person once, and tell them to give it only to
+    /// their own agent.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed hash and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification. [`Error::Outcome`] with [`Recovery::Restart`] when a lost
+    /// reply leaves a receipt with no code: make a new offer. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_offer(&self, access: &Access) -> Result<SecretString, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (_, _, random) = slot.parts();
+        let proposal = self.inner.grants.agents.offer(&fresh, now, random)?;
+        manage::artifact(&mut slot, proposal, now, |bytes| {
+            let text = core::str::from_utf8(bytes).ok()?;
+            Some(SecretString::from_string(String::from(text)))
+        })
+        .await
+    }
+
+    /// The pairing of the agent of `pairing` with the open offer of its code: one commit consumes the offer and writes
+    /// the agent identity, owned by the account of the offer. It gives the identity after the commit. The agent has no
+    /// access until its owner grants it. After a lost reply, the agent asks [`Auth::agent_paired`] with the same body.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the offer and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for a code of no open offer, also a code that an agent used, and for a name that is not valid.
+    /// The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_pair(&self, pairing: &Pairing) -> Result<Identity, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, _) = slot.parts();
+        let (proposal, plan, identity) = self.inner.grants.agents.pair(store, pairing, now).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(identity)
+    }
+
+    /// The identity that a pairing with the code and the key of `pairing` bound, after a lost reply of
+    /// [`Auth::agent_pair`]. It commits nothing.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] with [`agent::Error::NotEnrolled`](crate::agent::Error::NotEnrolled) if no pairing with the
+    /// code and the key committed. [`Error::Store`] if the read fails.
+    pub async fn agent_paired(&self, pairing: &Pairing) -> Result<Identity, Error<<S as Store>::Error>> {
+        Ok(self.inner.grants.agents.paired(&mut self.store(), pairing).await?)
     }
 
     /// The finish of the enrollment request of `finish`: `false` while it waits for its approval, and `true` after the
@@ -214,15 +297,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(grant)
     }
 
-    /// The first page of the grants of the owner, the account of `access`, that did not end, each with its last use:
-    /// the active-access page.
+    /// The first page of the agents of the owner, the account of `access`, each with its grant that did not end and its
+    /// last use, or with no grant: the active-access page. Mark each agent with no grant, such as a new one.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of the grants of the owner.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of the records of the owner.
     ///
     /// # Errors
     ///
     /// [`Error::Grant`] for a record with no valid form, and [`Error::Store`] if the read fails.
-    pub async fn grants(&self, access: &Access) -> Result<Page, Error<<S as Store>::Error>> {
+    pub async fn agents(&self, access: &Access) -> Result<Page, Error<<S as Store>::Error>> {
         Ok(self
             .inner
             .grants

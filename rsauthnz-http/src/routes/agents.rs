@@ -1,11 +1,11 @@
-//! The agent routes of the route set: the enrollment of a local agent, the approval of its owner, the grants, the agent
-//! credentials, and the bearer bridge for OAuth clients. A machine route takes the body of [`machine_json`] and no
-//! session. A browser route takes the session of the person.
+//! The agent routes of the route set: the enrollment of an agent, its pairing, the approval of its owner, the grants,
+//! the agent credentials, and the bearer bridge for OAuth clients. A machine route takes the body of [`machine_json`]
+//! and no session. A browser route takes the session of the person.
 
 use core::time::Duration;
 
 use http::{Request, Response};
-use rsauthnz::agent::{Enrollment, Finish, Rotation, UserCode};
+use rsauthnz::agent::{Enrollment, Finish, Pairing, Rotation, Route, UserCode};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::grant::{self, Approval, Draft, Permission};
@@ -92,6 +92,31 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(json_reply(started.json(&device, &page)))
     }
 
+    /// The pairing of an agent with the code of its owner: the identity after its commit.
+    pub(super) async fn agent_pair<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let pairing = Pairing::parse(machine_json(request, BODY_BYTES_MAX)?)?;
+        let identity = self.auth.agent_pair(&pairing).await.map_err(problem)?;
+        Ok(json_reply(identity.json()))
+    }
+
+    /// The identity of a pairing after a lost reply: the same body as the pairing.
+    pub(super) async fn agent_paired<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let pairing = Pairing::parse(machine_json(request, BODY_BYTES_MAX)?)?;
+        let identity = self.auth.agent_paired(&pairing).await.map_err(problem)?;
+        Ok(json_reply(identity.json()))
+    }
+
+    /// A new pairing code of the account, with a fresh user verification.
+    pub(super) async fn agent_offer<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        self.site.check_change(request)?;
+        let (access, _) = self.session(request).await?;
+        let code = self.auth.agent_offer(&access).await.map_err(problem)?;
+        reply(|place| place.object(|out| out.member("code").str(code.as_str())))
+    }
+
     /// The finish of an enrollment request: `202` while it waits, and `{}` after the commit of the agent identity.
     pub(super) async fn agent_finish<B: AsRef<[u8]>>(
         &self,
@@ -134,15 +159,36 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| {
             place.object(|out| {
                 out.member("agent").str(&shown.agent.to_string())?;
+                match &shown.workload {
+                    Some(workload) => out.member("workload").object(|item| {
+                        item.member("issuer").str(workload.issuer())?;
+                        item.member("subject").str(workload.subject())
+                    })?,
+                    None => out.member("workload").null()?,
+                }
                 out.member("name").str(&shown.name)?;
                 out.member("fingerprint").base64url(&shown.fingerprint)?;
+                out.member("route").str(route(shown.route()))?;
                 out.member("loopback").bool(shown.loopback.is_some())?;
                 out.member("approved").bool(shown.approved)?;
                 out.member("created").u64(shown.created.as_secs())?;
+                out.member("ends").u64(shown.ends.as_secs())?;
                 out.member("account").str(account.name().as_str())?;
                 out.member("accountId").str(&account.account().to_string())
             })
         })
+    }
+
+    /// The end of an enrollment request that the person declines.
+    pub(super) async fn agent_decline<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
+        let code = UserCode::parse(&code)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.agent_decline(&access, &code).await.map_err(problem)?;
+        Ok(done())
     }
 
     /// The approval of an enrollment request by the account that the person reviewed (`accountId`).
@@ -173,24 +219,32 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
-    /// The grants of the account, each with its last use.
-    pub(super) async fn list_grants<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    /// The agents of the account, each with its grant and the last use of the grant, or with no grant.
+    pub(super) async fn list_agents<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let (access, _) = self.session(request).await?;
-        let page = self.auth.grants(&access).await.map_err(problem)?;
+        let page = self.auth.agents(&access).await.map_err(problem)?;
         reply(|place| {
             place.object(|out| {
-                out.member("grants").array(|items| {
-                    for grant in &page.grants {
+                out.member("agents").array(|items| {
+                    for listed in &page.agents {
                         items.item().object(|item| {
-                            item.member("agent").str(&grant.agent.to_string())?;
-                            item.member("permissions")
-                                .array(|items| permissions(items, &grant.permissions))?;
-                            item.member("deadline").u64(grant.deadline.as_secs())?;
-                            item.member("issued").u64(grant.issued.as_secs())?;
-                            match grant.last_use {
-                                Some(used) => item.member("lastUse").u64(used.as_secs()),
-                                None => item.member("lastUse").null(),
-                            }
+                            item.member("agent").str(&listed.agent.to_string())?;
+                            item.member("name").str(&listed.name)?;
+                            item.member("route").str(route(listed.route))?;
+                            item.member("created").u64(listed.created.as_secs())?;
+                            let Some(grant) = &listed.grant else {
+                                return item.member("grant").null();
+                            };
+                            item.member("grant").object(|out| {
+                                out.member("permissions")
+                                    .array(|items| permissions(items, &grant.permissions))?;
+                                out.member("deadline").u64(grant.deadline.as_secs())?;
+                                out.member("issued").u64(grant.issued.as_secs())?;
+                                match grant.last_use {
+                                    Some(used) => out.member("lastUse").u64(used.as_secs()),
+                                    None => out.member("lastUse").null(),
+                                }
+                            })
                         })?;
                     }
                     Ok(())
@@ -353,6 +407,17 @@ pub(super) fn metadata_address(uri: &str) -> Box<str> {
 /// The answer `{"redirect":…}`: the page sends the browser to the client.
 fn redirect(location: &str) -> Result<Response<Vec<u8>>, Problem> {
     reply(|place| place.object(|out| out.member("redirect").str(location)))
+}
+
+/// The name of `route` in an answer.
+const fn route(route: Route) -> &'static str {
+    match route {
+        Route::Loopback => "loopback",
+        Route::Workload => "workload",
+        Route::Pairing => "pairing",
+        Route::ShownCode => "code",
+        Route::Client => "client",
+    }
 }
 
 /// The identifier of the text form `namespace:value`.

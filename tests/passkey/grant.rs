@@ -13,7 +13,9 @@ use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::credential::{Claims, Draft as CredentialDraft, ProofDraft, Released, Serial, Subject};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
-use rsauthnz::grant::{self, Approval, Draft, Error, Failure, Grant, Grants, LIFETIME_MAX, Permission, Usage};
+use rsauthnz::grant::{
+    self, Approval, Draft, Error, Failure, Grant, Grants, LIFETIME_MAX, Listed, Page, Permission, Usage,
+};
 use rsauthnz::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource, Workload};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
 use rsauthnz::session::Access;
@@ -439,10 +441,21 @@ impl Grantor {
 
     /// The grants on the active-access page of the human of `access` at `seconds`.
     fn list(&mut self, access: &Access, seconds: u64) -> Vec<Grant> {
+        let listed = self.listed(access, seconds).into_iter();
+        listed.filter_map(|listed| listed.grant).collect()
+    }
+
+    /// The agents on the first active-access page of the human of `access` at `seconds`.
+    fn listed(&mut self, access: &Access, seconds: u64) -> Vec<Listed> {
+        self.page(access, None, seconds).agents
+    }
+
+    /// The active-access page of the human of `access` after `after` at `seconds`.
+    fn page(&mut self, access: &Access, after: Option<&transition::Key>, seconds: u64) -> Page {
         let list = self
             .grants
-            .list(&mut self.world.site.node.memory, access, None, at(seconds));
-        ready(list).map_err(refused).expect("a page").grants
+            .list(&mut self.world.site.node.memory, access, after, at(seconds));
+        ready(list).map_err(refused).expect("a page")
     }
 }
 
@@ -636,7 +649,7 @@ fn a_rotation_keeps_the_grant_and_a_revocation_of_the_agent_ends_it() {
         grantor.check(API, "repo-x", "repo.read", 34).err(),
         Some(Error::NotEnrolled)
     );
-    assert!(grantor.list(&access, 34).is_empty());
+    assert!(grantor.listed(&access, 34).is_empty());
 }
 
 /// The active-access page of alice lists her grant, and the page of bob does not. Bob cannot revoke it. After her
@@ -941,64 +954,48 @@ fn repeated_checks_within_one_granularity_give_at_most_one_last_use() {
     assert_eq!(last_use(&mut grantor, 61), Some(time(60)));
 }
 
-/// A full page of the active-access page that ends at a grant leaves that grant to the next page, with its last use.
-/// Thus each grant shows its last use once, also at the end of a page.
+/// A full active-access page that ends within the records of an agent leaves that agent to the next page, with its
+/// grant and its last use. Thus each agent shows once with its last use, also at the end of a page.
 #[test]
-fn a_page_that_ends_at_a_grant_gives_it_with_its_last_use_on_the_next_page() {
+fn a_page_that_ends_within_the_records_of_an_agent_gives_it_on_the_next_page() {
     let mut grantor = Grantor::new();
     let read = [permission("repo-x", "repo.read")];
-    // 33 more agents of alice, enrolled from 24 to 56, each with a grant at 60.
-    let agents: Vec<_> = (3..36)
+    // 31 more agents of alice, enrolled from 24 to 54. Each of the 32 agents has a grant at 60: 32 grants and 32 entries.
+    let mut agents: Vec<_> = (3..34)
         .map(|seed| (grantor.world.enrolled_at(seed, u64::from(seed) + 21), seed))
         .collect();
     let (access, fresh) = grantor.world.session();
-    let mut agents: Vec<_> = agents
-        .into_iter()
-        .map(|(mut agent, seed)| {
-            core::mem::swap(&mut grantor.agent, &mut agent);
-            grantor.issue(&fresh, &read, time(3600), 60);
-            core::mem::swap(&mut grantor.agent, &mut agent);
-            (agent, seed)
-        })
-        .collect();
-    let page = |grantor: &mut Grantor, after| {
-        let list = grantor
-            .grants
-            .list(&mut grantor.world.site.node.memory, &access, after, at(70));
-        ready(list).map_err(refused).expect("a page")
-    };
-    let order: Vec<_> = page(&mut grantor, None)
-        .grants
-        .into_iter()
-        .map(|grant| grant.agent)
-        .collect();
-    assert_eq!(order.len(), 33);
-
-    // Each grant in the order of the page has a last use, except the 32nd. The 31 pairs and the 32nd grant are 63
-    // records, so the 64th record is the 33rd grant, and its last use is the 65th.
-    let mut usage = Usage::default();
-    for (index, agent) in order.iter().enumerate() {
-        if index == 31 {
-            continue;
-        }
-        let at_index = agents.iter().position(|(held, _)| held.started.agent == *agent);
-        let (held, seed) = agents.swap_remove(at_index.expect("an agent of the page"));
-        grantor.agent = held;
-        grantor.holder = seed;
-        let scope = grantor.check(API, "repo-x", "repo.read", 61).expect("a use");
-        assert_eq!(grantor.note(&mut usage, &scope, 61), Some(true));
+    grantor.issue(&fresh, &read, time(3600), 60);
+    for (agent, _) in &mut agents {
+        core::mem::swap(&mut grantor.agent, agent);
+        grantor.issue(&fresh, &read, time(3600), 60);
+        core::mem::swap(&mut grantor.agent, agent);
     }
+    let names = |page: &Page| -> Vec<_> { page.agents.iter().map(|listed| listed.agent.clone()).collect() };
+    // The 64 records end with the entry of the 32nd agent, so that agent waits for the next page.
+    let first = grantor.page(&access, None, 61);
+    let second = grantor.page(&access, first.next.as_ref(), 61);
+    let order = [names(&first), names(&second)].concat();
+    assert_eq!((first.agents.len(), second.agents.len(), second.next), (31, 1, None));
 
-    let first = page(&mut grantor, None);
-    let used: Vec<_> = first.grants.iter().map(|grant| grant.last_use.is_some()).collect();
-    assert_eq!(used.len(), 32);
-    assert!(used[..31].iter().all(|used| *used) && !used[31]);
-    let second = page(&mut grantor, first.next.as_ref());
-    assert_eq!(second.grants.len(), 1);
+    // With a last use, the 32nd agent has 3 records: its grant and its last use are the 63rd and the 64th.
+    if grantor.agent.started.agent != order[31] {
+        let at_index = agents.iter().position(|(held, _)| held.started.agent == order[31]);
+        let (held, seed) = &mut agents[at_index.expect("an agent of the page")];
+        core::mem::swap(&mut grantor.agent, held);
+        grantor.holder = *seed;
+    }
+    let scope = grantor.check(API, "repo-x", "repo.read", 61).expect("a use");
+    assert_eq!(grantor.note(&mut Usage::default(), &scope, 61), Some(true));
+
+    let first = grantor.page(&access, None, 62);
+    assert_eq!(names(&first), order[..31]);
+    let second = grantor.page(&access, first.next.as_ref(), 62);
+    let last = second.agents.first().and_then(|listed| listed.grant.as_ref());
+    // The default window of 5 minutes that holds 61 starts at START.
     assert_eq!(
-        (&second.grants[0].agent, second.grants[0].last_use),
-        // The default window of 5 minutes that holds 61 starts at START.
-        (&order[32], Some(time(0)))
+        (names(&second), last.and_then(|grant| grant.last_use)),
+        (vec![order[31].clone()], Some(time(0)))
     );
     assert_eq!(second.next, None);
 }

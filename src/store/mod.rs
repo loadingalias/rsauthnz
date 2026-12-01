@@ -123,7 +123,8 @@ pub enum Kind {
     Administrator = 11,
     /// An agent identity.
     Agent = 12,
-    /// A grant and its current revision.
+    /// A grant and its current revision. The last use of the grant and the entry of its agent under the owner follow
+    /// the key of the grant, so one range read gives the agents of an owner ([`crate::grant::Grants::list`]).
     Grant = 13,
     /// A one-use approval of an operation. Its consumption pays for no anchor.
     Approval = 14,
@@ -157,7 +158,8 @@ pub enum Kind {
     Removal = 25,
     /// A durable recovery or enrollment revision of an account.
     AccountState = 26,
-    /// A pending enrollment request of an agent ([`crate::agent`]). Its consumption pays for no anchor.
+    /// A pending enrollment request of an agent, or a pairing offer of an owner ([`crate::agent`]). Its consumption pays
+    /// for no anchor.
     AgentEnrollment = 27,
     /// The replay record of one accepted HTTP message signature of an agent ([`crate::httpsig`]). Its key is
     /// [`Insert::key`], and [`Declaration::signatures`] bounds the records of this kind.
@@ -324,7 +326,8 @@ impl Kind {
     ///
     /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the revisions of an account
     ///   ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
-    /// - 17 bytes: the grants of an owner ([`Kind::Grant`]) and the sessions of an account ([`Kind::Session`]).
+    /// - 17 bytes: the agents and the grants of an owner ([`Kind::Grant`]) and the sessions of an account
+    ///   ([`Kind::Session`]).
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
     ///   ([`Kind::Turn`]), and the issuers and workloads of a trust snapshot ([`Kind::Issuer`], [`Kind::Workload`]).
     ///   These reads are rare, so a binding can also serve them from each place in turn.
