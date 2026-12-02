@@ -134,7 +134,9 @@ agent never asserts its own owner.
 3. At each use, call `scope.enforce(store, &action, &resource, &policy, now).await`. For a streamed response, call it
    before each chunk. To show the last use on the active-access page, note the scope after the check
    ([Record last use](grants.md#record-last-use)).
-4. For an operation that commits, take the proposal from `scope.propose(operation, request, now)`. Add the changes of
+4. For an operation of a permission with a budget, charge its cost first: `scope.charge(store, &unit, cost,
+   now).await` ([Set a budget](grants.md#set-a-budget)).
+5. For an operation that commits, take the proposal from `scope.propose(operation, request, now)`. Add the changes of
    the operation, and commit it ([Make a transition](transitions.md)).
 
 The check reads the identity of the agent, its grant, and the retired set of the authority from one store state
@@ -162,9 +164,10 @@ Thus effective access is the grant intersected with the current authority of the
 permit of the owner (`user_verified`, `phishing_resistant`, `max_age`) do not apply to the agent. They are
 requirements on the evidence of the owner, and the issue of the grant took a fresh user verification of the owner.
 
-The scope gives `agent()`, `owner()`, `revision()`, `deadline()`, and `approval()`. The deadline is the earliest of
-the grant deadline, the end of the permit of the owner, and the end of the credential. `approval()` is
-`Approval::Required` when the permission has an approval mark.
+The scope gives `agent()`, `owner()`, `revision()`, `deadline()`, `approval()`, and `budget()`. The deadline is the
+earliest of the grant deadline, the end of the permit of the owner, and the end of the credential. `approval()` is
+`Approval::Required` when the permission has an approval mark, and `Approval::Above(threshold)` when it has a
+threshold. `needs_approval()` says whether the operation needs an approval of the owner.
 
 `Granted::enforce` keeps no copy of the state. It refuses another action or resource with `Permission`, another
 policy version with `Policy`, and a time at or after the deadline with `Expired`. Then it reads the identity and the

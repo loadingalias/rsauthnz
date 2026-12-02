@@ -78,6 +78,10 @@ signs it under its own algorithm. Its claims:
 | `scope` | The configured scope values of the granted actions, when one names a granted action |
 | `authorization_details` | The granted resource actions ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)) |
 
+A JWT access token and the introspection of a reference token name no action with a [budget](grants.md#set-a-budget).
+Their resource server commits no charge through the store of the authority, so it must never admit such an action. A
+native token names it: the application checks the token and charges the budget in the commit of each operation.
+
 The authorization details have the type `resource_actions` (`bridge::DETAILS_TYPE`), one object for each resource:
 
 ```json

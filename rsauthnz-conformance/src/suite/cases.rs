@@ -11,6 +11,7 @@ use rsauthnz::store::{
     outcome_record, policy_key,
 };
 use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::Change;
 
 use super::{
     Answer, Build, Checked, DATA, EFFECTS_MAX, Effect, Fault, Journal, Key, Kind, Lookup, Next, Outcome, PAGE, Plan,
@@ -420,6 +421,53 @@ pub(super) async fn concurrent_consumption<S: Subject>(mut binding: S) -> Checke
     }
     ensure(recorded == 1, "two consumptions of one value wrote two outcome records")?;
     ensure(!holds(&mut binding, &value).await?, "a consumed value is still valid")
+}
+
+pub(super) async fn budget_charge<S: Subject>(mut binding: S) -> Checked {
+    let instance = start(&mut binding).await?;
+    // The clock of the case reads 1,000 seconds with a bound of one second, so a window that ends at 1,060 is open.
+    let end = Duration::from_secs(1_060);
+    let floor = replay_floor();
+    let seed = Build::new("w-0").writes(&floor, 1).done();
+    ensure(
+        committed(&mut binding, &seed, instance).await? == Commit::Accepted,
+        "a commit whose dependencies hold refused",
+    )?;
+    // A charge reads the floor at its version and the window record at `from`, or its absence, and writes `to`.
+    let charge = |name: &str, window: &Key, from: Option<u64>, end: Duration| {
+        let build = Build::new(name).reads(&floor, 1);
+        let build = match from {
+            Some(from) => build.reads(window, from),
+            None => build.lacks(window),
+        };
+        let write = Change::Write {
+            key: window.clone(),
+            version: version(from.map_or(1, |from| from + 1)),
+            end: Some(end),
+            data: DATA.into(),
+        };
+        build.change(write).until(end).done()
+    };
+    let (first, second) = (key(Kind::Budget, "w-1"), key(Kind::Budget, "w-2"));
+    let last = ["w-1", "w-2"].map(|name| charge(name, &first, None, end));
+    let mut other = binding.clone();
+    let (a, b) = both(binding.commit(&last[0], instance), other.commit(&last[1], instance)).await;
+    let commits = [a.map_err(failed("commit"))?, b.map_err(failed("commit"))?];
+    ensure(
+        commits.iter().filter(|commit| **commit == Commit::Accepted).count() == 1
+            && commits.contains(&Commit::Conflict),
+        "two charges of one window did not give one commit and one conflict",
+    )?;
+    let apart = [charge("w-3", &first, Some(1), end), charge("w-4", &second, None, end)];
+    let (a, b) = both(binding.commit(&apart[0], instance), other.commit(&apart[1], instance)).await;
+    let commits = [a.map_err(failed("commit"))?, b.map_err(failed("commit"))?];
+    ensure(
+        commits.iter().all(|commit| *commit == Commit::Accepted),
+        "two charges of two windows that read one floor did not both commit",
+    )?;
+    let ended = key(Kind::Budget, "w-5");
+    let late = charge("w-5", &ended, None, Duration::from_secs(1_001));
+    expires(&mut binding, &late, &ended, instance, "after the end of its window").await
 }
 
 pub(super) async fn absence_race<S: Subject>(mut binding: S) -> Checked {
@@ -1855,7 +1903,6 @@ pub(super) async fn alpha_upgrade<S: Subject>(make: &mut impl FnMut() -> S) -> C
     use rsauthnz::cbor::{self, Value};
     use rsauthnz::id::{AuthorityVersion, Id};
     use rsauthnz::store::driver::AlphaSource;
-    use rsauthnz::transition::Change;
 
     let mark = key(Kind::Mark, "");
     let passkey = key(Kind::Credential, "alpha-passkey");

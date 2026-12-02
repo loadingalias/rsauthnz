@@ -2,6 +2,7 @@
 //! the agent credentials, and the bearer bridge for OAuth clients. A machine route takes the body of [`machine_json`]
 //! and no session. A browser route takes the session of the person.
 
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use http::{Request, Response};
@@ -9,7 +10,7 @@ use rsauthnz::agent::{Enrollment, Finish, Pairing, Rotation, Route, UserCode};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
-use rsauthnz::grant::{self, Approval, Draft, Permission};
+use rsauthnz::grant::{self, Approval, Budget, Draft, Permission, Spent, Window};
 use rsauthnz::id::{Action, Id, Kind, Resource};
 use rsauthnz::jose::dpop::{self, Proof};
 use rsauthnz::limits::SignatureBudget;
@@ -37,10 +38,11 @@ pub const TOKEN: &str = "/oauth/token";
 /// The path of the introspection endpoint of the bearer bridge (RFC 7662): `/oauth/introspect`.
 pub const INTROSPECT: &str = "/oauth/introspect";
 
-/// The limits of the JSON body of a grant or an approval: one object of members, with an array of permission objects.
+/// The limits of the JSON body of a grant or an approval: one object of members, with an array of permission objects,
+/// each with an object of its budget.
 const GRANT: json::Limits = json::Limits {
     input_bytes_max: 16 * 1024,
-    depth_max: 3,
+    depth_max: 4,
     string_bytes_max: 8 * 1024,
     members_max: 8,
     elements_max: 64,
@@ -248,7 +250,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
-    /// The agents of the account, each with its grant and the last use of the grant, or with no grant.
+    /// The agents of the account, each with its grant, the last use of the grant, and the current window of each budget,
+    /// or with no grant.
     pub(super) async fn list_agents<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let (access, _) = self.session(request).await?;
         let page = self.auth.agents(&access).await.map_err(problem)?;
@@ -270,9 +273,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
                                 out.member("deadline").u64(grant.deadline.as_secs())?;
                                 out.member("issued").u64(grant.issued.as_secs())?;
                                 match grant.last_use {
-                                    Some(used) => out.member("lastUse").u64(used.as_secs()),
-                                    None => out.member("lastUse").null(),
+                                    Some(used) => out.member("lastUse").u64(used.as_secs())?,
+                                    None => out.member("lastUse").null()?,
                                 }
+                                out.member("spent").array(|items| spent(items, &grant.spent))
                             })
                         })?;
                     }
@@ -481,20 +485,64 @@ pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
     Id::new(namespace, value).map_err(|_| refuse())
 }
 
-/// The items of `permissions`: `{"resource":…,"action":…,"approval":…}`.
+/// The items of `permissions`: `{"resource":…,"action":…,"approval":…,"budget":…}`. The budget is null, or
+/// `{"unit":…,"limit":…,"period":…,"threshold":…,"since":…}` with a null period for the whole grant and a null
+/// threshold for none.
 fn permissions(items: &mut json::Array<'_>, permissions: &[Permission]) -> Result<(), json::Error> {
     for permission in permissions {
         items.item().object(|item| {
             item.member("resource").str(&permission.resource.to_string())?;
             item.member("action").str(&permission.action.to_string())?;
-            item.member("approval").bool(permission.approval == Approval::Required)
+            item.member("approval")
+                .bool(permission.approval == Approval::Required)?;
+            let Some(budget) = &permission.budget else {
+                return item.member("budget").null();
+            };
+            item.member("budget").object(|out| {
+                out.member("unit").str(&budget.unit.to_string())?;
+                out.member("limit").u64(budget.limit.get())?;
+                match budget.window {
+                    Window::Grant => out.member("period").null()?,
+                    Window::Period(period) => out.member("period").u64(period.as_secs())?,
+                }
+                match permission.approval {
+                    Approval::Above(threshold) => out.member("threshold").u64(threshold)?,
+                    Approval::NotRequired | Approval::Required => out.member("threshold").null()?,
+                }
+                out.member("since").u64(budget.since().as_secs())
+            })
         })?;
     }
     Ok(())
 }
 
+/// The items of `spent`: `{"resource":…,"action":…,"start":…,"end":…,"sum":…}`.
+fn spent(items: &mut json::Array<'_>, spent: &[Spent]) -> Result<(), json::Error> {
+    for spent in spent {
+        items.item().object(|item| {
+            item.member("resource").str(&spent.resource.to_string())?;
+            item.member("action").str(&spent.action.to_string())?;
+            item.member("start").u64(spent.start.as_secs())?;
+            item.member("end").u64(spent.end.as_secs())?;
+            item.member("sum").u64(spent.sum)
+        })?;
+    }
+    Ok(())
+}
+
+/// The budget of a permission of a grant body as the body gives it: the unit, the limit, the period, and the threshold.
+#[derive(Default)]
+struct BudgetBody {
+    unit: Option<String>,
+    limit: Option<u64>,
+    period: Option<u64>,
+    threshold: Option<u64>,
+}
+
 /// The body of a grant or an approval: `{"agent" or "query", "deadline", "permissions":[{"resource","action",
-/// "approval"}]}`. A missing deadline or permission, or a member of another type, refuses.
+/// "approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}`: no period for the whole
+/// grant, and no threshold for none. A missing deadline, permission, unit, or limit, a threshold with the approval mark,
+/// or a member of another type refuses.
 fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
     let mut scratch = [Slot::EMPTY; 32];
     let read = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
@@ -511,7 +559,7 @@ fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
             } else if key == "permissions" {
                 let mut elements = value.elements()?;
                 while let Some(element) = elements.next()? {
-                    let (mut resource, mut action, mut approval) = (None, None, false);
+                    let (mut resource, mut action, mut approval, mut budget) = (None, None, false, None);
                     let mut fields = element.members()?;
                     while let Some((key, value)) = fields.next()? {
                         if key == "resource" {
@@ -520,11 +568,28 @@ fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
                             action = Some(String::from(value.str()?.decode(&mut buffer)?));
                         } else if key == "approval" {
                             approval = value.bool()?;
+                        } else if key == "budget" {
+                            let mut read = BudgetBody::default();
+                            let mut members = value.members()?;
+                            while let Some((key, value)) = members.next()? {
+                                if key == "unit" {
+                                    read.unit = Some(String::from(value.str()?.decode(&mut buffer)?));
+                                } else if key == "limit" {
+                                    read.limit = Some(value.number()?.to_u64()?);
+                                } else if key == "period" {
+                                    read.period = Some(value.number()?.to_u64()?);
+                                } else if key == "threshold" {
+                                    read.threshold = Some(value.number()?.to_u64()?);
+                                } else {
+                                    value.skip()?;
+                                }
+                            }
+                            budget = Some(read);
                         } else {
                             value.skip()?;
                         }
                     }
-                    permissions.push((resource, action, approval));
+                    permissions.push((resource, action, approval, budget));
                 }
             } else {
                 value.skip()?;
@@ -534,15 +599,30 @@ fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
     });
     let (agent, query, deadline, read) = read.map_err(|_| refuse())?;
     let mut permissions = Vec::with_capacity(read.len());
-    for (resource, action, approval) in read {
+    for (resource, action, approval, read) in read {
+        let threshold = read.as_ref().and_then(|read| read.threshold);
+        let approval = match (approval, threshold) {
+            (true, None) => Approval::Required,
+            (false, Some(threshold)) => Approval::Above(threshold),
+            (false, None) => Approval::NotRequired,
+            (true, Some(_)) => return Err(refuse()),
+        };
+        let budget = match read {
+            Some(read) => {
+                let unit = id(read.unit.as_deref().ok_or_else(refuse)?)?;
+                let limit = NonZeroU64::new(read.limit.ok_or_else(refuse)?).ok_or_else(refuse)?;
+                let window = read
+                    .period
+                    .map_or(Window::Grant, |period| Window::Period(Duration::from_secs(period)));
+                Some(Budget::new(unit, limit, window))
+            }
+            None => None,
+        };
         permissions.push(Permission {
             resource: id(resource.as_deref().ok_or_else(refuse)?)?,
             action: id(action.as_deref().ok_or_else(refuse)?)?,
-            approval: if approval {
-                Approval::Required
-            } else {
-                Approval::NotRequired
-            },
+            approval,
+            budget,
         });
     }
     Ok(GrantBody {

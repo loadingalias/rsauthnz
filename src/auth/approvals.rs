@@ -15,30 +15,31 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Approvals::new(self.inner.grants.clone())
     }
 
-    /// A pending instance of the approval of the operation of `scope`, the checked request of an agent for a permission
-    /// with the approval mark, with the canonical description `description`. It ends after [`LIFETIME_MAX`], or at the
-    /// end of the scope. It gives the instance after its commit: send its owner to the approval page with
-    /// `instance.id.text()`.
+    /// A pending instance of the approval of the operation of `scope`, the checked request of an agent for an operation
+    /// that needs an approval, with the canonical description `description` and the cost `cost` that the agent states
+    /// for a permission with a budget. It ends after [`LIFETIME_MAX`], or at the end of the scope. It gives the instance
+    /// after its commit: send its owner to the approval page with `instance.id.text()`.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of [`Approvals::request`] and one
     /// commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Approval`] for each refusal of [`Approvals::request`], such as [`approval::Error::NotRequired`] for a
-    /// permission with no approval mark, and [`approval::Error::Pending`] for an agent that holds
+    /// [`Error::Approval`] for each refusal of [`Approvals::request`], such as [`approval::Error::NotRequired`] for an
+    /// operation that needs no approval, and [`approval::Error::Pending`] for an agent that holds
     /// [`PENDING_MAX`](approval::PENDING_MAX) instances. [`Error::Store`] if a read fails. The errors of [`Auth::slot`]
     /// and [`Slot::commit`](super::Slot::commit).
     pub async fn approval_request(
         &self,
         scope: &Granted,
         description: &[u8],
+        cost: Option<u64>,
     ) -> Result<Instance, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
         let approvals = self.approvals();
-        let request = approvals.request(store, scope, description, LIFETIME_MAX, now, random);
+        let request = approvals.request(store, scope, description, cost, LIFETIME_MAX, now, random);
         let (proposal, plan, instance) = request.await?;
         slot.commit(proposal, plan, now).await?;
         Ok(instance)
@@ -109,8 +110,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// Consumes the approval of the instance `id` with the operation of `scope`, whose canonical description is
-    /// `description` ([`Approvals::consume`]). Then propose the operation with [`Granted::propose`], add its changes,
-    /// and commit it on a slot ([`Auth::slot`]): the approval and the operation commit together or not at all.
+    /// `description` ([`Approvals::consume`]). For a permission with a budget, charge the cost first
+    /// ([`Auth::charge`]). Then propose the operation with [`Granted::propose`], add its changes, and commit it on a
+    /// slot ([`Auth::slot`]): the approval and the operation commit together or not at all.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Approvals::consume`].
     ///

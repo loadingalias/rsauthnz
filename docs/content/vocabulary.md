@@ -23,6 +23,7 @@ so it adds identifiers without a change to rsauthnz.
 | `Resource` | `Id<Resource>` | A resource, such as a repository |
 | `Audience` | `Id<Audience>` | The service that accepts an artifact |
 | `Purpose` | `Id<Purpose>` | The purpose of an artifact or a key |
+| `Unit` | `Id<Unit>` | The unit of a budget and of the cost of an operation, such as `iso4217:EUR` |
 
 `Id::new(namespace, value)` refuses a part outside its rule:
 

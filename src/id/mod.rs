@@ -86,6 +86,8 @@ kinds! {
     Audience = 8, "audience";
     /// The purpose of an artifact or a key.
     Purpose = 9, "purpose";
+    /// The unit of a budget and of the cost of an operation, such as `iso4217:EUR`.
+    Unit = 10, "unit";
 }
 
 /// An identifier of kind `K`: a namespace and a value.

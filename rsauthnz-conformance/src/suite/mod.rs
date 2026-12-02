@@ -163,6 +163,12 @@ pub enum Case {
     ReplayCapacity,
     /// Two concurrent consumptions of one value give one commit and one conflict. Properties: `OneUse`, `PendExact`.
     ConcurrentConsumption,
+    /// The charge of a budget ([`rsauthnz::grant::Budget`]) commits in one step: it reads the replay floor at its
+    /// version and the window record at its version or absence, writes the new sum, and ends at the end of the window.
+    /// Two concurrent charges of one window give one commit and one conflict. Two concurrent charges of two windows,
+    /// which read the same floor, both commit. A charge after the end of its window by the clock of the binding refuses
+    /// and writes nothing. Property: `BudgetHolds` of the `grant-approval` model.
+    BudgetCharge,
     /// A grant change and a revocation of the grant race. The revocation writes the revocation record, and the change
     /// reads its absence, so only the check of that absence refuses the later one. Snapshot isolation permits this
     /// write skew.
@@ -251,7 +257,7 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
@@ -259,6 +265,7 @@ impl Case {
         Self::ReplayInsert,
         Self::ReplayCapacity,
         Self::ConcurrentConsumption,
+        Self::BudgetCharge,
         Self::AbsenceRace,
         Self::Expiry,
         Self::Range,
@@ -295,6 +302,7 @@ impl Case {
             | Self::ReplayInsert
             | Self::ReplayCapacity
             | Self::ConcurrentConsumption
+            | Self::BudgetCharge
             | Self::AbsenceRace
             | Self::Expiry
             | Self::Range
@@ -328,6 +336,7 @@ impl Case {
             Self::ReplayInsert => cases::replay_insert(make()).await,
             Self::ReplayCapacity => cases::replay_capacity(make()).await,
             Self::ConcurrentConsumption => cases::concurrent_consumption(make()).await,
+            Self::BudgetCharge => cases::budget_charge(make()).await,
             Self::AbsenceRace => cases::absence_race(make()).await,
             Self::Expiry => cases::expiry(make()).await,
             Self::Range => cases::range(make()).await,

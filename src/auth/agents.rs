@@ -18,7 +18,7 @@ use crate::credential::Released;
 use crate::evidence::Evidence;
 use crate::grant::{self, Draft, Grant, Page, Permission};
 use crate::httpsig;
-use crate::id::{Action, Agent, Id, Resource};
+use crate::id::{Action, Agent, Id, Resource, Unit};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::session::Access;
@@ -379,6 +379,26 @@ impl<S: Store + Journal + Clone> Auth<S> {
         awaiting
             .release(Outcome::Accepted(receipt))
             .map_err(|release| Error::Outcome(release.recovery()))
+    }
+
+    /// Charges `cost` in the smallest step of `unit` to the budget of the permission of `scope`, with the store of the
+    /// `Auth` ([`Granted::charge`]): the cost of the operation that the route executes. Then propose the operation with
+    /// [`Granted::propose`], and commit it on a slot ([`Auth::slot`]). For an effect outside the store, commit the
+    /// charge before the effect.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Granted::charge`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grant`] for each refusal of [`Granted::charge`], such as [`grant::Error::Spent`] for a cost over the
+    /// rest of the window. [`Error::Store`] if the read fails.
+    pub async fn charge(
+        &self,
+        scope: &mut Granted,
+        unit: &Id<Unit>,
+        cost: u64,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        Ok(scope.charge(&mut self.store(), unit, cost, self.now()).await?)
     }
 
     /// The scope of the request of an agent with the HTTP message signature `checked`, for `action` on `resource`.

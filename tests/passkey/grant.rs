@@ -14,7 +14,7 @@ use rsauthnz::credential::{Claims, Draft as CredentialDraft, ProofDraft, Release
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::grant::{
-    self, Approval, Draft, Error, Failure, Grant, Grants, LIFETIME_MAX, Listed, Page, Permission, Usage,
+    self, Approval, Draft, Error, Failure, Grant, Grants, LIFETIME_MAX, Listed, PERIOD_MIN, Page, Permission, Usage,
 };
 use rsauthnz::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource, Workload};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
@@ -87,6 +87,7 @@ fn permission(on: &str, name: &str) -> Permission {
         resource: resource(on),
         action: action(name),
         approval: Approval::NotRequired,
+        budget: None,
     }
 }
 
@@ -747,7 +748,7 @@ fn the_audit_of_an_operation_of_an_agent_names_the_agent_and_its_owner() {
     assert_eq!(
         items[..4],
         [
-            Value::Text("rsauthnz.store.audit.2"),
+            Value::Text("rsauthnz.store.audit.3"),
             agent.to_cbor(),
             alice().to_cbor(),
             read.to_cbor()
@@ -1004,6 +1005,8 @@ fn a_page_that_ends_within_the_records_of_an_agent_gives_it_on_the_next_page() {
 mod approval;
 #[path = "bridge.rs"]
 mod bridge;
+#[path = "budgets.rs"]
+mod budgets;
 #[path = "retire.rs"]
 mod retire;
 #[path = "signature.rs"]

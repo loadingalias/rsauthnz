@@ -158,7 +158,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: its name, route, and time of enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
 | `Approval` | A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent | `Pays::Nothing` |
 | `Replay` | The replay record of the challenge of one passkey sign-in | `None` |
-| `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in reads it as a dependency, and a replay insert reads it in its step | `None` |
+| `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in and the charge of a budget read it as a dependency, and a replay insert reads it in its step | `None` |
 | `Audit` | The audit record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
 | `Outcome` | The outcome record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
 | `Intent` | An effect intent that the application did not end yet | `None` |
@@ -180,6 +180,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Site` | The check value of the site secret of a relying party: a key that the secret derives. A server whose secret gives another value refuses to start. It has no end | `None` |
 | `BridgeRefresh` | The refresh family of a client agent of the bearer bridge: the generation of its current refresh token. It ends at the grant deadline ([Refresh a token](bearer-bridge.md#refresh-a-token)) | `Pays::Nothing` |
 | `BridgeToken` | A reference access token of the bearer bridge: the claims of the token at the digest of its handle, until its end. A restore keeps it, and introspection reads the current grant ([Introspect a reference token](bearer-bridge.md#introspect-a-reference-token)) | `None` |
+| `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](grants.md#set-a-budget)) | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
 consumption that pays for an anchor, and a restore completes it when it is in doubt. A consumption that pays for
@@ -207,7 +208,7 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 `store::outcome_of(&id, &record)` gives its `transition::Operation`. A record in another form gives `None`.
 
 `store::audit_record(&proposal)` gives the key and the record of the audit. The record form is the CBOR array
-`["rsauthnz.store.audit.2", actor, owner, action, time, keys]`:
+`["rsauthnz.store.audit.3", actor, owner, action, time, keys, cost]`:
 
 - `actor` and `action` are the canonical CBOR forms of `audit.actor` and `audit.action`.
 - `owner` is the canonical CBOR form of the human owner of an agent actor (`proposal.owner()`). It is null for a
@@ -217,6 +218,8 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
   `[seconds, nanoseconds]`, and the bound is null when it is unknown. The source is 1 for the system clock, 2 for the
   caller, and 0 for another source.
 - `keys` is the key of each change of the proposal, in order.
+- `cost` is `[unit, cost]` of an operation that charges a budget (`proposal.cost()`), with the canonical CBOR form of
+  the unit. It is null for each other operation.
 
 The two records have no end. The binding sets the end of each one to the estimate of `audit.time` plus
 `outcome_retention`, or to `Duration::MAX` when the sum is past it. A store that keeps coarser times rounds the end

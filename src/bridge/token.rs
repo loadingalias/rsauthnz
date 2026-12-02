@@ -32,7 +32,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 use super::authorize::{Code, code_key, digest};
 use super::{
     Bridge, Client, Error, Failure, Format, REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, encode,
-    purpose, write_details,
+    named, purpose, write_details,
 };
 use crate::agent::{self, Identity};
 use crate::authz::Policy;
@@ -770,8 +770,8 @@ impl Bridge {
             expires,
         );
         let key = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
-        let details = details(&grant.permissions);
-        let scope = self.scope_of(&grant.permissions);
+        let named = named(&grant.permissions, resource.format);
+        let (details, scope) = (details(&named), self.scope_of(&named));
         let unsigned = match resource.format {
             Format::Native => {
                 let draft = match bound {
@@ -1089,11 +1089,8 @@ impl Bridge {
             Serial(reference.serial),
             reference.expires,
         );
-        let (holder, scope, details) = (
-            reference.holder(),
-            self.scope_of(&grant.permissions),
-            details(&grant.permissions),
-        );
+        let named = named(&grant.permissions, resource.format);
+        let (holder, scope, details) = (reference.holder(), self.scope_of(&named), details(&named));
         let mut out = vec![0; 64 + self.claims_bytes(holder, resource, &scope, &details)];
         let bound = reference.jkt.as_ref();
         let len = json::write(&mut out, |place| {

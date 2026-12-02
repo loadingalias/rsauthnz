@@ -1,13 +1,15 @@
 //! Operation approval: the human owner of an agent approves one exact operation of the agent with a passkey, once.
 //!
-//! A permission of a grant can require approval ([`Approval::Required`]). The check of the request of the agent gives
-//! its scope ([`Granted`]), whose [`Granted::approval`] names the mark. Then the agent asks for an approval of the
-//! operation:
+//! A permission of a grant can require approval of each operation ([`grant::Approval::Required`]), or of each operation
+//! whose cost is over the threshold of its budget ([`grant::Approval::Above`]). The check of the request of the agent gives its scope
+//! ([`Granted`]), whose [`Granted::needs_approval`] says whether the operation needs an approval. Then the agent asks
+//! for an approval of the operation:
 //!
 //! 1. The agent gives a canonical description of the operation that the application defines, of at most
-//!    [`DESCRIPTION_BYTES_MAX`] bytes, and a lifetime of at most [`LIFETIME_MAX`] ([`Approvals::request`]). The request
-//!    names the grant (its owner, its agent, and its revision), the audience of the credential of the agent, the
-//!    action on the resource, the end, and the description.
+//!    [`DESCRIPTION_BYTES_MAX`] bytes, its cost for a permission with a budget, and a lifetime of at most
+//!    [`LIFETIME_MAX`] ([`Approvals::request`]). The request names the grant (its owner, its agent, and its revision),
+//!    the audience of the credential of the agent, the action on the resource, the end, the cost, and the
+//!    description.
 //! 2. One commit writes a pending instance: its own random identity of [`INSTANCE_BYTES`] bytes, a nonce of
 //!    [`NONCE_BYTES`] random bytes, and the complete request. The commit reads the identity of the agent, its grant,
 //!    and the policy version of the scope, so a revocation or a change before it refuses. The instance takes one of
@@ -29,9 +31,10 @@
 //!    whose passkey has a retired algorithm refuses, unless it is from before the time of compromise of the
 //!    retirement.
 //! 6. The operation consumes the approval in its own commit ([`Approvals::consume`]): the check compares the digest
-//!    of the operation that executes with the approved digest, and the scope then proposes the operation with the end
-//!    of the approval ([`Granted::propose`]). So the approval and the operation commit together or not at all, and a
-//!    scope of a permission with the mark proposes nothing without one.
+//!    of the operation that executes, with the cost that its route charged ([`Granted::charge`]), with the approved
+//!    digest. The scope then proposes the operation with the end of the approval ([`Granted::propose`]). So the
+//!    approval and the operation commit together or not at all, a scope that needs an approval proposes nothing
+//!    without one, and an approval of one cost never approves another.
 //!
 //! WebAuthn does not show the operation to the human: the page of the application does. The guarantee is that the
 //! signed digest is the digest of the operation that executes, not that the human read it.
@@ -52,7 +55,7 @@ use crate::agent::Identity;
 use crate::authz::{Granted, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Primitive};
-use crate::grant::{self, Approval, Grant, Grants};
+use crate::grant::{self, Grant, Grants};
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, RelyingParty};
@@ -83,7 +86,7 @@ pub const INSTANCE_BYTES: usize = 16;
 pub const NONCE_BYTES: usize = 32;
 
 /// The name of the form of a request.
-const REQUEST_FORM: &str = "rsauthnz.approval.request.1";
+const REQUEST_FORM: &str = "rsauthnz.approval.request.2";
 
 /// The domain of a challenge.
 const CHALLENGE_FORM: &str = "rsauthnz.approval.challenge.1";
@@ -157,7 +160,7 @@ impl fmt::Debug for InstanceId {
     }
 }
 
-/// The complete request of an approval: the grant, the audience, the action on the resource, the end, and the
+/// The complete request of an approval: the grant, the audience, the action on the resource, the end, the cost, and the
 /// description of the operation. Its canonical CBOR form ([`Self::form`]) is the request that the challenge binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -177,13 +180,17 @@ pub struct Request {
     pub resource: Id<Resource>,
     /// The end of the instance, as the time since the Unix epoch in whole seconds.
     pub expires: Duration,
+    /// The cost of the operation in the smallest step of the unit of the budget of the permission, or `None` for a
+    /// permission with no budget.
+    pub cost: Option<u64>,
     /// The canonical description of the operation, which the application defines.
     pub description: Box<[u8]>,
 }
 
 impl Request {
-    /// The canonical CBOR form `["rsauthnz.approval.request.1", authority, agent, owner, revision, audience, action,
-    /// resource, expires, description]`, with `expires` in seconds since the Unix epoch.
+    /// The canonical CBOR form `["rsauthnz.approval.request.2", authority, agent, owner, revision, audience, action,
+    /// resource, expires, cost, description]`, with `expires` in seconds since the Unix epoch, and a null cost for no
+    /// cost.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -204,6 +211,7 @@ impl Request {
             self.action.to_cbor(),
             self.resource.to_cbor(),
             Value::Unsigned(self.expires.as_secs()),
+            self.cost.map_or(Value::Null, Value::Unsigned),
             Value::Bytes(&self.description),
         ]);
         cbor::encode(&form, Limits::default()).map_err(|_| Error::Form)
@@ -232,10 +240,16 @@ impl Request {
             action,
             resource,
             Value::Unsigned(expires),
+            cost,
             Value::Bytes(description),
         ] = items.as_slice()
         else {
             return Err(Error::Form);
+        };
+        let cost = match cost {
+            Value::Null => None,
+            Value::Unsigned(cost) => Some(*cost),
+            _ => return Err(Error::Form),
         };
         description_valid(description)?;
         Ok(Self {
@@ -247,6 +261,7 @@ impl Request {
             action: id(action)?,
             resource: id(resource)?,
             expires: Duration::from_secs(*expires),
+            cost,
             description: (*description).into(),
         })
     }
@@ -465,7 +480,9 @@ impl Approvals {
     }
 
     /// Proposes a pending instance of the approval of the operation of `granted` with the canonical description
-    /// `description`, which ends `lifetime` after `now`, or at the end of the scope when that is earlier. The checks of
+    /// `description` and the cost `cost`, which ends `lifetime` after `now`, or at the end of the scope when that is
+    /// earlier. The agent states the cost of a permission with a budget, and the consumption compares it with the cost
+    /// that the route of the operation charges ([`Self::consume`]). The checks of
     /// the bounds come first, before any read or digest. Then the request reads the [`PENDING_MAX`] slots of the agent,
     /// and the instance takes a free one at random, so two concurrent requests seldom take the same slot. The instance
     /// has a new random identity and nonce from `random`. The proposal reads the identity of the agent, its grant, and
@@ -480,22 +497,30 @@ impl Approvals {
     ///
     /// # Errors
     ///
-    /// [`Error::NotRequired`] if the permission of the scope needs no approval. [`Error::Description`] for a
+    /// [`Error::Cost`] for a cost of a permission with no budget, or no cost of a permission with a budget.
+    /// [`Error::NotRequired`] if the operation needs no approval: the permission has no mark, or `cost` is not over
+    /// its threshold. [`Error::Description`] for a
     /// description that is empty or longer than [`DESCRIPTION_BYTES_MAX`], and [`Error::Lifetime`] for a lifetime that
     /// is zero or longer than [`LIFETIME_MAX`]. [`Error::Expired`] if the scope ends at or before `now`.
     /// [`Error::Pending`] if the agent holds [`PENDING_MAX`] instances. [`Error::Form`] for a request with no record
     /// within [`Limits::default`], such as one with identifiers that are too long. [`Error::Time`] for a reading with no
     /// bound, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the scope, the description, the cost, the lifetime, the time, and the random source are each one input of one request"
+    )]
     pub async fn request<S: Store>(
         &self,
         store: &mut S,
         granted: &Granted,
         description: &[u8],
+        cost: Option<u64>,
         lifetime: Duration,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, Instance), Failure<S::Error>> {
-        (granted.approval() == Approval::Required).ok_or(Error::NotRequired)?;
+        (granted.budget().is_some() == cost.is_some()).ok_or(Error::Cost)?;
+        granted.approval().needs(cost).ok_or(Error::NotRequired)?;
         description_valid(description)?;
         (!lifetime.is_zero() && lifetime <= LIFETIME_MAX).ok_or(Error::Lifetime)?;
         let latest = now.latest().map_err(Error::Time)?;
@@ -516,6 +541,7 @@ impl Approvals {
                 action: granted.action().clone(),
                 resource: granted.resource().clone(),
                 expires,
+                cost,
                 description: description.into(),
             },
         };
@@ -802,10 +828,11 @@ impl Approvals {
     }
 
     /// Consumes the approval of the instance `id` with the operation of `scope`, whose canonical description is
-    /// `description`: the bytes of the operation that executes. The check reads the approval and the retired set in
-    /// one store call. The approval must be of the agent, the owner, the revision of the grant, the audience, and the
-    /// action on the resource of the scope, and the digest of its request with `description` must be the approved
-    /// digest. Then the scope holds the consumption, and its proposal ([`Granted::propose`]) reads the approval at its
+    /// `description`: the bytes of the operation that executes. For a permission with a budget, charge the cost of the
+    /// operation first ([`Granted::charge`]). The check reads the approval and the retired set in one store call. The
+    /// approval must be of the agent, the owner, the revision of the grant, the audience, and the action on the
+    /// resource of the scope, and the digest of its request with `description` and the charged cost must be the
+    /// approved digest. Then the scope holds the consumption, and its proposal ([`Granted::propose`]) reads the approval at its
     /// version and ends it with the changes of the operation, in one commit. So a second consumption, also at the same
     /// time, conflicts, and a crash before the commit leaves the approval and no operation.
     ///
@@ -814,10 +841,10 @@ impl Approvals {
     ///
     /// # Errors
     ///
-    /// [`Error::NotRequired`] if the permission of the scope needs no approval, and [`Error::Description`] for a
-    /// description that is empty or longer than [`DESCRIPTION_BYTES_MAX`]. The errors of [`Self::approved`].
-    /// [`Error::Operation`] if the operation is not the approved one: another agent, owner, audience, action, resource,
-    /// or description. [`Error::Grant`] with [`grant::Error::Revision`] for another revision of the grant.
+    /// [`Error::Cost`] for a permission with a budget and no charge in the scope. [`Error::NotRequired`] if the
+    /// operation needs no approval ([`Granted::needs_approval`]), and [`Error::Description`] for a description that is
+    /// empty or longer than [`DESCRIPTION_BYTES_MAX`]. The errors of [`Self::approved`]. [`Error::Operation`] if the
+    /// operation is not the approved one: another agent, owner, audience, action, resource, cost, or description. [`Error::Grant`] with [`grant::Error::Revision`] for another revision of the grant.
     pub async fn consume<S: Store>(
         &self,
         store: &mut S,
@@ -826,7 +853,8 @@ impl Approvals {
         description: &[u8],
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
-        (scope.approval() == Approval::Required).ok_or(Error::NotRequired)?;
+        (scope.budget().is_none() || scope.cost().is_some()).ok_or(Error::Cost)?;
+        scope.needs_approval().ok_or(Error::NotRequired)?;
         description_valid(description)?;
         let (approved, record, retired) = self.read(store, id, now).await?;
         let request = &approved.instance.request;
@@ -838,6 +866,7 @@ impl Approvals {
         same.ok_or(Error::Operation)?;
         (request.revision == scope.revision()).ok_or(Error::Grant(grant::Error::Revision))?;
         let executed = Request {
+            cost: scope.cost(),
             description: description.into(),
             ..request.clone()
         };
@@ -872,7 +901,7 @@ impl Approvals {
         let marked = grant.permissions.iter().any(|permission| {
             permission.resource == request.resource
                 && permission.action == request.action
-                && permission.approval == Approval::Required
+                && permission.approval.needs(request.cost)
         });
         marked.ok_or(Error::Grant(grant::Error::Permission))?;
         (*policy.version() == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
@@ -987,8 +1016,12 @@ fn draw<const N: usize>(random: &mut ChaCha20Rng) -> [u8; N] {
 /// The cause of a refused operation of approval. No error holds a byte of a description.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The permission of the scope needs no approval: the operation runs with its scope alone.
+    /// The operation needs no approval: the permission has no mark, or the cost is not over its threshold. The
+    /// operation runs with its scope alone.
     NotRequired,
+    /// The request states a cost for a permission with no budget, or no cost for a permission with a budget, or the
+    /// scope holds no charge of the cost of the operation ([`Granted::charge`]).
+    Cost,
     /// The description is empty or longer than [`DESCRIPTION_BYTES_MAX`].
     Description,
     /// The lifetime is zero or longer than [`LIFETIME_MAX`].
@@ -1040,6 +1073,7 @@ impl Recover for Error {
             | Self::Operation
             | Self::Retired(_)
             | Self::NotRequired
+            | Self::Cost
             | Self::Description
             | Self::Lifetime
             | Self::Form
@@ -1052,7 +1086,8 @@ impl Recover for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotRequired => f.write_str("the permission needs no approval"),
+            Self::NotRequired => f.write_str("the operation needs no approval"),
+            Self::Cost => f.write_str("the cost does not fit the budget of the permission"),
             Self::Description => f.write_str("the description is empty or too long"),
             Self::Lifetime => f.write_str("the lifetime is zero or too long"),
             Self::Form => f.write_str("the bytes are not the form of an approval request, or a form is too long"),

@@ -26,6 +26,9 @@ gives the explicit path, on the same mechanisms.
 - A permission can carry an **approval mark** (`Approval::Required`). The check gives the mark, and an operation of
   the permission then also needs a one-use approval of the owner ([Approve one operation of an
   agent](operation-approval.md)).
+- A permission can carry a **budget**: the most that its committed operations cost in each window of time. Within the
+  budget, the agent acts with no prompt. A **threshold** (`Approval::Above(threshold)`) asks the owner to approve each
+  operation whose cost is over it ([Set a budget](#set-a-budget)).
 - A key rotation of the agent keeps its grant: the grant names the agent identity, not its key. A credential of the
   old key refuses, so the agent presents a credential of its new key. A revocation of the grant, or of the agent,
   ends it.
@@ -53,7 +56,8 @@ gives the explicit path, on the same mechanisms.
 1. The owner signs in, and chooses the agent, the audiences, the permissions, and the deadline on a page of the
    application. Get a fresh user verification with `Fresh::check(&access, max_age, now)`.
 2. Make the `Draft`: its `audiences`, its `permissions`, and its `deadline`. Each `Permission` has a `resource`, an
-   `action`, and an `approval`: `Approval::NotRequired` or `Approval::Required`. A draft has 1 to `Limits::audiences` (8) audiences and 1 to `Limits::permissions` (32) permissions, each named
+   `action`, an `approval` (`Approval::NotRequired`, `Approval::Required`, or `Approval::Above(threshold)`), and a
+   `budget`, or `None` ([Set a budget](#set-a-budget)). A draft has 1 to `Limits::audiences` (8) audiences and 1 to `Limits::permissions` (32) permissions, each named
    once. A permission is the same as another one when it has the same resource and action. The deadline is the time
    since the Unix epoch, and the issue rounds it down to a whole second.
 3. Call `grants.issue(store, &fresh, &agent, &draft, &policy, now, random, &mut driver)`. It gives
@@ -69,7 +73,8 @@ commit refuses the commit.
 
 A change is an issue for an agent that has a grant. Call `grants.issue` with the new draft and a new fresh user
 verification. The commit writes a new revision and ends the earlier one, also in the restore journal. Extending the
-deadline and adding a permission each need this approval: no other operation changes a grant.
+deadline and adding a permission each need this approval: no other operation changes a grant. A change keeps the
+budgets whose unit and window stay the same ([Change a budget](#change-a-budget)).
 
 ## Get an agent credential
 
@@ -124,6 +129,97 @@ the scope at each use, and an operation that commits takes its proposal from the
 rotation, or a policy change stops the work at its next use and refuses a later commit.
 [Check the request of an agent](authorization.md#check-the-request-of-an-agent) gives the steps and the refusals.
 
+## Set a budget
+
+A budget lets the owner set a limit once, so the agent acts with no prompt within it. For example, alice lets her
+agent pay at most 500.00 EUR from `acct-1` each day, and she approves each payment over 100.00 EUR. The agent cannot
+spend more, also with concurrent requests.
+
+1. Give the permission a budget: `Budget::new(unit, limit, window)`.
+   - `unit` is an identifier of the application (`Id<Unit>`), such as `iso4217:EUR`.
+   - `limit` is a `NonZeroU64` in the smallest step of the unit, such as 50,000 cents.
+   - `window` is `Window::Grant`, one window from the issue of the budget to the grant deadline, or
+     `Window::Period(duration)`: windows of whole seconds, one after the other from the issue of the budget. A period
+     is at least `PERIOD_MIN` (60 seconds), and at most the time from the issue of the budget to the deadline.
+2. For a threshold, set `approval: Approval::Above(10_000)`, in the unit of the budget. A threshold needs a budget.
+3. Issue the grant with a fresh user verification of the owner ([Issue a grant](#issue-a-grant)).
+
+```rust
+use core::num::NonZeroU64;
+use core::time::Duration;
+use rsauthnz::grant::{Approval, Budget, Permission, Window};
+use rsauthnz::id::Id;
+
+let daily = Budget::new(
+    Id::new("iso4217", "EUR")?,
+    NonZeroU64::new(50_000).expect("a limit that is not zero"),
+    Window::Period(Duration::from_secs(86_400)),
+);
+let pay = Permission {
+    resource: Id::new("bank", "acct-1")?,
+    action: Id::new("bank", "payments.send")?,
+    approval: Approval::Above(10_000),
+    budget: Some(daily),
+};
+```
+
+The windows of a budget run from its issue, not by the calendar, so the core needs no time-zone data. A cap of the
+policy on the spending of the owner stays a check of the application in its operation.
+
+### Charge each operation
+
+Each operation of a permission with a budget states its cost. The route states the cost of the operation that it
+executes, never the claim of the agent.
+
+1. Check the request of the agent: `let mut scope = authz::check_agent(...).await?`. `scope.budget()` gives the
+   budget of the permission.
+2. Charge the cost: `scope.charge(store, &unit, cost, now).await?`, or `auth.charge(&mut scope, &unit, cost).await?`
+   on the short path. The check reads the record of the window that holds the earliest time of `now`, and the replay
+   floor, in one read. A cost over the rest of the window refuses at once with `Error::Spent`, before any effect, and
+   charges nothing.
+3. When `scope.needs_approval()` is `true`, consume the approval of the operation
+   ([Run the approved operation](operation-approval.md#run-the-approved-operation)).
+4. Propose with `scope.propose(operation, request, now)`, add the changes of the operation, and commit. The commit
+   reads the window record at its version, or its absence, and writes the new sum. It ends at the end of the window by
+   the clock of the binding. Its audit keeps the unit and the cost.
+
+A scope of a permission with a budget and no charge proposes nothing: `scope.propose` refuses with
+`transition::Error::Cost`. A cost of zero charges nothing. A conflict (recovery `Restart`) means that another operation
+charged the window first: check and charge again as a new operation.
+
+For an effect outside the store, such as a call to a payment provider, commit the proposal with the charge alone
+first, then run the effect. A failed effect keeps its charge, so the budget is never less strict than the effects. A
+lost reply of that commit is an unknown outcome: look up the operation identity (`driver.lookup`), and never charge
+again ([Lost responses and restore](#lost-responses-and-restore)).
+
+So in each window, the committed charges never pass the limit, also with concurrent operations on several servers.
+A budget limits what commits, not the rate of requests. One record for each permission and window serializes the
+commits of that permission. Near the start of a window, a reading with a large bound charges the window before it.
+When the clock of the binding passed the end of that window, the commit refuses, and the agent asks again.
+
+### Change a budget
+
+- A change of the grant keeps each budget with the same unit and window on the same permission: its windows and what
+  each one spent. A change of the limit or of the threshold keeps the spent sum.
+- A new unit or a new window starts a new budget: its windows start at the change, and the first one is empty. So does
+  a budget that the change adds.
+- A change that moves the deadline also moves the end of the window of a `Window::Grant` budget. That change commits
+  before the previous deadline. A change of a grant that ended starts each budget again.
+- A revocation ends each budget of the grant. A new grant starts new budgets.
+
+### Inspect a budget
+
+`grants.list` gives each grant with its permissions, so each budget with its `limit`, its `window`, its start
+(`budget.since()`), and its threshold (`permission.approval`). `grant.spent` gives the current window of each budget:
+`Spent` with the `resource`, the `action`, the `start` and the `end` of the window that holds the earliest time of the
+reading, and the `sum` of its committed charges.
+
+### Paths with no charge
+
+A path that commits no charge through the store of the authority never admits an action with a budget. A JWT access
+token of the bearer bridge, and the introspection of a reference token, name no such action
+([Formats and the revocation window](bearer-bridge.md#formats-and-the-revocation-window)).
+
 ## Record last use
 
 Each host keeps a `grant::Usage` table: `Usage::default()`, or `Usage::new(granularity, capacity)` with a granularity
@@ -163,11 +259,13 @@ The active-access page of the owner shows the sessions and the agents together:
 - The sessions: `sessions.list(store, &access, after, now)` ([Sign out, list, and revoke](sessions.md#sign-out-list-and-revoke)).
 - The agents: `grants.list(store, &access, after, now)`. It gives one `Page` of the agents of the owner, each a
   `Listed` with its `agent`, `name`, `route`, `created`, and `grant`. `grant` is the grant that did not end, with its
-  audiences, permissions, deadline, revision, and `last_use`, or `None`: the agent has no access. `last_use` is the
+  audiences, permissions, deadline, revision, `last_use`, and `spent` ([Inspect a budget](#inspect-a-budget)), or
+  `None`: the agent has no access. `last_use` is the
   start of the window of the last recorded use of the current revision, or `None`: a change shows no use until the
   next one. One range read gives at most `PAGE_MAX` (64) records: for each agent, its grant, the last use of the grant,
   and its entry, next to each other. A full page that ends within the records of an agent leaves that agent to the
-  next page. `page.next` is the key after which the next page starts, or `None`.
+  next page. `page.next` is the key after which the next page starts, or `None`. Then the list reads the window
+  record of each budget on the page, four keys in each store call.
 
 Each commit that binds an agent identity also writes its entry under its owner, on each route of
 [Enroll an agent](agent-enrollment.md#choose-a-route) and for each client of the bearer bridge. A revocation of the
@@ -187,6 +285,14 @@ reviews the agents on this page and revokes each one that they did not add.
 - **A restore.** The restore journal ends each revision that a change replaced and each grant that a revocation
   ended. A restore from a snapshot before a change thus gives no grant: the owner issues it again, and the new revision
   number is after each one that the store gave.
+- **A lost response of a charge.** The commit can have charged the budget. Look up the operation identity: the lookup
+  finds its one charge. Never charge again as a new operation.
+- **A restore and a budget.** A restore from an older snapshot can give a lower sum, while the effects of the lost
+  charges stay in the world. So each window that started at or before the replay floor of the restore refuses each
+  charge until it ends (`Error::Restored`), and the next window has the full limit. A `Window::Grant` window ends with
+  the grant: to give the agent a budget again before that, the owner changes the unit or the window, or revokes the
+  grant and issues a new one. A new budget starts after the replay floor: an issue some seconds after a restore or a
+  start refuses with `Error::Floor`, and proposes again in a moment.
 
 ## Operations
 
@@ -198,8 +304,11 @@ reviews the agents on this page and revokes each one that they did not add.
 | `grants.list(store, &access, after, now)` | The `Page` of the agents of the owner, each with its grant or none |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
 | `scope.enforce(store, &action, &resource, &policy, now)` | Checks the scope again at one use, such as one chunk of a stream |
-| `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner. A permission with the approval mark needs its consumed approval ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
-| `scope.agent()`, `scope.owner()`, `scope.revision()`, `scope.audience()`, `scope.action()`, `scope.resource()`, `scope.approval()` | The fields of the scope: the agent, its owner, the revision of the grant, the audience of the credential, the action on the resource, and the approval mark |
+| `Budget::new(unit, limit, window)` | The budget of a permission ([Set a budget](#set-a-budget)) |
+| `scope.charge(store, &unit, cost, now)`, `auth.charge(&mut scope, &unit, cost)` | Puts the charge of the cost into the scope, after the check of the rest of the window |
+| `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner. A permission with a budget needs its charge, and an operation that needs an approval needs its consumption ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
+| `scope.agent()`, `scope.owner()`, `scope.revision()`, `scope.audience()`, `scope.action()`, `scope.resource()`, `scope.approval()`, `scope.budget()`, `scope.cost()` | The fields of the scope: the agent, its owner, the revision of the grant, the audience of the credential, the action on the resource, the approval mark, the budget, and the charged cost |
+| `scope.needs_approval()` | Whether the operation needs an approval of the owner: the mark, or a charged cost over the threshold |
 | `grant::statement(&authority, &agent, &audience, lifetime)` | The bytes that the proof of a credential request binds |
 | `grant::Body::parse(json)`, `body.request()` | The JSON body of a credential request, and its `grant::Request` |
 | `grants.credential(store, request, &issuer, &policy, now, &mut driver)` | The `grant::Pending` issue of an agent credential |
@@ -213,9 +322,10 @@ reviews the agents on this page and revokes each one that they did not add.
 The cost class of each operation that reads the store is `Verify` ([Admit rsauthnz work](admission.md)). An issue
 makes two keyed lookups and one policy decision for each permission of the draft. A credential request makes two
 keyed lookups and checks one composite proof. A check reads two keys in one read, makes one SHA-256 digest, and makes
-one policy decision. Each `enforce` reads two keys in one read. `usage.note` is one lookup in memory, and a record of
+one policy decision. Each `enforce` reads two keys in one read, and a charge reads two keys in one read. An issue with
+a new budget reads the replay floor too. `usage.note` is one lookup in memory, and a record of
 a last use is one keyed lookup. A revocation makes one keyed lookup, and a listing one range read of at most 64
-records. Run the signature of custody in the `External` cost class.
+records and one store call for each four budgets on the page. Run the signature of custody in the `External` cost class.
 
 ## Errors
 
@@ -228,6 +338,11 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Limit(limit)` | The draft has more than `Limits::audiences` audiences or `Limits::permissions` permissions | Correct the draft, or raise the limit |
 | `Error::Deadline` | The deadline is not after the time of the reading | Give a later deadline |
 | `Error::Authority` | The owner holds none of the requested permissions, or does not hold the permission of a use now | Refuse |
+| `Error::Budget` | A budget of the draft is not valid: a threshold with no budget, or a period under 60 seconds, not of whole seconds, or longer than the time from the start of the budget to the deadline | Correct the draft |
+| `Error::Floor` | A new budget starts at or before the replay floor of the store: a start or a restore set it some seconds ago | Propose again in a moment (`Restart`) |
+| `Error::Unit` | The unit of the cost is not the unit of the budget | Refuse |
+| `Error::Spent` | The cost is over the rest of the budget in its window. Nothing is charged | Refuse. The next window has the full limit, or the owner raises the limit |
+| `Error::Restored` | The window started at or before the replay floor of a restore, which can have lost charges of it | Refuse until the window ends |
 | `Error::NotEnrolled` | The store holds no identity of the agent, or the agent has another owner | Refuse |
 | `Error::NoGrant` | The agent has no grant of the owner: none was given, it was revoked, or the agent was revoked | Refuse |
 | `Error::Retired(primitive)` | The authority retired each component of the key of the agent, of the issuer key, or of the proof ([Retire a broken algorithm](algorithm-retirement.md)) | The agent rotates its key under an accepted composite, or enrolls again |
@@ -249,6 +364,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Time` | The time reading has no bound | Use a reading with a bound |
 | `Error::Driver` | The commit driver does not serve, or its counter has no next value | Follow its recovery |
 | `Error::Transition` | The proposal refuses | Follow its recovery |
+| `transition::Error::Cost` | `scope.propose` of a permission with a budget, with no charge | Charge the cost first |
 
 ## Limits
 
@@ -257,6 +373,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 - One grant has one deadline. Two deadlines for one agent need two grants, so they need two agents.
 - The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
   with the consumption of a one-use approval ([Approve one operation of an agent](operation-approval.md)).
+- A permission has at most one budget, in one unit. A budget limits what commits, not the rate of requests.
 - A host records last use at the start of a window. The page can thus show a use up to one granularity before the
   latest one, and a restore from an older snapshot can show an earlier one. Last use gives no authority.
 
@@ -273,4 +390,9 @@ audience. They cover repeated checks in one window, a second host, a full table,
 a grant. The tests cover a credential of another authority, of another owner, of an earlier revision, and of a key
 that a rotation replaced. They also cover the audit of an operation of an agent, an agent actor outside a scope, a
 revocation during a streamed response with pending work, and a policy change, a rotation, and a change during a
-scope.
+scope. The budget tests cover two operations that each need the last units of a window, a cost over the rest, a cost
+in another unit, and an operation that states no cost. They also cover a commit after the end of its window by the
+clock of the binding, a change of the limit and of the unit, a revocation, and an extension past the previous deadline
+with an expiry pass. They cover a restore from an older snapshot, a new budget at the replay floor of a restore, a
+lost reply of a charge, the audit of a charge alone, and a threshold. The conformance case `BudgetCharge` passes on
+the memory binding ([Conformance](conformance.md)).

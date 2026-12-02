@@ -543,7 +543,7 @@ fn the_commit_writes_the_audit_and_the_outcome_as_records_that_a_keyed_read_find
         let record = ready(store.read(&Kind::Audit.key(b"op-1").unwrap())).unwrap().unwrap();
         assert_eq!(record.end, None);
         let expected = Value::Array(vec![
-            Value::Text("rsauthnz.store.audit.2"),
+            Value::Text("rsauthnz.store.audit.3"),
             actor.to_cbor(),
             Value::Null,
             action.to_cbor(),
@@ -556,6 +556,7 @@ fn the_commit_writes_the_audit_and_the_outcome_as_records_that_a_keyed_read_find
                 Value::Bytes(invitation.as_bytes()),
                 Value::Bytes(credential.as_bytes()),
             ]),
+            Value::Null,
         ]);
         assert_eq!(cbor::decode(&record.data, Limits::default()).unwrap(), expected);
         assert_eq!(

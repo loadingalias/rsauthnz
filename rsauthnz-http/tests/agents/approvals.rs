@@ -5,6 +5,7 @@ use core::pin::Pin;
 
 use rsauthnz::approval::{self, InstanceId};
 use rsauthnz::cbor::Value;
+use rsauthnz::id::Unit;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::OperationId;
 
@@ -188,4 +189,81 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
         "{statuses:?}"
     );
     assert_eq!(ready(other).status(), StatusCode::OK);
+}
+
+/// Contract: through the routes, the owner grants a budget with a threshold, and the route charges the cost of each
+/// operation. An operation at the threshold commits with no approval. An operation over it asks with its cost, the
+/// review shows the cost, and the approval of that cost serves the operation. The agents page gives the spent sum.
+#[test]
+fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with_its_cost() {
+    let site = Site::new("budget");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":1000,"threshold":50}}"#;
+    let (_, credential) = site.granted(&mut alice, &key, budget);
+    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+    site.advance(60);
+    let (action, resource, eur) = (
+        id::<Action>("test:doc.read"),
+        id::<Resource>("test:doc-1"),
+        id::<Unit>("iso4217:EUR"),
+    );
+    let auth = site.routes.auth();
+    // The route of the application: the check of the signed request of the agent, the charge, and the commit.
+    let scope = |nonce: u8, cost: u64| {
+        let request = Request::post("https://app.example/docs/doc-1/publish")
+            .body(Vec::new())
+            .expect("a request");
+        let request = site.signed(&key, &credential, request, nonce);
+        let mut scope = ready(site.routes.agent(&request, &action, &resource)).expect("a scope");
+        ready(auth.charge(&mut scope, &eur, cost)).expect("a charge");
+        scope
+    };
+    let commit = |scope: &rsauthnz::authz::Granted, name: &str| {
+        let now = site.now();
+        let operation = OperationId::new(name.as_bytes()).expect("an operation identity");
+        let proposal = scope.propose(operation, Value::Null, now).expect("a proposal");
+        let mut slot = ready(auth.slot()).expect("a slot");
+        ready(slot.commit(proposal, Plan::default(), now)).expect("the commit of the operation");
+    };
+    let small = scope(1, 50);
+    assert!(!small.needs_approval());
+    commit(&small, "publish-1");
+
+    let mut large = scope(2, 60);
+    assert!(large.needs_approval());
+    let body = format!(r#"{{"resource":"test:doc-1","action":"test:doc.read","description":"{PUBLISH}","cost":60}}"#);
+    let request = Request::post("https://app.example/approvals")
+        .header("content-type", "application/json")
+        .body(body.into_bytes())
+        .expect("a request");
+    let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 3)));
+    let asked = String::from_utf8(asked.into_body()).expect("text");
+    let instance = member(&asked, "instance").to_owned();
+    let review = format!(r#"{{"instance":"{instance}"}}"#);
+    let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
+    assert!(reviewed.contains(r#""cost":60"#), "{reviewed}");
+    let mut challenge = [0; 32];
+    Url.decode(member(&reviewed, "challenge").as_bytes(), &mut challenge)
+        .expect("base64url");
+    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge.to_vec(), handle).json();
+    assert_eq!(
+        site.post(
+            &mut alice,
+            &format!("/approvals/approve?instance={instance}"),
+            &by_alice
+        ),
+        "{}"
+    );
+    let id = InstanceId::parse(&instance).expect("an identity");
+    ready(auth.approval_consume(&mut large, &id, PUBLISH.as_bytes())).expect("a consumption");
+    commit(&large, "publish-2");
+
+    let (status, list) = site.send(&mut alice, "GET", "/agents", b"");
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list.contains(r#""threshold":50"#) && list.contains(r#""sum":110"#),
+        "{list}"
+    );
 }

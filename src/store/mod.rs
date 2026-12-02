@@ -92,7 +92,7 @@ impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
 impl<R: core::error::Error, S: core::error::Error> core::error::Error for Failure<R, S> {}
 
 /// The first item of the CBOR form of an audit record. Its number changes with the form.
-const AUDIT_FORM: &str = "rsauthnz.store.audit.2";
+const AUDIT_FORM: &str = "rsauthnz.store.audit.3";
 
 /// The kind of a record in the store. The first byte of the key of a record names its kind ([`Kind::key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -198,6 +198,11 @@ pub enum Kind {
     /// digest of its handle, until its end. It is not one-use, so a restore keeps it, and introspection reads the current
     /// grant.
     BridgeToken = 37,
+    /// The sum of the charges of one window of the budget of one permission of a grant ([`crate::grant::Budget`]). Each
+    /// commit that charges the budget reads it at its version, or its absence, and writes the new sum. It ends with its
+    /// window, and it is not an anchor, so a restore can give a lower sum: the replay floor then refuses each window
+    /// that started before it.
+    Budget = 38,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -212,7 +217,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 38] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -250,6 +255,7 @@ impl Kind {
         Self::Retired,
         Self::BridgeRefresh,
         Self::BridgeToken,
+        Self::Budget,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -290,7 +296,8 @@ impl Kind {
             | Self::Account
             | Self::Site
             | Self::Retired
-            | Self::BridgeToken => None,
+            | Self::BridgeToken
+            | Self::Budget => None,
         }
     }
 
@@ -389,6 +396,7 @@ impl Kind {
             | Self::BridgeCode
             | Self::BridgeRefresh
             | Self::BridgeToken
+            | Self::Budget
             | Self::Name
             | Self::Account
             | Self::Site
@@ -1143,8 +1151,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 }
 
 /// The audit record of `proposal`, which its commit writes. Its key is [`Kind::Audit`] with the operation identity,
-/// so [`Store::read`] finds the audit of a commit. Its record form is the CBOR array `["rsauthnz.store.audit.2",
-/// actor, owner, action, time, keys]`:
+/// so [`Store::read`] finds the audit of a commit. Its record form is the CBOR array `["rsauthnz.store.audit.3",
+/// actor, owner, action, time, keys, cost]`:
 ///
 /// - `actor` and `action` are the canonical forms of [`Audit::actor`](transition::Audit::actor) and
 ///   [`Audit::action`](transition::Audit::action).
@@ -1154,6 +1162,7 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 ///   and the bound is null when it is unknown. The source is 1 for the system clock, 2 for the caller, and 0 for
 ///   another source.
 /// - `keys` is the key of each change of the proposal, in order.
+/// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
 ///
 /// The record has no end: the binding sets the end from its retention.
 ///
@@ -1190,6 +1199,9 @@ pub fn audit_record(proposal: &Proposal) -> (Key, Record) {
                 .map(|change| Value::Bytes(change.key().as_bytes()))
                 .collect(),
         ),
+        proposal.cost().map_or(Value::Null, |(unit, cost)| {
+            Value::Array(vec![unit.to_cbor(), Value::Unsigned(cost)])
+        }),
     ]);
     let key = Kind::Audit
         .key(proposal.operation().id.as_bytes())

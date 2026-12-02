@@ -7,6 +7,7 @@ use rsauthnz::approval::{
     self, Approvals, Approved, DESCRIPTION_BYTES_MAX, Instance, InstanceId, LIFETIME_MAX, PENDING_MAX, Request,
 };
 use rsauthnz::crypto::Primitive;
+use rsauthnz::grant::Window;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::retire::Retirement;
 use rsauthnz::store::{self, Progress};
@@ -43,7 +44,8 @@ impl Grantor {
         grantor
     }
 
-    /// The instance of the approval of `description` for `scope`, which ends after `lifetime`, at `seconds`.
+    /// The instance of the approval of `description` for `scope`, which ends after `lifetime`, at `seconds`. The agent
+    /// states the cost that the scope charged.
     fn ask(
         &mut self,
         scope: &Granted,
@@ -57,6 +59,7 @@ impl Grantor {
             &mut site.node.memory,
             scope,
             description,
+            scope.cost(),
             lifetime,
             at(seconds),
             &mut site.random,
@@ -68,7 +71,7 @@ impl Grantor {
     }
 
     /// Runs the expiry pass of the store at `seconds` to its end.
-    fn expire(&mut self, seconds: u64) {
+    pub(super) fn expire(&mut self, seconds: u64) {
         let node = &mut self.world.site.node;
         let instance = node.driver.instance().expect("the serving instance");
         let mut pass = || {
@@ -196,7 +199,7 @@ fn two_requests_with_identical_descriptions_get_different_instances_and_challeng
 
 /// Contract: the challenge is the SHA-256 digest of the canonical form `["rsauthnz.approval.challenge.1", id, nonce,
 /// request]`, so an auditor with the description and the fields of the instance calculates it again. The request names
-/// the grant, the audience, the action on the resource, and the end.
+/// the grant, the audience, the action on the resource, the end, and the cost.
 #[test]
 fn the_challenge_recomputes_from_the_fields_of_the_instance_and_the_description() {
     let mut grantor = Grantor::deployer();
@@ -212,11 +215,12 @@ fn the_challenge_recomputes_from_the_fields_of_the_instance_and_the_description(
         action: action("repo.deploy"),
         resource: resource("repo-x"),
         expires: time(31 + 60),
+        cost: None,
         description: DEPLOY.into(),
     };
     assert_eq!(instance.request, request);
     let form = Value::Array(vec![
-        Value::Text("rsauthnz.approval.request.1"),
+        Value::Text("rsauthnz.approval.request.2"),
         request.authority.to_cbor(),
         request.agent.to_cbor(),
         request.owner.to_cbor(),
@@ -225,6 +229,7 @@ fn the_challenge_recomputes_from_the_fields_of_the_instance_and_the_description(
         request.action.to_cbor(),
         request.resource.to_cbor(),
         Value::Unsigned(START.as_secs() + 91),
+        Value::Null,
         Value::Bytes(DEPLOY),
     ]);
     let form = cbor::encode(&form, Limits::default()).expect("a request form");
@@ -711,4 +716,42 @@ fn after_a_restore_the_agent_asks_again() {
     node.driver.restore(at(35)).expect("a restore");
     node.run();
     grantor.committed(&scope, 36);
+}
+
+/// Contract: with a threshold, an operation whose cost is over it needs an approval of the owner, and the approval binds
+/// the cost: an approval of one cost does not serve an operation of another cost. An operation at the threshold or
+/// under it needs no approval.
+#[test]
+fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
+    let above = Permission {
+        approval: Approval::Above(50),
+        ..super::budgets::pay(1_000, Window::Grant)
+    };
+    let mut grantor = Grantor::payer(above, time(3600));
+    let small = grantor.charged(50, 31).expect("a charge");
+    assert!(!small.needs_approval());
+    assert_eq!(
+        grantor.ask(&small, DEPLOY, MINUTE, 31).err(),
+        Some(approval::Error::NotRequired)
+    );
+    assert!(matches!(grantor.paid(&small, "pay-1", 31), Outcome::Accepted(_)));
+
+    let mut large = grantor.charged(60, 32).expect("a charge");
+    assert!(large.needs_approval());
+    let operation = OperationId::new(b"pay-2").expect("an operation identity");
+    assert_eq!(
+        large.propose(operation, Value::Null, at(32)).err(),
+        Some(transition::Error::Approval)
+    );
+    let instance = grantor.committed(&large, 32);
+    grantor.approved_by_alice(&instance, 33);
+    let mut other = grantor.charged(70, 34).expect("a charge");
+    assert_eq!(
+        grantor.consume(&mut other, &instance.id, DEPLOY, 34),
+        Err(approval::Error::Operation)
+    );
+    grantor
+        .consume(&mut large, &instance.id, DEPLOY, 34)
+        .expect("a consumption");
+    assert!(matches!(grantor.paid(&large, "pay-2", 34), Outcome::Accepted(_)));
 }

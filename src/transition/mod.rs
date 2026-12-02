@@ -63,7 +63,7 @@ use rscrypto::{ChaCha20Rng, SecretVec};
 
 use crate::cbor::{self, Value};
 use crate::crypto;
-use crate::id::{Action, AuthorityVersion, Human, Id, Principal};
+use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::{Limit, Limits};
 use crate::store::Kind;
 use crate::time::Reading;
@@ -465,6 +465,9 @@ pub struct Proposal {
     /// The human owner of the agent of [`Audit::actor`], which the audit record names. Only this crate sets it, from
     /// the identity record of the agent, so the caller of a proposal cannot omit or substitute the owner.
     owner: Option<Id<Human>>,
+    /// The unit and the cost of an operation that charges a budget, which the audit record keeps. Only the charge of a
+    /// scope sets it ([`Granted::propose`](crate::authz::Granted::propose)).
+    cost: Option<(Id<Unit>, u64)>,
     dependencies: Vec<Dependency>,
     changes: Vec<Change>,
     intents: Vec<Intent>,
@@ -505,6 +508,7 @@ impl Proposal {
             operation: Operation { id, binding },
             audit,
             owner: None,
+            cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
             intents: Vec::new(),
@@ -639,6 +643,17 @@ impl Proposal {
         self.owner = Some(owner);
     }
 
+    /// Records the unit and the cost of the charge of a budget, which the audit record keeps.
+    pub(crate) fn charge(&mut self, unit: Id<Unit>, cost: u64) {
+        self.cost = Some((unit, cost));
+    }
+
+    /// The unit and the cost of the operation, for an operation that charges a budget, or `None`.
+    #[must_use]
+    pub fn cost(&self) -> Option<(&Id<Unit>, u64)> {
+        self.cost.as_ref().map(|(unit, cost)| (unit, *cost))
+    }
+
     /// The reads of the decision, in the order of the first read of each policy and record.
     #[must_use]
     pub fn dependencies(&self) -> &[Dependency] {
@@ -664,6 +679,7 @@ impl Proposal {
             operation,
             audit,
             owner: None,
+            cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
             intents: Vec::new(),
@@ -848,6 +864,9 @@ pub enum Error {
     /// The permission of the scope needs a one-use approval of its owner, and the scope holds no consumption of one.
     /// Consume the approval of the operation first ([`Approvals::consume`](crate::approval::Approvals::consume)).
     Approval,
+    /// The permission of the scope has a budget, and the scope holds no charge of the cost of the operation. State the
+    /// cost of the operation that executes first ([`Granted::charge`](crate::authz::Granted::charge)).
+    Cost,
 }
 
 /// The recovery of a refusal: the action of its caller. Each error that a request can reach implements it, so a
@@ -875,7 +894,8 @@ impl Recover for Error {
             | Self::Prepared
             | Self::Expired
             | Self::Agent
-            | Self::Approval => Recovery::Refuse,
+            | Self::Approval
+            | Self::Cost => Recovery::Refuse,
         }
     }
 }
@@ -900,6 +920,7 @@ impl fmt::Display for Error {
             Self::Agent => f.write_str("the actor is an agent, which acts only under the scope of its grant"),
             Self::Closed => f.write_str("recovery closed the operation, which did not commit and never commits"),
             Self::Approval => f.write_str("the permission needs a one-use approval, and the scope consumes none"),
+            Self::Cost => f.write_str("the permission has a budget, and the scope holds no charge of the cost"),
         }
     }
 }

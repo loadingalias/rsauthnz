@@ -601,6 +601,10 @@ pub(super) struct Reserving {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each holder boxes its one reservation (`Work::Reserve`, `StartPhase::Reserve`), so the phase takes its largest size once; a box of a variant adds an allocation to each phase change"
+)]
 enum ReservePhase {
     Begin,
     Refresh(Refreshing),

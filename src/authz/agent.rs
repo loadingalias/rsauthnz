@@ -13,8 +13,9 @@ use crate::cose::PublicKey;
 use crate::credential::Subject;
 use crate::crypto::{Algorithm, Authentication};
 use crate::evidence::Evidence;
-use crate::grant::{self, Approval, Error, Failure, Grant, Grants, LastUse};
-use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource};
+use crate::grant::budget::Charge;
+use crate::grant::{self, Approval, Budget, Error, Failure, Grant, Grants, LastUse};
+use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::Limits;
 use crate::store::{Record, Store};
 use crate::time::Reading;
@@ -112,6 +113,8 @@ pub async fn check_agent<S: Store>(
         action: action.clone(),
         resource: resource.clone(),
         approval: permission.approval,
+        budget: permission.budget.clone(),
+        charge: None,
         deadline: grant.deadline.min(expires).min(artifact.end()),
         ends: grant.deadline,
         policy: grant.policy,
@@ -138,6 +141,10 @@ pub struct Granted {
     action: Id<Action>,
     resource: Id<Resource>,
     approval: Approval,
+    /// The budget of the permission.
+    budget: Option<Budget>,
+    /// The charge of the cost of the operation to the budget ([`Self::charge`]).
+    charge: Option<Charge>,
     deadline: Duration,
     /// The grant deadline.
     ends: Duration,
@@ -213,22 +220,65 @@ impl Granted {
         self.authentication
     }
 
+    /// States the cost of the operation that executes, `cost` in the smallest step of `unit`, for a permission with a
+    /// budget ([`grant::Budget`]). The route states the cost from the operation that it executes, never from a claim of
+    /// the agent. The check reads the record of the window that holds the earliest time of `now`, and the replay floor,
+    /// from one store state. It refuses a cost over the rest of the window at once, before any effect. The scope then
+    /// holds the charge, and its proposal ([`Self::propose`]) reads both records at their versions, writes the new sum,
+    /// and ends at the end of the window. So in each window, the committed charges never pass the limit, also with
+    /// concurrent operations: of two operations that each need the last unit, one commits and one conflicts. A cost of
+    /// zero charges nothing. A permission with no budget charges nothing, and the call reads nothing.
+    ///
+    /// Charge before an effect outside the store: commit the proposal with its audit first, then run the effect. A
+    /// failed effect keeps its charge. A lost reply of the commit is an unknown outcome: look it up with the operation
+    /// identity, and never charge again.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unit`] if `unit` is not the unit of the budget, and [`Error::Spent`] if the cost is over the rest of
+    /// the window. [`Error::Restored`] if the window started at or before the replay floor of the store: each charge of
+    /// it refuses until it ends. [`Error::Record`] for a record with no valid form, [`Error::Time`] if `now` has no
+    /// bound, and [`Failure::Store`] if the read fails.
+    pub async fn charge<S: Store>(
+        &mut self,
+        store: &mut S,
+        unit: &Id<Unit>,
+        cost: u64,
+        now: Reading,
+    ) -> Result<(), Failure<S::Error>> {
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        let earliest = now.earliest().map_err(Error::Time)?;
+        let permission = (&self.resource, &self.action);
+        let grant = (&self.grant.0, &self.grant.1, self.ends);
+        let charge = Charge::new(store, budget, permission, grant, unit, cost, earliest, self.limits).await?;
+        self.charge = Some(charge);
+        Ok(())
+    }
+
     /// The proposal of an operation of the agent that commits, with the operation identity `operation` and the request
     /// `request` of the application. The audit names the agent as the actor, its owner as a separate field, and the
     /// action of the scope. The commit reads the identity, the grant, and the policy version of the check, so a
     /// revocation, a change, or a relevant policy change before the commit refuses it, and it refuses at or after the
     /// deadline. Add the changes of the operation to the proposal. Its request is `[resource, request]`.
     ///
-    /// A permission with the approval mark needs the consumption of a one-use approval of the owner in the scope
-    /// ([`Approvals::consume`](crate::approval::Approvals::consume)). The proposal then reads the approval at its
-    /// version and ends it, so the approval and the operation commit together or not at all, and it ends at the end of
-    /// the approval.
+    /// A permission with a budget needs the charge of the cost of the operation in the scope ([`Self::charge`]). The
+    /// proposal then charges the window, and the audit keeps the cost.
+    ///
+    /// A permission with the approval mark, or with a threshold that the cost passes, needs the consumption of a
+    /// one-use approval of the owner in the scope ([`Approvals::consume`](crate::approval::Approvals::consume)). The
+    /// proposal then reads the approval at its version and ends it, so the approval and the operation commit together
+    /// or not at all, and it ends at the end of the approval.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
-    /// [`transition::Error::Approval`] for a permission with the approval mark and no consumption in the scope.
+    /// [`transition::Error::Cost`] for a permission with a budget and no charge in the scope.
+    /// [`transition::Error::Approval`] for an operation that needs an approval and no consumption in the scope.
     /// [`transition::Error::Request`] if the request has no CBOR encoding within the limits of the grants.
     pub fn propose(
         &self,
@@ -236,15 +286,29 @@ impl Granted {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, transition::Error> {
-        let consumption = match (self.approval, &self.consumption) {
-            (Approval::Required, None) => return Err(transition::Error::Approval),
-            (_, consumption) => consumption,
-        };
+        (self.budget.is_none() || self.charge.is_some()).ok_or(transition::Error::Cost)?;
+        (!self.needs_approval() || self.consumption.is_some()).ok_or(transition::Error::Approval)?;
         let mut proposal = self.proposal(operation, self.action.clone(), request, now)?;
-        if let Some(consumption) = consumption {
+        if let Some(consumption) = &self.consumption {
             consumption.apply(&mut proposal)?;
         }
+        if let Some(charge) = &self.charge {
+            charge.apply(&mut proposal)?;
+        }
         Ok(proposal)
+    }
+
+    /// Whether the operation needs a one-use approval of the owner: the permission has the approval mark, or the cost
+    /// of the charge in the scope ([`Self::charge`]) is over the threshold of the permission.
+    #[must_use]
+    pub fn needs_approval(&self) -> bool {
+        self.approval.needs(self.cost())
+    }
+
+    /// The cost of the charge in the scope ([`Self::charge`]), or `None`.
+    #[must_use]
+    pub fn cost(&self) -> Option<u64> {
+        self.charge.as_ref().map(|charge| charge.cost)
     }
 
     /// The proposal of [`Self::propose`] whose audit names `action`, such as the approval request of the operation.
@@ -322,6 +386,13 @@ impl Granted {
     #[must_use]
     pub const fn approval(&self) -> Approval {
         self.approval
+    }
+
+    /// The budget of the permission, or `None`. An operation of a permission with a budget states its cost
+    /// ([`Self::charge`]).
+    #[must_use]
+    pub const fn budget(&self) -> Option<&Budget> {
+        self.budget.as_ref()
     }
 
     /// The last use of the grant in the window that starts at `window` ([`grant::Usage::note`]).

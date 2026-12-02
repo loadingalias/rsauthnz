@@ -43,17 +43,17 @@
 //! | `POST /agents/approve` | `{"code":…,"accountId":…}` | `{"redirect":…}` to the loopback listener of the agent, or `{}`. Needs a fresh user verification |
 //! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
 //! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end |
-//! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse"}`, or null for an agent with no access |
-//! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval"}]}` | The grant after the commit. Needs a fresh user verification |
+//! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
+//! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}` | The grant after the commit. Needs a fresh user verification |
 //! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends |
 //! | `POST /oauth/authorization` | `{"query":…}` | The OAuth request of the consent page: `{"client","resource","requested"}`, or `{"redirect":…}` |
 //! | `POST /oauth/approve` | `{"query":…,"deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Needs a fresh user verification |
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
-//! | `POST /approvals` | JSON of an agent: `{"resource","action","description"}` | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. The request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
+//! | `POST /approvals` | JSON of an agent: `{"resource","action","description","cost"}`, with `cost` for a permission with a budget | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. The request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
 //! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}` or `{"status":"approved"}`. The identity of the instance is a capability for its status |
-//! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","description","expires","options"}`, with the request options of the passkey assertion over its challenge |
+//! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","description","cost","expires","options"}`, with the request options of the passkey assertion over its challenge |
 //! | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval by the owner, with user verification |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!

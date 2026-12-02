@@ -22,7 +22,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
@@ -35,14 +35,17 @@ use crate::crypto;
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::{Limit, Limits};
 use crate::session::Access;
+use crate::store::driver::record;
 use crate::store::driver::{self, Driver, Plan};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
+pub use self::budget::{Budget, PERIOD_MIN, Window};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
 pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 
+pub(crate) mod budget;
 mod credential;
 mod usage;
 
@@ -55,8 +58,11 @@ const GRANT_KEY_BYTES: usize = 33;
 /// The records of one range read of [`Grants::list`].
 const PAGE: NonZeroUsize = NonZeroUsize::new(PAGE_MAX).expect("the bound is not zero");
 
-/// The first item of the record form of a grant, and the domain of the key of a grant.
-const FORM: &str = "rsauthnz.grant.1";
+/// The domain of the key of a grant.
+const KEY: &str = "rsauthnz.grant.1";
+
+/// The first item of the record form of a grant.
+const FORM: &str = "rsauthnz.grant.2";
 
 /// The domain of the locator of an owner, which starts the key of each grant of the owner.
 const OWNER: &str = "rsauthnz.grant.owner.1";
@@ -77,6 +83,21 @@ pub enum Approval {
     /// The operation also needs a one-use approval of the owner. The check gives the mark
     /// ([`Granted::approval`](crate::authz::Granted::approval)).
     Required,
+    /// An operation whose cost is over this threshold, in the unit of the budget of the permission, also needs a
+    /// one-use approval of the owner that binds its cost. The permission needs a budget.
+    Above(u64),
+}
+
+impl Approval {
+    /// Whether an operation of the cost `cost` needs a one-use approval of the owner: always with the mark, and over
+    /// the threshold with a threshold.
+    pub(crate) fn needs(self, cost: Option<u64>) -> bool {
+        match self {
+            Self::NotRequired => false,
+            Self::Required => true,
+            Self::Above(threshold) => cost.is_some_and(|cost| cost > threshold),
+        }
+    }
 }
 
 /// A resource permission of a grant: an action on a resource, both identifiers of the application.
@@ -88,6 +109,26 @@ pub struct Permission {
     pub action: Id<Action>,
     /// Whether an operation needs a one-use approval of the owner.
     pub approval: Approval,
+    /// The most that the committed operations cost in each window, or `None` for no limit. An operation of a
+    /// permission with a budget states its cost ([`Granted::charge`](crate::authz::Granted::charge)), and its commit
+    /// charges the budget.
+    pub budget: Option<Budget>,
+}
+
+/// The current window of the budget of one permission of a grant ([`Grants::list`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spent {
+    /// The resource of the permission.
+    pub resource: Id<Resource>,
+    /// The action of the permission.
+    pub action: Id<Action>,
+    /// The start of the window that holds the earliest time of the reading of the list, as the time since the Unix
+    /// epoch.
+    pub start: Duration,
+    /// The end of the window, as the time since the Unix epoch.
+    pub end: Duration,
+    /// The sum of the committed charges of the window, in the smallest step of the unit of the budget.
+    pub sum: u64,
 }
 
 /// What the owner approves for the grant of an agent ([`Grants::issue`]).
@@ -125,12 +166,15 @@ pub struct Grant {
     /// The start of the window of the last use of this revision that a host recorded ([`Grants::record`]), as the time
     /// since the Unix epoch, or `None`. Only [`Grants::list`] gives it.
     pub last_use: Option<Duration>,
+    /// The current window of each budget of the grant, in the order of its permissions. Only [`Grants::list`] gives it.
+    pub spent: Vec<Spent>,
 }
 
 impl Grant {
-    /// The record form: `["rsauthnz.grant.1", owner, agent, audiences, permissions, deadline, policy, issued]`. Each
-    /// permission is `[resource, action, approval]`, with 1 for an approval mark and 0 for none, and each time is in
-    /// whole seconds.
+    /// The record form: `["rsauthnz.grant.2", owner, agent, audiences, permissions, deadline, policy, issued]`. Each
+    /// permission is `[resource, action, approval, budget]`. The approval is 0 for no mark, 1 for the mark, and
+    /// `[threshold]` for a threshold. The budget is null, or `[unit, limit, window, since]`, with the period of the
+    /// window in seconds, or 0 for the whole grant. Each time is in whole seconds.
     fn form(&self) -> Box<[u8]> {
         let audiences = self.audiences.iter().map(Id::to_cbor).collect();
         let permissions = self
@@ -138,13 +182,23 @@ impl Grant {
             .iter()
             .map(|permission| {
                 let approval = match permission.approval {
-                    Approval::NotRequired => 0,
-                    Approval::Required => 1,
+                    Approval::NotRequired => Value::Unsigned(0),
+                    Approval::Required => Value::Unsigned(1),
+                    Approval::Above(threshold) => Value::Array(vec![Value::Unsigned(threshold)]),
                 };
+                let budget = permission.budget.as_ref().map_or(Value::Null, |budget| {
+                    Value::Array(vec![
+                        budget.unit.to_cbor(),
+                        Value::Unsigned(budget.limit.get()),
+                        Value::Unsigned(budget.window.seconds()),
+                        Value::Unsigned(budget.since().as_secs()),
+                    ])
+                });
                 Value::Array(vec![
                     permission.resource.to_cbor(),
                     permission.action.to_cbor(),
-                    Value::Unsigned(approval),
+                    approval,
+                    budget,
                 ])
             })
             .collect();
@@ -188,18 +242,46 @@ impl Grant {
                 let Value::Array(fields) = permission else {
                     return None;
                 };
-                let [resource, action, Value::Unsigned(approval)] = fields.as_slice() else {
+                let [resource, action, approval, budget] = fields.as_slice() else {
                     return None;
                 };
                 let approval = match approval {
-                    0 => Approval::NotRequired,
-                    1 => Approval::Required,
+                    Value::Unsigned(0) => Approval::NotRequired,
+                    Value::Unsigned(1) => Approval::Required,
+                    Value::Array(threshold) => match threshold.as_slice() {
+                        [Value::Unsigned(threshold)] => Approval::Above(*threshold),
+                        _ => return None,
+                    },
                     _ => return None,
                 };
+                let budget = match budget {
+                    Value::Null => None,
+                    Value::Array(items) => {
+                        let [
+                            unit,
+                            Value::Unsigned(limit),
+                            Value::Unsigned(window),
+                            Value::Unsigned(since),
+                        ] = items.as_slice()
+                        else {
+                            return None;
+                        };
+                        let mut budget = Budget::new(
+                            Id::from_cbor(unit).ok()?,
+                            NonZeroU64::new(*limit)?,
+                            Window::from_seconds(*window),
+                        );
+                        budget.start(Duration::from_secs(*since));
+                        Some(budget)
+                    }
+                    _ => return None,
+                };
+                (budget.is_some() || !matches!(approval, Approval::Above(_))).then_some(())?;
                 Some(Permission {
                     resource: Id::from_cbor(resource).ok()?,
                     action: Id::from_cbor(action).ok()?,
                     approval,
+                    budget,
                 })
             })
             .collect::<Option<_>>()?;
@@ -217,6 +299,7 @@ impl Grant {
             revision: u64::from_be_bytes(*record.version.coordinate().first_chunk::<8>()?),
             version: record.version.clone(),
             last_use: None,
+            spent: Vec::new(),
         })
     }
 }
@@ -275,17 +358,24 @@ impl Grants {
     /// a change and a revocation, commit at most once. A change replaces the revision that it read: the restore journal
     /// ends it. Show the [`Grant`] after the accepted commit: it holds the permissions that the grant keeps.
     ///
+    /// A change of a grant that did not end keeps each budget with the same unit and window on the same permission:
+    /// its windows and what each one spent. Each other budget is new, and its windows start at the earliest time of
+    /// `now`. A change that moves the deadline also moves the end of the window record of each kept budget of the
+    /// whole grant, and it commits before the previous deadline.
+    ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed lookups, and one policy decision for each
-    /// permission of `draft`.
+    /// permission of `draft`. With a new budget, one keyed read of the replay floor. With a kept budget of the whole
+    /// grant and a new deadline, one store call for each [`READ_KEYS_MAX`](crate::store::READ_KEYS_MAX) such budgets.
     ///
     /// # Errors
     ///
     /// [`Error::Deadline`] if the deadline is not after the latest time of `now`. [`Error::Draft`] for no audience, no
-    /// permission, or one named twice, and [`Error::Limit`] for more than the limits permit. [`Error::NotEnrolled`] if
-    /// the store holds no identity of `agent`, also for an agent of another owner. [`Error::Authority`] if the owner
-    /// holds none of the permissions now. [`Error::Record`] for a record with no valid form, [`Error::Time`] for a
-    /// reading with no bound, [`Error::Driver`] if the driver does not serve, [`Error::Transition`] for the proposal,
-    /// and [`Failure::Store`] if a read fails.
+    /// permission, or one named twice, [`Error::Budget`] for a budget that is not valid, and [`Error::Limit`] for more
+    /// than the limits permit. [`Error::Floor`] for a new budget that starts at or before the replay floor of the
+    /// store. [`Error::NotEnrolled`] if the store holds no identity of `agent`, also for an agent of another owner.
+    /// [`Error::Authority`] if the owner holds none of the permissions now. [`Error::Record`] for a record with no
+    /// valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver does not serve,
+    /// [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "the store, the verification, the agent, the draft, the policy, the time, the random source, and the counter are each one input of one issue"
@@ -305,16 +395,46 @@ impl Grants {
         let deadline = self.deadline(draft, now)?;
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
-        let permissions = self.permitted(owner, draft, policy, now)?;
+        let mut permissions = self.permitted(owner, draft, policy, now)?;
         let principal = Principal::Human(owner.clone());
         let key = key(&self.authority, owner, agent);
         let record = read(store, &key).await?;
+        let previous = match &record {
+            Some(record) => Some(
+                Grant::parse(record, self.limits)
+                    .filter(|grant| grant.agent == *agent && grant.owner == *owner)
+                    .ok_or(Error::Record)?,
+            ),
+            None => None,
+        };
+        let (issued, moved) = self.start(&key, &mut permissions, previous.as_ref(), deadline, now)?;
+        if let Some(issued) = issued {
+            let floor = read(store, &store::floor_key()).await?;
+            let end = floor.and_then(|floor| record::floor_end(&floor.data));
+            // Each window that starts at or before the floor refuses each charge, so a new budget starts after it.
+            end.is_some_and(|end| issued > end).ok_or(Error::Floor)?;
+        }
         let action = if record.is_some() { CHANGE } else { ISSUE };
         let mut proposal = self.proposal(OperationId::random(random), principal, action, &key, now)?;
         fresh.gate(&mut proposal).map_err(Error::Transition)?;
         proposal
             .read(Dependency::Version(self.agents.identity_key(agent), identity.version))
             .map_err(Error::Transition)?;
+        if let Some(previous) = previous.as_ref().filter(|_| !moved.is_empty()) {
+            let records = budget::records(store, &moved).await?;
+            for (key, record) in moved.into_iter().zip(records) {
+                proposal
+                    .read(budget::read(key.clone(), record.as_ref()))
+                    .map_err(Error::Transition)?;
+                if let Some(record) = record {
+                    let (sum, writes) = budget::sum(Some(&record), self.limits)?;
+                    let write = budget::write(key, &self.authority, writes, sum, deadline);
+                    proposal.change(write).map_err(Error::Transition)?;
+                }
+            }
+            // Expiry removes the record at the previous deadline, so the move commits before it.
+            proposal.until(previous.deadline);
+        }
         let revision = match &record {
             Some(record) => driver.allocate_after(&record.version),
             None => driver.allocate(),
@@ -327,6 +447,57 @@ impl Grants {
             ..Plan::default()
         };
         Ok((proposal, plan, grant))
+    }
+
+    /// Sets the start of each budget of `permissions`, for a grant at `grant` that ends at `deadline`. A budget with
+    /// the unit and the window of the budget of the same permission of `previous`, the revision that a change replaces,
+    /// keeps its start when `previous` did not end at `now`. Each other budget starts at the earliest time of `now` in
+    /// whole seconds. Gives that start when a budget is new, and the key of the window record of each kept budget of
+    /// the whole grant whose end moves to `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Budget`] for a period longer than the time from the start of its budget to `deadline`, and
+    /// [`Error::Time`] for a reading with no bound.
+    fn start(
+        &self,
+        grant: &Key,
+        permissions: &mut [Permission],
+        previous: Option<&Grant>,
+        deadline: Duration,
+        now: Reading,
+    ) -> Result<(Option<Duration>, Vec<Key>), Error> {
+        let issued = Duration::from_secs(now.earliest().map_err(Error::Time)?.as_secs());
+        let latest = now.latest().map_err(Error::Time)?;
+        let live = previous.filter(|previous| latest < previous.deadline);
+        let (mut new, mut moved) = (false, Vec::new());
+        for permission in permissions {
+            let Permission {
+                resource,
+                action,
+                budget: Some(budget),
+                ..
+            } = permission
+            else {
+                continue;
+            };
+            let kept = live
+                .and_then(|previous| {
+                    let same = |earlier: &&Permission| earlier.resource == *resource && earlier.action == *action;
+                    previous.permissions.iter().find(same)?.budget.as_ref()
+                })
+                .filter(|earlier| earlier.unit == budget.unit && earlier.window == budget.window);
+            budget.start(kept.map_or(issued, Budget::since));
+            new |= kept.is_none();
+            if let Window::Period(period) = budget.window {
+                (period <= deadline.saturating_sub(budget.since())).ok_or(Error::Budget)?;
+            }
+            let extended = live.is_some_and(|previous| previous.deadline != deadline);
+            if kept.is_some() && extended && budget.window == Window::Grant {
+                moved.push(budget.key(grant, resource, action, budget.since()));
+            }
+        }
+        Ok((new.then_some(issued), moved))
     }
 
     /// Proposes the revocation of the grant of `agent` by its owner, the signed-in human of `access`. The commit ends
@@ -366,18 +537,19 @@ impl Grants {
     }
 
     /// Lists the agents of the owner, the signed-in human of `access`: each agent with its entry, and with its grant
-    /// that did not end at `now` and the last use of its revision ([`Grant::last_use`]). The page starts after `after`,
-    /// or at the first key. Show it on the active-access page with the sessions of
-    /// [`crate::session::Sessions::list`].
+    /// that did not end at `now`, the last use of its revision ([`Grant::last_use`]), and the window that holds the
+    /// earliest time of `now` of each budget, with what it spent ([`Grant::spent`]). The page starts after `after`, or
+    /// at the first key. Show it on the active-access page with the sessions of [`crate::session::Sessions::list`].
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PAGE_MAX`] records: for each
     /// agent, its grant, the last use of the grant, and its entry, next to each other. A full page that ends within the
-    /// records of an agent leaves that agent to the next page.
+    /// records of an agent leaves that agent to the next page. Then one store call for each
+    /// [`READ_KEYS_MAX`](crate::store::READ_KEYS_MAX) budgets of the grants of the page.
     ///
     /// # Errors
     ///
     /// [`Error::Record`] if a record has no valid form, or a grant has no entry. [`Error::Time`] if `now` has no bound,
-    /// and [`Failure::Store`] if the read fails.
+    /// and [`Failure::Store`] if a read fails.
     pub async fn list<S: Store>(
         &self,
         store: &mut S,
@@ -385,7 +557,7 @@ impl Grants {
         after: Option<&Key>,
         now: Reading,
     ) -> Result<Page, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let (earliest, latest) = (now.earliest().map_err(Error::Time)?, now.latest().map_err(Error::Time)?);
         let owner = access.session().account();
         let prefix = store::prefix(Kind::Grant, &locator(&self.authority, owner));
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
@@ -426,6 +598,32 @@ impl Grants {
                 created,
                 grant: grant.filter(|grant| latest < grant.deadline),
             });
+        }
+        let mut keys = Vec::new();
+        for grant in agents.iter_mut().filter_map(|listed| listed.grant.as_mut()) {
+            let at = key(&self.authority, &grant.owner, &grant.agent);
+            for permission in &grant.permissions {
+                let Some(budget) = &permission.budget else {
+                    continue;
+                };
+                let (start, end) = budget.window(earliest, grant.deadline);
+                keys.push(budget.key(&at, &permission.resource, &permission.action, start));
+                grant.spent.push(Spent {
+                    resource: permission.resource.clone(),
+                    action: permission.action.clone(),
+                    start,
+                    end,
+                    sum: 0,
+                });
+            }
+        }
+        let records = budget::records(store, &keys).await?;
+        let spent = agents
+            .iter_mut()
+            .filter_map(|listed| listed.grant.as_mut())
+            .flat_map(|grant| &mut grant.spent);
+        for (spent, record) in spent.zip(records) {
+            spent.sum = budget::sum(record.as_ref(), self.limits)?.0;
         }
         Ok(Page { agents, next })
     }
@@ -496,6 +694,7 @@ impl Grants {
             version: AuthorityVersion::new(self.authority.clone(), &revision.to_be_bytes())
                 .expect("an 8-byte coordinate is valid"),
             last_use: None,
+            spent: Vec::new(),
         }
     }
 
@@ -521,7 +720,8 @@ impl Grants {
             .map_err(Error::Transition)
     }
 
-    /// Refuses a draft with no audience or no permission, one named twice, or more than the limits permit.
+    /// Refuses a draft with no audience or no permission, one named twice, more than the limits permit, or a budget
+    /// that is not valid: a threshold with no budget, or a period under [`PERIOD_MIN`] or not of whole seconds.
     fn bounds(&self, draft: &Draft<'_>) -> Result<(), Error> {
         let Draft {
             audiences, permissions, ..
@@ -535,7 +735,16 @@ impl Grants {
         let permissions_distinct = distinct(permissions.len(), &|i, j| {
             permissions[i].resource == permissions[j].resource && permissions[i].action == permissions[j].action
         });
-        (audiences_distinct && permissions_distinct).ok_or(Error::Draft)
+        (audiences_distinct && permissions_distinct).ok_or(Error::Draft)?;
+        let budget_valid = |permission: &Permission| match (&permission.budget, permission.approval) {
+            (None, Approval::Above(_)) => false,
+            (None, _) => true,
+            (Some(budget), _) => match budget.window {
+                Window::Grant => true,
+                Window::Period(period) => period >= PERIOD_MIN && period.subsec_nanos() == 0,
+            },
+        };
+        permissions.iter().all(budget_valid).ok_or(Error::Budget)
     }
 
     /// The current identity of `agent`.
@@ -573,7 +782,7 @@ impl Grants {
 /// 16 bytes of the SHA-256 digest of `["rsauthnz.grant.1", authority, agent]`. The locator starts the key, so the
 /// grants of one owner are one range.
 pub(crate) fn key(authority: &Id<Authority>, owner: &Id<Human>, agent: &Id<Agent>) -> Key {
-    let digest = crypto::sha256(&encode(&[Value::Text(FORM), authority.to_cbor(), agent.to_cbor()]));
+    let digest = crypto::sha256(&encode(&[Value::Text(KEY), authority.to_cbor(), agent.to_cbor()]));
     let mut bytes = [0; 32];
     bytes[..16].copy_from_slice(&locator(authority, owner));
     bytes[16..].copy_from_slice(&digest[..16]);
@@ -704,6 +913,20 @@ pub enum Error {
     Deadline,
     /// The owner holds none of the requested permissions now, or does not hold the permission of a use now.
     Authority,
+    /// The budget of a permission of the draft is not valid: a threshold with no budget, or a period under
+    /// [`PERIOD_MIN`], not of whole seconds, or longer than the time from the start of the budget to the deadline.
+    Budget,
+    /// A new budget starts at the earliest time of the reading, and that time is not after the replay floor of the
+    /// store: a start or a restore set it some seconds ago. Propose again in a moment.
+    Floor,
+    /// The unit of the cost of the operation is not the unit of the budget of the permission.
+    Unit,
+    /// The cost of the operation is over the rest of the budget in its window, so nothing is charged. The next window
+    /// has the full limit, or the owner can raise the limit.
+    Spent,
+    /// The window of the budget started at or before the replay floor of the store: a restore can have lost charges of
+    /// it, so each charge of the window refuses until it ends. The next window has the full limit.
+    Restored,
     /// The authority retired each primitive of the key of the agent, of the issuer key of its credential, or of its
     /// proof ([`crate::retire`]). The agent rotates its key under an accepted composite, or enrolls again.
     Retired(crate::crypto::Primitive),
@@ -758,12 +981,14 @@ pub enum Error {
 }
 
 impl Recover for Error {
-    /// The recovery of the proposal after [`Error::Transition`], and of the driver after [`Error::Driver`]. Refuse
-    /// each other request: it refuses again until the owner or the policy changes.
+    /// The recovery of the proposal after [`Error::Transition`], and of the driver after [`Error::Driver`]. Propose
+    /// again after [`Error::Floor`]. Refuse each other request: it refuses again until the owner, the policy, or the
+    /// window changes.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
+            Self::Floor => Recovery::Restart,
             _ => Recovery::Refuse,
         }
     }
@@ -776,6 +1001,11 @@ impl fmt::Display for Error {
             Self::Limit(limit) => write!(f, "the draft passes a bound: {limit:?}"),
             Self::Deadline => f.write_str("the deadline of the grant is not after the time of the reading"),
             Self::Authority => f.write_str("the owner does not hold the permission now"),
+            Self::Budget => f.write_str("the budget of a permission of the draft is not valid"),
+            Self::Floor => f.write_str("a new budget starts at or before the replay floor of the store"),
+            Self::Unit => f.write_str("the unit of the cost is not the unit of the budget"),
+            Self::Spent => f.write_str("the cost is over the rest of the budget in its window"),
+            Self::Restored => f.write_str("the window of the budget started at or before the replay floor"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, an algorithm of the request"),
             Self::NotEnrolled => f.write_str("the store holds no identity of the agent"),
             Self::NoGrant => f.write_str("the agent has no grant"),

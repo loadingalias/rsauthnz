@@ -159,11 +159,11 @@ export const pairingCode = async () => (await change("/agents/offer")).code;
 export const revokeAgent = (agent) => change("/agents/revoke", { agent });
 
 /** The agents of the account: `{ agent, name, route, created, grant }`, with `grant` `{ permissions, deadline,
- * issued, lastUse }`, or null for an agent with no access. Each time is in Unix seconds. */
+ * issued, lastUse, spent }`, or null for an agent with no access. Each time is in Unix seconds. */
 export const agents = async () => (await read("/agents"))?.agents ?? [];
 
-/** Grants the agent `agent` the `permissions` `[{ resource, action, approval }]` until the Date `deadline`. It needs
- * a recent sign-in. */
+/** Grants the agent `agent` the `permissions` `[{ resource, action, approval, budget }]` until the Date `deadline`.
+ * It needs a recent sign-in. */
 export const grant = (agent, permissions, deadline) =>
   change("/grants", { agent, permissions, deadline: seconds(deadline) });
 
@@ -190,7 +190,8 @@ export const denyClient = async (query = location.search) =>
 const seconds = (date) => Math.floor(date.getTime() / 1000);
 
 /** The pending operation approval `instance` (from `?instance=` of this page) for its owner: `{ instance, agent,
- * audience, action, resource, description, expires, options }`. Show `description` in full before the approval. */
+ * audience, action, resource, description, cost, expires, options }`. Show `description` and `cost` in full before
+ * the approval. */
 export const approvalReview = (instance = new URLSearchParams(location.search).get("instance")) =>
   post("/approvals/review", { instance }, undefined, "restart");
 
