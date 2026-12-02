@@ -270,5 +270,6 @@ compromise. The consumption cases are a proposal with no consumption, a changed 
 approval past its end, a restore, a crash before the commit, a revocation, and a change of the mark before the commit.
 
 On 2026-12-01, a person ran the [operation approval example](operation-approval-example.md) on this Mac (macOS 27.2.1)
-with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127.89. In each browser, the
-approval committed and the payment served once. Safari did not run: it omits the `__Host-session` cookie on HTTP.
+with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127. The Chrome bundle
+updated from build 89 to build 107 during that run. In each browser, the approval committed and the payment served once.
+Safari did not run: it omits the `__Host-session` cookie on HTTP.
