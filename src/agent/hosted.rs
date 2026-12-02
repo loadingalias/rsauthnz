@@ -14,6 +14,7 @@ use crate::credential::{self, Subject};
 use crate::crypto;
 use crate::jose;
 use crate::limits::SignatureBudget;
+use crate::text;
 use crate::time::Reading;
 use crate::trust::{KeySet, View};
 
@@ -83,7 +84,7 @@ impl Platform {
     /// [`Error::Trust`] if the key set is missing or stale, or the reading refuses. [`Error::Token`] for each refusal
     /// of the token, such as [`jose::Error::Expired`], [`jose::Error::Issuer`] for a token of another issuer or trust
     /// domain, and [`jose::Error::Audience`] for a token of another key. [`Error::Workload`] if the issuer or `sub` is
-    /// longer than [`WORKLOAD_BYTES_MAX`] or holds a control character.
+    /// longer than [`WORKLOAD_BYTES_MAX`] or fails the [text check](crate::text::check).
     pub fn verify(&self, token: &str, key: &[u8; KEY_BYTES], now: Reading) -> Result<Workload, Error> {
         let profile = self.keys.view(now).map_err(Error::Trust)?;
         let audience = self.binding.audience(profile.audience(), key);
@@ -166,11 +167,19 @@ impl Workload {
         &self.subject
     }
 
-    /// The workload of `issuer` and `subject`, each within [`WORKLOAD_BYTES_MAX`] and with no control character.
+    /// The verified workload of `issuer` and `subject` of a new request. The approval page shows it, so each one is
+    /// within [`WORKLOAD_BYTES_MAX`] and passes the [text check](crate::text::check).
     pub(super) fn new(issuer: &str, subject: &str) -> Result<Self, Error> {
-        let valid = |text: &str| (1..=WORKLOAD_BYTES_MAX).contains(&text.len()) && !text.chars().any(char::is_control);
+        let valid = |text: &str| text::check(text).is_ok();
         (valid(issuer) && valid(subject)).ok_or(Error::Workload)?;
-        Ok(Self {
+        Self::stored(issuer, subject).ok_or(Error::Workload)
+    }
+
+    /// The workload of `issuer` and `subject` of a record, each within [`WORKLOAD_BYTES_MAX`]. A workload from before
+    /// the text check reads.
+    pub(super) fn stored(issuer: &str, subject: &str) -> Option<Self> {
+        let bounded = |text: &str| (1..=WORKLOAD_BYTES_MAX).contains(&text.len());
+        (bounded(issuer) && bounded(subject)).then(|| Self {
             issuer: issuer.into(),
             subject: subject.into(),
         })

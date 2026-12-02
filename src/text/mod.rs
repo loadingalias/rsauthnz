@@ -1,8 +1,8 @@
 //! Text shown to a person: the check that keeps a text of another party from changing what a person sees around it.
 //!
 //! A page shows text that a party other than the application gives: the `Text` field of a typed operation, the labels
-//! of a type, a display name, the name of an agent, and the name of a passkey. [`check`] admits such a text only when
-//! each of these is true:
+//! of a type, a display name, the name of an agent, the name of a passkey, the name of a CLI, and the verified workload
+//! of a hosted agent. [`check`] admits such a text only when each of these is true:
 //!
 //! - The text is in NFC (Unicode Normalization Form C). The check is exact: a text that the quick check of UAX #15
 //!   marks "Maybe" is normalized and compared.

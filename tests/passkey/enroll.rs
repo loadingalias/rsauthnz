@@ -570,6 +570,24 @@ fn two_finishes_cannot_claim_the_last_place_and_a_disconnect_frees_it() {
 }
 
 /// The refusal of a local authority, from a store that does not fail.
+/// Contract: the owner sees the name of a CLI before the approval, so a name that fails the text check refuses before
+/// the request gives a proposal. A name of another script passes.
+#[test]
+fn a_cli_name_that_fails_the_text_check_refuses() {
+    let mut world = World::new();
+    let key = Pair::new(2);
+    let mut enroll = |name: &str| {
+        let request = world
+            .authority
+            .enroll(&key.public, name, None, at(20), &mut world.site.random);
+        request.map(|_| ())
+    };
+    for name in ["alice\u{202E}potpal", "alice\u{2066}laptop", "Jose\u{0301}"] {
+        assert_eq!(enroll(name), Err(local::Error::Name), "{name:?}");
+    }
+    assert_eq!(enroll("ঠিকানা কার্ড"), Ok(()));
+}
+
 fn refused_local(failure: local::Failure<rsauthnz_conformance::memory::Error>) -> local::Error {
     match failure {
         local::Failure::Refused(error) => error,

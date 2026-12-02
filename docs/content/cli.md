@@ -56,7 +56,8 @@ application admits a call with `auth.admit_cli(credential, proof, &call)` ([The 
 1. The CLI draws a key ID, and enrolls its key with `custody.enroll(id, Algorithm::MlDsa65Ed25519, random)`.
 2. The CLI sends its public key of 1,984 bytes and a name, such as `alice-laptop`. The authority calls
    `authority.enroll(&holder, name, None, now, random)`, which gives the proposal, its plan, and an `agent::UserCode`. The
-   name has 1 to `CLI_NAME_BYTES_MAX` (64) bytes and no control character. The artifact of the accepted commit is the 32
+   name has 1 to `CLI_NAME_BYTES_MAX` (64) bytes and passes the [text check](parser-limits.md#text-shown-to-a-person), because the owner sees it
+   before the approval. The artifact of the accepted commit is the 32
    bytes of the `agent::DeviceCode`. Give the CLI both codes. The request ends after `ENROLLMENT_LIFETIME` (10 minutes).
    The CLI path and [agent enrollment](agent-enrollment.md) use the same codes and the same check rule.
 3. The CLI shows the user code, such as `WDJB-MJHT`, the address of the approval page, and the SHA-256 digest of its
@@ -323,7 +324,7 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
 | `local::Error::Challenge` | The binding holds no pending challenge, another one, or one whose end passed | Refuse the call. The CLI asks for a new challenge, and makes a new call |
 | `local::Error::Retired` | The authority retired each component of the CLI key or of the issuer key. The admission reads the retired set with the challenge ([Retire a broken algorithm](algorithm-retirement.md)) | Refuse the call. The CLI enrolls again with a key of an accepted algorithm |
 | `local::Error::NotEnrolled` | No binding with a valid CLI credential holds the credential, the administrator, or the account and key, or the binding of its serial holds another credential. Also an unlink by the CLI of an account | Refuse the call |
-| `local::Error::Name` | The name of the CLI is empty, longer than 64 bytes, or holds a control character | Give another name |
+| `local::Error::Name` | The name of the CLI is empty, longer than 64 bytes, or fails the [text check](parser-limits.md#text-shown-to-a-person) | Give the name in NFC, with no control or format character |
 | `local::Error::Request` | No open request has the user code and the device code: it ended, a finish consumed it, the codes differ, or it has the form of an earlier version | Make a new request |
 | `local::Error::Expired` | The end of the request passed | Make a new request |
 | `local::Error::Locked` | The request had `agent::ATTEMPTS_MAX` (5) wrong checks of its user code | Make a new request |

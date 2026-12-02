@@ -62,8 +62,9 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
 2. The application decides that the account can register, for example a new account of an open sign-up, or a
    signed-in account that adds a passkey. Call
    `rp.start(&mut store, &user, decision, now, &mut random, &mut driver).await`. `user` names the account, its user
-   handle, its account `Name`, and the display name that the authenticator shows. For a new account, draw the account
-   identifier and the user handle at random, so two servers never draw one. For an existing account, take the `User`
+   handle, its account `Name`, and the display name that the authenticator shows. The new display name of a sign-up
+   passes the [text check](parser-limits.md#text-shown-to-a-person), and an added passkey takes the stored one. For a
+   new account, draw the account identifier and the user handle at random, so two servers never draw one. For an existing account, take the `User`
    of its `Account` ([Find an account](accounts.md#find-an-account)). `decision` is a `passkey::Decision`.
    `Decision::SignUp(&reads)` is the first passkey of an account, and it refuses with `Error::Fresh` for an account
    that has a passkey, and with `Error::Taken` for a name that another account holds. `Decision::Add(&fresh, &reads)` adds a passkey with a fresh user verification of the account
@@ -344,7 +345,7 @@ gives its recovery, and `?` in a handler gives the `rsauthnz_http::Problem` of i
 | `Removed` | The store has no record of the credential, and has its removal mark: a removal ended the passkey, and no registration writes it again | `Forget`: tell the provider to forget the passkey, and sign in with another one |
 | `Signature` | The signature of an assertion does not verify with the stored key | `Refuse` |
 | `Retired(primitive)` | The authority retired the algorithm of the passkey. The registration options no longer offer it, and a registration of it refuses ([Retire a broken algorithm](algorithm-retirement.md)) | `Refuse`: sign in with another passkey, or recover |
-| `Name` | A display name is empty or has more than 256 bytes, or an account name is outside its form | `Refuse` |
+| `Name` | A display name is empty or has more than 256 bytes, a new display name or passkey name fails the [text check](parser-limits.md#text-shown-to-a-person), or an account name is outside its form | `Refuse`: give the name in NFC, with no control or format character |
 | `Taken` | Another account holds the account name | `Refuse`: choose another name |
 | `Account` | The account has no account record in the directory | `Refuse` |
 | `Record` | A record has no valid form | `Refuse` |

@@ -356,7 +356,9 @@ fn the_removal_and_the_rename_of_the_module_tell_the_provider_after_their_commit
             "await signalDeleted({ rpId, credentialId: id });"
         ]
     );
-    assert!(module.contains(r#"signalRenamed(await change("/account/rename", { name, displayName }));"#));
+    assert!(module.contains(
+        r#"signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));"#
+    ));
 }
 
 #[test]

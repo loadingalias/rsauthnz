@@ -218,7 +218,8 @@ impl RelyingParty {
     /// # Errors
     ///
     /// [`Error::Taken`] if an account holds `name`, also the account of `fresh` itself. [`Error::Name`] if
-    /// `display_name` is empty or longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX). [`Error::Account`]
+    /// `display_name` is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails the
+    /// [text check](crate::text::check). [`Error::Account`]
     /// if the account of `fresh` has no account record, and [`Error::Record`] if a record has no valid form.
     /// [`Error::Driver`] if the driver does not serve, and [`Error::Transition`] for the proposal. [`Failure::Store`]
     /// if a read fails.
@@ -316,8 +317,8 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`Error::Name`] if `display_name` is empty or longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX),
-    /// and [`Error::Credential`] if `listed` is of another account. [`Error::Driver`] if the driver does not serve,
+    /// [`Error::Name`] if `display_name` is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or
+    /// fails the [text check](crate::text::check), and [`Error::Credential`] if `listed` is of another account. [`Error::Driver`] if the driver does not serve,
     /// and [`Error::Transition`] for the proposal.
     pub fn set_display_name(
         &self,

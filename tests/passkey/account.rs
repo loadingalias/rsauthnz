@@ -105,32 +105,44 @@ impl Invited {
 
     /// The value of an accepted invitation of `recipient` with the user handle `handle` and the name `name` at 12.
     fn invite_of(&mut self, recipient: &Id<Human>, handle: [u8; 32], name: &str) -> Vec<u8> {
+        let (proposal, plan) = self
+            .propose_invite(recipient, handle, name, "Carol")
+            .expect("an invitation");
+        let site = &mut self.site;
+        let Outcome::Accepted(receipt) = site.node.commit(proposal, plan) else {
+            panic!("the invitation does not commit");
+        };
+        receipt.artifact().expect("the invitation value").to_vec()
+    }
+
+    /// The proposal of an invitation of `recipient` with the user handle `handle`, the name `name`, and the display name
+    /// `display_name` at 12, for one day.
+    fn propose_invite(
+        &mut self,
+        recipient: &Id<Human>,
+        handle: [u8; 32],
+        name: &str,
+        display_name: &str,
+    ) -> Result<(Proposal, Plan), Error> {
         let name = Name::new(name).expect("a name");
         let invite = Invite {
             recipient,
             handle: UserHandle::from_bytes(handle),
             name: &name,
-            display_name: "Carol",
+            display_name,
             action: &invite_action(),
             resource: &team(),
             lifetime: Duration::from_secs(24 * 60 * 60),
         };
         let site = &mut self.site;
-        let (proposal, plan) = site
-            .rp
-            .invite(
-                &self.evidence,
-                &self.policy,
-                &invite,
-                at(12),
-                &mut site.random,
-                &mut site.node.driver,
-            )
-            .expect("an invitation");
-        let Outcome::Accepted(receipt) = site.node.commit(proposal, plan) else {
-            panic!("the invitation does not commit");
-        };
-        receipt.artifact().expect("the invitation value").to_vec()
+        site.rp.invite(
+            &self.evidence,
+            &self.policy,
+            &invite,
+            at(12),
+            &mut site.random,
+            &mut site.node.driver,
+        )
     }
 
     /// The challenge of the options of the activation of `value` at `now`.
@@ -543,6 +555,34 @@ fn a_rename_keeps_the_passkey_and_refuses_a_passkey_of_another_account() {
             .err(),
         Some(Error::Credential)
     );
+}
+
+/// Contract: an invitation gives the display name of a new account, and a rename gives the name of a passkey. A page
+/// shows each one, so a name that fails the text check refuses.
+#[test]
+fn an_invitation_or_a_passkey_rename_with_a_name_that_fails_the_text_check_refuses() {
+    let mut invited = Invited::new();
+    let spoofed = invited.propose_invite(&carol(), CAROL, "carol@app.example", "Carol\u{202E}nimda");
+    assert_eq!(spoofed.err(), Some(Error::Name));
+
+    let site = &mut invited.site;
+    let passkey = site.register(Algorithm::Ed25519, -8, 1, 7);
+    let access = site.signed_in_at(&passkey, 21, None, VERIFIED);
+    let passkeys = ready(site.rp.passkeys(&mut site.node.memory, &UserHandle::from_bytes(HANDLE)));
+    let [stored] = passkeys
+        .map_err(refused)
+        .expect("the passkeys")
+        .try_into()
+        .expect("one passkey");
+    let renamed = site.rp.rename(
+        &access,
+        &stored,
+        "Work\u{202E}potpal",
+        at(22),
+        &mut site.random,
+        &mut site.node.driver,
+    );
+    assert_eq!(renamed.err(), Some(Error::Name));
 }
 
 /// A sign-out ends the own session with no fresh verification. The end of another session of the account needs one,

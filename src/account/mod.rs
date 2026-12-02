@@ -326,7 +326,8 @@ impl RelyingParty {
     /// # Errors
     ///
     /// [`passkey::Error::Lifetime`] for a lifetime that is zero or longer than [`INVITATION_LIFETIME_MAX`],
-    /// [`passkey::Error::Name`] for a display name that is empty or too long, and [`passkey::Error::Authorization`] if
+    /// [`passkey::Error::Name`] for a display name that is empty, too long, or fails the [text check](crate::text::check), and
+    /// [`passkey::Error::Authorization`] if
     /// the policy refuses the issuer. [`passkey::Error::Time`] if the end overflows,
     /// [`passkey::Error::Driver`] if the driver does not serve, and [`passkey::Error::Transition`] for the proposal.
     pub fn invite(
@@ -550,8 +551,8 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`passkey::Error::Name`] if `name` is empty or longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), and
-    /// [`passkey::Error::Credential`] if the passkey is of another account. [`passkey::Error::Driver`] if the driver does not serve, and
+    /// [`passkey::Error::Name`] if `name` is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or
+    /// fails the [text check](crate::text::check), and [`passkey::Error::Credential`] if the passkey is of another account. [`passkey::Error::Driver`] if the driver does not serve, and
     /// [`passkey::Error::Transition`] for the proposal.
     pub fn rename(
         &self,
@@ -774,7 +775,7 @@ impl Invitation {
         else {
             return Err(passkey::Error::Record);
         };
-        passkey::name_valid(display_name).map_err(|_| passkey::Error::Record)?;
+        passkey::name_bounded(display_name).map_err(|_| passkey::Error::Record)?;
         Ok(Self {
             recipient: Id::from_cbor(recipient).map_err(|_| passkey::Error::Record)?,
             handle: UserHandle::from_bytes(<[u8; 32]>::try_from(*handle).map_err(|_| passkey::Error::Record)?),

@@ -47,6 +47,7 @@ use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
+use crate::text;
 use crate::time::{Reading, TimeError};
 use crate::transition::{Change, Dependency, Key, OperationId, Prepared, Proposal};
 use core::num::NonZeroUsize;
@@ -336,7 +337,8 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// [`Error::Name`] if `name` is empty, longer than [`CLI_NAME_BYTES_MAX`], or holds a control character.
+    /// [`Error::Name`] if `name` is empty, longer than [`CLI_NAME_BYTES_MAX`], or fails the [text
+    /// check](crate::text::check).
     /// [`Error::Time`] if `now` has no bound or the end overflows, and [`Error::Transition`] for the proposal.
     pub fn enroll(
         &self,
@@ -346,7 +348,7 @@ impl Authority {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, UserCode), Error> {
-        let valid = (1..=CLI_NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control);
+        let valid = (1..=CLI_NAME_BYTES_MAX).contains(&name.len()) && text::check(name).is_ok();
         valid.ok_or(Error::Name)?;
         now.latest().map_err(Error::Time)?;
         let (code, device) = cleared(|| {

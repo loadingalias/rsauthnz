@@ -108,8 +108,8 @@ export const account = () => read("/account");
 export const addPasskey = ({ signal, consent } = {}) =>
   register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish", signal, consent });
 
-/** Gives the passkey `id` the name `name`. */
-export const renamePasskey = (id, name) => change("/passkeys/rename", { id, name });
+/** Gives the passkey `id` the name `name`, in NFC: the server refuses another form. */
+export const renamePasskey = (id, name) => change("/passkeys/rename", { id, name: name.normalize("NFC") });
 
 /** Removes the passkey `id`, and the provider forgets it. It needs a recent sign-in. */
 export async function removePasskey(id) {
@@ -117,10 +117,10 @@ export async function removePasskey(id) {
   await signalDeleted({ rpId, credentialId: id });
 }
 
-/** Gives the account the name `name` and the display name `displayName`, and the provider shows them. A new name needs
- * a recent sign-in. */
+/** Gives the account the name `name` and the display name `displayName`, in NFC, and the provider shows them. A new name
+ * needs a recent sign-in. */
 export const renameAccount = async (name, displayName) =>
-  signalRenamed(await change("/account/rename", { name, displayName }));
+  signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));
 
 /** An invitation of a new account with the name `name`: a value for its recipient. */
 export const invite = async (name) => (await change("/invitations", { name })).invitation;

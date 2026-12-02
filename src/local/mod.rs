@@ -1553,8 +1553,8 @@ pub enum Error {
     Credential(credential::Error),
     /// The proposal refuses. The error gives the recovery.
     Transition(transition::Error),
-    /// The name of a CLI is empty, longer than [`CLI_NAME_BYTES_MAX`](enroll::CLI_NAME_BYTES_MAX), or holds a control
-    /// character.
+    /// The name of a CLI is empty, longer than [`CLI_NAME_BYTES_MAX`](enroll::CLI_NAME_BYTES_MAX), or fails the [text
+    /// check](crate::text::check).
     Name,
     /// No open enrollment request has the user code and the device code: the request ended, or a finish consumed it.
     /// The CLI makes a new request.

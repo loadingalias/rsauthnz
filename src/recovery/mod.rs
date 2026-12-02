@@ -367,7 +367,8 @@ impl RelyingParty {
     /// # Errors
     ///
     /// [`Error::Name`] if a name of `user` is empty or longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX).
-    /// [`Error::RecoveryKey`] if the relying party has no recovery key. [`Error::Code`] if the account of `user` has no
+    /// `user` gives the stored display name, so no text check applies: an account recovers also with a display name from
+    /// before the [text check](crate::text::check). [`Error::RecoveryKey`] if the relying party has no recovery key. [`Error::Code`] if the account of `user` has no
     /// code with the value. [`Error::Record`] if the record has no valid form, and [`Error::Time`] if `now` has no
     /// bound. [`Error::Dit`] if this build on this CPU cannot encode the challenge with data-independent timing.
     /// [`Failure::Store`] if the read fails.
@@ -379,7 +380,8 @@ impl RelyingParty {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Failure<S::Error>> {
-        passkey::name_valid(user.display_name)?;
+        // A recovery takes the stored display name of the account, so a name from before the text check recovers.
+        passkey::name_bounded(user.display_name)?;
         let secret = self.recovery.as_ref().ok_or(Error::RecoveryKey)?;
         let key = self.recovery_key(&user.handle);
         let digest =

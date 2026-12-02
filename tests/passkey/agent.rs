@@ -709,6 +709,58 @@ fn a_jwt_svid_of_the_configured_trust_domain_starts_an_enrollment_that_alice_app
     assert_eq!(identity.workload, Some(verified));
 }
 
+/// Contract: the approval page shows the name of an agent next to its key fingerprint, so a new name passes the text
+/// check. A name with a bidirectional control (U+202E, U+200F), a line separator (U+2028), or out of NFC refuses
+/// before the request gives a proposal, so nothing commits. Names of other scripts pass.
+#[test]
+fn an_agent_name_that_fails_the_text_check_refuses() {
+    let mut world = World::new();
+    let mut enroll = |name: &str| {
+        let started = world
+            .agents
+            .enroll(&key(1), name, None, None, at(20), &mut world.site.random);
+        started.map(|_| ())
+    };
+    for name in [
+        "build\u{202E}tnega",
+        "build\u{200F}agent",
+        "build\u{2028}agent",
+        "Jose\u{0301}",
+    ] {
+        assert_eq!(enroll(name), Err(Error::Name), "{name:?}");
+    }
+    for name in ["وكيل البناء", "বিল্ড এজেন্ট", "构建代理"] {
+        assert_eq!(enroll(name), Ok(()), "{name}");
+    }
+}
+
+/// Contract: the approval page shows the verified workload of a hosted agent first, so its subject passes the text
+/// check too. A cloud identity token whose `sub` holds a right-to-left override refuses with `Error::Workload`.
+#[test]
+fn a_workload_that_fails_the_text_check_refuses() {
+    const ISSUER: &str = "https://token.ci.example";
+    let domain = Domain::new(5);
+    let profile =
+        jose::Profile::new(Algorithm::Es256, jose::Kind::Jwt, ISSUER, AUDIENCE, Limits::default()).expect("a profile");
+    let mut keys = KeySet::new(profile, FRESHNESS).expect("a key set");
+    install(&mut keys, &domain.bundle().replace("jwt-svid", "sig"), 0).expect("an install");
+    let platform = Platform {
+        keys,
+        binding: Binding::Key,
+    };
+    let agent_key = key(2);
+    let aud = Binding::Key.audience(AUDIENCE, &agent_key);
+    let token = |sub: &str| domain.svid(sub, &aud, 300, &format!(r#","iss":"{ISSUER}""#));
+    let verified = platform.verify(&token("repo:acme/builder"), &agent_key, at(20));
+    assert_eq!(verified.expect("a workload").subject(), "repo:acme/builder");
+    assert_eq!(
+        platform
+            .verify(&token("repo:acme/\u{202E}redliub"), &agent_key, at(20))
+            .err(),
+        Some(Error::Workload)
+    );
+}
+
 /// A token of another trust domain refuses: one signed by another bundle key, and one that a key of the configured
 /// bundle signs for a workload of another trust domain. A token past its end refuses, and so does a token for another
 /// agent key. A bearer platform takes its fixed audience for each key.

@@ -168,6 +168,7 @@ use crate::session::{self, Access, Opening, Sessions};
 use crate::store::driver::{self, Driver, Plan, record};
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
+use crate::text;
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, OperationId, Prepared, Proposal, Recover, Recovery};
 
@@ -306,8 +307,8 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`Error::RelyingParty`] if `id` or `origin` is not in this form, and [`Error::Name`] if `name` is empty or
-    /// longer than [`NAME_BYTES_MAX`].
+    /// [`Error::RelyingParty`] if `id` or `origin` is not in this form, and [`Error::Name`] if `name` is empty, longer
+    /// than [`NAME_BYTES_MAX`], or fails the [text check](crate::text::check).
     pub fn new(
         authority: Id<Authority>,
         id: &str,
@@ -403,7 +404,9 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`Error::Name`] if the display name of `user` is empty or longer than [`NAME_BYTES_MAX`]. [`Error::Full`] if the
+    /// [`Error::Name`] if the display name of `user` is empty or longer than [`NAME_BYTES_MAX`], or if the new display
+    /// name of a [`Decision::SignUp`] fails the [text check](crate::text::check). An added passkey takes the stored display name, which only its
+    /// length bounds. [`Error::Full`] if the
     /// account has [`CREDENTIALS_MAX`] passkeys, and [`Error::Record`] if one of them has no valid form. [`Error::Fresh`]
     /// for a [`Decision::SignUp`] of an account with a passkey, or a [`Decision::Add`] whose verification is of another
     /// account. [`Error::Taken`] for a [`Decision::SignUp`] whose name another account holds: the finish claims it. [`Error::Time`] if the end of the record overflows. [`Error::Driver`] if the driver does not serve, and
@@ -420,8 +423,13 @@ impl RelyingParty {
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         let (account, handle) = (user.account, &user.handle);
-        name_valid(user.display_name)?;
         let sign_up = matches!(decision, Decision::SignUp(_));
+        // A sign-up gives a new display name. An added passkey takes the stored display name of the account.
+        if sign_up {
+            name_valid(user.display_name)?;
+        } else {
+            name_bounded(user.display_name)?;
+        }
         let epoch = self.epoch(store, handle).await?;
         let records = store
             .range(&epoch.passkey_prefix(), None, CREDENTIALS)
@@ -2030,7 +2038,7 @@ fn pending_form(data: &[u8], limits: Limits) -> Result<Pending, Error> {
                 return Err(Error::Record);
             };
             let name = Name::new(name).map_err(|_| Error::Record)?;
-            name_valid(display_name).map_err(|_| Error::Record)?;
+            name_bounded(display_name).map_err(|_| Error::Record)?;
             Some((name, (*display_name).into()))
         }
         _ => return Err(Error::Record),
@@ -2116,8 +2124,16 @@ fn domain(text: &str) -> bool {
         })
 }
 
-/// Refuses a name that is empty or longer than [`NAME_BYTES_MAX`].
+/// Refuses a new display name or passkey name: one that is empty, longer than [`NAME_BYTES_MAX`], or that fails the
+/// [text check](crate::text::check).
 pub(crate) fn name_valid(name: &str) -> Result<(), Error> {
+    name_bounded(name)?;
+    text::check(name).map_err(|_| Error::Name)
+}
+
+/// Refuses a stored display name that is empty or longer than [`NAME_BYTES_MAX`]. A name from before the text check
+/// passes, so its account reads, adds a passkey, and recovers.
+pub(crate) fn name_bounded(name: &str) -> Result<(), Error> {
     (1..=NAME_BYTES_MAX).contains(&name.len()).ok_or(Error::Name)
 }
 
@@ -2149,8 +2165,8 @@ pub enum Error {
     /// hash of another relying party ID.
     RelyingParty,
     /// A name is empty or longer than its limit, [`NAME_BYTES_MAX`] or
-    /// [`ACCOUNT_NAME_BYTES_MAX`](crate::account::ACCOUNT_NAME_BYTES_MAX), or an account name has a byte outside its form
-    /// ([`Name`]).
+    /// [`ACCOUNT_NAME_BYTES_MAX`](crate::account::ACCOUNT_NAME_BYTES_MAX), an account name has a byte outside its form
+    /// ([`Name`]), or a new display name or passkey name fails the [text check](crate::text::check).
     Name,
     /// Another account holds the account name. Choose another one.
     Taken,

@@ -44,9 +44,9 @@ With the route set, each journey is one call:
 | `renew()` | `/sessions/renew` | A new identifier for this session |
 | `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions, retired }`, each passkey `{ id, name, retired }`, and `retired` the names of the primitives that the site retired, or `null` with no session |
 | `addPasskey()` | `/passkeys/add/options`, `/passkeys/add/finish` | Another passkey of the account. Needs a fresh user verification |
-| `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name` |
+| `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name`. The call gives the name in NFC, so the form that the person types does not matter |
 | `removePasskey(id)` | `/passkeys/remove` | The server never accepts the passkey again, and the call tells the provider with `signalDeleted`. Needs a fresh user verification |
-| `renameAccount(name, displayName)` | `/account/rename` | The new names, which the call gives to the provider with `signalRenamed`. A new name needs a fresh user verification |
+| `renameAccount(name, displayName)` | `/account/rename` | The new names, which the call gives to the provider with `signalRenamed`. The call gives the display name in NFC. A new name needs a fresh user verification |
 | `invite(name)` | `/invitations` | The invitation of a new account with the name: a value for its recipient |
 | `activate(invitation)` | `/invitation/options`, `/invitation/finish` | The account of the invitation and its first passkey. No session: sign in next |
 | `recoveryCode()` | `/recovery-code` | A new recovery code, which ends the earlier one. Show it once. Needs a fresh user verification |

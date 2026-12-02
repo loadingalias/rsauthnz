@@ -1,15 +1,20 @@
 //! The directory of accounts: one name for each account, across application servers, renames, and restores.
 
 use rsauthnz::account::{Account, Name};
+use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::id::{Human, Id};
+use rsauthnz::id::{AuthorityVersion, Human, Id, Principal};
+use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{Decision, Error, RelyingParty, Response, User, UserHandle};
+use rsauthnz::recovery::Code;
+use rsauthnz::store::Kind;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
-use rsauthnz::transition::{Outcome, Proposal};
+use rsauthnz::store::journal::Role;
+use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 
 use super::authenticator::{self, Passkey, Registration};
-use super::{HANDLE, Node, ORIGIN, RP_ID, Site, alice, at, ready, refused};
+use super::{HANDLE, Node, ORIGIN, RP_ID, Site, alice, at, authority, ready, refused};
 
 fn bob() -> Id<Human> {
     Id::new("acme", "bob").expect("an identifier")
@@ -237,4 +242,146 @@ fn an_in_doubt_sign_up_completes_once_at_restore_with_its_name() {
         site.node.driver.take(ticket),
         Some(Answer::Lookup(Lookup::Committed(_)))
     ));
+}
+
+/// A display name with a right-to-left override: on a page, the text after it shows reversed.
+const SPOOFED: &str = "Alice\u{202E}nimda";
+
+/// The proposal of the start of a registration of alice with the display name `display_name` at 14.
+fn start_with(site: &mut Site, display_name: &str, decision: Decision<'_>) -> Result<(Proposal, Plan), Error> {
+    let name = name("alice@app.example");
+    let user = User {
+        account: &alice(),
+        handle: UserHandle::from_bytes(HANDLE),
+        name: &name,
+        display_name,
+    };
+    let start = site.rp.start(
+        &mut site.node.memory,
+        &user,
+        decision,
+        at(14),
+        &mut site.random,
+        &mut site.node.driver,
+    );
+    ready(start).map_err(refused)
+}
+
+/// Contract: a page shows the display name of an account, so a new display name passes the text check: at a
+/// sign-up, at a rename of the account, and at a change of the display name. Display names of other scripts pass.
+#[test]
+fn a_new_display_name_that_fails_the_text_check_refuses() {
+    let mut site = Site::new();
+    for display_name in [SPOOFED, "Alice\u{2066}x", "Jose\u{0301}"] {
+        let start = start_with(&mut site, display_name, Decision::SignUp(&[]));
+        assert_eq!(start.err(), Some(Error::Name), "{display_name:?}");
+    }
+    for display_name in ["أليس", "অ্যালিস", "爱丽丝"] {
+        start_with(&mut site, display_name, Decision::SignUp(&[])).expect("a start");
+    }
+
+    let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
+    let (access, fresh) = site.verified(&passkey);
+    let new_name = name("alice2@app.example");
+    let rename = site.rp.rename_account(
+        &mut site.node.memory,
+        &fresh,
+        &new_name,
+        SPOOFED,
+        at(13),
+        &mut site.random,
+        &mut site.node.driver,
+    );
+    assert_eq!(ready(rename).map_err(refused).err(), Some(Error::Name));
+    let listed = ready(site.rp.account(&mut site.node.memory, &alice()))
+        .map_err(refused)
+        .expect("a read")
+        .expect("the account of alice");
+    let changed = site.rp.set_display_name(
+        &access,
+        &listed,
+        SPOOFED,
+        at(13),
+        &mut site.random,
+        &mut site.node.driver,
+    );
+    assert_eq!(changed.err(), Some(Error::Name));
+}
+
+/// The key of the account record of `account`: the documented digest of
+/// `["rsauthnz.account.1", authority, relying party ID, the CBOR of the account]`.
+fn account_key(account: &Id<Human>) -> Key {
+    let id = cbor::encode(&account.to_cbor(), Limits::default()).expect("an identifier");
+    let authority = authority();
+    let form = Value::Array(vec![
+        Value::Text("rsauthnz.account.1"),
+        authority.to_cbor(),
+        Value::Text(RP_ID),
+        Value::Bytes(&id),
+    ]);
+    let form = cbor::encode(&form, Limits::default()).expect("a form");
+    Kind::Account.key(&rscrypto::Sha256::digest(&form)).expect("a key")
+}
+
+/// Contract: a display name from before the text check stays usable. The account record of bob, written with
+/// `SPOOFED` before the check, reads. An added passkey and a recovery give the stored display name again, so only its
+/// length bounds it: the start of an added passkey of alice commits, and a recovery passes on to the check of its code.
+#[test]
+fn a_stored_display_name_from_before_the_text_check_stays_usable() {
+    let mut site = Site::new();
+    let key = account_key(&bob());
+    let form = Value::Array(vec![
+        Value::Text("rsauthnz.account.1"),
+        Value::Text("bob@app.example"),
+        Value::Text(SPOOFED),
+        Value::Bytes(&[8; 32]),
+    ]);
+    let audit = Audit {
+        actor: Principal::Human(bob()),
+        action: Id::new("acme", "import").expect("an identifier"),
+        time: at(0),
+    };
+    let mut proposal = Proposal::new(
+        OperationId::new(b"account-before-the-check").expect("an operation"),
+        audit,
+        &Value::Null,
+        Limits::default(),
+    )
+    .expect("a proposal");
+    proposal.read(Dependency::Absent(key.clone())).expect("a read");
+    proposal
+        .change(Change::Write {
+            key: key.clone(),
+            version: AuthorityVersion::new(authority(), &[0, 0, 0, 0, 0, 0, 0, 1]).expect("a version"),
+            end: None,
+            data: cbor::encode(&form, Limits::default())
+                .expect("a form")
+                .into_boxed_slice(),
+        })
+        .expect("a change");
+    let mut plan = Plan::default();
+    plan.anchors.push((key, Role::Account(bob())));
+    assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
+    let stored = ready(site.rp.account(&mut site.node.memory, &bob()))
+        .map_err(refused)
+        .expect("a read")
+        .expect("the account of bob");
+    assert_eq!(stored.display_name(), SPOOFED);
+
+    let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
+    let fresh = site.fresh(&passkey);
+    let (proposal, plan) = start_with(&mut site, SPOOFED, Decision::Add(&fresh, &[])).expect("a start");
+    assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
+    let name = name("alice@app.example");
+    let user = User {
+        account: &alice(),
+        handle: UserHandle::from_bytes(HANDLE),
+        name: &name,
+        display_name: SPOOFED,
+    };
+    let code = Code::parse(b"27d5-8327-8803-5add-61ac-f27c-c8f7-c3ad").expect("a code");
+    let options = site
+        .rp
+        .recovery_options(&mut site.node.memory, &user, &code, at(14), &mut site.random);
+    assert_eq!(ready(options).map_err(refused).err(), Some(Error::Code));
 }

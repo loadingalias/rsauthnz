@@ -94,7 +94,9 @@ whether the person started the request on another device, and gives decline the 
 
    The route reads the body with `rsauthnz_http::machine_json(&request, agent::BODY_BYTES_MAX)` and
    `agent::Enrollment::parse(body)`. It calls `agents.enroll(&enrollment.key, &enrollment.name, None, None, now, random)`,
-   and commits the proposal with its plan. The name has 1 to `NAME_BYTES_MAX` (64) bytes and no control character.
+   and commits the proposal with its plan. The name has 1 to `NAME_BYTES_MAX` (64) bytes and passes the
+   [text check](parser-limits.md#text-shown-to-a-person). The approval page shows it next to the key fingerprint, so it cannot hold a
+   bidirectional control that reorders the text around it.
 2. The artifact of the accepted commit is the 32 bytes of the device code: `DeviceCode::from_bytes(bytes)`. The route
    answers with `rsauthnz_http::json(started.json(&device, "https://app.example/agent"))`:
 
@@ -285,7 +287,8 @@ workload is the authority of the credential and its workload identifier.
    ```
 
 3. The route reads it with `machine_json` and `agent::Pairing::parse(body)`, and calls
-   `agents.pair(store, &pairing, now)`. It gives `(proposal, plan, identity)`. Commit the proposal and its plan: one
+   `agents.pair(store, &pairing, now)`. The name follows the rule of an enrollment request, and a refused name consumes
+   no code. It gives `(proposal, plan, identity)`. Commit the proposal and its plan: one
    commit consumes the offer, and writes the identity and its entry under the owner. Then answer with
    `rsauthnz_http::json(identity.json())`: `{"agent":"acme:…","owner":"acme:alice","generation":1}`.
 
@@ -425,7 +428,7 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 | Error | Cause | Recovery |
 | --- | --- | --- |
 | `Error::Malformed` | A body is not of its form, or is longer than `BODY_BYTES_MAX` (32,768 bytes). A body with a token and a credential, or with a credential and no proof, is not of its form | Refuse |
-| `Error::Name` | The name is empty, longer than 64 bytes, or holds a control character | Give another name |
+| `Error::Name` | The name is empty, longer than 64 bytes, or fails the [text check](parser-limits.md#text-shown-to-a-person) | Give the name in NFC, with no control or format character |
 | `Error::Loopback` | The text is not a loopback address | Give a loopback address |
 | `Error::Request` | No open request has the codes: it ended, a finish consumed it, a human declined it, a restore ended it, or a recovery of the account of the approval ended the approval | Make a new request |
 | `Error::Expired` | The end of the request or of the offer passed | Make a new request, or a new offer |
@@ -446,7 +449,7 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 | `Error::Token` | The token refuses: `jose::Error::Issuer` for another issuer or trust domain, `Audience` for another agent key, `Expired` past its end, or another `jose::Error` | The agent gets a new token |
 | `Error::Credential` | The workload credential or its proof refuses | Refuse |
 | `Error::Admission` | The trust snapshot does not admit the credential: it has no registration of the workload, or a rotation, a recovery, or a revocation ended the credential | The workload gets a new credential |
-| `Error::Workload` | The issuer or the subject is longer than `WORKLOAD_BYTES_MAX` (2,048 bytes), or holds a control character | Refuse |
+| `Error::Workload` | The issuer or the subject is empty, longer than `WORKLOAD_BYTES_MAX` (2,048 bytes), or fails the [text check](parser-limits.md#text-shown-to-a-person): the approval page shows it first | Refuse |
 
 ## Limits
 

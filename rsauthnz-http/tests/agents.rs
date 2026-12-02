@@ -493,6 +493,46 @@ fn a_remote_agent_pairs_with_the_code_of_its_owner_and_has_no_access_until_a_gra
     assert_eq!(site.credential(&key, agent, 2).0, StatusCode::OK);
 }
 
+/// Contract: the routes give each new agent name to the text check. An enrollment request and a pairing whose name holds
+/// a right-to-left override refuse and write nothing: the code of the offer then pairs the agent with a valid name.
+#[test]
+fn an_agent_name_that_fails_the_text_check_refuses_at_the_routes() {
+    let site = Site::new("names");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let spoofed = "build\u{202E}tnega";
+    let enroll = |name: &str| {
+        let body = format!(
+            r#"{{"name":"{name}","key":"{}","loopback":"{LOOPBACK}"}}"#,
+            base64url(&key.public)
+        );
+        site.machine("/agents/enroll", "application/json", body.as_bytes())
+    };
+    let (status, refused) = enroll(spoofed);
+    assert_eq!(
+        (status, refused.as_str()),
+        (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#)
+    );
+    let (status, started) = enroll("build-agent");
+    assert_eq!(status, StatusCode::OK, "{started}");
+
+    let offered = site.post(&mut browser, "/agents/offer", b"{}");
+    let code = member(&offered, "code");
+    let pair = |name: &str| {
+        format!(
+            r#"{{"code":"{code}","key":"{}","name":"{name}"}}"#,
+            base64url(&key.public)
+        )
+    };
+    let (status, refused) = site.machine("/agents/pair", "application/json", pair(spoofed).as_bytes());
+    assert_eq!(
+        (status, refused.as_str()),
+        (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#)
+    );
+    let (status, paired) = site.machine("/agents/pair", "application/json", pair("build-agent").as_bytes());
+    assert_eq!(status, StatusCode::OK, "{paired}");
+}
+
 /// The session of the cookie of `browser` at the routes of `site`.
 fn access(site: &Site, browser: &Browser) -> Access {
     let cookie = format!("__Host-session={}", browser.0.as_deref().expect("a cookie"));

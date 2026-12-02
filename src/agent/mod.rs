@@ -82,7 +82,7 @@ use crate::time::{Reading, TimeError};
 use crate::transition::{
     self, Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery,
 };
-use crate::{credential, grant, jose, trust};
+use crate::{credential, grant, jose, text, trust};
 
 mod hosted;
 mod pairing;
@@ -929,7 +929,7 @@ fn workload_parse(value: &Value<'_>) -> Option<Option<Workload>> {
     match value {
         Value::Null => Some(None),
         Value::Array(items) => match items.as_slice() {
-            [Value::Text(issuer), Value::Text(subject)] => Workload::new(issuer, subject).ok().map(Some),
+            [Value::Text(issuer), Value::Text(subject)] => Workload::stored(issuer, subject).map(Some),
             _ => None,
         },
         _ => None,
@@ -987,7 +987,7 @@ impl Agents {
     /// # Errors
     ///
     /// [`Error::ShownCode`] for a request with no loopback address and no workload under [`Remote::Pairing`].
-    /// [`Error::Name`] if `name` is empty, longer than [`NAME_BYTES_MAX`], or holds a control character.
+    /// [`Error::Name`] if `name` is empty, longer than [`NAME_BYTES_MAX`], or fails the [text check](crate::text::check).
     /// [`Error::Time`] if `now` has no bound or the end overflows, and [`Error::Transition`] for the proposal.
     pub fn enroll(
         &self,
@@ -1575,9 +1575,10 @@ impl Agents {
     }
 }
 
-/// Checks the name `name` of an agent.
+/// Checks the new name `name` of an agent: its length, and the [text check](crate::text::check). A stored name reads with
+/// no check.
 fn name_valid(name: &str) -> Result<(), Error> {
-    let valid = (1..=NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control);
+    let valid = (1..=NAME_BYTES_MAX).contains(&name.len()) && text::check(name).is_ok();
     valid.ok_or(Error::Name)
 }
 
@@ -1604,7 +1605,7 @@ async fn read<S: Store>(store: &mut S, key: &Key) -> Result<Option<Record>, Fail
 pub enum Error {
     /// A JSON body of an agent is not of its form, or is longer than [`BODY_BYTES_MAX`].
     Malformed,
-    /// The name of an agent is empty, longer than [`NAME_BYTES_MAX`], or holds a control character.
+    /// The name of an agent is empty, longer than [`NAME_BYTES_MAX`], or fails the [text check](crate::text::check).
     Name,
     /// The text is not a loopback address ([`Loopback`]).
     Loopback,
@@ -1655,7 +1656,8 @@ pub enum Error {
     /// The trust snapshot does not admit the workload credential: it has no registration of the workload, or a
     /// rotation, a recovery, or a revocation ended the credential. The workload gets a new credential.
     Admission,
-    /// The issuer or the subject of the workload is longer than [`WORKLOAD_BYTES_MAX`] or holds a control character.
+    /// The issuer or the subject of the workload is empty, longer than [`WORKLOAD_BYTES_MAX`], or fails the [text
+    /// check](crate::text::check).
     Workload,
 }
 

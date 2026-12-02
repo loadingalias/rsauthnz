@@ -109,8 +109,8 @@ challenge, or a key.
 ## Text shown to a person
 
 A page shows text that a party other than the application gives: the `Text` field of a typed operation, the labels of
-a type, a display name, the name of an agent, and the name of a passkey. Such a text must not change what the person
-sees around it. `rsauthnz::text::check(text)` admits the text only when each of these is true:
+a type, a display name, the name of an agent, the name of a passkey, the name of a CLI, and the verified workload of a
+hosted agent. Such a text must not change what the person sees around it. `rsauthnz::text::check(text)` admits the text only when each of these is true:
 
 - The text is in NFC (Unicode Normalization Form C). The check is exact: a text that the quick check of UAX #15 marks
   "Maybe", such as Bengali "কা", is normalized and compared.
@@ -124,7 +124,9 @@ sees around it. `rsauthnz::text::check(text)` admits the text only when each of 
   fixed buffer. No written language needs a longer run.
 
 Call the check before any other work on the text. It refuses, and it never maps or repairs a text. Give the text in
-NFC: normalize it where the person enters it. The check is in the cost class `Parse`. Its work is in proportion to the
+NFC: normalize it where the person enters it, as the [browser module](browser-adapter.md) does for the names that it
+renames. Each operation of rsauthnz that writes one of these names calls the check, and a stored name from before
+the check still reads. The check is in the cost class `Parse`. Its work is in proportion to the
 length of the text, and it allocates nothing. It normalizes a "Maybe" text one run at a time, in a fixed buffer.
 
 This example is also the example of the `rsauthnz::text` module documentation, and `cargo xtask test` runs it:

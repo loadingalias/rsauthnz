@@ -59,8 +59,10 @@ again.
    `rp.find(&mut store, &Name::new(text)?)` ([Find an account](accounts.md#find-an-account)). The name only finds the
    account: the code is the proof, so a match of an email address cannot start a recovery.
 2. Read the code with `Code::parse(text)`, and call `rp.recovery_options(&mut store, &user, &code, now, &mut random)`.
-   `user` is `account.user()`: the account, its user handle, and the names that the authenticator shows. The call computes one
-   keyed hash and makes one keyed read. It refuses with `Error::Code` for each code that is not the code of the
+   `user` is `account.user()`: the account, its user handle, and the names that the authenticator shows. The call bounds
+   only the length of the stored display name, so an account with a display name from before the [text
+   check](parser-limits.md#text-shown-to-a-person) still recovers. The call computes one keyed hash and makes one keyed
+   read. It refuses with `Error::Code` for each code that is not the code of the
    account, also for an account with no code. It writes nothing. Send the options with `rsauthnz_http::json`. The
    page runs `register({ options, finish, body })` of the [browser adapter](browser-adapter.md#register), with the
    name and the code in `body`.

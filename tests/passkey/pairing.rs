@@ -43,12 +43,35 @@ impl World {
 
 /// The body of the pairing of the agent with the key of `seed` and the code text `code`, as the agent sends it.
 fn pairing(code: &[u8], seed: u8) -> Pairing {
+    named(code, seed, "build-agent")
+}
+
+/// The body of [`pairing`] with the agent name `name`.
+fn named(code: &[u8], seed: u8, name: &str) -> Pairing {
     let code = core::str::from_utf8(code).expect("text").replace('\n', "\\n");
     let body = format!(
-        r#"{{"code":"{code}","key":"{}","name":"build-agent"}}"#,
+        r#"{{"code":"{code}","key":"{}","name":"{name}"}}"#,
         base64url(&key(seed))
     );
     Pairing::parse(body.as_bytes()).expect("a pairing")
+}
+
+/// Contract: a pairing gives a new agent name, so a name that fails the text check refuses before any read, and the
+/// code then pairs the agent with a valid name.
+#[test]
+fn a_pairing_with_a_name_that_fails_the_text_check_refuses() {
+    let mut world = World::new();
+    let (_, fresh) = world.session();
+    let code = world.offer(&fresh, 20);
+    for name in ["build\u{202E}tnega", "Jose\u{0301}"] {
+        assert_eq!(
+            world.pair(&named(&code, 2, name), 21).err(),
+            Some(Error::Name),
+            "{name:?}"
+        );
+    }
+    let (proposal, plan, _) = world.pair(&pairing(&code, 2), 21).expect("a pairing");
+    assert!(matches!(world.commit((proposal, plan)), Outcome::Accepted(_)));
 }
 
 /// Contract: a pairing code pairs one agent, once, and only before its end. The agent of the pairing is owned by the

@@ -14,7 +14,13 @@ journey below and its commit. This page gives the explicit path, on the same mec
   `ACCOUNT_NAME_BYTES_MAX` (254) bytes of ASCII letters, digits, `.`, `-`, `_`, `+`, and `@`, and `Name::new` folds
   each uppercase letter to lowercase. Thus `Alice@Example.com` and `alice@example.com` are one name, and an ASCII
   email address is a name. A name in another script refuses with `Error::Name`: write it in the display name, which
-  takes any text of 1 to `passkey::NAME_BYTES_MAX` (256) bytes.
+  takes text of any script, of 1 to `passkey::NAME_BYTES_MAX` (256) bytes.
+- A **display name** and the **name of a passkey** show on pages, so each new one passes the [text
+  check](parser-limits.md#text-shown-to-a-person): in NFC, with no bidirectional control or other character of the
+  general category C. A sign-up, an invitation, a rename of the account, `set_display_name`, and a rename of a passkey
+  refuse another one with `Error::Name`. A stored display name
+  from before the check still reads. An added passkey and a recovery give the stored display name again, so they bound
+  only its length, and such an account still recovers.
 - The **directory** is in the store. Each account has one **name record** (`Kind::Name`), whose key holds a digest of
   the relying party and the name, and one **account record** (`Kind::Account`), with the user handle, the name, and
   the display name. The commit that makes an account claims its name: the finish of a sign-up
