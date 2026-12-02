@@ -3,6 +3,7 @@ cbor rfc8949 appendix-a other encodings: ok 17 vectors refuse
 cbor limits: ok 8 limits
 cose rfc9052 c.2.1: ok verifies, and a changed payload refuses
 cwt rfc8392 a.3: ok verifies with the claims of A.1
+text check: ok one text passes, and 3 refuse
 credential issue, verify, and possession: ok ML-DSA-65 + Ed25519
 credential refusals: ok a changed byte and another audience refuse
 authz permit and refusals: ok 6 refusals and one permit

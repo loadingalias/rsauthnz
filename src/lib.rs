@@ -37,6 +37,7 @@ pub mod recovery;
 pub mod retire;
 pub mod session;
 pub mod store;
+pub mod text;
 pub mod transition;
 pub mod trust;
 pub mod workload;

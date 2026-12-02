@@ -5,7 +5,7 @@ each bound has a stated default. A refusal names the bound that refused the inpu
 work](admission.md) gives the cost class of each operation.
 
 rsauthnz has one CBOR codec: `rsauthnz::cbor`. Use it for each CBOR input, so one set of rules and bounds applies to
-all of them.
+all of them. A text that a page shows to a person passes [one check](#text-shown-to-a-person) before other work.
 
 The X.509 reader has fixed bounds of its own: at most `CERTIFICATE_BYTES_MAX` (16,384) bytes, refused before a read,
 and lengths that fit in the input, so it allocates nothing for the DER ([Read and verify a
@@ -106,3 +106,59 @@ encoding.
 The debug output of a `Value` shows only the length of each string, because a string can hold a credential, a
 challenge, or a key.
 
+## Text shown to a person
+
+A page shows text that a party other than the application gives: the `Text` field of a typed operation, the labels of
+a type, a display name, the name of an agent, and the name of a passkey. Such a text must not change what the person
+sees around it. `rsauthnz::text::check(text)` admits the text only when each of these is true:
+
+- The text is in NFC (Unicode Normalization Form C). The check is exact: a text that the quick check of UAX #15 marks
+  "Maybe", such as Bengali "কা", is normalized and compared.
+- The text holds no character of the general category C: control, format, surrogate, private use, and unassigned,
+  with the noncharacters. It also holds no line separator (U+2028) and no paragraph separator (U+2029). The format
+  characters hold each bidirectional control, such as U+202E, which reverses the text after it.
+- The text holds no run of more than `NON_STARTERS_MAX` (30) non-starters. A non-starter is a code point with a
+  canonical combining class other than 0, such as a combining accent. 30 is the bound of the Stream-Safe Text Format
+  of UAX #15. No written language needs a longer run.
+
+Call the check before any other work on the text. It refuses, and it never maps or repairs a text. Give the text in
+NFC: normalize it where the person enters it. The check is in the cost class `Parse`. Its work is in proportion to the
+length of the text, and it allocates nothing. It normalizes a "Maybe" text one run at a time, in a fixed buffer.
+
+This example is also the example of the `rsauthnz::text` module documentation, and `cargo xtask test` runs it:
+
+```rust
+use rsauthnz::text::{self, Error};
+
+assert_eq!(text::check("Ana María"), Ok(()));
+// A right-to-left override reverses the text after it on the page.
+assert_eq!(text::check("invoice\u{202E}fdp.exe"), Err(Error::Character('\u{202E}')));
+// "e" and a combining acute accent is "é" in NFD, not in NFC.
+assert_eq!(text::check("Jose\u{301}"), Err(Error::Nfc));
+```
+
+| Error | Cause |
+| --- | --- |
+| `Error::Character(c)` | The text holds `c`, a character of the general category C, U+2028, or U+2029 |
+| `Error::Nfc` | The text is not in NFC |
+| `Error::NonStarters` | The text holds a run of more than 30 non-starters |
+
+The tables of the check are of one Unicode version: `text::UNICODE_VERSION`, now 18.0.0. A character of a later
+version is unassigned in them, so it refuses with `Error::Character` until the tables move to that version. The
+tables hold 18,310 bytes, and the check with its tables adds about 24 KB to the WebAssembly module of the
+[portable core](portable-core.md).
+
+### Move the tables to a new Unicode version
+
+1. Make a new empty directory. Download these files of `https://www.unicode.org/Public/<version>/ucd/` into it, and
+   keep the `extracted/` directory: `UnicodeData.txt`, `DerivedNormalizationProps.txt`, `NormalizationTest.txt`, and
+   `extracted/DerivedGeneralCategory.txt`.
+2. Run `cargo xtask unicode <directory>`. It writes `src/text/tables.rs` and copies `NormalizationTest.txt` to
+   `tests/unicode/`. Do not edit the tables.
+3. If the command refuses files of two versions, download them again. If it names a rule of the check that a code
+   point breaks, stop: the design owner decides how the check changes.
+4. Run `cargo xtask test -E 'binary(text)'`. The conformance test checks the NFC check against each line of the new
+   `NormalizationTest.txt`.
+5. Write the new version and the new table size in this section.
+6. Run the gate of the change: `cargo xtask check`, `cargo xtask test`, and `cargo xtask portable`. Then delete the
+   directory.

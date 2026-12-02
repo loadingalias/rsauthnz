@@ -15,6 +15,7 @@
 mod evidence;
 mod induction;
 mod portable;
+mod unicode;
 
 use core::iter;
 
@@ -40,6 +41,8 @@ Commands
                        Check the TLA+ models in models/; with no argument, every profile
   portable             Run the portable core in a browser Worker in Chrome, Firefox, and
                        Safari, and build it for iOS and Android (this Mac only)
+  unicode <ucd-dir>    Write the tables of the text check from a directory of the Unicode
+                       Character Database, and copy its NormalizationTest.txt
 
 fix, check, and test select the whole workspace unless their arguments select
 packages with -p or --package. They build all features; check also lints the
@@ -127,6 +130,7 @@ fn main() -> ExitCode {
         "test" => Repo::open().and_then(|repo| repo.test(rest)),
         "model" => Repo::open().and_then(|repo| repo.model(rest)),
         "portable" => Repo::open().and_then(|repo| repo.portable(rest)),
+        "unicode" => Repo::open().and_then(|repo| repo.unicode(rest)),
         other => Err(Failure::new(format!("unknown command `{other}`\n\n{USAGE}"))),
     };
     match result {

@@ -1,8 +1,8 @@
 //! The portable consumer of rsauthnz: the cases of the A0 core and of the local authority through the public API, with
 //! the entropy, the time, and the custody of a host.
 //!
-//! [`report`] runs each case and gives one line for each one: the CBOR vectors and limits, the COSE and CWT vectors, a
-//! credential that one commit issues and its proof of possession, the refusals of the policy check, the refusals of a
+//! [`report`] runs each case and gives one line for each one: the CBOR vectors and limits, the COSE and CWT vectors, the
+//! check of text shown to a person, a credential that one commit issues and its proof of possession, the refusals of the policy check, the refusals of a
 //! proposal, the storage conformance suite on the memory binding, and a local authority of the host with its
 //! refusals. Two bindings with a defect that a public wrapper can make are the positive control of the suite: each one
 //! must fail the case that names its defect. `HostCustody` is the custody of the host: it holds each key in the
@@ -38,6 +38,7 @@ use rsauthnz::store::{
     self, Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Record,
     Sequence, Store,
 };
+use rsauthnz::text;
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
 use rsauthnz::transition::{self, Audit, Change, Dependency, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{self, Memory, Schedule, Snapshot};
@@ -63,12 +64,13 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
     let mut random = ChaCha20Rng::from_seed(seed);
     let journey = credential_journey(&mut random, now);
     let mut local = local_journey(&mut random, now);
-    let cases: [(&str, Verdict); 15] = [
+    let cases: [(&str, Verdict); 16] = [
         ("cbor rfc8949 appendix-a deterministic", cbor_deterministic()),
         ("cbor rfc8949 appendix-a other encodings", cbor_other()),
         ("cbor limits", cbor_limits()),
         ("cose rfc9052 c.2.1", cose_sign1()),
         ("cwt rfc8392 a.3", cwt()),
+        ("text check", text_check()),
         (
             "credential issue, verify, and possession",
             journey
@@ -225,6 +227,22 @@ fn cbor_limits() -> Verdict {
         })?;
     }
     Ok(format!("{} limits", cases.len()))
+}
+
+/// Bengali in NFC passes the exact NFC check, and a bidirectional control, the NFD form of "ế", and a run of 31
+/// non-starters refuse.
+fn text_check() -> Verdict {
+    let run = format!("\u{1F82}{}", "\u{0301}".repeat(31));
+    for (checked, expected) in [
+        ("কা", Ok(())),
+        ("ab\u{202E}cd", Err(text::Error::Character('\u{202E}'))),
+        ("e\u{0302}\u{0301}", Err(text::Error::Nfc)),
+        (&run, Err(text::Error::NonStarters)),
+    ] {
+        let result = text::check(checked);
+        expect(result == expected, || format!("{checked:?} gives {result:?}"))?;
+    }
+    Ok("one text passes, and 3 refuse".to_owned())
 }
 
 /// The `COSE_Sign1` of RFC 9052 C.2.1 verifies with key "11", and a changed payload refuses.

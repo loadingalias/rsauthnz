@@ -160,6 +160,7 @@ the seed or the time of the host.
 | `cbor limits` | 8 limits |
 | `cose rfc9052 c.2.1` | verifies, and a changed payload refuses |
 | `cwt rfc8392 a.3` | verifies with the claims of A.1 |
+| `text check` | one text passes, and 3 refuse |
 | `credential issue, verify, and possession` | ML-DSA-65 + Ed25519 |
 | `credential refusals` | a changed byte and another audience refuse |
 | `authz permit and refusals` | 6 refusals and one permit |
@@ -193,10 +194,11 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 
 | Target | Evidence |
 | --- | --- |
-| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 158.0.8127.89, Firefox 161.0, and Safari 27.2, on macOS 27.2.1 aarch64 |
+| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 158.0.8127.107, Firefox 161.0, and Safari 27.2, on macOS 27.2.1 aarch64 |
 | `aarch64-apple-ios`, `aarch64-linux-android` | The consumer compiles as an rlib. No device run, custody, or mobile binding is claimed |
 
 The browser runs establish the behavior of the core, not persistent browser custody or storage, and not a real
 authenticator. No WASI target, no thread, and no shared WebAssembly memory is claimed. The cases cover the core:
-codecs, credentials, evidence, policy, transitions, the memory binding, and a local authority with a custody of the
-host. Trust snapshots and grant checks join the cases with their stages.
+codecs, the [text check](parser-limits.md#text-shown-to-a-person), credentials, evidence, policy, transitions, the
+memory binding, and a local authority with a custody of the host. Trust snapshots and grant checks join the cases
+with their stages.
