@@ -386,7 +386,7 @@ impl RelyingParty {
             cleared(|| crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.0.as_bytes()]));
         let record = passkey::read(store, &key).await?.ok_or(Error::Code)?;
         let (account, _, stored) = self.code_form(&record.data)?;
-        (crypto::blake3_keyed_eq(&digest, &stored) && account == *user.account).ok_or(Error::Code)?;
+        (crypto::digest_eq(&digest, &stored) && account == *user.account).ok_or(Error::Code)?;
         let version = <&[u8; 8]>::try_from(record.version.coordinate()).map_err(|_| Error::Record)?;
         let bound = [&key.as_bytes()[1..], version].concat();
         let challenge = self.bound_challenge(CHALLENGE_FORM, &bound, now, random)?;

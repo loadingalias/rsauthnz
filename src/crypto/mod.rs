@@ -534,8 +534,8 @@ pub(crate) fn blake3_keyed(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize()
 }
 
-/// Whether two keyed BLAKE3 digests are equal. The comparison takes the same time for each pair.
-pub(crate) fn blake3_keyed_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+/// Whether two digests of 32 bytes are equal. The comparison takes the same time for each pair.
+pub(crate) fn digest_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     rscrypto::Blake3KeyedHash::from_bytes(*a)
         .ct_eq(&rscrypto::Blake3KeyedHash::from_bytes(*b))
         .declassify()

@@ -575,11 +575,40 @@ impl<S: Store + Journal + Clone> Auth<S> {
                     .release(Outcome::Accepted(receipt))
                     .map_err(|release| Error::Outcome(release.recovery()))
             }
+            bridge::Exchange::Reference(proposal, plan, awaiting) => {
+                let receipt = slot.commit(*proposal, plan, now).await?;
+                awaiting
+                    .release(Outcome::Accepted(receipt))
+                    .map_err(|release| Error::Outcome(release.recovery()))
+            }
             bridge::Exchange::Reused(proposal, plan, error) => {
                 slot.commit(*proposal, plan, now).await?;
                 Err(Error::Bridge(error))
             }
         }
+    }
+
+    /// The introspection answer of RFC 7662 to the form body `body` of the introspection endpoint, for the resource
+    /// server that `authorization`, the value of the `Authorization` field, authenticates ([`Bridge::introspect`]).
+    /// Send it with `Cache-Control: no-store`.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The digest and the reads of [`Bridge::introspect`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBridge`] and [`Error::NoPolicy`] for a missing part. [`Error::Bridge`] with
+    /// [`bridge::Error::Unauthorized`] for a caller with no secret of a resource of reference tokens: answer `401` with
+    /// `WWW-Authenticate: Basic`. The other refusals of [`Bridge::introspect`], and [`Error::Store`] if a read fails.
+    pub async fn introspect(
+        &self,
+        authorization: Option<&str>,
+        body: &[u8],
+    ) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        let (bridge, policy) = (self.bridge()?, self.authorization()?);
+        let mut store = self.store();
+        Ok(bridge
+            .introspect(&mut store, authorization, body, policy, self.now())
+            .await?)
     }
 
     /// The check of the agent of `evidence` for `action` on `resource`, under its grant and the authorization policy.

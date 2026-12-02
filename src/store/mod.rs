@@ -194,6 +194,10 @@ pub enum Kind {
     /// refresh token. It ends at the grant deadline. Each refresh consumes the current token, and the
     /// consumption pays for no anchor, so a restore ends each family.
     BridgeRefresh = 36,
+    /// A reference access token of the bearer bridge ([`crate::bridge::Format::Reference`]): the claims of the token at the
+    /// digest of its handle, until its end. It is not one-use, so a restore keeps it, and introspection reads the current
+    /// grant.
+    BridgeToken = 37,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -208,7 +212,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -245,6 +249,7 @@ impl Kind {
         Self::Site,
         Self::Retired,
         Self::BridgeRefresh,
+        Self::BridgeToken,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -284,7 +289,8 @@ impl Kind {
             | Self::Ended
             | Self::Account
             | Self::Site
-            | Self::Retired => None,
+            | Self::Retired
+            | Self::BridgeToken => None,
         }
     }
 
@@ -382,6 +388,7 @@ impl Kind {
             | Self::Ended
             | Self::BridgeCode
             | Self::BridgeRefresh
+            | Self::BridgeToken
             | Self::Name
             | Self::Account
             | Self::Site

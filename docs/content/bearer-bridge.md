@@ -51,6 +51,13 @@ The configuration of each resource selects the format of its tokens (`bridge::Fo
 | --- | --- | --- |
 | `Native` | A resource server that verifies with rsauthnz and reads the store | At the next request: the check reads the current grant |
 | `Jwt` | A resource server outside the family, with a JWT library | When the token ends: its verifier has no store. This is the residual revocation window, at most 15 minutes |
+| `Reference { introspection }` | A resource server that cannot read the store and needs a small token, with an OAuth library that supports introspection | At the next introspection: the answer reads the current grant |
+
+A reference token is the base64url text of a random handle of 32 bytes: 43 characters. The bridge records the claims of
+the token at the digest of the handle until its end, also when a DPoP key binds it. The resource server asks the
+introspection endpoint about each token ([Introspect a reference token](#introspect-a-reference-token)). Choose it when
+token size matters more than one lookup for each request: a native token with the default composite key is longer than
+4 KB.
 
 A native token is the base64url text of a COSE credential. It carries one signature of the issuer key: with the default
 composite ML-DSA-65 + Ed25519 key, that signature alone has more than 3,300 bytes, so the text is longer than 4 KB. It names the client agent, its owner, and the revision of its grant, with the purpose
@@ -173,10 +180,12 @@ no redirect is safe. Each later refusal goes to the redirect URI of the client w
 3. For `Exchange::Issue(pending)`, sign `pending.to_be_signed()` with the issuer key in custody, call
    `pending.finish(&signature, &mut budget)`, and commit the proposal. `awaiting.release(outcome)` gives the
    `Token`. Answer with `rsauthnz_http::bridge::token(&token)`.
-4. For `Exchange::Reused(proposal, plan, error)`, commit the proposal, and answer with
+4. For `Exchange::Reference(proposal, plan, awaiting)`, a reference token, commit the proposal. Custody signs nothing.
+   `awaiting.release(outcome)` gives the `Token`.
+5. For `Exchange::Reused(proposal, plan, error)`, commit the proposal, and answer with
    `rsauthnz_http::bridge::token_error(&error)`. The code or a refresh token of an earlier generation was used before,
    so the commit revokes the client agent and its grant ([RFC 9700](https://www.rfc-editor.org/rfc/rfc9700)).
-5. Answer each error with `rsauthnz_http::bridge::token_error(&error)`.
+6. Answer each error with `rsauthnz_http::bridge::token_error(&error)`.
 
 The token response is `200 OK` with `Cache-Control: no-store` and the body of
 [RFC 6749, section 5.1](https://www.rfc-editor.org/rfc/rfc6749#section-5.1):
@@ -228,6 +237,34 @@ the family, one read of two keys, and its commit.
 The check accepts a bearer token only for a client agent. A bearer token that names an enrolled agent refuses with
 `grant::Error::Holder`, because an enrolled agent proves its key at each request.
 
+## Introspect a reference token
+
+The resource server of a `Format::Reference` resource authenticates to the introspection endpoint
+([RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)) with a secret of 256 bits. The bridge keeps only its digest.
+
+1. Make the secret once: `let (secret, digest) = bridge::introspection_secret(&mut random)?`. Give `secret` (43
+   characters) to the resource server, and put `digest` in the resource: `Format::Reference { introspection: digest }`.
+2. The resource server sends `POST /oauth/introspect` with the form body `token=<access token>` and the HTTP Basic
+   credentials of [RFC 6749, section 2.3.1](https://www.rfc-editor.org/rfc/rfc6749#section-2.3.1): the form encoding of
+   the resource URI, a colon, and the secret, in base64.
+3. Read the body with `rsauthnz_http::bridge::token_body(&request)` and the credentials with
+   `rsauthnz_http::bridge::authorization(&request)`. Call
+   `bridge.introspect(store, authorization, body, &policy, now).await`, or `auth.introspect(authorization, body).await`
+   on the short path. Answer with JSON and `Cache-Control: no-store`, or with
+   `rsauthnz_http::bridge::token_error(&error)` for an error.
+
+The answer is active only for a reference token of the audience of that resource, before its end, whose client agent
+and grant are current:
+
+```json
+{"active":true,"token_type":"Bearer","iss":"…","sub":"…","aud":"https://docs.example/api","exp":…,"iat":…,"jti":"…","client_id":"…","act":{"sub":"…"},"scope":"repo.read","authorization_details":[…]}
+```
+
+`token_type` is `DPoP` for a token that a DPoP key binds, and `cnf` names the thumbprint of the key: check the proof of
+each request against it. Each other token, also a revoked one or one of another resource, gives `{"active":false}`. A
+caller with no credentials, or with a wrong secret, gets `401` with `WWW-Authenticate: Basic` (`Error::Unauthorized`).
+The endpoint has no other answer about the token, so a resource learns nothing about the tokens of another resource.
+
 ## Bind a token to a key of the client (DPoP)
 
 A client that supports DPoP ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) signs a proof with its own key for
@@ -268,6 +305,7 @@ token, or a byte of the request.
 | --- | --- | --- |
 | `Malformed` | `invalid_request` | The request is not form encoding within its bound, repeats or lacks a parameter, or has a `state` over 512 bytes |
 | `Client` | `invalid_client` | The client is not a configured client. The token endpoint answers `401` |
+| `Unauthorized` | `invalid_client` | The caller of introspection gave no HTTP Basic credentials of a resource of reference tokens, or a wrong secret. The endpoint answers `401` with `WWW-Authenticate: Basic` |
 | `Redirect` | `invalid_request` | The redirect URI is not a redirect URI of the client, or not the redirect URI of the code |
 | `ResponseType` | `unsupported_response_type` | The response type is not `code` |
 | `GrantType` | `unsupported_grant_type` | The grant type is not `authorization_code` or `refresh_token` |
@@ -301,15 +339,18 @@ token, or a byte of the request.
 | `pending.finish(&signature, &mut budget)` | The proposal of the exchange and its `Awaiting` |
 | `awaiting.release(outcome)` | The `Token` |
 | `token.json()` | The body of the token response, with the refresh token. `Error::Dit` with no data-independent timing |
+| `bridge::introspection_secret(&mut random)` | The introspection secret of a resource of reference tokens, and its digest |
+| `bridge.introspect(store, authorization, body, &policy, now).await` | The introspection answer for a reference token, or `Error::Unauthorized` |
 | `bridge.profile(issuer_key, resource)` | The profile that verifies the native tokens of the resource |
 | `bridge::bearer(token, &profile, now, &mut budget)` | The `Evidence` of a native token that no key binds |
 | `bridge::dpop(store, token, &proof, &profile, now, &mut budget).await` | The `Evidence` of a native token that the key of `proof` binds, after the replay insert of the proof |
 | `bridge.server_metadata(authorize_url, token_url)`, `bridge.resource_metadata(resource)` | The metadata documents |
 | `bridge::challenge(metadata_url, had_token)` | The value of `WWW-Authenticate` |
 
-`authorization`, the releases, and the metadata are in the `Parse` cost class. `approve`, `exchange`, and `bearer` are
-in the `Verify` class: an approval is one policy decision for each permission and its commit, an exchange is one keyed
-lookup, one read of two keys, and its commit, and a check is one signature check of the issuer key. See [Admit rsauthnz
+`authorization`, the releases, and the metadata are in the `Parse` cost class. `approve`, `exchange`, `bearer`, and
+`introspect` are in the `Verify` class: an approval is one policy decision for each permission and its commit, an
+exchange is one keyed lookup, one read of two keys, and its commit, a check is one signature check of the issuer key,
+and an introspection is one digest, one keyed read of the token, and one read of two keys. See [Admit rsauthnz
 work](admission.md).
 
 ## Security
@@ -321,4 +362,6 @@ work](admission.md).
 - PKCE binds the code to the client that started the request, and the redirect URI must match exactly.
 - The `iss` parameter in each redirect lets a client that uses several authorization servers detect a mix-up.
 - A native token gives access only while its grant and the authority of its owner hold. A JWT gives access until it
-  ends at its verifier outside the family: choose `Native` where the resource server can read the store.
+  ends at its verifier outside the family: choose `Native` where the resource server can read the store. A reference
+  token gives access only while the introspection of its resource reads the current grant.
+- The store holds the digest of each reference handle, never the handle, at the key of its record.

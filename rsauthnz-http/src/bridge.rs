@@ -92,15 +92,32 @@ pub fn token(token: &Token) -> Response<Vec<u8>> {
     }
 }
 
-/// The error response of the token endpoint for `error` (RFC 6749, section 5.2): `401 Unauthorized` for
-/// `invalid_client`, and `400 Bad Request` for each other code, with the body `{"error":"<code>"}`.
+/// The error response of the token endpoint or of the introspection endpoint for `error` (RFC 6749, section 5.2):
+/// `401 Unauthorized` for `invalid_client`, and `400 Bad Request` for each other code, with the body
+/// `{"error":"<code>"}`. A caller of introspection with no valid credentials also gets `WWW-Authenticate: Basic`
+/// (RFC 7662, section 2.1).
 #[must_use]
 pub fn token_error(error: &bridge::Error) -> Response<Vec<u8>> {
     let status = match error {
-        bridge::Error::Client => StatusCode::UNAUTHORIZED,
+        bridge::Error::Client | bridge::Error::Unauthorized => StatusCode::UNAUTHORIZED,
         _ => StatusCode::BAD_REQUEST,
     };
-    error_response(status, error.code())
+    let mut response = error_response(status, error.code());
+    if *error == bridge::Error::Unauthorized {
+        response
+            .headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+    }
+    response
+}
+
+/// The value of the one `Authorization` field of `request`, or `None`: the HTTP Basic credentials of a resource at
+/// the introspection endpoint. Give it to [`bridge::Bridge::introspect`].
+///
+/// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+#[must_use]
+pub fn authorization<B>(request: &Request<B>) -> Option<&str> {
+    one(request.headers(), AUTHORIZATION)?.to_str().ok()
 }
 
 /// The bearer token of `request` (RFC 6750, section 2.1): the text after `Bearer ` of its one `Authorization` field,

@@ -80,7 +80,7 @@ pub(crate) fn text(value: &Option<SecretString>) -> Option<&str> {
 /// The text of the form-encoded value `value`: `+` is a space, and `%XX` is the byte `XX`. The text is UTF-8. A first
 /// pass checks each escape and counts the bytes, so the text has one allocation of its exact length, which clears
 /// itself on each refusal.
-fn decode(value: &[u8]) -> Option<SecretString> {
+pub(crate) fn decode(value: &[u8]) -> Option<SecretString> {
     let digit = |byte: u8| char::from(byte).to_digit(16).and_then(|digit| u8::try_from(digit).ok());
     let mut len = 0_usize;
     let mut at = 0;

@@ -13,6 +13,10 @@
 //! does not keep the grant: the next refresh of the client revokes it. A text with a wrong tag revokes nothing. The
 //! family ends at the grant deadline, and each refresh reads the current grant, so a refresh after a revocation
 //! refuses.
+//!
+//! A reference token ([`Format::Reference`]) is the base64url text of a random handle of 32 bytes. Its record holds the
+//! claims of the token at the digest of the handle until its end. Introspection ([`Bridge::introspect`]) reads it and
+//! the current grant for the resource that authenticates with its secret.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -21,14 +25,14 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use rscodec::base64::Profile::Url;
+use rscodec::base64::Profile::{Standard, Url};
 use rscodec::json;
-use rscrypto::{ChaCha20Rng, SecretBytes, SecretString};
+use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 
 use super::authorize::{Code, code_key, digest};
 use super::{
-    Bridge, Client, Error, Failure, Format, REQUEST_BYTES_MAX, Resource, details, details_bytes, encode, purpose,
-    write_details,
+    Bridge, Client, Error, Failure, Format, REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, encode,
+    purpose, write_details,
 };
 use crate::agent::{self, Identity};
 use crate::authz::Policy;
@@ -39,7 +43,7 @@ use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
 use crate::custody::Handle;
 use crate::form;
 use crate::grant::{self, Grant};
-use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
@@ -75,6 +79,20 @@ const REFRESH_BYTES: usize = HEAD_BYTES + 32;
 /// The characters of the base64url text of a refresh token.
 const REFRESH_CHARS: usize = 75;
 
+/// The name of the form of a reference token record, and the domain of its key.
+const REFERENCE_FORM: &str = "rsauthnz.bridge.reference.1";
+
+/// The bytes of the handle of a reference token, and the characters of its base64url text.
+const HANDLE_BYTES: usize = 32;
+const HANDLE_CHARS: usize = 43;
+
+/// The characters of an introspection secret: the base64url text of 32 random bytes ([`introspection_secret`]).
+pub const INTROSPECTION_CHARS: usize = 43;
+
+/// The most characters of the `Authorization` field of an introspection request: `Basic `, then the base64 text of the
+/// form encoding of a resource URI, a colon, and a secret.
+const BASIC_CHARS_MAX: usize = 6 + 4 * (3 * URI_BYTES_MAX + 1 + INTROSPECTION_CHARS).div_ceil(3);
+
 /// A refresh token in its own allocation that clears, so a move of a pending token moves the box, never the bytes of
 /// the token.
 type RefreshToken = Box<SecretBytes<REFRESH_BYTES>>;
@@ -85,6 +103,9 @@ pub enum Exchange {
     /// The code is valid. Custody signs the token ([`Pending::to_be_signed`]), and the commit of its proposal releases
     /// it.
     Issue(Box<Pending>),
+    /// The code is valid, and the resource takes reference tokens, which custody does not sign. Commit the proposal
+    /// with the plan, and give its outcome to [`Awaiting::release`].
+    Reference(Box<Proposal>, Plan, Box<Awaiting>),
     /// The code or a refresh token of an earlier generation was used before. The proposal revokes the client agent and
     /// its grant: commit it, then answer the client with the error, [`Error::Code`] or [`Error::Refresh`].
     Reused(Box<Proposal>, Plan, Error),
@@ -226,8 +247,10 @@ impl Awaiting {
                 out.truncate(len);
                 String::from_utf8(out).expect("base64url is ASCII")
             }
-            // The receipt released the bytes of this exchange, which hold a compact JWT.
-            Format::Jwt => String::from_utf8(released.as_bytes().to_vec()).map_err(|_| Release::Operation)?,
+            // The receipt released the bytes of this exchange, which hold a compact JWT or the text of a handle.
+            Format::Jwt | Format::Reference { .. } => {
+                String::from_utf8(released.as_bytes().to_vec()).map_err(|_| Release::Operation)?
+            }
         };
         Ok(Token {
             access,
@@ -574,7 +597,9 @@ impl Bridge {
             owner: &code.owner,
         };
         let bound = bound.as_ref();
-        Ok(self.issue(proposal, holder, &grant, resource, issuer, now, driver, bound, refresh)?)
+        Ok(self.issue(
+            proposal, holder, &grant, resource, issuer, now, random, driver, bound, refresh,
+        )?)
     }
 
     /// The refresh with the refresh token `presented` of `client` and the DPoP proof `proof`, as [`Self::exchange`]
@@ -669,6 +694,7 @@ impl Bridge {
             resource,
             issuer,
             now,
+            random,
             driver,
             bound,
             refresh,
@@ -709,10 +735,11 @@ impl Bridge {
     }
 
     /// The access token of `proposal` for the client agent of `holder` under `grant` at `resource`, which the issuer
-    /// key `issuer` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh`.
+    /// key `issuer` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh`. A
+    /// reference token takes its handle from `random`, and custody signs nothing.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the proposal, the client agent, the grant, the resource, the issuer key, the time, the driver, the DPoP key, and the refresh token are each one input of one token"
+        reason = "the proposal, the client agent, the grant, the resource, the issuer key, the time, the generator, the driver, the DPoP key, and the refresh token are each one input of one token"
     )]
     fn issue(
         &self,
@@ -722,6 +749,7 @@ impl Bridge {
         resource: &Resource,
         issuer: &Handle,
         now: Reading,
+        random: &mut ChaCha20Rng,
         driver: &mut Driver,
         bound: Option<&[u8; 32]>,
         refresh: RefreshToken,
@@ -760,6 +788,57 @@ impl Bridge {
                 let payload = self.payload(&claims, holder, resource, &scope, &details, issued, bound);
                 let input = jose::signing_input(key.algorithm(), None, Some("at+jwt"), &payload).map_err(Error::Jwt)?;
                 Unsigned::Jwt { input, key, issuance }
+            }
+            Format::Reference { .. } => {
+                let issuance = Issuance::new(&claims, expires.as_secs());
+                issuance.record(&mut proposal).map_err(Error::Transition)?;
+                let Ok(handle) = SecretBytes::<HANDLE_BYTES>::try_fill_with(|bytes| {
+                    random.fill_bytes(bytes);
+                    Ok::<_, !>(())
+                });
+                let record = Reference {
+                    client: holder.client.into(),
+                    agent: holder.agent.clone(),
+                    owner: holder.owner.clone(),
+                    revision: grant.revision,
+                    audience: resource.audience.clone(),
+                    serial: serial.0,
+                    issued,
+                    expires,
+                    jkt: bound.copied(),
+                };
+                let key = reference_key(&self.grants.authority, handle.as_bytes());
+                proposal
+                    .read(Dependency::Absent(key.clone()))
+                    .map_err(Error::Transition)?;
+                let write = Change::Write {
+                    key,
+                    version: record.version(&self.grants.authority),
+                    end: Some(expires),
+                    data: record.form(),
+                };
+                proposal.change(write).map_err(Error::Transition)?;
+                let mut text = vec![0; HANDLE_CHARS];
+                rscodec::with_dit(|dit| Url.encode_secret(dit, handle.as_bytes(), &mut text).map(drop))
+                    .map_err(|_| Error::Dit)?
+                    .expect("43 characters hold 32 bytes");
+                let prepared = issuance.prepared(text);
+                let awaiting = credential::Awaiting::new(&proposal, &prepared, serial, issued, expires);
+                proposal.prepare(prepared).map_err(Error::Transition)?;
+                let awaiting = Awaiting {
+                    awaiting,
+                    format: resource.format,
+                    issued,
+                    scope,
+                    details,
+                    refresh,
+                    bound: bound.is_some(),
+                };
+                return Ok(Exchange::Reference(
+                    Box::new(proposal),
+                    Plan::default(),
+                    Box::new(awaiting),
+                ));
             }
         };
         Ok(Exchange::Issue(Box::new(Pending {
@@ -866,9 +945,7 @@ impl Bridge {
     }
 
     /// The claims of a JWT access token of RFC 9068 for the claims `claims` of `resource` and the client agent of
-    /// `holder`, issued at `issued`: `iss`, `sub` (the owner), `aud` (the resource URI), `exp`, `iat`, `jti` (the
-    /// serial), `client_id`, `act` (the agent, RFC 8693), `scope`, `authorization_details`, and for a token that a DPoP
-    /// key binds, `cnf` with the thumbprint `bound` in `jkt` (RFC 9449).
+    /// `holder`, issued at `issued` ([`Self::write_claims`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the claims, the client agent, the resource, the scope, the details, the time, and the DPoP key are each one part of the claims"
@@ -883,32 +960,346 @@ impl Bridge {
         issued: Duration,
         bound: Option<&[u8; 32]>,
     ) -> Vec<u8> {
-        let (agent, owner, client) = (holder.agent.to_string(), holder.owner.to_string(), holder.client);
-        let texts = self.issuer.len() + resource.uri.len() + client.len() + scope.len() + agent.len() + owner.len();
-        let mut out = vec![0; 256 + 6 * texts + details_bytes(details)];
+        let mut out = vec![0; self.claims_bytes(holder, resource, scope, details)];
         let len = json::write(&mut out, |place| {
-            place.object(|body| {
-                body.member("iss").str(&self.issuer)?;
-                body.member("sub").str(&owner)?;
-                body.member("aud").str(&resource.uri)?;
-                body.member("exp").u64(claims.expires.as_secs())?;
-                body.member("iat").u64(issued.as_secs())?;
-                body.member("jti").str(&claims.serial.0.to_string())?;
-                body.member("client_id").str(client)?;
-                body.member("act").object(|act| act.member("sub").str(&agent))?;
-                if !scope.is_empty() {
-                    body.member("scope").str(scope)?;
-                }
-                if let Some(jkt) = bound {
-                    body.member("cnf").object(|cnf| cnf.member("jkt").base64url(jkt))?;
-                }
-                write_details(body.member("authorization_details"), details)
-            })
+            place.object(|body| self.write_claims(body, claims, holder, resource, scope, details, issued, bound))
         })
         .expect("the claims fit their buffer");
         out.truncate(len);
         out
     }
+
+    /// The bytes that the claims of [`Self::write_claims`] take at most.
+    fn claims_bytes(
+        &self,
+        holder: Party<'_>,
+        resource: &Resource,
+        scope: &str,
+        details: &[(String, Vec<String>)],
+    ) -> usize {
+        let names = holder.agent.to_string().len() + holder.owner.to_string().len();
+        let texts = self.issuer.len() + resource.uri.len() + holder.client.len() + scope.len() + names;
+        256 + 6 * texts + details_bytes(details)
+    }
+
+    /// Writes into `body` the claims `claims` of `resource` for the client agent of `holder`, issued at `issued`:
+    /// `iss`, `sub` (the owner), `aud` (the resource URI), `exp`, `iat`, `jti` (the serial), `client_id`, `act` (the
+    /// agent, RFC 8693), `scope`, `authorization_details`, and for a token that a DPoP key binds, `cnf` with the
+    /// thumbprint `bound` in `jkt` (RFC 9449). RFC 9068 and RFC 7662 name these members alike.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the object, the claims, the client agent, the resource, the scope, the details, the time, and the DPoP key are each one part of the claims"
+    )]
+    fn write_claims(
+        &self,
+        body: &mut json::Object<'_>,
+        claims: &Claims,
+        holder: Party<'_>,
+        resource: &Resource,
+        scope: &str,
+        details: &[(String, Vec<String>)],
+        issued: Duration,
+        bound: Option<&[u8; 32]>,
+    ) -> Result<(), json::Error> {
+        let (agent, owner) = (holder.agent.to_string(), holder.owner.to_string());
+        body.member("iss").str(&self.issuer)?;
+        body.member("sub").str(&owner)?;
+        body.member("aud").str(&resource.uri)?;
+        body.member("exp").u64(claims.expires.as_secs())?;
+        body.member("iat").u64(issued.as_secs())?;
+        body.member("jti").str(&claims.serial.0.to_string())?;
+        body.member("client_id").str(holder.client)?;
+        body.member("act").object(|act| act.member("sub").str(&agent))?;
+        if !scope.is_empty() {
+            body.member("scope").str(scope)?;
+        }
+        if let Some(jkt) = bound {
+            body.member("cnf").object(|cnf| cnf.member("jkt").base64url(jkt))?;
+        }
+        write_details(body.member("authorization_details"), details)
+    }
+
+    /// The introspection answer of RFC 7662 to the form body `body` of a `POST` to the introspection endpoint, at
+    /// `now`. `authorization` is the value of the `Authorization` field: HTTP Basic credentials (RFC 6749, section
+    /// 2.3.1) with the URI of a resource of [`Format::Reference`] as the identifier and its secret
+    /// ([`introspection_secret`]). The body is form encoding within [`REQUEST_BYTES_MAX`] with the parameter `token`.
+    ///
+    /// The answer is `{"active":true,...}` only for a reference token of the audience of that resource, before its end,
+    /// whose client agent and grant are current: the grant has the revision of the token, names the audience, and
+    /// binds the version of `policy`. Its members are `token_type` (`Bearer`, or `DPoP` for a token that a DPoP key
+    /// binds) and the claims of a JWT access token of RFC 9068: `iss`, `sub` (the owner), `aud` (the resource URI),
+    /// `exp`, `iat`, `jti` (the serial), `client_id`, `act` (the agent), `cnf` with the DPoP key, `scope`, and
+    /// `authorization_details`, with the scope and the details of the current grant. Each other
+    /// token, also a revoked one or one of another resource, gives `{"active":false}`. Send it with
+    /// `Cache-Control: no-store`.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One SHA-256 digest of the secret, one keyed read of the
+    /// token, and one read of two keys.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] for credentials that are missing, not of their form, of no resource of reference tokens,
+    /// or with another secret. [`Error::Malformed`] for the body, [`Error::Dit`] if this CPU cannot handle a secret with
+    /// data-independent timing, [`Error::Record`] for a record with no valid form, [`Error::Time`] for a reading with no
+    /// bound, and [`Failure::Store`] if a read fails.
+    pub async fn introspect<S: Store>(
+        &self,
+        store: &mut S,
+        authorization: Option<&str>,
+        body: &[u8],
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+    ) -> Result<Vec<u8>, Failure<S::Error>> {
+        let latest = now.latest().map_err(Error::Time)?;
+        let resource = self.introspector(authorization)?;
+        let [token] = form::parameters(body, ["token"], REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
+        let token = form::text(&token).ok_or(Error::Malformed)?;
+        let Some(handle) = handle(token)? else {
+            return Ok(INACTIVE.to_vec());
+        };
+        let key = reference_key(&self.grants.authority, handle.as_bytes());
+        let Some(record) = store.read(&key).await.map_err(Failure::Store)? else {
+            return Ok(INACTIVE.to_vec());
+        };
+        let reference = Reference::parse(&record.data, self.grants.limits).ok_or(Error::Record)?;
+        let client = self.client(&reference.client);
+        let (Some(client), true) = (
+            client,
+            reference.audience == resource.audience && latest < reference.expires,
+        ) else {
+            return Ok(INACTIVE.to_vec());
+        };
+        let grant = match self.granted(store, client, reference.holder(), policy, latest).await {
+            Ok((grant, _)) => grant,
+            Err(Failure::Refused(Error::Grant(_))) => return Ok(INACTIVE.to_vec()),
+            Err(failure) => return Err(failure),
+        };
+        if grant.revision != reference.revision || !grant.audiences.contains(&resource.audience) {
+            return Ok(INACTIVE.to_vec());
+        }
+        let claims = Claims::new(
+            self.grants.authority.clone(),
+            reference.audience.clone(),
+            Subject::Agent {
+                agent: reference.agent.clone(),
+                owner: reference.owner.clone(),
+                revision: reference.revision,
+            },
+            purpose(),
+            Serial(reference.serial),
+            reference.expires,
+        );
+        let (holder, scope, details) = (
+            reference.holder(),
+            self.scope_of(&grant.permissions),
+            details(&grant.permissions),
+        );
+        let mut out = vec![0; 64 + self.claims_bytes(holder, resource, &scope, &details)];
+        let bound = reference.jkt.as_ref();
+        let len = json::write(&mut out, |place| {
+            place.object(|body| {
+                body.member("active").bool(true)?;
+                body.member("token_type")
+                    .str(if bound.is_some() { "DPoP" } else { "Bearer" })?;
+                self.write_claims(
+                    body,
+                    &claims,
+                    holder,
+                    resource,
+                    &scope,
+                    &details,
+                    reference.issued,
+                    bound,
+                )
+            })
+        })
+        .expect("the answer fits its buffer");
+        out.truncate(len);
+        Ok(out)
+    }
+
+    /// The resource of reference tokens that the HTTP Basic credentials `authorization` name, when the credentials hold
+    /// its secret. The base64 text holds the secret, so its decoding has data-independent timing. The compared value is
+    /// the digest of the secret, in constant time.
+    fn introspector(&self, authorization: Option<&str>) -> Result<&Resource, Error> {
+        let text = authorization
+            .and_then(|value| value.split_at_checked(6))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic "))
+            .map(|(_, text)| text.as_bytes())
+            .ok_or(Error::Unauthorized)?;
+        (text.len() <= BASIC_CHARS_MAX).ok_or(Error::Unauthorized)?;
+        let len = Standard.decoded_len(text).map_err(|_| Error::Unauthorized)?;
+        let pair = SecretVec::try_fill_with(len, |out| {
+            rscodec::with_dit(|dit| Standard.decode_secret(dit, text, out).map(drop))
+                .map_err(|_| Error::Dit)?
+                .map_err(|_| Error::Unauthorized)
+        })
+        .map_err(|error| match error {
+            rscrypto::SecretVecConstructionError::Fill(error) => error,
+            rscrypto::SecretVecConstructionError::Allocation(_) => Error::Unauthorized,
+        })?;
+        // The identifier is not secret, and a form-encoded URI holds no colon.
+        let (id, secret) = pair
+            .as_bytes()
+            .split_once(|&byte| byte == b':')
+            .ok_or(Error::Unauthorized)?;
+        let uri = form::decode(id).ok_or(Error::Unauthorized)?;
+        let resource = self.resource(uri.as_str()).ok_or(Error::Unauthorized)?;
+        let Format::Reference { introspection } = &resource.format else {
+            return Err(Error::Unauthorized);
+        };
+        (secret.len() == INTROSPECTION_CHARS).ok_or(Error::Unauthorized)?;
+        let digest = cleared(|| crypto::sha256(secret));
+        crypto::digest_eq(&digest, introspection).ok_or(Error::Unauthorized)?;
+        Ok(resource)
+    }
+}
+
+/// The answer of introspection for each token that is not active (RFC 7662, section 2.2).
+const INACTIVE: &[u8] = br#"{"active":false}"#;
+
+/// A new introspection secret of a resource of [`Format::Reference`] from `random`: the base64url text of 32 random
+/// bytes, [`INTROSPECTION_CHARS`] characters, and its SHA-256 digest. Give the text to the resource server, and the
+/// digest to its [`Format::Reference`].
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+///
+/// # Errors
+///
+/// [`Error::Dit`] if this CPU cannot write the secret with data-independent timing.
+pub fn introspection_secret(random: &mut ChaCha20Rng) -> Result<(SecretString, [u8; 32]), Error> {
+    let Ok(bytes) = SecretBytes::<32>::try_fill_with(|bytes| {
+        random.fill_bytes(bytes);
+        Ok::<_, !>(())
+    });
+    let mut text = vec![0; INTROSPECTION_CHARS];
+    rscodec::with_dit(|dit| Url.encode_secret(dit, bytes.as_bytes(), &mut text).map(drop))
+        .map_err(|_| Error::Dit)?
+        .expect("43 characters hold 32 bytes");
+    let digest = cleared(|| crypto::sha256(&text));
+    let text = String::from_utf8(text).expect("base64url is ASCII");
+    Ok((SecretString::from_string(text), digest))
+}
+
+/// The handle of the reference token text `token`, read with the secret kernels of rscodec, or `None` for a text that
+/// is not the base64url text of a handle.
+fn handle(token: &str) -> Result<Option<SecretBytes<HANDLE_BYTES>>, Error> {
+    if token.len() != HANDLE_CHARS {
+        return Ok(None);
+    }
+    let decoded = SecretBytes::<HANDLE_BYTES>::try_fill_with(|bytes| {
+        rscodec::with_dit(|dit| Url.decode_secret(dit, token.as_bytes(), bytes).map(drop))
+            .map_err(|_| Error::Dit)?
+            .map_err(|_| Error::Token)
+    });
+    match decoded {
+        Ok(handle) => Ok(Some(handle)),
+        Err(Error::Token) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// A reference token record: `["rsauthnz.bridge.reference.1", client, agent, owner, revision, audience, serial,
+/// issued, expires, jkt]`, with each time in whole seconds, and the JWK SHA-256 thumbprint of the DPoP key that binds
+/// the token, or empty bytes.
+struct Reference {
+    client: Box<str>,
+    agent: Id<Agent>,
+    owner: Id<Human>,
+    revision: u64,
+    audience: Id<Audience>,
+    serial: u64,
+    issued: Duration,
+    expires: Duration,
+    jkt: Option<[u8; 32]>,
+}
+
+impl Reference {
+    /// The record form.
+    fn form(&self) -> Box<[u8]> {
+        encode(&[
+            Value::Text(REFERENCE_FORM),
+            Value::Text(&self.client),
+            self.agent.to_cbor(),
+            self.owner.to_cbor(),
+            Value::Unsigned(self.revision),
+            self.audience.to_cbor(),
+            Value::Unsigned(self.serial),
+            Value::Unsigned(self.issued.as_secs()),
+            Value::Unsigned(self.expires.as_secs()),
+            Value::Bytes(self.jkt.as_ref().map_or(&[][..], |jkt| &jkt[..])),
+        ])
+        .into_boxed_slice()
+    }
+
+    /// The reference of the record form `data` within `limits`, or `None` for another form.
+    fn parse(data: &[u8], limits: crate::limits::Limits) -> Option<Self> {
+        let value = crate::cbor::decode(data, limits).ok()?;
+        let Value::Array(items) = &value else {
+            return None;
+        };
+        let [
+            Value::Text(REFERENCE_FORM),
+            Value::Text(client),
+            agent,
+            owner,
+            Value::Unsigned(revision),
+            audience,
+            Value::Unsigned(serial),
+            Value::Unsigned(issued),
+            Value::Unsigned(expires),
+            Value::Bytes(jkt),
+        ] = items.as_slice()
+        else {
+            return None;
+        };
+        let jkt = match jkt {
+            [] => None,
+            jkt => Some((*jkt).try_into().ok()?),
+        };
+        Some(Self {
+            client: (*client).into(),
+            agent: Id::from_cbor(agent).ok()?,
+            owner: Id::from_cbor(owner).ok()?,
+            revision: *revision,
+            audience: Id::from_cbor(audience).ok()?,
+            serial: *serial,
+            issued: Duration::from_secs(*issued),
+            expires: Duration::from_secs(*expires),
+            jkt,
+        })
+    }
+
+    /// The client agent of the token.
+    fn holder(&self) -> Party<'_> {
+        Party {
+            client: &self.client,
+            agent: &self.agent,
+            owner: &self.owner,
+        }
+    }
+
+    /// The version of the record under `authority`: the serial, then the digest of the form. Thus each version is
+    /// unique.
+    fn version(&self, authority: &Id<Authority>) -> AuthorityVersion {
+        let digest = crypto::sha256(&self.form());
+        AuthorityVersion::new(
+            authority.clone(),
+            &[self.serial.to_be_bytes().as_slice(), &digest].concat(),
+        )
+        .expect("a coordinate of 40 bytes is valid")
+    }
+}
+
+/// The key of the reference token with the handle `handle` of `authority`: [`Kind::BridgeToken`] with the SHA-256
+/// digest of `["rsauthnz.bridge.reference.1", authority, handle]`. The store holds no handle at this key.
+fn reference_key(authority: &Id<Authority>, handle: &[u8; HANDLE_BYTES]) -> Key {
+    let digest = crypto::sha256(&encode(&[
+        Value::Text(REFERENCE_FORM),
+        authority.to_cbor(),
+        Value::Bytes(handle),
+    ]));
+    Kind::BridgeToken.key(&digest).expect("a key of 33 bytes is valid")
 }
 
 /// The key of the refresh family `family` of `authority`: [`Kind::BridgeRefresh`] with the SHA-256 digest of

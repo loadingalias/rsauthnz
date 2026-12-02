@@ -50,6 +50,7 @@
 //! | `POST /oauth/approve` | `{"query":…,"deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Needs a fresh user verification |
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
+//! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
 //! | `POST /approvals` | JSON of an agent: `{"resource","action","description"}` | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. The request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
 //! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}` or `{"status":"approved"}`. The identity of the instance is a capability for its status |
 //! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","description","expires","options"}`, with the request options of the passkey assertion over its challenge |
@@ -83,7 +84,7 @@ mod agents;
 mod approvals;
 mod cli;
 
-pub use agents::{AGENT_PAGE, CONSENT_PAGE, TOKEN};
+pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 pub use approvals::APPROVAL_PAGE;
 
 use crate::{CookieName, Error, Problem, Site, browser_module, json as json_reply};
@@ -203,6 +204,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/approvals/review" => self.approval_review(&request).await,
             "/approvals/approve" => self.approval_approve(&request).await,
             TOKEN => return self.token(&request).await,
+            INTROSPECT => return self.introspect(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
             path if get && agents::metadata_path(path) => self.resource_metadata(path),
             _ => {

@@ -31,6 +31,15 @@ const CI: &str = "https://ci.acme.test/api";
 /// A resource outside the family, which takes JWT access tokens.
 const REPORTS: &str = "https://reports.acme.test/api";
 
+/// Two resources that take reference tokens and introspect them, with the seeds of their introspection secrets.
+const DOCS: &str = "https://docs.acme.test/api";
+const WIKI: &str = "https://wiki.acme.test/api";
+const DOCS_SECRET: u8 = 21;
+const WIKI_SECRET: u8 = 22;
+
+/// The answer of introspection for a token that is not active.
+const INACTIVE: &str = r#"{"active":false}"#;
+
 /// The client: an MCP client with a loopback redirect URI.
 const CLIENT: &str = "https://claude.example/oauth/client.json";
 const REDIRECT: &str = "http://127.0.0.1:33418/callback";
@@ -62,6 +71,20 @@ fn bridge(grants: &Grants) -> Bridge {
             audience: audience("reports"),
             format: Format::Jwt,
         },
+        Resource {
+            uri: DOCS.into(),
+            audience: audience("docs"),
+            format: Format::Reference {
+                introspection: secret(DOCS_SECRET).1,
+            },
+        },
+        Resource {
+            uri: WIKI.into(),
+            audience: audience("wiki"),
+            format: Format::Reference {
+                introspection: secret(WIKI_SECRET).1,
+            },
+        },
     ];
     let scopes = ["repo.read", "repo.write"]
         .map(|name| Scope {
@@ -70,6 +93,22 @@ fn bridge(grants: &Grants) -> Bridge {
         })
         .to_vec();
     Bridge::new(grants.clone(), ISSUER, [7; 32], vec![client], resources, scopes).expect("a bridge")
+}
+
+/// The introspection secret of the seed `seed`, and its digest.
+fn secret(seed: u8) -> (rscrypto::SecretString, [u8; 32]) {
+    let mut random = rscrypto::ChaCha20Rng::from_seed([seed; 32]);
+    bridge::introspection_secret(&mut random).expect("a secret")
+}
+
+/// The `Authorization` field of HTTP Basic for the resource `uri` with the secret `secret` (RFC 6749, section 2.3.1).
+fn basic(uri: &str, secret: &str) -> String {
+    let pair = format!("{}:{secret}", encode(uri));
+    let mut out = vec![0; 4 * pair.len().div_ceil(3)];
+    let text = rscodec::base64::Profile::Standard
+        .encode(pair.as_bytes(), &mut out)
+        .expect("base64");
+    format!("Basic {}", core::str::from_utf8(text).expect("ASCII"))
 }
 
 /// The form encoding of `text`: each byte other than a letter, a digit, `-`, `.`, `_`, and `~` as `%XX`.
@@ -196,15 +235,45 @@ impl Mcp {
         })
     }
 
-    /// The token of an exchange that gives one: custody signs it, and its commit releases it.
+    /// The token of an exchange that gives one: custody signs it, unless it is a reference token, and its commit
+    /// releases it.
     fn token(&mut self, exchange: Exchange) -> Token {
-        let Exchange::Issue(pending) = exchange else {
-            panic!("an exchange that issues a token");
+        let (proposal, plan, awaiting) = match exchange {
+            Exchange::Issue(pending) => {
+                let signature = self.grantor.issuer.sign(&pending.to_be_signed());
+                pending.finish(&signature, &mut budget()).expect("a signed token")
+            }
+            Exchange::Reference(proposal, plan, awaiting) => (*proposal, plan, *awaiting),
+            Exchange::Reused(..) => panic!("an exchange that issues a token"),
         };
-        let signature = self.grantor.issuer.sign(&pending.to_be_signed());
-        let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget()).expect("a signed token");
         let outcome = self.grantor.world.commit((proposal, plan));
         awaiting.release(outcome).expect("the commit releases the token")
+    }
+
+    /// The introspection answer at `seconds` for `token`, with the HTTP Basic credentials of a resource URI and the
+    /// secret of a seed, or with none.
+    fn introspect(
+        &mut self,
+        credentials: Option<(&str, u8)>,
+        token: &str,
+        seconds: u64,
+    ) -> Result<String, BridgeError> {
+        let authorization = credentials.map(|(uri, seed)| basic(uri, secret(seed).0.as_str()));
+        let body = format!("token={token}");
+        let site = &mut self.grantor.world.site;
+        let answer = self.bridge.introspect(
+            &mut site.node.memory,
+            authorization.as_deref(),
+            body.as_bytes(),
+            &self.grantor.policy,
+            at(seconds),
+        );
+        ready(answer)
+            .map(|answer| String::from_utf8(answer).expect("UTF-8"))
+            .map_err(|failure| match failure {
+                rsauthnz::store::Failure::Refused(error) => error,
+                rsauthnz::store::Failure::Store(error) => panic!("the read failed: {error:?}"),
+            })
     }
 
     /// The token of the code of a new approval at `seconds` for `at_resource` until `deadline`, and its client agent.
@@ -1035,4 +1104,76 @@ fn a_jwt_that_a_dpop_key_binds_names_the_thumbprint_of_the_key() {
     let claims = String::from_utf8(claims.to_vec()).expect("UTF-8");
     let jkt = core::str::from_utf8(jkt).expect("ASCII");
     assert!(claims.contains(&format!(r#""cnf":{{"jkt":"{jkt}"}}"#)), "{claims}");
+}
+
+/// Contract: a reference token is a handle that its resource introspects (RFC 7662). The answer is active, with the
+/// claims of the token, while its grant is current, and inactive at once after alice revokes the grant.
+#[test]
+fn a_reference_token_is_active_until_a_revocation_of_its_grant() {
+    let mut mcp = Mcp::new();
+    let (token, agent) = mcp.connect(DOCS, time(3600), 30);
+    assert_eq!(token.access_token().len(), bridge::INTROSPECTION_CHARS);
+    let answer = mcp
+        .introspect(Some((DOCS, DOCS_SECRET)), token.access_token(), 40)
+        .expect("an answer");
+    let members = [
+        r#""active":true"#.to_owned(),
+        r#""token_type":"Bearer""#.to_owned(),
+        format!(r#""aud":"{DOCS}""#),
+        format!(r#""client_id":"{CLIENT}""#),
+        r#""scope":"repo.read""#.to_owned(),
+    ];
+    assert!(members.iter().all(|member| answer.contains(member)), "{answer}");
+
+    let (access, _) = mcp.grantor.world.session();
+    let site = &mut mcp.grantor.world.site;
+    let revoke = mcp
+        .grantor
+        .grants
+        .revoke(&mut site.node.memory, &access, &agent, at(41), &mut site.random);
+    let revocation = ready(revoke).map_err(refused).expect("a revocation");
+    assert!(matches!(mcp.grantor.world.commit(revocation), Outcome::Accepted(_)));
+    assert_eq!(
+        mcp.introspect(Some((DOCS, DOCS_SECRET)), token.access_token(), 42),
+        Ok(INACTIVE.to_owned())
+    );
+}
+
+/// Contract: introspection answers only a resource with its secret, and only about its own tokens. A caller with no
+/// credentials, or with a wrong secret, is unauthorized, and the secret of another resource gets an inactive answer.
+#[test]
+fn introspection_answers_only_the_resource_of_the_token_with_its_secret() {
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(DOCS, time(3600), 30);
+    let token = token.access_token();
+    assert_eq!(mcp.introspect(None, token, 40), Err(BridgeError::Unauthorized));
+    assert_eq!(
+        mcp.introspect(Some((DOCS, WIKI_SECRET)), token, 40),
+        Err(BridgeError::Unauthorized)
+    );
+    assert_eq!(
+        mcp.introspect(Some((WIKI, WIKI_SECRET)), token, 40),
+        Ok(INACTIVE.to_owned())
+    );
+}
+
+/// Contract: a reference token that a DPoP key binds keeps the binding: introspection names the type `DPoP` and the
+/// thumbprint of the key in `cnf.jkt`, so the resource checks the proof of each request against it.
+#[test]
+fn introspection_names_the_dpop_key_of_a_reference_token() {
+    let mut mcp = Mcp::new();
+    let key = DpopKey::new(5);
+    let token = mcp.connect_dpop(DOCS, &key, 100);
+    let proof = key.proof("POST", TOKEN_URI, None, "any", 101);
+    let proof = Proof::check(&proof, "POST", TOKEN_URI, None, at(101), &mut budget()).expect("a proof");
+    let mut jkt = [0; 43];
+    let jkt = rscodec::base64::Profile::Url
+        .encode(proof.thumbprint(), &mut jkt)
+        .expect("base64url");
+    let jkt = core::str::from_utf8(jkt).expect("ASCII");
+    let answer = mcp
+        .introspect(Some((DOCS, DOCS_SECRET)), token.access_token(), 101)
+        .expect("an answer");
+    assert!(answer.contains(r#""token_type":"DPoP""#), "{answer}");
+    assert!(answer.contains(&format!(r#""cnf":{{"jkt":"{jkt}"}}"#)), "{answer}");
 }

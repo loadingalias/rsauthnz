@@ -52,7 +52,7 @@ mod authorize;
 mod token;
 
 pub use authorize::{Approved, Authorization, Refusal, Requested};
-pub use token::{Awaiting, Exchange, Pending, Token};
+pub use token::{Awaiting, Exchange, INTROSPECTION_CHARS, Pending, Token, introspection_secret};
 
 /// The lifetime of an authorization code: 60 seconds.
 pub const CODE_LIFETIME: Duration = Duration::from_secs(60);
@@ -121,6 +121,14 @@ pub enum Format {
     /// A JWT access token of RFC 9068, for a resource server outside the family. Its verifier has no store, so its
     /// residual revocation window is the lifetime of the token.
     Jwt,
+    /// A reference token: a random handle that the bridge records with the claims of the token until its end. The
+    /// resource server asks the introspection endpoint (RFC 7662) about each token ([`Bridge::introspect`]), which reads
+    /// the current grant, so a revocation refuses the next request. A token has the size of its handle.
+    Reference {
+        /// The SHA-256 digest of the introspection secret of the resource ([`introspection_secret`]). The bridge keeps
+        /// only this digest.
+        introspection: [u8; 32],
+    },
 }
 
 /// A scope value that a client can ask for, and the action that it names.
@@ -583,6 +591,9 @@ pub enum Error {
     /// The token or the refresh token binds a DPoP key, and the request proves another key or none. Or the request
     /// proves a key for a token that binds none.
     Binding,
+    /// The caller of the introspection endpoint gave no HTTP Basic credentials of a resource with reference tokens, or
+    /// a wrong secret. Answer `401` with `WWW-Authenticate: Basic` (RFC 7662, section 2.1).
+    Unauthorized,
     /// The grant refused: its deadline passed, the policy changed, or a revocation ended it. The human approves again.
     Grant(grant::Error),
     /// The credential format refused the access token, or the signature of custody.
@@ -606,7 +617,7 @@ impl Error {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Malformed | Self::Redirect | Self::Challenge => "invalid_request",
-            Self::Client => "invalid_client",
+            Self::Client | Self::Unauthorized => "invalid_client",
             Self::ResponseType => "unsupported_response_type",
             Self::GrantType => "unsupported_grant_type",
             Self::Target => "invalid_target",
@@ -665,6 +676,7 @@ impl fmt::Display for Error {
             Self::ProofUsed => f.write_str("the DPoP proof was used before, or serves no more"),
             Self::ProofBusy => f.write_str("the store cannot record the DPoP proof now"),
             Self::Binding => f.write_str("the token binds another DPoP key, or none"),
+            Self::Unauthorized => f.write_str("the caller is not a resource of the bridge with its secret"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Credential(error) => write!(f, "the credential refused: {error}"),
             Self::Jwt(error) => write!(f, "the JWT refused: {error}"),

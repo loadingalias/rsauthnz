@@ -19,7 +19,8 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{BODY_BYTES_MAX, Routes, done, fields, problem, refuse, reply};
 use crate::bridge::{
-    RESOURCE_METADATA, SERVER_METADATA, bearer_token, dpop_proof, dpop_token, token, token_body, token_error,
+    RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
+    token_error,
 };
 use crate::{Problem, json as json_reply, machine_json, verify_signature, waiting};
 
@@ -32,6 +33,9 @@ pub const CONSENT_PAGE: &str = "/oauth/authorize";
 
 /// The path of the token endpoint of the bearer bridge.
 pub const TOKEN: &str = "/oauth/token";
+
+/// The path of the introspection endpoint of the bearer bridge (RFC 7662): `/oauth/introspect`.
+pub const INTROSPECT: &str = "/oauth/introspect";
 
 /// The limits of the JSON body of a grant or an approval: one object of members, with an array of permission objects.
 const GRANT: json::Limits = json::Limits {
@@ -396,6 +400,20 @@ impl<S: Store + Journal + Clone> Routes<S> {
         };
         match self.auth.token(body, proof.as_ref()).await {
             Ok(issued) => token(&issued),
+            Err(auth::Error::Bridge(error)) => token_error(&error),
+            Err(error) => problem(error).response(&self.site),
+        }
+    }
+
+    /// The introspection endpoint (RFC 7662): the answer for the reference token of the form body, for the resource that
+    /// the HTTP Basic credentials of the request authenticate.
+    pub(super) async fn introspect<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Response<Vec<u8>> {
+        let body = match token_body(request) {
+            Ok(body) => body,
+            Err(refusal) => return Problem::from(refusal).response(&self.site),
+        };
+        match self.auth.introspect(authorization(request), body).await {
+            Ok(answer) => json_reply(answer),
             Err(auth::Error::Bridge(error)) => token_error(&error),
             Err(error) => problem(error).response(&self.site),
         }
