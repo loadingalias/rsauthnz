@@ -156,7 +156,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Administrator` | An administrator binding of an authority. It ends with its CLI credential, so expiry removes it | `None` |
 | `Agent` | An agent identity: its owner, its public key, its name, and the verified workload of a hosted agent ([Enroll an agent](agent-enrollment.md)) | `None` |
 | `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: its name, route, and time of enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
-| `Approval` | A one-use approval of an operation | `Pays::Nothing` |
+| `Approval` | A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent | `Pays::Nothing` |
 | `Replay` | The replay record of the challenge of one passkey sign-in | `None` |
 | `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in reads it as a dependency, and a replay insert reads it in its step | `None` |
 | `Audit` | The audit record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |

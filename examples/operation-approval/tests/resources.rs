@@ -32,6 +32,7 @@ use axum::body::Bytes;
 use http::StatusCode;
 use load::{Client, Sample, percentile, records, times};
 use operation_approval::{Bank, Clock, ORIGIN, Payment};
+use rsauthnz::approval::PENDING_MAX;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use support::Owner;
@@ -152,7 +153,8 @@ struct World {
 }
 
 impl World {
-    /// The bank, the attacker with one pending instance, and the tenant with `instances` pending instances.
+    /// The bank, the attacker with one pending instance, and the tenant with `instances` pending instances of its
+    /// agents.
     async fn start(instances: usize) -> Self {
         let host = Host::start().await;
         let router = host.bank.router();
@@ -163,11 +165,17 @@ impl World {
         let mut tenant = Owner::sign_up(&host.bank, &router, "tenant", passkey(2)).await;
         let deadline = host.seconds() + 3_600;
         let (address, clock) = (host.address, &host.clock);
-        let (attacker_directory, tenant_directory) = (host.directory.join("attacker"), host.directory.join("tenant"));
+        let attacker_directory = host.directory.join("attacker");
         let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock), deadline);
         let mut attacker_agent = attacker_agent.await;
-        let tenant_agent = tenant.pair(&router, address, &tenant_directory, 4, Arc::clone(clock), deadline);
-        let mut tenant_agent = tenant_agent.await;
+        // An agent holds at most `PENDING_MAX` pending instances, so the tenant pairs one agent for each of them.
+        let mut tenant_agents = Vec::with_capacity(instances.div_ceil(PENDING_MAX));
+        for index in 0..instances.div_ceil(PENDING_MAX) {
+            let directory = host.directory.join(format!("tenant-{index}"));
+            let seed = 4 + u8::try_from(index).expect("at most 251 agents of the tenant");
+            let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock), deadline);
+            tenant_agents.push(agent.await);
+        }
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         host.advance(60);
 
@@ -183,8 +191,9 @@ impl World {
         let forged = Approval::new(&attacker, &instance, attacker.approval(&review, &forger));
         let real = Approval::new(&attacker, &instance, attacker.approval(&review, &attacker.passkey));
         let mut approvals = Vec::with_capacity(instances);
-        for _ in 0..instances {
-            let instance = tenant_agent.ask(&payment).await.expect("an approval request").instance;
+        for index in 0..instances {
+            let agent = &mut tenant_agents[index / PENDING_MAX];
+            let instance = agent.ask(&payment).await.expect("an approval request").instance;
             let review = tenant.review(&router, &instance).await;
             approvals.push(Approval::new(
                 &tenant,

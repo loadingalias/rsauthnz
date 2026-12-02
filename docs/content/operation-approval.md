@@ -13,7 +13,8 @@ approval of a payment, and a changed amount or payee refuses.
    `Approval::Required` for a permission with the mark.
 2. The agent gives a canonical description of the operation, which your application defines, such as the canonical
    JSON of a deploy. The library makes a **pending instance**: a random identity of 16 bytes, a random nonce of 32
-   bytes, and the complete request. One commit writes it.
+   bytes, and the complete request. One commit writes it. The instance takes one of the `PENDING_MAX` (8) slots of
+   its agent until its consumption or its end.
 3. The **challenge** of the WebAuthn assertion of the owner is a SHA-256 digest of the instance identity, the nonce,
    and the complete request. So two requests with identical descriptions get different challenges, and an assertion
    for one instance cannot approve another.
@@ -95,15 +96,18 @@ The sections below give the same steps on the explicit path, with the store and 
    use rsauthnz::approval::Approvals;
 
    let approvals = Approvals::new(grants.clone());
-   let (proposal, plan, instance) =
-       approvals.request(&scope, description, Duration::from_secs(120), now, &mut random)?;
+   let request = approvals.request(&mut store, &scope, description, Duration::from_secs(120), now, &mut random);
+   let (proposal, plan, instance) = request.await?;
    // Commit the proposal with the plan. The instance serves only after the accepted commit.
    ```
 
    The lifetime is at most `LIFETIME_MAX` (5 minutes). The instance ends at the earlier of `now` plus the lifetime and
-   the end of the scope. The proposal reads the identity of the agent, its grant, and the policy version of the scope,
-   so a revocation or a change of the grant before the commit refuses it. Its audit names the agent as the actor, its
-   owner, and the action `rsauthnz:approval.request`.
+   the end of the scope. The request reads the slots of the agent, and the instance takes a free one at random. An
+   agent that holds `PENDING_MAX` (8) instances gets `Error::Pending`: it asks again after its owner approves and it
+   consumes an approval, or after an instance ends. The proposal reads the identity of the agent, its grant, and the
+   policy version of the scope, so a revocation or a change of the grant before the commit refuses it. It reads the
+   absence of the slot, so of two concurrent requests for one free slot, one commits and the other conflicts. Its
+   audit names the agent as the actor, its owner, and the action `rsauthnz:approval.request`.
 4. Send the owner to your approval page with the text of the instance identity, `instance.id.text()`.
 
 ## Approve with a passkey
@@ -209,7 +213,7 @@ you can calculate the challenge of bytes that nobody checked.
 | `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved` |
 | `auth.approval_consume(&mut scope, &id, description).await` | The consumption of [`approvals.consume`](#run-the-approved-operation) with the store of `Auth` |
 | `Approvals::new(grants)` | The approvals of the grants of one authority |
-| `approvals.request(&scope, description, lifetime, now, random)` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it |
+| `approvals.request(&mut store, &scope, description, lifetime, now, random).await` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it and its slot |
 | `approvals.instance(store, &id, now)` | The pending `Instance` of the identity, for the approval page. One keyed read |
 | `instance.challenge()`, `approval::challenge(&id, &nonce, &form)` | The 32 bytes of the WebAuthn challenge, or `Error::Form` |
 | `approvals.approve(store, &rp, &id, &assertion, &policy, now, &mut driver)` | `(Proposal, Plan, Approved)`: the approval and the proposal that consumes the instance |
@@ -235,6 +239,7 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Form` | The bytes are not the canonical form of a request, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
 | `Error::Instance` | No pending instance has the identity: no commit wrote it, its approval consumed it, or a restore ended it. Also a text that is not of its form | The agent asks again |
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
+| `Error::Pending` | The agent holds `PENDING_MAX` (8) instances. Each ends at its consumption or its end | The agent asks again after one ends |
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
 | `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical description, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
 | `Error::Owner` | The passkey, or on the short path the session, is of another account than the owner of the instance | Refuse |
@@ -254,7 +259,9 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 - A pending instance and an approval are not authority anchors. Their consumption writes no journal entry, and a
   restore ends each pending instance and each approval: the agent asks again.
 - The store keeps one record for each instance, and its approval at the same key, until the end of the instance, at
-  most 5 minutes. Expiry removes it.
+  most 5 minutes. It keeps one slot record for each instance until its consumption or its end. Expiry removes both.
+- One agent holds at most `PENDING_MAX` (8) pending or approved instances. The limit bounds the records that one agent
+  can make its owner review. Another agent of the same owner has its own slots.
 - The nonce is not a secret: it makes each challenge fresh, as WebAuthn requires.
 
 ## Support
@@ -262,7 +269,9 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 The request and the approval run in the tests on this Mac (macOS aarch64), on the memory binding, with the grant tests
 and the test authenticator of the passkey tests. The request cases are two requests with identical descriptions, the
 calculation of the challenge from the fields and the description, a description over its bound and an empty one,
-lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The approval cases
+lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The limit cases are
+a request over `PENDING_MAX` and a request of another agent, the slot after a consumption and after the expiry pass,
+two concurrent requests for the last free slot, and a request after a restore. The approval cases
 are an assertion for another instance with an identical description, a second approval, an assertion with no user
 verification, a passkey of another account, an instance past its end, a revoked grant, a new policy version, an approval
 over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a time of

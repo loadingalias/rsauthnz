@@ -10,7 +10,9 @@
 //!    action on the resource, the end, and the description.
 //! 2. One commit writes a pending instance: its own random identity of [`INSTANCE_BYTES`] bytes, a nonce of
 //!    [`NONCE_BYTES`] random bytes, and the complete request. The commit reads the identity of the agent, its grant,
-//!    and the policy version of the scope, so a revocation or a change before it refuses.
+//!    and the policy version of the scope, so a revocation or a change before it refuses. The instance takes one of
+//!    the [`PENDING_MAX`] slots of its agent until its consumption or its end, so the next request refuses with
+//!    [`Error::Pending`] when the agent holds each slot.
 //! 3. The challenge of the WebAuthn assertion of the owner is the SHA-256 digest of the instance identity, the nonce,
 //!    and the complete request, under the domain `rsauthnz.approval.challenge.1` ([`challenge`]). Two requests with
 //!    identical descriptions get different instances, so different challenges, and an assertion for one instance
@@ -56,7 +58,7 @@ use crate::limits::Limits;
 use crate::passkey::{self, Assertion, RelyingParty};
 use crate::retire;
 use crate::store::driver::{Driver, Plan};
-use crate::store::{Kind, Record, Store};
+use crate::store::{Kind, READ_KEYS_MAX, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
@@ -66,6 +68,13 @@ pub const DESCRIPTION_BYTES_MAX: usize = 4 * 1024;
 
 /// The longest lifetime of a pending instance: 5 minutes.
 pub const LIFETIME_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// The most pending instances of one agent: 8. An instance holds one slot of its agent from its request until its
+/// consumption or its end, also after its approval. A restore ends each slot with its instance.
+pub const PENDING_MAX: usize = 8;
+
+// A request reads the slots of its agent in calls of `READ_KEYS_MAX` keys, and an instance keeps its slot in one byte.
+const _: () = assert!(PENDING_MAX.is_multiple_of(READ_KEYS_MAX) && PENDING_MAX <= 256);
 
 /// The bytes of the identity of an instance.
 pub const INSTANCE_BYTES: usize = 16;
@@ -80,10 +89,13 @@ const REQUEST_FORM: &str = "rsauthnz.approval.request.1";
 const CHALLENGE_FORM: &str = "rsauthnz.approval.challenge.1";
 
 /// The name of the form of a pending instance record, and the domain of its key.
-const PENDING_FORM: &str = "rsauthnz.approval.pending.1";
+const PENDING_FORM: &str = "rsauthnz.approval.pending.2";
 
 /// The name of the form of an approval record.
-const APPROVED_FORM: &str = "rsauthnz.approval.approved.1";
+const APPROVED_FORM: &str = "rsauthnz.approval.approved.2";
+
+/// The name of the form of a slot record, and the domain of its key.
+const SLOT_FORM: &str = "rsauthnz.approval.slot.1";
 
 /// The domain of the operation identity of an approval.
 const OPERATION_FORM: &str = "rsauthnz.approval.operation.1";
@@ -249,6 +261,8 @@ pub struct Instance {
     pub nonce: [u8; NONCE_BYTES],
     /// The complete request.
     pub request: Request,
+    /// The slot of its agent that the instance holds, below [`PENDING_MAX`].
+    slot: u8,
 }
 
 impl Instance {
@@ -263,7 +277,7 @@ impl Instance {
         challenge(&self.id, &self.nonce, &self.request.form()?)
     }
 
-    /// The record form `[form, id, nonce, request]`, or [`Error::Form`] if it is not within [`Limits::default`],
+    /// The record form `[form, id, nonce, slot, request]`, or [`Error::Form`] if it is not within [`Limits::default`],
     /// which each read of it takes.
     fn record(&self) -> Result<Box<[u8]>, Error> {
         let form = self.request.form()?;
@@ -271,6 +285,7 @@ impl Instance {
             Value::Text(PENDING_FORM),
             Value::Bytes(self.id.as_bytes()),
             Value::Bytes(&self.nonce),
+            Value::Unsigned(self.slot.into()),
             Value::Bytes(&form),
         ]);
         let record = cbor::encode(&record, Limits::default()).map_err(|_| Error::Form)?;
@@ -287,6 +302,7 @@ impl Instance {
             Value::Text(PENDING_FORM),
             Value::Bytes(id),
             Value::Bytes(nonce),
+            Value::Unsigned(slot),
             Value::Bytes(form),
         ] = items.as_slice()
         else {
@@ -296,6 +312,7 @@ impl Instance {
             id: InstanceId((*id).try_into().ok()?),
             nonce: (*nonce).try_into().ok()?,
             request: Request::parse(form).ok()?,
+            slot: slot_of(*slot)?,
         })
     }
 }
@@ -322,14 +339,15 @@ pub struct Approved {
 }
 
 impl Approved {
-    /// The record form `[form, id, nonce, request, digest, algorithm, approved, possible_clone]`, or [`Error::Form`]
-    /// if it is not within [`Limits::default`].
+    /// The record form `[form, id, nonce, slot, request, digest, algorithm, approved, possible_clone]`, or
+    /// [`Error::Form`] if it is not within [`Limits::default`].
     fn record(&self) -> Result<Box<[u8]>, Error> {
         let form = self.instance.request.form()?;
         let record = Value::Array(vec![
             Value::Text(APPROVED_FORM),
             Value::Bytes(self.instance.id.as_bytes()),
             Value::Bytes(&self.instance.nonce),
+            Value::Unsigned(self.instance.slot.into()),
             Value::Bytes(&form),
             Value::Bytes(&self.digest),
             Value::Unsigned(self.algorithm.number()),
@@ -350,6 +368,7 @@ impl Approved {
             Value::Text(APPROVED_FORM),
             Value::Bytes(id),
             Value::Bytes(nonce),
+            Value::Unsigned(slot),
             Value::Bytes(form),
             Value::Bytes(digest),
             Value::Unsigned(algorithm),
@@ -364,6 +383,7 @@ impl Approved {
                 id: InstanceId((*id).try_into().ok()?),
                 nonce: (*nonce).try_into().ok()?,
                 request: Request::parse(form).ok()?,
+                slot: slot_of(*slot)?,
             },
             digest: (*digest).try_into().ok()?,
             algorithm: Algorithm::from_number(*algorithm)?,
@@ -383,22 +403,26 @@ pub enum Status {
 }
 
 /// The consumption of an approval by the operation that it approved ([`Approvals::consume`]): the scope holds it, and
-/// its proposal reads the approval at its version and ends it ([`Granted::propose`]).
+/// its proposal reads the approval and its slot at their versions and ends both ([`Granted::propose`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Consumption {
     key: Key,
     version: AuthorityVersion,
+    slot: (Key, AuthorityVersion),
     retired: Dependency,
     expires: Duration,
 }
 
 impl Consumption {
-    /// Adds to `proposal` the read of the approval at its version and of the retired set, the end of the approval, and
-    /// the end of the proposal at the end of the approval.
+    /// Adds to `proposal` the read of the approval and of its slot at their versions and of the retired set, the end of
+    /// the approval and of its slot, and the end of the proposal at the end of the approval.
     pub(crate) fn apply(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
+        let (slot, version) = &self.slot;
         proposal.read(Dependency::Version(self.key.clone(), self.version.clone()))?;
+        proposal.read(Dependency::Version(slot.clone(), version.clone()))?;
         proposal.read(self.retired.clone())?;
         proposal.change(Change::End(self.key.clone()))?;
+        proposal.change(Change::End(slot.clone()))?;
         proposal.until(self.expires);
         Ok(())
     }
@@ -442,29 +466,35 @@ impl Approvals {
 
     /// Proposes a pending instance of the approval of the operation of `granted` with the canonical description
     /// `description`, which ends `lifetime` after `now`, or at the end of the scope when that is earlier. The checks of
-    /// the bounds come first, before any digest. The instance has a new random identity and nonce from `random`. The
-    /// proposal reads the identity of the agent, its grant, and the policy version of the scope
-    /// ([`Granted::propose`]), so a revocation or a change of the grant before the commit refuses it. Its audit names
-    /// the agent as the actor, its owner, and the action `rsauthnz:approval.request`. Commit the proposal with the plan;
-    /// the instance serves only after the accepted commit.
+    /// the bounds come first, before any read or digest. Then the request reads the [`PENDING_MAX`] slots of the agent,
+    /// and the instance takes a free one at random, so two concurrent requests seldom take the same slot. The instance
+    /// has a new random identity and nonce from `random`. The proposal reads the identity of the agent, its grant, and
+    /// the policy version of the scope ([`Granted::propose`]), so a revocation or a change of the grant before the
+    /// commit refuses it. It reads the absence of the slot and writes it, so a concurrent request that took the slot
+    /// makes the commit conflict, and the agent never holds more than [`PENDING_MAX`] instances. Its audit names the
+    /// agent as the actor, its owner, and the action `rsauthnz:approval.request`. Commit the proposal with the plan; the
+    /// instance serves only after the accepted commit.
     ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse) for the checks of the bounds, and its commit.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of the bounds, [`PENDING_MAX`] keyed reads in
+    /// calls of [`READ_KEYS_MAX`] keys, and the commit.
     ///
     /// # Errors
     ///
     /// [`Error::NotRequired`] if the permission of the scope needs no approval. [`Error::Description`] for a
     /// description that is empty or longer than [`DESCRIPTION_BYTES_MAX`], and [`Error::Lifetime`] for a lifetime that
     /// is zero or longer than [`LIFETIME_MAX`]. [`Error::Expired`] if the scope ends at or before `now`.
-    /// [`Error::Form`] for a request with no record within [`Limits::default`], such as one with identifiers that are
-    /// too long. [`Error::Time`] for a reading with no bound, and [`Error::Transition`] for the proposal.
-    pub fn request(
+    /// [`Error::Pending`] if the agent holds [`PENDING_MAX`] instances. [`Error::Form`] for a request with no record
+    /// within [`Limits::default`], such as one with identifiers that are too long. [`Error::Time`] for a reading with no
+    /// bound, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
+    pub async fn request<S: Store>(
         &self,
+        store: &mut S,
         granted: &Granted,
         description: &[u8],
         lifetime: Duration,
         now: Reading,
         random: &mut ChaCha20Rng,
-    ) -> Result<(Proposal, Plan, Instance), Error> {
+    ) -> Result<(Proposal, Plan, Instance), Failure<S::Error>> {
         (granted.approval() == Approval::Required).ok_or(Error::NotRequired)?;
         description_valid(description)?;
         (!lifetime.is_zero() && lifetime <= LIFETIME_MAX).ok_or(Error::Lifetime)?;
@@ -472,9 +502,11 @@ impl Approvals {
         (latest < granted.deadline()).ok_or(Error::Expired)?;
         let expires = now.estimate().saturating_add(lifetime).min(granted.deadline());
         let expires = Duration::from_secs(expires.as_secs());
+        let slot = self.free(store, granted.agent(), random).await?;
         let instance = Instance {
             id: InstanceId(draw(random)),
             nonce: draw(random),
+            slot,
             request: Request {
                 authority: self.grants.authority.clone(),
                 agent: granted.agent().clone(),
@@ -488,26 +520,57 @@ impl Approvals {
             },
         };
         let key = self.key(&instance.id);
+        let slot = self.slot_key(granted.agent(), slot);
         let action = Id::new("rsauthnz", REQUEST_ACTION).expect("the action is a valid identifier");
         let request = Value::Bytes(instance.id.as_bytes());
         let mut proposal = granted
             .proposal(OperationId::random(random), action, request, now)
             .map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
         let data = instance.record()?;
-        let version = self.version(1, &data);
-        proposal
-            .change(Change::Write {
+        let writes = [
+            (key, self.version(1, &data), data),
+            (slot, self.slot_version(&instance.id), slot_record(&instance.id)),
+        ];
+        for (key, version, data) in writes {
+            proposal
+                .read(Dependency::Absent(key.clone()))
+                .map_err(Error::Transition)?;
+            let write = Change::Write {
                 key,
                 version,
                 end: Some(expires),
                 data,
-            })
-            .map_err(Error::Transition)?;
+            };
+            proposal.change(write).map_err(Error::Transition)?;
+        }
         proposal.until(expires);
         Ok((proposal, Plan::default(), instance))
+    }
+
+    /// A free slot of the pending instances of `agent`: the first free one from a random start. Each read takes
+    /// [`READ_KEYS_MAX`] slots. The commit reads the absence of the slot again, so a read here needs no common state.
+    async fn free<S: Store>(
+        &self,
+        store: &mut S,
+        agent: &Id<Agent>,
+        random: &mut ChaCha20Rng,
+    ) -> Result<u8, Failure<S::Error>> {
+        let keys: [Key; PENDING_MAX] = core::array::from_fn(|slot| self.slot_key(agent, slot_index(slot)));
+        let mut free = [false; PENDING_MAX];
+        let refs = keys.each_ref();
+        let (batches, _) = refs.as_chunks::<READ_KEYS_MAX>();
+        for (batch, flags) in batches.iter().zip(free.as_chunks_mut::<READ_KEYS_MAX>().0) {
+            let records = store.read_keys(*batch).await.map_err(Failure::Store)?;
+            for (flag, record) in flags.iter_mut().zip(records) {
+                *flag = record.is_none();
+            }
+        }
+        let start = usize::from(draw::<1>(random)[0]);
+        let slot = (0..PENDING_MAX)
+            .map(|step| (start + step) % PENDING_MAX)
+            .find(|&slot| free[slot])
+            .ok_or(Error::Pending)?;
+        Ok(slot_index(slot))
     }
 
     /// The pending instance `id` at `now`, for the approval page of its owner: it shows the description and takes the
@@ -783,6 +846,10 @@ impl Approvals {
         scope.consumption = Some(Consumption {
             key: self.key(id),
             version: record.version,
+            slot: (
+                self.slot_key(&request.agent, approved.instance.slot),
+                self.slot_version(id),
+            ),
             retired,
             expires: request.expires,
         });
@@ -826,7 +893,7 @@ impl Approvals {
         OperationId::new(&crypto::sha256(&form)).expect("a digest of 32 bytes is a valid operation identity")
     }
 
-    /// The key of the instance `id`: [`Kind::Approval`] with the SHA-256 digest of `["rsauthnz.approval.pending.1",
+    /// The key of the instance `id`: [`Kind::Approval`] with the SHA-256 digest of `["rsauthnz.approval.pending.2",
     /// authority, id]`.
     fn key(&self, id: &InstanceId) -> Key {
         let form = Value::Array(vec![
@@ -838,6 +905,26 @@ impl Approvals {
         Kind::Approval
             .key(&crypto::sha256(&form))
             .expect("a key of 33 bytes is valid")
+    }
+
+    /// The key of the slot `slot` of the pending instances of `agent`: [`Kind::Approval`] with the SHA-256 digest of
+    /// `["rsauthnz.approval.slot.1", authority, agent, slot]`. A restore ends it with the other records of the kind.
+    fn slot_key(&self, agent: &Id<Agent>, slot: u8) -> Key {
+        let form = Value::Array(vec![
+            Value::Text(SLOT_FORM),
+            self.grants.authority.to_cbor(),
+            agent.to_cbor(),
+            Value::Unsigned(slot.into()),
+        ]);
+        let form = cbor::encode(&form, Limits::FORM).expect("the key form has no map and no simple value");
+        Kind::Approval
+            .key(&crypto::sha256(&form))
+            .expect("a key of 33 bytes is valid")
+    }
+
+    /// The version of the slot record of the instance `id`. A consumption computes it again from the instance.
+    fn slot_version(&self, id: &InstanceId) -> AuthorityVersion {
+        self.version(1, &slot_record(id))
     }
 
     /// The version `count` of the record `data`: the count, then the digest of the record. Thus each version is
@@ -859,6 +946,23 @@ fn pending(record: &Record) -> Result<Instance, Error> {
         Some(_) => Error::Instance,
         None => Error::Record,
     })
+}
+
+/// The slot record of the instance `id`: `["rsauthnz.approval.slot.1", id]`.
+fn slot_record(id: &InstanceId) -> Box<[u8]> {
+    let form = Value::Array(vec![Value::Text(SLOT_FORM), Value::Bytes(id.as_bytes())]);
+    let form = cbor::encode(&form, Limits::FORM).expect("the slot form has no map and no simple value");
+    form.into_boxed_slice()
+}
+
+/// The slot `slot` below [`PENDING_MAX`] as its byte.
+fn slot_index(slot: usize) -> u8 {
+    u8::try_from(slot).expect("a slot is below PENDING_MAX, at most 256")
+}
+
+/// The slot of the record value `slot`, or `None` at or above [`PENDING_MAX`].
+fn slot_of(slot: u64) -> Option<u8> {
+    u8::try_from(slot).ok().filter(|&slot| usize::from(slot) < PENDING_MAX)
 }
 
 /// The identifier of the CBOR value `value`, or [`Error::Form`].
@@ -896,6 +1000,9 @@ pub enum Error {
     Instance,
     /// The end of the instance or of the scope passed. The agent asks again.
     Expired,
+    /// The agent holds [`PENDING_MAX`] instances. Each ends at its consumption or its end, and then the agent asks
+    /// again.
+    Pending,
     /// The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended
     /// it.
     Approval,
@@ -921,11 +1028,11 @@ pub enum Error {
 }
 
 impl Recover for Error {
-    /// [`Recovery::Restart`] for an instance that ended: the agent asks again. The recovery of the proposal after
-    /// [`Error::Transition`].
+    /// [`Recovery::Restart`] for an instance that ended, and for an agent that holds each slot: the agent asks again.
+    /// The recovery of the proposal after [`Error::Transition`].
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Instance | Self::Expired | Self::Approval => Recovery::Restart,
+            Self::Instance | Self::Expired | Self::Pending | Self::Approval => Recovery::Restart,
             Self::Transition(error) => error.recovery(),
             Self::Passkey(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
@@ -951,6 +1058,7 @@ impl fmt::Display for Error {
             Self::Form => f.write_str("the bytes are not the form of an approval request, or a form is too long"),
             Self::Instance => f.write_str("no pending approval instance has the identity"),
             Self::Expired => f.write_str("the approval instance or the scope ended"),
+            Self::Pending => f.write_str("the agent holds the most pending approval instances"),
             Self::Approval => f.write_str("the store holds no approval of the instance"),
             Self::Passkey(error) => write!(f, "the passkey assertion refused: {error}"),
             Self::Owner => f.write_str("the passkey or the session is of another account than the owner"),

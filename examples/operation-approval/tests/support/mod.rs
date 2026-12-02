@@ -71,6 +71,16 @@ pub(crate) fn member<'a>(json: &'a str, name: &str) -> &'a str {
     rest.split_once('"').expect("the end of the member").0
 }
 
+/// The agent of `list`, the answer of `GET /agents`, that has no grant: the agent of the last pairing.
+fn ungranted(list: &str) -> &str {
+    let agent = list
+        .split(r#"{"agent":""#)
+        .skip(1)
+        .find(|entry| entry.contains(r#""grant":null"#))
+        .expect("an agent with no grant");
+    agent.split_once('"').expect("the end of the agent").0
+}
+
 /// The owner of an agent: the browser of its session, its passkey, and the user handle of its account.
 pub(crate) struct Owner {
     pub(crate) browser: Browser,
@@ -108,7 +118,8 @@ impl Owner {
     }
 
     /// Pairs a new agent in the new directory `directory` over a connection to `address`, with a generator from
-    /// `seed`, and allows its payments with approval until the time `deadline`, in seconds.
+    /// `seed`, and allows its payments with approval until the time `deadline`, in seconds. Each other agent of the
+    /// owner has a grant.
     pub(crate) async fn pair(
         &mut self,
         router: &Router,
@@ -127,7 +138,7 @@ impl Owner {
         let (_, list) = self.browser.send(router, "GET", "/agents", b"").await;
         let grant = format!(
             r#"{{"agent":"{}","deadline":{deadline},"permissions":[{{"resource":"bank:account-1","action":"bank:payments.send","approval":true}}]}}"#,
-            member(&list, "agent"),
+            ungranted(&list),
         );
         self.browser.accepted(router, "/grants", grant.as_bytes()).await;
         agent

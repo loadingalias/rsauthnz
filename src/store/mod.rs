@@ -126,7 +126,8 @@ pub enum Kind {
     /// A grant and its current revision. The last use of the grant and the entry of its agent under the owner follow
     /// the key of the grant, so one range read gives the agents of an owner ([`crate::grant::Grants::list`]).
     Grant = 13,
-    /// A one-use approval of an operation. Its consumption pays for no anchor.
+    /// A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent
+    /// ([`crate::approval`]). Its consumption pays for no anchor, so a restore ends each record of the kind.
     Approval = 14,
     /// The replay record of the challenge of one passkey sign-in.
     Replay = 15,

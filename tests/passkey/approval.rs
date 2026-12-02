@@ -1,12 +1,16 @@
 //! The approval request of an agent: a pending instance with its own identity and nonce, and the challenge that binds
 //! the instance, the nonce, and the complete request.
 
+use core::num::NonZeroUsize;
+
 use rsauthnz::approval::{
-    self, Approvals, Approved, DESCRIPTION_BYTES_MAX, Instance, InstanceId, LIFETIME_MAX, Request,
+    self, Approvals, Approved, DESCRIPTION_BYTES_MAX, Instance, InstanceId, LIFETIME_MAX, PENDING_MAX, Request,
 };
 use rsauthnz::crypto::Primitive;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::retire::Retirement;
+use rsauthnz::store::{self, Progress};
+use rsauthnz::transition::{Recover as _, Recovery};
 use rsauthnz_conformance::suite::Fault;
 
 use super::super::authenticator::{BACKUP_ELIGIBLE, BACKUP_STATE, Get, Passkey, USER_PRESENT};
@@ -48,7 +52,34 @@ impl Grantor {
         seconds: u64,
     ) -> Result<(Proposal, Plan, Instance), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
-        approvals.request(scope, description, lifetime, at(seconds), &mut self.world.site.random)
+        let site = &mut self.world.site;
+        let request = approvals.request(
+            &mut site.node.memory,
+            scope,
+            description,
+            lifetime,
+            at(seconds),
+            &mut site.random,
+        );
+        ready(request).map_err(|failure| match failure {
+            approval::Failure::Refused(error) => error,
+            approval::Failure::Store(error) => panic!("the read failed: {error}"),
+        })
+    }
+
+    /// Runs the expiry pass of the store at `seconds` to its end.
+    fn expire(&mut self, seconds: u64) {
+        let node = &mut self.world.site.node;
+        let instance = node.driver.instance().expect("the serving instance");
+        let mut pass = || {
+            ready(store::expire(
+                &mut node.memory,
+                at(seconds),
+                NonZeroUsize::MIN,
+                instance,
+            ))
+        };
+        while pass().expect("an expiry pass") == Progress::More {}
     }
 
     /// The pending instance of the approval of [`DEPLOY`] for `scope`, committed at `seconds`.
@@ -593,4 +624,91 @@ fn a_revocation_or_a_change_of_the_mark_before_the_commit_conflicts() {
     assert!(matches!(grantor.deploy(&scope, "deploy-2", 37), Outcome::Conflict));
     assert!(!grantor.deployed("deploy-1") && !grantor.deployed("deploy-2"));
     grantor.approval(&instance.id, 38).unwrap();
+}
+
+/// Contract: an agent holds at most [`PENDING_MAX`] pending instances. The next request refuses with a typed error and
+/// recovery `Restart`, and a request of another agent of the owner commits.
+#[test]
+fn a_request_over_the_pending_limit_of_an_agent_refuses_and_another_agent_asks() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    for _ in 0..PENDING_MAX {
+        grantor.committed(&scope, 31);
+    }
+    let refused = grantor.ask(&scope, DEPLOY, MINUTE, 32).err();
+    assert_eq!(refused, Some(approval::Error::Pending));
+    assert_eq!(refused.map(|error| error.recovery()), Some(Recovery::Restart));
+
+    grantor.agent = grantor.world.enrolled_at(4, 40);
+    grantor.holder = 4;
+    let (_, fresh) = grantor.world.session();
+    grantor.issue(&fresh, &[deploy()], time(3600), 45);
+    let other = grantor.check(API, "repo-x", "repo.deploy", 46).expect("a use");
+    grantor.committed(&other, 46);
+}
+
+/// Contract: the consumption of an approval frees the slot of its instance, and the expiry pass frees the slot of each
+/// instance that ended. After each, the next request of the agent commits.
+#[test]
+fn a_consumption_or_the_end_of_an_instance_frees_its_slot() {
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let first = grantor.committed(&scope, 31);
+    for _ in 1..PENDING_MAX {
+        grantor.committed(&scope, 31);
+    }
+    grantor.approved_by_alice(&first, 32);
+    grantor
+        .consume(&mut scope, &first.id, DEPLOY, 33)
+        .expect("a consumption");
+    assert!(matches!(grantor.deploy(&scope, "deploy-1", 33), Outcome::Accepted(_)));
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
+    grantor.committed(&scope, 34);
+    assert_eq!(
+        grantor.ask(&scope, DEPLOY, MINUTE, 34).err(),
+        Some(approval::Error::Pending)
+    );
+
+    // The instances end at 91 and 94.
+    grantor.expire(95);
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 95).expect("a use");
+    grantor.committed(&scope, 95);
+}
+
+/// Contract: concurrent requests of one agent commit at most [`PENDING_MAX`] instances. Of two requests that read the
+/// one free slot, one commits, and the other conflicts.
+#[test]
+fn concurrent_requests_at_the_limit_commit_at_most_the_limit() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    for _ in 1..PENDING_MAX {
+        grantor.committed(&scope, 31);
+    }
+    let (first, first_plan, _) = grantor.ask(&scope, DEPLOY, MINUTE, 32).expect("a request");
+    let (second, second_plan, _) = grantor.ask(&scope, DEPLOY, MINUTE, 32).expect("a request");
+    assert!(matches!(
+        grantor.world.commit((first, first_plan)),
+        Outcome::Accepted(_)
+    ));
+    assert!(matches!(grantor.world.commit((second, second_plan)), Outcome::Conflict));
+    assert_eq!(
+        grantor.ask(&scope, DEPLOY, MINUTE, 33).err(),
+        Some(approval::Error::Pending)
+    );
+}
+
+/// Contract: a restore ends each pending instance with its slot, so the agent asks again.
+#[test]
+fn after_a_restore_the_agent_asks_again() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    for _ in 0..PENDING_MAX {
+        grantor.committed(&scope, 31);
+    }
+    let node = &mut grantor.world.site.node;
+    let snapshot = node.memory.snapshot();
+    node.memory.restore(&snapshot);
+    node.driver.restore(at(35)).expect("a restore");
+    node.run();
+    grantor.committed(&scope, 36);
 }

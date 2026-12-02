@@ -71,7 +71,7 @@ cargo xtask test --release -p operation-approval --run-ignored only --no-capture
 | Check | Load | Bounds |
 | --- | --- | --- |
 | Flood of approval verifications | 40,000 approvals in each second for 3 seconds, by one signed-in owner, of a pending instance of its agent, with its credential and a wrong signature | Each response is `403` after the signature check, or `503` over the share of the passkey. The 99th percentile of a `503` is at most 50 ms. The store has no new record. The owner approves the instance with the passkey after the flood |
-| An approval of another owner during a flood | The flood above for 12 seconds. Another owner approves 10 pending instances of its agent in each second for 10 seconds | Each approval commits with `200`. The 99th percentile, from the planned start to the answer, is at most 50 ms |
+| An approval of another owner during a flood | The flood above for 12 seconds. Another owner approves 10 pending instances of its agents in each second for 10 seconds. Each agent holds at most `PENDING_MAX` (8) instances, so the owner has 13 agents | Each approval commits with `200`. The 99th percentile, from the planned start to the answer, is at most 50 ms |
 
 The bank serves on its own thread, on a runtime with a worker for each core, as its binary does. Its clock is the
 clock of the system, ahead by 70 seconds after the start, so that the agents sign after the replay floor of the
@@ -86,7 +86,7 @@ Each bound held in each run of the table. The times are no performance claim: ea
 | Host | Check | Result |
 | --- | --- | --- |
 | macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-01, at `2c84e8b`, with no other build or virtual machine | Flood of approval verifications | 120,000 approvals: 33,862 got `403` after the signature check (99th percentile 1.6 ms), and 86,138 got `503` (99th percentile 0.9 ms). 73 records before and after. The owner then approved the instance |
-| | An approval of another owner during a flood | 100 of 100 approvals committed during a flood of 480,000 approvals. The median was 2.0 ms, the 99th percentile 3.0 ms, and the longest 3.1 ms |
+| | An approval of another owner during a flood | 100 of 100 approvals committed during a flood of 480,000 approvals. The median was 2.0 ms, the 99th percentile 3.0 ms, and the longest 3.1 ms. This run is from before the limit of pending instances: its 100 instances were of one agent |
 | Linux and Windows | Each check | Not run yet |
 
 ## Observed results
