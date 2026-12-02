@@ -109,7 +109,7 @@ keeps the encoded evidence as opaque bytes and gives them back; it never rebuild
 possession](credential-format.md#prove-possession) gives. The other verifiers come in later releases.
 
 The time is a `rsauthnz::time::Reading`: an estimate of the Unix time, an uncertainty bound or
-"unknown", and its source. A measured reading, such as one of a PTP hardware clock, also has a bound relative to its
+"unknown", and its source. A measured reading, such as one of a PTP hardware clock or an NTP server, also has a bound relative to its
 reference. The evidence keeps it, and each check uses only the bound against UTC.
 
 ## CBOR forms
@@ -122,7 +122,7 @@ type except `Evidence`, which only rsauthnz reads:
 | `Id<K>` | `[kind, namespace, value]`. The kinds are numbers: human 1, workload 2, agent 3, authority 4, tenant 5, action 6, resource 7, audience 8, purpose 9 |
 | `Principal` | The form of its identifier |
 | `AuthorityVersion` | `[owner, coordinate]`, with the coordinate as a byte string |
-| `Evidence` | `["rsauthnz.evidence.5", subject, method, time, user verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The name gives the version of the form. The time is `[estimate, bound, source, relative bound]`. The source is the system clock 1, the caller 2, or a PTP hardware clock 3. The relative bound is `null` for a reading that is not measured. The artifact is `null`, or `[issuer, audience, subject, owner, revision, purpose, serial, not before, expires, confirmation, digest, end, algorithm]`. `end` is the end of the authority of the credential: `expires`, or the end of the previous issuer key that verified it when that is earlier. `Evidence::to_cbor` gives the encoding of each item |
+| `Evidence` | `["rsauthnz.evidence.6", subject, method, time, user verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The name gives the version of the form. The time is `[estimate, bound, source, relative bound]`. The source is the system clock 1, the caller 2, a PTP hardware clock 3, or an NTP server 4. The relative bound is `null` for a reading that is not measured. The artifact is `null`, or `[issuer, audience, subject, owner, revision, purpose, serial, not before, expires, confirmation, digest, end, algorithm]`. `end` is the end of the authority of the credential: `expires`, or the end of the previous issuer key that verified it when that is earlier. `Evidence::to_cbor` gives the encoding of each item |
 
 A form of another kind refuses: for example, the form of an `Id<Agent>` does not read as an
 `Id<Human>`.

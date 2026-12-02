@@ -21,7 +21,7 @@ use crate::time::{Reading, ReadingSource};
 
 /// The name of the stored form of evidence. Each change of the form gets a new name. After the first release, the
 /// reader keeps each released form.
-const FORM: &str = "rsauthnz.evidence.5";
+const FORM: &str = "rsauthnz.evidence.6";
 
 /// The facts that one authentication proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -272,7 +272,7 @@ impl Evidence {
         self.artifact.as_ref().map(|artifact| artifact.end)
     }
 
-    /// The canonical CBOR form: the array `["rsauthnz.evidence.5", subject, method, time, user
+    /// The canonical CBOR form: the array `["rsauthnz.evidence.6", subject, method, time, user
     /// verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The
     /// name gives the version of the form. The method, the binding,
     /// the algorithm, and the backup state are numbers, with `null` for no binding, for no
@@ -516,6 +516,7 @@ fn reading_to_cbor(reading: Reading) -> Value<'static> {
             ReadingSource::SystemClock => Value::Unsigned(1),
             ReadingSource::Caller => Value::Unsigned(2),
             ReadingSource::PtpClock => Value::Unsigned(3),
+            ReadingSource::NtpServer => Value::Unsigned(4),
             _ => Value::Null,
         },
         reading.relative_bound().map_or(Value::Null, duration_to_cbor),
@@ -533,6 +534,7 @@ fn reading_from_cbor(value: &Value<'_>) -> Option<Reading> {
         1 => ReadingSource::SystemClock,
         2 => ReadingSource::Caller,
         3 => ReadingSource::PtpClock,
+        4 => ReadingSource::NtpServer,
         _ => return None,
     };
     let estimate = duration_from_cbor(estimate)?;

@@ -98,7 +98,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
 ]
 
 [[package]]
@@ -481,7 +481,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
  "tokio",
  "tower",
  "web",
@@ -521,7 +521,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
  "tokio",
  "tower",
 ]
@@ -610,8 +610,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rsasync"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
 dependencies = [
+ "rscrypto 0.13.0",
  "rstypes",
 ]
 
@@ -621,7 +622,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
  "rstypes",
 ]
 
@@ -630,7 +631,7 @@ name = "rsauthnz-conformance"
 version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz",
- "rscrypto",
+ "rscrypto 0.12.0",
 ]
 
 [[package]]
@@ -641,7 +642,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
 ]
 
 [[package]]
@@ -651,7 +652,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
 ]
 
 [[package]]
@@ -666,9 +667,15 @@ version = "0.12.0"
 source = "git+https://github.com/loadingalias/rscrypto?branch=main#0154011b1eb89ef1688f720b21b77a9ceb6d3dbf"
 
 [[package]]
+name = "rscrypto"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
+
+[[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#c15f771d579ec29c67459ff7f44abbd0ff3d233b"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
 
 [[package]]
 name = "same-file"
@@ -766,7 +773,7 @@ version = "0.0.0"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
- "rscrypto",
+ "rscrypto 0.12.0",
 ]
 
 [[package]]
@@ -928,7 +935,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.12.0",
  "tokio",
  "tower",
 ]
@@ -983,7 +990,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "rscrypto",
+ "rscrypto 0.12.0",
 ]
 
 [[package]]
