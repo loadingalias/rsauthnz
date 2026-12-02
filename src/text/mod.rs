@@ -9,8 +9,9 @@
 //! - The text holds no character of the general category C (control, format, surrogate, private use, and unassigned,
 //!   with the noncharacters), no line separator (U+2028), and no paragraph separator (U+2029). The format characters
 //!   hold each bidirectional control.
-//! - The text holds no run of more than [`NON_STARTERS_MAX`] non-starters. A non-starter is a code point with a
-//!   canonical combining class other than 0, such as a combining accent.
+//! - The text is in the Stream-Safe Text Format of UAX #15: its NFKD form holds no run of more than
+//!   [`NON_STARTERS_MAX`] non-starters. A non-starter is a code point with a canonical combining class other than 0,
+//!   such as a combining accent. So each later normalization of the text, also NFKC, works in a fixed buffer.
 //!
 //! The check refuses. It never maps or repairs a text, so the caller gives the text in NFC. The tables of the check are
 //! of one Unicode version, [`UNICODE_VERSION`]. A character of a later version is unassigned in them, so it refuses.
@@ -32,8 +33,8 @@ use core::str::Chars;
 
 pub use tables::UNICODE_VERSION;
 
-/// The most non-starters in a run: the bound of the Stream-Safe Text Format of UAX #15. No written language needs a
-/// longer run.
+/// The most non-starters in a run of the NFKD form of a text: the bound of the Stream-Safe Text Format of UAX #15. No
+/// written language needs a longer run.
 pub const NON_STARTERS_MAX: usize = 30;
 
 /// The cause of a refused text.
@@ -44,7 +45,7 @@ pub enum Error {
     Character(char),
     /// The text is not in NFC.
     Nfc,
-    /// The text holds a run of more than [`NON_STARTERS_MAX`] non-starters.
+    /// The NFKD form of the text holds a run of more than [`NON_STARTERS_MAX`] non-starters.
     NonStarters,
 }
 
@@ -68,7 +69,7 @@ impl core::error::Error for Error {}
 /// # Errors
 ///
 /// [`Error::Character`] refuses a character that a page does not show, and names it. [`Error::Nfc`] refuses a text that
-/// is not in NFC, and [`Error::NonStarters`] a run of more than [`NON_STARTERS_MAX`] non-starters.
+/// is not in NFC, and [`Error::NonStarters`] a text that is not in the Stream-Safe Text Format.
 pub fn check(text: &str) -> Result<(), Error> {
     let mut maybe = false;
     let (mut previous_ccc, mut run) = (0, 0);
@@ -80,19 +81,23 @@ pub fn check(text: &str) -> Result<(), Error> {
             Class::Maybe => maybe = true,
             Class::Yes => {}
         }
-        if ccc == 0 {
-            run = 0;
-        } else {
-            // The quick check of UAX #15: the non-starters of a run are in canonical order.
-            if previous_ccc > ccc {
-                return Err(Error::Nfc);
-            }
+        // The quick check of UAX #15: the non-starters of a run are in canonical order.
+        if ccc != 0 && previous_ccc > ccc {
+            return Err(Error::Nfc);
+        }
+        previous_ccc = ccc;
+        // The Stream-Safe Text Format counts the non-starters of the NFKD form. A starter sets the count to the
+        // non-starters at the end of its NFKD form. The generator checks that no NFKD form of a starter starts with a
+        // non-starter, but one that is a non-starter.
+        let trailing = if ccc == 0 { trailing(u32::from(c)) } else { NON_STARTER };
+        if trailing == NON_STARTER {
             run += 1;
             if run > NON_STARTERS_MAX {
                 return Err(Error::NonStarters);
             }
+        } else {
+            run = usize::from(trailing);
         }
-        previous_ccc = ccc;
     }
     if maybe && !is_nfc(text) {
         return Err(Error::Nfc);
@@ -120,11 +125,20 @@ const fn pair(composite: u32, first: u32, second: u32) -> u64 {
     (composite as u64) << 42 | (first as u64) << 21 | second as u64
 }
 
+/// One entry of [`tables::STREAM_SAFE`]: the first code point of a range (21 bits), and the non-starters at the end of
+/// the NFKD form of each starter in it, or [`NON_STARTER`] (3 bits).
+const fn stream_safe(first: u32, trailing: u8) -> u32 {
+    first << 3 | trailing as u32
+}
+
+/// The value of [`tables::STREAM_SAFE`] for a starter whose NFKD form is one non-starter, such as U+FF9E.
+const NON_STARTER: u8 = 7;
+
 /// The bits of one code point in an entry of [`tables::PAIRS`].
 const CODE_POINT: u64 = (1 << 21) - 1;
 
-// The first entry of the properties is U+0000, so a search for a code point finds an entry.
-const _: () = assert!(tables::PROPERTIES[0] >> 11 == 0);
+// The first entry of each table of ranges is U+0000, so a search for a code point finds an entry.
+const _: () = assert!(tables::PROPERTIES[0] >> 11 == 0 && tables::STREAM_SAFE[0] >> 3 == 0);
 
 /// The class and the canonical combining class of a code point.
 fn properties(cp: u32) -> (Class, u8) {
@@ -136,6 +150,12 @@ fn properties(cp: u32) -> (Class, u8) {
         _ => Class::Refused,
     };
     (class, (entry & 0xFF) as u8)
+}
+
+/// The non-starters at the end of the NFKD form of a starter, or [`NON_STARTER`].
+fn trailing(cp: u32) -> u8 {
+    let entry = tables::STREAM_SAFE[tables::STREAM_SAFE.partition_point(|&entry| entry >> 3 <= cp) - 1];
+    (entry & 7) as u8
 }
 
 /// The canonical decomposition of a primary composite.
@@ -180,16 +200,14 @@ fn composite(first: u32, second: u32) -> Option<u32> {
     Some((tables::PAIRS[usize::from(tables::COMPOSITIONS[at])] >> 42) as u32)
 }
 
-/// The most non-starters in the decomposition of a run: the run of the text, and the non-starters at the end of the
-/// decomposition of its starter.
-const RUN_MAX: usize = NON_STARTERS_MAX + tables::TRAILING_NON_STARTERS_MAX;
-
 /// Whether a text equals its NFC. The check decomposes, orders, and composes the text, one run at a time, in a fixed
-/// buffer, and compares each code point of the result with the next code point of the text.
+/// buffer, and compares each code point of the result with the next code point of the text. The generator checks that
+/// the NFD form of each code point has no more non-starters at each end than its NFKD form, so each run of the NFD
+/// form of an admitted text fits the buffer.
 fn is_nfc(text: &str) -> bool {
     let mut run = Run {
         starter: None,
-        non_starters: [(0, 0); RUN_MAX],
+        non_starters: [(0, 0); NON_STARTERS_MAX],
         len: 0,
         text: text.chars(),
     };
@@ -201,7 +219,7 @@ struct Run<'a> {
     /// The last starter, or the composite that it makes. A text that starts with a non-starter has none.
     starter: Option<u32>,
     /// The non-starters after the starter, with their canonical combining classes.
-    non_starters: [(u32, u8); RUN_MAX],
+    non_starters: [(u32, u8); NON_STARTERS_MAX],
     len: usize,
     /// The code points of the text that the result has not compared yet.
     text: Chars<'a>,
@@ -230,7 +248,10 @@ impl Run<'_> {
     fn push(&mut self, cp: u32) -> bool {
         let (_, ccc) = properties(cp);
         if ccc != 0 {
-            assert!(self.len < RUN_MAX, "the quick check refuses a longer run");
+            assert!(
+                self.len < NON_STARTERS_MAX,
+                "the Stream-Safe count refuses a longer run"
+            );
             self.non_starters[self.len] = (cp, ccc);
             self.len += 1;
             return true;

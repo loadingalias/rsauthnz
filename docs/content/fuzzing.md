@@ -18,7 +18,7 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `bootstrap` | `local::Bootstrap::parse` | No input panics |
 | `agent` | `agent::Enrollment::parse`, `agent::Finish::parse`, `agent::Rotation::parse`, `agent::Loopback::parse` | A body over `agent::BODY_BYTES_MAX` and an address over `agent::LOOPBACK_BYTES_MAX` refuse |
 | `recovery` | `recovery::Code::parse` | A text of more than 64 bytes, or with another number of digits than 32 outside the hyphens and spaces, refuses |
-| `text` | `text::check` | No text panics: the decomposition of each run that the check admits fits its fixed buffer |
+| `text` | `text::check` | No text panics: each run of the NFD form of a text that the check admits fits its fixed buffer |
 | `httpsig` | `httpsig::Profile::verify` | With drawn limits: a `Signature-Input` over `Limits::bytes` refuses with `Error::Field`, and no request verifies. The input gives the values of `Signature-Input`, `Signature`, `Content-Digest`, and `Agent-Credential`, and then the body, with a zero byte after each value |
 
 A signature check charges its `SignatureBudget` before its work ([Bound the signature
@@ -105,7 +105,7 @@ approval of the owner.
 | `session`, `bootstrap` | One identifier and one bootstrap value in their forms |
 | `recovery` | One recovery code in its text form |
 | `agent` | One enrollment body with a loopback address, and one finish body with a redirect code |
-| `text` | Text in NFC of several scripts, and "ᾂ" with a run of 30 combining acute accents: the longest run of the fixed buffer |
+| `text` | Text in NFC of several scripts, and "ᾂ" with 27 combining acute accents: a run of 30 non-starters in the NFKD form, which fills the fixed buffer |
 | `httpsig` | One signed request of the profile with the credential of `credential` and the body `{}`, and the default drawn limits. Its signature is 64 zero bytes, so it does not verify |
 
 ## Campaign record

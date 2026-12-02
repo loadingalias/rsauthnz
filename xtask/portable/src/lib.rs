@@ -230,9 +230,10 @@ fn cbor_limits() -> Verdict {
 }
 
 /// Bengali in NFC passes the exact NFC check, and a bidirectional control, the NFD form of "ế", and a run of 31
-/// non-starters refuse.
+/// non-starters in the NFKD form refuse.
 fn text_check() -> Verdict {
-    let run = format!("\u{1F82}{}", "\u{0301}".repeat(31));
+    // U+FF9E is a starter whose NFKD form is one non-starter.
+    let run = format!("\u{FF76}{}", "\u{FF9E}".repeat(31));
     for (checked, expected) in [
         ("কা", Ok(())),
         ("ab\u{202E}cd", Err(text::Error::Character('\u{202E}'))),

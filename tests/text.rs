@@ -129,11 +129,18 @@ fn a_text_in_nfd_refuses() {
     assert_eq!(text::check("e\u{0302}\u{0301}"), Err(Error::Nfc));
 }
 
-/// A run of 30 non-starters passes, and a run of 31 refuses. The decomposition of "ᾂ" ends in three non-starters, so
-/// the run of 30 fills the buffer of the exact NFC check.
+/// A run of 30 non-starters in the NFKD form passes, and a run of 31 refuses: the Stream-Safe Text Format of UAX #15.
+/// The NFKD form of "ᾂ" ends in three non-starters, and the starter U+FF9E (HALFWIDTH KATAKANA VOICED SOUND MARK) is
+/// one non-starter, U+3099, in it. A run of 30 fills the buffer of the exact NFC check.
 #[test]
-fn a_run_of_more_than_30_non_starters_refuses() {
-    let run = |count| format!("\u{1F82}{}", "\u{0301}".repeat(count));
-    assert_eq!(text::check(&run(30)), Ok(()));
-    assert_eq!(text::check(&run(31)), Err(Error::NonStarters));
+fn a_run_of_more_than_30_non_starters_in_nfkd_refuses() {
+    for (starter, before, mark) in [
+        ("x", 0, "\u{0301}"),
+        ("\u{1F82}", 3, "\u{0301}"),
+        ("\u{FF76}", 0, "\u{FF9E}"),
+    ] {
+        let run = |count| format!("{starter}{}", mark.repeat(count));
+        assert_eq!(text::check(&run(30 - before)), Ok(()), "{starter}");
+        assert_eq!(text::check(&run(31 - before)), Err(Error::NonStarters), "{starter}");
+    }
 }

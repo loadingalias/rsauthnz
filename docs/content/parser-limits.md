@@ -117,9 +117,11 @@ sees around it. `rsauthnz::text::check(text)` admits the text only when each of 
 - The text holds no character of the general category C: control, format, surrogate, private use, and unassigned,
   with the noncharacters. It also holds no line separator (U+2028) and no paragraph separator (U+2029). The format
   characters hold each bidirectional control, such as U+202E, which reverses the text after it.
-- The text holds no run of more than `NON_STARTERS_MAX` (30) non-starters. A non-starter is a code point with a
-  canonical combining class other than 0, such as a combining accent. 30 is the bound of the Stream-Safe Text Format
-  of UAX #15. No written language needs a longer run.
+- The text is in the Stream-Safe Text Format of UAX #15: its NFKD form holds no run of more than `NON_STARTERS_MAX`
+  (30) non-starters. A non-starter is a code point with a canonical combining class other than 0, such as a combining
+  accent. The count includes the non-starters that the NFKD form adds: "ế" ends in two, and U+FF9E (HALFWIDTH KATAKANA
+  VOICED SOUND MARK) is one. So each later normalization of the text, also an NFKC that compares names, works in a
+  fixed buffer. No written language needs a longer run.
 
 Call the check before any other work on the text. It refuses, and it never maps or repairs a text. Give the text in
 NFC: normalize it where the person enters it. The check is in the cost class `Parse`. Its work is in proportion to the
@@ -141,20 +143,21 @@ assert_eq!(text::check("Jose\u{301}"), Err(Error::Nfc));
 | --- | --- |
 | `Error::Character(c)` | The text holds `c`, a character of the general category C, U+2028, or U+2029 |
 | `Error::Nfc` | The text is not in NFC |
-| `Error::NonStarters` | The text holds a run of more than 30 non-starters |
+| `Error::NonStarters` | The NFKD form of the text holds a run of more than 30 non-starters |
 
 The tables of the check are of one Unicode version: `text::UNICODE_VERSION`, now 18.0.0. A character of a later
 version is unassigned in them, so it refuses with `Error::Character` until the tables move to that version. The
-tables hold 18,310 bytes, and the check with its tables adds about 24 KB to the WebAssembly module of the
-[portable core](portable-core.md).
+tables hold 20,130 bytes, and the check with its tables adds about 31 KB to the WebAssembly module of the
+[portable core](portable-core.md). The tables come from the Unicode Character Database, so the Unicode License v3 in
+`src/text/UNICODE-LICENSE.txt` applies to their data. The code of rsauthnz stays under Apache-2.0.
 
 ### Move the tables to a new Unicode version
 
 1. Make a new empty directory. Download these files of `https://www.unicode.org/Public/<version>/ucd/` into it, and
    keep the `extracted/` directory: `UnicodeData.txt`, `DerivedNormalizationProps.txt`, `NormalizationTest.txt`, and
-   `extracted/DerivedGeneralCategory.txt`.
-2. Run `cargo xtask unicode <directory>`. It writes `src/text/tables.rs` and copies `NormalizationTest.txt` to
-   `tests/unicode/`. Do not edit the tables.
+   `extracted/DerivedGeneralCategory.txt`. Also download `https://www.unicode.org/license.txt` into it.
+2. Run `cargo xtask unicode <directory>`. It writes `src/text/tables.rs`, copies `NormalizationTest.txt` to
+   `tests/unicode/`, and copies `license.txt` to `src/text/UNICODE-LICENSE.txt`. Do not edit the tables.
 3. If the command refuses files of two versions, download them again. If it names a rule of the check that a code
    point breaks, stop: the design owner decides how the check changes.
 4. Run `cargo xtask test -E 'binary(text)'`. The conformance test checks the NFC check against each line of the new
