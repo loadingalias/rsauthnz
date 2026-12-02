@@ -268,4 +268,7 @@ verification, a passkey of another account, an instance past its end, a revoked 
 over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a time of
 compromise. The consumption cases are a proposal with no consumption, a changed description, a replay, another agent, an
 approval past its end, a restore, a crash before the commit, a revocation, and a change of the mark before the commit.
-No real browser or authenticator ran an approval.
+
+On 2026-12-01, a person ran the [operation approval example](operation-approval-example.md) on this Mac (macOS 27.2.1)
+with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127.89. In each browser, the
+approval committed and the payment served once. Safari did not run: it omits the `__Host-session` cookie on HTTP.

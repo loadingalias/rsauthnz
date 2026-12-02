@@ -81,6 +81,14 @@ the sign-in routes, and they commit on the same pool of `Auth`. The runs of the 
 that pool for malformed input, a store that does not answer, retained records, and the shutdown. A pending instance
 ends after at most 5 minutes, and the expiry pass removes it.
 
+Each bound held in each run of the table. The times are no performance claim: each run is one run.
+
+| Host | Check | Result |
+| --- | --- | --- |
+| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-01, at `2c84e8b`, with no other build or virtual machine | Flood of approval verifications | 120,000 approvals: 33,862 got `403` after the signature check (99th percentile 1.6 ms), and 86,138 got `503` (99th percentile 0.9 ms). 73 records before and after. The owner then approved the instance |
+| | An approval of another owner during a flood | 100 of 100 approvals committed during a flood of 480,000 approvals. The median was 2.0 ms, the 99th percentile 3.0 ms, and the longest 3.1 ms |
+| Linux and Windows | Each check | Not run yet |
+
 ## Observed results
 
 Each bound held in each run of the table. The times are no performance claim: each run is one run. The macOS runs
