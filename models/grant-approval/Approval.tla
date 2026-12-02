@@ -1,12 +1,14 @@
 ------------------------------- MODULE Approval -------------------------------
 (***************************************************************************)
 (* Design model of task A400, part 2: one-use operation approval with the  *)
-(* operation commit.                                                       *)
+(* operation commit. Task A443 adds the threshold of a budget.             *)
 (*                                                                         *)
 (* Promise: one human assertion pays for at most one effect, of the exact  *)
 (* approved request, by the approved instance, under the current grant     *)
 (* revision. A lost response, a lost request, a retry, or a restore gives  *)
-(* no second effect, and a restore leaves no old approval pending.         *)
+(* no second effect, and a restore leaves no old approval pending. An      *)
+(* operation whose cost is over the threshold commits only with a consumed *)
+(* approval of that exact operation.                                       *)
 (*                                                                         *)
 (* Failure: one passkey assertion approves two operations.                 *)
 (*                                                                         *)
@@ -16,8 +18,9 @@
 (*                                                                         *)
 (* Cryptographic verification is an assumption. A challenge is the tuple   *)
 (* of the instance identity, the nonce, and the request, so two different  *)
-(* tuples never collide. A description stands for its digest. A nonce is   *)
-(* fresh: no two instances in the history get the same nonce.              *)
+(* tuples never collide. A description stands for its digest, which binds  *)
+(* the cost of the operation. A nonce is fresh: no two instances in the    *)
+(* history get the same nonce.                                             *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -29,6 +32,7 @@ CONSTANTS
   Ops,         \* stable operation identities of agent submissions
   MaxRev,      \* grant revisions 1..MaxRev
   MaxRestore,  \* restores
+  Over,        \* the descriptions whose cost is over the threshold of the budget
   Bad,         \* the known-bad variant, or "none"
   None         \* a model value that differs from every other value
 
@@ -41,11 +45,13 @@ InstRec == [st : InstSt, req : Req \cup {None}, nonce : Nonces \cup {None},
 
 OpSt  == {"idle", "checked", "closed"}
 Views == {"none", "ok", "no", "lost", "unknown"}
+\* `claim` is the cost class that the agent states for its operation. Only the
+\* known-bad variant "claimCost" reads it.
 OpRec == [st : OpSt, req : Req \cup {None}, ap : Insts \cup {None},
-          ep : 0..MaxRestore, view : Views]
+          ep : 0..MaxRestore, view : Views, claim : BOOLEAN]
 
 \* For each property of an effect, whether it held at every commit so far.
-Facts == [bound : BOOLEAN, once : BOOLEAN, outcome : BOOLEAN]
+Facts == [bound : BOOLEAN, once : BOOLEAN, outcome : BOOLEAN, threshold : BOOLEAN]
 
 VARIABLES
   grev,    \* the current grant revision (an environment input)
@@ -63,7 +69,8 @@ vars == <<grev, inst, rec, ep, op, signed, used, done, paid, held>>
 
 FreeInst == [st |-> "free", req |-> None, nonce |-> None, rev |-> 0,
              asr |-> None, ep |-> 0]
-IdleOp   == [st |-> "idle", req |-> None, ap |-> None, ep |-> 0, view |-> "none"]
+IdleOp   == [st |-> "idle", req |-> None, ap |-> None, ep |-> 0, view |-> "none",
+             claim |-> FALSE]
 Final(v) == [IdleOp EXCEPT !.st = "closed", !.view = v]
 
 TypeOK ==
@@ -88,7 +95,7 @@ Init ==
   /\ used = {}
   /\ done = {}
   /\ paid = {}
-  /\ held = [bound |-> TRUE, once |-> TRUE, outcome |-> TRUE]
+  /\ held = [bound |-> TRUE, once |-> TRUE, outcome |-> TRUE, threshold |-> TRUE]
 
 -----------------------------------------------------------------------------
 (* Checks of the design.                                                   *)
@@ -108,6 +115,15 @@ BoundNow(r, a) ==
   /\ inst[a].asr = Chal(a)
   /\ inst[a].req = r
   /\ inst[a].rev = grev
+
+\* Whether the cost of request r is over the threshold. A lost response keeps
+\* no request (Reductions), and only a known-bad retry commits it again.
+OverCost(r) == r # None /\ r.desc \in Over
+
+\* Whether the threshold check needs an approval for operation o: the cost of
+\* the operation that the route executes is over the threshold. Known-bad
+\* "claimCost" compares the cost that the agent states.
+OverThreshold(o) == IF Bad = "claimCost" THEN op[o].claim ELSE OverCost(op[o].req)
 
 -----------------------------------------------------------------------------
 (* The grant side, as an environment.                                      *)
@@ -162,29 +178,35 @@ EndInst(i) ==
 \* The agent submits an operation under a new stable identity. It names an
 \* approved instance, or no instance when its permission needs no approval
 \* (an environment input). Approve writes nothing that a submission reads, so
-\* an earlier submission gives no other outcome.
+\* an earlier submission gives no other outcome. In known-bad "claimCost", the
+\* agent also states a cost class, which can differ from the operation's.
 Submit(o) ==
   /\ op[o].st = "idle"
-  /\ \E r \in Req, a \in {None} \cup {i \in Insts : inst[i].st = "approved"} :
+  /\ \E r \in Req, a \in {None} \cup {i \in Insts : inst[i].st = "approved"},
+        c \in IF Bad = "claimCost" THEN BOOLEAN ELSE {FALSE} :
        op' = [op EXCEPT ![o] = [st |-> "checked", req |-> r, ap |-> a,
-                                ep |-> ep, view |-> "none"]]
+                                ep |-> ep, view |-> "none", claim |-> c]]
   /\ UNCHANGED <<grev, inst, rec, ep, signed, used, done, paid, held>>
 
 \* The operation's own transition: one commit checks the absence of an outcome
-\* record of the identity, consumes the approval, and records the outcome. The
-\* access check passes; a refusal is CancelOp. The response can be lost.
+\* record of the identity, checks the threshold, consumes the approval, and
+\* records the outcome. The access check passes; a refusal is CancelOp. The
+\* response can be lost.
 Commit(o) ==
   /\ op[o].st = "checked"
   /\ LET r  == op[o].req
          a  == op[o].ap
          ok == /\ Bad = "noIdentity" \/ o \notin rec
                /\ op[o].ep = ep
+               /\ OverThreshold(o) => a # None
                /\ a = None \/ ApprovalOK(r, a)
      IN IF ok
         THEN /\ LET c == IF a = None THEN None ELSE inst[a].asr IN
                   /\ held' = [bound   |-> held.bound /\ (a # None => BoundNow(r, a)),
                               once    |-> held.once /\ c \notin paid,
-                              outcome |-> held.outcome /\ o \notin done]
+                              outcome |-> held.outcome /\ o \notin done,
+                              threshold |-> held.threshold /\
+                                (OverCost(r) => a # None /\ BoundNow(r, a))]
                   /\ paid' = IF a = None THEN paid ELSE paid \cup {c}
              /\ done' = done \cup {o}
              /\ rec' = rec \cup {o}
@@ -281,10 +303,12 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* Each set of identical symbols. Init, Next, each property, and the witness
-\* target treat the members of each set alike.
+\* target treat the members of each set alike. A threshold that holds some
+\* descriptions and not others tells them apart.
 Symmetry ==
-  Permutations(Agents) \cup Permutations(Descs) \cup Permutations(Insts)
+  Permutations(Agents) \cup Permutations(Insts)
   \cup Permutations(Nonces) \cup Permutations(Ops)
+  \cup (IF Over = {} THEN Permutations(Descs) ELSE {})
 
 -----------------------------------------------------------------------------
 (* Properties.                                                             *)
@@ -307,6 +331,10 @@ RestoreRejects ==
 OutcomeOnce ==
   /\ held.outcome
   /\ \A o \in Ops : op[o].view = "ok" => o \in done
+
+\* Each commit of an operation whose cost is over the threshold consumed an
+\* approval whose request binds that operation, and so its cost.
+ThresholdHolds == held.threshold
 
 -----------------------------------------------------------------------------
 (* Reachability witness.                                                   *)

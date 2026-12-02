@@ -1,16 +1,21 @@
 ----------------------------- MODULE GrantAccess -----------------------------
 (***************************************************************************)
 (* Design model of task A400, part 1: the current authority of an agent    *)
-(* grant.                                                                  *)
+(* grant. Task A443 adds the budget of a permission.                       *)
 (*                                                                         *)
 (* Promise: an operation commits only while its agent is live, within its  *)
 (* grant and before the grant deadline, and within the current authority   *)
-(* of the human owner under the policy version that the grant binds.       *)
+(* of the human owner under the policy version that the grant binds. In    *)
+(* each window of a budget, the committed charges never pass its limit,    *)
+(* also with concurrent operations and a restore, and no commit charges a  *)
+(* window that ended.                                                      *)
 (*                                                                         *)
 (* Failure: a revocation or an authority change lands between the request  *)
-(* check and the commit, and the operation still commits.                  *)
+(* check and the commit, and the operation still commits. Two concurrent   *)
+(* operations each see room in one window, and both commit past its limit. *)
 (*                                                                         *)
-(* Approval, request loss, and restore are in Approval.tla.                *)
+(* Approval, request loss, and the restore of approvals are in             *)
+(* Approval.tla.                                                           *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -24,11 +29,18 @@ CONSTANTS
   MaxRev,      \* grant revisions 1..MaxRev; issuance and each change take one
   MaxPerms,    \* resource permissions in one grant revision
   MaxOwn,      \* changes of the owner's authority
+  Budget,      \* TRUE: each permission carries a budget; FALSE: none does
+  NWin,        \* the windows 1..NWin of each budget
+  Limit,       \* the limit of each budget, in the smallest step of its unit
+  MaxCost,     \* the costs 1..MaxCost of an operation
+  MaxRestore,  \* restores of the store
   Bad,         \* the known-bad variant, or "none"
   None         \* a model value that differs from every other value
 
 Pairs == Ress \X Acts                                   \* resource permissions
 Req   == [ag : Agents, aud : Auds, res : Ress, act : Acts]
+Wins  == 1..NWin
+Keys  == Pairs \X Wins          \* a budget record: one permission and window
 
 GrantSt == {"none", "active", "revoked"}
 Grants  == [st : GrantSt, ag : Agents \cup {None}, auds : SUBSET Auds,
@@ -43,29 +55,40 @@ Grants  == [st : GrantSt, ag : Agents \cup {None}, auds : SUBSET Auds,
 Fresh    == [ag : BOOLEAN, gr : BOOLEAN, pol : BOOLEAN]
 AllFresh == [ag |-> TRUE, gr |-> TRUE, pol |-> TRUE]
 
+\* The budget part of an operation: the window that it charges, its cost, and
+\* the sum of the budget record that its check read. With no budget, these
+\* are None, 0, and 0.
 OpSt  == {"idle", "checked", "closed"}
 Views == {"none", "ok", "no", "conflict", "revoked"}
 OpRec == [st : OpSt, req : Req \cup {None}, fresh : Fresh \cup {None},
-          view : Views]
+          view : Views, w : Wins \cup {None}, cost : 0..MaxCost, read : Nat]
 
 \* For each property, whether it held at every commit so far.
-Facts == [live : BOOLEAN, owner : BOOLEAN, inGrant : BOOLEAN]
+Facts == [live : BOOLEAN, owner : BOOLEAN, inGrant : BOOLEAN, budget : BOOLEAN]
 
 VARIABLES
-  pol,     \* the current policy version (an application input)
-  auth,    \* the current resource authority of the owner (an application input)
-  ownN,    \* owner authority changes so far
-  agent,   \* agent lifecycle
-  grant,   \* the one grant
-  op,      \* each operation
-  held     \* the facts of Facts, over every commit so far (history)
+  pol,      \* the current policy version (an application input)
+  auth,     \* the current resource authority of the owner (an application input)
+  ownN,     \* owner authority changes so far
+  agent,    \* agent lifecycle
+  grant,    \* the one grant
+  op,       \* each operation
+  held,     \* the facts of Facts, over every commit so far (history)
+  clk,      \* the window of the binding's clock; NWin + 1 is after the last
+  spent,    \* the sum of each budget record in the store; 0 is no record
+  charged,  \* the committed charges of each window; a restore keeps them (history)
+  floor,    \* the budget floor: each window up to it started before the floor
+  rN        \* restores so far
 
-vars == <<pol, auth, ownN, agent, grant, op, held>>
+budgetVars == <<clk, spent, charged, floor, rN>>
+vars == <<pol, auth, ownN, agent, grant, op, held, clk, spent, charged, floor, rN>>
 
 NoGrant == [st |-> "none", ag |-> None, auds |-> {}, perms |-> {},
             late |-> FALSE, rev |-> 0, pol |-> 0]
-IdleOp  == [st |-> "idle", req |-> None, fresh |-> None, view |-> "none"]
+IdleOp  == [st |-> "idle", req |-> None, fresh |-> None, view |-> "none",
+            w |-> None, cost |-> 0, read |-> 0]
 Final(v) == [IdleOp EXCEPT !.st = "closed", !.view = v]
+Max(a, b) == IF a >= b THEN a ELSE b
 
 TypeOK ==
   /\ pol \in 1..NPol
@@ -75,9 +98,15 @@ TypeOK ==
   /\ grant \in Grants
   /\ op \in [Ops -> OpRec]
   /\ held \in Facts
+  /\ clk \in 1..NWin + 1
+  /\ spent \in [Keys -> Nat]
+  /\ charged \in [Keys -> Nat]
+  /\ floor \in 0..NWin
+  /\ rN \in 0..MaxRestore
 
 \* Both agents are enrolled. The owner holds every resource permission under
-\* the first policy version, and no grant exists yet.
+\* the first policy version, and no grant exists yet. The clock of the binding
+\* is in the first window of each budget.
 Init ==
   /\ pol = 1
   /\ auth = Pairs
@@ -85,7 +114,12 @@ Init ==
   /\ agent = [g \in Agents |-> "active"]
   /\ grant = NoGrant
   /\ op = [o \in Ops |-> IdleOp]
-  /\ held = [live |-> TRUE, owner |-> TRUE, inGrant |-> TRUE]
+  /\ held = [live |-> TRUE, owner |-> TRUE, inGrant |-> TRUE, budget |-> TRUE]
+  /\ clk = 1
+  /\ spent = [k \in Keys |-> 0]
+  /\ charged = [k \in Keys |-> 0]
+  /\ floor = 0
+  /\ rN = 0
 
 -----------------------------------------------------------------------------
 (* Checks of the design.                                                   *)
@@ -110,6 +144,26 @@ Same(fr) ==
   /\ Bad = "noRevision" \/ fr.gr
   /\ fr.pol
 
+\* The window that a proposal charges: the window that holds the earliest
+\* time of its reading. That time is in the window of the binding's clock, or,
+\* for a reading with a large bound, in the window before it. A time before
+\* the first window charges the first window. With no budget, None.
+Charges == IF Budget THEN {v \in Wins : v = clk \/ v = clk - 1} ELSE {None}
+Costs   == IF Budget THEN 1..MaxCost ELSE {0}
+
+\* The budget part of the commit: the binding's clock has not passed the end
+\* of the window, the window is above the budget floor, the budget record is
+\* the one that the check read (its version, or its absence), and the cost
+\* fits in the rest. Known-bad "checkRead" checks the room only against the
+\* read of the request check, and adds the cost to the record that it finds.
+Charge(o) ==
+  LET k == <<Pair(op[o].req), op[o].w>> IN
+  \/ ~Budget
+  \/ /\ clk <= op[o].w
+     /\ op[o].w > floor
+     /\ Bad = "checkRead" \/ spent[k] = op[o].read
+     /\ op[o].read + op[o].cost <= Limit
+
 \* The operations after a change of dependency group f: each checked operation
 \* of agent g (of every agent when g is None) is no longer fresh in f.
 Stale(f, g) ==
@@ -133,6 +187,7 @@ OwnerChange ==
   /\ ownN' = ownN + 1
   /\ op' = Stale("pol", None)
   /\ UNCHANGED <<pol, agent, grant, held>>
+  /\ UNCHANGED budgetVars
 
 \* A relevant policy change. A change that is not relevant raises no version.
 PolicyChange ==
@@ -140,6 +195,7 @@ PolicyChange ==
   /\ pol' = pol + 1
   /\ op' = Stale("pol", None)
   /\ UNCHANGED <<auth, ownN, agent, grant, held>>
+  /\ UNCHANGED budgetVars
 
 \* Only GrantIssue reads the lifecycle of an agent that does not hold the grant,
 \* so its revocation waits until no grant exists.
@@ -149,10 +205,12 @@ AgentRevoke(g) ==
   /\ agent' = [agent EXCEPT ![g] = "revoked"]
   /\ op' = Stale("ag", g)
   /\ UNCHANGED <<pol, auth, ownN, grant, held>>
+  /\ UNCHANGED budgetVars
 
 -----------------------------------------------------------------------------
 (* Grants. The authenticated owner approves each transition. A change kills *)
-(* the revision that it replaces.                                          *)
+(* the revision that it replaces. A change keeps the windows of each budget *)
+(* and what each one spent: it writes no budget record.                    *)
 
 \* A new revision for agent g: audiences, permissions within the owner's
 \* current authority, a new finite deadline, and the current policy version.
@@ -165,6 +223,7 @@ NewRevision(g) ==
                  late |-> FALSE, rev |-> grant.rev + 1, pol |-> pol]
   /\ op' = Stale("gr", None)
   /\ UNCHANGED <<pol, auth, ownN, agent, held>>
+  /\ UNCHANGED budgetVars
 
 GrantIssue == grant.st = "none" /\ \E g \in Agents : NewRevision(g)
 
@@ -175,49 +234,100 @@ GrantRevoke ==
   /\ grant' = [grant EXCEPT !.st = "revoked"]
   /\ op' = Stale("gr", None)
   /\ UNCHANGED <<pol, auth, ownN, agent, held>>
+  /\ UNCHANGED budgetVars
 
 \* Time passes the grant deadline. Time is symbolic: only this order matters.
 Deadline ==
   /\ grant.st = "active" /\ ~grant.late
   /\ grant' = [grant EXCEPT !.late = TRUE]
   /\ UNCHANGED <<pol, auth, ownN, agent, op, held>>
+  /\ UNCHANGED budgetVars
+
+-----------------------------------------------------------------------------
+(* Budget time and restore.                                                *)
+
+\* The binding's clock passes the end of its window. The expiry pass removes
+\* the record of each window that ended.
+Tick ==
+  /\ Budget /\ clk <= NWin
+  /\ clk' = clk + 1
+  /\ spent' = [k \in Keys |-> IF k[2] < clk' THEN 0 ELSE spent[k]]
+  /\ UNCHANGED <<pol, auth, ownN, agent, grant, op, held, charged, floor, rN>>
+
+\* A restore from an older snapshot. Each budget record of a window that has
+\* not ended can hold a lower sum, while the effects of the lost charges stay
+\* (`charged`). The restore records the budget floor at the time of its
+\* reading plus twice its bound, as it records the replay floor. That time is
+\* in the window of the binding's clock, or in the next one. Known-bad
+\* "noFloor" records no floor.
+Restore ==
+  /\ Budget /\ rN < MaxRestore /\ clk <= NWin
+  /\ \E s \in [Keys -> 0..Limit] :
+       /\ \A k \in Keys : s[k] <= spent[k]
+       /\ spent' = s
+  /\ \E f \in {v \in Wins : v = clk \/ v = clk + 1} :
+       floor' = IF Bad = "noFloor" THEN floor ELSE Max(floor, f)
+  /\ rN' = rN + 1
+  /\ UNCHANGED <<pol, auth, ownN, agent, grant, op, held, charged, clk>>
 
 -----------------------------------------------------------------------------
 (* Operations.                                                             *)
 
-\* The agent submits an operation, and the resource checks it. A refused
-\* submission changes no state.
+\* The agent submits an operation, and the resource checks it. The route
+\* states the cost of the operation that it executes. With a budget, the
+\* check reads the record of the window that the proposal charges, and a cost
+\* over the rest refuses before any effect. A refused submission changes no
+\* state.
 Submit(o) ==
   /\ op[o].st = "idle"
-  /\ \E r \in Req :
+  /\ \E r \in Req, w \in Charges, c \in Costs :
        /\ Check(r)
-       /\ op' = [op EXCEPT ![o] = [st |-> "checked", req |-> r,
-                                   fresh |-> AllFresh, view |-> "none"]]
+       /\ Budget => spent[<<Pair(r), w>>] + c <= Limit
+       /\ op' = [op EXCEPT ![o] =
+                   [st |-> "checked", req |-> r, fresh |-> AllFresh,
+                    view |-> "none", w |-> w, cost |-> c,
+                    read |-> IF Budget THEN spent[<<Pair(r), w>>] ELSE 0]]
   /\ UNCHANGED <<pol, auth, ownN, agent, grant, held>>
+  /\ UNCHANGED budgetVars
 
 \* The operation's own transition: one commit compares every dependency that
-\* the check read and checks the deadline.
+\* the check read, checks the deadline, and charges the budget.
 Commit(o) ==
   /\ op[o].st = "checked"
-  /\ LET r == op[o].req IN
-       IF Same(op[o].fresh) /\ ~grant.late
-       THEN /\ held' = [live    |-> held.live /\ agent[r.ag] = "active",
-                        owner   |-> held.owner /\ OwnerNow(r),
-                        inGrant |-> held.inGrant /\ InGrantNow(r)]
-            /\ op' = [op EXCEPT ![o] = Final("ok")]
-       ELSE /\ op' = [op EXCEPT ![o] =
-                        IF ~op[o].fresh.ag \/ grant.st = "revoked"
-                        THEN Final("revoked")
-                        ELSE IF ~Same(op[o].fresh) THEN Final("conflict")
-                        ELSE Final("no")]
-            /\ UNCHANGED held
-  /\ UNCHANGED <<pol, auth, ownN, agent, grant>>
+  /\ LET r == op[o].req
+         k == <<Pair(r), op[o].w>>
+         c == op[o].cost
+     IN IF Same(op[o].fresh) /\ ~grant.late /\ Charge(o)
+        THEN /\ held' = [live    |-> held.live /\ agent[r.ag] = "active",
+                         owner   |-> held.owner /\ OwnerNow(r),
+                         inGrant |-> held.inGrant /\ InGrantNow(r),
+                         budget  |-> held.budget /\
+                                       (Budget => /\ charged[k] + c <= Limit
+                                                  /\ clk <= op[o].w)]
+             /\ op' = [op EXCEPT ![o] = Final("ok")]
+             /\ spent' = IF Budget
+                         THEN [spent EXCEPT ![k] = IF Bad = "checkRead"
+                                                    THEN @ + c
+                                                    ELSE op[o].read + c]
+                         ELSE spent
+             /\ charged' = IF Budget THEN [charged EXCEPT ![k] = @ + c]
+                           ELSE charged
+        ELSE /\ op' = [op EXCEPT ![o] =
+                         IF ~op[o].fresh.ag \/ grant.st = "revoked"
+                         THEN Final("revoked")
+                         ELSE IF ~Same(op[o].fresh) THEN Final("conflict")
+                         ELSE IF Budget /\ spent[k] # op[o].read
+                         THEN Final("conflict")
+                         ELSE Final("no")]
+             /\ UNCHANGED <<held, spent, charged>>
+  /\ UNCHANGED <<pol, auth, ownN, agent, grant, clk, floor, rN>>
 
 -----------------------------------------------------------------------------
 
 Next ==
   \/ OwnerChange \/ PolicyChange \/ \E g \in Agents : AgentRevoke(g)
   \/ GrantIssue \/ GrantChange \/ GrantRevoke \/ Deadline
+  \/ Tick \/ Restore
   \/ \E o \in Ops : Submit(o) \/ Commit(o)
 
 Spec == Init /\ [][Next]_vars
@@ -243,6 +353,10 @@ EffectiveAccess == held.owner
 \* actions, and deadline.
 WithinGrant == held.inGrant
 
+\* In each window of a budget, the committed charges never pass its limit, and
+\* no commit charges a window that the binding's clock passed.
+BudgetHolds == held.budget
+
 -----------------------------------------------------------------------------
 (* Reachability witnesses. A `_reach` profile passes when the checker      *)
 (* reaches a state that violates one of these.                             *)
@@ -256,5 +370,8 @@ NotRevocationRace == ~\E o \in Ops : op[o].view = "revoked"
 NotNarrowGrant ==
   ~(/\ grant.st = "active" /\ grant.perms # auth /\ grant.perms \subseteq auth
     /\ \E o \in Ops : op[o].view = "ok")
+
+\* A commit spends the last unit of a window.
+NotLastUnit == \A k \in Keys : charged[k] < Limit
 
 =============================================================================

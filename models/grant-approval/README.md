@@ -2,12 +2,14 @@
 
 These models check the authority of agent grants, revocation, and one-use operation approval with
 the operation commit. They gate agent revocation and the grant checks (A404–A406), and then
-operation approval (A501–A503). They check the design, not the Rust code.
+operation approval (A501–A503). Task A443 adds the budget of a permission and the approval
+threshold of a budget, which gate budgets in grants (A444) and the threshold of typed operations
+(A507). They check the design, not the Rust code.
 
 | Module | Concern |
 | --- | --- |
-| `GrantAccess.tla` | Owner authority, policy changes, agent revocation, grant issuance, change, and revocation, the deadline, and the request check and commit |
-| `Approval.tla` | Approval instances, the passkey approval, atomic consumption with the operation commit, cancellation, lost responses and requests, and restore |
+| `GrantAccess.tla` | Owner authority, policy changes, agent revocation, grant issuance, change, and revocation, the deadline, and the request check and commit. The budget of each permission: the charge in the commit, the windows of the binding's clock, and a restore with its budget floor |
+| `Approval.tla` | Approval instances, the passkey approval, atomic consumption with the operation commit, cancellation, lost responses and requests, restore, and the threshold of a budget |
 | `ApprovalSnapshotNumber.tla` | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot ([Bounds](#bounds), restores) |
 
 ## Promise
@@ -20,12 +22,20 @@ operation approval (A501–A503). They check the design, not the Rust code.
   approved request, through the approved instance, under the current grant revision. A lost
   response, a lost request, a retry, or a restore gives no second effect, and a restore leaves no
   old approval pending. A concrete failure: one passkey assertion approves two operations.
+- **Budget** (`GrantAccess.tla`). In each window of a budget, the committed charges never pass its
+  limit, also with concurrent operations of one agent and a restore from an older snapshot. No
+  commit charges a window that the binding's clock passed. A concrete failure: two concurrent
+  operations each see room in one window, and both commit past its limit.
+- **Threshold** (`Approval.tla`). An operation whose cost is over the threshold of its budget
+  commits only with a consumed approval of that exact operation. A concrete failure: an agent
+  states a low cost for an operation over the threshold, and the operation commits with no
+  approval.
 
 ## Run it
 
 ```sh
-cargo xtask model grant-approval/GrantAccess.cfg grant-approval/Approval.cfg   # the declared profiles
-cargo xtask model grant-approval                                               # every profile
+cargo xtask model grant-approval/GrantAccess.cfg grant-approval/GrantAccess.Budget.cfg grant-approval/Approval.cfg   # the declared profiles
+cargo xtask model grant-approval                                                                                     # every profile
 ```
 
 The output and each trace go to `target/model/grant-approval/<file>/`. [Check the design
@@ -38,9 +48,34 @@ Each model treats the other concern as an environment that can do each thing tha
 concern can do. This over-approximation keeps a pass sound: each behavior of the design is a
 behavior of the model, and a property of the model holds for the design.
 
-- `GrantAccess.tla` has no approval, no lost request, and no restore. An approval adds a check to
-  a commit and so removes commits. A lost request or a restore makes the commit refuse, or it
-  ends a request. None of these adds a commit, and each access property is a fact of each commit.
+- `GrantAccess.tla` has no approval and no lost request. Its restore changes only the budget
+  records and the budget floor. An approval adds a check to a commit and so removes commits. A
+  lost request, or a restore of the access state, makes the commit refuse, or it ends a request.
+  None of these adds a commit, and each property of the module is a fact of each commit.
+- The budget profiles (`GrantAccess.Budget*.cfg`, `CheckRead_bad`, `NoFloor_bad`, and
+  `LastUnit_reach`) have one agent, one audience, one policy version, no owner change, and two
+  permissions (two resources and one action). Take a behavior that violates `BudgetHolds` at the
+  record of one permission and window.
+  1. A second agent, another audience, a policy change, and an owner change each only refuse a
+     request check or a commit, and none writes a budget record. A grant to the other agent is the
+     same grant under symmetry. Remove each step that only such a value enables or refuses. No step
+     reads an operation other than its own, so a refused commit can stay a checked operation with
+     no further step.
+  2. Only a commit of its own permission reads or writes a budget record. Keep the violating
+     permission and one other, which a grant change can name in place of it. Map each other
+     permission to that one.
+
+  The result is a behavior of the budget profile with the same charges of the violating record,
+  and it violates the same property.
+- A budget only adds a check to a commit. `Tick` and `Restore` change no variable that an access
+  guard or an access property reads. So each access property holds with budgets when it holds
+  with no budget, and the profiles with `Budget = FALSE` check it at every access bound.
+- The threshold only refuses commits. A commit over the threshold with no approval refuses with
+  view `no`, and `CancelOp` makes the same state. In the correct model, `claim` is always `FALSE`
+  and `held.threshold` is always `TRUE`. So each state of a profile with `Over = {d2}` is a state
+  of the same profile with `Over = {}`, and the profiles with `Over = {}` check each other
+  property. With `Over = {}`, the symmetry over descriptions stays, so those profiles keep their
+  state counts. `Approval.Threshold.cfg` checks `ThresholdHolds` at the declared constants.
 - `Approval.tla` takes the access check as an environment choice. Each approval and each commit
   can pass the check, and the environment can refuse each one (`CancelOp`, `EndInst`). The grant
   revision is an input that can change at each step (`GrantChange`). A submission names an
@@ -52,7 +87,7 @@ behavior of the model, and a property of the model holds for the design.
 
 ## Properties
 
-| Module | Property | Acceptance item of A400 |
+| Module | Property | Acceptance item of A400 or A443 |
 | --- | --- | --- |
 | `GrantAccess` | `RevokedNoAccess` | A revoked agent has no access: at each commit, the agent is active |
 | `GrantAccess` | `EffectiveAccess` | At each commit, the owner holds the permission now, and the grant binds the current policy version |
@@ -61,17 +96,20 @@ behavior of the model, and a property of the model holds for the design.
 | `Approval` | `ApprovalOnce` | Consumption and the operation commit together, at most once: one assertion pays for at most one effect |
 | `Approval` | `RestoreRejects` | Restore rejects old pending approvals: no instance of an earlier store instance is pending or approved |
 | `Approval` | `OutcomeOnce` | A lost response permits an outcome lookup without a second effect: each identity has at most one effect, and an `ok` answer has one |
+| `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window |
+| `Approval` | `ThresholdHolds` | A443: each commit of an operation over the threshold consumed an approval whose request binds that operation, and so its cost |
 
 Each property of an effect reads the history variable `held`. Each commit records there whether
 the property held, from the facts of the current state. The commit's own check uses what the
 request check read. A known-bad variant changes the check, not the recorded facts. In
 `Approval.tla`, `done` (the identities that have an effect) and `paid` (the assertions that paid
 for an effect) are the history of `OutcomeOnce` and `ApprovalOnce`. A restore does not change
-them.
+them. In `GrantAccess.tla`, `charged` (the committed charges of each window) is the history of
+`BudgetHolds`, and a restore does not change it either.
 
 ## Correspondence
 
-| Model action | Design transition ([AUTH Authority Transitions], [AUTH Grants], [AUTH Operation Approval]) | Task |
+| Model action | Design transition ([AUTH Authority Transitions], [AUTH Grants], [AUTH Operation Approval], [AUTH Budgets]) | Task |
 | --- | --- | --- |
 | `GrantAccess!OwnerChange` | A change of the owner's resource authority (an application input) | A405, A406 |
 | `GrantAccess!PolicyChange` | A relevant new policy version (an application input) | A405, A406 |
@@ -79,15 +117,17 @@ them.
 | `GrantAccess!GrantIssue`, `GrantChange` | Agent grant issuance or change: a new revision within the owner's current authority, with a finite deadline and the current policy version | A405 |
 | `GrantAccess!GrantRevoke` | Revocation of a grant | A405 |
 | `GrantAccess!Deadline` | Time passes the grant deadline | A405, A406 |
-| `GrantAccess!Submit` | The agent request check, which reads its dependencies | A406 |
-| `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline | A406 |
+| `GrantAccess!Submit` | The agent request check, which reads its dependencies. With a budget, it reads the record of the window that holds the earliest time of its reading, and a cost over the rest refuses before any effect | A406, A444 |
+| `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline. With a budget: the binding's clock against the end of the window, the budget floor, the version or absence of the budget record, and the write of the new sum | A406, A444 |
+| `GrantAccess!Tick` | The binding's clock passes the end of a window, and the expiry pass removes the budget records of that window | A444 |
+| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, and the budget floor at the time of its reading plus twice its bound | A444 (restore: A007) |
 | `Approval!GrantChange` | A human-approved grant change (environment) | A405 |
 | `Approval!Request` | The approval request: a pending instance with a fresh nonce | A501 |
 | `Approval!Sign` | The human's passkey assertion with user verification over the instance's challenge | A502 |
 | `Approval!Approve` | The approval transition: it consumes the pending instance and records the one-use approval under the current revision | A502 |
 | `Approval!EndInst` | Cancellation, the short expiry of an instance, or a refused approval | A501, A502 |
 | `Approval!Submit` | A submission under a new stable identity, with its approval | A503 |
-| `Approval!Commit` | The operation's transition: the identity check and the approval consumption in one commit | A503 |
+| `Approval!Commit` | The operation's transition: the identity check, the threshold check of the cost of the executed operation, and the approval consumption in one commit | A503, A507 |
 | `Approval!Retry` | A second submission of the same identity, answered from its outcome record | A503 |
 | `Approval!CancelOp` | The agent withdraws a checked operation, or the access check refuses it | A503 |
 | `Approval!LoseRequest` | A crash of the store process or a failed connection loses a checked request and its response | A503 |
@@ -110,6 +150,9 @@ them.
   with `MissingOutcomeUnknown`.
 - The policy version and the owner's authority are application inputs. A restore of the auth store
   does not change them.
+- The binding's clock never goes back, and an honest reading holds the true time within its bound.
+  `store-clock` checks the clock record of a store with conditional writes. A restore reads a clock,
+  so its budget floor is at or after the true time of the restore.
 
 ## Bounds
 
@@ -128,6 +171,14 @@ them.
 | `Approval` | `Nonces` | 4 | Count | Proved: one for each request, below |
 | `Approval` | `MaxRev` | 2 (one change) | Count | Data independence, below; raise: `Approval.Rev3.cfg` |
 | `Approval` | `MaxRestore` | 1 | Count | Proved in writing (lead review 2026-11-15): restores, below; `ApprovalSnapshotNumber.Restore2_bad` breaks its premise and fails |
+| `Approval` | `Over` | `{}`; `{d2}` in `Approval.Threshold.cfg` and `Approval.ClaimCost_bad.cfg` | Symbols | One description under the threshold and one over it; [Split by concern](#split-by-concern) |
+| `GrantAccess` budget | `Ops` | 2 (two concurrent operations of one agent) | Count | Raise: `GrantAccess.BudgetOps3.cfg` |
+| `GrantAccess` budget | `NWin` | 2 | Count | Raise: `GrantAccess.BudgetWin3.cfg` |
+| `GrantAccess` budget | `Limit`, `MaxCost` | 2 each | Count | Raise: `GrantAccess.BudgetLimit3.cfg` |
+| `GrantAccess` budget | `MaxRestore` | 1 | Count | Raise: `GrantAccess.BudgetRestore2.cfg` |
+| `GrantAccess` budget | `MaxRev` | 2 (issuance and one change) | Count | Raise: `GrantAccess.BudgetRev3.cfg` |
+| `GrantAccess` budget | `Ress`, `MaxPerms` | 2 permissions, 1 in a revision | Count | Raise: `GrantAccess.BudgetPerms2.cfg` |
+| `GrantAccess` budget | `Agents`, `Auds`, `Acts`, `NPol`, `MaxOwn` | 1, 1, 1, 1, 0 | — | [Split by concern](#split-by-concern) |
 
 `GrantAccess.tla` is small, so each of its bounds gets a raise by one, also the symbol bounds. A
 data-independence argument there has a gap: `OwnerChange` removes one pair from a set, and a
@@ -223,7 +274,8 @@ declared profile can show this defect, and only the premise excludes it.
 Each reduction names the failure that it could hide. Each known-bad variant still fails under
 every reduction, because each profile uses all of them.
 
-- **Symmetry.** `Symmetry` permutes each set of model values, in every profile. `Init`, `Next`,
+- **Symmetry.** `Symmetry` permutes each set of model values, in every profile, except the
+  descriptions of `Approval.tla` when `Over` holds some of them. `Init`, `Next`,
   each property, and each witness target treat the members of each set alike: the owner's first
   authority is all of `Ress \X Acts`, each choice ranges over a whole set, and no property or
   target names a model value (`NotRevocationRace` quantifies over all of `Ops`, `NotNarrowGrant`
@@ -231,6 +283,25 @@ every reduction, because each profile uses all of them.
   approval instance has its role (an equal or a different request) in its state, not in its
   identity, and `Init` gives each instance the same state. Symmetry could hide a failure that only
   one named value shows. No such value exists.
+- **A window is the unit of time** (`GrantAccess`). `clk` is the window of the binding's clock. A
+  proposal charges the window that holds the earliest time of its reading: the window of the
+  clock, or the window before it for a reading with a large bound. A reading whose bound reaches
+  further charges an earlier window still, and its commit refuses as the commit of the window
+  before does, because the clock passed its end. A restore floors the window of the clock, or also
+  the next one, because the margin of twice the bound can pass the end of the window. A binding
+  clock ahead of the true time only refuses more commits. This could hide a failure that needs two
+  times inside one window. No guard reads a time inside a window.
+- **The expiry pass runs with the tick** (`GrantAccess`). The record of a window goes when the
+  clock passes its end. After that, only a commit reads it, and the clock refuses that commit
+  first. A restore leaves it at 0. This could hide a removal that lands while its window is open.
+  The design removes a record only after its window ends.
+- **The sum in place of the version of a budget record** (`GrantAccess`). Each charge adds a
+  positive cost, so in one store instance the sum of a record only goes up, and an equal sum is
+  the same version. A restore can return a record to a sum that a check read in another branch of
+  its history. Then the model lets a commit pass that a version comparison refuses. So the model
+  has more behaviors than the design, and it hides none.
+- **A restore lowers each open budget record to any smaller sum** (`GrantAccess`). Each real
+  snapshot gives one such choice, so the model covers each real restore, and more.
 - **A refused submission changes no state** (`GrantAccess`). A refusal reads the current state and
   writes nothing. It could hide a failure that follows a refusal. None exists, because a refusal
   leaves nothing that a later step reads.
@@ -296,6 +367,9 @@ every reduction, because each profile uses all of them.
   own that test. The failure that this reduction could hide is a check that ignores the mark, and
   only that test shows it.
 
+  The threshold of a budget is not such a mark: its need of an approval depends on the cost of the
+  executed operation, so `Approval!Commit` checks it (A443).
+
 Faults: the loss of a checked request (a crash or a failed connection), a restore, a lost
 response, the cancellation or expiry of an instance, and the withdrawal or refusal of a checked
 operation. An attacker can replay each assertion. The models check safety only, so they have no
@@ -327,6 +401,17 @@ These readings of the design are recorded for the design owner.
 5. Whether a permission needs approval is a grant fact: each grant revision binds its
    approval-required marks. The rule that a commit of a marked permission names an approval is a
    check of one step ([Reductions](#reductions), the approval-required mark).
+6. A proposal charges the window that holds the earliest time of its reading (founder,
+   2026-12-02). The model first checked the latest time. Its declared budget profile failed
+   `BudgetHolds`: at the clock of window 1, a reading with a large bound charged one unit to window
+   2. A restore lowered that record and floored only window 1. A second operation charged two
+   units, so window 2 held three units under a limit of two. With the earliest time, each charged
+   window started before its commit, so the floor of a later restore covers it.
+7. A grant change can change the limit of a budget, and it keeps what each window spent. The change
+   ends the revision that each checked operation read, so each later commit checks the new limit.
+   The model keeps one limit, because no commit reads an earlier one.
+8. The route states the cost from the operation that it executes. The digest of an approval binds
+   that cost, so an approval of one cost does not pay for another.
 
 ## Known-bad variants
 
@@ -345,6 +430,9 @@ Each variant changes one rule of the correct model and must violate its one prop
 | `Approval.RestoreKeeps_bad` | Restore keeps the pending instances and approvals of its snapshot | `RestoreRejects` |
 | `Approval.NoIdentity_bad` | The commit does not check the outcome record of the operation identity | `OutcomeOnce` |
 | `ApprovalSnapshotNumber.Restore2_bad` | A restore raises the store instance number of its snapshot, not the current number, with two restores | `OutcomeOnce` |
+| `GrantAccess.CheckRead_bad` | The commit checks the room of the budget against the read of the request check, with no comparison of the budget record, and adds its cost to the record that it finds | `BudgetHolds` |
+| `GrantAccess.NoFloor_bad` | A restore records no budget floor | `BudgetHolds` |
+| `Approval.ClaimCost_bad` | The threshold compares the cost that the agent states, not the cost of the executed operation | `ThresholdHolds` |
 
 The module `ApprovalSnapshotNumber.tla` replaces `Restore` with `SnapshotRestore`, and each of
 its profiles names that replacement. `ApprovalSnapshotNumber.cfg` checks the same variant at the
@@ -359,70 +447,73 @@ cannot repeat a number, so that profile shows that only the restore argument of
 | `GrantAccess.RevocationRace_reach` | A revocation of the agent or the grant lands between the check and the commit, and the commit refuses |
 | `GrantAccess.NarrowGrant_reach` | An operation commits under an active grant that is narrower than the owner's authority |
 | `Approval.ApprovedWork_reach` | An operation commits with the human's approval |
+| `GrantAccess.LastUnit_reach` | A commit spends the last unit of a window |
 
 ## Evidence record
 
-One run checked each of the 27 profiles one time, one at a time, with
-`cargo xtask model grant-approval/<profile>` from the repository root. It ran from 2026-11-17
-03:41:54 UTC to 04:04:43 UTC, and each profile had a cap of 3,600 seconds.
+One run checked each of the 39 profiles one time, with `cargo xtask model grant-approval/<profile>` from the
+repository root, on 2026-12-02 (A443). Each profile had a cap of 3,600 seconds.
 
-- Source: the current 30 model files. Each profile printed
-  `sha256:f1521b02fb7a7ac450bdcbbf3960873f95b9e5f3f93109549335ab49dd65f92f (30 files)`. An earlier
-  source also had the raises `Approval.Ops3.cfg` and `Approval.Restore2.cfg`, which did not finish
-  within one hour. The arguments of [Bounds](#bounds) replace them, so they are removed.
-- Checkers: temurin-jre 21.0.13+9 (Linux aarch64; the SHA-256 of
-  `OpenJDK21U-jre_aarch64_linux_hotspot_21.0.13_9.tar.gz` matched the value that Adoptium
-  publishes before the unpack), tla2tools 1.8.0+bc1b506bdcad (TLC2 Version 2026.11.15.002146, rev
-  bc1b506), and apalache 0.62.4 (not used by these profiles). TLC ran with `-workers auto
-  -lncheck final`: 16 workers and a heap of 7004 MB.
-- Host: EC2 c8g.4xlarge (16 vCPUs, AWS Graviton4), on demand, image `ami-06bcda7571e75165c`
-  (Debian 12 arm64), kernel 6.1.0-54-cloud-arm64. It was created for dev-machine run
-  `20261117T033658Z-62452` and deleted after it. The run reported exit, collection, and teardown
-  0, and `dev-machine status rsauthnz aws-linux-arm64-debian12` then showed no AWS instance or EBS
-  volume.
+- Source: the current 42 model files. Each profile printed
+  `sha256:4439002874370a14622909136c2576f77e47f2c8ed799c224b84a98ce9ad5b05 (42 files)`.
+- Checkers: temurin-jre 21.0.13.1+2, tla2tools 1.8.0+bc1b506bdcad (TLC2 Version 2026.11.15.002146, rev
+  bc1b506), and apalache 0.63.0 (not used by these profiles). TLC ran with 10 workers and a heap of 3,641 MB.
+- Host: the maintainer Mac, an Apple M1 Pro with 10 cores and 16 GB, macOS 27.2.1 (aarch64).
 
 | Profile | Result | Distinct states | Depth | Time |
 | --- | --- | --- | --- | --- |
-| `GrantAccess.cfg` | ok | 50,952 | 13 | 1.03 s |
-| `GrantAccess.Ops3.cfg` | ok | 203,212 | 15 | 2.48 s |
-| `GrantAccess.Rev3.cfg` | ok | 107,752 | 14 | 1.36 s |
-| `GrantAccess.Perms2.cfg` | ok | 177,708 | 13 | 1.66 s |
-| `GrantAccess.Own2.cfg` | ok | 105,570 | 14 | 1.29 s |
-| `GrantAccess.Pol3.cfg` | ok | 96,222 | 14 | 1.22 s |
-| `GrantAccess.Agents3.cfg` | ok | 76,426 | 14 | 1.31 s |
-| `GrantAccess.Auds3.cfg` | ok | 85,486 | 13 | 1.42 s |
-| `GrantAccess.Ress3.cfg` | ok | 59,672 | 13 | 1.35 s |
-| `GrantAccess.Acts3.cfg` | ok | 59,672 | 13 | 1.39 s |
-| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 1,549 | 8 | 0.52 s |
-| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 2,179 | 9 | 0.56 s |
-| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 1,033 | 8 | 0.56 s |
-| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 2,195 | 9 | 0.61 s |
-| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 1,575 | 9 | 0.53 s |
-| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,549 | 9 | 0.53 s |
-| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 681 | 8 | 0.58 s |
-| `Approval.OtherInst_bad.cfg` | `ApprovalBinding` violated | 4,536 | 9 | 0.70 s |
-| `Approval.StaleApproval_bad.cfg` | `ApprovalBinding` violated | 6,024 | 10 | 0.76 s |
-| `Approval.Separate_bad.cfg` | `ApprovalOnce` violated | 18,212 | 10 | 0.95 s |
-| `Approval.RestoreKeeps_bad.cfg` | `RestoreRejects` violated | 183 | 8 | 0.58 s |
-| `Approval.NoIdentity_bad.cfg` | `OutcomeOnce` violated | 12,489 | 10 | 0.88 s |
-| `Approval.ApprovedWork_reach.cfg` | target reached | 1,781 | 9 | 0.67 s |
-| `Approval.cfg` | ok | 11,210,056 | 23 | 318.50 s |
-| `Approval.Rev3.cfg` | ok | 23,402,439 | 24 | 697.45 s |
-| `ApprovalSnapshotNumber.cfg` | ok | 11,210,056 | 23 | 323.73 s |
-| `ApprovalSnapshotNumber.Restore2_bad.cfg` | `OutcomeOnce` violated | 376,594 | 12 | 6.22 s |
+| `GrantAccess.cfg` | ok | 50,952 | 13 | 1 s |
+| `GrantAccess.Ops3.cfg` | ok | 203,212 | 15 | 5 s |
+| `GrantAccess.Rev3.cfg` | ok | 107,752 | 14 | 2 s |
+| `GrantAccess.Perms2.cfg` | ok | 177,708 | 13 | 3 s |
+| `GrantAccess.Own2.cfg` | ok | 105,570 | 14 | 2 s |
+| `GrantAccess.Pol3.cfg` | ok | 96,222 | 14 | 2 s |
+| `GrantAccess.Agents3.cfg` | ok | 76,426 | 14 | 2 s |
+| `GrantAccess.Auds3.cfg` | ok | 85,486 | 13 | 3 s |
+| `GrantAccess.Ress3.cfg` | ok | 59,672 | 13 | 2 s |
+| `GrantAccess.Acts3.cfg` | ok | 59,672 | 13 | 2 s |
+| `GrantAccess.Budget.cfg` | ok | 19,403 | 13 | 0 s |
+| `GrantAccess.BudgetOps3.cfg` | ok | 118,591 | 15 | 1 s |
+| `GrantAccess.BudgetWin3.cfg` | ok | 52,271 | 14 | 1 s |
+| `GrantAccess.BudgetLimit3.cfg` | ok | 40,259 | 13 | 1 s |
+| `GrantAccess.BudgetRestore2.cfg` | ok | 33,445 | 14 | 1 s |
+| `GrantAccess.BudgetRev3.cfg` | ok | 35,799 | 14 | 1 s |
+| `GrantAccess.BudgetPerms2.cfg` | ok | 38,134 | 13 | 0 s |
+| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 1,693 | 8 | 0 s |
+| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 956 | 7 | 0 s |
+| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 752 | 7 | 0 s |
+| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 1,453 | 9 | 0 s |
+| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 946 | 8 | 0 s |
+| `GrantAccess.CheckRead_bad.cfg` | `BudgetHolds` violated | 2,676 | 8 | 0 s |
+| `GrantAccess.NoFloor_bad.cfg` | `BudgetHolds` violated | 2,989 | 9 | 0 s |
+| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,370 | 8 | 0 s |
+| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 524 | 7 | 0 s |
+| `GrantAccess.LastUnit_reach.cfg` | target reached | 532 | 7 | 0 s |
+| `Approval.OtherInst_bad.cfg` | `ApprovalBinding` violated | 4,160 | 9 | 0 s |
+| `Approval.StaleApproval_bad.cfg` | `ApprovalBinding` violated | 16,341 | 10 | 1 s |
+| `Approval.Separate_bad.cfg` | `ApprovalOnce` violated | 13,334 | 10 | 1 s |
+| `Approval.RestoreKeeps_bad.cfg` | `RestoreRejects` violated | 108 | 6 | 0 s |
+| `Approval.NoIdentity_bad.cfg` | `OutcomeOnce` violated | 11,834 | 10 | 1 s |
+| `Approval.ClaimCost_bad.cfg` | `ThresholdHolds` violated | 835 | 8 | 0 s |
+| `Approval.ApprovedWork_reach.cfg` | target reached | 686 | 8 | 0 s |
+| `Approval.cfg` | ok | 11,210,056 | 23 | 14 min 32 s |
+| `Approval.Rev3.cfg` | ok | 23,402,439 | 24 | 27 min 28 s |
+| `Approval.Threshold.cfg` | ok | 22,404,224 | 23 | 14 min 54 s |
+| `ApprovalSnapshotNumber.cfg` | ok | 11,210,056 | 23 | 12 min 40 s |
+| `ApprovalSnapshotNumber.Restore2_bad.cfg` | `OutcomeOnce` violated | 305,951 | 12 | 10 s |
 
-Each positive search completed with 0 states left on the queue. The state count of a violation
-depends on the order of the workers, so it can differ between runs. The archive
-`~/.local/state/model-evidence/rsauthnz/A400/20261117-grant-approval-evidence.tar.gz` (SHA-256
-`ab9e0307ebfbbf49cd18b973f340117e191e3724c6f9a1fe50cda1c1d719a893`) keeps the output, the traces,
-and the remote run record.
+Each positive search completed with 0 states left on the queue. Each profile with `Budget = FALSE` or `Over = {}` gives
+the state count of the A400 evidence, so the budget and the threshold change no earlier state graph. The state count of
+a violation depends on the order of the workers, so it can differ between runs. The output and each trace of the run
+are under `target/model/grant-approval/<profile>/` of the checkout that ran it.
 
-Each trace of a known-bad variant or a witness was read against the task text. Each shows its
-named failure or target. For example, `StaleApproval_bad` approves under revision 1, changes the
-grant, and then commits with the stale approval. `IssuedAuth_bad` issues the grant, removes the
-granted permission from the owner, and commits. In the trace of
-`ApprovalSnapshotNumber.Restore2_bad`, a restore gives the number 1, and an operation of that
-store instance commits with a lost response. A second restore from a snapshot of the first store
-instance gives the number 1 again and removes the outcome record. The retry finds no record under
-the current number, so the operation commits a second time. The three steps before the first
-restore do not take part in the failure, because the operation names no approval.
+Each trace of a known-bad variant or a witness was read against the task text. Each shows its named failure or target.
+For example, `StaleApproval_bad` approves under revision 1, changes the grant, and then commits with the stale approval.
+`IssuedAuth_bad` issues the grant, removes the granted permission from the owner, and commits. In `CheckRead_bad`, two
+operations each read an empty window, and they commit one and two units under a limit of two. In `NoFloor_bad`, a
+restore lowers a window that a commit charged and records no floor, so a second commit brings the window to three units.
+In `ClaimCost_bad`, the agent states a low cost for the operation over the threshold, names no approval, and commits. In
+`LastUnit_reach`, one commit spends both units of a window. In the trace of `ApprovalSnapshotNumber.Restore2_bad`, a
+restore gives the number 1, and an operation of that store instance commits with a lost response. A second restore from
+a snapshot of the first store instance gives the number 1 again and removes the outcome record. The retry finds no
+record under the current number, so the operation commits a second time.

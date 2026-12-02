@@ -51,11 +51,14 @@ The grant models check that an agent acts only within its grant, within its owne
 authority under the current policy version, and before the grant deadline, and that a revoked
 agent has no access. They check that one passkey assertion pays for at most one effect of the
 exact approved operation, also after a lost response, a lost request, a retry, or a restore.
+In each window of a budget, the committed charges never pass its limit, also with concurrent
+operations and a restore (`BudgetHolds`). An operation over the threshold of its budget commits
+only with an approval of that exact operation (`ThresholdHolds`).
 
 | Module | Checker | Check |
 | --- | --- | --- |
-| `GrantAccess.tla` | TLC | A complete search of grant authority and the request check and commit, at the declared bounds and with each bound raised by one |
-| `Approval.tla` | TLC | A complete search of one-use approval with the operation commit, request loss, and restore, at the declared bounds |
+| `GrantAccess.tla` | TLC | A complete search of grant authority and the request check and commit, at the declared bounds and with each bound raised by one. The budget profiles `GrantAccess.Budget*.cfg` search the budget of each permission with concurrent operations, windows, and a restore, also with each bound raised by one |
+| `Approval.tla` | TLC | A complete search of one-use approval with the operation commit, request loss, and restore, at the declared bounds. `Approval.Threshold.cfg` adds the threshold of a budget |
 | `ApprovalSnapshotNumber.tla` | TLC | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot. It must fail with two restores and pass with one |
 
 The grant models assume that cryptographic verification is correct: two different challenges or
@@ -161,6 +164,7 @@ These profiles need a large host (16 vCPUs). Each Apalache job uses one core.
 | `Approval.cfg` | 11.2 million distinct states | 5 minutes (measured at the A400 files) |
 | `Approval.Rev3.cfg` | 23.4 million distinct states | 12 minutes (measured at the A400 files) |
 | `ApprovalSnapshotNumber.cfg` | 11.2 million distinct states, as `Approval.cfg` | 5 minutes (measured at the A400 files) |
+| `Approval.Threshold.cfg` | 22.4 million distinct states | 15 minutes on an Apple M1 Pro with 10 cores, where `Approval.cfg` takes 14.5 minutes (measured at the A443 files) |
 
 A large TLC search writes its state queue under `target/model/`, so it also needs free disk.
 Each profile must finish within one hour on a 16-vCPU host, so that a run of every profile after a
