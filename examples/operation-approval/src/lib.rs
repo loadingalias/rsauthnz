@@ -11,6 +11,7 @@
 
 pub mod agent;
 
+use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use rsauthnz::authz::{Granted, Permit, Policy, Requirements};
 use rsauthnz::cbor::Value;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::id::{Action, AuthorityVersion, Id, OperationType, Resource};
+use rsauthnz::store::Capacity;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
@@ -53,6 +55,17 @@ pub type Clock = Arc<dyn Fn() -> Reading + Send + Sync>;
 
 /// A refusal of the example.
 pub type Error = Box<dyn core::error::Error + Send + Sync>;
+
+/// The capacity of the replay records of the signatures of the agents. A record lives for the window of its signature,
+/// 10 seconds for the payment agent, plus the skew of an agent (30 seconds) and twice the bound of the clock: about
+/// 42 seconds. So one agent key keeps about 97 signed requests each second, near the 100 operations each second that
+/// the Stripe API admits for one account, and the bank keeps 16 agents at that rate. A full share frees each ended
+/// record at the next request.
+pub const REPLAY_CAPACITY: Capacity = Capacity {
+    records_max: 65_536,
+    share_max: 4_096,
+    shards: NonZeroUsize::MIN,
+};
 
 /// The type of a payment: `bank:payment`, version 1.
 pub const PAYMENT: (&str, &str, u64) = ("bank", "payment", 1);
@@ -215,7 +228,9 @@ impl Bank {
     pub async fn start(origin: &str, directory: &Path, clock: Clock) -> Result<Self, Error> {
         private_directory(directory)?;
         let custody = Arc::new(FileCustody::open(directory, Isolation::User)?);
-        let store = Memory::new(Schedule::None).with_clock(Arc::clone(&clock));
+        let store = Memory::new(Schedule::None)
+            .with_capacity(REPLAY_CAPACITY)
+            .with_clock(Arc::clone(&clock));
         let policy = Owners(AuthorityVersion::new(auth::authority(), &[1])?);
         let build = Auth::builder(origin, "Bank")
             .authorization(policy)

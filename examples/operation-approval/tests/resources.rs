@@ -1,5 +1,6 @@
 //! The resource runs of the operation approval example at the limits of its `Auth`: a flood of approval verifications
-//! with one passkey, and the latency of the approvals of another owner during that flood. The runs of the web example
+//! with one passkey, the latency of the approvals of another owner during that flood, and the conflicts of concurrent
+//! payments of one agent on its budget. The runs of the web example
 //! (`docs/content/host-limits.md`) hold the other items: malformed input, a store that does not answer, retained
 //! records, and the shutdown.
 //!
@@ -31,7 +32,7 @@ use authenticator::Passkey;
 use axum::body::Bytes;
 use http::StatusCode;
 use load::{Client, Sample, percentile, records, times};
-use operation_approval::agent::Answer;
+use operation_approval::agent::{self, Agent, Answer};
 use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
 use rsauthnz::approval::PENDING_MAX;
 use rsauthnz::crypto::Algorithm;
@@ -45,6 +46,18 @@ const P99_MAX: Duration = Duration::from_millis(50);
 
 /// The offered rate of a flood of approval verifications, in requests in each second. One thread verifies fewer.
 const FLOOD_RATE: u32 = 40_000;
+
+/// The IBAN of the payee of each payment of a run.
+const PAYEE: &str = "DE89370400440532013000";
+
+/// The processes of one agent that pay at one time.
+const PAYERS: u8 = 8;
+
+/// The payments of one process of the agent: 10 in each second for 10 seconds.
+const PAYMENTS: u32 = 100;
+
+/// The time between two planned payments of one process.
+const PAYMENT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The bank on a loopback port, as its binary serves it: `axum::serve` of its router on a thread with a runtime of a
 /// worker for each core. Its clock is the clock of the system, ahead by the seconds of `offset`.
@@ -185,7 +198,7 @@ impl World {
         host.advance(60);
 
         let id = PaymentId::draw(&mut ChaCha20Rng::from_seed([0; 32]));
-        let payment = Payment::new(id, "120.00", "DE89370400440532013000").expect("a payment");
+        let payment = Payment::new(id, "120.00", PAYEE).expect("a payment");
         let instance = asked(attacker_agent.pay(&payment, None).await);
         let review = attacker.review(&router, &instance).await;
         let mut forger = Passkey::new(Algorithm::Es256, -7, 200);
@@ -331,4 +344,117 @@ async fn an_approval_of_another_owner_keeps_its_latency_during_a_flood_of_verifi
     );
     assert_eq!((approved.len(), samples.len()), (100, 100));
     assert!(p99 <= P99_MAX, "p99 {p99:?}");
+}
+
+/// Contract: concurrent payments of one agent under the threshold each commit once or conflict with no charge, so the
+/// spent sum is the sum of the payments that the bank paid. The run records the rate of conflicts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a resource run: run it alone, in a release build, on a quiet host"]
+async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit() {
+    let rate = u32::from(PAYERS) * 1_000 / u32::try_from(PAYMENT_INTERVAL.as_millis()).expect("a short interval");
+    let time = PAYMENT_INTERVAL * PAYMENTS;
+    println!("risk: concurrent payments of one agent charge the budget twice, or lose a charge");
+    println!(
+        "budget: {PAYERS} processes of one agent pay 1.00 EUR under the threshold at the same planned times: {PAYERS} payments at once, {rate} in each second for {time:?}"
+    );
+    println!(
+        "bounds: each answer is 200 or 409; the spent sum grows by 100 cents for each 200; the 99th percentile of a payment, from its planned time to the answer, is at most {P99_MAX:?}"
+    );
+    println!("stop: one result");
+    let host = Host::start().await;
+    let router = host.bank.router();
+    // The first sign-in challenge comes after the replay floor of the start.
+    host.advance(10);
+    let passkey = Passkey::new(Algorithm::Es256, -7, 1);
+    let mut owner = Owner::sign_up(&host.bank, &router, "owner", passkey).await;
+    let directory = host.directory.join("agent");
+    let first = owner.pair(&router, host.address, &directory, 2, Arc::clone(&host.clock));
+    let mut payers = vec![first.await];
+    // A budget that the run cannot spend, and a threshold over each payment.
+    owner
+        .grant(&router, host.seconds() + 4 * WEEK, 1_000_000_000, 10_000)
+        .await;
+    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+    host.advance(60);
+    // Each other process of the agent has the key and the identity in the directory of the agent, and its own
+    // connection.
+    for seed in 3..2 + PAYERS {
+        let client = agent::Client::connect(host.address).await.expect("a connection");
+        let random = ChaCha20Rng::from_seed([seed; 32]);
+        let payer = Agent::open(&directory, client, random, Arc::clone(&host.clock));
+        payers.push(payer.expect("a process of the agent"));
+    }
+    // Each process takes its credential with one payment before the load.
+    let mut random = ChaCha20Rng::from_seed([0; 32]);
+    for payer in &mut payers {
+        let payment = Payment::new(PaymentId::draw(&mut random), "1.00", PAYEE).expect("a payment");
+        let answer = payer.pay(&payment, None).await.expect("an answer");
+        assert!(matches!(answer, Answer::Paid(_)), "{answer:?}");
+    }
+    let before = owner.spent(&router).await;
+
+    // Each process plans its payments at the same times, so the payments of the agent come together, as the requests of
+    // one agent that works in parallel do. Each payment starts at its planned time, also when an earlier answer is late,
+    // and its time counts from that plan.
+    let start = tokio::time::Instant::now();
+    let runs = payers.into_iter().zip(0..PAYERS).map(|(mut payer, index)| {
+        tokio::spawn(async move {
+            let mut random = ChaCha20Rng::from_seed([100 + index; 32]);
+            let mut samples: Vec<Sample> = Vec::with_capacity(usize::try_from(PAYMENTS).expect("a small count"));
+            for number in 0..PAYMENTS {
+                let planned = start + PAYMENT_INTERVAL * number;
+                tokio::time::sleep_until(planned).await;
+                let payment = Payment::new(PaymentId::draw(&mut random), "1.00", PAYEE).expect("a payment");
+                let status = match payer.pay(&payment, None).await.expect("an answer") {
+                    Answer::Paid(_) => StatusCode::OK,
+                    Answer::Asked(_) => StatusCode::ACCEPTED,
+                    Answer::Refused(status, _) => status,
+                };
+                samples.push((status, planned.elapsed()));
+            }
+            samples
+        })
+    });
+    let mut samples = Vec::new();
+    for run in runs.collect::<Vec<_>>() {
+        samples.extend(run.await.expect("the payments of a process"));
+    }
+    let spent = owner
+        .spent(&router)
+        .await
+        .checked_sub(before)
+        .expect("a sum that grows");
+
+    let (paid, conflicts) = (
+        times(&samples, |status| status == StatusCode::OK),
+        times(&samples, |status| status == StatusCode::CONFLICT),
+    );
+    let all = times(&samples, |_| true);
+    println!(
+        "result: {} payments: {} paid (200), {} conflicts (409), a conflict rate of {:.1} %",
+        samples.len(),
+        paid.len(),
+        conflicts.len(),
+        100.0 * float(conflicts.len()) / float(samples.len().max(1)),
+    );
+    println!(
+        "result: {:.0} payments paid in each second; each payment p50 {:?}, p99 {:?}, most {:?}",
+        float(paid.len()) / time.as_secs_f64(),
+        percentile(&all, 50),
+        percentile(&all, 99),
+        percentile(&all, 100),
+    );
+    println!("result: the spent sum grew by {spent} cents");
+    assert_eq!(
+        paid.len() + conflicts.len(),
+        samples.len(),
+        "an answer that is not 200 or 409"
+    );
+    assert_eq!(spent, 100 * u64::try_from(paid.len()).expect("a count"));
+    assert!(percentile(&all, 99) <= P99_MAX);
+}
+
+/// The count `count` of a run as a float, for a rate.
+fn float(count: usize) -> f64 {
+    f64::from(u32::try_from(count).expect("a count of a run fits in a u32"))
 }

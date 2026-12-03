@@ -19,7 +19,6 @@ use rsauthnz::credential::ProofDraft;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::Custody as _;
 use rsauthnz::grant;
-use rsauthnz::httpsig::LIFETIME_DEFAULT;
 use rsauthnz::id::{Agent as AgentId, Id};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz_http::{add_signature, signature_draft};
@@ -35,6 +34,12 @@ const ANSWER_BYTES_MAX: usize = 64 * 1024;
 
 /// The longest wait for one answer of the bank.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The lifetime of the signature of each request. The agent signs each request just before it sends it, so a short
+/// window is enough. It sets how long the bank keeps the replay record of the signature, and so how many requests the
+/// share of the agent key holds ([`super::REPLAY_CAPACITY`]). A clock of the agent that is behind the bank by more than
+/// the window makes each signature expire.
+const SIGNATURE_LIFETIME: Duration = Duration::from_secs(10);
 
 /// The time between two reads of the status of an approval.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -282,7 +287,7 @@ impl Agent {
             &credential,
             &request,
             &nonce,
-            LIFETIME_DEFAULT,
+            SIGNATURE_LIFETIME,
             (self.clock)(),
         )?;
         let signature = self.sign(draft.to_be_signed())?;

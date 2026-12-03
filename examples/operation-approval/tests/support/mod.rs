@@ -150,6 +150,17 @@ impl Owner {
         self.browser.accepted(router, "/grants", grant.as_bytes()).await;
     }
 
+    /// The sum that the agent of the owner spent in the current week, in cents, from the agents page.
+    pub(crate) async fn spent(&mut self, router: &Router) -> u64 {
+        let (_, list) = self.browser.send(router, "GET", "/agents", b"").await;
+        let (_, sum) = list.split_once(r#""sum":"#).expect("the window of the budget");
+        let digits = sum
+            .split_once(|c: char| !c.is_ascii_digit())
+            .expect("the end of the sum")
+            .0;
+        digits.parse().expect("a sum")
+    }
+
     /// The review of the instance `instance`: the payment, and the options of the passkey assertion over its challenge.
     pub(crate) async fn review(&mut self, router: &Router, instance: &str) -> String {
         let body = format!(r#"{{"instance":"{instance}"}}"#);

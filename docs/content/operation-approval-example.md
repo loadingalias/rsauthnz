@@ -93,6 +93,13 @@ budget of the grant before it decides.
 | A second payment with the same approval | `409`, `{"recovery":"restart"}`. Send the payment again with no instance for a new approval |
 | A payment after the end of the approval, 5 minutes after the request | `409`, `{"recovery":"restart"}` |
 | Two payments at one time that each need the rest of the week | One gets `200`. The other gets `409` when its commit conflicts, or `403` when it reads the sum after that commit |
+| Payments at one time that each fit the budget | Each commit charges one budget record, so a payment whose commit conflicts gets `409`, `{"recovery":"restart"}`, and charges nothing. Send it again with the same payment identity |
+| A request when the agent key holds 4,096 live replay records | `503` with `Retry-After: 1`. Send it again after one second, with a new signature |
+
+The bank declares 4,096 replay records for each agent key and 65,536 in all (`REPLAY_CAPACITY`). The agent signs each
+request with a 10-second window, so the record of a signature lives about 42 seconds: the window, the skew of 30
+seconds, and twice the bound of the clock. One agent then keeps about 97 signed requests each second. An agent whose
+clock is behind the clock of the bank by about the window or more gets `403` for each request.
 
 The agent draws a payment identity of 16 random bytes for each payment, and prints it in base64url. The operation
 identity of the commit comes from it, so the bank commits at most one payment for each identity. A lost reply is an
@@ -119,9 +126,9 @@ card, and that a changed amount and a changed payee refuse. The approved payment
 rest of the week refuses. A second check sends two payments at one time that each need the rest of the week: one pays,
 and the spent sum stays at the limit.
 
-Two resource runs check the bank at the limits of its `Auth`: a flood of approvals with one passkey, and the approvals
-of another owner during that flood. [Check a host at its limits](host-limits.md#the-approvals-of-the-bank) gives their
-commands and bounds.
+Three resource runs check the bank at the limits of its `Auth`: concurrent payments of one agent, a flood of approvals
+with one passkey, and the approvals of another owner during that flood.
+[Check a host at its limits](host-limits.md#the-approvals-of-the-bank) gives their commands and bounds.
 
 ## Clean up
 

@@ -96,15 +96,9 @@ impl Site {
         agent
     }
 
-    /// The sum of the payments of the agent in the current week, in cents, from the agents page of the owner.
+    /// The sum of the payments of the agent in the current week, in cents.
     async fn spent(&mut self) -> u64 {
-        let (_, list) = self.owner.browser.send(&self.router, "GET", "/agents", b"").await;
-        let (_, sum) = list.split_once(r#""sum":"#).expect("the window of the budget");
-        let digits = sum
-            .split_once(|c: char| !c.is_ascii_digit())
-            .expect("the end of the sum")
-            .0;
-        digits.parse().expect("a sum")
+        self.owner.spent(&self.router).await
     }
 }
 

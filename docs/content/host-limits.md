@@ -61,17 +61,20 @@ authenticator.
 
 An approval of an operation verifies a passkey assertion, as a sign-in does. Two runs check the bank of the
 [operation approval example](operation-approval-example.md) at the default limits of its `Auth`: one commit driver,
-64 waiting places, and 8 places of one passkey. Run each one alone, in a release build, on a quiet host:
+64 waiting places, and 8 places of one passkey. A third run sends concurrent payments of one agent, which charge one
+budget record. Run each one alone, in a release build, on a quiet host:
 
 ```sh
 cargo xtask test --release -p operation-approval --run-ignored only --no-capture -E 'test(a_flood_of_approval_verifications_stays_in_its_share_and_keeps_no_state)'
 cargo xtask test --release -p operation-approval --run-ignored only --no-capture -E 'test(an_approval_of_another_owner_keeps_its_latency_during_a_flood_of_verifications)'
+cargo xtask test --release -p operation-approval --run-ignored only --no-capture -E 'test(concurrent_payments_of_one_agent_charge_only_the_payments_that_commit)'
 ```
 
 | Check | Load | Bounds |
 | --- | --- | --- |
 | Flood of approval verifications | 40,000 approvals in each second for 3 seconds, by one signed-in owner, of a pending instance of its agent, with its credential and a wrong signature | Each response is `403` after the signature check, or `503` over the share of the passkey. The 99th percentile of a `503` is at most 50 ms. The store has no new record. The owner approves the instance with the passkey after the flood |
 | An approval of another owner during a flood | The flood above for 12 seconds. Another owner approves 10 pending instances of its agents in each second for 10 seconds. Each agent holds at most `PENDING_MAX` (8) instances, so the owner has 13 agents | Each approval commits with `200`. The 99th percentile, from the planned start to the answer, is at most 50 ms |
+| Concurrent payments of one agent | 8 processes of one agent, with one key and 8 connections, each pay 1.00 EUR 10 times in each second for 10 seconds, at the same planned times: 8 payments at once, 80 in each second. Each is under the threshold, within a budget that the run cannot spend | Each answer is `200`, or `409` when its commit conflicts at the budget record. The spent sum grows by 100 cents for each `200`, so no payment charges twice and no charge is lost. The 99th percentile, from the planned start to the answer, is at most 50 ms. The run gives the rate of conflicts |
 
 The bank serves on its own thread, on a runtime with a worker for each core, as its binary does. Its clock is the
 clock of the system, ahead by 70 seconds after the start, so that the agents sign after the replay floor of the
@@ -87,8 +90,9 @@ Each bound held in each run of the table. The times are no performance claim: ea
 
 | Host | Check | Result |
 | --- | --- | --- |
-| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-02, the bank with weekly budgets, no other build, load average 9 | Flood of approval verifications | 120,000 approvals: 33,114 got `403` after the signature check (99th percentile 2.4 ms), and 86,886 got `503` (99th percentile 1.7 ms). 65 records before and after. The owner then approved the instance |
-| | An approval of another owner during a flood | 100 of 100 approvals of 13 agents committed during a flood of 480,000 approvals. The median was 1.5 ms, the 99th percentile 4.3 ms, and the longest 10.1 ms |
+| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-03, the bank with weekly budgets and a share of 4,096 replay records for each agent key, no other build, load average 6 to 8 | Flood of approval verifications | 120,000 approvals: 32,916 got `403` after the signature check (99th percentile 2.6 ms), and 87,084 got `503` (99th percentile 2.5 ms). 65 records before and after. The owner then approved the instance |
+| | An approval of another owner during a flood | 100 of 100 approvals of 13 agents committed during a flood of 480,000 approvals. The median was 2.2 ms, the 99th percentile 3.4 ms, and the longest 3.6 ms |
+| | Concurrent payments of one agent | 800 payments: 513 paid (`200`) and 287 conflicted (`409`), a conflict rate of 35.9 %. 51 payments paid in each second. The median was 3.8 ms, the 99th percentile 16.0 ms, and the longest 26.8 ms. The spent sum grew by 51,300 cents. With the same 80 payments in each second at even times, 12.5 ms apart, no payment overlapped another: 800 of 800 paid, with no conflict |
 | Linux and Windows | Each check | Not run yet |
 
 ## Observed results
