@@ -179,7 +179,7 @@ impl World {
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         host.advance(60);
 
-        let payment = Payment::new("120.00", "EUR", "DE89370400440532013000").expect("a payment");
+        let payment = Payment::new("120.00", "DE89370400440532013000").expect("a payment");
         let instance = attacker_agent
             .ask(&payment)
             .await

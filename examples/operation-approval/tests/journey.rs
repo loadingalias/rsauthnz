@@ -57,26 +57,33 @@ async fn a_payment_that_its_owner_approves_runs_once_and_a_changed_payment_refus
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     seconds.fetch_add(60, Ordering::SeqCst);
 
-    let payment = Payment::new("120.00", "EUR", "DE89370400440532013000").expect("a payment");
+    let payment = Payment::new("120.00", "DE89370400440532013000").expect("a payment");
     let asked = agent.ask(&payment).await.expect("an approval request");
     let instance = asked.instance.as_str();
     assert_eq!(asked.page, format!("{ORIGIN}/approve?instance={instance}"));
     let review = owner.review(&router, instance).await;
-    assert!(review.contains(r#""amount\":\"120.00\""#), "{review}");
+    // The card of the review shows the payment from the declared type: its title, and each label with its value.
+    for shown in [
+        r#""title":"Payment""#,
+        r#""name":"amount","label":"Amount","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":12000"#,
+        r#""name":"payee","label":"Payee","kind":"iban","value":"DE89370400440532013000""#,
+    ] {
+        assert!(review.contains(shown), "{review}");
+    }
     let approval = owner.approval(&review, &owner.passkey);
     let approve = format!("/approvals/approve?instance={instance}");
     assert_eq!(owner.browser.accepted(&router, &approve, &approval).await, "{}");
     agent.wait(instance).await.expect("the approval");
 
-    let more = Payment::new("1200.00", "EUR", "DE89370400440532013000").expect("a payment");
-    let elsewhere = Payment::new("120.00", "EUR", "GB33BUKB20201555555555").expect("a payment");
+    let more = Payment::new("1200.00", "DE89370400440532013000").expect("a payment");
+    let elsewhere = Payment::new("120.00", "GB33BUKB20201555555555").expect("a payment");
     for changed in [more, elsewhere] {
         let (status, _) = agent.pay(instance, &changed).await.expect("an answer");
         assert_eq!(status, StatusCode::FORBIDDEN, "a changed payment refuses: {changed:?}");
     }
     let (status, paid) = agent.pay(instance, &payment).await.expect("an answer");
     assert_eq!(status, StatusCode::OK, "{paid}");
-    assert_eq!(paid, format!(r#"{{"paid":{}}}"#, payment.description()));
+    assert_eq!(paid, r#"{"paid":{"amount":"120.00","payee":"DE89370400440532013000"}}"#);
     let (status, _) = agent.pay(instance, &payment).await.expect("an answer");
     assert_eq!(status, StatusCode::CONFLICT, "the approval served one payment");
 

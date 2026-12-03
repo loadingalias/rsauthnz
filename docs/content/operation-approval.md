@@ -3,57 +3,127 @@
 A permission of a grant can require approval of each operation ([the approval mark](grants.md)), or of each operation
 whose cost is over the threshold of its budget ([Set a budget](grants.md#set-a-budget)). Then the agent asks its owner
 to approve one exact operation, and the owner approves it with a passkey. Module `rsauthnz::approval` gives the
-operations: the request, its pending instance, the approval with a passkey, and the consumption of the approval in
-the commit of the operation.
+operations: the declared types of operation, the request, its pending instance, the approval with a passkey, and the
+consumption of the approval in the commit of the operation.
 [Run the operation approval example](operation-approval-example.md) shows the journey in a bank: an agent asks for the
 approval of a payment, and a changed amount or payee refuses.
 
 ## The model
 
-1. The check of the request of the agent gives its scope (`authz::check_agent`). For a permission with a budget, the
+1. Your application declares each **type of operation** once, as data: an identifier, a version, a title, and at most
+   `FIELDS_MAX` (16) fields. Each field has a name, a label, and a kind from a closed set
+   ([Declare a type of operation](#declare-a-type-of-operation)).
+2. The check of the request of the agent gives its scope (`authz::check_agent`). For a permission with a budget, the
    route charges the cost of the operation first (`scope.charge`). Then `scope.needs_approval()` is `true` for a
    permission with the mark (`Approval::Required`), and for a cost over the threshold (`Approval::Above(threshold)`).
-2. The agent gives a canonical description of the operation, which your application defines, such as the canonical
-   JSON of a deploy. The library makes a **pending instance**: a random identity of 16 bytes, a random nonce of 32
-   bytes, and the complete request. One commit writes it. The instance takes one of the `PENDING_MAX` (8) slots of
-   its agent until its consumption or its end.
-3. The **challenge** of the WebAuthn assertion of the owner is a SHA-256 digest of the instance identity, the nonce,
-   and the complete request. So two requests with identical descriptions get different challenges, and an assertion
-   for one instance cannot approve another.
-4. The owner approves with a passkey assertion with user verification over the challenge. One commit consumes the
-   pending instance and records a one-use **approval** of its digest, with the algorithm of the passkey and the time of
-   the approval. The receipt (`Approved`) binds the instance identity, the nonce, and the digest.
-5. The operation **consumes** the approval in its own commit. The check compares the digest of the operation that
-   executes with the approved digest. So the approval and the operation commit together or not at all.
+3. The agent gives a **typed operation**: a declared type and one value of each of its fields. The library checks
+   each value against its kind before any commit. Then it makes a **pending instance**: a random identity of 16
+   bytes, a random nonce of 32 bytes, and the complete request. One commit writes it. The instance takes one of the
+   `PENDING_MAX` (8) slots of its agent until its consumption or its end.
+4. The **challenge** of the WebAuthn assertion of the owner is a SHA-256 digest of the instance identity, the nonce,
+   and the complete request. So two requests for identical operations get different challenges, and an assertion for
+   one instance cannot approve another.
+5. The owner reads the **card** of the operation: the title of its type, and each field with its label and its value.
+   The owner approves with a passkey assertion with user verification over the challenge. One commit consumes the
+   pending instance and records a one-use **approval** of its digest, with the algorithm of the passkey and the time
+   of the approval. The receipt (`Approved`) binds the instance identity, the nonce, and the digest, and names the
+   type, its version, and the digest of its descriptor.
+6. The route that executes the operation builds the typed operation from its own inputs, and **consumes** the approval
+   in its own commit. The check compares the digest of that operation with the approved digest. A changed value, type,
+   version, or label refuses. The approval and the operation commit together or not at all.
 
 The complete request names the grant (the authority, the agent, its owner, and the revision of the grant), the
-audience of the credential of the agent, the action on the resource, the end of the instance, the cost for a permission
-with a budget, and the description. So an approval of one cost never approves an operation of another cost.
+audience of the credential of the agent, the action on the resource, the end of the instance, and the canonical form
+of the operation. For a permission with a budget, the cost of the operation is the value of the cost field of its type.
+So an approval of one cost never approves an operation of another cost.
 
-WebAuthn does not show the operation to the person: your approval page does. The guarantee is that the signed digest
-is the digest of the operation that executes, not that the person read it. Show the description in full, in a form
-that a person can read.
+WebAuthn does not show the operation to the person: the card on your approval page does. The guarantee is that the
+card shows each field of the operation that executes with the labels of its type, and no text of the agent outside a
+text field. It is not a proof that the person read the card.
+
+## Declare a type of operation
+
+A type is data, so a change of a label is a change of the type. Its **descriptor** is the canonical CBOR form of its
+title, its fields, and its cost field, and the digest of the descriptor is part of each operation. So a relabeled
+field gives another digest, and an approval of the old card does not serve it. Give a new version for each change, and
+declare each version that a route still executes.
+
+This example is also the example of `approval::Type`, and `cargo xtask test` runs it:
+
+```rust
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, Operation, Type};
+use rsauthnz::id::Id;
+
+let euro = Id::new("iso4217", "EUR")?;
+let fields = vec![
+    Field::new("amount", "Amount", FieldKind::Amount { unit: euro.clone(), decimals: 2 }),
+    Field::new("payee", "Payee", FieldKind::Iban),
+];
+let payment = Type::new(Id::new("bank", "payment")?, 1, "Payment", fields, Some("amount"))?;
+
+let payee = |iban: &str| FieldValue::Text(iban.into());
+let operation = Operation::new(&payment, vec![FieldValue::Number(12_000), payee("DE89370400440532013000")])?;
+assert_eq!(operation.cost(), Some((&euro, 12_000)));
+// A wrong check digit of the IBAN refuses, with the index of its field.
+let wrong = Operation::new(&payment, vec![FieldValue::Number(12_000), payee("DE89370400440532013001")]);
+assert_eq!(wrong.err(), Some(approval::Error::Value(1)));
+```
+
+With `Auth`, declare it on the builder: `Auth::builder(origin, name).operation(payment)`. Two declarations of one type
+and version refuse at the build.
+
+| Kind | Value | The card shows |
+| --- | --- | --- |
+| `Amount { unit, decimals }` | A number in the smallest step of the unit, with at most `DECIMALS_MAX` (18) decimals | `250.00 EUR` for 25,000 of `iso4217:EUR` with 2 decimals: the value of the unit is its code |
+| `Count { unit, label }` | A number | `3 messages`. The unit is the unit of a budget |
+| `Choice(labels)` | The index of one of 1 to `CHOICES_MAX` (8) different labels | The label |
+| `Iban` | 15 to 34 capital letters and digits, which the mod-97 check of ISO 13616 accepts | Groups of four characters |
+| `Https` | An `https://` URL of at most `HTTPS_BYTES_MAX` (2,048) printable ASCII bytes, with a lowercase domain name, an optional port, and no user information or fragment | The URL, with its host in strong text |
+| `Resource` | An identifier of the application in its text form, `namespace:value` | Its text form |
+| `Time` | Seconds since the Unix epoch | The local time with its zone |
+| `Text { max }` | At most `max` bytes, at most `TEXT_BYTES_MAX` (512), that pass the [text check](parser-limits.md#text-shown-to-a-person) | The text as quoted data, labeled as from the request |
+
+A field name has 1 to `FIELD_NAME_BYTES_MAX` (32) bytes: a lowercase ASCII letter, then lowercase letters, digits, and
+`_`. The title and each label have 1 to `LABEL_BYTES_MAX` (64) bytes and pass the [text
+check](parser-limits.md#text-shown-to-a-person). At most one field is the cost of the type: an `Amount` or a `Count`. A
+type with a cost field pays the budgets of its unit: the cost of an operation is the value of that field. A descriptor
+has at most `DESCRIPTOR_BYTES_MAX` (12,288) bytes, and the canonical form of an operation at most
+`OPERATION_BYTES_MAX` (8,192) bytes. `Type::new` refuses each other declaration with an `approval::Declaration`
+([Errors](#errors)).
+
+A type with one `Text` field serves an operation that has no structure. Its card says that the text comes from the
+request.
 
 ## Serve approvals through `Auth`
 
 With `Auth` and its route set ([HTTP binding](http-binding.md)), the journey needs one page and one call in the route
-of the operation. The routes need the issuer key and the authorization policy of `Auth`.
+of the operation. The routes need the issuer key and the authorization policy of `Auth`, and the declared types.
 
-1. The agent sends `POST /approvals` with `{"resource","action","description","cost"}`, signed or with its bearer
-   token. Send `cost` for a permission with a budget, in the smallest step of its unit, and no `cost` for one with
-   none. The
-   route checks the request for the action on the resource, as `routes.agent` does, and commits a pending instance
-   that ends after 5 minutes. The answer is `{"instance","expires","page"}`. The agent gives `page` to its owner, for
-   example as a link in a notification.
+1. The agent sends `POST /approvals`, signed or with its bearer token, with the type, its version, and each value under
+   the name of its field:
+
+   ```json
+   {"resource":"bank:account-1","action":"bank:payments.send","type":"bank:payment","version":1,
+    "values":{"amount":12000,"payee":"DE89370400440532013000"}}
+   ```
+
+   An amount, a count, a choice, and a time are JSON numbers. An IBAN, a URL, a resource, and a text are strings. The
+   route checks each value against its kind before any commit. Then it checks the request for the action on the
+   resource, as `routes.agent` does, and commits a pending instance that ends after 5 minutes. The answer is
+   `{"instance","expires","page"}`. The agent gives `page` to its owner, for example as a link in a notification.
 2. Serve your approval page at `routes::APPROVAL_PAGE` (`/approve`). The owner signs in, and the page calls the
    browser adapter:
 
    ```js
    import { approvalReview, approvalApprove } from "/rsauthnz.js";
    const review = await approvalReview();          // The instance of ?instance= of this page.
-   show(review.description, review.cost, review.action, review.resource, review.agent);
+   render(review.operation, review.agent);         // The title, and each field with its label and its value.
    await approvalApprove(review);                  // A passkey with user verification. Then {}.
    ```
+
+   `review.operation` is `{"type","version","title","descriptor","fields"}`. Each field is
+   `{"name","label","kind",…,"value"}`: an amount adds `unit` and `decimals`, a count `unit` and `unit_label`, a
+   choice `choices`, and a text `max`. Render each value as text, never as markup.
 
    A session of another account than the owner gets `403`. A second approval refuses. An approval takes a place of
    its passkey in the admission of `Auth`, as a sign-in does ([Admit rsauthnz work](admission.md#admit-the-commits-of-an-auth)):
@@ -64,68 +134,65 @@ of the operation. The routes need the issuer key and the authorization policy of
    and the status tells nothing else. An instance that ended answers `409` with `{"recovery":"restart"}`: the agent
    asks again.
 4. The agent sends the operation with the identity of the instance, in a form that your route defines. In the route,
-   check the request, charge its cost for a permission with a budget, consume the approval, and commit the operation
-   with its changes:
+   build the typed operation from the inputs of the route, check the request, charge the cost of the operation for a
+   permission with a budget, consume the approval, and commit the operation with its changes:
 
    ```rust
+   let declared = auth.operation_type(&Id::new("bank", "payment")?, 1)?;
+   let operation = Operation::new(declared, vec![FieldValue::Number(cents), FieldValue::Text(payee.into())])?;
    let mut scope = routes.agent(&request, &action, &resource).await?;
-   let auth = routes.auth();
-   auth.charge(&mut scope, &unit, cost).await.map_err(routes::problem)?; // A permission with a budget.
-   auth.approval_consume(&mut scope, &instance, description).await.map_err(routes::problem)?;
-   let mut proposal = scope.propose(operation, value, now)?;
+   if let Some((unit, cost)) = operation.cost() {
+       auth.charge(&mut scope, unit, cost).await.map_err(routes::problem)?; // A permission with a budget.
+   }
+   auth.approval_consume(&mut scope, &instance, &operation).await.map_err(routes::problem)?;
+   let mut proposal = scope.propose(id, Value::Bytes(operation.form()), now)?;
    // Add the changes of the operation to the proposal.
    let mut slot = auth.slot().await.map_err(routes::problem)?;
    slot.commit(proposal, Plan::default(), now).await.map_err(routes::problem)?;
    ```
 
-   `operation` is a new `OperationId` of the operation, and `value` is the CBOR value of its request, which the audit
-   keeps.
-
-   `description` and `cost` are the canonical description and the cost of the operation that the route executes,
-   not the text or the claim of the agent. A changed operation or cost refuses with
-   `Error::Approval(approval::Error::Operation)`.
+   `id` is a new `OperationId` of the operation. The audit keeps the canonical form of the operation. Build the
+   operation from what the route executes, never from the text or the claim of the agent. A changed operation refuses
+   with `Error::Approval(approval::Error::Operation)`.
 
 The sections below give the same steps on the explicit path, with the store and the driver of your application.
 
 ## Ask for an approval
 
-1. Check the request of the agent for the action on the resource: `let mut scope = authz::check_agent(...)`. For a
-   permission with a budget, charge the cost of the operation: `scope.charge(store, &unit, cost, now).await?`. When
-   `scope.needs_approval()` is `true`, the operation needs an approval.
-2. Write the canonical description of the operation: the same bytes for the same operation, at most
-   `DESCRIPTION_BYTES_MAX` (4,096) bytes. For example, JSON with its members in a fixed order and no spaces:
-
-   ```json
-   {"deploy":"repo-x","ref":"v2.1.0","to":"production"}
-   ```
-
+1. Check the request of the agent for the action on the resource: `let scope = authz::check_agent(...)`. When
+   `scope.needs_approval()` is `true`, or for a permission with a threshold, the operation can need an approval.
+2. Build the typed operation of a declared type: `Operation::new(&declared, values)`. It refuses a value outside the
+   kind of its field with `Error::Value(index)`, before any read or commit.
 3. Propose the instance, and commit it:
 
    ```rust
    use rsauthnz::approval::Approvals;
 
    let approvals = Approvals::new(grants.clone());
-   let cost = scope.cost(); // `None` for a permission with no budget.
-   let request = approvals.request(&mut store, &scope, description, cost, Duration::from_secs(120), now, &mut random);
+   let request = approvals.request(&mut store, &scope, &operation, Duration::from_secs(120), now, &mut random);
    let (proposal, plan, instance) = request.await?;
    // Commit the proposal with the plan. The instance serves only after the accepted commit.
    ```
 
-   The lifetime is at most `LIFETIME_MAX` (5 minutes). The instance ends at the earlier of `now` plus the lifetime and
-   the end of the scope. The request reads the slots of the agent, and the instance takes a free one at random. An
-   agent that holds `PENDING_MAX` (8) instances gets `Error::Pending`: it asks again after its owner approves and it
-   consumes an approval, or after an instance ends. The proposal reads the identity of the agent, its grant, and the
-   policy version of the scope, so a revocation or a change of the grant before the commit refuses it. It reads the
-   absence of the slot, so of two concurrent requests for one free slot, one commits and the other conflicts. Its
-   audit names the agent as the actor, its owner, and the action `rsauthnz:approval.request`.
+   For a permission with a budget, the type needs a cost field in the unit of the budget, or the request refuses with
+   `Error::Cost`. The cost is the value of that field. The lifetime is at most `LIFETIME_MAX` (5 minutes). The instance
+   ends at the earlier of `now` plus the lifetime and the end of the scope. The request reads the slots of the agent,
+   and the instance takes a free one at random. An agent that holds `PENDING_MAX` (8) instances gets `Error::Pending`:
+   it asks again after its owner approves and it consumes an approval, or after an instance ends. The proposal reads
+   the identity of the agent, its grant, and the policy version of the scope, so a revocation or a change of the grant
+   before the commit refuses it. It reads the absence of the slot, so of two concurrent requests for one free slot, one
+   commits and the other conflicts. Its audit names the agent as the actor, its owner, and the action
+   `rsauthnz:approval.request`.
 4. Send the owner to your approval page with the text of the instance identity, `instance.id.text()`.
 
 ## Approve with a passkey
 
 1. Read the instance on the approval page: `approvals.instance(store, &InstanceId::parse(text)?, now).await?`.
-2. Show `instance.request.description` in full, with the agent and the action on the resource. Use
-   `instance.challenge()?` as the challenge of the WebAuthn assertion of the owner, with `userVerification` set to
-   `required`:
+2. Show the card of `instance.request.operation`, with the agent and the action on the resource:
+   `operation.operation_type()` gives the title and the fields, and `operation.values()` the values in field order.
+   The record of the instance keeps the descriptor, so the card is the card that the request bound, also after a
+   change of the declared types. Use `instance.challenge()?` as the challenge of the WebAuthn assertion of the owner,
+   with `userVerification` set to `required`:
 
    ```js
    const assertion = await navigator.credentials.get({
@@ -163,14 +230,14 @@ its consumption, or ask the owner to approve again with another passkey.
 A scope that needs an approval proposes no operation alone: `scope.propose` refuses with
 `transition::Error::Approval`. Consume the approval first, then propose:
 
-1. Check the request of the agent again for the operation: `let mut scope = authz::check_agent(...)`. For a
-   permission with a budget, charge the cost of the operation that executes: `scope.charge(store, &unit, cost,
-   now).await?`.
-2. Write the canonical description of the operation that executes, with the same bytes as the request.
+1. Check the request of the agent again for the operation: `let mut scope = authz::check_agent(...)`.
+2. Build the typed operation that executes from the inputs of the route: `Operation::new(&declared, values)`. For a
+   permission with a budget, charge its cost: `let (unit, cost) = operation.cost()` and `scope.charge(store, unit,
+   cost, now).await?`.
 3. Consume the approval into the scope, then propose the operation and add its changes:
 
    ```rust
-   approvals.consume(store, &mut scope, &id, description, now).await?;
+   approvals.consume(store, &mut scope, &id, &operation, now).await?;
    let mut proposal = scope.propose(operation, request, now)?;
    // Add the changes of the operation, then commit the proposal with `Plan::default()`.
    ```
@@ -179,9 +246,10 @@ A scope that needs an approval proposes no operation alone: `scope.propose` refu
    `pending.scope_mut()` before `pending.propose`.
 
 `consume` reads the approval and the retired set in one store call. The approval must be of the agent, the owner, the
-revision of the grant, the audience, and the action on the resource of the scope. The SHA-256 digest of its request
-with the executed description and the charged cost must be the approved digest. The proposal then reads the approval at its version, ends
-it, and ends at the end of the approval. So:
+revision of the grant, the audience, and the action on the resource of the scope. For a permission with a budget, the
+charge of the scope must be the cost of the operation. The SHA-256 digest of its request with the executed operation
+must be the approved digest, so a changed value, type, version, or label refuses. The proposal then reads the approval
+at its version, ends it, and ends at the end of the approval. So:
 
 - The approval and the operation commit together or not at all. A crash before the commit leaves the approval and no
   operation, and the next attempt consumes it.
@@ -199,45 +267,59 @@ a retired algorithm refuses with `Error::Retired`, unless the retirement names a
 
 ## Calculate a challenge again
 
-An auditor with the description and the fields of the instance calculates the challenge again:
+An auditor with the receipt of an approval and the descriptor of its type calculates the challenge again, and renders
+the same card:
 
 ```rust
 use rsauthnz::approval::{self, Request};
 
-let request = Request { authority, agent, owner, revision, audience, action, resource, expires, cost, description };
+let request = Request::parse(&form, &descriptor)?;
 let challenge = approval::challenge(&id, &nonce, &request.form()?)?;
 ```
 
-`request.form()` is the canonical CBOR array `["rsauthnz.approval.request.2", authority, agent, owner, revision,
-audience, action, resource, expires, cost, description]`, with `expires` in whole seconds since the Unix epoch and a
-null `cost` for a permission with no budget. The
-challenge is the SHA-256 digest of the canonical CBOR array `["rsauthnz.approval.challenge.1", id, nonce, request]`.
-`Request::parse(form)` reads the form again. Each of these functions refuses with a typed error, never a panic: a
-description that is empty or too long gives `Error::Description`, and a form that is too long gives `Error::Form`. So
-you can calculate the challenge of bytes that nobody checked.
+The canonical forms, each in deterministic CBOR:
+
+- The descriptor of a type: `["rsauthnz.descriptor.1", title, [[name, label, kind], ...], index of the cost field or
+  null]`. A kind is `["amount", unit, decimals]`, `["count", unit, label]`, `["choice", [labels]]`, `["iban"]`,
+  `["https"]`, `["resource"]`, `["time"]`, or `["text", max]`.
+- An operation: `["rsauthnz.operation.1", type, version, SHA-256 of the descriptor, [values in field order]]`, with a
+  number as an unsigned integer and a text as a text string.
+- A request: `["rsauthnz.approval.request.3", authority, agent, owner, revision, audience, action, resource, expires,
+  operation]`, with `expires` in whole seconds since the Unix epoch and the operation as a byte string.
+- The challenge: the SHA-256 digest of `["rsauthnz.approval.challenge.1", id, nonce, request]`.
+
+Each of these functions refuses with a typed error, never a panic: a form that is too long, or bytes that are not a
+request with a valid operation of a type with that descriptor, give `Error::Form`. So you can calculate the challenge
+of bytes that nobody checked.
 
 ## Operations
 
 | Operation | Result |
 | --- | --- |
-| `auth.approval_request(&scope, description, cost).await` | The pending `Instance` after its commit, on the short path |
+| `Type::new(id, version, title, fields, cost)` | A declared type of operation, or an `approval::Declaration` |
+| `Auth::builder(origin, name).operation(declared)` | Declares a type for the routes and for `auth.operation_type` |
+| `auth.operation_type(&id, version)` | The declared type, or `Error::Type` |
+| `Operation::new(&declared, values)` | A typed operation, or `Error::Value(index)` or `Error::Form` |
+| `operation.form()`, `operation.cost()`, `operation.values()` | The canonical form, the unit and the value of the cost field, and the values |
+| `declared.descriptor()`, `declared.digest()` | The canonical descriptor and its SHA-256 digest |
+| `auth.approval_request(&scope, &operation).await` | The pending `Instance` after its commit, on the short path |
 | `auth.approval_review(&access, &id).await` | The pending `Instance` for its owner, the account of the session |
 | `auth.approval_approve(&access, &id, &assertion).await` | The `Approved` receipt after the commit of the approval by the owner |
 | `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved` |
-| `auth.approval_consume(&mut scope, &id, description).await` | The consumption of [`approvals.consume`](#run-the-approved-operation) with the store of `Auth` |
+| `auth.approval_consume(&mut scope, &id, &operation).await` | The consumption of [`approvals.consume`](#run-the-approved-operation) with the store of `Auth` |
 | `Approvals::new(grants)` | The approvals of the grants of one authority |
-| `approvals.request(&mut store, &scope, description, cost, lifetime, now, random).await` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it and its slot |
+| `approvals.request(&mut store, &scope, &operation, lifetime, now, random).await` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it and its slot |
 | `approvals.instance(store, &id, now)` | The pending `Instance` of the identity, for the approval page. One keyed read |
 | `instance.challenge()`, `approval::challenge(&id, &nonce, &form)` | The 32 bytes of the WebAuthn challenge, or `Error::Form` |
 | `approvals.approve(store, &rp, &id, &assertion, &policy, now, &mut driver)` | `(Proposal, Plan, Approved)`: the approval and the proposal that consumes the instance |
 | `approvals.approved(store, &id, now)` | The `Approved` receipt of the instance, after the check of the retired set. One read of two keys |
-| `approvals.consume(store, &mut scope, &id, description, now)` | Puts the consumption of the approval into the scope after its checks. One read of two keys and one digest |
+| `approvals.consume(store, &mut scope, &id, &operation, now)` | Puts the consumption of the approval into the scope after its checks. One read of two keys and one digest |
 | `scope.needs_approval()` | Whether the operation needs an approval: the mark, or a charged cost over the threshold |
 | `scope.propose(operation, request, now)` | The proposal of the operation, with the end of the consumed approval |
 | `pending.scope_mut()` | The scope of a signed request that commits, for its consumption |
 | `instance.id`, `instance.nonce`, `instance.request` | The identity, the nonce, and the complete `Request` |
 | `InstanceId::parse(text)`, `id.text()` | The identity and its base64url text of 22 characters |
-| `request.form()`, `Request::parse(form)` | The canonical form of a request, or `Error::Description` or `Error::Form`; and its fields |
+| `request.form()`, `Request::parse(form, descriptor)` | The canonical form of a request, or `Error::Form`; and its fields |
 
 The checks of the bounds come first, before any digest or commit.
 
@@ -248,17 +330,18 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | Error | Cause | Recovery |
 | --- | --- | --- |
 | `Error::NotRequired` | The operation needs no approval: the permission has no mark, or the cost is not over its threshold | Run the operation with its scope |
-| `Error::Cost` | The request states a cost for a permission with no budget, or no cost for a permission with a budget, or the scope holds no charge at the consumption | Charge the cost first ([Set a budget](grants.md#set-a-budget)) |
-| `Error::Description` | The description is empty or longer than `DESCRIPTION_BYTES_MAX` (4,096) bytes | Refuse |
+| `Error::Cost` | For a permission with a budget: the type has no cost field, or one of another unit, or the charge of the scope is not the cost of the operation | Declare a cost field in the unit of the budget, and charge `operation.cost()` first ([Set a budget](grants.md#set-a-budget)) |
+| `Error::Type` | No declared type has the identifier and the version, or two declarations of an `Auth` have them | Declare the type, or send a declared version |
+| `Error::Value(index)` | The value at the index is missing, extra, or outside the kind of its field: such as an IBAN with a wrong check digit, an `http` URL, or a text with a bidirectional control or not in NFC | Refuse |
 | `Error::Lifetime` | The lifetime is zero or longer than `LIFETIME_MAX` (5 minutes) | Refuse |
-| `Error::Form` | The bytes are not the canonical form of a request, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
+| `Error::Form` | The bytes are not the canonical form of a request, an operation is longer than `OPERATION_BYTES_MAX`, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
 | `Error::Instance` | No pending instance has the identity: no commit wrote it, its approval consumed it, or a restore ended it. Also a text that is not of its form | The agent asks again |
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
 | `Error::Pending` | The agent holds `PENDING_MAX` (8) instances. Each ends at its consumption or its end | The agent asks again after one ends |
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
-| `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical description, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
+| `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical operation, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
 | `Error::Owner` | The passkey, or on the short path the session, is of another account than the owner of the instance | Refuse |
-| `Error::Operation` | The operation is not the approved one: another agent, owner, audience, action, resource, cost, or description | Refuse |
+| `Error::Operation` | The operation is not the approved one: another agent, owner, audience, action, resource, type, version, label, or value | Refuse |
 | `transition::Error::Approval` | `scope.propose` of an operation that needs an approval, with no consumption | Consume the approval first |
 | `Error::Grant` | The grant of the request is not current: `grant::Error::NoGrant` after a revocation, `Revision` after a change, `Expired` after its deadline, `Permission` without the approval mark, `Policy` for another policy version, or `Authority` when the owner does not hold the permission now | Follow its recovery |
 | `Error::Retired` | The authority retired the algorithm of the passkey of the approval after its time of compromise | The agent asks again, and the owner approves with another passkey |
@@ -266,15 +349,26 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Time` | The time reading has no bound | Use a reading with a bound |
 | `Error::Transition` | The proposal refuses | Follow its recovery |
 
+`Type::new` refuses with an `approval::Declaration`:
+
+| Declaration | Cause |
+| --- | --- |
+| `Fields` | No field, or more than `FIELDS_MAX` (16) |
+| `Name` | A field name that is not of its form, or that another field has |
+| `Label` | A title or a label that is empty, longer than `LABEL_BYTES_MAX` (64) bytes, or fails the text check |
+| `Kind` | An amount with more than 18 decimals, a choice with no label, more than 8, or two equal ones, or a text with a maximum of zero or over 512 |
+| `Cost` | The cost names no field, or a field that is not an amount or a count |
+| `Size` | A descriptor longer than `DESCRIPTOR_BYTES_MAX` (12,288) bytes |
+
 ## Limits
 
-- WebAuthn does not show the operation to the person. Your approval page does. The approval proves that the signed
-  digest is the digest of the request with its description, not that the person read the description. Show it in
-  full and in a form that a person can read, before the call of `navigator.credentials.get()`.
+- WebAuthn does not show the operation to the person. The card on your approval page does. The approval proves that
+  the signed digest covers each value and each label of the operation that executes, not that the person read the
+  card. Render each field before the call of `navigator.credentials.get()`, and each value as text.
 - A pending instance and an approval are not authority anchors. Their consumption writes no journal entry, and a
   restore ends each pending instance and each approval: the agent asks again.
-- The store keeps one record for each instance, and its approval at the same key, until the end of the instance, at
-  most 5 minutes. It keeps one slot record for each instance until its consumption or its end. Expiry removes both.
+- The store keeps one record for each instance, with the descriptor of its type, and its approval at the same key, until
+  the end of the instance, at most 5 minutes. It keeps one slot record for each instance until its consumption or its end. Expiry removes both.
 - One agent holds at most `PENDING_MAX` (8) pending or approved instances. The limit bounds the records that one agent
   can make its owner review. Another agent of the same owner has its own slots.
 - The nonce is not a secret: it makes each challenge fresh, as WebAuthn requires.
@@ -282,21 +376,25 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 ## Support
 
 The request and the approval run in the tests on this Mac (macOS aarch64), on the memory binding, with the grant tests
-and the test authenticator of the passkey tests. The request cases are two requests with identical descriptions, the
-calculation of the challenge from the fields and the description, a description over its bound and an empty one,
-lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The limit cases are
-a request over `PENDING_MAX` and a request of another agent, the slot after a consumption and after the expiry pass,
-two concurrent requests for the last free slot, and a request after a restore. The approval cases
-are an assertion for another instance with an identical description, a second approval, an assertion with no user
-verification, a passkey of another account, an instance past its end, a revoked grant, a new policy version, an approval
-over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a time of
-compromise. The consumption cases are a proposal with no consumption, a changed description, a replay, another agent, an
-approval past its end, a restore, a crash before the commit, a revocation, and a change of the mark before the commit.
-The threshold cases are a cost at the threshold with no approval, a cost over it with no consumption, and an approval of
-one cost for an operation of another cost. A test of the route set runs the same journey through `POST /approvals`
-with a cost.
+and the test authenticator of the passkey tests. The type cases are the documented descriptor and canonical forms
+from the receipt, the largest descriptor and operation within the default limits, a value outside each kind (an IBAN
+with a wrong check digit, an `http` URL, a URL with user information, a text with a bidirectional control or not in
+NFC, a choice past its labels, and a missing value), a type of 17 fields, a label that fails the text check, and a
+cost field that is not an amount. The request cases are two requests for identical operations, an operation over its
+bound, lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The limit
+cases are a request over `PENDING_MAX` and a request of another agent, the slot after a consumption and after the
+expiry pass, two concurrent requests for the last free slot, and a request after a restore. The approval cases are an
+assertion for another instance with an identical operation, a second approval, an assertion with no user
+verification, a passkey of another account, an instance past its end, a revoked grant, a new policy version, an
+approval over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a
+time of compromise. The consumption cases are a proposal with no consumption, a changed value, type, version, and
+label, a replay, another agent, an approval past its end, a restore, a crash before the commit, a revocation, and a
+change of the mark before the commit. The threshold cases are a cost at the threshold with no approval, a type with no
+cost field, a cost over the threshold with no consumption, an approval of one cost for an operation of another cost,
+and a charge that is not the cost of the operation. A test of the route set runs the same journey through
+`POST /approvals` with a declared type, a value outside its kind, and a version that the site does not declare.
 
-On 2026-12-01, a person ran the [operation approval example](operation-approval-example.md) on this Mac (macOS 27.2.1)
-with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127. The Chrome bundle
+On 2026-12-01, before typed operations, a person ran the [operation approval
+example](operation-approval-example.md) on this Mac (macOS 27.2.1) with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127. The Chrome bundle
 updated from build 89 to build 107 during that run. In each browser, the approval committed and the payment served once.
 Safari did not run: it omits the `__Host-session` cookie on HTTP.

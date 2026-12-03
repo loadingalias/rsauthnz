@@ -3,16 +3,56 @@
 
 use core::pin::Pin;
 
-use rsauthnz::approval::{self, InstanceId};
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
 use rsauthnz::cbor::Value;
-use rsauthnz::id::Unit;
+use rsauthnz::id::{OperationType, Unit};
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::OperationId;
 
 use super::*;
 
-/// The canonical description of the operation that the agent asks for.
-const PUBLISH: &str = "publish doc-1 version 7 to production";
+/// The type of a publication that the site declares: the document, its release, and its price in EUR, which is its
+/// cost field.
+fn publish_type() -> Type {
+    let fields = vec![
+        Field::new("doc", "Document", FieldKind::Resource),
+        Field::new("release", "Release", FieldKind::Text { max: 32 }),
+        Field::new(
+            "price",
+            "Price",
+            FieldKind::Amount {
+                unit: id::<Unit>("iso4217:EUR"),
+                decimals: 2,
+            },
+        ),
+    ];
+    Type::new(id::<OperationType>("test:publish"), 1, "Publish", fields, Some("price")).expect("a type")
+}
+
+/// The site `name` that declares [`publish_type`].
+fn publishing(name: &str) -> Site {
+    Site::with(name, |build| build.operation(publish_type()))
+}
+
+/// The body of the approval request of the publication of the release `release` of `doc-1` for `price` cents.
+fn publish(release: &str, price: u64) -> String {
+    format!(
+        r#"{{"resource":"test:doc-1","action":"test:doc.read","type":"test:publish","version":1,"values":{{"doc":"test:doc-1","release":"{release}","price":{price}}}}}"#
+    )
+}
+
+/// The publication of [`publish`], as the route of the application builds it from its own inputs.
+fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> Operation {
+    let declared = auth
+        .operation_type(&id::<OperationType>("test:publish"), 1)
+        .expect("the declared type");
+    let values = vec![
+        FieldValue::Text("test:doc-1".into()),
+        FieldValue::Text(release.into()),
+        FieldValue::Number(price),
+    ];
+    Operation::new(declared, values).expect("an operation")
+}
 
 /// The permission of an approval of the read of `doc-1`.
 const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
@@ -25,13 +65,14 @@ fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
     }
 }
 
-/// Contract: through the routes, an agent asks for the approval of one operation, its owner reviews it and approves it
-/// with a passkey, the agent reads the status `approved`, and the operation of the application consumes the approval in
-/// its own commit. A session of another account cannot review or approve the instance, a second approval refuses, a
-/// changed description refuses, and the status of an unknown or consumed instance refuses with `restart`.
+/// Contract: through the routes, an agent asks for the approval of one typed operation, its owner reviews its card and
+/// approves it with a passkey, the agent reads the status `approved`, and the operation of the application consumes the
+/// approval in its own commit. A value outside its kind and a type that the site does not declare refuse before any
+/// commit. A session of another account cannot review or approve the instance, a second approval refuses, a changed
+/// operation refuses, and the status of an unknown or consumed instance refuses with `restart`.
 #[test]
 fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consumes_the_approval() {
-    let site = Site::new("approvals");
+    let site = publishing("approvals");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
     let key = AgentKey::new(9);
@@ -39,13 +80,25 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
 
-    let body = format!(r#"{{"resource":"test:doc-1","action":"test:doc.read","description":"{PUBLISH}"}}"#);
-    let request = Request::post("https://app.example/approvals")
-        .header("content-type", "application/json")
-        .body(body.into_bytes())
-        .expect("a request");
-    let response = ready(site.routes.serve(site.signed(&key, &credential, request, 1)));
-    let asked = String::from_utf8(response.into_body()).expect("text");
+    let ask = |body: String, nonce: u8| {
+        let request = Request::post("https://app.example/approvals")
+            .header("content-type", "application/json")
+            .body(body.into_bytes())
+            .expect("a request");
+        let response = ready(site.routes.serve(site.signed(&key, &credential, request, nonce)));
+        (
+            response.status(),
+            String::from_utf8(response.into_body()).expect("text"),
+        )
+    };
+    let unknown = publish("7", 0).replace(r#""version":1"#, r#""version":2"#);
+    for (body, nonce) in [(publish("7\\u202Elave", 0), 1), (unknown, 2)] {
+        assert_eq!(
+            ask(body, nonce),
+            (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#.to_owned())
+        );
+    }
+    let (_, asked) = ask(publish("7", 0), 3);
     let instance = member(&asked, "instance").to_owned();
     assert_eq!(
         member(&asked, "page"),
@@ -69,13 +122,20 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         member(&reviewed, "agent"),
         member(&reviewed, "action"),
         member(&reviewed, "resource"),
-        member(&reviewed, "description"),
+        member(&reviewed, "title"),
         member(&reviewed, "userVerification"),
     ];
     assert_eq!(
         shown,
-        [agent.as_str(), "test:doc.read", "test:doc-1", PUBLISH, "required"]
+        [agent.as_str(), "test:doc.read", "test:doc-1", "Publish", "required"]
     );
+    for field in [
+        r#"{"name":"doc","label":"Document","kind":"resource","value":"test:doc-1"}"#,
+        r#"{"name":"release","label":"Release","max":32,"kind":"text","value":"7"}"#,
+        r#"{"name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":0}"#,
+    ] {
+        assert!(reviewed.contains(field), "{reviewed}");
+    }
     let challenge = member(&reviewed, "challenge");
     let mut challenge_bytes = [0; 32];
     Url.decode(challenge.as_bytes(), &mut challenge_bytes)
@@ -103,13 +163,13 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     let mut scope = ready(site.routes.agent(&request, &action, &resource)).expect("a scope");
     let auth = site.routes.auth();
     let id = InstanceId::parse(&instance).expect("an identity");
-    let changed = ready(auth.approval_consume(&mut scope, &id, b"publish doc-1 version 8 to production"));
+    let changed = ready(auth.approval_consume(&mut scope, &id, &published(auth, "8", 0)));
     assert_eq!(
         changed,
         Err(auth::Error::Approval(approval::Error::Operation)),
         "a changed operation refuses"
     );
-    ready(auth.approval_consume(&mut scope, &id, PUBLISH.as_bytes())).expect("a consumption");
+    ready(auth.approval_consume(&mut scope, &id, &published(auth, "7", 0))).expect("a consumption");
     let now = site.now();
     let operation = OperationId::new(b"publish-1").expect("an operation identity");
     let proposal = scope
@@ -138,7 +198,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
 /// waiting approval completes when the driver is free.
 #[test]
 fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits() {
-    let site = Site::new("approval-share");
+    let site = publishing("approval-share");
     let owners = [(1, "alice"), (2, "bob")].map(|(seed, name)| {
         let passkey = Passkey::new(Algorithm::Ed25519, -8, seed);
         let (mut browser, handle) = site.signed_in(name, &passkey);
@@ -150,10 +210,9 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
     site.advance(60);
     // The browser, the path, and the body of the approval of the instance of the agent of each owner.
     let [alice, bob] = owners.map(|(passkey, mut browser, handle, key, credential)| {
-        let body = format!(r#"{{"resource":"test:doc-1","action":"test:doc.read","description":"{PUBLISH}"}}"#);
         let request = Request::post("https://app.example/approvals")
             .header("content-type", "application/json")
-            .body(body.into_bytes())
+            .body(publish("7", 0).into_bytes())
             .expect("a request");
         let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 1)));
         let asked = String::from_utf8(asked.into_body()).expect("text");
@@ -192,11 +251,12 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
 }
 
 /// Contract: through the routes, the owner grants a budget with a threshold, and the route charges the cost of each
-/// operation. An operation at the threshold commits with no approval. An operation over it asks with its cost, the
-/// review shows the cost, and the approval of that cost serves the operation. The agents page gives the spent sum.
+/// operation. An operation at the threshold commits with no approval. An operation over it asks with a typed operation
+/// whose cost field holds its cost, the review shows that field, and the approval serves the operation whose charge is
+/// that cost. The agents page gives the spent sum.
 #[test]
 fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with_its_cost() {
-    let site = Site::new("budget");
+    let site = publishing("budget");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
     let key = AgentKey::new(9);
@@ -233,17 +293,20 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
 
     let mut large = scope(2, 60);
     assert!(large.needs_approval());
-    let body = format!(r#"{{"resource":"test:doc-1","action":"test:doc.read","description":"{PUBLISH}","cost":60}}"#);
     let request = Request::post("https://app.example/approvals")
         .header("content-type", "application/json")
-        .body(body.into_bytes())
+        .body(publish("7", 60).into_bytes())
         .expect("a request");
     let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 3)));
     let asked = String::from_utf8(asked.into_body()).expect("text");
     let instance = member(&asked, "instance").to_owned();
     let review = format!(r#"{{"instance":"{instance}"}}"#);
     let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
-    assert!(reviewed.contains(r#""cost":60"#), "{reviewed}");
+    assert!(
+        reviewed
+            .contains(r#""name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":60"#),
+        "{reviewed}"
+    );
     let mut challenge = [0; 32];
     Url.decode(member(&reviewed, "challenge").as_bytes(), &mut challenge)
         .expect("base64url");
@@ -257,7 +320,7 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
         "{}"
     );
     let id = InstanceId::parse(&instance).expect("an identity");
-    ready(auth.approval_consume(&mut large, &id, PUBLISH.as_bytes())).expect("a consumption");
+    ready(auth.approval_consume(&mut large, &id, &published(auth, "7", 60))).expect("a consumption");
     commit(&large, "publish-2");
 
     let (status, list) = site.send(&mut alice, "GET", "/agents", b"");

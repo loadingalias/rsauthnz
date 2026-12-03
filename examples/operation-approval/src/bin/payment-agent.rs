@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run --locked -p operation-approval --bin payment-agent -- pair CODE
-//! cargo run --locked -p operation-approval --bin payment-agent -- pay AMOUNT CURRENCY PAYEE
+//! cargo run --locked -p operation-approval --bin payment-agent -- pay AMOUNT PAYEE
 //! ```
 //!
 //! The agent keeps its key and its identity in `.rsauthnz-payment-agent` in the home directory.
@@ -19,7 +19,7 @@ use rsasync::clock::PhysicalClock;
 #[cfg(not(target_os = "linux"))]
 const STATED_BOUND: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "Use: payment-agent pair CODE, or payment-agent pay AMOUNT CURRENCY PAYEE.";
+const USAGE: &str = "Use: payment-agent pair CODE, or payment-agent pay AMOUNT PAYEE, with AMOUNT in euros.";
 
 /// A command of the agent.
 enum Command {
@@ -45,9 +45,9 @@ async fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["pair", code] => Command::Pair((*code).to_owned()),
-        ["pay", amount, currency, payee] => Command::Pay(
-            Payment::new(amount, currency, payee).ok_or("a payment is like 120.00 EUR DE89370400440532013000")?,
-        ),
+        ["pay", amount, payee] => {
+            Command::Pay(Payment::new(amount, payee).ok_or("a payment is like 120.00 DE89370400440532013000")?)
+        }
         _ => return Err(USAGE.into()),
     };
     let random = rsauthnz::random::system();
@@ -60,7 +60,12 @@ async fn main() -> Result<(), Error> {
         Command::Pay(payment) => {
             let mut agent = Agent::open(&directory, client, random, clock)?;
             let asked = agent.ask(&payment).await?;
-            println!("Approve the payment {} on {}", payment.description(), asked.page);
+            println!(
+                "Approve the payment of {} EUR to {} on {}",
+                payment.amount(),
+                payment.payee,
+                asked.page
+            );
             agent.wait(&asked.instance).await?;
             let (status, answer) = agent.pay(&asked.instance, &payment).await?;
             println!("The bank answered {status}: {answer}");

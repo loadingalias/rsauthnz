@@ -62,7 +62,7 @@ only with an approval of that exact operation (`ThresholdHolds`).
 | `ApprovalSnapshotNumber.tla` | TLC | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot. It must fail with two restores and pass with one |
 
 The grant models assume that cryptographic verification is correct: two different challenges or
-descriptions never give the same digest, and a nonce never repeats. Each grant model takes the
+operations never give the same digest, and a nonce never repeats. Each grant model takes the
 other model's concern as an environment that can do each thing that the concern can do. In
 `Approval.tla`, a restore installs any earlier state of each part of the store, so it covers each
 real snapshot, and more. The declared profile has one restore. A written argument shows that one

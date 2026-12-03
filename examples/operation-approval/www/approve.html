@@ -3,24 +3,29 @@
 <title>Approve a payment</title>
 <h1>Approve a payment</h1>
 <p id="status">Sign in on the <a href="/">page of the bank</a> first.</p>
-<dl id="payment" hidden>
-  <dt>Amount</dt><dd id="amount"></dd>
-  <dt>Payee</dt><dd id="payee"></dd>
-  <dt>Agent</dt><dd id="agent"></dd>
-  <dt>Exact operation</dt><dd><code id="description"></code></dd>
-</dl>
+<section id="payment" hidden>
+  <h2 id="title"></h2>
+  <dl id="fields"></dl>
+  <p>Agent: <span id="agent"></span></p>
+</section>
 <button id="approve" hidden>Approve with a passkey</button>
 <script type="module">
   import { approvalReview, approvalApprove } from "/rsauthnz.js";
   const status = document.getElementById("status");
   try {
     const review = await approvalReview();
-    // The passkey signs the digest of this exact description: show it in full.
-    const payment = JSON.parse(review.description);
-    document.getElementById("amount").textContent = `${payment.amount} ${payment.currency}`;
-    document.getElementById("payee").textContent = payment.payee;
+    // The passkey signs the digest of this exact operation: show each field with the label of its type, as text.
+    const { title, fields } = review.operation;
+    document.getElementById("title").textContent = title;
+    const list = document.getElementById("fields");
+    for (const field of fields) {
+      const value = field.kind === "amount"
+        ? `${(field.value / 10 ** field.decimals).toFixed(field.decimals)} ${field.unit.split(":")[1]}`
+        : field.kind === "iban" ? field.value.match(/.{1,4}/g).join(" ") : String(field.value);
+      list.append(Object.assign(document.createElement("dt"), { textContent: field.label }));
+      list.append(Object.assign(document.createElement("dd"), { textContent: value }));
+    }
     document.getElementById("agent").textContent = review.agent;
-    document.getElementById("description").textContent = review.description;
     document.getElementById("payment").hidden = false;
     const approve = document.getElementById("approve");
     approve.hidden = false;

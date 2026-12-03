@@ -51,9 +51,9 @@
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
-//! | `POST /approvals` | JSON of an agent: `{"resource","action","description","cost"}`, with `cost` for a permission with a budget | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. The request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
+//! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type under the name of its field | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
 //! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}` or `{"status":"approved"}`. The identity of the instance is a capability for its status |
-//! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","description","cost","expires","options"}`, with the request options of the passkey assertion over its challenge |
+//! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","operation","expires","options"}`, with the card data of the operation and the request options of the passkey assertion over its challenge |
 //! | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval by the owner, with user verification |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!

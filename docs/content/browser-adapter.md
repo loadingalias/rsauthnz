@@ -64,7 +64,7 @@ With the route set, each journey is one call:
 | `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |
 | `approveClient(permissions, deadline, query)` | `/oauth/approve` | The approval with the permissions that the person chose, then the browser goes to the client. Needs a fresh user verification |
 | `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |
-| `approvalReview(instance)` | `/approvals/review` | On the approval page: the pending instance for its owner, `{ instance, agent, audience, action, resource, description, expires, options }`. `instance` defaults to `?instance=` of the page. Show `description` in full |
+| `approvalReview(instance)` | `/approvals/review` | On the approval page: the pending instance for its owner, `{ instance, agent, audience, action, resource, operation, expires, options }`. `instance` defaults to `?instance=` of the page. Render the card of `operation`: its title, and each field with its label and its value, as text ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)) |
 | `approvalApprove(review)` | `/approvals/approve` | The approval of the instance of `review` with a passkey and user verification, then `{}` |
 
 `addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).

@@ -190,8 +190,8 @@ export const denyClient = async (query = location.search) =>
 const seconds = (date) => Math.floor(date.getTime() / 1000);
 
 /** The pending operation approval `instance` (from `?instance=` of this page) for its owner: `{ instance, agent,
- * audience, action, resource, description, cost, expires, options }`. Show `description` and `cost` in full before
- * the approval. */
+ * audience, action, resource, operation, expires, options }`. Render each field of `operation` with its label, as
+ * text, before the approval. */
 export const approvalReview = (instance = new URLSearchParams(location.search).get("instance")) =>
   post("/approvals/review", { instance }, undefined, "restart");
 

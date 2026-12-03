@@ -2,11 +2,13 @@
 //! operation and its status, and the review and the passkey approval of the owner of the agent.
 
 use http::{Request, Response};
-use rsauthnz::approval::{DESCRIPTION_BYTES_MAX, InstanceId, Status};
-use rsauthnz::id::{Action, Resource};
+use rsauthnz::approval::{
+    self, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, Status, Type,
+};
+use rsauthnz::id::{Action, OperationType, Resource};
 use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
-use rscodec::json::{self, Profile::Rfc8259, Slot};
+use rscodec::json::{self, Kind, Profile::Rfc8259, Slot};
 
 use super::agents::id;
 use super::{BODY_BYTES_MAX, MEMBERS_MAX, Routes, done, fields, problem, refuse, reply};
@@ -16,32 +18,39 @@ use crate::{Problem, machine_json};
 /// of the instance in the query, `?instance=…`.
 pub const APPROVAL_PAGE: &str = "/approve";
 
-/// The limits of the JSON body of an approval request: one object of members within [`BODY_BYTES_MAX`], with a
-/// description of at most [`DESCRIPTION_BYTES_MAX`] bytes and a cost of at most 20 digits.
+/// The limits of the JSON body of an approval request: one object of members within [`BODY_BYTES_MAX`], whose member
+/// `values` is an object of at most [`FIELDS_MAX`] values, each a number of at most 20 digits or a string of at most
+/// [`HTTPS_BYTES_MAX`] bytes.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "FIELDS_MAX (16) and HTTPS_BYTES_MAX (2,048) fit in a u32"
+)]
 const REQUEST: json::Limits = json::Limits {
     input_bytes_max: 16 * 1024,
-    depth_max: 1,
-    string_bytes_max: 16 * 1024,
-    members_max: MEMBERS_MAX,
+    depth_max: 2,
+    string_bytes_max: HTTPS_BYTES_MAX as u32,
+    members_max: FIELDS_MAX as u32,
     elements_max: 0,
     number_digits_max: 20,
 };
 
 impl<S: Store + Journal + Clone> Routes<S> {
-    /// The request of an agent for the approval of one operation, `{"resource","action","description","cost"}`, with
-    /// the cost for a permission with a budget: the checks of [`Routes::agent`] for the action on the resource of the
-    /// body, then the instance after its commit, with the address of the approval page.
+    /// The request of an agent for the approval of one typed operation,
+    /// `{"resource","action","type","version","values"}`, with each value of `values` under the name of its field: the
+    /// check of each value against its kind ([`Operation::new`]), the checks of [`Routes::agent`] for the action on the
+    /// resource of the body, then the instance after its commit, with the address of the approval page.
     pub(super) async fn approval_request<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
         let body = ApprovalBody::read(machine_json(request, BODY_BYTES_MAX)?)?;
         let (resource, action) = (id::<Resource>(&body.resource)?, id::<Action>(&body.action)?);
-        let scope = self.agent(request, &action, &resource).await?;
-        let instance = self
+        let declared = self
             .auth
-            .approval_request(&scope, body.description.as_bytes(), body.cost)
-            .await;
+            .operation_type(&id::<OperationType>(&body.kind)?, body.version)?;
+        let operation = body.operation(declared)?;
+        let scope = self.agent(request, &action, &resource).await?;
+        let instance = self.auth.approval_request(&scope, &operation).await;
         let instance = instance.map_err(problem)?;
         let id = instance.id.text();
         let page = format!("{}{APPROVAL_PAGE}?instance={id}", self.auth.relying_party().origin());
@@ -79,8 +88,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let instance = self.auth.approval_review(&access, &id).await.map_err(problem)?;
         let challenge = instance.challenge()?;
         let request = &instance.request;
-        // The page shows the description as it is, so a description that is not UTF-8 refuses, never a changed text.
-        let description = core::str::from_utf8(&request.description).map_err(|_| refuse())?;
         let timeout = request.expires.saturating_sub(self.auth.now().estimate());
         reply(|place| {
             place.object(|out| {
@@ -89,11 +96,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 out.member("audience").str(&request.audience.to_string())?;
                 out.member("action").str(&request.action.to_string())?;
                 out.member("resource").str(&request.resource.to_string())?;
-                out.member("description").str(description)?;
-                match request.cost {
-                    Some(cost) => out.member("cost").u64(cost)?,
-                    None => out.member("cost").null()?,
-                }
+                out.member("operation").object(|out| card(out, &request.operation))?;
                 out.member("expires").u64(request.expires.as_secs())?;
                 out.member("options").object(|options| {
                     options.member("challenge").base64url(&challenge)?;
@@ -123,47 +126,125 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 }
 
-/// The body of an approval request: the resource, the action, the description, and the cost for a permission with a
-/// budget.
+/// The card data of `operation`: `{"type","version","title","descriptor","fields"}`, with the descriptor digest in
+/// base64url and each field `{"name","label","kind",…,"value"}`. An amount adds `"unit"` and `"decimals"`, a count
+/// `"unit"` and `"unit_label"`, a choice `"choices"`, and a text `"max"`. The value of a choice is its index.
+fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::Error> {
+    let declared = operation.operation_type();
+    out.member("type").str(&declared.id().to_string())?;
+    out.member("version").u64(declared.version())?;
+    out.member("title").str(declared.title())?;
+    out.member("descriptor").base64url(declared.digest())?;
+    out.member("fields").array(|fields| {
+        for (field, value) in declared.fields().iter().zip(operation.values()) {
+            fields.item().object(|out| {
+                out.member("name").str(&field.name)?;
+                out.member("label").str(&field.label)?;
+                let kind = match &field.kind {
+                    FieldKind::Amount { unit, decimals } => {
+                        out.member("unit").str(&unit.to_string())?;
+                        out.member("decimals").u64((*decimals).into())?;
+                        "amount"
+                    }
+                    FieldKind::Count { unit, label } => {
+                        out.member("unit").str(&unit.to_string())?;
+                        out.member("unit_label").str(label)?;
+                        "count"
+                    }
+                    FieldKind::Choice(labels) => {
+                        out.member("choices")
+                            .array(|items| labels.iter().try_for_each(|label| items.item().str(label)))?;
+                        "choice"
+                    }
+                    FieldKind::Iban => "iban",
+                    FieldKind::Https => "https",
+                    FieldKind::Resource => "resource",
+                    FieldKind::Time => "time",
+                    FieldKind::Text { max } => {
+                        out.member("max").u64((*max).into())?;
+                        "text"
+                    }
+                };
+                out.member("kind").str(kind)?;
+                match value {
+                    FieldValue::Number(number) => out.member("value").u64(*number),
+                    FieldValue::Text(text) => out.member("value").str(text),
+                }
+            })?;
+        }
+        Ok(())
+    })
+}
+
+/// The body of an approval request: the resource, the action, the type and its version, and each value under the name
+/// of its field.
 struct ApprovalBody {
     resource: Box<str>,
     action: Box<str>,
-    description: Box<str>,
-    cost: Option<u64>,
+    kind: Box<str>,
+    version: u64,
+    values: Vec<(Box<str>, FieldValue)>,
 }
 
 impl ApprovalBody {
-    /// The body of the JSON text `body`. A missing string member, a description longer than [`DESCRIPTION_BYTES_MAX`]
-    /// bytes, or a member of another type refuses.
+    /// The body of the JSON text `body`. A missing member, a value that is not a number or a string, or a member of
+    /// another type refuses.
     fn read(body: &[u8]) -> Result<Self, Problem> {
-        let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
+        let mut scratch = [Slot::EMPTY; 2 + MEMBERS_MAX as usize + FIELDS_MAX];
         let read = json::read(body, &REQUEST, Rfc8259, &mut scratch, |reader| {
-            let mut buffer = [0; DESCRIPTION_BYTES_MAX];
-            let (mut resource, mut action, mut description, mut cost) = (None, None, None, None);
+            let mut buffer = [0; HTTPS_BYTES_MAX];
+            let (mut resource, mut action, mut kind, mut version) = (None, None, None, None);
+            let mut values = Vec::new();
             let mut members = reader.value().members()?;
             while let Some((key, value)) = members.next()? {
                 if key == "resource" {
                     resource = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
                 } else if key == "action" {
                     action = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
-                } else if key == "description" {
-                    description = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
-                } else if key == "cost" {
-                    cost = Some(value.number()?.to_u64()?);
+                } else if key == "type" {
+                    kind = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
+                } else if key == "version" {
+                    version = Some(value.number()?.to_u64()?);
+                } else if key == "values" {
+                    let mut fields = value.members()?;
+                    while let Some((name, mut value)) = fields.next()? {
+                        let name = Box::<str>::from(name.decode(&mut buffer)?);
+                        let value = match value.kind()? {
+                            Kind::Number => FieldValue::Number(value.number()?.to_u64()?),
+                            _ => FieldValue::Text(value.str()?.decode(&mut buffer)?.into()),
+                        };
+                        values.push((name, value));
+                    }
                 } else {
                     value.skip()?;
                 }
             }
-            Ok((resource, action, description, cost))
+            Ok((resource, action, kind, version, values))
         });
         match read.map_err(|_| refuse())? {
-            (Some(resource), Some(action), Some(description), cost) => Ok(Self {
+            (Some(resource), Some(action), Some(kind), Some(version), values) => Ok(Self {
                 resource,
                 action,
-                description,
-                cost,
+                kind,
+                version,
+                values,
             }),
             _ => Err(refuse()),
         }
+    }
+
+    /// The operation of the type `declared` with the values of the body in the order of its fields.
+    fn operation(mut self, declared: &Type) -> Result<Operation, approval::Error> {
+        let index = |at: usize| approval::Error::Value(u8::try_from(at).unwrap_or(u8::MAX));
+        let mut ordered = Vec::with_capacity(declared.fields().len());
+        for (at, field) in declared.fields().iter().enumerate() {
+            let found = self.values.iter().position(|(name, _)| *name == field.name);
+            ordered.push(self.values.swap_remove(found.ok_or_else(|| index(at))?).1);
+        }
+        self.values
+            .is_empty()
+            .then_some(())
+            .ok_or_else(|| index(ordered.len()))?;
+        Operation::new(declared, ordered)
     }
 }

@@ -1,9 +1,11 @@
 //! The operation approval example: a bank where the owner of an agent approves one payment with a passkey.
 //!
-//! The agent asks for the approval of a payment of an amount to a payee. The owner reads the payment on the approval
-//! page and approves it with a passkey. The payment route then consumes the approval in the commit of the payment. A
-//! changed amount or payee refuses, as the dynamic linking of PSD2 strong customer authentication requires. The bank
-//! keeps each account, grant, approval, and payment in the memory binding, so a restart loses them.
+//! The bank declares one type of operation, a payment ([`payment_type`]): an amount in euros and the IBAN of the payee.
+//! The agent asks for the approval of a payment of that type. The owner reads the card of the payment on the approval
+//! page and approves it with a passkey. The payment route then builds the typed operation from its own inputs and
+//! consumes the approval in the commit of the payment. A changed amount or payee refuses, as the dynamic linking of
+//! PSD2 strong customer authentication requires. The bank keeps each account, grant, approval, and payment in the
+//! memory binding, so a restart loses them.
 
 pub mod agent;
 
@@ -16,12 +18,12 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::http::{Request, Response, header};
 use axum::routing::{get, post};
-use rsauthnz::approval::InstanceId;
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::cbor::Value;
 use rsauthnz::custody::{FileCustody, Isolation};
-use rsauthnz::id::{Action, AuthorityVersion, Id, Resource};
+use rsauthnz::id::{Action, AuthorityVersion, Id, OperationType, Resource};
 use rsauthnz::store::driver::Plan;
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
@@ -48,21 +50,48 @@ pub type Clock = Arc<dyn Fn() -> Reading + Send + Sync>;
 /// A refusal of the example.
 pub type Error = Box<dyn core::error::Error + Send + Sync>;
 
-/// A payment: an amount with two decimals, its currency, and the IBAN of the payee.
+/// The type of a payment: `bank:payment`, version 1.
+pub const PAYMENT: (&str, &str, u64) = ("bank", "payment", 1);
+
+/// The type of a payment that the bank declares: the amount in euros, which is its cost field, and the IBAN of the
+/// payee. The card of an approval shows the title and each label.
+///
+/// # Panics
+///
+/// Never: the type is valid.
+#[must_use]
+pub fn payment_type() -> Type {
+    let (namespace, value, version) = PAYMENT;
+    let euro = Id::new("iso4217", "EUR").expect("a unit");
+    let fields = vec![
+        Field::new(
+            "amount",
+            "Amount",
+            FieldKind::Amount {
+                unit: euro,
+                decimals: 2,
+            },
+        ),
+        Field::new("payee", "Payee", FieldKind::Iban),
+    ];
+    let id = Id::<OperationType>::new(namespace, value).expect("a type identifier");
+    Type::new(id, version, "Payment", fields, Some("amount")).expect("the type of a payment is valid")
+}
+
+/// A payment in euros: an amount in cents, and the IBAN of the payee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payment {
-    /// The amount, such as `120.00`.
-    pub amount: String,
-    /// The ISO 4217 code of the currency, such as `EUR`.
-    pub currency: String,
-    /// The IBAN of the payee, such as `DE89370400440532013000`.
+    /// The amount in cents, such as 12,000 for `120.00`.
+    pub cents: u64,
+    /// The IBAN of the payee, such as `DE89370400440532013000`. The type of the payment checks it.
     pub payee: String,
 }
 
 impl Payment {
-    /// The payment of `amount`, `currency`, and `payee`, or `None` for a field that is not of its form.
+    /// The payment of `amount` euros with two decimals, such as `120.00`, to `payee`, or `None` for an amount that is
+    /// not of its form.
     #[must_use]
-    pub fn new(amount: &str, currency: &str, payee: &str) -> Option<Self> {
+    pub fn new(amount: &str, payee: &str) -> Option<Self> {
         let (units, cents) = amount.split_once('.')?;
         let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
         let amount_valid = (1..=12).contains(&units.len())
@@ -70,27 +99,30 @@ impl Payment {
             && (units == "0" || !units.starts_with('0'))
             && cents.len() == 2
             && digits(cents);
-        let currency_valid = currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase());
-        let payee_valid = (15..=34).contains(&payee.len())
-            && payee.bytes().take(2).all(|byte| byte.is_ascii_uppercase())
-            && payee
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit());
-        (amount_valid && currency_valid && payee_valid).then(|| Self {
-            amount: amount.into(),
-            currency: currency.into(),
+        let cents = format!("{units}{cents}").parse().ok().filter(|_| amount_valid)?;
+        Some(Self {
+            cents,
             payee: payee.into(),
         })
     }
 
-    /// The canonical description of the payment, which the approval binds: JSON with its members in a fixed order and
-    /// no spaces. Each field holds only letters, digits, and a point, so it needs no escape.
+    /// The amount with two decimals, such as `120.00`.
     #[must_use]
-    pub fn description(&self) -> String {
-        format!(
-            r#"{{"amount":"{}","currency":"{}","payee":"{}"}}"#,
-            self.amount, self.currency, self.payee
-        )
+    pub fn amount(&self) -> String {
+        format!("{}.{:02}", self.cents / 100, self.cents % 100)
+    }
+
+    /// The typed operation of the payment, of the declared type `declared` ([`payment_type`]).
+    ///
+    /// # Errors
+    ///
+    /// [`approval::Error::Value`] for an IBAN that the type refuses, such as one with a wrong check digit.
+    pub fn operation(&self, declared: &Type) -> Result<Operation, approval::Error> {
+        let values = vec![
+            FieldValue::Number(self.cents),
+            FieldValue::Text(self.payee.as_str().into()),
+        ];
+        Operation::new(declared, values)
     }
 }
 
@@ -143,6 +175,7 @@ impl Bank {
         let build = Auth::builder(origin, "Bank")
             .authorization(policy)
             .issuer(Arc::clone(&custody))
+            .operation(payment_type())
             .build(store, &*custody, move || clock());
         let routes = Routes::new(build.await?)?;
         Ok(Self { routes })
@@ -196,32 +229,39 @@ impl Bank {
         response.map(Body::from)
     }
 
-    /// The payment of a signed request of an agent: `{"instance","amount","currency","payee"}`. The route checks the
-    /// request for the action on the account, consumes the approval of the instance with the description of this
-    /// payment, and commits the payment with the consumption. A payment that is not the approved one refuses.
+    /// The payment of a signed request of an agent: `{"instance","amount","payee"}`. The route builds the typed
+    /// operation of the payment from these inputs, checks the request for the action on the account, consumes the
+    /// approval of the instance with the operation, and commits the payment with the consumption. A payment that is not
+    /// the approved one refuses.
     async fn pay(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let refuse = || Problem::Recovery(Recovery::Refuse);
         let body = machine_json(&request, BODY_BYTES_MAX)?;
-        let [instance, amount, currency, payee] =
-            strings(body, ["instance", "amount", "currency", "payee"]).ok_or_else(refuse)?;
-        let payment = Payment::new(&amount, &currency, &payee).ok_or_else(refuse)?;
+        let [instance, amount, payee] = strings(body, ["instance", "amount", "payee"]).ok_or_else(refuse)?;
+        let payment = Payment::new(&amount, &payee).ok_or_else(refuse)?;
+        let auth = self.routes.auth();
+        let (namespace, value, version) = PAYMENT;
+        let declared = auth.operation_type(&Id::new(namespace, value).map_err(|_| refuse())?, version)?;
+        let operation = payment.operation(declared)?;
         let instance = InstanceId::parse(&instance)?;
         let action: Id<Action> = Id::new(SEND.0, SEND.1).map_err(|_| refuse())?;
         let resource: Id<Resource> = Id::new(ACCOUNT.0, ACCOUNT.1).map_err(|_| refuse())?;
         let mut scope = self.routes.agent(&request, &action, &resource).await?;
-        let auth = self.routes.auth();
-        let description = payment.description();
-        let consume = auth.approval_consume(&mut scope, &instance, description.as_bytes());
+        let consume = auth.approval_consume(&mut scope, &instance, &operation);
         consume.await.map_err(routes::problem)?;
         // One payment for each approval: a lost reply finds the outcome of this operation identity.
-        let operation = OperationId::new(&[b"payment:".as_slice(), instance.as_bytes()].concat())?;
+        let id = OperationId::new(&[b"payment:".as_slice(), instance.as_bytes()].concat())?;
         let now = auth.now();
-        let proposal = scope.propose(operation, Value::Text(&description), now)?;
+        let proposal = scope.propose(id, Value::Bytes(operation.form()), now)?;
         let mut slot = auth.slot().await.map_err(routes::problem)?;
         slot.commit(proposal, Plan::default(), now)
             .await
             .map_err(routes::problem)?;
-        Ok(rsauthnz_http::json(format!(r#"{{"paid":{description}}}"#).into_bytes()))
+        let paid = format!(
+            r#"{{"paid":{{"amount":"{}","payee":"{}"}}}}"#,
+            payment.amount(),
+            payment.payee
+        );
+        Ok(rsauthnz_http::json(paid.into_bytes()))
     }
 }
 

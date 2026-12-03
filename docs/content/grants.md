@@ -169,7 +169,8 @@ policy on the spending of the owner stays a check of the application in its oper
 ### Charge each operation
 
 Each operation of a permission with a budget states its cost. The route states the cost of the operation that it
-executes, never the claim of the agent.
+executes, never the claim of the agent. With a [typed operation](operation-approval.md#declare-a-type-of-operation),
+the cost is the value of the cost field of its type: `operation.cost()` gives the unit and the value.
 
 1. Check the request of the agent: `let mut scope = authz::check_agent(...).await?`. `scope.budget()` gives the
    budget of the permission.

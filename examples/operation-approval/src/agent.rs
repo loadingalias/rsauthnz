@@ -27,7 +27,7 @@ use rscodec::base64::Profile::Url;
 use rscodec::json;
 use rscrypto::ChaCha20Rng;
 
-use super::{ACCOUNT, Clock, Error, ORIGIN, PAYMENTS, Payment, SEND, strings};
+use super::{ACCOUNT, Clock, Error, ORIGIN, PAYMENT, PAYMENTS, Payment, SEND, strings};
 use keys::Keys;
 
 /// The most bytes of an answer of the bank.
@@ -285,14 +285,13 @@ impl Agent {
     ///
     /// The errors of the bank, such as a grant with no approval mark.
     pub async fn ask(&mut self, payment: &Payment) -> Result<Asked, Error> {
-        let (resource, action) = (format!("{}:{}", ACCOUNT.0, ACCOUNT.1), format!("{}:{}", SEND.0, SEND.1));
-        let description = payment.description();
-        let body = object(&[
-            ("resource", &resource),
-            ("action", &action),
-            ("description", &description),
-        ])?;
-        let (status, answer) = self.signed("/approvals", body).await?;
+        let (namespace, value, version) = PAYMENT;
+        // The IBAN holds only capital letters and digits, so the body needs no escape.
+        let body = format!(
+            r#"{{"resource":"{}:{}","action":"{}:{}","type":"{namespace}:{value}","version":{version},"values":{{"amount":{},"payee":"{}"}}}}"#,
+            ACCOUNT.0, ACCOUNT.1, SEND.0, SEND.1, payment.cents, payment.payee
+        );
+        let (status, answer) = self.signed("/approvals", body.into_bytes()).await?;
         accepted(status, "the approval request")?;
         let [instance, page] = strings(&answer, ["instance", "page"]).ok_or("the answer has no instance")?;
         Ok(Asked { instance, page })
@@ -329,8 +328,7 @@ impl Agent {
     pub async fn pay(&mut self, instance: &str, payment: &Payment) -> Result<(StatusCode, String), Error> {
         let body = object(&[
             ("instance", instance),
-            ("amount", &payment.amount),
-            ("currency", &payment.currency),
+            ("amount", &payment.amount()),
             ("payee", &payment.payee),
         ])?;
         let (status, answer) = self.signed(PAYMENTS, body).await?;

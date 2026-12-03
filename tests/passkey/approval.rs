@@ -1,13 +1,15 @@
-//! The approval request of an agent: a pending instance with its own identity and nonce, and the challenge that binds
-//! the instance, the nonce, and the complete request.
+//! The approval request of an agent: a typed operation, a pending instance with its own identity and nonce, and the
+//! challenge that binds the instance, the nonce, and the complete request.
 
 use core::num::NonZeroUsize;
 
 use rsauthnz::approval::{
-    self, Approvals, Approved, DESCRIPTION_BYTES_MAX, Instance, InstanceId, LIFETIME_MAX, PENDING_MAX, Request,
+    self, Approvals, Approved, Declaration, FIELDS_MAX, Field, FieldKind, FieldValue, Instance, InstanceId,
+    LIFETIME_MAX, Operation, PENDING_MAX, Request, Type,
 };
 use rsauthnz::crypto::Primitive;
 use rsauthnz::grant::Window;
+use rsauthnz::id::{OperationType, Unit};
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::retire::Retirement;
 use rsauthnz::store::{self, Progress};
@@ -19,8 +21,52 @@ use super::super::session::BOB;
 use super::super::{HANDLE, ORIGIN, RP_ID};
 use super::*;
 
-/// The description of a deploy, as the application writes it.
-const DEPLOY: &[u8] = br#"{"deploy":"repo-x","ref":"v2.1.0","to":"production"}"#;
+/// The type `acme:deploy` at `version` that the application declares, whose environment field has the label
+/// `environment`: the repository, the reference, and the environment.
+fn deploy_type(version: u64, environment: &str) -> Type {
+    let id = Id::<OperationType>::new("acme", "deploy").expect("a type identifier");
+    let fields = vec![
+        Field::new("repository", "Repository", FieldKind::Resource),
+        Field::new("reference", "Reference", FieldKind::Text { max: 64 }),
+        Field::new(
+            "environment",
+            environment,
+            FieldKind::Choice(["Staging".into(), "Production".into()].into()),
+        ),
+    ];
+    Type::new(id, version, "Deploy", fields, None).expect("a type")
+}
+
+/// The deploy of `repo-x` at `reference` to the environment of the index `environment`, of the type `declared`.
+fn deploy_of(declared: &Type, reference: &str, environment: u64) -> Operation {
+    let values = vec![
+        FieldValue::Text("acme:repo-x".into()),
+        FieldValue::Text(reference.into()),
+        FieldValue::Number(environment),
+    ];
+    Operation::new(declared, values).expect("an operation")
+}
+
+/// The deploy of `repo-x` at `v2.1.0` to production, of version 1 of the type.
+fn production() -> Operation {
+    deploy_of(&deploy_type(1, "Environment"), "v2.1.0", 1)
+}
+
+/// The payment of `cents` cents of EUR, of a type whose amount is its cost field.
+fn payment(cents: u64) -> Operation {
+    let id = Id::<OperationType>::new("acme", "payment").expect("a type identifier");
+    let euro: Id<Unit> = Id::new("iso4217", "EUR").expect("a unit");
+    let amount = Field::new(
+        "amount",
+        "Amount",
+        FieldKind::Amount {
+            unit: euro,
+            decimals: 2,
+        },
+    );
+    let declared = Type::new(id, 1, "Payment", vec![amount], Some("amount")).expect("a type");
+    Operation::new(&declared, vec![FieldValue::Number(cents)]).expect("an operation")
+}
 
 /// A pending instance lasts one minute in these tests.
 const MINUTE: Duration = Duration::from_secs(60);
@@ -44,12 +90,11 @@ impl Grantor {
         grantor
     }
 
-    /// The instance of the approval of `description` for `scope`, which ends after `lifetime`, at `seconds`. The agent
-    /// states the cost that the scope charged.
+    /// The instance of the approval of `operation` for `scope`, which ends after `lifetime`, at `seconds`.
     fn ask(
         &mut self,
         scope: &Granted,
-        description: &[u8],
+        operation: &Operation,
         lifetime: Duration,
         seconds: u64,
     ) -> Result<(Proposal, Plan, Instance), approval::Error> {
@@ -58,8 +103,7 @@ impl Grantor {
         let request = approvals.request(
             &mut site.node.memory,
             scope,
-            description,
-            scope.cost(),
+            operation,
             lifetime,
             at(seconds),
             &mut site.random,
@@ -85,9 +129,14 @@ impl Grantor {
         while pass().expect("an expiry pass") == Progress::More {}
     }
 
-    /// The pending instance of the approval of [`DEPLOY`] for `scope`, committed at `seconds`.
+    /// The pending instance of the approval of [`production`] for `scope`, committed at `seconds`.
     fn committed(&mut self, scope: &Granted, seconds: u64) -> Instance {
-        let (proposal, plan, instance) = self.ask(scope, DEPLOY, MINUTE, seconds).expect("a request");
+        self.committed_of(scope, &production(), seconds)
+    }
+
+    /// The pending instance of the approval of `operation` for `scope`, committed at `seconds`.
+    fn committed_of(&mut self, scope: &Granted, operation: &Operation, seconds: u64) -> Instance {
+        let (proposal, plan, instance) = self.ask(scope, operation, MINUTE, seconds).expect("a request");
         assert!(matches!(self.world.commit((proposal, plan)), Outcome::Accepted(_)));
         instance
     }
@@ -160,16 +209,16 @@ impl Grantor {
     }
 }
 
-/// Contract: two requests with identical descriptions get different instances and challenges, and each commit gives a
+/// Contract: two requests for identical operations get different instances and challenges, and each commit gives a
 /// pending instance that the approval page reads with its challenge.
 #[test]
-fn two_requests_with_identical_descriptions_get_different_instances_and_challenges() {
+fn two_requests_for_identical_operations_get_different_instances_and_challenges() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     assert_eq!(scope.approval(), Approval::Required);
 
-    let (first_proposal, first_plan, first) = grantor.ask(&scope, DEPLOY, MINUTE, 31).expect("a request");
-    let (second_proposal, second_plan, second) = grantor.ask(&scope, DEPLOY, MINUTE, 31).expect("a request");
+    let (first_proposal, first_plan, first) = grantor.ask(&scope, &production(), MINUTE, 31).expect("a request");
+    let (second_proposal, second_plan, second) = grantor.ask(&scope, &production(), MINUTE, 31).expect("a request");
     assert_eq!(first.request, second.request);
     assert_ne!(first.id, second.id);
     assert_ne!(first.nonce, second.nonce);
@@ -198,111 +247,230 @@ fn two_requests_with_identical_descriptions_get_different_instances_and_challeng
 }
 
 /// Contract: the challenge is the SHA-256 digest of the canonical form `["rsauthnz.approval.challenge.1", id, nonce,
-/// request]`, so an auditor with the description and the fields of the instance calculates it again. The request names
-/// the grant, the audience, the action on the resource, the end, and the cost.
+/// request]`. The request names the grant, the audience, the action on the resource, the end, and the canonical form
+/// of the operation `["rsauthnz.operation.1", type, version, descriptor digest, values]`, whose descriptor digest is
+/// the SHA-256 of the documented descriptor. So an auditor with the receipt and the descriptor calculates the
+/// challenge again, and the receipt gives the same canonical form.
 #[test]
-fn the_challenge_recomputes_from_the_fields_of_the_instance_and_the_description() {
+fn the_receipt_and_the_descriptor_give_the_challenge_and_the_canonical_form_again() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
-    let (_, _, instance) = grantor.ask(&scope, DEPLOY, MINUTE, 31).expect("a request");
+    let instance = grantor.committed(&scope, 31);
+    let approved = grantor.approved_by_alice(&instance, 32);
+    let request = &approved.instance.request;
+    let declared = request.operation.operation_type();
 
-    let request = Request {
-        authority: authority(),
-        agent: grantor.agent.started.agent.clone(),
-        owner: alice(),
-        revision: scope.revision(),
-        audience: audience(API),
-        action: action("repo.deploy"),
-        resource: resource("repo-x"),
-        expires: time(31 + 60),
-        cost: None,
-        description: DEPLOY.into(),
-    };
-    assert_eq!(instance.request, request);
-    let form = Value::Array(vec![
-        Value::Text("rsauthnz.approval.request.2"),
-        request.authority.to_cbor(),
-        request.agent.to_cbor(),
-        request.owner.to_cbor(),
-        Value::Unsigned(request.revision),
-        request.audience.to_cbor(),
-        request.action.to_cbor(),
-        request.resource.to_cbor(),
-        Value::Unsigned(START.as_secs() + 91),
+    let choices = Value::Array(vec![Value::Text("Staging"), Value::Text("Production")]);
+    let field = |name, label, kind| Value::Array(vec![Value::Text(name), Value::Text(label), Value::Array(kind)]);
+    let descriptor = Value::Array(vec![
+        Value::Text("rsauthnz.descriptor.1"),
+        Value::Text("Deploy"),
+        Value::Array(vec![
+            field("repository", "Repository", vec![Value::Text("resource")]),
+            field("reference", "Reference", vec![Value::Text("text"), Value::Unsigned(64)]),
+            field("environment", "Environment", vec![Value::Text("choice"), choices]),
+        ]),
         Value::Null,
-        Value::Bytes(DEPLOY),
+    ]);
+    let descriptor = cbor::encode(&descriptor, Limits::default()).expect("a descriptor");
+    assert_eq!(declared.descriptor(), &descriptor[..]);
+    let digest: [u8; 32] = rscrypto::Sha256::digest(&descriptor);
+    let kind = Id::<OperationType>::new("acme", "deploy").expect("a type identifier");
+    let operation = Value::Array(vec![
+        Value::Text("rsauthnz.operation.1"),
+        kind.to_cbor(),
+        Value::Unsigned(1),
+        Value::Bytes(&digest),
+        Value::Array(vec![
+            Value::Text("acme:repo-x"),
+            Value::Text("v2.1.0"),
+            Value::Unsigned(1),
+        ]),
+    ]);
+    let operation = cbor::encode(&operation, Limits::default()).expect("an operation form");
+    assert_eq!(request.operation.form(), &operation[..]);
+
+    let (authority, owner, audience, action, resource) = (
+        authority(),
+        alice(),
+        audience(API),
+        action("repo.deploy"),
+        resource("repo-x"),
+    );
+    let form = Value::Array(vec![
+        Value::Text("rsauthnz.approval.request.3"),
+        authority.to_cbor(),
+        grantor.agent.started.agent.to_cbor(),
+        owner.to_cbor(),
+        Value::Unsigned(scope.revision()),
+        audience.to_cbor(),
+        action.to_cbor(),
+        resource.to_cbor(),
+        Value::Unsigned(START.as_secs() + 91),
+        Value::Bytes(&operation),
     ]);
     let form = cbor::encode(&form, Limits::default()).expect("a request form");
     assert_eq!(request.form(), Ok(form.clone()));
-    assert_eq!(Request::parse(&form), Ok(request));
+    assert_eq!(Request::parse(&form, &descriptor).as_ref(), Ok(request));
     let signed = Value::Array(vec![
         Value::Text("rsauthnz.approval.challenge.1"),
-        Value::Bytes(instance.id.as_bytes()),
-        Value::Bytes(&instance.nonce),
+        Value::Bytes(approved.instance.id.as_bytes()),
+        Value::Bytes(&approved.instance.nonce),
         Value::Bytes(&form),
     ]);
     let signed = cbor::encode(&signed, Limits::default()).expect("a challenge form");
     let expected: [u8; 32] = rscrypto::Sha256::digest(&signed);
-    assert_eq!(instance.challenge().expect("a challenge"), expected);
+    assert_eq!(approved.digest, expected);
     assert_eq!(approval::challenge(&instance.id, &instance.nonce, &form), Ok(expected));
 }
 
-/// Contract: a form longer than any request form, and a request with a description over its bound, refuse with a typed
-/// error, never a panic. So an auditor can calculate the challenge of bytes that nobody checked.
+/// Contract: a form longer than any request form refuses with a typed error, never a panic, so an auditor can calculate
+/// the challenge of bytes that nobody checked. An operation longer than [`OPERATION_BYTES_MAX`] refuses at its build.
 #[test]
-fn a_form_or_a_description_over_its_bound_refuses_with_a_typed_error() {
+fn a_form_or_an_operation_over_its_bound_refuses_with_a_typed_error() {
     let id = InstanceId::from_bytes([0; 16]);
     assert_eq!(
         approval::challenge(&id, &[0; 32], &vec![0; 20_000]),
         Err(approval::Error::Form)
     );
-
-    let mut grantor = Grantor::deployer();
-    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
-    let (_, _, instance) = grantor.ask(&scope, DEPLOY, MINUTE, 31).expect("a request");
-    let long = Request {
-        description: vec![b'x'; DESCRIPTION_BYTES_MAX + 1].into(),
-        ..instance.request
-    };
-    assert_eq!(long.form(), Err(approval::Error::Description));
+    let links: Vec<Field> = (0..FIELDS_MAX)
+        .map(|at| Field::new(&format!("link_{at}"), "Link", FieldKind::Https))
+        .collect();
+    let id = Id::<OperationType>::new("acme", "links").expect("a type identifier");
+    let declared = Type::new(id, 1, "Links", links, None).expect("a type");
+    let long = format!("https://app.example/{}", "x".repeat(1_000));
+    let values = vec![FieldValue::Text(long.into()); FIELDS_MAX];
+    assert_eq!(Operation::new(&declared, values).err(), Some(approval::Error::Form));
 }
 
-/// Contract: a description over its bound, an empty one, and a lifetime past [`LIFETIME_MAX`] refuse before any digest
-/// or commit, and a permission with no approval mark makes no instance. An instance never outlives its scope.
+/// Contract: the default limits hold each form of an approval with the largest descriptor and the largest operation:
+/// five amounts whose units have long identifiers, and eleven HTTPS URLs. The request, the approval, and the
+/// consumption commit.
 #[test]
-fn a_description_over_its_bound_refuses_and_an_instance_ends_with_its_scope() {
+fn the_default_limits_hold_an_approval_of_the_largest_forms() {
+    let mut fields: Vec<Field> = (0..5)
+        .map(|at| {
+            let unit = Id::new("acme", &format!("{at}{}", "u".repeat(1_999))).expect("a unit");
+            Field::new(
+                &format!("amount_{at}"),
+                "Amount",
+                FieldKind::Amount { unit, decimals: 2 },
+            )
+        })
+        .collect();
+    fields.extend((0..11).map(|at| Field::new(&format!("link_{at}"), "Link", FieldKind::Https)));
+    let id = Id::<OperationType>::new("acme", "deploy").expect("a type identifier");
+    let declared = Type::new(id, 1, "Deploy", fields, None).expect("a type");
+    assert!(declared.descriptor().len() > 10_000);
+    let link = FieldValue::Text(format!("https://app.example/{}", "x".repeat(700)).into());
+    let mut values = vec![FieldValue::Number(u64::MAX); 5];
+    values.extend(core::iter::repeat_n(link, 11));
+    let largest = Operation::new(&declared, values).expect("an operation");
+    assert!(largest.form().len() > 7_800);
+
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed_of(&scope, &largest, 31);
+    assert_eq!(grantor.pending(&instance.id, 31), Ok(instance.clone()));
+    grantor.approved_by_alice(&instance, 32);
+    grantor
+        .consume(&mut scope, &instance.id, &largest, 33)
+        .expect("a consumption");
+}
+
+/// Contract: a value outside the kind of its field refuses before any commit, with the index of the field: an IBAN with
+/// a wrong check digit, an `http` URL or one with user information, a text with a bidirectional control or not in
+/// NFC, and a choice past its labels. A type of 17 fields and a label that fails the text check refuse at the
+/// declaration.
+#[test]
+fn a_value_outside_its_kind_or_a_type_out_of_its_bounds_refuses() {
+    let id = Id::<OperationType>::new("acme", "transfer").expect("a type identifier");
+    let fields = vec![
+        Field::new("payee", "Payee", FieldKind::Iban),
+        Field::new("invoice", "Invoice", FieldKind::Https),
+        Field::new("note", "Note", FieldKind::Text { max: 32 }),
+        Field::new(
+            "speed",
+            "Speed",
+            FieldKind::Choice(["Standard".into(), "Instant".into()].into()),
+        ),
+    ];
+    let declared = Type::new(id.clone(), 1, "Transfer", fields, None).expect("a type");
+    let values = |payee: &str, invoice: &str, note: &str, speed: u64| {
+        let text = |text: &str| FieldValue::Text(text.into());
+        vec![text(payee), text(invoice), text(note), FieldValue::Number(speed)]
+    };
+    let (iban, link) = (
+        "GB82WEST12345698765432",
+        "https://billing.example:8443/invoices/7?copy=1",
+    );
+    Operation::new(&declared, values(iban, link, "März rent", 1)).expect("an operation");
+    for (values, at) in [
+        (values("GB82WEST12345698765433", link, "rent", 0), 0),
+        (values("gb82west12345698765432", link, "rent", 0), 0),
+        (values(iban, "http://billing.example/invoices/7", "rent", 0), 1),
+        (values(iban, "https://billing.example@evil.example/", "rent", 0), 1),
+        (values(iban, link, "rent\u{202E}tnemyap", 0), 2),
+        (values(iban, link, "Ma\u{0308}rz rent", 0), 2),
+        (values(iban, link, "rent", 2), 3),
+        (values(iban, link, "rent", 0)[..3].to_vec(), 3),
+    ] {
+        assert_eq!(
+            Operation::new(&declared, values).err(),
+            Some(approval::Error::Value(at))
+        );
+    }
+
+    let many: Vec<Field> = (0..=FIELDS_MAX)
+        .map(|at| Field::new(&format!("field_{at}"), "Field", FieldKind::Time))
+        .collect();
+    assert_eq!(
+        Type::new(id.clone(), 1, "Many", many, None).err(),
+        Some(Declaration::Fields)
+    );
+    let relabeled = vec![Field::new("payee", "Payee\u{202E}eyap", FieldKind::Iban)];
+    assert_eq!(
+        Type::new(id.clone(), 1, "Transfer", relabeled, None).err(),
+        Some(Declaration::Label)
+    );
+    let payee = vec![Field::new("payee", "Payee", FieldKind::Iban)];
+    assert_eq!(
+        Type::new(id, 1, "Transfer", payee, Some("payee")).err(),
+        Some(Declaration::Cost)
+    );
+}
+
+/// Contract: a lifetime past [`LIFETIME_MAX`] or of zero refuses before any digest or commit, and a permission with no
+/// approval mark makes no instance. An instance never outlives its scope.
+#[test]
+fn a_lifetime_out_of_its_bounds_refuses_and_an_instance_ends_with_its_scope() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
-    let over = vec![b'x'; DESCRIPTION_BYTES_MAX + 1];
-    for (description, lifetime, refusal) in [
-        (&over[..], MINUTE, approval::Error::Description),
-        (&[][..], MINUTE, approval::Error::Description),
-        (DEPLOY, LIFETIME_MAX + Duration::from_secs(1), approval::Error::Lifetime),
-        (DEPLOY, Duration::ZERO, approval::Error::Lifetime),
-    ] {
-        assert_eq!(grantor.ask(&scope, description, lifetime, 31).err(), Some(refusal));
+    for lifetime in [LIFETIME_MAX + Duration::from_secs(1), Duration::ZERO] {
+        assert_eq!(
+            grantor.ask(&scope, &production(), lifetime, 31).err(),
+            Some(approval::Error::Lifetime)
+        );
     }
-    let largest = vec![b'x'; DESCRIPTION_BYTES_MAX];
-    let (proposal, plan, _) = grantor.ask(&scope, &largest, LIFETIME_MAX, 31).expect("a request");
-    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
-
     let read = grantor.check(API, "repo-x", "repo.read", 32).expect("a use");
     assert_eq!(
-        grantor.ask(&read, DEPLOY, MINUTE, 32).err(),
+        grantor.ask(&read, &production(), MINUTE, 32).err(),
         Some(approval::Error::NotRequired)
     );
 
     // The scope ends at the grant deadline, 3,600 seconds past the start.
     let late = grantor.check(API, "repo-x", "repo.deploy", 3_590).expect("a use");
-    let (_, _, instance) = grantor.ask(&late, DEPLOY, LIFETIME_MAX, 3_590).expect("a request");
+    let (_, _, instance) = grantor
+        .ask(&late, &production(), LIFETIME_MAX, 3_590)
+        .expect("a request");
     assert_eq!(instance.request.expires, time(3_600));
 }
 
-/// Contract: an assertion for one instance cannot approve another instance with an identical description, and the
+/// Contract: an assertion for one instance cannot approve another instance with an identical operation, and the
 /// approval of its own instance commits once. Its receipt binds the identity, the nonce, and the digest that the
 /// assertion signed, and a second approval of the instance refuses.
 #[test]
-fn an_assertion_for_one_instance_cannot_approve_another_with_an_identical_description() {
+fn an_assertion_for_one_instance_cannot_approve_another_with_an_identical_operation() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let first = grantor.committed(&scope, 31);
@@ -467,28 +635,30 @@ fn an_approval_of_a_retired_algorithm_refuses_unless_it_is_from_before_the_compr
 }
 
 impl Grantor {
-    /// Consumes the approval of the instance `id` with the operation of `scope`, whose description is `description`,
+    /// Consumes the approval of the instance `id` with the operation of `scope`, whose typed operation is `operation`,
     /// at `seconds`.
     fn consume(
         &mut self,
         scope: &mut Granted,
         id: &InstanceId,
-        description: &[u8],
+        operation: &Operation,
         seconds: u64,
     ) -> Result<(), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
-        let consume = approvals.consume(&mut self.world.site.node.memory, scope, id, description, at(seconds));
+        let consume = approvals.consume(&mut self.world.site.node.memory, scope, id, operation, at(seconds));
         ready(consume).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),
         })
     }
 
-    /// The deploy of [`DEPLOY`] by `scope` under the operation identity `operation` at `seconds`, with its approval.
+    /// The deploy of [`production`] by `scope` under the operation identity `operation` at `seconds`, with its
+    /// approval.
     fn deploy(&mut self, scope: &Granted, operation: &str, seconds: u64) -> Outcome {
         let operation = OperationId::new(operation.as_bytes()).expect("an operation identity");
+        let deployed = production();
         let proposal = scope
-            .propose(operation, Value::Bytes(DEPLOY), at(seconds))
+            .propose(operation, Value::Bytes(deployed.form()), at(seconds))
             .expect("a proposal");
         self.world.commit((proposal, Plan::default()))
     }
@@ -501,8 +671,8 @@ impl Grantor {
 }
 
 /// Contract: a scope of a permission with the approval mark proposes no operation without the consumption of an
-/// approval. The operation consumes the approval of its exact description in its own commit, once: a changed
-/// description and a replay refuse.
+/// approval. The operation consumes the approval of its exact operation in its own commit, once: a changed value, type,
+/// version, or label of a field, and a replay, refuse.
 #[test]
 fn an_operation_consumes_its_approval_in_its_own_commit_once() {
     let mut grantor = Grantor::deployer();
@@ -515,13 +685,29 @@ fn an_operation_consumes_its_approval_in_its_own_commit_once() {
         scope.propose(operation, Value::Null, at(33)).err(),
         Some(transition::Error::Approval)
     );
-    let changed = br#"{"deploy":"repo-x","ref":"v2.1.1","to":"production"}"#;
-    assert_eq!(
-        grantor.consume(&mut scope, &instance.id, changed, 33),
-        Err(approval::Error::Operation)
-    );
+    let other = Type::new(
+        Id::new("acme", "release").expect("a type identifier"),
+        1,
+        "Deploy",
+        deploy_type(1, "Environment").fields().to_vec(),
+        None,
+    )
+    .expect("a type");
+    for changed in [
+        deploy_of(&deploy_type(1, "Environment"), "v2.1.1", 1),
+        deploy_of(&deploy_type(1, "Environment"), "v2.1.0", 0),
+        deploy_of(&other, "v2.1.0", 1),
+        deploy_of(&deploy_type(2, "Environment"), "v2.1.0", 1),
+        deploy_of(&deploy_type(1, "Target"), "v2.1.0", 1),
+    ] {
+        assert_eq!(
+            grantor.consume(&mut scope, &instance.id, &changed, 33),
+            Err(approval::Error::Operation),
+            "{changed:?}"
+        );
+    }
     grantor
-        .consume(&mut scope, &instance.id, DEPLOY, 33)
+        .consume(&mut scope, &instance.id, &production(), 33)
         .expect("a consumption");
     assert!(matches!(grantor.deploy(&scope, "deploy-1", 33), Outcome::Accepted(_)));
     assert!(grantor.deployed("deploy-1"));
@@ -532,7 +718,7 @@ fn an_operation_consumes_its_approval_in_its_own_commit_once() {
 
     let mut replay = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
     assert_eq!(
-        grantor.consume(&mut replay, &instance.id, DEPLOY, 34),
+        grantor.consume(&mut replay, &instance.id, &production(), 34),
         Err(approval::Error::Approval)
     );
 }
@@ -547,7 +733,7 @@ fn the_approval_and_the_operation_commit_together_or_not_at_all() {
     let approved = grantor.approved_by_alice(&instance, 32);
 
     grantor
-        .consume(&mut scope, &instance.id, DEPLOY, 33)
+        .consume(&mut scope, &instance.id, &production(), 33)
         .expect("a consumption");
     grantor
         .world
@@ -562,7 +748,7 @@ fn the_approval_and_the_operation_commit_together_or_not_at_all() {
 
     let mut scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
     grantor
-        .consume(&mut scope, &instance.id, DEPLOY, 34)
+        .consume(&mut scope, &instance.id, &production(), 34)
         .expect("a consumption");
     assert!(matches!(grantor.deploy(&scope, "deploy-2", 34), Outcome::Accepted(_)));
     assert!(grantor.deployed("deploy-2"));
@@ -581,7 +767,7 @@ fn another_agent_an_ended_approval_or_a_restore_refuses_the_consumption() {
     let instance = grantor.committed(&scope, 31);
     grantor.approved_by_alice(&instance, 32);
     assert_eq!(
-        grantor.consume(&mut scope, &instance.id, DEPLOY, 31 + 60),
+        grantor.consume(&mut scope, &instance.id, &production(), 31 + 60),
         Err(approval::Error::Expired)
     );
 
@@ -591,7 +777,7 @@ fn another_agent_an_ended_approval_or_a_restore_refuses_the_consumption() {
     grantor.issue(&fresh, &[deploy()], time(3600), 45);
     let mut other = grantor.check(API, "repo-x", "repo.deploy", 46).expect("a use");
     assert_eq!(
-        grantor.consume(&mut other, &instance.id, DEPLOY, 46),
+        grantor.consume(&mut other, &instance.id, &production(), 46),
         Err(approval::Error::Operation)
     );
     assert_ne!(other.agent(), &first.started.agent);
@@ -604,7 +790,7 @@ fn another_agent_an_ended_approval_or_a_restore_refuses_the_consumption() {
     node.driver.restore(at(49)).expect("a restore");
     node.run();
     assert_eq!(
-        grantor.consume(&mut other, &restored.id, DEPLOY, 50),
+        grantor.consume(&mut other, &restored.id, &production(), 50),
         Err(approval::Error::Approval)
     );
 }
@@ -618,7 +804,7 @@ fn a_revocation_or_a_change_of_the_mark_before_the_commit_conflicts() {
     let instance = grantor.committed(&scope, 31);
     grantor.approved_by_alice(&instance, 32);
     grantor
-        .consume(&mut scope, &instance.id, DEPLOY, 33)
+        .consume(&mut scope, &instance.id, &production(), 33)
         .expect("a consumption");
 
     let (access, fresh) = grantor.world.session();
@@ -640,7 +826,7 @@ fn a_request_over_the_pending_limit_of_an_agent_refuses_and_another_agent_asks()
     for _ in 0..PENDING_MAX {
         grantor.committed(&scope, 31);
     }
-    let refused = grantor.ask(&scope, DEPLOY, MINUTE, 32).err();
+    let refused = grantor.ask(&scope, &production(), MINUTE, 32).err();
     assert_eq!(refused, Some(approval::Error::Pending));
     assert_eq!(refused.map(|error| error.recovery()), Some(Recovery::Restart));
 
@@ -664,13 +850,13 @@ fn a_consumption_or_the_end_of_an_instance_frees_its_slot() {
     }
     grantor.approved_by_alice(&first, 32);
     grantor
-        .consume(&mut scope, &first.id, DEPLOY, 33)
+        .consume(&mut scope, &first.id, &production(), 33)
         .expect("a consumption");
     assert!(matches!(grantor.deploy(&scope, "deploy-1", 33), Outcome::Accepted(_)));
     let scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
     grantor.committed(&scope, 34);
     assert_eq!(
-        grantor.ask(&scope, DEPLOY, MINUTE, 34).err(),
+        grantor.ask(&scope, &production(), MINUTE, 34).err(),
         Some(approval::Error::Pending)
     );
 
@@ -689,15 +875,15 @@ fn concurrent_requests_at_the_limit_commit_at_most_the_limit() {
     for _ in 1..PENDING_MAX {
         grantor.committed(&scope, 31);
     }
-    let (first, first_plan, _) = grantor.ask(&scope, DEPLOY, MINUTE, 32).expect("a request");
-    let (second, second_plan, _) = grantor.ask(&scope, DEPLOY, MINUTE, 32).expect("a request");
+    let (first, first_plan, _) = grantor.ask(&scope, &production(), MINUTE, 32).expect("a request");
+    let (second, second_plan, _) = grantor.ask(&scope, &production(), MINUTE, 32).expect("a request");
     assert!(matches!(
         grantor.world.commit((first, first_plan)),
         Outcome::Accepted(_)
     ));
     assert!(matches!(grantor.world.commit((second, second_plan)), Outcome::Conflict));
     assert_eq!(
-        grantor.ask(&scope, DEPLOY, MINUTE, 33).err(),
+        grantor.ask(&scope, &production(), MINUTE, 33).err(),
         Some(approval::Error::Pending)
     );
 }
@@ -718,9 +904,10 @@ fn after_a_restore_the_agent_asks_again() {
     grantor.committed(&scope, 36);
 }
 
-/// Contract: with a threshold, an operation whose cost is over it needs an approval of the owner, and the approval binds
-/// the cost: an approval of one cost does not serve an operation of another cost. An operation at the threshold or
-/// under it needs no approval.
+/// Contract: with a threshold, an operation whose cost is over it needs an approval of the owner, and the cost is the
+/// value of the cost field of its type. The approval binds the cost: an approval of one cost does not serve an
+/// operation of another cost, and the charge of the operation is the cost field of the approved operation. An operation
+/// at the threshold or under it needs no approval.
 #[test]
 fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
     let above = Permission {
@@ -731,7 +918,7 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
     let small = grantor.charged(50, 31).expect("a charge");
     assert!(!small.needs_approval());
     assert_eq!(
-        grantor.ask(&small, DEPLOY, MINUTE, 31).err(),
+        grantor.ask(&small, &payment(50), MINUTE, 31).err(),
         Some(approval::Error::NotRequired)
     );
     assert!(matches!(grantor.paid(&small, "pay-1", 31), Outcome::Accepted(_)));
@@ -743,15 +930,25 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
         large.propose(operation, Value::Null, at(32)).err(),
         Some(transition::Error::Approval)
     );
-    let instance = grantor.committed(&large, 32);
+    assert_eq!(
+        grantor.ask(&large, &production(), MINUTE, 32).err(),
+        Some(approval::Error::Cost),
+        "a type with no cost field pays no budget"
+    );
+    let instance = grantor.committed_of(&large, &payment(60), 32);
     grantor.approved_by_alice(&instance, 33);
     let mut other = grantor.charged(70, 34).expect("a charge");
     assert_eq!(
-        grantor.consume(&mut other, &instance.id, DEPLOY, 34),
+        grantor.consume(&mut other, &instance.id, &payment(70), 34),
         Err(approval::Error::Operation)
     );
+    assert_eq!(
+        grantor.consume(&mut other, &instance.id, &payment(60), 34),
+        Err(approval::Error::Cost),
+        "the charge is the cost field of the operation"
+    );
     grantor
-        .consume(&mut large, &instance.id, DEPLOY, 34)
+        .consume(&mut large, &instance.id, &payment(60), 34)
         .expect("a consumption");
     assert!(matches!(grantor.paid(&large, "pay-2", 34), Outcome::Accepted(_)));
 }

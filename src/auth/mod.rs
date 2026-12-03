@@ -181,6 +181,8 @@ struct Inner<S> {
     platforms: Vec<Fetched<crate::agent::Platform>>,
     /// The workload authority of hosted agents ([`Builder::workloads`]).
     workloads: Option<Box<Workloads>>,
+    /// The declared types of operation ([`Builder::operation`]).
+    operations: Box<[crate::approval::Type]>,
     limits: Limits,
     /// The handle that each read clones.
     store: S,
@@ -209,6 +211,7 @@ pub struct Builder {
     remote: crate::agent::Remote,
     platforms: Vec<Fetched<crate::agent::Platform>>,
     workloads: Option<Box<Workloads>>,
+    operations: Vec<crate::approval::Type>,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -255,6 +258,17 @@ impl Builder {
     #[must_use]
     pub fn authorization(mut self, policy: impl crate::authz::Policy + Send + Sync + 'static) -> Self {
         self.authorization = Some(Authorization(Arc::new(policy)));
+        self
+    }
+
+    /// A type of operation that an agent can ask its owner to approve ([`crate::approval::Type`]). Declare each version
+    /// that a route of the site executes: a request names the type and the version, and the route builds the operation
+    /// with [`Auth::operation_type`]. Two declarations of one type and version refuse at the build.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn operation(mut self, declared: crate::approval::Type) -> Self {
+        self.operations.push(declared);
         self
     }
 
@@ -410,6 +424,8 @@ impl Builder {
     ///   is not the relying party ID or a subdomain of it.
     /// - [`Error::Profile`] if the store declares a binding that the core refuses, and [`Error::Driver`] if a driver
     ///   does not start. [`Error::Store`] if a read fails.
+    /// - [`Error::Approval`] with [`approval::Error::Type`](crate::approval::Error::Type) for two declarations of one
+    ///   type and version ([`Builder::operation`]).
     pub async fn build<S, C>(
         self,
         store: S,
@@ -422,6 +438,12 @@ impl Builder {
     {
         let now = clock();
         now.bound().ok_or(Error::Clock)?;
+        let unique = self.operations.iter().enumerate().all(|(at, declared)| {
+            !self.operations[..at]
+                .iter()
+                .any(|other| other.id() == declared.id() && other.version() == declared.version())
+        });
+        unique.ok_or(Error::Approval(crate::approval::Error::Type))?;
         let root = match self.random {
             Some(random) => random,
             None => system().ok_or(Error::Random)?,
@@ -553,6 +575,7 @@ impl Builder {
                 bearer: bearer.map(Box::new),
                 platforms: self.platforms,
                 workloads: self.workloads,
+                operations: self.operations.into_boxed_slice(),
                 limits: self.limits,
                 store,
                 clock: Box::new(clock),
@@ -774,6 +797,7 @@ impl Auth<()> {
             remote: crate::agent::Remote::Pairing,
             platforms: Vec::new(),
             workloads: None,
+            operations: Vec::new(),
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),

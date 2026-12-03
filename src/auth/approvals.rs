@@ -3,8 +3,9 @@
 //! approval with the operation.
 
 use super::{Auth, Error};
-use crate::approval::{self, Approvals, Approved, Instance, InstanceId, LIFETIME_MAX, Status};
+use crate::approval::{self, Approvals, Approved, Instance, InstanceId, LIFETIME_MAX, Operation, Status, Type};
 use crate::authz::Granted;
+use crate::id::{Id, OperationType};
 use crate::passkey::Assertion;
 use crate::session::Access;
 use crate::store::{Journal, Store};
@@ -15,10 +16,24 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Approvals::new(self.inner.grants.clone())
     }
 
-    /// A pending instance of the approval of the operation of `scope`, the checked request of an agent for an operation
-    /// that needs an approval, with the canonical description `description` and the cost `cost` that the agent states
-    /// for a permission with a budget. It ends after [`LIFETIME_MAX`], or at the end of the scope. It gives the instance
-    /// after its commit: send its owner to the approval page with `instance.id.text()`.
+    /// The declared type `id` at `version` ([`Builder::operation`](super::Builder::operation)). A request of an agent
+    /// names it, and the route that executes an operation builds the operation with it ([`Operation::new`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). A search of the declared types.
+    ///
+    /// # Errors
+    ///
+    /// [`approval::Error::Type`] if no declared type has the identifier and the version.
+    pub fn operation_type(&self, id: &Id<OperationType>, version: u64) -> Result<&Type, approval::Error> {
+        let mut declared = self.inner.operations.iter();
+        let found = declared.find(|declared| declared.id() == id && declared.version() == version);
+        found.ok_or(approval::Error::Type)
+    }
+
+    /// A pending instance of the approval of the typed operation `operation` of `scope`, the checked request of an agent
+    /// for an operation that needs an approval. For a permission with a budget, the cost is the value of the cost field
+    /// of the operation. It ends after [`LIFETIME_MAX`], or at the end of the scope. It gives the instance after its
+    /// commit: send its owner to the approval page with `instance.id.text()`.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of [`Approvals::request`] and one
     /// commit.
@@ -32,21 +47,21 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn approval_request(
         &self,
         scope: &Granted,
-        description: &[u8],
-        cost: Option<u64>,
+        operation: &Operation,
     ) -> Result<Instance, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
         let approvals = self.approvals();
-        let request = approvals.request(store, scope, description, cost, LIFETIME_MAX, now, random);
+        let request = approvals.request(store, scope, operation, LIFETIME_MAX, now, random);
         let (proposal, plan, instance) = request.await?;
         slot.commit(proposal, plan, now).await?;
         Ok(instance)
     }
 
-    /// The pending instance `id` for the review of its owner, the account of `access`. Show the description in full,
-    /// and ask for a passkey assertion with user verification over `instance.challenge()`.
+    /// The pending instance `id` for the review of its owner, the account of `access`. Show the card of its operation:
+    /// the title of its type, and each field with its label and its value. Then ask for a passkey assertion with user
+    /// verification over `instance.challenge()`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
     ///
@@ -109,10 +124,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(self.approvals().status(&mut self.store(), id, self.now()).await?)
     }
 
-    /// Consumes the approval of the instance `id` with the operation of `scope`, whose canonical description is
-    /// `description` ([`Approvals::consume`]). For a permission with a budget, charge the cost first
-    /// ([`Auth::charge`]). Then propose the operation with [`Granted::propose`], add its changes, and commit it on a
-    /// slot ([`Auth::slot`]): the approval and the operation commit together or not at all.
+    /// Consumes the approval of the instance `id` with the operation of `scope`, whose typed operation `operation` the
+    /// route builds from its own inputs ([`Approvals::consume`]). For a permission with a budget, charge the cost of
+    /// the operation first ([`Operation::cost`], [`Auth::charge`]). Then propose the operation with [`Granted::propose`],
+    /// add its changes, and commit it on a slot ([`Auth::slot`]): the approval and the operation commit together or not
+    /// at all.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Approvals::consume`].
     ///
@@ -124,11 +140,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         &self,
         scope: &mut Granted,
         id: &InstanceId,
-        description: &[u8],
+        operation: &Operation,
     ) -> Result<(), Error<<S as Store>::Error>> {
         let (approvals, mut store) = (self.approvals(), self.store());
-        Ok(approvals
-            .consume(&mut store, scope, id, description, self.now())
-            .await?)
+        Ok(approvals.consume(&mut store, scope, id, operation, self.now()).await?)
     }
 }

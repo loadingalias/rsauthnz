@@ -46,13 +46,14 @@ Run each command from the root of the repository.
 6. Ask for a payment:
 
    ```sh
-   cargo run --locked -p operation-approval --bin payment-agent -- pay 120.00 EUR DE89370400440532013000
+   cargo run --locked -p operation-approval --bin payment-agent -- pay 120.00 DE89370400440532013000
    ```
 
-   The agent prints the payment and the address of its approval page, `http://localhost:8090/approve?instance=…`
+   The amount is in euros. The agent prints the payment and the address of its approval page, `http://localhost:8090/approve?instance=…`
    with the 22 characters of the instance, and waits for at most 5 minutes.
-7. Open the address. The page shows the amount, the payee, the agent, and the exact operation that your passkey
-   signs. Select **Approve with a passkey**.
+7. Open the address. The page shows the card of the payment: its title, the amount, the payee in groups of four
+   characters, and the agent. Your passkey signs the digest of exactly these values and labels. Select **Approve with
+   a passkey**.
 8. The agent sends the payment. It prints `The bank answered 200 OK:` and the payment.
 
 The agent signs its first request 32 seconds or more after the start of the bank: the memory binding refuses each
@@ -63,15 +64,17 @@ longer than that.
 
 | Request | Answer |
 | --- | --- |
-| The payment of the approval | `200`, `{"paid":{"amount":…,"currency":…,"payee":…}}`, after one commit that consumes the approval and records the payment in the audit |
+| The payment of the approval | `200`, `{"paid":{"amount":…,"payee":…}}`, after one commit that consumes the approval and records the payment in the audit |
 | A payment with another amount or payee | `403`, `{"recovery":"refuse"}`. The approval stays for the approved payment |
 | A second payment with the same approval | `409`, `{"recovery":"restart"}`. The agent asks for a new approval |
 | A payment after the end of the approval, 5 minutes after the request | `409`, `{"recovery":"restart"}` |
 
-The bank builds the canonical description from the payment that it executes:
-`{"amount":"120.00","currency":"EUR","payee":"DE89370400440532013000"}`. The approval is valid only for the digest of
-the same description. An amount has two decimals, a currency has three capital letters, and a payee is an IBAN of 15
-to 34 capital letters and digits. Each other value refuses before any check of the agent.
+The bank declares one type of operation, `bank:payment` version 1, with the title `Payment` and two fields: `amount`,
+an amount of `iso4217:EUR` with 2 decimals and the cost field of the type, and `payee`, an IBAN
+([Declare a type of operation](operation-approval.md#declare-a-type-of-operation)). The payment route builds the typed
+operation of the payment that it executes, from its own inputs. The approval is valid only for the digest of the same
+operation. An amount has two decimals, and the type refuses a payee that is not an IBAN with valid check digits. Each
+other value refuses before any check of the agent.
 
 ## Run the check
 

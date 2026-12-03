@@ -88,6 +88,9 @@ kinds! {
     Purpose = 9, "purpose";
     /// The unit of a budget and of the cost of an operation, such as `iso4217:EUR`.
     Unit = 10, "unit";
+    /// A type of operation that an application declares for approvals, such as `bank:payment`
+    /// ([`crate::approval::Type`]).
+    OperationType = 11, "operation-type";
 }
 
 /// An identifier of kind `K`: a namespace and a value.

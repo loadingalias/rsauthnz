@@ -24,6 +24,7 @@ so it adds identifiers without a change to rsauthnz.
 | `Audience` | `Id<Audience>` | The service that accepts an artifact |
 | `Purpose` | `Id<Purpose>` | The purpose of an artifact or a key |
 | `Unit` | `Id<Unit>` | The unit of a budget and of the cost of an operation, such as `iso4217:EUR` |
+| `OperationType` | `Id<OperationType>` | A type of operation that an application declares for approvals, such as `bank:payment` ([Declare a type of operation](operation-approval.md#declare-a-type-of-operation)) |
 
 `Id::new(namespace, value)` refuses a part outside its rule:
 

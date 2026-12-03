@@ -2112,7 +2112,7 @@ fn origin_host(origin: &str, localhost: bool) -> Option<&str> {
 
 /// Whether `text` is a domain name in lowercase ASCII: labels of 1 to 63 letters, digits, and hyphens, with no hyphen
 /// at an end, and at most 253 bytes.
-fn domain(text: &str) -> bool {
+pub(crate) fn domain(text: &str) -> bool {
     text.len() <= 253
         && text.split('.').all(|label| {
             (1..=63).contains(&label.len())
