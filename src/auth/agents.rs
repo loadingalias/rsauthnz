@@ -411,9 +411,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Signature`] if the replay insert refuses, or
-    /// [`Error::Outcome`] with [`Recovery::Refuse`] if its outcome is unknown. [`Error::Grant`] for each refusal of the
-    /// check.
+    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Overload`] if the share of the agent key or the
+    /// replay store is full of live records ([`httpsig::Error::Full`]). [`Error::Signature`] for each other refusal of
+    /// the replay insert, or [`Error::Outcome`] with [`Recovery::Refuse`] if its outcome is unknown. [`Error::Grant`]
+    /// for each refusal of the check.
     pub async fn signed_agent(
         &self,
         checked: httpsig::Checked,
@@ -421,6 +422,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         resource: &Id<Resource>,
     ) -> Result<Granted, Error<<S as Store>::Error>> {
         let evidence = checked.accept(&mut self.store()).await.map_err(|error| match error {
+            httpsig::AcceptError::Refused(httpsig::Error::Full) => Error::Overload,
             httpsig::AcceptError::Refused(error) => Error::Signature(error),
             httpsig::AcceptError::Unknown(_) => Error::Outcome(Recovery::Refuse),
         })?;

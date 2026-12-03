@@ -30,8 +30,8 @@ use rsauthnz::id::AuthorityVersion;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
-    Isolation, Journal, JournalWrite, Kind, Record, Restore, Sequence, Store, audit_record, intent_records, outcome_of,
-    outcome_record, policy_key,
+    Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Store, audit_record, intent_records,
+    outcome_of, outcome_record, policy_key,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -327,6 +327,7 @@ impl Open {
     }
 
     /// The replay insert of `insert` at the reading `now` (guide step 4), in the step that the lock of the binding holds.
+    /// The removal of an ended record that makes room goes into the frame of the insert.
     fn insert(&mut self, insert: &Insert, now: Reading) -> Result<Inserted, Error> {
         if !insert.admits(self.records.by_key.get(&store::floor_key()), self.instance) {
             return Ok(Inserted::Floor);
@@ -334,13 +335,15 @@ impl Open {
         if self.records.by_key.contains_key(insert.key()) {
             return Ok(Inserted::Present);
         }
-        if !self.records.room(insert.key()) {
+        let Some(reclaimed) = self.records.reclaims([insert.key()], &[], now.earliest().ok()) else {
             return Ok(Inserted::Full);
-        }
+        };
         if store::expired(Some(insert.deadline()), now) {
             return Ok(Inserted::Expired);
         }
-        self.write(vec![(insert.key().clone(), Some(insert.record()))], None)?;
+        let mut writes: Vec<_> = reclaimed.into_iter().map(|key| (key, None)).collect();
+        writes.push((insert.key().clone(), Some(insert.record())));
+        self.write(writes, None)?;
         Ok(Inserted::Accepted)
     }
 
@@ -355,41 +358,54 @@ impl Open {
         now: Reading,
     ) -> Result<Commit, Error> {
         let answer = match self.answer(proposal, instance, now)? {
-            Some(answer) => answer,
-            None => {
-                self.write(writes(proposal, retention)?, fault)?;
+            Err(answer) => answer,
+            Ok(reclaimed) => {
+                let mut frame: Vec<_> = reclaimed.into_iter().map(|key| (key, None)).collect();
+                frame.extend(writes(proposal, retention)?);
+                self.write(frame, fault)?;
                 Commit::Accepted
             }
         };
         fault.map_or(Ok(answer), |fault| Err(Error::Fault(fault)))
     }
 
-    /// The answer of a commit of `proposal` at the reading `now` that writes nothing, or `None` for a commit that writes.
-    fn answer(&self, proposal: &Proposal, instance: Instance, now: Reading) -> Result<Option<Commit>, Error> {
+    /// The answer of a commit of `proposal` at the reading `now` that writes nothing, or the ended records that a commit
+    /// that writes removes to make room ([`store::reclaim`]).
+    fn answer(&self, proposal: &Proposal, instance: Instance, now: Reading) -> Result<Result<Vec<Key>, Commit>, Error> {
         if instance != self.instance {
-            return Ok(Some(Commit::Superseded));
+            return Ok(Err(Commit::Superseded));
         }
         let (key, _) = outcome_record(proposal);
         if let Some(record) = self.records.by_key.get(&key) {
             let operation = outcome_of(&proposal.operation().id, record).ok_or(Error::Form)?;
-            return Ok(Some(Commit::Recorded(operation)));
+            return Ok(Err(Commit::Recorded(operation)));
         }
         let holds = proposal
             .dependencies()
             .iter()
             .all(|dependency| self.records.holds(dependency));
         if !holds {
-            return Ok(Some(Commit::Conflict));
+            return Ok(Err(Commit::Conflict));
         }
         // The lock of the binding holds the step, so no commit lands between the reading and the write.
         if store::expired(proposal.deadline(), now) {
-            return Ok(Some(Commit::Expired));
+            return Ok(Err(Commit::Expired));
         }
-        let fits = proposal.changes().iter().all(|change| match change {
-            Change::Write { key, .. } => self.records.room(key),
-            Change::End(_) => true,
+        let changed: Vec<&Key> = proposal
+            .changes()
+            .iter()
+            .map(|change| match change {
+                Change::Write { key, .. } | Change::End(key) => key,
+            })
+            .collect();
+        let written = proposal.changes().iter().filter_map(|change| match change {
+            Change::Write { key, .. } => Some(key),
+            Change::End(_) => None,
         });
-        Ok((!fits).then_some(Commit::Full))
+        Ok(self
+            .records
+            .reclaims(written, &changed, now.earliest().ok())
+            .ok_or(Commit::Full))
     }
 
     /// Appends `writes` to the store log as one frame, syncs the file, and applies them. With
@@ -463,24 +479,74 @@ impl Records {
         self.by_key.insert(key, record);
     }
 
-    /// Whether a new record at `key` fits [`CAPACITY`]. A key of another kind than [`Kind::Signature`], and a key that a
-    /// record has, need no room.
-    fn room(&self, key: &Key) -> bool {
-        let Some(share) = store::share(key) else {
-            return true;
-        };
-        // The keys of a prefix are adjacent in the order of the map, so each count reads only the keys of its prefix.
-        let count = |prefix: &[u8]| {
-            let start = Kind::Signature
-                .key(prefix.get(1..).unwrap_or_default())
-                .expect("a prefix of a key is a valid key");
-            self.by_key
-                .range(start..)
-                .take_while(|(key, _)| key.as_bytes().starts_with(prefix))
-                .count()
-        };
-        // The writes run one at a time under the lock, so one shard counts the whole store.
-        self.by_key.contains_key(key) || CAPACITY.admits(count(&[Kind::Signature as u8]), count(share))
+    /// The records of [`Kind::Signature`] whose keys start with `prefix`. The keys of a prefix are adjacent in the order
+    /// of the map, so the read touches only the keys of its prefix.
+    fn signatures<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = (&'a Key, &'a Record)> {
+        let start = Kind::Signature
+            .key(prefix.get(1..).unwrap_or_default())
+            .expect("a prefix of a key is a valid key");
+        self.by_key
+            .range(start..)
+            .take_while(move |(key, _)| key.as_bytes().starts_with(prefix))
+    }
+
+    /// The ended records that a step removes so that the new records at `written` fit [`CAPACITY`] (guide step 4): for
+    /// each record of [`Kind::Signature`] that does not fit, the ended record with the earliest end where
+    /// [`store::reclaim`] gives, and never a record at a key of `kept`. A record has ended when its end is before
+    /// `before`. A key of another kind, and a key that a record has, need no room. `None` when a record does not fit and
+    /// no record there has ended. The writes run one at a time under the lock, so one shard counts the whole store.
+    fn reclaims<'a>(
+        &self,
+        written: impl IntoIterator<Item = &'a Key>,
+        kept: &[&Key],
+        before: Option<Duration>,
+    ) -> Option<Vec<Key>> {
+        let (mut added, mut removed): (Vec<&Key>, Vec<Key>) = (Vec::new(), Vec::new());
+        let open = |key: &Key, removed: &[Key]| !removed.contains(key) && !kept.contains(&key);
+        for key in written {
+            let Some(share) = store::share(key) else {
+                continue;
+            };
+            if self.by_key.contains_key(key) || added.contains(&key) {
+                continue;
+            }
+            let count = |prefix: &[u8]| {
+                let held = self.signatures(prefix).count();
+                let added = added
+                    .iter()
+                    .filter(|other| other.as_bytes().starts_with(prefix))
+                    .count();
+                let gone = removed
+                    .iter()
+                    .filter(|other| other.as_bytes().starts_with(prefix))
+                    .count();
+                held.saturating_add(added).saturating_sub(gone)
+            };
+            let ended = |end: Duration| before.is_some_and(|before| end < before);
+            let reclaimed = match store::reclaim(&CAPACITY, count(&[Kind::Signature as u8]), count(share)) {
+                None => None,
+                Some(Reclaim::Share) => Some(
+                    self.signatures(share)
+                        .filter_map(|(key, record)| Some((record.end?, key)))
+                        .filter(|(end, key)| ended(*end) && open(key, &removed))
+                        .min()?
+                        .1
+                        .clone(),
+                ),
+                Some(Reclaim::Shard) => Some(
+                    self.ends
+                        .get(&Kind::Signature)?
+                        .iter()
+                        .take_while(|(end, _)| ended(*end))
+                        .find(|(_, key)| open(key, &removed))?
+                        .1
+                        .clone(),
+                ),
+            };
+            removed.extend(reclaimed);
+            added.push(key);
+        }
+        Some(removed)
     }
 
     /// Whether `dependency` holds (guide step 4.3).

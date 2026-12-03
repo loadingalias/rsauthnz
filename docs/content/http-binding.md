@@ -88,7 +88,7 @@ application goes through `auth.admit_cli(credential, proof, &call)`.
 
 | Refusal | Answer |
 | --- | --- |
-| No free commit driver and no place in the queue, the share of one passkey is full, the commit budget is empty, the sign-in options wait for the replay floor, or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
+| No free commit driver and no place in the queue, the share of one passkey is full, the replay share of an agent key or the replay store holds only live records, the commit budget is empty, the sign-in options wait for the replay floor, or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
 | A cookie that serves no session: unknown, ended, or reused | `403`, `{"recovery":"refuse"}`, and the cookie ends |
 | No session cookie | `403`, `{"recovery":"refuse"}` |
 | A commit that conflicts, or whose lost reply the driver proves uncommitted | `409`, `{"recovery":"restart"}` |

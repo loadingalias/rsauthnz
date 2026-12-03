@@ -78,14 +78,14 @@ use core::mem;
 use core::num::NonZeroUsize;
 use core::ops::{Bound, RangeBounds};
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
-    Isolation, Journal, JournalWrite, Kind, Record, Restore, Sequence, Size, Store,
+    Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Size, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, OperationId, Proposal};
@@ -198,11 +198,74 @@ impl core::error::Error for Error {}
 #[derive(Clone, Debug)]
 pub struct Snapshot(State);
 
-/// The state of the simulated store. A crash keeps it, and a restart loses it.
-#[derive(Clone, Debug, Default)]
+/// The state of the simulated store. A crash keeps it, and a restart loses it. Each write and each removal of a record
+/// goes through [`State::put`] and [`State::take`], which keep the index of the ends.
+#[derive(Clone, Debug)]
 struct State {
     /// The records, the policy, audit, outcome, and intent records included.
     records: BTreeMap<Key, Record>,
+    /// The records of [`Kind::Signature`] in the order of their ends.
+    ends: Ends,
+}
+
+/// One entry of [`Ends`]: the end of a record, `Duration::MAX` for no end, and its key.
+type Ended = (Duration, Key);
+
+/// The records of [`Kind::Signature`] of a state in the order of their ends, in each shard of a capacity and in each
+/// share. A count is the size of a set, and the ended record with the earliest end is the first one of its set
+/// ([`store::reclaim`]). So a step counts in O(1) and reclaims in O(log n).
+#[derive(Clone, Debug)]
+struct Ends {
+    /// The capacity whose shards the sets follow.
+    capacity: Capacity,
+    /// The set of each shard, in the order of [`Capacity::shard`].
+    shards: Vec<BTreeSet<Ended>>,
+    /// The set of each share that holds a record.
+    shares: BTreeMap<Box<[u8]>, BTreeSet<Ended>>,
+}
+
+impl Ends {
+    fn new(capacity: Capacity) -> Self {
+        Self {
+            capacity,
+            shards: vec![BTreeSet::new(); capacity.shards.get()],
+            shares: BTreeMap::new(),
+        }
+    }
+
+    /// The set of the shard and the set of the share of `key`, a key of [`Kind::Signature`].
+    fn sets(&mut self, key: &Key) -> (&mut BTreeSet<Ended>, &mut BTreeSet<Ended>) {
+        let share = store::share(key).expect("an index key is a key of a signature");
+        let shard = self.capacity.shard(key).expect("an index key is a key of a signature");
+        let share = self.shares.entry(share.into()).or_default();
+        (&mut self.shards[shard], share)
+    }
+
+    fn add(&mut self, key: &Key, end: Option<Duration>) {
+        let entry = (end.unwrap_or(Duration::MAX), key.clone());
+        let (shard, share) = self.sets(key);
+        shard.insert(entry.clone());
+        share.insert(entry);
+    }
+
+    fn remove(&mut self, key: &Key, end: Option<Duration>) {
+        let entry = (end.unwrap_or(Duration::MAX), key.clone());
+        let (shard, share) = self.sets(key);
+        shard.remove(&entry);
+        share.remove(&entry);
+        let share = store::share(key).expect("an index key is a key of a signature");
+        if self.shares.get(share).is_some_and(BTreeSet::is_empty) {
+            self.shares.remove(share);
+        }
+    }
+
+    /// The set of the shard of `key`, and the set of its share, empty for a share with no record.
+    fn of(&self, key: &Key) -> (&BTreeSet<Ended>, &BTreeSet<Ended>) {
+        static EMPTY: BTreeSet<Ended> = BTreeSet::new();
+        let share = store::share(key).expect("an index key is a key of a signature");
+        let shard = self.capacity.shard(key).expect("an index key is a key of a signature");
+        (&self.shards[shard], self.shares.get(share).unwrap_or(&EMPTY))
+    }
 }
 
 /// The outcome retention of a new binding. Each audit and outcome record ends at the estimate of the audit time of its
@@ -223,33 +286,90 @@ const CAPACITY: Capacity = Capacity {
 };
 
 impl State {
-    /// Whether a new record at `key` fits `capacity`. A key of another kind than [`Kind::Signature`], and a key that a
-    /// record has, need no room.
-    fn room(&self, key: &Key, capacity: Capacity) -> bool {
-        let Some(share) = store::share(key) else {
-            return true;
-        };
-        // One shard counts each record of the kind.
-        let signatures = self.signatures(&[Kind::Signature as u8]);
-        let in_shard = if capacity.shards == NonZeroUsize::MIN {
-            signatures.count()
-        } else {
-            let shard = capacity.shard(key);
-            signatures.filter(|other| capacity.shard(other) == shard).count()
-        };
-        self.records.contains_key(key) || capacity.admits(in_shard, self.signatures(share).count())
+    /// An empty state whose index follows `capacity`.
+    fn new(capacity: Capacity) -> Self {
+        Self {
+            records: BTreeMap::new(),
+            ends: Ends::new(capacity),
+        }
     }
 
-    /// The keys of the records of [`Kind::Signature`] that start with `prefix`. The keys of a prefix are adjacent in the
-    /// order of the map, so the read touches only the keys of its prefix.
-    fn signatures<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a Key> {
-        let start = Kind::Signature
-            .key(prefix.get(1..).unwrap_or_default())
-            .expect("a prefix of a key is a valid key");
-        self.records
-            .range(start..)
-            .take_while(move |(key, _)| key.as_bytes().starts_with(prefix))
-            .map(|(key, _)| key)
+    /// Builds the index again when it follows another capacity than `capacity`: a capacity that a binding set after its
+    /// first records, or a snapshot of another capacity.
+    fn follow(&mut self, capacity: Capacity) {
+        if self.ends.capacity != capacity {
+            self.ends = Ends::new(capacity);
+            for (key, record) in &self.records {
+                if store::share(key).is_some() {
+                    self.ends.add(key, record.end);
+                }
+            }
+        }
+    }
+
+    /// Writes `record` at `key`.
+    fn put(&mut self, key: Key, record: Record) {
+        if store::share(&key).is_some() {
+            if let Some(old) = self.records.get(&key) {
+                self.ends.remove(&key, old.end);
+            }
+            self.ends.add(&key, record.end);
+        }
+        self.records.insert(key, record);
+    }
+
+    /// Removes the record at `key`, and gives it.
+    fn take(&mut self, key: &Key) -> Option<Record> {
+        let record = self.records.remove(key)?;
+        if store::share(key).is_some() {
+            self.ends.remove(key, record.end);
+        }
+        Some(record)
+    }
+
+    /// The ended records that a step removes so that the new records at `written` fit the capacity: for each record of
+    /// [`Kind::Signature`] that does not fit, the ended record with the earliest end where [`store::reclaim`] gives,
+    /// and never a record at a key of `kept`. A record has ended when its end is before `before`. A key of another kind,
+    /// and a key that a record has, need no room. `None` when a record does not fit and no record there has ended.
+    fn reclaims<'a>(
+        &self,
+        written: impl IntoIterator<Item = &'a Key>,
+        kept: &[&Key],
+        before: Option<Duration>,
+    ) -> Option<Vec<Key>> {
+        let capacity = self.ends.capacity;
+        let (mut added, mut removed): (Vec<&Key>, Vec<Key>) = (Vec::new(), Vec::new());
+        for key in written {
+            let Some(share) = store::share(key) else {
+                continue;
+            };
+            if self.records.contains_key(key) || added.contains(&key) {
+                continue;
+            }
+            let shard = capacity.shard(key);
+            let (in_shard, in_share) = self.ends.of(key);
+            // The counts after the earlier records of the step.
+            let count = |base: usize, same: &dyn Fn(&Key) -> bool| {
+                let added = added.iter().filter(|other| same(other)).count();
+                let removed = removed.iter().filter(|other| same(other)).count();
+                base.saturating_add(added).saturating_sub(removed)
+            };
+            let records = count(in_shard.len(), &|other| capacity.shard(other) == shard);
+            let held = count(in_share.len(), &|other| store::share(other) == Some(share));
+            if let Some(at) = store::reclaim(&capacity, records, held) {
+                let set = match at {
+                    Reclaim::Share => in_share,
+                    Reclaim::Shard => in_shard,
+                };
+                let (_, ended) = set
+                    .iter()
+                    .take_while(|(end, _)| before.is_some_and(|before| *end < before))
+                    .find(|(_, other)| !removed.contains(other) && !kept.contains(&other))?;
+                removed.push(ended.clone());
+            }
+            added.push(key);
+        }
+        Some(removed)
     }
 
     /// Whether `dependency` holds in the current state.
@@ -454,7 +574,7 @@ impl Binding {
     /// The conditional atomic commit of `request` with the instance number `instance`.
     fn apply(&mut self, request: Request, instance: Instance) -> Commit {
         // The clock of the step, which the commit compares after its dependencies.
-        let expired = self.expires(request.deadline);
+        let now = self.now();
         let state = &mut self.store;
         if instance != self.instance {
             return Commit::Superseded;
@@ -469,16 +589,25 @@ impl Binding {
         if !request.dependencies.iter().all(|dependency| state.holds(dependency)) {
             return Commit::Conflict;
         }
-        if expired {
+        if now.expires(request.deadline) {
             return Commit::Expired;
         }
-        let capacity = self.capacity;
-        let fits = request.changes.iter().all(|change| match change {
-            Change::Write { key, .. } => state.room(key, capacity),
-            Change::End(_) => true,
+        let kept: Vec<&Key> = request
+            .changes
+            .iter()
+            .map(|change| match change {
+                Change::Write { key, .. } | Change::End(key) => key,
+            })
+            .collect();
+        let written = request.changes.iter().filter_map(|change| match change {
+            Change::Write { key, .. } => Some(key),
+            Change::End(_) => None,
         });
-        if !fits {
+        let Some(reclaimed) = state.reclaims(written, &kept, now.ended()) else {
             return Commit::Full;
+        };
+        for key in &reclaimed {
+            state.take(key);
         }
         for change in request.changes {
             match change {
@@ -487,26 +616,29 @@ impl Binding {
                     version,
                     end,
                     data,
-                } => state.records.insert(key, Record { version, end, data }),
-                Change::End(key) => state.records.remove(&key),
-            };
+                } => state.put(key, Record { version, end, data }),
+                Change::End(key) => {
+                    state.take(&key);
+                }
+            }
         }
-        state.records.extend(request.records);
+        for (key, record) in request.records {
+            state.put(key, record);
+        }
         Commit::Accepted
     }
 
-    /// Whether a commit or an insert with `deadline` refuses at the clock of the binding: its clock record, or the
-    /// reading of its clock.
-    fn expires(&self, deadline: Option<Duration>) -> bool {
+    /// The clock of one atomic step: the clock record, or one reading of the clock.
+    fn now(&self) -> Now {
         match self.record {
-            Some(record) => deadline.is_some_and(|deadline| record >= deadline),
-            None => store::expired(deadline, (self.clock.0)()),
+            Some(record) => Now::Record(record),
+            None => Now::Reading((self.clock.0)()),
         }
     }
 
     /// The atomic replay insert of `insert` ([`Store::insert_replay`]).
     fn insert(&mut self, insert: &Insert) -> Inserted {
-        let expired = self.expires(Some(insert.deadline()));
+        let now = self.now();
         let state = &mut self.store;
         if !insert.admits(state.records.get(&store::floor_key()), self.instance) {
             return Inserted::Floor;
@@ -514,14 +646,45 @@ impl Binding {
         if state.records.contains_key(insert.key()) {
             return Inserted::Present;
         }
-        if !state.room(insert.key(), self.capacity) {
+        let Some(reclaimed) = state.reclaims([insert.key()], &[], now.ended()) else {
             return Inserted::Full;
-        }
-        if expired {
+        };
+        if now.expires(Some(insert.deadline())) {
             return Inserted::Expired;
         }
-        state.records.insert(insert.key().clone(), insert.record());
+        for key in &reclaimed {
+            state.take(key);
+        }
+        state.put(insert.key().clone(), insert.record());
         Inserted::Accepted
+    }
+}
+
+/// The clock of one atomic step of a binding.
+#[derive(Clone, Copy, Debug)]
+enum Now {
+    /// The clock record of a binding with [`store::Clock::Record`].
+    Record(Duration),
+    /// One reading of the clock of a binding with [`store::Clock::Step`].
+    Reading(Reading),
+}
+
+impl Now {
+    /// Whether a commit or an insert with `deadline` refuses at this clock.
+    fn expires(self, deadline: Option<Duration>) -> bool {
+        match self {
+            Self::Record(record) => deadline.is_some_and(|deadline| record >= deadline),
+            Self::Reading(now) => store::expired(deadline, now),
+        }
+    }
+
+    /// The time before which a record has ended at this clock ([`store::reclaim`]): the clock record, or the earliest
+    /// time of the reading. A reading with no bound ends no record.
+    fn ended(self) -> Option<Duration> {
+        match self {
+            Self::Record(record) => Some(record),
+            Self::Reading(now) => now.earliest().ok(),
+        }
     }
 }
 
@@ -548,7 +711,7 @@ impl Memory {
     #[must_use]
     pub fn new(schedule: Schedule) -> Self {
         let binding = Arc::new(Mutex::new(Binding {
-            store: State::default(),
+            store: State::new(CAPACITY),
             journal: BTreeMap::new(),
             synced: Mark::EMPTY,
             head: Mark::EMPTY,
@@ -591,7 +754,10 @@ impl Memory {
     /// that the declaration holds for each record.
     #[must_use]
     pub fn with_capacity(self, capacity: Capacity) -> Self {
-        self.lock().capacity = capacity;
+        let mut binding = self.lock();
+        binding.capacity = capacity;
+        binding.store.follow(capacity);
+        drop(binding);
         self
     }
 
@@ -698,7 +864,7 @@ impl Subject for Memory {
         let mut binding = self.lock();
         binding.crash_all();
         binding.started = false;
-        binding.store = State::default();
+        binding.store = State::new(binding.capacity);
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -712,6 +878,8 @@ impl Subject for Memory {
         let mut binding = self.lock();
         if binding.next_instance().is_ok() {
             binding.store = snapshot.0.clone();
+            let capacity = binding.capacity;
+            binding.store.follow(capacity);
         }
     }
 
@@ -798,6 +966,12 @@ impl Store for Memory {
 
     async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
         let binding = self.serving()?;
+        if kind == Kind::Signature {
+            // The index gives the ended records of each shard first, with no read of a live one.
+            let shards = binding.store.ends.shards.iter();
+            let ended = shards.flat_map(|set| set.iter().take_while(|(end, _)| *end < before));
+            return Ok(ended.map(|(_, key)| key.clone()).take(limit.get()).collect());
+        }
         let prefix = kind.key(&[]).expect("a key of one byte is valid");
         Ok(binding
             .store
@@ -813,14 +987,15 @@ impl Store for Memory {
         if instance != binding.instance {
             return Ok(Expiry::Superseded);
         }
-        let records = &mut binding.store.records;
+        let state = &mut binding.store;
         let mut removed: usize = 0;
         for key in keys {
-            if records
+            if state
+                .records
                 .get(key)
                 .is_some_and(|record| record.end.is_some_and(|end| end < before))
             {
-                records.remove(key);
+                state.take(key);
                 removed = removed.strict_add(1);
             }
         }

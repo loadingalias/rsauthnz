@@ -489,9 +489,11 @@ impl fmt::Debug for Record {
     }
 }
 
-/// The declared capacity of the replay records of HTTP message signatures ([`Kind::Signature`]). An insert or a commit
-/// that does not fit refuses ([`Inserted::Full`], [`Commit::Full`]), and the binding never removes a live record to make
-/// space. The share bounds the records of one agent key in one audience, so one agent cannot fill the capacity.
+/// The declared capacity of the replay records of HTTP message signatures ([`Kind::Signature`]). When a new record of
+/// an insert or a commit does not fit, the atomic step first removes one ended record of its share, or of its shard
+/// ([`reclaim`]). An insert or a commit that still does not fit refuses ([`Inserted::Full`], [`Commit::Full`]), and the
+/// binding never removes a live record to make space. The share bounds the records of one agent key in one audience, so
+/// one agent cannot fill the capacity.
 ///
 /// The count has `shards` parts, so that concurrent inserts do not all write one counter. Each shard holds at most
 /// [`Capacity::shard_max`] records, and the records of one share fall in one shard ([`Capacity::shard`]). Each count is
@@ -550,6 +552,37 @@ pub fn share(key: &Key) -> Option<&[u8]> {
     (Kind::of(key) == Some(Kind::Signature))
         .then(|| key.as_bytes().get(..SHARE_BYTES))
         .flatten()
+}
+
+/// Where the atomic step of an insert or a commit reclaims room for a new record of [`Kind::Signature`] that does not
+/// fit ([`Capacity::admits`]), when the count of its shard is `records` and the count of its share is `share`: in its
+/// share when the share is full, else in its shard, or `None` when the record fits. The step removes one ended record
+/// there, the one with the earliest end, and counts again. A record has ended when its end is before the clock of the
+/// binding in that step: the earliest time of its reading with [`Clock::Step`], or its clock record with
+/// [`Clock::Record`]. A reading with no bound ends no record. One removal is the room of the new record, so the step
+/// stays bounded, and a full share frees itself with no expiry pass ([`expire`]). The removed record was in the full
+/// share or shard, so the new record then fits. A step that refuses removes nothing. A binding whose step holds a finite
+/// number of items keeps room for this removal, as it does for its own records.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub const fn reclaim(capacity: &Capacity, records: usize, share: usize) -> Option<Reclaim> {
+    if share >= capacity.share_max {
+        Some(Reclaim::Share)
+    } else if records >= capacity.shard_max() {
+        Some(Reclaim::Shard)
+    } else {
+        None
+    }
+}
+
+/// The records from which a step removes one ended record to make room ([`reclaim`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reclaim {
+    /// The share of the new record is full: an ended record of the share.
+    Share,
+    /// The shard of the new record is full: an ended record of the shard, of any share.
+    Shard,
 }
 
 /// The key of the replay floor record ([`Kind::ReplayFloor`]), which the commit driver writes at each start and each
@@ -651,7 +684,8 @@ pub enum Inserted {
     Floor,
     /// A record has the key: the signature is a repetition.
     Present,
-    /// The record does not fit the capacity of the binding ([`Capacity::admits`]).
+    /// The record does not fit the capacity of the binding ([`Capacity::admits`]), and its share or shard holds no
+    /// ended record to reclaim ([`reclaim`]).
     Full,
     /// The reading of the clock of the binding can be at or after the deadline, or has no bound ([`expired`]).
     Expired,
@@ -677,8 +711,8 @@ pub enum Commit {
     /// A newer instance owns the store. This request wrote nothing. Stop this writer.
     Superseded,
     /// A write of a new record of [`Kind::Signature`] does not fit the capacity of the binding
-    /// ([`Declaration::signatures`]), so the commit wrote nothing. The binding never removes a live record to make
-    /// space.
+    /// ([`Declaration::signatures`]), and its share or shard holds no ended record to reclaim ([`reclaim`]), so the
+    /// commit wrote nothing. The binding never removes a live record to make space.
     Full,
     /// The proposal has a deadline, and the reading of the clock of the binding at the commit can be at or after it, or
     /// has no bound ([`expired`]). The commit wrote nothing.
@@ -734,7 +768,8 @@ pub trait Store {
     /// 2. When a record has [`Insert::key`], give [`Inserted::Present`].
     /// 3. Count the records of [`Kind::Signature`] in the shard of the key ([`Capacity::shard`]) and the records of
     ///    [`Insert::share`]. When [`Capacity::admits`] of [`Declaration::signatures`] does not hold for the counts, give
-    ///    [`Inserted::Full`].
+    ///    [`Inserted::Full`] when no record has ended where [`reclaim`] gives. Else, when the reading of step 4 does
+    ///    not expire the insert, remove the ended record there with the earliest end: then the record fits.
     /// 4. Read the clock of the binding. When [`expired`] holds for [`Insert::deadline`] and the reading, give
     ///    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
     ///    [`Insert::deadline`].
@@ -761,7 +796,9 @@ pub trait Store {
     ///
     /// A write of a record of [`Kind::Signature`] that no record has yet takes room. When [`Capacity::admits`] does not
     /// hold for the count of these records in its shard ([`Capacity::shard`]) and the count of its share ([`share`]),
-    /// the commit gives [`Commit::Full`].
+    /// the commit removes one ended record where [`reclaim`] gives, after the checks of the outcome record and of the
+    /// dependencies, and counts again. When it still does not hold, the commit gives [`Commit::Full`] and writes nothing,
+    /// so it removes nothing either.
     ///
     /// For a proposal with a deadline ([`Proposal::deadline`]), the commit also reads the clock of the binding in the
     /// same step, after the checks of the outcome record and of the dependencies. It gives [`Commit::Expired`] when

@@ -285,15 +285,162 @@ async fn inserted<S: Subject>(binding: &mut S, insert: &Insert) -> Result<Insert
 /// The replay insert of the nonce `nonce` of the share `share`, of a signature created after the replay floor of a
 /// start at `now`. Its deadline is 1,200 seconds, after the clock of the case, and its record ends at 1,300 seconds.
 fn replay(share: u64, nonce: u64) -> Insert {
+    replay_until(share, nonce, 1_300)
+}
+
+/// The replay insert of the nonce `nonce` of the share `share`, as [`replay`] gives it, whose record ends at `end`
+/// seconds. Its deadline is 100 seconds before that end.
+fn replay_until(share: u64, nonce: u64, end: u64) -> Insert {
     let (mut share_digest, mut nonce_digest) = ([0; 32], [0; 32]);
     share_digest[..8].copy_from_slice(&share.to_be_bytes());
     nonce_digest[..8].copy_from_slice(&nonce.to_be_bytes());
     Insert::new(
         &share_digest,
         &nonce_digest,
-        Duration::from_secs(1_300),
-        Duration::from_secs(1_200),
+        Duration::from_secs(end),
+        Duration::from_secs(end.saturating_sub(100)),
         Duration::from_secs(1_100),
+    )
+}
+
+/// The end of a live record of [`replay_reclaim`], in seconds: after each clock of the case.
+const LIVE: u64 = 3_000;
+
+/// The capacity of `binding` as counts: the share, the bound of one shard, and the shards.
+fn counts<S: Subject>(binding: &S) -> Result<(u64, u64, u64), String> {
+    let capacity = binding.declaration().signatures;
+    let count = |count: usize| u64::try_from(count).map_err(|_| "the capacity has no 64-bit count".to_owned());
+    Ok((
+        count(capacity.share_max)?,
+        count(capacity.shard_max())?,
+        count(capacity.shards.get())?,
+    ))
+}
+
+/// A run on `binding` whose shard 0 is full: the shares `0`, `shards`, `2 * shards`, and so on, each with the records
+/// of its share, up to the bound of the shard. Each record lives to [`LIVE`], but the nonce `nonce` of the share
+/// `j * shards` ends at `end` for each `(j, nonce, end)` of `ended`. Then the clock of the binding reads 1,400 seconds,
+/// after each such end and before each deadline of a live record. It gives the number of shares of the full shard.
+async fn filled<S: Subject>(binding: S, ended: &[(u64, u64, u64)]) -> Result<(Run<S>, u64), String> {
+    let (share_max, shard_max, shards) = counts(&binding)?;
+    let mut run = Run::seeded(binding).await?;
+    let (mut held, mut share) = (0, 0);
+    while held < shard_max {
+        let records = share_max.min(shard_max.saturating_sub(held));
+        for nonce in 0..records {
+            let end = ended
+                .iter()
+                .find(|(at, number, _)| (*at, *number) == (share, nonce))
+                .map_or(LIVE, |(_, _, end)| *end);
+            ensure(
+                inserted(
+                    &mut run.binding,
+                    &replay_until(share.saturating_mul(shards), nonce, end),
+                )
+                .await?
+                    == Inserted::Accepted,
+                "a replay insert within the share and the bound of its shard refused",
+            )?;
+        }
+        held = held.saturating_add(records);
+        share = share.saturating_add(1);
+    }
+    run.binding.set_clock(Reading::new(
+        Duration::from_secs(1_400),
+        Some(Duration::from_secs(1)),
+        ReadingSource::Caller,
+    ));
+    Ok((run, share))
+}
+
+pub(super) async fn replay_reclaim<S: Subject>(make: &mut impl FnMut() -> S) -> Checked {
+    let (share_max, _, shards) = counts(&make())?;
+    let at = |share: u64| share.saturating_mul(shards);
+
+    // A full share: its own ended record goes, not the earlier one of another share of the shard.
+    let (mut run, held) = filled(make(), &[(0, 0, 1_350), (1, 0, 1_300)]).await?;
+    let (own, other) = (replay_until(at(0), 0, 1_350), replay_until(at(1), 0, 1_300));
+    ensure(
+        inserted(&mut run.binding, &replay_until(at(0), share_max, 1_350)).await? == Inserted::Expired,
+        "a replay insert after its deadline at a full share did not refuse",
+    )?;
+    ensure(
+        holds(&mut run.binding, own.key()).await?,
+        "a replay insert that refused at its deadline removed an ended record",
+    )?;
+    let new = replay_until(at(0), share_max, LIVE);
+    ensure(
+        inserted(&mut run.binding, &new).await? == Inserted::Accepted,
+        "a replay insert at a full share with an ended record refused",
+    )?;
+    ensure(
+        !holds(&mut run.binding, own.key()).await? && holds(&mut run.binding, new.key()).await?,
+        "a replay insert at a full share did not replace the ended record of the share with its own",
+    )?;
+    if held > 1 {
+        ensure(
+            holds(&mut run.binding, other.key()).await?,
+            "a replay insert at a full share removed a record of another share",
+        )?;
+    }
+    ensure(
+        inserted(
+            &mut run.binding,
+            &replay_until(at(0), share_max.saturating_add(1), LIVE),
+        )
+        .await?
+            == Inserted::Full,
+        "a replay insert at a share of live records did not refuse: the binding removed a live record",
+    )?;
+    ensure(
+        inserted(&mut run.binding, &own).await? != Inserted::Accepted && !holds(&mut run.binding, own.key()).await?,
+        "a removed signature landed again",
+    )?;
+
+    // A full shard: for a share with room, the ended record with the earliest end of the shard goes, for an insert
+    // and then for a commit. Then an insert and a commit at a shard of live records refuse, and the commit writes nothing.
+    let (mut run, held) = filled(make(), &[(0, 0, 1_300), (0, 1, 1_301)]).await?;
+    let (first, second) = (replay_until(at(0), 0, 1_300), replay_until(at(0), 1, 1_301));
+    let new = replay_until(at(held), 0, LIVE);
+    ensure(
+        inserted(&mut run.binding, &new).await? == Inserted::Accepted,
+        "a replay insert at a full shard with an ended record refused",
+    )?;
+    ensure(
+        !holds(&mut run.binding, first.key()).await?
+            && holds(&mut run.binding, second.key()).await?
+            && holds(&mut run.binding, new.key()).await?,
+        "a replay insert at a full shard did not replace its ended record with the earliest end",
+    )?;
+    let instance = run.driver.instance().map_err(failed("serving instance"))?;
+    let write = |share: u64, name: &str| {
+        let key = replay_until(at(share), 0, LIVE).key().clone();
+        let proposal = Build::new(name)
+            .writes_until(&key, 1, Some(Duration::from_secs(LIVE)))
+            .done();
+        (key, proposal)
+    };
+    let (key, proposal) = write(held.saturating_add(1), "reclaim-1");
+    ensure(
+        committed(&mut run.binding, &proposal, instance).await? == Commit::Accepted,
+        "a commit of a new replay record at a full shard with an ended record did not commit",
+    )?;
+    ensure(
+        !holds(&mut run.binding, second.key()).await? && holds(&mut run.binding, &key).await?,
+        "a commit at a full shard did not replace its ended record",
+    )?;
+    let (key, proposal) = write(held.saturating_add(2), "reclaim-2");
+    ensure(
+        committed(&mut run.binding, &proposal, instance).await? == Commit::Full,
+        "a commit of a new replay record at a shard of live records did not refuse",
+    )?;
+    ensure(
+        !holds(&mut run.binding, &key).await? && unrecorded(&mut run.binding, &proposal).await?,
+        "a commit that did not fit wrote a record",
+    )?;
+    ensure(
+        inserted(&mut run.binding, &replay_until(at(held.saturating_add(3)), 0, LIVE)).await? == Inserted::Full,
+        "a replay insert at a shard of live records did not refuse: the binding removed a live record",
     )
 }
 
@@ -346,13 +493,7 @@ pub(super) async fn replay_insert<S: Subject>(binding: S) -> Checked {
 }
 
 pub(super) async fn replay_capacity<S: Subject>(binding: S) -> Checked {
-    let capacity = binding.declaration().signatures;
-    let count = |count: usize| u64::try_from(count).map_err(|_| "the capacity has no 64-bit count");
-    let (share_max, shard_max, shards) = (
-        count(capacity.share_max)?,
-        count(capacity.shard_max())?,
-        count(capacity.shards.get())?,
-    );
+    let (share_max, shard_max, shards) = counts(&binding)?;
     let mut run = Run::seeded(binding).await?;
     // The first eight bytes of the digest of the share `n * shards` are that number, so the share is in shard 0. Each
     // share holds `share_max` records, up to the bound of the shard: the last share can hold fewer.

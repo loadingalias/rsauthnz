@@ -102,12 +102,16 @@ this map. The binding stores the records of each kind in the same way, the mark 
 4. For a proposal with a deadline, it reads the system clock, with a bound of one second, while it holds the lock. A
    reading that can be at or after the deadline gives `Commit::Expired`.
 5. For each write of a new replay record of a signature, it counts the keys of the kind and of the share in the map,
-   which keeps the keys in order. When `CAPACITY.admits(records, share)` does not hold, it gives `Commit::Full`.
-6. It appends one frame with each change, the audit record, each intent record, and the outcome record.
+   which keeps the keys in order. When `CAPACITY.admits(records, share)` does not hold, it chooses the ended record
+   with the earliest end where `store::reclaim` gives: from the share in key order, or from the index of the ends of
+   the kind for the shard. When no record there has ended, it gives `Commit::Full`.
+6. It appends one frame with each chosen removal, each change, the audit record, each intent record, and the outcome
+   record.
 7. It syncs the store log, applies the writes to the map, and gives `Commit::Accepted`.
 
-`Store::insert_replay` holds the same lock. It checks the floor of the current instance, the key, the capacity, and
-the system clock, in that order, then appends one frame with the record and syncs it. The binding reads its clock in
+`Store::insert_replay` holds the same lock. It checks the floor of the current instance, the key, the capacity with
+the reclaim of step 5, and the system clock, in that order, then appends one frame with the removal and the record and
+syncs it. The binding reads its clock in
 the step, so it has no clock record, and `Store::raise_clock` does nothing.
 
 ### 5. Keep audit and outcome records for their retention

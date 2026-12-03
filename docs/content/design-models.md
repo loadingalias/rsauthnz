@@ -20,7 +20,9 @@ left, revives no ended name, gives no account two names, and leaves no account w
 
 The [store clock model](../../models/store-clock/README.md) checks the deadline of a commit and of a replay insert at a
 store that reads no clock in its write. While a driver raises the clock record in time, each late write refuses. When
-every driver stops, a request in flight can land late, and the store still accepts each signature once.
+every driver stops, a request in flight can land late, and the store still accepts each signature once. An insert at
+a full share that removes an ended record in its own step keeps that property, and one that evicts a live record breaks
+it.
 
 The lost-reply model checks when recovery can tell a caller to start a fresh operation.
 It covers the race with a delayed first write, duplicate delivery, receipt expiry, and restore.

@@ -83,3 +83,48 @@ fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key(
         "a proof of another key refuses"
     );
 }
+
+/// Contract: the token endpoint commits the replay record of its DPoP proof with the token. When the share of the key
+/// holds only live records, the next token request gets `503` and no token, so the client sends it again later with a
+/// new proof.
+#[test]
+fn a_token_request_at_a_full_replay_share_gets_503_and_no_token() {
+    let site = Site::new("dpop-full");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    // The memory binding refuses each proof from before its start plus the skew and twice the bound.
+    site.advance(60);
+    let _one = site.routes.auth().store().with_capacity(Capacity {
+        records_max: 16,
+        share_max: 1,
+        shards: NonZeroUsize::MIN,
+    });
+    let query = format!(
+        "?response_type=code&client_id={CLIENT}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&resource={}&scope=doc.read",
+        encode(REDIRECT),
+        encode(MCP)
+    );
+    let approve = format!(
+        r#"{{"query":"{query}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+        START + 3_600
+    );
+    let key = Ed25519SecretKey::from_bytes([7; 32]);
+    let token_uri = format!("{ORIGIN}/oauth/token");
+    let media = "application/x-www-form-urlencoded";
+    let mut request = |jti: &str| {
+        let approved = site.post(&mut browser, "/oauth/approve", approve.as_bytes());
+        let code = parameter(member(&approved, "redirect"), "code").to_owned();
+        let form = format!(
+            "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={CLIENT}&code_verifier={VERIFIER}&resource={}",
+            encode(REDIRECT),
+            encode(MCP)
+        );
+        let proof = proof(&site, &key, "POST", &token_uri, None, jti);
+        site.machine_with("/oauth/token", media, form.as_bytes(), &[("dpop", &proof)])
+    };
+    let (status, issued) = request("t-1");
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let (status, refused) = request("t-2");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert!(!refused.contains("access_token"), "{refused}");
+}

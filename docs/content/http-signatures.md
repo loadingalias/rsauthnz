@@ -130,14 +130,20 @@ nonce, or the room, of another agent.
   at the same time ([The replay insert](storage.md#the-replay-insert)). It refuses once the clock of the store reaches
   `expires` plus the skew, also for a verifier that waited after its check.
 - **Retention.** A replay record ends at `expires` plus the skew and twice the bound of the reading of the verifier.
-  Run the expiry pass of the store ([Expiry](storage.md#expiry)), which removes each ended record.
+  The expiry pass of the store ([Expiry](storage.md#expiry)) removes each ended record. An insert into a full share or
+  shard also removes one ended record of it in its own step, so a full share frees itself with no expiry pass.
 - **Restart and restore.** A store that loses its records, such as the memory binding, sets a replay floor at each
   start, and each restore sets one. A signature created before the floor plus the skew refuses with `Floor`, so a
   captured request cannot repeat after a restart. For that short time, a new signature refuses too: the agent signs
   again.
 - **Capacity.** The store declares the most replay records, the most records of one agent key, and the shards of its
-  count (`Declaration::signatures`). A full shard or a full share refuses with `Full`, a retryable overload. The store
-  never holds more than the declared records, and it never removes a live record to make room.
+  count (`Declaration::signatures`). A shard or a share full of live records refuses with `Full`, a retryable
+  overload: `Auth` gives `Error::Overload`, and the route set answers `503` with `Retry-After: 1`. The store never
+  holds more than the declared records, and it never removes a live record to make room.
+- **Throughput of one agent.** A record lives for the window of its signature plus the skew and twice the bound. So
+  one agent key keeps at most `share_max` signed requests in that time. Sign each request with the shortest lifetime
+  that it needs: with a 10-second lifetime, the skew of 30 seconds, and a bound of 1 second, a record lives 42
+  seconds, and a share of 4,096 records keeps about 97 signed requests each second.
 
 A refused repetition does not show whether the first request committed. The operation identity of the transition
 shows it ([Make a transition](transitions.md)).
@@ -203,7 +209,7 @@ The caller can submit the signed request for verification again while its window
 | `Replayed` | The replay store holds the signature: the request is a repetition |
 | `Conflict` | The store confirmed that contention aborted this insert with no write. The binding can accept another request |
 | `Floor` | The store has no replay floor of its current start, or the signature was created before the floor. Sign again |
-| `Full` | The capacity of the replay store, or the share of the agent key, is full. The recovery is `Restart`: sign again later |
+| `Full` | The capacity of the replay store, or the share of the agent key, is full of live records. The recovery is `Restart`: sign again later. `Auth` gives `Error::Overload` |
 | `Grant(error)` | The grant check of `checked.check_agent` refused ([Errors](grants.md#errors)) |
 
 ## Operations

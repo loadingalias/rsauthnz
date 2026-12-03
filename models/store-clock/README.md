@@ -21,6 +21,7 @@ a pause, or a queue can delay it.
 | `Send`, `Land` | The decision of a commit reads its clock and sees its deadline ahead. The commit lands later and refuses when the record is at or after its deadline |
 | `Verify`, `Insert` | A verifier checks the window of a copy of one signature. The insert lands later and refuses when the record is at or after the end of the signature, or when the signature has a record |
 | `Begin`, `Remove` | An expiry pass reads its clock and raises the record to it. Later it removes the record of the signature when its end is before the earliest time of the reading |
+| `Reclaim` | The insert of another signature finds its share or shard full. In its own step, it removes the record of the signature when its end is before the clock record (A512) |
 | `Lose` | Each clock source loses its bound. Then no raise and no decision reads a clock |
 | `Tick` | Real time passes |
 
@@ -41,6 +42,8 @@ signature are the original request and its replay.
 | `StoreClock.NoLease_bad.cfg` | A raise with no lease | `NoLate` fails: real time passes the record between two raises |
 | `StoreClock.NoRecord_bad.cfg` | The deadline checked only before the send | `NoLate` fails: a delayed commit lands late while the updaters run |
 | `StoreClock.NoRaise_bad.cfg` | An expiry pass that does not raise the record, with stopped updaters | `Once` fails: a delayed replay lands after the removal of the first record |
+| `StoreClock.Reclaim_reach.cfg` | As `StoreClock.cfg` | The insert of another signature reclaims the ended record |
+| `StoreClock.Evict_bad.cfg` | A reclaim with no time condition, as an eviction of the oldest record to make space | `Once` fails: the replay lands after the eviction of the live record |
 
 ## The boundary
 
@@ -60,18 +63,19 @@ clock it has. The deadline of a clock record is shorter by the lease and twice t
 
 The [storage contract](../../docs/content/storage.md#a-store-with-no-clock-in-its-write) gives `Clock::Step` and
 `Clock::Record`, the primitive `Store::raise_clock`, and `Driver::raise_clock`. The conformance case `Clock` checks the
-record of a binding, and a memory binding with a clock record passes every case of the suite.
+record of a binding, and a memory binding with a clock record passes every case of the suite. `store::reclaim` gives
+the rule of `Reclaim`, and the conformance case `ReplayReclaim` checks it, also on a binding with a clock record.
 
 ## Evidence record
 
-2026-11-28, this Mac (macOS 27.2, aarch64), TLC2 Version 2026.11.15.002146 (rev: bc1b506), `cargo xtask model
-store-clock`, model files `sha256:69d615a92e6c6a8c38dcacba6661103e7815e186400b7f97513abf99908ef110` (12 files). Each
-profile gave its required result: the four main profiles passed with 0 states left on the queue, each `_bad` profile
-violated its one property, and each `_reach` profile reached its target.
+2026-12-03, this Mac (macOS 27.2.1, aarch64), TLC2 Version 2026.12.01.201816 (rev: faafd17), `cargo xtask model
+store-clock`, model files `sha256:f6255e0eabd7b6ce9097b51ae3fa303b3a17eceba7f82e1e6fc41085637287d9` (14 files), with
+the `Reclaim` action of A512. Each profile gave its required result: the four main profiles passed with 0 states left
+on the queue, each `_bad` profile violated its one property, and each `_reach` profile reached its target.
 
 | Profile | Distinct states |
 | --- | --- |
-| `StoreClock.cfg` | 120,754 |
-| `StoreClock.Raised.cfg` | 752,770 |
-| `StoreClock.Stall.cfg` | 439,466 |
-| `StoreClock.StallRaised.cfg` | 2,317,614 |
+| `StoreClock.cfg` | 157,354 |
+| `StoreClock.Raised.cfg` | 973,950 |
+| `StoreClock.Stall.cfg` | 541,216 |
+| `StoreClock.StallRaised.cfg` | 2,845,924 |

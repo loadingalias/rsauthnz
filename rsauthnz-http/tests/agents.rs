@@ -9,6 +9,7 @@
 )]
 mod authenticator;
 
+use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -31,6 +32,7 @@ use rsauthnz::id::{Action, AuthorityVersion, Id, Kind, Resource};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::retire::{self, Retirement};
 use rsauthnz::session::Access;
+use rsauthnz::store::Capacity;
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
@@ -395,6 +397,45 @@ impl Drop for Site {
     fn drop(&mut self) {
         let _removed = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Contract: a signed request of an agent whose replay share holds only live records gets `503` with `Retry-After: 1`,
+/// so the agent signs again later. When a record of the share has ended, the next request takes its room, with no
+/// expiry pass.
+#[test]
+fn a_signed_request_at_a_full_replay_share_waits_until_a_record_of_the_share_ends() {
+    let site = Site::new("full-share");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
+    let (_, credential) = site.granted(&mut browser, &key, permissions);
+    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+    site.advance(60);
+    let _one = site.routes.auth().store().with_capacity(Capacity {
+        records_max: 16,
+        share_max: 1,
+        shards: NonZeroUsize::MIN,
+    });
+    let signed = |nonce: u8| {
+        let request = Request::get("https://app.example/docs/doc-1")
+            .body(Vec::new())
+            .expect("a request");
+        site.signed(&key, &credential, request, nonce)
+    };
+    assert_eq!(site.agent(&signed(1)), Ok(()));
+    let refused = site.agent(&signed(2)).expect_err("a full share");
+    let response = refused.response(site.routes.site());
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    // The record of the first signature ends 92 seconds after its creation: its expiry after 60 seconds, the skew of an
+    // agent (30 seconds), and twice the bound of the clock. It has ended when the earliest time of the clock of the
+    // store, one bound before its estimate, is after that end.
+    site.advance(94);
+    assert_eq!(
+        site.agent(&signed(3)),
+        Ok(()),
+        "the next request takes the room of the ended record"
+    );
 }
 
 /// Contract: an agent that its owner approves on the loopback route and grants calls the site with signed requests.

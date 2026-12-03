@@ -7,7 +7,8 @@ EXTENDS Integers
 \* with a deadline, and a replay insert, refuse in their write when L is at or
 \* after their deadline. An expiry pass raises L to its own reading, then
 \* removes a replay record whose end is before the earliest time of that
-\* reading.
+\* reading. The insert of another signature at a full share or shard removes
+\* the record in its own step when its end is before the clock record.
 \*
 \* `now` is real time. A reading of an honest clock is within Bound of it. A
 \* request lands at any later time: a network, a pause, or a queue can delay
@@ -16,7 +17,9 @@ EXTENDS Integers
 \*
 \* Bad = "nolease" raises to the latest time of the reading, with no lease.
 \* Bad = "norecord" checks the deadline only before the send. Bad = "noraise"
-\* removes with no raise of the record first.
+\* removes with no raise of the record first. Bad = "evict" lets the insert of
+\* another signature remove the record with no time condition, as an eviction
+\* of the oldest record to make space does.
 CONSTANTS Bound, Lease, Period, Deadline, Expires, MaxTime, Live, Bad
 
 \* A signature refuses at the store from Expires, and its record ends after
@@ -106,8 +109,17 @@ Remove ==
   /\ present' = (present /\ ~(End < before))
   /\ UNCHANGED <<now, clock, raised, bounded, commit, landed, copy, accepted, before, event>>
 
+\* The insert of another signature finds its share or shard full. In its own
+\* step, it removes this record when its end is before the clock record, which
+\* the step reads as it reads it for its own deadline.
+Reclaim ==
+  /\ present /\ (Bad = "evict" \/ End < clock)
+  /\ present' = FALSE /\ event' = "reclaim"
+  /\ UNCHANGED <<now, clock, raised, bounded, commit, landed, copy, accepted, passing, before>>
+
 Next ==
-  Tick \/ Lose \/ Raise \/ Send \/ Land \/ Begin \/ Remove \/ \E c \in Copies : Verify(c) \/ Insert(c)
+  \/ Tick \/ Lose \/ Raise \/ Send \/ Land \/ Begin \/ Remove \/ Reclaim
+  \/ \E c \in Copies : Verify(c) \/ Insert(c)
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
@@ -115,7 +127,7 @@ TypeOK ==
   /\ commit \in {"idle", "sent", "accepted", "expired"} /\ landed \in 0..MaxTime
   /\ copy \in [Copies -> {"idle", "pending", "done"}] /\ present \in BOOLEAN
   /\ accepted \in 0..2 /\ passing \in BOOLEAN /\ before \in Times
-  /\ event \in {"none", "insert", "late insert"}
+  /\ event \in {"none", "insert", "late insert", "reclaim"}
 
 \* A commit with a deadline lands before its deadline.
 NoLate == commit = "accepted" => landed < Deadline
@@ -126,4 +138,6 @@ Once == accepted <= 1
 \* Witnesses: a commit and an insert land in time.
 NoAccept == commit /= "accepted"
 NoInsert == event /= "insert"
+\* Witness: an insert of another signature reclaims the ended record.
+NoReclaim == event /= "reclaim"
 =============================================================================

@@ -187,12 +187,18 @@ atomic step:
    after the deadline. Each driver raises the record, and the conformance case `Clock` checks it.
 5. For each write of a new record of [`Kind::Signature`], count the records of the kind in its shard
    ([`Capacity::shard`]) and the records of its share ([`store::share`]). When [`Capacity::admits`] does not hold for
-   the counts, give [`Commit::Full`].
-6. Write each [`Change`] of [`Proposal::changes`], the record of [`audit_record`], each record of
-   [`intent_records`], and the record of [`outcome_record`]. `Change::End` removes its record.
+   the counts, choose the ended record with the earliest end where [`store::reclaim`] gives: in the share when the
+   share is full, else in the shard. A record has ended when its end is before the clock of step 4: the earliest time
+   of the reading, or the clock record. Never choose a record that the proposal changes. When no record there has
+   ended, give [`Commit::Full`].
+6. Remove each chosen record. Write each [`Change`] of [`Proposal::changes`], the record of [`audit_record`], each
+   record of [`intent_records`], and the record of [`outcome_record`]. `Change::End` removes its record.
 7. Make the writes durable, then give [`Commit::Accepted`].
 
-A conflict, an expiry, and a full capacity write nothing. Give an error only when the outcome is unknown, for example
+A conflict, an expiry, and a full capacity write nothing, and remove nothing. One removal is the room of one new
+record, so a step that does not fit changes one more item for each new signature record. A store whose atomic step
+holds a finite number of items keeps room for it, as it does for its own records. Index the records of the kind by
+shard and end, and by share and end, so that the step finds the record with the earliest end in O(log n). Give an error only when the outcome is unknown, for example
 after a lost connection or a timeout. An error is a crash ([step 9](#9-stop-at-each-error)).
 
 Map the commit to the store:
@@ -218,13 +224,15 @@ outcome record. Do all of this in one atomic step, as for a commit:
    instance number, give [`Inserted::Floor`].
 2. When a record has [`Insert::key`], give [`Inserted::Present`].
 3. Count the records of [`Kind::Signature`] in the shard of [`Insert::key`] ([`Capacity::shard`]) and the records of
-   [`Insert::share`]. When [`Capacity::admits`] does not hold for the counts, give [`Inserted::Full`]. Keep a count
-   of each shard and of each share, and change both in the same step. With one shard, a count of the kind in key
-   order serves too.
+   [`Insert::share`]. When [`Capacity::admits`] does not hold for the counts, choose the ended record with the
+   earliest end where [`store::reclaim`] gives, as step 5 of the commit does, with the clock of step 4. When no record
+   there has ended, give [`Inserted::Full`]. Keep a count of each shard and of each share, and change both in the same
+   step. With one shard, a count of the kind in key order serves too.
 4. Read the clock of the binding. When [`store::expired`] holds for [`Insert::deadline`] and the reading, give
    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
    [`Insert::deadline`].
-5. Write [`Insert::record`] at [`Insert::key`], make it durable, and give [`Inserted::Accepted`].
+5. Remove the record of step 3, if any. Write [`Insert::record`] at [`Insert::key`], make both durable together, and
+   give [`Inserted::Accepted`]. An insert that gives another result removes nothing.
 
 Return [`Inserted::Conflict`] when contention aborts the transaction and the store confirms that this attempt wrote nothing.
 For example, PostgreSQL can report [a serialization failure] with SQLSTATE `40001`. The binding can serve the next request.
@@ -252,6 +260,7 @@ The insert can already be durable. A later read of the key cannot identify which
 [`Capacity::admits`]: rsauthnz::store::Capacity::admits
 [`Capacity::shard`]: rsauthnz::store::Capacity::shard
 [`store::share`]: rsauthnz::store::share
+[`store::reclaim`]: rsauthnz::store::reclaim
 [`Commit::Full`]: rsauthnz::store::Commit::Full
 [`Commit::Conflict`]: rsauthnz::store::Commit::Conflict
 [`Commit::Superseded`]: rsauthnz::store::Commit::Superseded

@@ -321,7 +321,7 @@ token, or a byte of the request.
 | `Verifier` | `invalid_grant` | The code verifier is not of RFC 7636, or its digest is not the code challenge |
 | `Dpop(error)` | `invalid_dpop_proof` | The DPoP proof refused its checks: its header, key, signature, method, URI, time, or `ath` (`jose::dpop::Error`) |
 | `ProofUsed` | `invalid_dpop_proof` | The DPoP proof was used before, is from before the replay floor of the store, or ends before the store can record it. Make a new proof |
-| `ProofBusy` | `invalid_dpop_proof` | The store has no room for the record of the proof now. Send the request again later with a new proof |
+| `ProofBusy` | `invalid_dpop_proof` | The store has no room for the record of the proof now. Send the request again later with a new proof. At the token endpoint, which commits the record with the token, `Auth` gives `Error::Overload` instead, and the route set answers `503` with `Retry-After: 1` |
 | `Binding` | `invalid_dpop_proof` | The token or the refresh token binds a DPoP key, and the request proves another key or none, or the token binds no key |
 | `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: its tag does not verify, or it is unknown, ended, used, or of another client. A token of an earlier generation revokes the grant |
 | `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |

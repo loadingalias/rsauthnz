@@ -161,6 +161,13 @@ pub enum Case {
     /// still has room. With more than one shard, an insert in another shard still lands. Declare a small capacity for
     /// the suite: the case inserts each record of one shard.
     ReplayCapacity,
+    /// When a new record of an insert or a commit does not fit, the step first removes the ended record with the
+    /// earliest end of its share when the share is full, else of its shard ([`rsauthnz::store::reclaim`]), and the new record
+    /// lands. It removes no record of another share for a full share, no live record, and nothing for an insert that
+    /// refuses at its deadline. A share and a shard of live records stay full, and a commit that does not fit writes
+    /// nothing. The removed signature never lands again. Declare a small capacity for the suite: the case fills one
+    /// shard twice. Model: `models/store-clock` (`Reclaim`).
+    ReplayReclaim,
     /// Two concurrent consumptions of one value give one commit and one conflict. Properties: `OneUse`, `PendExact`.
     ConcurrentConsumption,
     /// The charge of a budget ([`rsauthnz::grant::Budget`]) commits in one step: it reads the replay floor at its
@@ -257,13 +264,14 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
         Self::Clock,
         Self::ReplayInsert,
         Self::ReplayCapacity,
+        Self::ReplayReclaim,
         Self::ConcurrentConsumption,
         Self::BudgetCharge,
         Self::AbsenceRace,
@@ -301,6 +309,7 @@ impl Case {
             | Self::Clock
             | Self::ReplayInsert
             | Self::ReplayCapacity
+            | Self::ReplayReclaim
             | Self::ConcurrentConsumption
             | Self::BudgetCharge
             | Self::AbsenceRace
@@ -335,6 +344,7 @@ impl Case {
             Self::Clock => cases::clock(make()).await,
             Self::ReplayInsert => cases::replay_insert(make()).await,
             Self::ReplayCapacity => cases::replay_capacity(make()).await,
+            Self::ReplayReclaim => cases::replay_reclaim(make).await,
             Self::ConcurrentConsumption => cases::concurrent_consumption(make()).await,
             Self::BudgetCharge => cases::budget_charge(make()).await,
             Self::AbsenceRace => cases::absence_race(make()).await,

@@ -1196,7 +1196,8 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Overload`] over the budget. [`Error::Driver`] if the driver refuses the proposal or stops.
+    /// [`Error::Overload`] over the budget, and for a new replay record that does not fit
+    /// ([`transition::Error::Full`]). [`Error::Driver`] if the driver refuses the proposal or stops.
     /// [`Error::Outcome`] with the recovery of a conflict, a refusal, or an outcome that stays unknown.
     pub async fn commit(
         &mut self,
@@ -1218,6 +1219,7 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         }
         match outcome {
             Outcome::Accepted(receipt) => Ok(receipt),
+            Outcome::Refused(transition::Error::Full) => Err(Error::Overload),
             outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
         }
     }
@@ -1227,8 +1229,9 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error<E> {
-    /// No driver is free, and the queue, the share of the passkey, or the commit budget has no place. Nothing
-    /// committed: send the request again later.
+    /// No driver is free, and the queue, the share of the passkey, or the commit budget has no place, or the replay
+    /// share of an agent key or the replay store holds only live records. Nothing committed: send the request again
+    /// later, with a new signature.
     Overload,
     /// The clock can be before the earliest time of a sign-in challenge that the store accepts, after a start of a new
     /// store instance. Ask for the options again after this time.
@@ -1337,7 +1340,7 @@ impl<E> Recover for Error<E> {
 impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Overload => f.write_str("no commit driver is free and the queue is full"),
+            Self::Overload => f.write_str("the host or the replay share has no room for the request now"),
             Self::Early(wait) => write!(f, "sign-in options wait {} ms for the replay floor", wait.as_millis()),
             Self::Clock => f.write_str("a reading of the clock has no bound"),
             Self::Random => f.write_str("this target has no random source of the operating system"),

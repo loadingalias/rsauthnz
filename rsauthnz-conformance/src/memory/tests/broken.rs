@@ -16,8 +16,8 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{self, driver};
 use rsauthnz::store::{
-    Capacity, Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Record,
-    Sequence, Size, Store,
+    Capacity, Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Reclaim,
+    Record, Sequence, Size, Store,
 };
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -75,10 +75,15 @@ enum Defect {
     /// A binding with a count in four shards compares each record of the store with the bound of one shard, so an
     /// insert refuses while its shard has room.
     GlobalCount,
+    /// A full share or shard evicts its record with the earliest end, also a live one, to make room, so a captured
+    /// request repeats after the eviction.
+    Evicting,
+    /// A full share or shard never removes an ended record, so an agent waits for an expiry pass.
+    NoReclaim,
 }
 
 impl Defect {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 19] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
@@ -96,6 +101,8 @@ impl Defect {
         Self::SmallCommit,
         Self::IgnoredRaise,
         Self::GlobalCount,
+        Self::Evicting,
+        Self::NoReclaim,
     ];
 
     /// The cases that name the defect. A commit with no atomic check is a check-then-write path, so two concurrent
@@ -118,6 +125,7 @@ impl Defect {
             Self::SmallCommit => &[Case::CommitSize],
             Self::IgnoredRaise => &[Case::Clock],
             Self::GlobalCount => &[Case::ReplayCapacity],
+            Self::Evicting | Self::NoReclaim => &[Case::ReplayReclaim],
         }
     }
 }
@@ -250,7 +258,9 @@ impl Store for Broken {
             | Defect::UncheckedRemove
             | Defect::SmallCommit
             | Defect::IgnoredRaise
-            | Defect::GlobalCount => {
+            | Defect::GlobalCount
+            | Defect::Evicting
+            | Defect::NoReclaim => {
                 return self.memory.commit(proposal, instance).await;
             }
         }
@@ -270,6 +280,27 @@ impl Store for Broken {
             drop(binding);
             if full {
                 return Ok(Inserted::Full);
+            }
+        }
+        if matches!(self.defect, Defect::Evicting | Defect::NoReclaim) {
+            let mut binding = self.memory.serving()?;
+            let state = &mut binding.store;
+            let capacity = state.ends.capacity;
+            let (in_shard, in_share) = state.ends.of(insert.key());
+            let reclaim = store::reclaim(&capacity, in_shard.len(), in_share.len());
+            let full = !state.records.contains_key(insert.key()) && reclaim.is_some();
+            let first = match reclaim {
+                Some(Reclaim::Share) => in_share.first(),
+                Some(Reclaim::Shard) => in_shard.first(),
+                None => None,
+            };
+            let evicted = first.map(|(_, key)| key.clone());
+            match (self.defect, evicted) {
+                (Defect::NoReclaim, _) if full => return Ok(Inserted::Full),
+                (Defect::Evicting, Some(key)) if full => {
+                    state.take(&key);
+                }
+                _ => {}
             }
         }
         if self.defect != Defect::NoInsertClock {
@@ -300,10 +331,7 @@ impl Store for Broken {
         if instance != binding.instance {
             return Ok(Expiry::Superseded);
         }
-        let removed = keys
-            .iter()
-            .filter(|key| binding.store.records.remove(*key).is_some())
-            .count();
+        let removed = keys.iter().filter(|key| binding.store.take(key).is_some()).count();
         Ok(Expiry::Removed(removed))
     }
 
