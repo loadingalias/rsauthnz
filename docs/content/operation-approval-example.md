@@ -1,9 +1,10 @@
 # Run the operation approval example
 
-The operation approval example is a bank on [axum](https://docs.rs/axum/0.8.9). A payment agent asks its owner to
-approve one payment of an amount to a payee. The owner reads the payment on the approval page and approves it with a
-passkey. Then the payment route consumes the approval in the commit of the payment. A changed amount or payee refuses.
-So the approval binds the amount and the payee, as the dynamic linking of PSD2 strong customer authentication requires.
+The operation approval example is a bank on [axum](https://docs.rs/axum/0.8.9). The owner of a payment agent sets a
+weekly budget and a threshold once. The agent then pays within the budget with no prompt. For a payment over the
+threshold, the bank asks the owner, who reads the payment on the approval page and approves it with a passkey. The
+payment then consumes the approval in its own commit. A changed amount or payee refuses. So the approval binds the
+amount and the payee, as the dynamic linking of PSD2 strong customer authentication requires.
 
 The bank is on the short path: one `Auth` and its [route set](http-binding.md#the-route-set), with the routes of
 [Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth). The bank keeps each account,
@@ -40,34 +41,63 @@ Run each command from the root of the repository.
    cargo run --locked -p operation-approval --bin payment-agent -- pair pair_0123456789abcdef0123456789abcdef
    ```
 
-   It prints: Paired. Allow payments with approval on the page of the bank, then run `pay`.
-5. Reload the page of the bank. Select **Allow payments with approval for 1 hour** for `payment-agent`. Each payment
-   of the agent now needs your approval.
-6. Ask for a payment:
+   It prints: Paired. Allow payments on the page of the bank, then run `pay`.
+5. Reload the page of the bank. In **Budget for each week, in EUR** and **Approve each payment over, in EUR**, keep
+   `500.00` and `100.00`, or type other amounts with two decimals. Select **Allow payments for 4 weeks** for
+   `payment-agent`. It needs a sign-in in the last 5 minutes, as the pairing code does. The list shows
+   `0.00 EUR of 500.00 EUR spent this week, approval over 100.00 EUR`.
+6. Send a payment under the threshold:
+
+   ```sh
+   cargo run --locked -p operation-approval --bin payment-agent -- pay 40.00 DE89370400440532013000
+   ```
+
+   The amount is in euros. The agent prints `Payment` with the 22 characters of the payment identity, then
+   `The bank paid: {"paid":{"amount":"40.00","payee":"DE89370400440532013000"}}`. No page asks you. Reload the page of
+   the bank: it shows `40.00 EUR of 500.00 EUR spent this week`.
+7. Send a payment over the threshold:
 
    ```sh
    cargo run --locked -p operation-approval --bin payment-agent -- pay 120.00 DE89370400440532013000
    ```
 
-   The amount is in euros. The agent prints the payment and the address of its approval page, `http://localhost:8090/approve?instance=…`
-   with the 22 characters of the instance, and waits for at most 5 minutes.
-7. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the card
+   The agent prints `The payment is over the threshold. Approve it on http://localhost:8090/approve?instance=…`, with
+   the 22 characters of the instance, and waits for at most 5 minutes.
+8. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the card
    of the payment: its title, the amount, and the payee in groups of four characters. Your passkey signs the digest of
    exactly these values and labels. Select **Approve with a passkey**.
-8. The agent sends the payment. It prints `The bank answered 200 OK:` and the payment.
+9. The agent sends the payment again with the instance. It prints `The bank paid:` and the payment. The page of the
+   bank shows `160.00 EUR of 500.00 EUR spent this week`.
 
 The agent signs its first request 32 seconds or more after the start of the bank: the memory binding refuses each
 signature from before its start plus the skew of an agent and twice the bound of its clock. Steps 2 to 5 take
 longer than that.
 
+A week of the budget starts at the grant, not on a calendar day: each window is 7 days from the issue of the budget,
+and the charges of a window end with it. To change the amounts, select **Allow payments for 4 weeks** again. A change
+keeps the sum that the agent spent in the current week.
+
 ## What the bank checks
+
+The agent sends each payment to `POST /payments` with an HTTP message signature:
+`{"payment","amount","payee"}`, and `"instance"` for a payment that you approved. The bank charges the amount to the
+budget of the grant before it decides.
 
 | Request | Answer |
 | --- | --- |
-| The payment of the approval | `200`, `{"paid":{"amount":…,"payee":…}}`, after one commit that consumes the approval and records the payment in the audit |
-| A payment with another amount or payee | `403`, `{"recovery":"refuse"}`. The approval stays for the approved payment |
-| A second payment with the same approval | `409`, `{"recovery":"restart"}`. The agent asks for a new approval |
+| A payment at or under the threshold | `200`, `{"paid":{"amount":…,"payee":…}}`, after one commit that charges the amount and records the payment in the audit |
+| A payment over the threshold, with no instance | `202`, `{"instance","expires","page"}`, after the commit of a pending instance. The bank charges nothing |
+| The payment of the approval, with its instance | `200`, after one commit that charges the amount, consumes the approval, and records the payment |
+| A payment over the rest of the current week | `403`, `{"recovery":"refuse"}`, before any approval. The bank charges nothing |
+| A payment with another amount or payee than the approved one | `403`, `{"recovery":"refuse"}`. The approval stays for the approved payment |
+| A second payment with the same approval | `409`, `{"recovery":"restart"}`. Send the payment again with no instance for a new approval |
 | A payment after the end of the approval, 5 minutes after the request | `409`, `{"recovery":"restart"}` |
+| Two payments at one time that each need the rest of the week | One gets `200`. The other gets `409` when its commit conflicts, or `403` when it reads the sum after that commit |
+
+The agent draws a payment identity of 16 random bytes for each payment, and prints it in base64url. The operation
+identity of the commit comes from it, so the bank commits at most one payment for each identity. A lost reply is an
+unknown outcome: the agent does not send the payment again. The bank has no route that finds a payment by its
+identity.
 
 The bank declares one type of operation, `bank:payment` version 1, with the title `Payment` and two fields: `amount`,
 an amount of `iso4217:EUR` with 2 decimals and the cost field of the type, and `payee`, an IBAN
@@ -83,8 +113,11 @@ cargo xtask test -p operation-approval
 ```
 
 The check runs the same journey with the test authenticator of the core in place of a person: the bank on a socket,
-the agent over HTTP/2, and the steps of the page in process. It checks that a changed amount and a changed payee
-refuse, that the approved payment serves once, and that a second payment refuses.
+the agent over HTTP/2, and the steps of the page in process. It checks that a payment under the threshold pays with no
+approval and adds its amount to the spent sum. It checks that a payment over the threshold needs the approval of its
+card, and that a changed amount and a changed payee refuse. The approved payment serves once, and a payment over the
+rest of the week refuses. A second check sends two payments at one time that each need the rest of the week: one pays,
+and the spent sum stays at the limit.
 
 Two resource runs check the bank at the limits of its `Auth`: a flood of approvals with one passkey, and the approvals
 of another owner during that flood. [Check a host at its limits](host-limits.md#the-approvals-of-the-bank) gives their

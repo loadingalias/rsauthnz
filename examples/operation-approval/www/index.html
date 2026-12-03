@@ -8,13 +8,35 @@
 <section id="agents" hidden>
   <h2>Agents</h2>
   <button id="pair">Make a pairing code</button> <code id="code"></code>
+  <form id="budget">
+    <label>Budget for each week, in EUR <input name="limit" value="500.00" required></label>
+    <label>Approve each payment over, in EUR <input name="threshold" value="100.00" required></label>
+  </form>
   <ul id="list"></ul>
 </section>
 <script type="module">
   import { signUp, signIn, session, pairingCode, agents, grant } from "/rsauthnz.js";
   const status = document.getElementById("status");
-  // Each payment of the agent needs the approval of its owner.
-  const payments = [{ resource: "bank:account-1", action: "bank:payments.send", approval: true }];
+  const WEEK = 7 * 24 * 60 * 60;
+  // The cents of an amount in euros with two decimals, such as 120.00. At most 12 digits keep it exact in a Number.
+  const cents = (amount) => {
+    const parts = /^(\d{1,12})\.(\d\d)$/.exec(amount);
+    if (!parts) throw new Error(`${amount} is not an amount in euros, such as 120.00`);
+    return Number(parts[1]) * 100 + Number(parts[2]);
+  };
+  const euros = (cents) => `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")} EUR`;
+  // The agent pays from the budget with no prompt, and the owner approves each payment over the threshold.
+  const payments = () => {
+    const form = new FormData(document.getElementById("budget"));
+    const budget = { unit: "iso4217:EUR", limit: cents(form.get("limit")), period: WEEK, threshold: cents(form.get("threshold")) };
+    return [{ resource: "bank:account-1", action: "bank:payments.send", budget }];
+  };
+  const access = ({ grant }) => {
+    const budget = grant?.permissions[0]?.budget;
+    if (!budget) return "no access";
+    const spent = grant.spent[0]?.sum ?? 0;
+    return `${euros(spent)} of ${euros(budget.limit)} spent this week, approval over ${euros(budget.threshold)}`;
+  };
   const show = async () => {
     const account = await session();
     status.textContent = account ? `Signed in as ${account.name}` : "Signed out";
@@ -24,10 +46,10 @@
     list.replaceChildren();
     for (const agent of await agents()) {
       const item = document.createElement("li");
-      item.textContent = `${agent.name} (${agent.agent}): ${agent.grant ? "payments with approval" : "no access"} `;
+      item.textContent = `${agent.name} (${agent.agent}): ${access(agent)} `;
       const allow = document.createElement("button");
-      allow.textContent = "Allow payments with approval for 1 hour";
-      allow.onclick = () => run(() => grant(agent.agent, payments, new Date(Date.now() + 3_600_000)));
+      allow.textContent = "Allow payments for 4 weeks";
+      allow.onclick = () => run(async () => grant(agent.agent, payments(), new Date(Date.now() + 4 * WEEK * 1000)));
       item.append(allow);
       list.append(item);
     }

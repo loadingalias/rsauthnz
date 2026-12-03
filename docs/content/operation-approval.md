@@ -5,8 +5,9 @@ whose cost is over the threshold of its budget ([Set a budget](grants.md#set-a-b
 to approve one exact operation, and the owner approves it with a passkey. Module `rsauthnz::approval` gives the
 operations: the declared types of operation, the request, its pending instance, the approval with a passkey, and the
 consumption of the approval in the commit of the operation.
-[Run the operation approval example](operation-approval-example.md) shows the journey in a bank: an agent asks for the
-approval of a payment, and a changed amount or payee refuses.
+[Run the operation approval example](operation-approval-example.md) shows the journey in a bank: an agent pays within a
+weekly budget with no prompt, its owner approves each payment over the threshold, and a changed amount or payee
+refuses.
 
 ## The model
 

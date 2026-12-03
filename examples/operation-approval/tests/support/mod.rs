@@ -1,5 +1,5 @@
 //! The steps of the browser of an owner for the tests of the bank: the sign-up and the sign-in, the pairing of an agent
-//! with its grant, and the review and the passkey approval of an instance. The steps run in process.
+//! and its grant with a budget, and the review and the passkey approval of an instance. The steps run in process.
 
 use core::net::SocketAddr;
 use std::path::Path;
@@ -18,6 +18,9 @@ use super::authenticator::{self, Get, Passkey, Registration};
 
 /// The identity of the relying party of the bank.
 const RP_ID: &str = "localhost";
+
+/// The period of the window of a weekly budget, in seconds.
+pub(crate) const WEEK: u64 = 7 * 24 * 60 * 60;
 
 /// A browser: the session cookie that the bank gave it.
 #[derive(Default)]
@@ -118,8 +121,7 @@ impl Owner {
     }
 
     /// Pairs a new agent in the new directory `directory` over a connection to `address`, with a generator from
-    /// `seed`, and allows its payments with approval until the time `deadline`, in seconds. Each other agent of the
-    /// owner has a grant.
+    /// `seed`.
     pub(crate) async fn pair(
         &mut self,
         router: &Router,
@@ -127,21 +129,25 @@ impl Owner {
         directory: &Path,
         seed: u8,
         clock: Clock,
-        deadline: u64,
     ) -> Agent {
         let offer = self.browser.accepted(router, "/agents/offer", b"{}").await;
         let client = Client::connect(address).await.expect("a connection");
         let random = ChaCha20Rng::from_seed([seed; 32]);
-        let agent = Agent::pair(directory, client, member(&offer, "code"), random, clock)
+        Agent::pair(directory, client, member(&offer, "code"), random, clock)
             .await
-            .expect("a pairing");
+            .expect("a pairing")
+    }
+
+    /// Allows the payments of the agent of the last pairing until the time `deadline`, in seconds, as the page of the
+    /// bank does: at most `limit` cents in each week, and an approval of each payment over `threshold` cents. Each
+    /// other agent of the owner has a grant.
+    pub(crate) async fn grant(&mut self, router: &Router, deadline: u64, limit: u64, threshold: u64) {
         let (_, list) = self.browser.send(router, "GET", "/agents", b"").await;
         let grant = format!(
-            r#"{{"agent":"{}","deadline":{deadline},"permissions":[{{"resource":"bank:account-1","action":"bank:payments.send","approval":true}}]}}"#,
+            r#"{{"agent":"{}","deadline":{deadline},"permissions":[{{"resource":"bank:account-1","action":"bank:payments.send","budget":{{"unit":"iso4217:EUR","limit":{limit},"period":{WEEK},"threshold":{threshold}}}}}]}}"#,
             ungranted(&list),
         );
         self.browser.accepted(router, "/grants", grant.as_bytes()).await;
-        agent
     }
 
     /// The review of the instance `instance`: the payment, and the options of the passkey assertion over its challenge.

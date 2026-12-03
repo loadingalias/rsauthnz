@@ -31,11 +31,13 @@ use authenticator::Passkey;
 use axum::body::Bytes;
 use http::StatusCode;
 use load::{Client, Sample, percentile, records, times};
-use operation_approval::{Bank, Clock, ORIGIN, Payment};
+use operation_approval::agent::Answer;
+use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
 use rsauthnz::approval::PENDING_MAX;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
-use support::Owner;
+use rscrypto::ChaCha20Rng;
+use support::{Owner, WEEK};
 
 /// The most time of the 99th percentile of a refusal over the share, and of an approval of another owner during a
 /// flood. Each run declares its bound before it starts.
@@ -140,7 +142,8 @@ impl Approval {
     }
 }
 
-/// The bank with two owners and their agents. Each pending instance asks to pay the same amount to the same payee.
+/// The bank with two owners and their agents. Each agent has a weekly budget of 500.00 EUR and a threshold of
+/// 100.00 EUR. Each pending instance asks to pay the same amount over the threshold to the same payee.
 struct World {
     host: Host,
     /// The approval of the one instance of the attacker, with a signature of another key over its challenge: the bank
@@ -163,28 +166,27 @@ impl World {
         let passkey = |seed| Passkey::new(Algorithm::Es256, -7, seed);
         let mut attacker = Owner::sign_up(&host.bank, &router, "attacker", passkey(1)).await;
         let mut tenant = Owner::sign_up(&host.bank, &router, "tenant", passkey(2)).await;
-        let deadline = host.seconds() + 3_600;
+        let deadline = host.seconds() + 4 * WEEK;
         let (address, clock) = (host.address, &host.clock);
         let attacker_directory = host.directory.join("attacker");
-        let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock), deadline);
+        let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock));
         let mut attacker_agent = attacker_agent.await;
+        attacker.grant(&router, deadline, 50_000, 10_000).await;
         // An agent holds at most `PENDING_MAX` pending instances, so the tenant pairs one agent for each of them.
         let mut tenant_agents = Vec::with_capacity(instances.div_ceil(PENDING_MAX));
         for index in 0..instances.div_ceil(PENDING_MAX) {
             let directory = host.directory.join(format!("tenant-{index}"));
             let seed = 4 + u8::try_from(index).expect("at most 251 agents of the tenant");
-            let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock), deadline);
+            let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock));
             tenant_agents.push(agent.await);
+            tenant.grant(&router, deadline, 50_000, 10_000).await;
         }
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         host.advance(60);
 
-        let payment = Payment::new("120.00", "DE89370400440532013000").expect("a payment");
-        let instance = attacker_agent
-            .ask(&payment)
-            .await
-            .expect("an approval request")
-            .instance;
+        let id = PaymentId::draw(&mut ChaCha20Rng::from_seed([0; 32]));
+        let payment = Payment::new(id, "120.00", "DE89370400440532013000").expect("a payment");
+        let instance = asked(attacker_agent.pay(&payment, None).await);
         let review = attacker.review(&router, &instance).await;
         let mut forger = Passkey::new(Algorithm::Es256, -7, 200);
         forger.id.clone_from(&attacker.passkey.id);
@@ -193,7 +195,7 @@ impl World {
         let mut approvals = Vec::with_capacity(instances);
         for index in 0..instances {
             let agent = &mut tenant_agents[index / PENDING_MAX];
-            let instance = agent.ask(&payment).await.expect("an approval request").instance;
+            let instance = asked(agent.pay(&payment, None).await);
             let review = tenant.review(&router, &instance).await;
             approvals.push(Approval::new(
                 &tenant,
@@ -229,6 +231,15 @@ impl World {
             })
         })
     }
+}
+
+/// The instance of the answer of the bank to a payment over the threshold.
+fn asked(answer: Result<Answer, operation_approval::Error>) -> String {
+    let instance = match answer.expect("an answer") {
+        Answer::Asked(asked) => Some(asked.instance),
+        Answer::Paid(_) | Answer::Refused(..) => None,
+    };
+    instance.expect("the bank asks the owner to approve a payment over the threshold")
 }
 
 /// Contract: a flood of approval verifications with one passkey holds at most its share of the queue. Each approval

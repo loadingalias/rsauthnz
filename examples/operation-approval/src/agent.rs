@@ -1,6 +1,6 @@
-//! The payment agent: it pairs with a code of its owner, asks its owner to approve a payment, waits for the approval,
-//! and sends the payment. Its key stays in file custody, and each request to the bank carries an HTTP message signature
-//! with its credential.
+//! The payment agent: it pairs with a code of its owner and sends payments. For a payment over the threshold of its
+//! budget, the bank asks the owner for an approval, and the agent waits for it and sends the payment again. Its key
+//! stays in file custody, and each request to the bank carries an HTTP message signature with its credential.
 
 #[path = "../../shared/keys.rs"]
 mod keys;
@@ -27,7 +27,7 @@ use rscodec::base64::Profile::Url;
 use rscodec::json;
 use rscrypto::ChaCha20Rng;
 
-use super::{ACCOUNT, Clock, Error, ORIGIN, PAYMENT, PAYMENTS, Payment, SEND, strings};
+use super::{Clock, Error, ORIGIN, PAYMENTS, Payment, strings};
 use keys::Keys;
 
 /// The most bytes of an answer of the bank.
@@ -137,14 +137,26 @@ fn base64url(bytes: &[u8]) -> Result<String, Error> {
     Ok(String::from_utf8(out)?)
 }
 
-/// An approval that the agent asked for: the identity of its instance, and the address of the approval page for the
-/// owner.
-#[derive(Clone, Debug)]
+/// An approval that the bank asked the owner for: the identity of its instance, and the address of the approval page
+/// for the owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asked {
     /// The text of the identity of the instance.
     pub instance: String,
     /// The address of the approval page of the instance.
     pub page: String,
+}
+
+/// The answer of the bank to a payment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// `200 OK`: the bank paid. The body of the answer.
+    Paid(String),
+    /// `202 Accepted`: the payment is over the threshold of the budget, and the bank asked the owner for an approval.
+    /// Wait for it ([`Agent::wait`]), then send the payment again with the instance.
+    Asked(Asked),
+    /// The bank refused: the status and the body of the answer.
+    Refused(StatusCode, String),
 }
 
 /// The payment agent: its key in custody, its identity, and its connection to the bank.
@@ -279,24 +291,6 @@ impl Agent {
         self.client.send(request).await
     }
 
-    /// Asks the owner to approve `payment`: the bank commits a pending instance, which ends after 5 minutes.
-    ///
-    /// # Errors
-    ///
-    /// The errors of the bank, such as a grant with no approval mark.
-    pub async fn ask(&mut self, payment: &Payment) -> Result<Asked, Error> {
-        let (namespace, value, version) = PAYMENT;
-        // The IBAN holds only capital letters and digits, so the body needs no escape.
-        let body = format!(
-            r#"{{"resource":"{}:{}","action":"{}:{}","type":"{namespace}:{value}","version":{version},"values":{{"amount":"{}","payee":"{}"}}}}"#,
-            ACCOUNT.0, ACCOUNT.1, SEND.0, SEND.1, payment.cents, payment.payee
-        );
-        let (status, answer) = self.signed("/approvals", body.into_bytes()).await?;
-        accepted(status, "the approval request")?;
-        let [instance, page] = strings(&answer, ["instance", "page"]).ok_or("the answer has no instance")?;
-        Ok(Asked { instance, page })
-    }
-
     /// Waits until the owner approves the instance `instance`, for at most the lifetime of an instance.
     ///
     /// # Errors
@@ -319,20 +313,25 @@ impl Agent {
         Err("the owner did not approve in time".into())
     }
 
-    /// Sends `payment` with the approval of `instance`: the status and the body of the answer of the bank. A payment
-    /// that is not the approved one refuses.
+    /// Sends `payment`, with the approval of `instance` for a payment that the bank asked the owner to approve. A lost
+    /// reply is an unknown outcome: do not send the payment again.
     ///
     /// # Errors
     ///
-    /// The errors of the connection and of the signature.
-    pub async fn pay(&mut self, instance: &str, payment: &Payment) -> Result<(StatusCode, String), Error> {
-        let body = object(&[
-            ("instance", instance),
-            ("amount", &payment.amount()),
-            ("payee", &payment.payee),
-        ])?;
-        let (status, answer) = self.signed(PAYMENTS, body).await?;
-        Ok((status, String::from_utf8(answer)?))
+    /// The errors of the connection and of the signature, and an answer `202` with no instance.
+    pub async fn pay(&mut self, payment: &Payment, instance: Option<&str>) -> Result<Answer, Error> {
+        let (id, amount) = (payment.id.text(), payment.amount());
+        let mut members = vec![("payment", id.as_str()), ("amount", &amount), ("payee", &payment.payee)];
+        members.extend(instance.map(|instance| ("instance", instance)));
+        let (status, answer) = self.signed(PAYMENTS, object(&members)?).await?;
+        Ok(match status {
+            StatusCode::OK => Answer::Paid(String::from_utf8(answer)?),
+            StatusCode::ACCEPTED => {
+                let [instance, page] = strings(&answer, ["instance", "page"]).ok_or("the answer has no instance")?;
+                Answer::Asked(Asked { instance, page })
+            }
+            status => Answer::Refused(status, String::from_utf8(answer)?),
+        })
     }
 }
 

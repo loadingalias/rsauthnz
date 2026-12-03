@@ -76,6 +76,8 @@ cargo xtask test --release -p operation-approval --run-ignored only --no-capture
 The bank serves on its own thread, on a runtime with a worker for each core, as its binary does. Its clock is the
 clock of the system, ahead by 70 seconds after the start, so that the agents sign after the replay floor of the
 store. The two owners sign up, pair their agents, and review each instance in the process of the run, before the load.
+Each agent has a weekly budget of 500.00 EUR and a threshold of 100.00 EUR, and each instance is the approval of a
+payment of 120.00 EUR.
 The load is the open-loop load of the web runs. The approval routes read their bodies with the same bounded readers as
 the sign-in routes, and they commit on the same pool of `Auth`. The runs of the web example check those readers and
 that pool for malformed input, a store that does not answer, retained records, and the shutdown. A pending instance
@@ -85,8 +87,8 @@ Each bound held in each run of the table. The times are no performance claim: ea
 
 | Host | Check | Result |
 | --- | --- | --- |
-| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-01, at `2c84e8b`, with no other build or virtual machine | Flood of approval verifications | 120,000 approvals: 33,862 got `403` after the signature check (99th percentile 1.6 ms), and 86,138 got `503` (99th percentile 0.9 ms). 73 records before and after. The owner then approved the instance |
-| | An approval of another owner during a flood | 100 of 100 approvals committed during a flood of 480,000 approvals. The median was 2.0 ms, the 99th percentile 3.0 ms, and the longest 3.1 ms. This run is from before the limit of pending instances: its 100 instances were of one agent |
+| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-02, the bank with weekly budgets, no other build, load average 9 | Flood of approval verifications | 120,000 approvals: 33,114 got `403` after the signature check (99th percentile 2.4 ms), and 86,886 got `503` (99th percentile 1.7 ms). 65 records before and after. The owner then approved the instance |
+| | An approval of another owner during a flood | 100 of 100 approvals of 13 agents committed during a flood of 480,000 approvals. The median was 1.5 ms, the 99th percentile 4.3 ms, and the longest 10.1 ms |
 | Linux and Windows | Each check | Not run yet |
 
 ## Observed results

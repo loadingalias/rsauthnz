@@ -1,6 +1,7 @@
-//! The journey of the operation approval example: the owner pairs the payment agent and allows payments with approval,
-//! the agent asks for the approval of one payment, the owner approves it with a passkey, and the payment consumes the
-//! approval. The agent runs over HTTP/2 to a bank on a socket, and the steps of the browser run in process.
+//! The journeys of the operation approval example: the owner pairs the payment agent and allows its payments with a
+//! weekly budget and a threshold. The agent pays at or under the threshold with no approval. For a payment over it, the
+//! bank asks the owner, who approves the card of the payment with a passkey, and the payment consumes the approval.
+//! The agent runs over HTTP/2 to a bank on a socket, and the steps of the browser run in process.
 
 // `cfg(test)` marks the shared test authenticator as test code for Clippy.
 #[cfg(test)]
@@ -9,59 +10,142 @@
 mod authenticator;
 mod support;
 
+use core::assert_matches;
+use core::net::SocketAddr;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use authenticator::Passkey;
+use axum::Router;
 use http::StatusCode;
-use operation_approval::{Bank, Clock, ORIGIN, Payment};
+use operation_approval::agent::{Agent, Answer, Client};
+use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
-use support::Owner;
+use rscrypto::ChaCha20Rng;
+use support::{Owner, WEEK};
 
 const START: u64 = 1_800_000_000;
 
-/// Contract: through the bank of the example, the owner pairs the agent and allows its payments with approval. The
-/// agent asks for the approval of one payment, the owner approves it with a passkey, and the payment consumes the
-/// approval in its own commit. A changed amount or payee refuses, and a second payment with the approval refuses.
+/// The IBAN of the payee of each payment.
+const PAYEE: &str = "DE89370400440532013000";
+
+/// The bank on a socket with the clock of the test, and its owner, signed in.
+struct Site {
+    directory: PathBuf,
+    seconds: Arc<AtomicU64>,
+    clock: Clock,
+    bank: Bank,
+    router: Router,
+    address: SocketAddr,
+    owner: Owner,
+}
+
+impl Site {
+    /// Starts the bank in a new directory for the test `name`, and signs up its owner.
+    async fn start(name: &str) -> Self {
+        let directory = std::env::temp_dir().join(format!("rsauthnz-approval-{name}-{}", std::process::id()));
+        std::fs::create_dir(&directory).expect("a test directory");
+        let seconds = Arc::new(AtomicU64::new(START));
+        let time = Arc::clone(&seconds);
+        let clock: Clock = Arc::new(move || {
+            let now = Duration::from_secs(time.load(Ordering::SeqCst));
+            Reading::new(now, Some(Duration::from_secs(1)), ReadingSource::Caller)
+        });
+        let bank = Bank::start(ORIGIN, &directory.join("bank"), Arc::clone(&clock))
+            .await
+            .expect("a bank");
+        let router = bank.router();
+        let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a socket");
+        let address = listener.local_addr().expect("an address");
+        tokio::spawn(axum::serve(listener, router.clone()).into_future());
+        // The first sign-in challenge comes after the replay floor of the start.
+        seconds.fetch_add(10, Ordering::SeqCst);
+        let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+        let owner = Owner::sign_up(&bank, &router, "alice", passkey).await;
+        Self {
+            directory,
+            seconds,
+            clock,
+            bank,
+            router,
+            address,
+            owner,
+        }
+    }
+
+    /// The directory of the agent.
+    fn agent_directory(&self) -> PathBuf {
+        self.directory.join("agent")
+    }
+
+    /// Pairs the agent, and allows its payments for 4 weeks: at most `limit` cents in each week, and an approval of
+    /// each payment over `threshold` cents.
+    async fn agent(&mut self, limit: u64, threshold: u64) -> Agent {
+        let (directory, clock) = (self.agent_directory(), Arc::clone(&self.clock));
+        let agent = self.owner.pair(&self.router, self.address, &directory, 2, clock);
+        let agent = agent.await;
+        let deadline = self.seconds.load(Ordering::SeqCst) + 4 * WEEK;
+        self.owner.grant(&self.router, deadline, limit, threshold).await;
+        // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+        self.seconds.fetch_add(60, Ordering::SeqCst);
+        agent
+    }
+
+    /// The sum of the payments of the agent in the current week, in cents, from the agents page of the owner.
+    async fn spent(&mut self) -> u64 {
+        let (_, list) = self.owner.browser.send(&self.router, "GET", "/agents", b"").await;
+        let (_, sum) = list.split_once(r#""sum":"#).expect("the window of the budget");
+        let digits = sum
+            .split_once(|c: char| !c.is_ascii_digit())
+            .expect("the end of the sum")
+            .0;
+        digits.parse().expect("a sum")
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.directory).expect("the removal of the test directory");
+    }
+}
+
+/// A new payment of `amount` euros to [`PAYEE`], with an identity from `random`.
+fn payment(random: &mut ChaCha20Rng, amount: &str) -> Payment {
+    Payment::new(PaymentId::draw(random), amount, PAYEE).expect("a payment")
+}
+
+/// The answer of the bank to a payment that it paid.
+fn paid(amount: &str) -> Answer {
+    Answer::Paid(format!(r#"{{"paid":{{"amount":"{amount}","payee":"{PAYEE}"}}}}"#))
+}
+
+/// Contract: the owner allows the payments of the agent with a weekly budget of 500.00 EUR and a threshold of
+/// 100.00 EUR. A payment under the threshold commits with no approval, and the spent sum grows by its amount. For a
+/// payment over the threshold, the bank asks the owner, and the review gives the typed card of the payment. After the
+/// passkey approval, a changed amount or payee refuses, the approved payment commits once, and a second payment with
+/// the approval refuses. A payment over the rest of the budget refuses with no approval and charges nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_payment_that_its_owner_approves_runs_once_and_a_changed_payment_refuses() {
-    let directory = std::env::temp_dir().join(format!("rsauthnz-approval-example-{}", std::process::id()));
-    std::fs::create_dir(&directory).expect("a test directory");
-    let seconds = Arc::new(AtomicU64::new(START));
-    let time = Arc::clone(&seconds);
-    let clock: Clock = Arc::new(move || {
-        let now = Duration::from_secs(time.load(Ordering::SeqCst));
-        Reading::new(now, Some(Duration::from_secs(1)), ReadingSource::Caller)
-    });
-    let bank = Bank::start(ORIGIN, &directory.join("bank"), Arc::clone(&clock))
-        .await
-        .expect("a bank");
-    let router = bank.router();
-    let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("a socket");
-    let address = listener.local_addr().expect("an address");
-    tokio::spawn(axum::serve(listener, router.clone()).into_future());
-    // The first sign-in challenge comes after the replay floor of the start.
-    seconds.fetch_add(10, Ordering::SeqCst);
+async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_the_approval_of_its_card() {
+    let mut site = Site::start("journey").await;
+    let mut agent = site.agent(50_000, 10_000).await;
+    let mut random = ChaCha20Rng::from_seed([9; 32]);
 
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let mut owner = Owner::sign_up(&bank, &router, "alice", passkey).await;
-    let agent_directory = directory.join("agent");
-    let clock_agent = Arc::clone(&clock);
-    let mut agent = owner
-        .pair(&router, address, &agent_directory, 2, clock_agent, START + 3_600)
-        .await;
-    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
-    seconds.fetch_add(60, Ordering::SeqCst);
+    let small = payment(&mut random, "40.00");
+    assert_eq!(agent.pay(&small, None).await.expect("an answer"), paid("40.00"));
+    assert_eq!(site.spent().await, 4_000);
 
-    let payment = Payment::new("120.00", "DE89370400440532013000").expect("a payment");
-    let asked = agent.ask(&payment).await.expect("an approval request");
+    let large = payment(&mut random, "120.00");
+    let Answer::Asked(asked) = agent.pay(&large, None).await.expect("an answer") else {
+        panic!("the bank asks the owner to approve a payment over the threshold");
+    };
     let instance = asked.instance.as_str();
     assert_eq!(asked.page, format!("{ORIGIN}/approve?instance={instance}"));
-    let review = owner.review(&router, instance).await;
+    let review = site.owner.review(&site.router, instance).await;
     // The card of the review shows the payment from the declared type: its title, and each label with its value.
     for shown in [
         r#""title":"Payment""#,
@@ -70,22 +154,83 @@ async fn a_payment_that_its_owner_approves_runs_once_and_a_changed_payment_refus
     ] {
         assert!(review.contains(shown), "{review}");
     }
-    let approval = owner.approval(&review, &owner.passkey);
+    let approval = site.owner.approval(&review, &site.owner.passkey);
     let approve = format!("/approvals/approve?instance={instance}");
-    assert_eq!(owner.browser.accepted(&router, &approve, &approval).await, "{}");
+    assert_eq!(
+        site.owner.browser.accepted(&site.router, &approve, &approval).await,
+        "{}"
+    );
     agent.wait(instance).await.expect("the approval");
 
-    let more = Payment::new("1200.00", "DE89370400440532013000").expect("a payment");
-    let elsewhere = Payment::new("120.00", "GB33BUKB20201555555555").expect("a payment");
+    let more = Payment {
+        cents: 12_100,
+        ..large.clone()
+    };
+    let elsewhere = Payment {
+        payee: "GB33BUKB20201555555555".into(),
+        ..large.clone()
+    };
     for changed in [more, elsewhere] {
-        let (status, _) = agent.pay(instance, &changed).await.expect("an answer");
-        assert_eq!(status, StatusCode::FORBIDDEN, "a changed payment refuses: {changed:?}");
+        let answer = agent.pay(&changed, Some(instance)).await.expect("an answer");
+        assert_matches!(
+            answer,
+            Answer::Refused(StatusCode::FORBIDDEN, _),
+            "a changed payment: {changed:?}"
+        );
     }
-    let (status, paid) = agent.pay(instance, &payment).await.expect("an answer");
-    assert_eq!(status, StatusCode::OK, "{paid}");
-    assert_eq!(paid, r#"{"paid":{"amount":"120.00","payee":"DE89370400440532013000"}}"#);
-    let (status, _) = agent.pay(instance, &payment).await.expect("an answer");
-    assert_eq!(status, StatusCode::CONFLICT, "the approval served one payment");
+    assert_eq!(
+        agent.pay(&large, Some(instance)).await.expect("an answer"),
+        paid("120.00")
+    );
+    let again = agent.pay(&large, Some(instance)).await.expect("an answer");
+    assert_matches!(
+        again,
+        Answer::Refused(StatusCode::CONFLICT, _),
+        "the approval served one payment"
+    );
+    assert_eq!(site.spent().await, 16_000);
 
-    std::fs::remove_dir_all(&directory).expect("the removal of the test directory");
+    // 340.00 EUR of the week stay. The bank refuses the payment before it asks the owner.
+    let over = payment(&mut random, "340.01");
+    let refused = agent.pay(&over, None).await.expect("an answer");
+    assert_matches!(refused, Answer::Refused(StatusCode::FORBIDDEN, _));
+    assert_eq!(site.spent().await, 16_000);
+}
+
+/// Contract: two concurrent payments of one agent that each need the last 80.00 EUR of its weekly budget cannot both
+/// commit. One pays, the other refuses, and the spent sum is the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget() {
+    let mut site = Site::start("concurrent").await;
+    let mut first = site.agent(10_000, 10_000).await;
+    // A second process of the same agent, with the key and the identity in the directory of the agent.
+    let client = Client::connect(site.address).await.expect("a connection");
+    let random = ChaCha20Rng::from_seed([3; 32]);
+    let second = Agent::open(&site.agent_directory(), client, random, Arc::clone(&site.clock));
+    let mut second = second.expect("the agent");
+    let mut random = ChaCha20Rng::from_seed([9; 32]);
+    // Each process takes its credential with a payment of 10.00 EUR, so 80.00 EUR of the week stay.
+    for agent in [&mut first, &mut second] {
+        let answer = agent.pay(&payment(&mut random, "10.00"), None).await;
+        assert_eq!(answer.expect("an answer"), paid("10.00"));
+    }
+
+    // The test holds the one commit driver, so each payment usually charges the same sum before either commits.
+    let held = site.bank.routes().auth().slot().await.expect("the one driver");
+    let (a, b) = (payment(&mut random, "80.00"), payment(&mut random, "80.00"));
+    let a = tokio::spawn(async move { first.pay(&a, None).await.expect("an answer") });
+    let b = tokio::spawn(async move { second.pay(&b, None).await.expect("an answer") });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(held);
+    let answers = [a.await.expect("a payment"), b.await.expect("a payment")];
+    let payments_paid = answers.iter().filter(|answer| **answer == paid("80.00")).count();
+    assert_eq!(payments_paid, 1, "{answers:?}");
+    // The other one conflicts at its commit, or, when it read the sum after the commit, refuses at its charge.
+    let refused = |answer: &Answer| matches!(answer, Answer::Refused(StatusCode::CONFLICT | StatusCode::FORBIDDEN, _));
+    assert_eq!(
+        answers.iter().filter(|answer| refused(answer)).count(),
+        1,
+        "{answers:?}"
+    );
+    assert_eq!(site.spent().await, 10_000);
 }

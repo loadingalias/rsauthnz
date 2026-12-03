@@ -1,11 +1,13 @@
-//! The operation approval example: a bank where the owner of an agent approves one payment with a passkey.
+//! The operation approval example: a bank where the owner of an agent sets a weekly budget and a threshold, and
+//! approves each payment over the threshold with a passkey.
 //!
-//! The bank declares one type of operation, a payment ([`payment_type`]): an amount in euros and the IBAN of the payee.
-//! The agent asks for the approval of a payment of that type. The owner reads the card of the payment on the approval
-//! page and approves it with a passkey. The payment route then builds the typed operation from its own inputs and
-//! consumes the approval in the commit of the payment. A changed amount or payee refuses, as the dynamic linking of
-//! PSD2 strong customer authentication requires. The bank keeps each account, grant, approval, and payment in the
-//! memory binding, so a restart loses them.
+//! The bank declares one type of operation, a payment ([`payment_type`]): an amount in euros, which is its cost, and
+//! the IBAN of the payee. The payment route builds the typed operation from its own inputs and charges its amount to the
+//! budget of the grant. A payment at or under the threshold commits with no approval. For a payment over it, the bank
+//! asks the owner, who reads the card of the payment on the approval page and approves it with a passkey. The payment
+//! then consumes the approval in its own commit. A changed amount or payee refuses, as the dynamic linking of PSD2
+//! strong customer authentication requires. The bank keeps each account, grant, approval, and payment in the memory
+//! binding, so a restart loses them.
 
 pub mod agent;
 
@@ -16,11 +18,11 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
-use axum::http::{Request, Response, header};
+use axum::http::{Request, Response, StatusCode, header};
 use axum::routing::{get, post};
 use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
 use rsauthnz::auth::{self, Auth};
-use rsauthnz::authz::{Permit, Policy, Requirements};
+use rsauthnz::authz::{Granted, Permit, Policy, Requirements};
 use rsauthnz::cbor::Value;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::id::{Action, AuthorityVersion, Id, OperationType, Resource};
@@ -30,7 +32,9 @@ use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::routes::{self, BODY_BYTES_MAX};
 use rsauthnz_http::{Problem, Routes, machine_json};
+use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
+use rscrypto::ChaCha20Rng;
 
 /// The origin of the bank on this computer.
 pub const ORIGIN: &str = "http://localhost:8090";
@@ -78,9 +82,49 @@ pub fn payment_type() -> Type {
     Type::new(id, version, "Payment", fields, Some("amount")).expect("the type of a payment is valid")
 }
 
-/// A payment in euros: an amount in cents, and the IBAN of the payee.
+/// The identity of a payment: 16 random bytes that the agent draws for each payment. The bank commits at most one
+/// payment for each identity, so the identity names the payment also after a lost reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaymentId([u8; 16]);
+
+impl PaymentId {
+    /// A new identity from `random`.
+    #[must_use]
+    pub fn draw(random: &mut ChaCha20Rng) -> Self {
+        let mut id = [0; 16];
+        random.fill_bytes(&mut id);
+        Self(id)
+    }
+
+    /// The identity of the text `text`, or `None` for a text that is not the base64url form of 16 bytes.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut id = [0; 16];
+        (Url.decoded_len(text.as_bytes()).ok()? == id.len()).then_some(())?;
+        Url.decode(text.as_bytes(), &mut id).ok()?;
+        Some(Self(id))
+    }
+
+    /// The text of the identity: 22 base64url characters.
+    ///
+    /// # Panics
+    ///
+    /// Never: 16 bytes have a base64url form of 22 characters.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut out = [0; 22];
+        let text = Url
+            .encode(&self.0, &mut out)
+            .expect("16 bytes have 22 base64url characters");
+        text.iter().map(|&byte| char::from(byte)).collect()
+    }
+}
+
+/// A payment in euros: its identity, an amount in cents, and the IBAN of the payee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Payment {
+    /// The identity of the payment.
+    pub id: PaymentId,
     /// The amount in cents, such as 12,000 for `120.00`.
     pub cents: u64,
     /// The IBAN of the payee, such as `DE89370400440532013000`. The type of the payment checks it.
@@ -88,10 +132,10 @@ pub struct Payment {
 }
 
 impl Payment {
-    /// The payment of `amount` euros with two decimals, such as `120.00`, to `payee`, or `None` for an amount that is
-    /// not of its form.
+    /// The payment `id` of `amount` euros with two decimals, such as `120.00`, to `payee`, or `None` for an amount
+    /// that is not of its form.
     #[must_use]
-    pub fn new(amount: &str, payee: &str) -> Option<Self> {
+    pub fn new(id: PaymentId, amount: &str, payee: &str) -> Option<Self> {
         let (units, cents) = amount.split_once('.')?;
         let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
         let amount_valid = (1..=12).contains(&units.len())
@@ -101,6 +145,7 @@ impl Payment {
             && digits(cents);
         let cents = format!("{units}{cents}").parse().ok().filter(|_| amount_valid)?;
         Some(Self {
+            id,
             cents,
             payee: payee.into(),
         })
@@ -229,27 +274,42 @@ impl Bank {
         response.map(Body::from)
     }
 
-    /// The payment of a signed request of an agent: `{"instance","amount","payee"}`. The route builds the typed
-    /// operation of the payment from these inputs, checks the request for the action on the account, consumes the
-    /// approval of the instance with the operation, and commits the payment with the consumption. A payment that is not
-    /// the approved one refuses.
+    /// The payment of a signed request of an agent: `{"payment","amount","payee"}`, with `"instance"` for a payment that
+    /// the owner approved. The route builds the typed operation of the payment from these inputs, checks the request for
+    /// the action on the account, and charges the amount to the budget of the grant. A payment over the threshold with
+    /// no instance gets `202` and a pending instance for the approval of the owner ([`Self::ask`]). With an instance,
+    /// the route consumes its approval with the operation. The payment commits with its charge and the consumption. A
+    /// payment over the rest of the budget, or that is not the approved one, refuses.
     async fn pay(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let refuse = || Problem::Recovery(Recovery::Refuse);
         let body = machine_json(&request, BODY_BYTES_MAX)?;
-        let [instance, amount, payee] = strings(body, ["instance", "amount", "payee"]).ok_or_else(refuse)?;
-        let payment = Payment::new(&amount, &payee).ok_or_else(refuse)?;
+        let found = members(body, ["payment", "amount", "payee", "instance"]).ok_or_else(refuse)?;
+        let [Some(id), Some(amount), Some(payee), instance] = found else {
+            return Err(refuse());
+        };
+        let id = PaymentId::parse(&id).ok_or_else(refuse)?;
+        let payment = Payment::new(id, &amount, &payee).ok_or_else(refuse)?;
+        let instance = instance.as_deref().map(InstanceId::parse).transpose()?;
         let auth = self.routes.auth();
         let (namespace, value, version) = PAYMENT;
         let declared = auth.operation_type(&Id::new(namespace, value).map_err(|_| refuse())?, version)?;
         let operation = payment.operation(declared)?;
-        let instance = InstanceId::parse(&instance)?;
         let action: Id<Action> = Id::new(SEND.0, SEND.1).map_err(|_| refuse())?;
         let resource: Id<Resource> = Id::new(ACCOUNT.0, ACCOUNT.1).map_err(|_| refuse())?;
         let mut scope = self.routes.agent(&request, &action, &resource).await?;
-        let consume = auth.approval_consume(&mut scope, &instance, &operation);
-        consume.await.map_err(routes::problem)?;
-        // One payment for each approval: a lost reply finds the outcome of this operation identity.
-        let id = OperationId::new(&[b"payment:".as_slice(), instance.as_bytes()].concat())?;
+        // The cost is the amount of the payment that executes, never a claim of the agent.
+        let (unit, cents) = operation.cost().ok_or_else(refuse)?;
+        auth.charge(&mut scope, unit, cents).await.map_err(routes::problem)?;
+        match instance {
+            Some(instance) => {
+                let consume = auth.approval_consume(&mut scope, &instance, &operation);
+                consume.await.map_err(routes::problem)?;
+            }
+            None if scope.needs_approval() => return self.ask(&scope, &operation).await,
+            None => {}
+        }
+        // One payment for each identity: a lost reply finds the outcome of this operation identity.
+        let id = OperationId::new(&[b"payment:".as_slice(), &payment.id.0].concat())?;
         let now = auth.now();
         let proposal = scope.propose(id, Value::Bytes(operation.form()), now)?;
         let mut slot = auth.slot().await.map_err(routes::problem)?;
@@ -262,6 +322,24 @@ impl Bank {
             payment.payee
         );
         Ok(rsauthnz_http::json(paid.into_bytes()))
+    }
+
+    /// The answer to a payment over the threshold with no approval: a pending instance of the approval of `operation`
+    /// for the owner, and `202` with `{"instance","expires","page"}`, the address of its approval page.
+    async fn ask(&self, scope: &Granted, operation: &Operation) -> Result<Response<Vec<u8>>, Problem> {
+        let auth = self.routes.auth();
+        let instance = auth.approval_request(scope, operation).await.map_err(routes::problem)?;
+        let id = instance.id.text();
+        let origin = auth.relying_party().origin();
+        // The identity is base64url and the origin is the configured one, so the body needs no escape.
+        let asked = format!(
+            r#"{{"instance":"{id}","expires":{},"page":"{origin}{}?instance={id}"}}"#,
+            instance.request.expires.as_secs(),
+            routes::APPROVAL_PAGE,
+        );
+        let mut response = rsauthnz_http::json(asked.into_bytes());
+        *response.status_mut() = StatusCode::ACCEPTED;
+        Ok(response)
     }
 }
 
@@ -281,6 +359,17 @@ fn private_directory(directory: &Path) -> std::io::Result<()> {
 /// form.
 #[must_use]
 pub fn strings<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[String; N]> {
+    let found = members(json, names)?;
+    found
+        .iter()
+        .all(Option::is_some)
+        .then(|| found.map(Option::unwrap_or_default))
+}
+
+/// The string members `names` of the JSON object `json`, in their order, each `None` when it is missing, or `None`
+/// for another form.
+#[must_use]
+pub fn members<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[Option<String>; N]> {
     const LIMITS: json::Limits = json::Limits {
         input_bytes_max: 64 * 1024,
         depth_max: 2,
@@ -301,9 +390,5 @@ pub fn strings<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[String;
         }
         Ok(found)
     });
-    let found = found.ok()?;
-    found
-        .iter()
-        .all(Option::is_some)
-        .then(|| found.map(Option::unwrap_or_default))
+    found.ok()
 }

@@ -133,7 +133,8 @@ rotation, or a policy change stops the work at its next use and refuses a later 
 
 A budget lets the owner set a limit once, so the agent acts with no prompt within it. For example, alice lets her
 agent pay at most 500.00 EUR from `acct-1` each day, and she approves each payment over 100.00 EUR. The agent cannot
-spend more, also with concurrent requests.
+spend more, also with concurrent requests. [Run the operation approval example](operation-approval-example.md) shows a
+weekly budget and a threshold in a bank.
 
 1. Give the permission a budget: `Budget::new(unit, limit, window)`.
    - `unit` is an identifier of the application (`Id<Unit>`), such as `iso4217:EUR`.

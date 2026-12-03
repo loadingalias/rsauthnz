@@ -11,8 +11,8 @@
 use core::time::Duration;
 use std::sync::Arc;
 
-use operation_approval::agent::{Agent, Client};
-use operation_approval::{Clock, Error, Payment};
+use operation_approval::agent::{Agent, Answer, Client};
+use operation_approval::{Clock, Error, Payment, PaymentId};
 use rsasync::clock::PhysicalClock;
 
 /// The bound of the system clock that the operator states, on a system that gives none: macOS and Windows.
@@ -25,7 +25,7 @@ const USAGE: &str = "Use: payment-agent pair CODE, or payment-agent pay AMOUNT P
 enum Command {
     /// Pair with the pairing code of the owner.
     Pair(String),
-    /// Ask for the approval of the payment, wait for it, and send the payment.
+    /// Send the payment. For a payment over the threshold, wait for the approval of the owner, and send it again.
     Pay(Payment),
 }
 
@@ -42,33 +42,37 @@ async fn main() -> Result<(), Error> {
     #[cfg(not(target_os = "linux"))]
     let system = system.with_bound(STATED_BOUND);
     let clock: Clock = Arc::new(move || system.read());
+    let mut random = rsauthnz::random::system();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["pair", code] => Command::Pair((*code).to_owned()),
         ["pay", amount, payee] => {
-            Command::Pay(Payment::new(amount, payee).ok_or("a payment is like 120.00 DE89370400440532013000")?)
+            let payment = Payment::new(PaymentId::draw(&mut random), amount, payee);
+            Command::Pay(payment.ok_or("a payment is like 120.00 DE89370400440532013000")?)
         }
         _ => return Err(USAGE.into()),
     };
-    let random = rsauthnz::random::system();
     let client = Client::connect((core::net::Ipv4Addr::LOCALHOST, 8090).into()).await?;
     match command {
         Command::Pair(code) => {
             Agent::pair(&directory, client, &code, random, clock).await?;
-            println!("Paired. Allow payments with approval on the page of the bank, then run `pay`.");
+            println!("Paired. Allow payments on the page of the bank, then run `pay`.");
         }
         Command::Pay(payment) => {
             let mut agent = Agent::open(&directory, client, random, clock)?;
-            let asked = agent.ask(&payment).await?;
-            println!(
-                "Approve the payment of {} EUR to {} on {}",
-                payment.amount(),
-                payment.payee,
-                asked.page
-            );
-            agent.wait(&asked.instance).await?;
-            let (status, answer) = agent.pay(&asked.instance, &payment).await?;
-            println!("The bank answered {status}: {answer}");
+            let (amount, id) = (payment.amount(), payment.id.text());
+            println!("Payment {id}: {amount} EUR to {}.", payment.payee);
+            let mut answer = agent.pay(&payment, None).await?;
+            if let Answer::Asked(asked) = &answer {
+                println!("The payment is over the threshold. Approve it on {}", asked.page);
+                agent.wait(&asked.instance).await?;
+                answer = agent.pay(&payment, Some(&asked.instance)).await?;
+            }
+            match answer {
+                Answer::Paid(paid) => println!("The bank paid: {paid}"),
+                Answer::Refused(status, refused) => println!("The bank refused the payment ({status}): {refused}"),
+                Answer::Asked(_) => return Err("the bank asked again for an approved payment".into()),
+            }
         }
     }
     Ok(())
