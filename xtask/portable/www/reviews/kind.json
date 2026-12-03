@@ -1,0 +1,2 @@
+{"instance":"kind","expires":1796222100,"operation":{"title":"Payment","fields":[
+  {"name":"color","label":"Color","kind":"color","value":"red"}]}}

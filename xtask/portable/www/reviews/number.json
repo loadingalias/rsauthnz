@@ -1,0 +1,2 @@
+{"instance":"number","expires":1796222100,"operation":{"title":"Payment","fields":[
+  {"name":"amount","label":"Amount","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":123456}]}}

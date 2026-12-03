@@ -37,7 +37,7 @@ fn publishing(name: &str) -> Site {
 /// The body of the approval request of the publication of the release `release` of `doc-1` for `price` cents.
 fn publish(release: &str, price: u64) -> String {
     format!(
-        r#"{{"resource":"test:doc-1","action":"test:doc.read","type":"test:publish","version":1,"values":{{"doc":"test:doc-1","release":"{release}","price":{price}}}}}"#
+        r#"{{"resource":"test:doc-1","action":"test:doc.read","type":"test:publish","version":1,"values":{{"doc":"test:doc-1","release":"{release}","price":"{price}"}}}}"#
     )
 }
 
@@ -67,8 +67,8 @@ fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
 
 /// Contract: through the routes, an agent asks for the approval of one typed operation, its owner reviews its card and
 /// approves it with a passkey, the agent reads the status `approved`, and the operation of the application consumes the
-/// approval in its own commit. A value outside its kind and a type that the site does not declare refuse before any
-/// commit. A session of another account cannot review or approve the instance, a second approval refuses, a changed
+/// approval in its own commit. A value outside its kind, a number that is not a string of its digits, and a type that
+/// the site does not declare refuse before any commit. A session of another account cannot review or approve the instance, a second approval refuses, a changed
 /// operation refuses, and the status of an unknown or consumed instance refuses with `restart`.
 #[test]
 fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consumes_the_approval() {
@@ -92,7 +92,9 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         )
     };
     let unknown = publish("7", 0).replace(r#""version":1"#, r#""version":2"#);
-    for (body, nonce) in [(publish("7\\u202Elave", 0), 1), (unknown, 2)] {
+    // A JavaScript agent rounds a JSON number above 2^53 − 1, so a number travels only as its digits.
+    let rounded = publish("7", 0).replace(r#""price":"0""#, r#""price":0"#);
+    for (body, nonce) in [(publish("7\\u202Elave", 0), 1), (unknown, 2), (rounded, 4)] {
         assert_eq!(
             ask(body, nonce),
             (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#.to_owned())
@@ -132,7 +134,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     for field in [
         r#"{"name":"doc","label":"Document","kind":"resource","value":"test:doc-1"}"#,
         r#"{"name":"release","label":"Release","max":32,"kind":"text","value":"7"}"#,
-        r#"{"name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":0}"#,
+        r#"{"name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"0"}"#,
     ] {
         assert!(reviewed.contains(field), "{reviewed}");
     }
@@ -303,8 +305,9 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
     let review = format!(r#"{{"instance":"{instance}"}}"#);
     let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
     assert!(
-        reviewed
-            .contains(r#""name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":60"#),
+        reviewed.contains(
+            r#""name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"60""#
+        ),
         "{reviewed}"
     );
     let mut challenge = [0; 32];

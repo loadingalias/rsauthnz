@@ -6,7 +6,8 @@ options from the server and calls the WebAuthn API. Then it sends `credential.to
 calls the Signals API, so that a password manager stays in step with the passkeys of the server. The browser runs each
 ceremony, and the server checks and commits it. The page of the [web example](web-example.md) uses the module.
 
-The module is under 12 KiB, and 3.3 KB with gzip. The adapter needs no WebAssembly, local database, or framework.
+The module is under 16 KiB, and 4.4 KB with gzip. The adapter needs no WebAssembly, local database, or framework. The
+[approval component](#show-an-approval-with-the-component) is a second module, which an approval page adds.
 
 ## Before you start
 
@@ -64,7 +65,7 @@ With the route set, each journey is one call:
 | `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |
 | `approveClient(permissions, deadline, query)` | `/oauth/approve` | The approval with the permissions that the person chose, then the browser goes to the client. Needs a fresh user verification |
 | `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |
-| `approvalReview(instance)` | `/approvals/review` | On the approval page: the pending instance for its owner, `{ instance, agent, audience, action, resource, operation, expires, options }`. `instance` defaults to `?instance=` of the page. Render the card of `operation`: its title, and each field with its label and its value, as text ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)) |
+| `approvalReview(instance)` | `/approvals/review` | On the approval page: the pending instance for its owner, `{ instance, agent, audience, action, resource, operation, expires, options }`. `instance` defaults to `?instance=` of the page. The [approval component](#show-an-approval-with-the-component) renders the card of `operation`. A page that renders its own card shows the title, and each field with its label and its value, as text |
 | `approvalApprove(review)` | `/approvals/approve` | The approval of the instance of `review` with a passkey and user verification, then `{}` |
 
 `addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).
@@ -122,6 +123,48 @@ action of the page, and its `status` is the HTTP status, or 0 when no response a
 A finish that gets no response can have committed, so its recovery is `check`. An abort of the `signal` of a request
 that commits nothing, such as the options of a conditional sign-in, stays an `AbortError`.
 
+## Show an approval with the component
+
+The approval component is a second module, `rsauthnz-http/browser/approval.js`, with no build step. It defines the
+element `<rsauthnz-approval>`. The element shows the card of one pending [operation approval](operation-approval.md)
+and approves it with a passkey and user verification. It imports `./rsauthnz.js` and nothing else.
+
+The route set serves it at `/rsauthnz-approval.js`. Without the route set, serve `rsauthnz_http::approval_component()`
+in the same directory as `browser_module()`. The approval page needs no script of its own:
+
+```html
+<html lang="en">
+<rsauthnz-approval></rsauthnz-approval>
+<script type="module" src="/rsauthnz-approval.js"></script>
+```
+
+| Attribute | Use |
+| --- | --- |
+| `instance` | The identity of the pending instance. The default is `?instance=` of the page |
+| `time-zone` | An IANA zone, such as `Europe/Berlin`, for each time on the card. The default is the zone of the device. A zone that the browser does not know refuses the card |
+
+The card shows the title of the type, and each field with its label and its value. The element formats numbers and
+times for the `lang` of the element or of its nearest ancestor. Give the page the language of the labels of the type.
+An amount shows its exact digits, also above 2^53 − 1. A text field shows as quoted text, followed by "from the
+request". [Declare a type of operation](operation-approval.md#declare-a-type-of-operation) gives the card of each
+kind. A card with a value that its kind cannot render shows nothing and no button.
+
+Each event bubbles:
+
+| Event | When | `detail` |
+| --- | --- | --- |
+| `reviewed` | The card and its button show | The answer of `approvalReview`. Show the context of the request beside the card, such as the agent |
+| `approved` | The approval committed | None |
+| `failed` | The review or the approval failed, or the card cannot render | The error: a `Problem` of the routes, a `DOMException` of the passkey step, or another `Error` for a card that the element cannot render |
+
+After a `DOMException` of the passkey step, such as a cancel, the element sent nothing, so the button stays for a new
+attempt. After a `Problem`, the button goes, and the status shows the action of its recovery. The element never sends
+an approval again by itself.
+
+The element has no inline script and no inline style: its style is a constructed style sheet. Thus it runs under
+`Content-Security-Policy: default-src 'self'`. The card takes the color and the font of the page. The words of the
+element are in English: "Approve with a passkey", "from the request", and its status lines.
+
 ## Keep the password manager in step
 
 The Signals API of WebAuthn Level 3 tells the password manager what the server holds. Each function gives `false` in
@@ -154,7 +197,12 @@ browser takes the related origins of at least five registrable domains, and it c
 
 ## Support
 
-A test on this Mac checks that the module imports nothing and stays under 12 KiB. Another test checks the document of
+A test on this Mac checks that the module imports nothing and stays under 16 KiB. The page case of `cargo xtask
+portable` shows the approval component under `Content-Security-Policy: default-src 'self'` in Chrome 158, Firefox 161,
+and Safari 27.2 on this Mac ([Check the portable core](portable-core.md#check-the-portable-core)). A card of each
+kind equals its expected lines, a value with markup shows as text, and four cards that cannot render show no card and
+no button. No browser test runs a passkey approval through the element, and no accessibility check of WCAG 2.2 AA
+ran on it. Another test checks the document of
 related origins in the format of WebAuthn Level 3. The ceremony tests on this Mac verify a registration and a
 sign-in from a related origin. The web example records browser and provider results for each operation that ran.
 [Web example support](web-example.md#support).

@@ -7,6 +7,10 @@
 //! port, runs each browser with a temporary profile, and compares the report of each browser with
 //! `xtask/portable/report.txt`. Chrome and Firefox run headless with no driver. Safari has no headless mode, so the
 //! command opens one session of the system `safaridriver`, which needs `safaridriver --enable` once.
+//!
+//! The page runs in English under `Content-Security-Policy: default-src 'self'`. Beside the
+//! Worker, it shows the approval component of `rsauthnz-http/browser/` for each review of `xtask/portable/www/reviews/`,
+//! which the server gives at `POST /approvals/review`, and reports the text of each card.
 
 use core::net::Ipv4Addr;
 use core::time::Duration;
@@ -22,11 +26,33 @@ use std::time::Instant;
 
 use super::{Failure, Repo, step};
 
-/// The expected report of each host.
-const EXPECTED: &str = include_str!("../portable/report.txt");
-/// The page and the dedicated Worker.
+/// The expected report of each browser: the cases of the Worker, which the native test runs too, then the cases of the
+/// page.
+const EXPECTED: &str = concat!(
+    include_str!("../portable/report.txt"),
+    include_str!("../portable/page.txt")
+);
+/// The page, its script, and the dedicated Worker.
 const PAGE: &str = include_str!("../portable/www/index.html");
+const PAGE_SCRIPT: &str = include_str!("../portable/www/page.js");
 const WORKER: &str = include_str!("../portable/www/worker.js");
+
+/// The browser adapter and the approval component, as the route set of `rsauthnz-http` serves them.
+const ADAPTER: &str = include_str!("../../rsauthnz-http/browser/rsauthnz.js");
+const COMPONENT: &str = include_str!("../../rsauthnz-http/browser/approval.js");
+
+/// The answer of `POST /approvals/review` for each instance of the page: a card of each kind, and a card with a value
+/// that its kind cannot render for each other instance.
+const REVIEWS: [(&str, &str); 5] = [
+    ("kinds", include_str!("../portable/www/reviews/kinds.json")),
+    ("number", include_str!("../portable/www/reviews/number.json")),
+    ("choice", include_str!("../portable/www/reviews/choice.json")),
+    ("time", include_str!("../portable/www/reviews/time.json")),
+    ("kind", include_str!("../portable/www/reviews/kind.json")),
+];
+
+/// The policy header of the page: no inline script, no `eval`, and no resource of another origin.
+const POLICY: &str = "Content-Security-Policy: default-src 'self'\r\n";
 
 /// The crates of the closure of the consumer on `wasm32-unknown-unknown`. A new crate fails the check until it is
 /// reviewed and added here.
@@ -570,13 +596,24 @@ fn respond(mut stream: TcpStream, wasm: &[u8], reports: &Reports) -> io::Result<
         request.extend_from_slice(&buffer[..read]);
     }
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let body = &request[body_start..body_start + length];
     let (status, kind, content): (&str, &str, &[u8]) = match (method, route) {
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
+        ("GET", "/page.js") => ("200 OK", "text/javascript", PAGE_SCRIPT.as_bytes()),
         ("GET", "/worker.js") => ("200 OK", "text/javascript", WORKER.as_bytes()),
+        ("GET", "/rsauthnz.js") => ("200 OK", "text/javascript", ADAPTER.as_bytes()),
+        ("GET", "/rsauthnz-approval.js") => ("200 OK", "text/javascript", COMPONENT.as_bytes()),
         ("GET", "/portable.wasm") => ("200 OK", "application/wasm", wasm),
+        ("POST", "/approvals/review") => {
+            let instance = json_string(&String::from_utf8_lossy(body), "instance").map(str::to_owned);
+            match REVIEWS.iter().find(|(name, _)| Some(*name) == instance.as_deref()) {
+                Some((_, review)) => ("200 OK", "application/json", review.as_bytes()),
+                None => ("404 Not Found", "text/plain", b"no review"),
+            }
+        }
         ("POST", "/report") => {
             let browser = query.strip_prefix("browser=").unwrap_or(query).to_owned();
-            let report = String::from_utf8_lossy(&request[body_start..body_start + length]).into_owned();
+            let report = String::from_utf8_lossy(body).into_owned();
             let (map, arrived) = &**reports;
             map.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -586,9 +623,10 @@ fn respond(mut stream: TcpStream, wasm: &[u8], reports: &Reports) -> io::Result<
         }
         _ => ("404 Not Found", "text/plain", b"not found"),
     };
+    let policy = if route == "/" { POLICY } else { "" };
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{policy}Connection: close\r\n\r\n",
         content.len()
     )?;
     stream.write_all(content)?;

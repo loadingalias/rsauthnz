@@ -1,0 +1,14 @@
+{"instance":"kinds","agent":"agent:test-1","audience":"https://bank.example","action":"bank:payments.send","resource":"bank:account-1",
+ "operation":{"type":"test:each-kind","version":1,"title":"Payment","descriptor":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","fields":[
+  {"name":"amount","label":"Amount","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"123456"},
+  {"name":"deposit","label":"Deposit","unit":"test:ETH","decimals":18,"kind":"amount","value":"18446744073709551615"},
+  {"name":"messages","label":"Messages","unit":"test:message","unit_label":"messages","kind":"count","value":"9007199254740993"},
+  {"name":"speed","label":"Speed","choices":["Standard","Instant"],"kind":"choice","value":"1"},
+  {"name":"payee","label":"Payee","kind":"iban","value":"DE89370400440532013000"},
+  {"name":"invoice","label":"Invoice","kind":"https","value":"https://pay.example.com:8443/invoices/42?x=1"},
+  {"name":"account","label":"Account","kind":"resource","value":"bank:account-1"},
+  {"name":"settles","label":"Settles","kind":"time","value":"1796221805"},
+  {"name":"reference","label":"Reference","max":64,"kind":"text","value":"Rent for December"},
+  {"name":"note","label":"Note","max":128,"kind":"text","value":"<img src=x onerror=\"alert(1)\"><b>bold</b> & more"}]},
+ "expires":1796222100,
+ "options":{"challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","timeout":300000,"rpId":"127.0.0.1","userVerification":"required"}}

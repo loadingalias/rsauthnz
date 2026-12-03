@@ -288,7 +288,7 @@ impl Agent {
         let (namespace, value, version) = PAYMENT;
         // The IBAN holds only capital letters and digits, so the body needs no escape.
         let body = format!(
-            r#"{{"resource":"{}:{}","action":"{}:{}","type":"{namespace}:{value}","version":{version},"values":{{"amount":{},"payee":"{}"}}}}"#,
+            r#"{{"resource":"{}:{}","action":"{}:{}","type":"{namespace}:{value}","version":{version},"values":{{"amount":"{}","payee":"{}"}}}}"#,
             ACCOUNT.0, ACCOUNT.1, SEND.0, SEND.1, payment.cents, payment.payee
         );
         let (status, answer) = self.signed("/approvals", body.into_bytes()).await?;

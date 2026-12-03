@@ -22,6 +22,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /rsauthnz.js` | | The [browser adapter](browser-adapter.md) |
+| `GET /rsauthnz-approval.js` | | The [approval component](browser-adapter.md#show-an-approval-with-the-component), `<rsauthnz-approval>` |
 | `POST /sign-up/options` | `{"name":"…"}` | The creation options of a new account with the [account name](accounts.md) |
 | `POST /sign-up/finish` | `credential.toJSON()` | `{}` after the commit of the first passkey. No session |
 | `POST /sign-in/options` | `{}` | The request options. Just after a start of the store: `503` with `Retry-After` |
@@ -70,9 +71,9 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /oauth/token` | The form of a token request: `authorization_code` or `refresh_token`, with an optional `DPoP` field | The token response with a new refresh token, or the OAuth error with its code ([Refresh a token](bearer-bridge.md#refresh-a-token)). With a DPoP proof, the token has the type `DPoP` and the key binds it ([Bind a token to a key of the client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)) |
 | `POST /oauth/introspect` | The form `token=…` of a resource server of reference tokens, with its HTTP Basic credentials | The introspection answer of RFC 7662: `{"active":true,…}` or `{"active":false}`. Wrong or missing credentials get `401` with `WWW-Authenticate: Basic` ([Introspect a reference token](bearer-bridge.md#introspect-a-reference-token)) |
 | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge (RFC 8414 and RFC 9728) |
-| `POST /approvals` | JSON of an agent, signed or with a bearer token: `{"resource","action","type","version","values"}`, with each value of a [declared type](operation-approval.md#declare-a-type-of-operation) under the name of its field, a number or a string | `{"instance","expires","page"}` after the commit of a pending instance. A type that the site does not declare, or a value outside its kind, gets `403` before any commit. `page` is the address of the approval page of the application (`routes::APPROVAL_PAGE`) with `?instance=` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)). An agent that holds `approval::PENDING_MAX` (8) instances gets `409` with `{"recovery":"restart"}`, and asks again after one ends |
+| `POST /approvals` | JSON of an agent, signed or with a bearer token: `{"resource","action","type","version","values"}`, with each value of a [declared type](operation-approval.md#declare-a-type-of-operation) under the name of its field. Each value is a string, and a number is its decimal digits: a JSON number refuses | `{"instance","expires","page"}` after the commit of a pending instance. A type that the site does not declare, or a value outside its kind, gets `403` before any commit. `page` is the address of the approval page of the application (`routes::APPROVAL_PAGE`) with `?instance=` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)). An agent that holds `approval::PENDING_MAX` (8) instances gets `409` with `{"recovery":"restart"}`, and asks again after one ends |
 | `POST /approvals/status` | JSON of an agent: `{"instance":"…"}` | `{"status":"pending"}` or `{"status":"approved"}`. An instance that ended answers `409` with `{"recovery":"restart"}` |
-| `POST /approvals/review` | `{"instance":"…"}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","operation","expires","options"}`, with the card data of the operation, `{"type","version","title","descriptor","fields"}`, and the request options of a passkey assertion over its challenge. A session of another account gets `403` |
+| `POST /approvals/review` | `{"instance":"…"}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","operation","expires","options"}`, with the card data of the operation, `{"type","version","title","descriptor","fields"}`, each value a string as in `POST /approvals`, and the request options of a passkey assertion over its challenge. A session of another account gets `403` |
 | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval. The passkey is of the owner, with user verification |
 
 Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
@@ -284,6 +285,7 @@ Each response of the binding has `Cache-Control: no-store`.
 | `redirect(path)` | `303 See Other` to `path` |
 | `related_origins(&rp)` | `200 OK`, the document of the related origins of a relying party, for `RELATED_ORIGINS` (`/.well-known/webauthn`) ([Serve several domains](browser-adapter.md#serve-several-domains)) |
 | `browser_module()` | `200 OK`, `Content-Type: text/javascript; charset=utf-8`: the [browser adapter](browser-adapter.md) |
+| `approval_component()` | `200 OK`, `Content-Type: text/javascript; charset=utf-8`: the [approval component](browser-adapter.md#show-an-approval-with-the-component). It imports `./rsauthnz.js`, so serve it next to `browser_module()` |
 | `problem(recovery)` and `Refusal::response` | A problem body ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)), `Content-Type: application/problem+json` |
 
 `redirect` takes only a path of the site. A target that does not start with one `/`, or that has a `\`, a space, or a

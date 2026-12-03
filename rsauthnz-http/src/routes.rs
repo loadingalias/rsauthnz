@@ -4,6 +4,7 @@
 //! | Route | Body | Answer |
 //! | --- | --- | --- |
 //! | `GET /rsauthnz.js` | | The browser adapter ([`browser_module`]) |
+//! | `GET /rsauthnz-approval.js` | | The approval component ([`approval_component`]) |
 //! | `POST /sign-up/options` | `{"name":…}` | The creation options of a new account with the name |
 //! | `POST /sign-up/finish` | `credential.toJSON()` | `{}` after the commit of the first passkey |
 //! | `POST /sign-in/options` | `{}` | The request options, or `503` with `Retry-After` just after a start of the store |
@@ -87,7 +88,7 @@ mod cli;
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 pub use approvals::APPROVAL_PAGE;
 
-use crate::{CookieName, Error, Problem, Site, browser_module, json as json_reply};
+use crate::{CookieName, Error, Problem, Site, approval_component, browser_module, json as json_reply};
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
 pub const BODY_BYTES_MAX: usize = 16 * 1024;
@@ -154,6 +155,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let get = request.method() == Method::GET;
         let served = match request.uri().path() {
             "/rsauthnz.js" if get => Ok(browser_module()),
+            "/rsauthnz-approval.js" if get => Ok(approval_component()),
             "/sign-up/options" => self.sign_up_options(&request).await,
             "/sign-up/finish" => self.sign_up(&request).await,
             "/sign-in/options" => self.sign_in_options(&request),

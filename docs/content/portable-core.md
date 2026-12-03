@@ -137,8 +137,8 @@ The command:
 2. Checks the closure on `wasm32-unknown-unknown`: exactly the crates of the table below, and no `native-custody`.
 3. Runs the native test of the consumer, and builds it for `aarch64-apple-ios` and `aarch64-linux-android`.
 4. Serves the page, the Worker, and the module on a loopback port, and opens the page in Chrome, Firefox, and Safari.
-   The page starts one dedicated Worker, which posts its report. The command compares the report of each browser
-   with `xtask/portable/report.txt`.
+   The page starts one dedicated Worker, and runs [the page cases](#the-page-cases). It posts one report. The command
+   compares the report of each browser with `xtask/portable/report.txt`, then `xtask/portable/page.txt`.
 
 A run prints each step with its time, the version of each browser, and its user agent. A browser cell passes only on
 a report that equals the expected text: a build alone passes no cell. A failed cell prints each line that differs, and
@@ -177,6 +177,21 @@ browser: a wrapper of the memory binding gives no outcome record, or gives each 
 start, and each one must fail the case that names its defect. The twelve broken bindings of the memory binding change
 its private state, so they run only in the native tests ([Run the conformance suite](conformance.md)).
 
+## The page cases
+
+The page runs under `Content-Security-Policy: default-src 'self'`, in English. It shows the [approval
+component](browser-adapter.md#show-an-approval-with-the-component) of `rsauthnz-http/browser/` for each review of
+`xtask/portable/www/reviews/`. The server of the command gives each review at `POST /approvals/review`, as the route
+set does. The command expects these lines in `xtask/portable/page.txt`:
+
+| Case | Expected result |
+| --- | --- |
+| `approval card` | The title, then each label with the HTML of its value: a field of each kind, an amount and a count above 2^53 − 1 in exact digits, and a text with markup as escaped text. The card sets `time-zone="UTC"`, because Safari under `safaridriver` takes the zone of the Mac |
+| `approval card text` | The card holds only the title, the labels, and the values |
+| `approval status`, `approval button` | The end of the request, and the button of the approval |
+| `approval card refusal` | No card and no button for an amount as a JSON number, a choice past its labels, a time past the range of a JavaScript `Date`, and an unknown kind |
+| `csp` | An inline script and `eval` do not run: the positive control of the policy |
+
 ## The closure
 
 On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has no feature.
@@ -194,7 +209,8 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 
 | Target | Evidence |
 | --- | --- |
-| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 158.0.8127.107, Firefox 161.0, and Safari 27.2, on macOS 27.2.1 aarch64 |
+| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 158.0.8127.108, Firefox 161.0.1, and Safari 27.2, on macOS 27.2.1 aarch64 |
+| The approval component on the page | Each page case passes in the same browsers, under `Content-Security-Policy: default-src 'self'`. No passkey approval and no accessibility check ran |
 | `aarch64-apple-ios`, `aarch64-linux-android` | The consumer compiles as an rlib. No device run, custody, or mobile binding is claimed |
 
 The browser runs establish the behavior of the core, not persistent browser custody or storage, and not a real

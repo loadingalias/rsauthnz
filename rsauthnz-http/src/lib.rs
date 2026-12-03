@@ -23,7 +23,7 @@
 //!
 //! Each response of the binding has `Cache-Control: no-store`: [`json`], [`waiting`], [`redirect`] to a path of the site, the
 //! problem responses of [`Refusal::response`] and [`problem`], the document of [`related_origins`], and the
-//! [`browser_module`] of passkey ceremonies. A problem body holds only its recovery, never a byte of
+//! [`browser_module`] of passkey ceremonies, and the [`approval_component`]. A problem body holds only its recovery, never a byte of
 //! the request. The HTTP version of a message changes no result.
 //!
 //! A handler returns `Result<Response<Vec<u8>>, Problem>`: `?` gives a [`Problem`] from each refusal of the binding and
@@ -85,7 +85,9 @@ use http::Request;
 use http::header::{AsHeaderName, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN};
 
 pub use cookie::CookieName;
-pub use response::{Problem, RELATED_ORIGINS, browser_module, json, problem, redirect, related_origins, waiting};
+pub use response::{
+    Problem, RELATED_ORIGINS, approval_component, browser_module, json, problem, redirect, related_origins, waiting,
+};
 pub use routes::Routes;
 pub use signature::{add_signature, signature_draft, verify_signature};
 

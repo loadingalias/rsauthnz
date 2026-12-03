@@ -65,7 +65,7 @@ async fn a_payment_that_its_owner_approves_runs_once_and_a_changed_payment_refus
     // The card of the review shows the payment from the declared type: its title, and each label with its value.
     for shown in [
         r#""title":"Payment""#,
-        r#""name":"amount","label":"Amount","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":12000"#,
+        r#""name":"amount","label":"Amount","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"12000""#,
         r#""name":"payee","label":"Payee","kind":"iban","value":"DE89370400440532013000""#,
     ] {
         assert!(review.contains(shown), "{review}");

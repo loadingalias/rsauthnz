@@ -1,0 +1,19 @@
+approval card: Payment
+approval card: Amount = 1,234.56 EUR
+approval card: Deposit = 18.446744073709551615 ETH
+approval card: Messages = 9,007,199,254,740,993 messages
+approval card: Speed = Instant
+approval card: Payee = DE89 3704 0044 0532 0130 00
+approval card: Invoice = https://<strong>pay.example.com:8443</strong>/invoices/42?x=1
+approval card: Account = bank:account-1
+approval card: Settles = December 2, 2026 at 2:30:05 PM UTC
+approval card: Reference = <q>Rent for December</q> <small>from the request</small>
+approval card: Note = <q>&lt;img src=x onerror="alert(1)"&gt;&lt;b&gt;bold&lt;/b&gt; &amp; more</q> <small>from the request</small>
+approval card text: ok only the title, the labels, and the values
+approval status: This request ends at December 2, 2026 at 2:35:00 PM UTC.
+approval button: Approve with a passkey
+approval card refusal number: ok no card and no button
+approval card refusal choice: ok no card and no button
+approval card refusal time: ok no card and no button
+approval card refusal kind: ok no card and no button
+csp: ok an inline script and eval do not run

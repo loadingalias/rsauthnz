@@ -1,41 +1,10 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
 <title>Approve a payment</title>
 <h1>Approve a payment</h1>
-<p id="status">Sign in on the <a href="/">page of the bank</a> first.</p>
-<section id="payment" hidden>
-  <h2 id="title"></h2>
-  <dl id="fields"></dl>
-  <p>Agent: <span id="agent"></span></p>
-</section>
-<button id="approve" hidden>Approve with a passkey</button>
-<script type="module">
-  import { approvalReview, approvalApprove } from "/rsauthnz.js";
-  const status = document.getElementById("status");
-  try {
-    const review = await approvalReview();
-    // The passkey signs the digest of this exact operation: show each field with the label of its type, as text.
-    const { title, fields } = review.operation;
-    document.getElementById("title").textContent = title;
-    const list = document.getElementById("fields");
-    for (const field of fields) {
-      const value = field.kind === "amount"
-        ? `${(field.value / 10 ** field.decimals).toFixed(field.decimals)} ${field.unit.split(":")[1]}`
-        : field.kind === "iban" ? field.value.match(/.{1,4}/g).join(" ") : String(field.value);
-      list.append(Object.assign(document.createElement("dt"), { textContent: field.label }));
-      list.append(Object.assign(document.createElement("dd"), { textContent: value }));
-    }
-    document.getElementById("agent").textContent = review.agent;
-    document.getElementById("payment").hidden = false;
-    const approve = document.getElementById("approve");
-    approve.hidden = false;
-    status.textContent = `The request ends at ${new Date(review.expires * 1000).toLocaleTimeString()}.`;
-    approve.onclick = () =>
-      approvalApprove(review).then(
-        () => { approve.hidden = true; status.textContent = "Approved. The agent sends the payment now."; },
-        (error) => { status.textContent = error.message; },
-      );
-  } catch (error) {
-    status.textContent = `${status.textContent} (${error.message})`;
-  }
-</script>
+<p>Sign in on the <a href="/">page of the bank</a> first. Then the card shows the payment of the agent.</p>
+<!-- The component shows the card of ?instance= of this page, and approves it with a passkey. -->
+<rsauthnz-approval></rsauthnz-approval>
+<script type="module" src="/rsauthnz-approval.js"></script>
+</html>

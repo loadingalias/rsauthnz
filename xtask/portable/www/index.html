@@ -1,14 +1,14 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
 <title>rsauthnz portable core</title>
-<script>
-  // The page of `cargo xtask portable`. It starts one dedicated Worker, which runs the core, and posts the report of
-  // the Worker, after the user agent, to the server of the command.
-  const send = (text) => fetch('/report' + location.search, { method: 'POST', body: navigator.userAgent + '\n' + text });
-  const worker = new Worker('worker.js');
-  worker.onmessage = (event) => send(event.data);
-  worker.onerror = (event) => {
-    event.preventDefault();
-    send('worker error: ' + event.message + '\n');
-  };
-</script>
+<!-- The page of `cargo xtask portable`, served with `Content-Security-Policy: default-src 'self'`. This inline script is
+     the positive control of that policy: it must not run. -->
+<script>globalThis.inline = true;</script>
+<script type="module" src="page.js"></script>
+<rsauthnz-approval instance="kinds" time-zone="UTC"></rsauthnz-approval>
+<rsauthnz-approval instance="number"></rsauthnz-approval>
+<rsauthnz-approval instance="choice"></rsauthnz-approval>
+<rsauthnz-approval instance="time"></rsauthnz-approval>
+<rsauthnz-approval instance="kind"></rsauthnz-approval>
+</html>

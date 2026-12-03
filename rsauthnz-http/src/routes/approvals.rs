@@ -8,7 +8,7 @@ use rsauthnz::approval::{
 use rsauthnz::id::{Action, OperationType, Resource};
 use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
-use rscodec::json::{self, Kind, Profile::Rfc8259, Slot};
+use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::agents::id;
 use super::{BODY_BYTES_MAX, MEMBERS_MAX, Routes, done, fields, problem, refuse, reply};
@@ -19,8 +19,7 @@ use crate::{Problem, machine_json};
 pub const APPROVAL_PAGE: &str = "/approve";
 
 /// The limits of the JSON body of an approval request: one object of members within [`BODY_BYTES_MAX`], whose member
-/// `values` is an object of at most [`FIELDS_MAX`] values, each a number of at most 20 digits or a string of at most
-/// [`HTTPS_BYTES_MAX`] bytes.
+/// `values` is an object of at most [`FIELDS_MAX`] strings of at most [`HTTPS_BYTES_MAX`] bytes each.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "FIELDS_MAX (16) and HTTPS_BYTES_MAX (2,048) fit in a u32"
@@ -36,9 +35,10 @@ const REQUEST: json::Limits = json::Limits {
 
 impl<S: Store + Journal + Clone> Routes<S> {
     /// The request of an agent for the approval of one typed operation,
-    /// `{"resource","action","type","version","values"}`, with each value of `values` under the name of its field: the
-    /// check of each value against its kind ([`Operation::new`]), the checks of [`Routes::agent`] for the action on the
-    /// resource of the body, then the instance after its commit, with the address of the approval page.
+    /// `{"resource","action","type","version","values"}`, with each value of `values` a string under the name of its
+    /// field, and a number in its decimal digits: the check of each value against its kind ([`Operation::new`]), the
+    /// checks of [`Routes::agent`] for the action on the resource of the body, then the instance after its commit, with
+    /// the address of the approval page.
     pub(super) async fn approval_request<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
@@ -128,7 +128,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
 /// The card data of `operation`: `{"type","version","title","descriptor","fields"}`, with the descriptor digest in
 /// base64url and each field `{"name","label","kind",…,"value"}`. An amount adds `"unit"` and `"decimals"`, a count
-/// `"unit"` and `"unit_label"`, a choice `"choices"`, and a text `"max"`. The value of a choice is its index.
+/// `"unit"` and `"unit_label"`, a choice `"choices"`, and a text `"max"`. Each value is a string, and a number is its
+/// decimal digits, because JavaScript rounds a JSON number above 2^53 − 1. The value of a choice is its index.
 fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::Error> {
     let declared = operation.operation_type();
     out.member("type").str(&declared.id().to_string())?;
@@ -167,7 +168,7 @@ fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::E
                 };
                 out.member("kind").str(kind)?;
                 match value {
-                    FieldValue::Number(number) => out.member("value").u64(*number),
+                    FieldValue::Number(number) => out.member("value").str(&number.to_string()),
                     FieldValue::Text(text) => out.member("value").str(text),
                 }
             })?;
@@ -176,19 +177,19 @@ fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::E
     })
 }
 
-/// The body of an approval request: the resource, the action, the type and its version, and each value under the name
-/// of its field.
+/// The body of an approval request: the resource, the action, the type and its version, and the text of each value
+/// under the name of its field.
 struct ApprovalBody {
     resource: Box<str>,
     action: Box<str>,
     kind: Box<str>,
     version: u64,
-    values: Vec<(Box<str>, FieldValue)>,
+    values: Vec<(Box<str>, Box<str>)>,
 }
 
 impl ApprovalBody {
-    /// The body of the JSON text `body`. A missing member, a value that is not a number or a string, or a member of
-    /// another type refuses.
+    /// The body of the JSON text `body`. A missing member, a value that is not a string, or a member of another type
+    /// refuses.
     fn read(body: &[u8]) -> Result<Self, Problem> {
         let mut scratch = [Slot::EMPTY; 2 + MEMBERS_MAX as usize + FIELDS_MAX];
         let read = json::read(body, &REQUEST, Rfc8259, &mut scratch, |reader| {
@@ -207,13 +208,9 @@ impl ApprovalBody {
                     version = Some(value.number()?.to_u64()?);
                 } else if key == "values" {
                     let mut fields = value.members()?;
-                    while let Some((name, mut value)) = fields.next()? {
+                    while let Some((name, value)) = fields.next()? {
                         let name = Box::<str>::from(name.decode(&mut buffer)?);
-                        let value = match value.kind()? {
-                            Kind::Number => FieldValue::Number(value.number()?.to_u64()?),
-                            _ => FieldValue::Text(value.str()?.decode(&mut buffer)?.into()),
-                        };
-                        values.push((name, value));
+                        values.push((name, value.str()?.decode(&mut buffer)?.into()));
                     }
                 } else {
                     value.skip()?;
@@ -233,13 +230,22 @@ impl ApprovalBody {
         }
     }
 
-    /// The operation of the type `declared` with the values of the body in the order of its fields.
+    /// The operation of the type `declared` with the values of the body in the order of its fields. The value of an
+    /// amount, a count, a choice, or a time is a number in its decimal digits.
     fn operation(mut self, declared: &Type) -> Result<Operation, approval::Error> {
         let index = |at: usize| approval::Error::Value(u8::try_from(at).unwrap_or(u8::MAX));
         let mut ordered = Vec::with_capacity(declared.fields().len());
         for (at, field) in declared.fields().iter().enumerate() {
             let found = self.values.iter().position(|(name, _)| *name == field.name);
-            ordered.push(self.values.swap_remove(found.ok_or_else(|| index(at))?).1);
+            let text = self.values.swap_remove(found.ok_or_else(|| index(at))?).1;
+            ordered.push(match field.kind {
+                FieldKind::Amount { .. } | FieldKind::Count { .. } | FieldKind::Choice(_) | FieldKind::Time => {
+                    FieldValue::Number(decimal(&text).ok_or_else(|| index(at))?)
+                }
+                FieldKind::Iban | FieldKind::Https | FieldKind::Resource | FieldKind::Text { .. } => {
+                    FieldValue::Text(text)
+                }
+            });
         }
         self.values
             .is_empty()
@@ -247,4 +253,10 @@ impl ApprovalBody {
             .ok_or_else(|| index(ordered.len()))?;
         Operation::new(declared, ordered)
     }
+}
+
+/// The number of the decimal digits `text`, with no sign and no leading zero: the one form that [`card`] writes.
+fn decimal(text: &str) -> Option<u64> {
+    let canonical = text.bytes().all(|byte| byte.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    canonical.then(|| text.parse().ok()).flatten()
 }

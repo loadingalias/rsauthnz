@@ -51,9 +51,9 @@ Run each command from the root of the repository.
 
    The amount is in euros. The agent prints the payment and the address of its approval page, `http://localhost:8090/approve?instance=…`
    with the 22 characters of the instance, and waits for at most 5 minutes.
-7. Open the address. The page shows the card of the payment: its title, the amount, the payee in groups of four
-   characters, and the agent. Your passkey signs the digest of exactly these values and labels. Select **Approve with
-   a passkey**.
+7. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the card
+   of the payment: its title, the amount, and the payee in groups of four characters. Your passkey signs the digest of
+   exactly these values and labels. Select **Approve with a passkey**.
 8. The agent sends the payment. It prints `The bank answered 200 OK:` and the payment.
 
 The agent signs its first request 32 seconds or more after the start of the bank: the memory binding refuses each

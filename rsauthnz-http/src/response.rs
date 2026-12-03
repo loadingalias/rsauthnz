@@ -75,6 +75,18 @@ pub fn browser_module() -> Response<Vec<u8>> {
     )
 }
 
+/// The approval component of `browser/approval.js`, the element `<rsauthnz-approval>`: a `200 OK` response with
+/// `Content-Type: text/javascript`. It imports `./rsauthnz.js`, so serve it next to [`browser_module`].
+#[must_use]
+pub fn approval_component() -> Response<Vec<u8>> {
+    let body = include_str!("../browser/approval.js").as_bytes().to_vec();
+    response(
+        StatusCode::OK,
+        HeaderValue::from_static("text/javascript; charset=utf-8"),
+        body,
+    )
+}
+
 /// A `303 See Other` response to `path`, a path of the site, such as the page after a sign-in.
 ///
 /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).

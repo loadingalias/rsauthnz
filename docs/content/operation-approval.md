@@ -74,13 +74,13 @@ and version refuse at the build.
 
 | Kind | Value | The card shows |
 | --- | --- | --- |
-| `Amount { unit, decimals }` | A number in the smallest step of the unit, with at most `DECIMALS_MAX` (18) decimals | `250.00 EUR` for 25,000 of `iso4217:EUR` with 2 decimals: the value of the unit is its code |
+| `Amount { unit, decimals }` | A number in the smallest step of the unit, with at most `DECIMALS_MAX` (18) decimals | `250.00 EUR` for 25,000 of `iso4217:EUR` with 2 decimals: the exact digits in the number form of the page language, and the value of the unit as its code |
 | `Count { unit, label }` | A number | `3 messages`. The unit is the unit of a budget |
 | `Choice(labels)` | The index of one of 1 to `CHOICES_MAX` (8) different labels | The label |
 | `Iban` | 15 to 34 capital letters and digits, which the mod-97 check of ISO 13616 accepts | Groups of four characters |
 | `Https` | An `https://` URL of at most `HTTPS_BYTES_MAX` (2,048) printable ASCII bytes, with a lowercase domain name, an optional port, and no user information or fragment | The URL, with its host in strong text |
 | `Resource` | An identifier of the application in its text form, `namespace:value` | Its text form |
-| `Time` | Seconds since the Unix epoch | The local time with its zone |
+| `Time` | Seconds since the Unix epoch | The time to the second, with the name of its zone: the zone of the device, or of the attribute `time-zone` of the element |
 | `Text { max }` | At most `max` bytes, at most `TEXT_BYTES_MAX` (512), that pass the [text check](parser-limits.md#text-shown-to-a-person) | The text as quoted data, labeled as from the request |
 
 A field name has 1 to `FIELD_NAME_BYTES_MAX` (32) bytes: a lowercase ASCII letter, then lowercase letters, digits, and
@@ -104,26 +104,31 @@ of the operation. The routes need the issuer key and the authorization policy of
 
    ```json
    {"resource":"bank:account-1","action":"bank:payments.send","type":"bank:payment","version":1,
-    "values":{"amount":12000,"payee":"DE89370400440532013000"}}
+    "values":{"amount":"12000","payee":"DE89370400440532013000"}}
    ```
 
-   An amount, a count, a choice, and a time are JSON numbers. An IBAN, a URL, a resource, and a text are strings. The
-   route checks each value against its kind before any commit. Then it checks the request for the action on the
+   Each value is a JSON string. An amount, a count, the index of a choice, and a time are a number in its decimal
+   digits, with no sign and no leading zero. JavaScript rounds a JSON number above 2^53 − 1, so a JSON number refuses.
+   The route checks each value against its kind before any commit. Then it checks the request for the action on the
    resource, as `routes.agent` does, and commits a pending instance that ends after 5 minutes. The answer is
    `{"instance","expires","page"}`. The agent gives `page` to its owner, for example as a link in a notification.
-2. Serve your approval page at `routes::APPROVAL_PAGE` (`/approve`). The owner signs in, and the page calls the
-   browser adapter:
+2. Serve your approval page at `routes::APPROVAL_PAGE` (`/approve`). The owner signs in, and the page holds the
+   [approval component](browser-adapter.md#show-an-approval-with-the-component), which the route set serves:
 
-   ```js
-   import { approvalReview, approvalApprove } from "/rsauthnz.js";
-   const review = await approvalReview();          // The instance of ?instance= of this page.
-   render(review.operation, review.agent);         // The title, and each field with its label and its value.
-   await approvalApprove(review);                  // A passkey with user verification. Then {}.
+   ```html
+   <html lang="en">
+   <rsauthnz-approval></rsauthnz-approval>
+   <script type="module" src="/rsauthnz-approval.js"></script>
    ```
 
-   `review.operation` is `{"type","version","title","descriptor","fields"}`. Each field is
+   The element reads the instance of `?instance=` of the page, shows its card, and approves it with a passkey and user
+   verification. Each kind has one renderer in the element, and no value becomes markup. A card with a value that its
+   kind cannot render shows nothing, so the element approves nothing that it did not show.
+
+   The review gives `operation` as `{"type","version","title","descriptor","fields"}`. Each field is
    `{"name","label","kind",…,"value"}`: an amount adds `unit` and `decimals`, a count `unit` and `unit_label`, a
-   choice `choices`, and a text `max`. Render each value as text, never as markup.
+   choice `choices`, and a text `max`. Each value is a string, as in the request. A page that renders its own card
+   calls `approvalReview()` and `approvalApprove(review)` of the browser adapter, and renders each value as text.
 
    A session of another account than the owner gets `403`. A second approval refuses. An approval takes a place of
    its passkey in the admission of `Auth`, as a sign-in does ([Admit rsauthnz work](admission.md#admit-the-commits-of-an-auth)):

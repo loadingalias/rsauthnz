@@ -237,8 +237,8 @@ The agent then gets a credential at `/agents/credential` and signs each request 
 of the same `Auth` instead: `.bridge(clients, resources, scopes)`, and your consent page at `/oauth/authorize` calls
 `authorization()`, `approveClient(permissions, deadline)`, or `denyClient()`
 ([Serve the bearer bridge](bearer-bridge.md)). A permission with `approval: true` needs the approval of its owner for
-each operation: the agent asks at `/approvals`, and your page at `/approve` calls `approvalReview()` and
-`approvalApprove(review)` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)).
+each operation: the agent asks at `/approvals`, and your page at `/approve` holds the element `<rsauthnz-approval>`
+([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)).
 A permission with a `budget` lets the agent act with no prompt within a limit in each window, and its `threshold` asks
 the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 
