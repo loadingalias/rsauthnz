@@ -129,6 +129,10 @@ the scope at each use, and an operation that commits takes its proposal from the
 rotation, or a policy change stops the work at its next use and refuses a later commit.
 [Check the request of an agent](authorization.md#check-the-request-of-an-agent) gives the steps and the refusals.
 
+A reader with a signed grant snapshot can verify possession and check the current owner policy offline.
+It checks again before each release of data. A budget or an approval requires an online commit.
+[Check a grant offline](portable-core.md#check-a-grant-offline)
+
 ## Set a budget
 
 A budget lets the owner set a limit once, so the agent acts with no prompt within it. For example, alice lets her

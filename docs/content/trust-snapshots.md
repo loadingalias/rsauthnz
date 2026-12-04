@@ -4,6 +4,12 @@
 installs the snapshot and refreshes it on a schedule. It then checks each workload credential locally, with no lookup
 for each request. It refuses a credential that a rotation, a recovery, or a revocation before the snapshot ended.
 
+An agent snapshot carries one owner's grant and the thumbprint of the enrolled agent key. The authority reads both records and its retired algorithms atomically.
+The signed form is `["rsauthnz.trust.agent.1", authority, issued, owner, agent, member, retired]`.
+The member is `[thumbprint, grant version, grant record]`. A null member withdraws access for that owner and agent.
+Use an authorized delivery path for the grant. Its signature authenticates its contents and the transport protects their privacy.
+[Check a grant offline](portable-core.md#check-a-grant-offline)
+
 A verifier that reads the store of the authority needs no snapshot: `workload::admits` checks the current
 registration ([Verify a credential at the audience](workload.md#verify-a-credential-at-the-audience)).
 
@@ -55,9 +61,9 @@ authority publishes snapshots more often than half of `max_age`, so that a refre
 4. Serve the snapshot at a URL that each verifier fetches. The snapshot carries its own signature, so the transport
    adds no trust to it.
 
-The limits of the draft bound the store: at most `Limits::keys` (64) issuer keys and at most `Limits::items`
-registrations, and the payload within `Limits::bytes`. A larger store refuses with `Error::Limit`: raise the limits
-of the authority and of each verifier together.
+A workload snapshot admits at most `Limits::keys` issuer keys and `Limits::items` registrations.
+Exceeding either count gives `Error::Limit`. The payload and complete signed message must each fit `Limits::bytes`.
+An encoding limit gives `Error::Cose` with the CBOR limit. Configure the publisher and verifier together.
 
 ## Verify with a snapshot
 

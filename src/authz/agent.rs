@@ -12,9 +12,9 @@ use crate::cbor::Value;
 use crate::cose::PublicKey;
 use crate::credential::Subject;
 use crate::crypto::{Algorithm, Authentication};
-use crate::evidence::Evidence;
+use crate::evidence::{Artifact, Evidence};
 use crate::grant::budget::Charge;
-use crate::grant::{self, Approval, Budget, Error, Failure, Grant, Grants, LastUse};
+use crate::grant::{self, Approval, Budget, Error, Failure, Grant, Grants, LastUse, Permission};
 use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::Limits;
 use crate::store::{Record, Store};
@@ -66,7 +66,7 @@ pub async fn check_agent<S: Store>(
     let latest = now.latest().map_err(Error::Time)?;
     let artifact = evidence.artifact().ok_or(Error::Principal)?;
     let claims = artifact.claims();
-    let Subject::Agent { agent, owner, revision } = &claims.subject else {
+    let Subject::Agent { agent, owner, .. } = &claims.subject else {
         return Err(Error::Principal.into());
     };
     (claims.purpose == grant::purpose() || claims.purpose == bridge::purpose()).ok_or(Error::Principal)?;
@@ -94,17 +94,7 @@ pub async fn check_agent<S: Store>(
     let grant = Grant::parse(&record, grants.limits)
         .filter(|grant| grant.agent == *agent && grant.owner == *owner)
         .ok_or(Error::Record)?;
-    (grant.revision == *revision).ok_or(Error::Revision)?;
-    (latest < grant.deadline).ok_or(Error::Expired)?;
-    grant.audiences.contains(&claims.audience).ok_or(Error::Audience)?;
-    let permission = grant
-        .permissions
-        .iter()
-        .find(|permission| permission.resource == *resource && permission.action == *action)
-        .ok_or(Error::Permission)?;
-    (*policy.version() == grant.policy).ok_or(Error::Policy)?;
-    let principal = Principal::Human(owner.clone());
-    let expires = grant::permit(policy, &principal, resource, action, latest).ok_or(Error::Authority)?;
+    let (permission, deadline) = grant.permission(artifact, action, resource, policy, now, latest)?;
     Ok(Granted {
         agent: agent.clone(),
         owner: owner.clone(),
@@ -115,7 +105,7 @@ pub async fn check_agent<S: Store>(
         approval: permission.approval,
         budget: permission.budget.clone(),
         charge: None,
-        deadline: grant.deadline.min(expires).min(artifact.end()),
+        deadline,
         ends: grant.deadline,
         policy: grant.policy,
         identity: (identity_key, identity.version),
@@ -126,6 +116,41 @@ pub async fn check_agent<S: Store>(
         consumption: None,
         limits: grants.limits,
     })
+}
+
+impl Grant {
+    /// The same intersection of credential, grant, and current owner authority serves online and offline reads.
+    pub(crate) fn permission(
+        &self,
+        artifact: &Artifact,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+        latest: Duration,
+    ) -> Result<(&Permission, Duration), Error> {
+        let claims = artifact.claims();
+        let Subject::Agent { agent, owner, revision } = &claims.subject else {
+            return Err(Error::Principal);
+        };
+        (self.agent == *agent && self.owner == *owner).ok_or(Error::Owner)?;
+        (self.revision == *revision).ok_or(Error::Revision)?;
+        crate::cose::validity(claims.not_before, artifact.end(), now).map_err(|error| match error {
+            crate::cose::Error::Expired => Error::Expired,
+            other => Error::Credential(other.into()),
+        })?;
+        (latest < self.deadline.min(artifact.end())).ok_or(Error::Expired)?;
+        self.audiences.contains(&claims.audience).ok_or(Error::Audience)?;
+        let permission = self
+            .permissions
+            .iter()
+            .find(|p| p.resource == *resource && p.action == *action)
+            .ok_or(Error::Permission)?;
+        (*policy.version() == self.policy).ok_or(Error::Policy)?;
+        let expires = grant::permit(policy, &Principal::Human(owner.clone()), resource, action, latest)
+            .ok_or(Error::Authority)?;
+        Ok((permission, self.deadline.min(expires).min(artifact.end())))
+    }
 }
 
 /// The scope of one request of an agent, which [`check_agent`] gave: the agent, its human owner, the grant revision,

@@ -1,5 +1,5 @@
-//! Trust snapshots: the workload trust of an authority as one signed snapshot, which a remote verifier installs and
-//! refreshes with no lookup for each request.
+//! Signed trust snapshots let a remote verifier check workloads or one human-owned agent without a lookup per request.
+//! An agent verifier uses [`Profile::for_agent`], [`Draft::agent`], and [`Trust::check_agent`].
 //!
 //! The authority publishes a snapshot. [`Draft::read`] reads each issuer record and each registration record of the
 //! store, custody signs [`Draft::to_be_signed`] with the trust root, and [`Draft::finish`] gives the snapshot: a
@@ -42,7 +42,7 @@ use crate::cose::{self, Key, Sign1};
 use crate::credential::{self, Serial, Subject};
 use crate::crypto::{self, Primitive};
 use crate::custody::Handle;
-use crate::id::{Authority, Id, Workload};
+use crate::id::{Agent, Authority, Human, Id, Workload};
 use crate::jose;
 use crate::limits::{Limit, Limits, SignatureBudget};
 use crate::retire::{self, Retired};
@@ -53,6 +53,20 @@ use crate::workload::{self, Admitted, Issuer, Registration};
 
 /// The name of the payload form of a snapshot.
 const FORM: &str = "rsauthnz.trust.snapshot.2";
+
+mod agent;
+pub use agent::{OfflineError, Read};
+
+/// The host-protected restart record has three Unix times in nanoseconds and a SHA-256 digest.
+pub const CHECKPOINT_BYTES: usize = 3 * 8 + 32;
+
+#[derive(Debug)]
+struct Accepted {
+    snapshot: Option<Snapshot>,
+    issued: u64,
+    end: u64,
+    digest: [u8; 32],
+}
 
 /// The tag of a `COSE_Sign1` (RFC 9052 section 2).
 const SIGN1_TAG: u64 = 18;
@@ -89,6 +103,7 @@ impl Freshness {
 pub struct Profile {
     authority: Id<Authority>,
     root: Handle,
+    agent: Option<(Id<Human>, Id<Agent>)>,
     freshness: Freshness,
     limits: Limits,
 }
@@ -108,9 +123,19 @@ impl Profile {
         Ok(Self {
             authority,
             root,
+            agent: None,
             freshness,
             limits,
         })
+    }
+
+    /// Requires a signed grant snapshot for this owner and agent. An empty member means the agent has no access.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn for_agent(mut self, owner: Id<Human>, agent: Id<Agent>) -> Self {
+        self.agent = Some((owner, agent));
+        self
     }
 
     /// The residual window of offline use: the maximum age plus the uncertainty. A verifier that gets no new snapshot
@@ -127,7 +152,7 @@ impl Profile {
 #[derive(Debug)]
 pub struct Trust {
     profile: Profile,
-    installed: Option<Snapshot>,
+    accepted: Option<Accepted>,
     schedule: Schedule,
 }
 
@@ -148,7 +173,8 @@ pub enum Refresh {
 }
 
 impl Trust {
-    /// The trust of `profile`, with no snapshot. Each [`Self::view`] refuses until the first install.
+    /// Starts a new verifier under `profile`. Each view refuses until the first install.
+    /// After a restart, use [`Self::resume`] with the latest protected record.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -156,9 +182,51 @@ impl Trust {
         let schedule = Schedule::new(profile.freshness);
         Self {
             profile,
-            installed: None,
+            accepted: None,
             schedule,
         }
+    }
+
+    /// Saves the accepted snapshot digest, its signed issue time, its exclusive deadline, and the highest check time.
+    /// The host protects this record against replacement and rollback for this verifier profile.
+    /// Save each advance before releasing a decision, including an expiry refusal.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn checkpoint(&self) -> Option<[u8; CHECKPOINT_BYTES]> {
+        let mark = self.accepted.as_ref()?;
+        let mut record = [0; CHECKPOINT_BYTES];
+        record[..8].copy_from_slice(&mark.issued.to_be_bytes());
+        record[8..16].copy_from_slice(&mark.end.to_be_bytes());
+        record[16..24].copy_from_slice(&self.schedule.floor.load(Ordering::Relaxed).to_be_bytes());
+        record[24..].copy_from_slice(&mark.digest);
+        Some(record)
+    }
+
+    /// Resumes from the latest record that the host protected for this profile.
+    /// Install the cached signed bytes or a newer snapshot before the first use.
+    /// If the host lost the protected record, obtain fresh trust from the authority.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Form`] if the saved times cannot describe an accepted snapshot.
+    pub fn resume(profile: Profile, protected: &[u8; CHECKPOINT_BYTES]) -> Result<Self, Error> {
+        let number = |bytes: &[u8]| u64::from_be_bytes(bytes.try_into().expect("an eight-byte checkpoint field"));
+        let issued = number(&protected[..8]);
+        let end = number(&protected[8..16]);
+        let floor = number(&protected[16..24]);
+        (issued < end && issued <= floor).ok_or(Error::Form)?;
+        let mut trust = Self::new(profile);
+        trust.schedule.floor = AtomicU64::new(floor);
+        trust.accepted = Some(Accepted {
+            snapshot: None,
+            issued,
+            end,
+            digest: protected[24..].try_into().expect("a SHA-256 digest"),
+        });
+        Ok(trust)
     }
 
     /// Whether to fetch a snapshot at `now`. A refresh is due with no snapshot, and after half of the maximum age of
@@ -172,8 +240,12 @@ impl Trust {
     /// [`Error::Time`] and [`Error::Uncertain`] for a reading with no bound or a larger bound than the declared
     /// uncertainty.
     pub fn refresh(&mut self, now: Reading) -> Result<Refresh, Error> {
-        let issued = self.installed.as_ref().map(|snapshot| snapshot.issued);
-        self.schedule.refresh(issued, now)
+        let due = self
+            .accepted
+            .as_ref()
+            .filter(|mark| mark.snapshot.is_some())
+            .map(|mark| Duration::from_nanos(mark.issued.midpoint(mark.end)));
+        self.schedule.refresh(due, now)
     }
 
     /// Installs the snapshot `bytes` of the fetch `ticket` at `now`. The check verifies the signature of the root
@@ -212,17 +284,24 @@ impl Trust {
     /// # Errors
     ///
     /// [`Error::Missing`] with no snapshot, [`Error::Stale`] at or after the end of the installed one, and
-    /// [`Error::Time`] and [`Error::Uncertain`] for the reading.
+    /// [`Error::Time`] or [`Error::Uncertain`] for an invalid reading.
     pub fn view(&self, now: Reading) -> Result<View<'_>, Error> {
-        let now = self.schedule.time(now)?;
-        let snapshot = self.installed.as_ref().ok_or(Error::Missing)?;
-        let end = self.schedule.end(snapshot.issued)?;
-        (now < end).ok_or(Error::Stale)?;
-        Ok(View { snapshot, end })
+        let latest = self.schedule.time(now)?;
+        let mark = self.accepted.as_ref().ok_or(Error::Missing)?;
+        let snapshot = mark.snapshot.as_ref().ok_or(Error::Missing)?;
+        let end = Duration::from_nanos(mark.end);
+        (latest < end).ok_or(Error::Stale)?;
+        Ok(View {
+            snapshot,
+            end,
+            issued: Duration::from_nanos(mark.issued),
+            latest,
+        })
     }
 
     /// The checks of [`Self::install`].
     fn accept(&mut self, bytes: &[u8], now: Reading) -> Result<(), Error> {
+        let latest = now.latest().map_err(Error::Time)?;
         let now = self.schedule.time(now)?;
         let Profile {
             authority,
@@ -243,33 +322,59 @@ impl Trust {
             return Err(Error::Form);
         };
         let [
-            Value::Text(FORM),
+            Value::Text(form),
             named,
             Value::Unsigned(issued),
-            Value::Array(issuers),
-            Value::Array(workloads),
+            members @ ..,
             Value::Bytes(retired),
         ] = items.as_slice()
         else {
             return Err(Error::Form);
         };
         let retired = Retired::from_form(retired, *limits).ok_or(Error::Form)?;
-        // The set of the snapshot can retire its own root: then no snapshot of that root installs.
         retired.check(root.algorithm(), None).map_err(Error::Retired)?;
         (Id::from_cbor(named).map_err(|_| Error::Form)? == *authority).ok_or(Error::Authority)?;
-        let issued = Duration::from_nanos(*issued);
+        let issued_time = Duration::from_nanos(*issued);
         let digest = crypto::sha256(bytes);
-        if let Some(installed) = &self.installed {
-            (issued >= installed.issued).ok_or(Error::Rollback)?;
-            if issued == installed.issued {
-                return (digest == installed.digest).ok_or(Error::Inconsistent);
+        let mut end = self.schedule.end(issued_time)?;
+        if let Some(mark) = &self.accepted {
+            (*issued >= mark.issued).ok_or(Error::Rollback)?;
+            if *issued == mark.issued {
+                (digest == mark.digest).ok_or(Error::Inconsistent)?;
+                end = end.min(Duration::from_nanos(mark.end));
             }
         }
-        (issued <= now).ok_or(Error::Future)?;
-        (now < self.schedule.end(issued)?).ok_or(Error::Stale)?;
-        let snapshot = Snapshot::read(issued, digest, issuers, workloads, retired, *limits)?;
-        self.schedule.raise(issued);
-        self.installed = Some(snapshot);
+        (issued_time <= latest).ok_or(Error::Future)?;
+        (now < end).ok_or(Error::Stale)?;
+        if self
+            .accepted
+            .as_ref()
+            .is_some_and(|mark| mark.issued == *issued && mark.snapshot.is_some())
+        {
+            return Ok(());
+        }
+        let snapshot = match (*form, &self.profile.agent, members) {
+            (FORM, None, [Value::Array(issuers), Value::Array(workloads)]) => {
+                Snapshot::read(issuers, workloads, retired, *limits)?
+            }
+            (agent::FORM, Some((owner, agent)), [named_owner, named_agent, member]) => {
+                (Id::from_cbor(named_owner).map_err(|_| Error::Form)? == *owner
+                    && Id::from_cbor(named_agent).map_err(|_| Error::Form)? == *agent)
+                    .ok_or(Error::Authority)?;
+                Snapshot {
+                    members: Members::Agent(agent::member(member, authority, owner, agent, *limits)?.map(Box::new)),
+                    retired,
+                }
+            }
+            _ => return Err(Error::Form),
+        };
+        let end = u64::try_from(end.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
+        self.accepted = Some(Accepted {
+            snapshot: Some(snapshot),
+            issued: *issued,
+            digest,
+            end,
+        });
         Ok(())
     }
 }
@@ -316,8 +421,11 @@ impl KeySet {
     ///
     /// The errors of [`Trust::refresh`].
     pub fn refresh(&mut self, now: Reading) -> Result<Refresh, Error> {
-        let fetched = self.installed.as_ref().map(|(start, _)| *start);
-        self.schedule.refresh(fetched, now)
+        let due = self
+            .installed
+            .as_ref()
+            .and_then(|(start, _)| start.checked_add(self.schedule.freshness.max_age / 2));
+        self.schedule.refresh(due, now)
     }
 
     /// Installs the JWK set `bytes` of the fetch `ticket` at `now`. A set past its maximum age refuses: the fetch
@@ -378,8 +486,8 @@ impl KeySet {
 #[derive(Debug)]
 struct Schedule {
     freshness: Freshness,
-    /// The latest time that the source saw, in nanoseconds since the Unix epoch: the earliest time of each reading, and
-    /// the issue of each snapshot. It only grows.
+    /// The latest time that the source saw, in nanoseconds since the Unix epoch: the latest permitted time of each bounded reading.
+    /// It only grows.
     floor: AtomicU64,
     /// The fetch in flight, and the time of its start.
     fetch: Option<(Ticket, Duration)>,
@@ -399,17 +507,15 @@ impl Schedule {
         }
     }
 
-    /// Whether to fetch at `now`, for an installed value of the time `issued`, or `None`.
-    fn refresh(&mut self, issued: Option<Duration>, now: Reading) -> Result<Refresh, Error> {
+    /// Whether to fetch at `now`. A missing value is due immediately.
+    fn refresh(&mut self, due: Option<Duration>, now: Reading) -> Result<Refresh, Error> {
         let now = self.time(now)?;
         let retry = self.freshness.retry;
         let waits = |start: Duration| start.checked_add(retry).is_none_or(|next| now < next);
         if self.fetch.is_some_and(|(_, start)| waits(start)) || self.failed.is_some_and(waits) {
             return Ok(Refresh::Pending);
         }
-        let half = self.freshness.max_age / 2;
-        let due = issued.is_none_or(|issued| issued.checked_add(half).is_none_or(|due| now >= due));
-        if !due {
+        if due.is_some_and(|due| now < due) {
             return Ok(Refresh::Fresh);
         }
         self.tickets = self.tickets.checked_add(1).ok_or(Error::Time(TimeError::Overflow))?;
@@ -443,23 +549,16 @@ impl Schedule {
         }
     }
 
-    /// The time of `now` for a check: the latest time that the reading permits, or the latest time that the source saw
-    /// when that is later. It keeps the earliest time of the reading.
+    /// The latest permitted time, including past readings. An expiry decision survives a clock rollback.
     fn time(&self, now: Reading) -> Result<Duration, Error> {
         let bound = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
         (bound <= self.freshness.uncertainty).ok_or(Error::Uncertain)?;
-        let earliest = now.earliest().map_err(Error::Time)?;
+        now.earliest().map_err(Error::Time)?;
         let latest = now.latest().map_err(Error::Time)?;
-        let floor = self.raise(earliest);
-        Ok(latest.max(floor))
-    }
-
-    /// Raises the latest time that the source saw to `time`, and gives it. The maximum needs no order with other
-    /// memory.
-    fn raise(&self, time: Duration) -> Duration {
-        let time = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
-        let floor = self.floor.fetch_max(time, Ordering::Relaxed).max(time);
-        Duration::from_nanos(floor)
+        let nanos = u64::try_from(latest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
+        Ok(Duration::from_nanos(
+            self.floor.fetch_max(nanos, Ordering::Relaxed).max(nanos),
+        ))
     }
 
     /// The end of a value issued, or fetched, at `issued`.
@@ -473,12 +572,17 @@ impl Schedule {
 /// An installed snapshot.
 #[derive(Debug)]
 struct Snapshot {
-    issued: Duration,
-    /// The SHA-256 digest of its bytes.
-    digest: [u8; 32],
-    issuers: BTreeMap<Id<Authority>, Issuer>,
-    workloads: BTreeMap<Id<Workload>, Member>,
+    members: Members,
     retired: Retired,
+}
+
+#[derive(Debug)]
+enum Members {
+    Workloads {
+        issuers: BTreeMap<Id<Authority>, Issuer>,
+        workloads: BTreeMap<Id<Workload>, Member>,
+    },
+    Agent(Option<Box<agent::Member>>),
 }
 
 /// A workload of a snapshot.
@@ -491,15 +595,8 @@ struct Member {
 }
 
 impl Snapshot {
-    /// The snapshot issued at `issued` with the members `issuers` and `workloads` of its payload.
-    fn read(
-        issued: Duration,
-        digest: [u8; 32],
-        issuers: &[Value<'_>],
-        workloads: &[Value<'_>],
-        retired: Retired,
-        limits: Limits,
-    ) -> Result<Self, Error> {
+    /// The workload members of the signed payload.
+    fn read(issuers: &[Value<'_>], workloads: &[Value<'_>], retired: Retired, limits: Limits) -> Result<Self, Error> {
         // Each issuer has one or two keys, so the count bounds the work before the first trusted key.
         (issuers.len() <= limits.keys).ok_or(Error::Limit(Limit::Keys))?;
         let mut keys = 0_usize;
@@ -527,10 +624,10 @@ impl Snapshot {
                 .ok_or(Error::Inconsistent)?;
         }
         Ok(Self {
-            issued,
-            digest,
-            issuers: by_authority,
-            workloads: by_workload,
+            members: Members::Workloads {
+                issuers: by_authority,
+                workloads: by_workload,
+            },
             retired,
         })
     }
@@ -578,6 +675,8 @@ fn member(value: &Value<'_>) -> Result<(Id<Workload>, Member), Error> {
 pub struct View<'t> {
     snapshot: &'t Snapshot,
     end: Duration,
+    issued: Duration,
+    latest: Duration,
 }
 
 impl View<'_> {
@@ -587,7 +686,10 @@ impl View<'_> {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn issuer(&self, authority: &Id<Authority>) -> Option<&Issuer> {
-        self.snapshot.issuers.get(authority)
+        let Members::Workloads { issuers, .. } = &self.snapshot.members else {
+            return None;
+        };
+        issuers.get(authority)
     }
 
     /// Checks the verified workload credential `verified` against the registration of its workload in the snapshot, as
@@ -606,7 +708,10 @@ impl View<'_> {
             return Err(workload::Error::Possession);
         };
         workload::accepted(&self.snapshot.retired, verified)?;
-        let member = self.snapshot.workloads.get(name).ok_or(workload::Error::Unregistered)?;
+        let Members::Workloads { workloads, .. } = &self.snapshot.members else {
+            return Err(workload::Error::Unregistered);
+        };
+        let member = workloads.get(name).ok_or(workload::Error::Unregistered)?;
         Admitted {
             issuer: &member.issuer,
             workload: name,
@@ -627,7 +732,7 @@ impl View<'_> {
     /// The time of the issue of the snapshot, since the Unix epoch.
     #[must_use]
     pub const fn issued(&self) -> Duration {
-        self.snapshot.issued
+        self.issued
     }
 
     /// The end of the reuse of the snapshot: its issue plus the maximum age. A check with it ends at this time, or at
@@ -643,6 +748,7 @@ pub struct Draft {
     root: Handle,
     protected: Vec<u8>,
     payload: Vec<u8>,
+    limits: Limits,
 }
 
 impl Draft {
@@ -715,7 +821,11 @@ impl Draft {
             Value::Array(members),
             Value::Bytes(&retired),
         ]);
-        let payload = cbor::encode(&payload, limits).map_err(|error| Error::Cose(cose::Error::Cbor(error)))?;
+        Ok(Self::new(root, &payload, limits)?)
+    }
+
+    fn new(root: &Handle, payload: &Value<'_>, limits: Limits) -> Result<Self, Error> {
+        let payload = cbor::encode(payload, limits).map_err(|error| Error::Cose(cose::Error::Cbor(error)))?;
         let protected = match cose::alg(root.algorithm()) {
             Some(alg) => cbor::encode(&Value::Map(vec![(Value::Unsigned(1), alg)]), Limits::FORM)
                 .expect("a map of one label has no simple value"),
@@ -725,6 +835,7 @@ impl Draft {
             root: root.clone(),
             protected,
             payload,
+            limits,
         })
     }
 
@@ -742,7 +853,7 @@ impl Draft {
     /// # Errors
     ///
     /// [`Error::Signature`] if the signature does not verify with the root, and [`Error::Limit`] if the check costs
-    /// more than `budget` has.
+    /// more than `budget` has. [`Error::Cose`] if the signed message exceeds the limits of the draft.
     pub fn finish(self, signature: &[u8], budget: &mut SignatureBudget) -> Result<Vec<u8>, Error> {
         let signed = self
             .root
@@ -758,7 +869,7 @@ impl Draft {
                 Value::Bytes(signature),
             ])),
         );
-        Ok(cbor::encode(&snapshot, Limits::FORM).expect("a COSE_Sign1 has no map key and no simple value"))
+        cbor::encode(&snapshot, self.limits).map_err(|error| Error::Cose(cose::Error::Cbor(error)))
     }
 }
 
@@ -812,7 +923,7 @@ pub enum Error {
     Stale,
     /// The retired set of the snapshot retires the algorithm of the root. Configure a root of an accepted algorithm.
     Retired(Primitive),
-    /// The snapshot is older than the installed one.
+    /// The snapshot predates the accepted one, or the latest bound of a read moved backward.
     Rollback,
     /// The snapshot has the time of issue of the installed one and other bytes, or two members with one name, or a
     /// registration of an issuer that it does not hold.
@@ -846,7 +957,7 @@ impl fmt::Display for Error {
             Self::Retired(primitive) => {
                 write!(f, "the trust snapshot retires {primitive:?}, the algorithm of its root")
             }
-            Self::Rollback => f.write_str("the trust snapshot is older than the installed one"),
+            Self::Rollback => f.write_str("the snapshot or clock moved backward"),
             Self::Inconsistent => f.write_str("the trust snapshot is not consistent"),
             Self::Future => f.write_str("the trust snapshot is from after the time of the check"),
             Self::Authority => f.write_str("the trust snapshot is of another authority"),

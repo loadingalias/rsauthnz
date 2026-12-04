@@ -218,7 +218,11 @@ impl Grant {
     /// The grant of the record `record`, or `None` for another form, or for more audiences or permissions than
     /// `limits` permit. The revision is the coordinate of the version.
     pub(crate) fn parse(record: &Record, limits: Limits) -> Option<Self> {
-        let value = cbor::decode(&record.data, limits).ok()?;
+        Self::from_form(&record.data, &record.version, limits)
+    }
+
+    pub(crate) fn from_form(data: &[u8], version: &AuthorityVersion, limits: Limits) -> Option<Self> {
+        let value = cbor::decode(data, limits).ok()?;
         let Value::Array(items) = &value else {
             return None;
         };
@@ -296,8 +300,8 @@ impl Grant {
             deadline: Duration::from_secs(*deadline),
             policy: AuthorityVersion::from_cbor(policy).ok()?,
             issued: Duration::from_secs(*issued),
-            revision: u64::from_be_bytes(*record.version.coordinate().first_chunk::<8>()?),
-            version: record.version.clone(),
+            revision: u64::from_be_bytes(*version.coordinate().first_chunk::<8>()?),
+            version: version.clone(),
             last_use: None,
             spent: Vec::new(),
         })

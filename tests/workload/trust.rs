@@ -195,6 +195,29 @@ fn an_older_snapshot_after_a_newer_one_refuses_and_so_does_another_one_of_the_sa
 }
 
 #[test]
+fn the_publisher_refuses_a_snapshot_one_byte_over_the_receivers_limit() {
+    let (mut host, root) = (Host::new(ceiling()), Custody::new(20));
+    let full = host.snapshot(&root, at(0));
+    let mut limits = Limits::default();
+    limits.bytes = full.len() - 1;
+    let draft = ready(Draft::read(
+        &mut host.node.memory,
+        &domain(),
+        &handle(&root),
+        at(0),
+        limits,
+    ))
+    .unwrap();
+    let signature = root.sign(&draft.to_be_signed());
+    assert_eq!(
+        draft.finish(&signature, &mut budget()),
+        Err(Error::Cose(rsauthnz::cose::Error::Cbor(rsauthnz::cbor::Error::Limit(
+            rsauthnz::limits::Limit::Bytes
+        ))))
+    );
+}
+
+#[test]
 fn a_snapshot_past_its_maximum_age_refuses() {
     let (mut host, root) = (Host::new(ceiling()), Custody::new(20));
     let snapshot = host.snapshot(&root, at(0));

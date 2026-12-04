@@ -13,7 +13,6 @@
 //! native test does the same. The mobile builds compile this crate. It is no part of a release
 //! (`docs/content/portable-core.md`).
 
-use core::cell::RefCell;
 use core::num::NonZeroUsize;
 use core::ops::RangeBounds;
 use core::pin::pin;
@@ -47,6 +46,8 @@ use rscodec::hex;
 use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey, MlDsa65Ed25519Signature};
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
+mod grants;
+
 #[path = "../../../tests/cbor/vectors.rs"]
 mod cbor_vectors;
 #[path = "../../../tests/cose/vectors.rs"]
@@ -64,7 +65,7 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
     let mut random = ChaCha20Rng::from_seed(seed);
     let journey = credential_journey(&mut random, now);
     let mut local = local_journey(&mut random, now);
-    let cases: [(&str, Verdict); 16] = [
+    let mut cases = vec![
         ("cbor rfc8949 appendix-a deterministic", cbor_deterministic()),
         ("cbor rfc8949 appendix-a other encodings", cbor_other()),
         ("cbor limits", cbor_limits()),
@@ -118,6 +119,9 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
             defective(Defect::NoInstanceCheck, Case::Fencing),
         ),
     ];
+    if let Err(error) = grants::run(&mut random, now, &mut cases) {
+        cases.push(("offline agent grants", Err(error.to_string())));
+    }
     let mut report = String::new();
     for (name, verdict) in cases {
         report.push_str(&match verdict {
@@ -317,14 +321,14 @@ fn id<K: rsauthnz::id::Kind>(value: &str) -> Result<Id<K>, String> {
 /// way.
 #[derive(Default)]
 struct HostCustody {
-    keys: RefCell<Vec<(Handle, MlDsa65Ed25519SecretKey)>>,
-    secrets: RefCell<Vec<(KeyId, SecretBytes<32>)>>,
+    keys: Mutex<Vec<(Handle, MlDsa65Ed25519SecretKey)>>,
+    secrets: Mutex<Vec<(KeyId, SecretBytes<32>)>>,
 }
 
 impl HostCustody {
     /// The output of `with` for the secret key of `handle`.
     fn with<T>(&self, handle: &Handle, with: impl FnOnce(&MlDsa65Ed25519SecretKey) -> T) -> Result<T, custody::Error> {
-        let keys = self.keys.borrow();
+        let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let (stored, secret) = keys
             .iter()
             .find(|(stored, _)| stored.id() == handle.id())
@@ -359,7 +363,7 @@ impl Custody for HostCustody {
 
     fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
         (algorithm == Algorithm::MlDsa65Ed25519).ok_or(custody::Error::Algorithm)?;
-        let mut keys = self.keys.borrow_mut();
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         keys.iter()
             .all(|(handle, _)| handle.id() != id)
             .ok_or(custody::Error::Exists)?;
@@ -396,7 +400,7 @@ impl Custody for HostCustody {
     }
 
     fn delete(&self, id: KeyId) -> Result<(), custody::Error> {
-        let mut keys = self.keys.borrow_mut();
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let index = keys
             .iter()
             .position(|(handle, _)| handle.id() == id)
@@ -408,7 +412,8 @@ impl Custody for HostCustody {
     fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
         let held = self
             .keys
-            .borrow()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(handle, _)| handle.id() == id)
             .map(|(handle, _)| handle.clone());
@@ -421,7 +426,7 @@ impl Custody for HostCustody {
     }
 
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
-        let mut secrets = self.secrets.borrow_mut();
+        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
         if !secrets.iter().any(|(held, _)| *held == id) {
             let Ok(secret) = SecretBytes::try_fill_with(|out| {
                 random.fill_bytes(out);

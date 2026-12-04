@@ -117,6 +117,33 @@ generator of the caller. Its limits are those of each custody in a Worker:
   claims no hardware protection.
 - A lost key has no recovery path: the owner issues a new value, and the client bootstraps a new key.
 
+## Check a grant offline
+
+An offline reader can release a resource to a named agent while its signed grant snapshot is fresh.
+It needs the issuer's public key, the snapshot root, current owner policy, and a clock with a known error bound.
+The authority holds the signing keys and the grant store.
+
+1. On the authority, read `trust::Draft::agent` for the owner and agent. Sign and finish the draft.
+2. Configure the reader with `trust::Profile::new(...).for_agent(owner, agent)`. Install the signed snapshot.
+3. Call `trust.view(now)` before verifying credentials. Verify the credential for the application's audience and its proof against a fresh verifier challenge.
+4. Call `trust.check_agent(&evidence, &audience, &action, &resource, &policy, now)` before releasing data. Repeat before each stream chunk.
+5. For `OfflineError::Online`, use the authority's charge or approval path. A refusal releases no data.
+
+The result names the agent, its human owner, and the earliest deadline of the snapshot, credential, grant, or current owner permission.
+A changed grant revision or a known revocation stops the next read. A disconnected reader can miss a revocation until its snapshot ends.
+The example sets a 12-second maximum age and a two-second clock bound. Its declared residual revocation window is 14 seconds.
+
+Keep the signed snapshot in the host cache. Protect the latest 56-byte `trust.checkpoint()` record against replacement and rollback.
+Bind it to the verifier configuration. Save each advance before releasing a result, including a refusal that first observes expiry.
+Serialize these updates across Workers that share a verifier.
+
+After restart, call `Trust::resume(profile, &record)`. Install the cached bytes with a fresh ticket and a bounded clock reading.
+The reader verifies the signature again. An older snapshot, a conflicting digest, or an expired window refuses.
+The host must still supply bounded physical time after reboot. A clock that lost its bound cannot authorize a read.
+If the clock moves backward, wait until its latest bound catches up. If the protected record is missing, obtain fresh evidence directly from the authority.
+The portable example exercises this contract with caller-owned bytes. Production storage protection belongs to the host.
+[Signed snapshots and freshness](trust-snapshots.md)
+
 ## Check the portable core
 
 `cargo xtask portable` runs each check of the portable core on this Mac (macOS aarch64). CI builds no wasm32 or
@@ -171,6 +198,11 @@ the seed or the time of the host.
 | `conformance memory binding` | 32 cases pass |
 | `conformance lost outcome reads` | fails LostResponse |
 | `conformance no instance check` | fails Fencing |
+| `offline grant issue and inspection` | The read and audit identify the agent and its owner |
+| `offline grant scope` | The audience, key, action, resource, and current owner policy govern each use |
+| `offline grant change and restart` | A new revision replaces the old one. Restart preserves the deadline and clock |
+| `offline grant revocation` | The next stream chunk refuses after revocation |
+| `offline grant deadlines` | The original deadlines hold through a partition, refresh, and restart |
 
 The conformance suite runs on the memory binding. The two defects are the positive control of the suite in the
 browser: a wrapper of the memory binding gives no outcome record, or gives each commit the instance number of its last
@@ -203,7 +235,7 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 | `rsauthnz-conformance` | None |
 | `rsauthnz-portable` | None |
 | `rscodec` | `base64`, `hex`, `json`, `std` |
-| `rscrypto` | `alloc`, `blake3`, `chacha20-rng`, `ecdsa-p256`, `ed25519`, `hmac`, `ml-dsa`, `mldsa65-ecdsa-p256`, `mldsa65-ed25519`, `rapidhash`, `rsa`, `sha2`, `sha3`, `slh-dsa` |
+| `rscrypto` | `alloc`, `blake3`, `chacha20-rng`, `ecdsa-p256`, `ecdsa-p384`, `ed25519`, `hkdf`, `hmac`, `ml-dsa`, `mldsa65-ecdsa-p256`, `mldsa65-ed25519`, `rapidhash`, `rsa`, `sha2`, `sha3`, `slh-dsa` |
 | `rstypes` | None |
 
 ## Support
@@ -214,8 +246,5 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 | The approval component on the page | Each page case passes in the same browsers, under `Content-Security-Policy: default-src 'self'`. No passkey approval and no accessibility check ran |
 | `aarch64-apple-ios`, `aarch64-linux-android` | The consumer compiles as an rlib. No device run, custody, or mobile binding is claimed |
 
-The browser runs establish the behavior of the core, not persistent browser custody or storage, and not a real
-authenticator. No WASI target, no thread, and no shared WebAssembly memory is claimed. The cases cover the core:
-codecs, the [text check](parser-limits.md#text-shown-to-a-person), credentials, evidence, policy, transitions, the
-memory binding, and a local authority with a custody of the host. Trust snapshots and grant checks join the cases
-with their stages.
+The browser runs cover the codecs, credential proofs, policy, transitions, the memory binding, local authority, and offline agent grants.
+The qualification uses a software authenticator and host-supplied restart records. The host supplies persistent custody and storage.
