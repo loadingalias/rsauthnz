@@ -493,8 +493,8 @@ impl Records {
     /// The ended records that a step removes so that the new records at `written` fit [`CAPACITY`] (guide step 4): for
     /// each record of [`Kind::Signature`] that does not fit, the ended record with the earliest end where
     /// [`store::reclaim`] gives, and never a record at a key of `kept`. A record has ended when its end is before
-    /// `before`. A key of another kind, and a key that a record has, need no room. `None` when a record does not fit and
-    /// no record there has ended. The writes run one at a time under the lock, so one shard counts the whole store.
+    /// `before`. A key of another kind, and a key that a record has, need no room. `None` when one removal cannot
+    /// make room. The writes run one at a time under the lock, so one shard counts the whole store.
     fn reclaims<'a>(
         &self,
         written: impl IntoIterator<Item = &'a Key>,
@@ -523,27 +523,34 @@ impl Records {
                 held.saturating_add(added).saturating_sub(gone)
             };
             let ended = |end: Duration| before.is_some_and(|before| end < before);
-            let reclaimed = match store::reclaim(&CAPACITY, count(&[Kind::Signature as u8]), count(share)) {
+            let records = count(&[Kind::Signature as u8]);
+            let held = count(share);
+            let reclaimed = match store::reclaim(&CAPACITY, records, held) {
                 None => None,
                 Some(Reclaim::Share) => Some(
                     self.signatures(share)
                         .filter_map(|(key, record)| Some((record.end?, key)))
                         .filter(|(end, key)| ended(*end) && open(key, &removed))
                         .min()?
-                        .1
-                        .clone(),
+                        .1,
                 ),
                 Some(Reclaim::Shard) => Some(
-                    self.ends
+                    &self
+                        .ends
                         .get(&Kind::Signature)?
                         .iter()
                         .take_while(|(end, _)| ended(*end))
                         .find(|(_, key)| open(key, &removed))?
-                        .1
-                        .clone(),
+                        .1,
                 ),
             };
-            removed.extend(reclaimed);
+            if let Some(key) = reclaimed {
+                let same_share = store::share(key) == Some(share);
+                if !CAPACITY.admits(records.strict_sub(1), held.strict_sub(usize::from(same_share))) {
+                    return None;
+                }
+                removed.push(key.clone());
+            }
             added.push(key);
         }
         Some(removed)

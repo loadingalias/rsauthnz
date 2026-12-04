@@ -495,11 +495,10 @@ impl fmt::Debug for Record {
 /// binding never removes a live record to make space. The share bounds the records of one agent key in one audience, so
 /// one agent cannot fill the capacity.
 ///
-/// The count has `shards` parts, so that concurrent inserts do not all write one counter. Each shard holds at most
-/// [`Capacity::shard_max`] records, and the records of one share fall in one shard ([`Capacity::shard`]). Each count is
-/// exact, and the store never holds more than `records_max` records. With more than one shard, an insert can refuse
-/// while another shard has room. A store whose writes run one at a time declares one shard, which counts the whole
-/// store.
+/// The count has `shards` parts. Each shard admits up to [`Capacity::shard_max`] records.
+/// All records of one share fall in one shard ([`Capacity::shard`]). A shard can refuse an insert while another has room.
+/// A snapshot from a larger capacity can exceed a limit after restore. New records must fit both limits of their destination.
+/// A store that serializes its writes can declare one shard for the whole store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Capacity {
     /// The most records of the kind in the store.
@@ -559,10 +558,9 @@ pub fn share(key: &Key) -> Option<&[u8]> {
 /// share when the share is full, else in its shard, or `None` when the record fits. The step removes one ended record
 /// there, the one with the earliest end, and counts again. A record has ended when its end is before the clock of the
 /// binding in that step: the earliest time of its reading with [`Clock::Step`], or its clock record with
-/// [`Clock::Record`]. A reading with no bound ends no record. One removal is the room of the new record, so the step
-/// stays bounded, and a full share frees itself with no expiry pass ([`expire`]). The removed record was in the full
-/// share or shard, so the new record then fits. A step that refuses removes nothing. A binding whose step holds a finite
-/// number of items keeps room for this removal, as it does for its own records.
+/// [`Clock::Record`]. A reading with no bound ends no record. The step checks [`Capacity::admits`] with the counts
+/// after the proposed removal. If one removal cannot make room, the step refuses and keeps every record.
+/// A binding with a finite transaction size reserves room for the removal.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -684,8 +682,7 @@ pub enum Inserted {
     Floor,
     /// A record has the key: the signature is a repetition.
     Present,
-    /// The record does not fit the capacity of the binding ([`Capacity::admits`]), and its share or shard holds no
-    /// ended record to reclaim ([`reclaim`]).
+    /// The record does not fit [`Capacity::admits`], and one ended record cannot make room ([`reclaim`]).
     Full,
     /// The reading of the clock of the binding can be at or after the deadline, or has no bound ([`expired`]).
     Expired,
@@ -710,9 +707,8 @@ pub enum Commit {
     Conflict,
     /// A newer instance owns the store. This request wrote nothing. Stop this writer.
     Superseded,
-    /// A write of a new record of [`Kind::Signature`] does not fit the capacity of the binding
-    /// ([`Declaration::signatures`]), and its share or shard holds no ended record to reclaim ([`reclaim`]), so the
-    /// commit wrote nothing. The binding never removes a live record to make space.
+    /// A new record of [`Kind::Signature`] does not fit [`Declaration::signatures`], and one ended record cannot make
+    /// room ([`reclaim`]). The commit makes no changes.
     Full,
     /// The proposal has a deadline, and the reading of the clock of the binding at the commit can be at or after it, or
     /// has no bound ([`expired`]). The commit wrote nothing.
@@ -767,13 +763,13 @@ pub trait Store {
     ///    store instance number, give [`Inserted::Floor`].
     /// 2. When a record has [`Insert::key`], give [`Inserted::Present`].
     /// 3. Count the records of [`Kind::Signature`] in the shard of the key ([`Capacity::shard`]) and the records of
-    ///    [`Insert::share`]. When [`Capacity::admits`] of [`Declaration::signatures`] does not hold for the counts, give
-    ///    [`Inserted::Full`] when no record has ended where [`reclaim`] gives. Else, when the reading of step 4 does
-    ///    not expire the insert, remove the ended record there with the earliest end: then the record fits.
+    ///    [`Insert::share`]. When [`Capacity::admits`] is false, select the earliest ended record from the group
+    ///    that [`reclaim`] gives. Give [`Inserted::Full`] if no eligible record exists or its removal cannot make room.
     /// 4. Read the clock of the binding. When [`expired`] holds for [`Insert::deadline`] and the reading, give
     ///    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
     ///    [`Insert::deadline`].
-    /// 5. Write [`Insert::record`] at [`Insert::key`], make it durable, and give [`Inserted::Accepted`].
+    /// 5. Remove the selected record, if any. Write [`Insert::record`] at [`Insert::key`].
+    ///    Make both changes durable together and give [`Inserted::Accepted`].
     ///
     /// Return [`Inserted::Conflict`] when the store confirms that contention aborted the transaction with no write.
     /// A lost reply leaves the outcome unknown. Return an error and stop the binding.

@@ -1,7 +1,5 @@
 use core::assert_matches;
 use core::num::NonZeroUsize;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::sync::Barrier;
 use std::thread;
@@ -15,17 +13,10 @@ use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, Operation, OperationId, Proposal};
 
 use super::{Crash, Error, Fault, Memory, Schedule};
+use crate::ready;
 use crate::suite::Subject;
 
 mod broken;
-
-/// The output of a future of the binding, which is ready at its first poll.
-fn ready<F: Future>(future: F) -> F::Output {
-    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => output,
-        Poll::Pending => panic!("the memory binding does no I/O"),
-    }
-}
 
 /// The proposal of the operation `id`, which reads the absence of `key` and writes it.
 fn proposal(id: &[u8], key: &Key) -> Proposal {

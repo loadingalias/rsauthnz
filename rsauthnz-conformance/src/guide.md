@@ -189,15 +189,15 @@ atomic step:
    ([`Capacity::shard`]) and the records of its share ([`store::share`]). When [`Capacity::admits`] does not hold for
    the counts, choose the ended record with the earliest end where [`store::reclaim`] gives: in the share when the
    share is full, else in the shard. A record has ended when its end is before the clock of step 4: the earliest time
-   of the reading, or the clock record. Never choose a record that the proposal changes. When no record there has
-   ended, give [`Commit::Full`].
+   of the reading, or the clock record. Never choose a record that the proposal changes. Check both counts after
+   the proposed removal. Give [`Commit::Full`] if no eligible record exists or the new record still does not fit.
 6. Remove each chosen record. Write each [`Change`] of [`Proposal::changes`], the record of [`audit_record`], each
    record of [`intent_records`], and the record of [`outcome_record`]. `Change::End` removes its record.
 7. Make the writes durable, then give [`Commit::Accepted`].
 
-A conflict, an expiry, and a full capacity write nothing, and remove nothing. One removal is the room of one new
-record, so a step that does not fit changes one more item for each new signature record. A store whose atomic step
-holds a finite number of items keeps room for it, as it does for its own records. Index the records of the kind by
+A conflict, an expiry, and a full capacity write nothing, and remove nothing. A step removes at most one ended
+record for each new signature record. A store with a finite transaction size reserves room for each removal.
+Index the records of the kind by
 shard and end, and by share and end, so that the step finds the record with the earliest end in O(log n). Give an error only when the outcome is unknown, for example
 after a lost connection or a timeout. An error is a crash ([step 9](#9-stop-at-each-error)).
 
@@ -225,9 +225,10 @@ outcome record. Do all of this in one atomic step, as for a commit:
 2. When a record has [`Insert::key`], give [`Inserted::Present`].
 3. Count the records of [`Kind::Signature`] in the shard of [`Insert::key`] ([`Capacity::shard`]) and the records of
    [`Insert::share`]. When [`Capacity::admits`] does not hold for the counts, choose the ended record with the
-   earliest end where [`store::reclaim`] gives, as step 5 of the commit does, with the clock of step 4. When no record
-   there has ended, give [`Inserted::Full`]. Keep a count of each shard and of each share, and change both in the same
-   step. With one shard, a count of the kind in key order serves too.
+   earliest end where [`store::reclaim`] gives, as step 5 of the commit does, with the clock of step 4. Give
+   [`Inserted::Full`] if no eligible record exists or its removal cannot make room.
+   Keep a count of each shard and of each share. Change both in the same step.
+   With one shard, a count of the kind in key order serves too.
 4. Read the clock of the binding. When [`store::expired`] holds for [`Insert::deadline`] and the reading, give
    [`Inserted::Expired`]. A binding with [`Clock::Record`] gives it when its clock record is at or after
    [`Insert::deadline`].

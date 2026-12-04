@@ -85,10 +85,10 @@ serializable step, or in one equivalent atomic step, it checks that:
    gives `Commit::Expired` when the record is at or after the deadline.
 5. Each write of a new record of `Kind::Signature` fits the capacity: `signatures.admits(records, share)` holds for
    the count of these records in its shard (`signatures.shard(&key)`) and the count of its share
-   (`store::share(&key)`). When it does not hold, the commit first removes one ended record where
-   `store::reclaim(&signatures, records, share)` gives: the record with the earliest end in the share when the share
-   is full, else in the shard. A record has ended when its end is before the clock of the step. Otherwise the commit
-   gives `Commit::Full`.
+   (`store::share(&key)`). When the counts leave no room, `store::reclaim(&signatures, records, share)` selects a group.
+   It selects the share if the share is full. Otherwise it selects the shard.
+   Choose the record with the earliest end before the clock of the step. Check both counts after its proposed removal.
+   Give `Commit::Full` if no eligible record exists or the new record still does not fit.
 
 Then it writes each change of `proposal.changes()`, the audit record of `store::audit_record(&proposal)`, each intent
 record of `store::intent_records(&proposal)`, and the outcome record of `store::outcome_record(&proposal)` together.
@@ -100,7 +100,7 @@ Otherwise it writes nothing.
 | `Conflict` | An authority dependency changed. The caller can prepare a new proposal |
 | `Superseded` | A newer store instance owns the write. Stop the old driver and keep each uncertain operation identity |
 | `Expired` | The proposal has a deadline, and the clock of the binding can be at or after it, or has no bound. The driver gives `Refused(Error::Expired)` |
-| `Full` | A new replay record of a signature does not fit the capacity, and no record there has ended. The driver gives `Refused(Error::Full)`, and `Auth` gives `Error::Overload` |
+| `Full` | One removal cannot make room for a new replay record. The driver gives `Refused(Error::Full)`, and `Auth` gives `Error::Overload` |
 | `Recorded(record)` | The store has an outcome record of the operation identity, and `record` is its `transition::Operation` (`store::outcome_of`). The commit driver gives the outcome from it: the receipt of the first commit for the same request, `Error::Reuse`, or `Error::Closed` for the closure of a recovery ([Recover a lost reply](servers.md#recover-a-lost-reply)) |
 
 An error of the commit is a crash with an unknown outcome. The commit takes a proposal, so state changes cannot
@@ -285,14 +285,14 @@ commit driver, so the requests of many agents insert at the same time. In that s
 2. Gives `Inserted::Present` when a record has `insert.key()`: the signature is a repetition.
 3. Counts the records of `Kind::Signature` in the shard of `insert.key()` and the records of `insert.share()`. When
    `signatures.admits(records, share)` does not hold, it chooses one ended record where `store::reclaim` gives, as the
-   commit does. When no record there has ended, it gives `Inserted::Full`.
+   commit does. It gives `Inserted::Full` if no eligible record exists or its removal cannot make room.
 4. Reads its clock. When `store::expired(Some(insert.deadline()), reading)` holds, it gives `Inserted::Expired`. A
    binding with `Clock::Record` gives it when its clock record is at or after `insert.deadline()`.
 5. Removes the record of step 3, if any, writes `insert.record()` at `insert.key()`, makes both durable, and gives
    `Inserted::Accepted`. Each other result removes nothing.
 
-So a full share frees itself at the next insert after a record of it ends, with no expiry pass and no commit. One
-removal is the room of the new record, so the step stays bounded.
+A share at its limit can accept the next insert as soon as one record ends. A restored share above its limit can
+need an expiry pass before an insert fits.
 
 When contention aborts the transaction, return `Inserted::Conflict` only after the store confirms that this attempt wrote nothing.
 The binding can keep serving. If the reply was lost, return a primitive error and stop the binding.

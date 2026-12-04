@@ -78,7 +78,7 @@ use core::mem;
 use core::num::NonZeroUsize;
 use core::ops::{Bound, RangeBounds};
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
@@ -89,7 +89,7 @@ use rsauthnz::store::{
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, OperationId, Proposal};
-use rscrypto::RapidHash64;
+use rscrypto::{RapidHash64, RapidSeededState};
 
 use crate::suite::{Fault, Subject};
 
@@ -211,60 +211,68 @@ struct State {
 /// One entry of [`Ends`]: the end of a record, `Duration::MAX` for no end, and its key.
 type Ended = (Duration, Key);
 
-/// The records of [`Kind::Signature`] of a state in the order of their ends, in each shard of a capacity and in each
-/// share. A count is the size of a set, and the ended record with the earliest end is the first one of its set
-/// ([`store::reclaim`]). So a step counts in O(1) and reclaims in O(log n).
+/// The records of [`Kind::Signature`] in end order for each occupied shard and share.
+/// A hash lookup gives the set and its count in O(1) on average. The first entry has the earliest end.
 #[derive(Clone, Debug)]
 struct Ends {
     /// The capacity whose shards the sets follow.
     capacity: Capacity,
-    /// The set of each shard, in the order of [`Capacity::shard`].
-    shards: Vec<BTreeSet<Ended>>,
-    /// The set of each share that holds a record.
-    shares: BTreeMap<Box<[u8]>, BTreeSet<Ended>>,
+    shards: HashMap<usize, BTreeSet<Ended>, RapidSeededState>,
+    shares: HashMap<Box<[u8]>, BTreeSet<Ended>, RapidSeededState>,
 }
 
 impl Ends {
     fn new(capacity: Capacity) -> Self {
+        // The map keys are shard numbers and the SHA-256 share digests of verified requests.
+        let hash = RapidSeededState::new(0);
         Self {
             capacity,
-            shards: vec![BTreeSet::new(); capacity.shards.get()],
-            shares: BTreeMap::new(),
+            shards: HashMap::with_hasher(hash),
+            shares: HashMap::with_hasher(hash),
         }
     }
 
-    /// The set of the shard and the set of the share of `key`, a key of [`Kind::Signature`].
-    fn sets(&mut self, key: &Key) -> (&mut BTreeSet<Ended>, &mut BTreeSet<Ended>) {
+    fn groups<'a>(&self, key: &'a Key) -> (usize, &'a [u8]) {
         let share = store::share(key).expect("an index key is a key of a signature");
         let shard = self.capacity.shard(key).expect("an index key is a key of a signature");
-        let share = self.shares.entry(share.into()).or_default();
-        (&mut self.shards[shard], share)
+        (shard, share)
     }
 
     fn add(&mut self, key: &Key, end: Option<Duration>) {
         let entry = (end.unwrap_or(Duration::MAX), key.clone());
-        let (shard, share) = self.sets(key);
-        shard.insert(entry.clone());
-        share.insert(entry);
+        let (shard, share) = self.groups(key);
+        self.shards.entry(shard).or_default().insert(entry.clone());
+        if let Some(set) = self.shares.get_mut(share) {
+            set.insert(entry);
+        } else {
+            self.shares.insert(share.into(), BTreeSet::from([entry]));
+        }
     }
 
     fn remove(&mut self, key: &Key, end: Option<Duration>) {
         let entry = (end.unwrap_or(Duration::MAX), key.clone());
-        let (shard, share) = self.sets(key);
-        shard.remove(&entry);
-        share.remove(&entry);
-        let share = store::share(key).expect("an index key is a key of a signature");
-        if self.shares.get(share).is_some_and(BTreeSet::is_empty) {
+        let (shard, share) = self.groups(key);
+        let remove = |set: Option<&mut BTreeSet<Ended>>| {
+            let set = set.expect("a stored signature has an end set");
+            assert!(set.remove(&entry), "a stored signature has an end entry");
+            set.is_empty()
+        };
+        if remove(self.shards.get_mut(&shard)) {
+            self.shards.remove(&shard);
+        }
+        if remove(self.shares.get_mut(share)) {
             self.shares.remove(share);
         }
     }
 
-    /// The set of the shard of `key`, and the set of its share, empty for a share with no record.
+    /// The shard and share sets of `key`. An absent group has an empty set.
     fn of(&self, key: &Key) -> (&BTreeSet<Ended>, &BTreeSet<Ended>) {
         static EMPTY: BTreeSet<Ended> = BTreeSet::new();
-        let share = store::share(key).expect("an index key is a key of a signature");
-        let shard = self.capacity.shard(key).expect("an index key is a key of a signature");
-        (&self.shards[shard], self.shares.get(share).unwrap_or(&EMPTY))
+        let (shard, share) = self.groups(key);
+        (
+            self.shards.get(&shard).unwrap_or(&EMPTY),
+            self.shares.get(share).unwrap_or(&EMPTY),
+        )
     }
 }
 
@@ -330,7 +338,7 @@ impl State {
     /// The ended records that a step removes so that the new records at `written` fit the capacity: for each record of
     /// [`Kind::Signature`] that does not fit, the ended record with the earliest end where [`store::reclaim`] gives,
     /// and never a record at a key of `kept`. A record has ended when its end is before `before`. A key of another kind,
-    /// and a key that a record has, need no room. `None` when a record does not fit and no record there has ended.
+    /// and a key that a record has, need no room. `None` when one removal cannot make room.
     fn reclaims<'a>(
         &self,
         written: impl IntoIterator<Item = &'a Key>,
@@ -365,6 +373,10 @@ impl State {
                     .iter()
                     .take_while(|(end, _)| before.is_some_and(|before| *end < before))
                     .find(|(_, other)| !removed.contains(other) && !kept.contains(&other))?;
+                let same_share = store::share(ended) == Some(share);
+                if !capacity.admits(records.strict_sub(1), held.strict_sub(usize::from(same_share))) {
+                    return None;
+                }
                 removed.push(ended.clone());
             }
             added.push(key);
@@ -750,8 +762,8 @@ impl Memory {
         self
     }
 
-    /// The binding with the capacity `capacity` of the replay records of signatures. Set it before the first insert, so
-    /// that the declaration holds for each record.
+    /// Sets the capacity of signature replay records and indexes existing records under the new limits.
+    /// A new record must fit both limits after at most one removal.
     #[must_use]
     pub fn with_capacity(self, capacity: Capacity) -> Self {
         let mut binding = self.lock();
@@ -968,7 +980,7 @@ impl Store for Memory {
         let binding = self.serving()?;
         if kind == Kind::Signature {
             // The index gives the ended records of each shard first, with no read of a live one.
-            let shards = binding.store.ends.shards.iter();
+            let shards = binding.store.ends.shards.values();
             let ended = shards.flat_map(|set| set.iter().take_while(|(end, _)| *end < before));
             return Ok(ended.map(|(_, key)| key.clone()).take(limit.get()).collect());
         }

@@ -10,3 +10,15 @@ pub mod suite;
 // and the doctests compile its examples.
 #[doc = include_str!("guide.md")]
 pub mod guide {}
+
+/// The memory binding completes each test future on its first poll.
+#[cfg(test)]
+fn ready<F: Future>(future: F) -> F::Output {
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("the memory binding does no I/O"),
+    }
+}

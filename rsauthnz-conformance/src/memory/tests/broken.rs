@@ -576,12 +576,26 @@ fn no_commit_of_the_suite_is_past_the_least_record_bound_or_commit_bound() {
     assert!(items <= least, "{items}");
 }
 
-/// A binding whose count of signature records has four shards passes each case: an insert refuses only at the bound
-/// of its own shard.
+/// One-record shares and one-record shards obey the same contract as larger groups.
+/// Even the largest shard count needs storage only for occupied shards.
 #[test]
-fn a_binding_with_a_sharded_count_passes_every_case() {
-    let report = ready(suite::run(|| Memory::new(Schedule::None).with_capacity(SHARDED)));
-    assert_eq!(report, Report::default(), "{report}");
+fn one_record_shares_and_sparse_shards_pass_every_case() {
+    for capacity in [
+        SHARDED,
+        Capacity {
+            records_max: 4,
+            share_max: 1,
+            shards: NonZeroUsize::MIN,
+        },
+        Capacity {
+            records_max: usize::MAX,
+            share_max: 1,
+            shards: NonZeroUsize::MAX,
+        },
+    ] {
+        let report = ready(suite::run(|| Memory::new(Schedule::None).with_capacity(capacity)));
+        assert_eq!(report, Report::default(), "{capacity:?}: {report}");
+    }
 }
 
 /// A binding with a clock record, as a store that reads no clock in a conditional write keeps one, passes each case: each

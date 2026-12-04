@@ -104,7 +104,8 @@ this map. The binding stores the records of each kind in the same way, the mark 
 5. For each write of a new replay record of a signature, it counts the keys of the kind and of the share in the map,
    which keeps the keys in order. When `CAPACITY.admits(records, share)` does not hold, it chooses the ended record
    with the earliest end where `store::reclaim` gives: from the share in key order, or from the index of the ends of
-   the kind for the shard. When no record there has ended, it gives `Commit::Full`.
+   the kind for the shard. It checks both counts after the proposed removal.
+   If no eligible record exists or the new record still does not fit, it gives `Commit::Full`.
 6. It appends one frame with each chosen removal, each change, the audit record, each intent record, and the outcome
    record.
 7. It syncs the store log, applies the writes to the map, and gives `Commit::Accepted`.

@@ -127,7 +127,7 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 - The suite has no case of entries that commit out of their sequence order. The driver runs one operation at a time,
   so each commit follows the order of its journal entries. The replay of the entries gives one state in each order,
   and the permutation test of the journal rules checks it.
-- `ReplayCapacity` inserts each record of one shard of the declared capacity, and `ReplayReclaim` fills one shard twice.
+- `ReplayCapacity` and `ReplayReclaim` fill one shard at a time. With a one-record shard, `ReplayReclaim` uses separate runs for the insert and the commit.
   Declare a small capacity for the suite, such as the 256 records of the file example binding.
 - Each driver of the suite takes the default `Limits` with the most `dependencies` whose largest commit fits
   `commit_items_max` and `commit_bytes_max` of the declaration. Thus a binding with a journal whose commit holds 100
