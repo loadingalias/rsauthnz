@@ -1,6 +1,8 @@
 // The page script of `cargo xtask portable`. It starts one dedicated Worker, which runs the core, and shows the approval
 // component of each review of `reviews/` under the Content Security Policy of the page. It posts one report to the
 // server of the command: the user agent, the report of the Worker, and the lines of the page cases.
+import { asserted } from "/rsauthnz.js";
+
 const worker = new Promise((resolve) => {
   const worker = new Worker("worker.js");
   worker.onmessage = (event) => resolve(event.data);
@@ -45,6 +47,19 @@ function refusal({ element, shown }) {
   return `approval card refusal ${instance}: ${empty ? "ok no card and no button" : "FAIL"}`;
 }
 
+// An explicit pre-effect refusal can repeat once. A lost reply cannot repeat a change.
+async function assertionRecovery() {
+  let refused = 0;
+  const reply = await asserted(() => {
+    refused++;
+    return new Response('{"recovery":"refresh"}', { status: 401 });
+  });
+  let lost = 0;
+  const failure = new Error("lost reply");
+  const cause = await asserted(() => { lost++; throw failure; }).catch((error) => error);
+  return `assertion recovery: ${refused === 2 && reply.status === 401 && lost === 1 && cause === failure ? "ok" : "FAIL"} one repeat after refusal and none after a lost reply`;
+}
+
 let evaluated = false;
 try {
   evaluated = eval("true");
@@ -54,6 +69,6 @@ const csp = globalThis.inline || evaluated ? "FAIL" : "ok";
 const reviews = Promise.all(["kinds", "number", "choice", "time", "kind"].map(outcome));
 await import("/rsauthnz-approval.js");
 const [accepted, ...refused] = await reviews;
-const lines = [...card(accepted), ...refused.map(refusal), `csp: ${csp} an inline script and eval do not run`];
+const lines = [...card(accepted), ...refused.map(refusal), await assertionRecovery(), `csp: ${csp} an inline script and eval do not run`];
 const report = `${navigator.userAgent}\n${await worker}${lines.join("\n")}\n`;
 fetch(`/report${location.search}`, { method: "POST", body: report });

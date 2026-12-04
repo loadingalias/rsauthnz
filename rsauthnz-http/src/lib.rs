@@ -98,6 +98,7 @@ pub struct Site {
     /// The origin, in the form that a browser writes in `Origin`.
     origin: HeaderValue,
     same_site: SameSite,
+    assertion_domain: Option<Box<str>>,
     /// The address of the protected resource metadata of the site (RFC 9728), which the route set takes from its
     /// bearer bridge.
     metadata: Option<Box<str>>,
@@ -132,6 +133,7 @@ impl Site {
         Ok(Self {
             origin,
             same_site: SameSite::Lax,
+            assertion_domain: None,
             metadata: None,
         })
     }

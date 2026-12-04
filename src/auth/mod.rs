@@ -203,6 +203,8 @@ pub struct Builder {
     origin: String,
     name: String,
     rp_id: Option<String>,
+    assertion_audience: Id<crate::id::Audience>,
+    assertion_lifetime: Duration,
     policy: Policy,
     sign_up: SignUp,
     authorization: Option<Authorization>,
@@ -235,6 +237,17 @@ impl Builder {
     #[must_use]
     pub const fn policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// The audience and lifetime of browser session assertions. The default is the site audience and 60 seconds.
+    /// The build refuses a zero lifetime or one over 300 seconds.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn assertions(mut self, audience: Id<crate::id::Audience>, lifetime: Duration) -> Self {
+        self.assertion_audience = audience;
+        self.assertion_lifetime = lifetime;
         self
     }
 
@@ -458,7 +471,7 @@ impl Builder {
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
         let secret = custody.secret(SITE_SECRET, &mut setup).map_err(Error::Custody)?;
-        let (rp, check, pairing, refresh) = cleared(|| {
+        let (rp, check, pairing, refresh, assertion_seed) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
                 hkdf.expand_array::<32>(info)
@@ -474,11 +487,23 @@ impl Builder {
             );
             rp.map(|rp| {
                 let rp = rp.with_recovery(key(b"recovery"));
-                (rp, key(b"check"), key(b"pairing"), key(b"refresh"))
+                (
+                    rp,
+                    key(b"check"),
+                    key(b"pairing"),
+                    key(b"refresh"),
+                    rscrypto::SecretBytes::new(key(b"session-assertion")),
+                )
             })
         })?;
         drop(secret);
-        let sessions = Sessions::new(authority.clone(), site_id(), self.policy, self.limits)?;
+        let mut sessions = Sessions::new(authority.clone(), site_id(), self.policy, self.limits)?;
+        sessions.assertions = Some(session::assertion::Issuer::new(
+            assertion_seed.as_bytes(),
+            &self.assertion_audience,
+            self.assertion_lifetime,
+        )?);
+        drop(assertion_seed);
         let profile = Profile::new(store.declaration()).map_err(Error::Profile)?;
         let mut free = Vec::with_capacity(self.drivers.get());
         for index in 0..self.drivers.get() {
@@ -789,6 +814,8 @@ impl Auth<()> {
             origin: origin.into(),
             name: name.into(),
             rp_id: None,
+            assertion_audience: audience(),
+            assertion_lifetime: session::assertion::LIFETIME_DEFAULT,
             policy: Policy::AAL2,
             sign_up: SignUp::Open,
             authorization: None,
@@ -1030,6 +1057,58 @@ impl<S: Store + Journal + Clone> Auth<S> {
         };
         let account = self.inner.rp.account(&mut store, access.session().account()).await?;
         Ok((access, account.ok_or(Error::SignedOut)?))
+    }
+
+    /// The verifier keys of the configured application audience at `now`. Cache them until the next UTC day.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). At most two HKDF derivations and no I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns the time error of an unbounded reading.
+    pub fn assertion_keys(&self, now: Reading) -> Result<session::assertion::Keys, crate::time::TimeError> {
+        self.inner
+            .sessions
+            .assertions
+            .as_ref()
+            .expect("the short path configures its assertion issuer")
+            .keys(now)
+    }
+
+    /// Refreshes a browser assertion with one atomic read of the session, recovery generation, and retired algorithms.
+    /// A replaced identifier serves only within its grace period. This operation writes nothing.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::SignedOut`] for an ended session and the error of the read or the clock on failure.
+    pub async fn refresh_assertion(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<session::assertion::Assertion, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let sessions = &self.inner.sessions;
+        let access = match sessions.check(&mut self.store(), identifier, now).await {
+            Ok(Check::Active(access)) => access,
+            Ok(Check::Reused(..))
+            | Err(session::Failure::Refused(
+                session::Error::Unknown | session::Error::Ended | session::Error::Retired(_),
+            )) => return Err(Error::SignedOut),
+            Err(failure) => return Err(failure.into()),
+        };
+        let session = access.session();
+        Ok(sessions
+            .assertions
+            .as_ref()
+            .expect("the short path configures its assertion issuer")
+            .issue(
+                session.key(),
+                identifier,
+                session.evidence(),
+                access.assertion_deadline(),
+                now,
+            )?)
     }
 
     /// The end of the session of `access`: a sign-out.

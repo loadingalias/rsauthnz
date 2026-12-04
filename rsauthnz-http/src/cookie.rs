@@ -3,7 +3,8 @@
 use core::time::Duration;
 
 use http::header::{CACHE_CONTROL, COOKIE, HeaderMap, HeaderValue, SET_COOKIE};
-use rsauthnz::session::Identifier;
+use rsauthnz::session::{Identifier, assertion};
+use rsauthnz::time::Reading;
 
 use crate::response::NO_STORE;
 use crate::{Error, Refusal, SameSite, Site};
@@ -45,13 +46,17 @@ impl CookieName {
     /// [`Refusal::Cookie`] if the fields have the cookie twice, or if its value has a byte that a cookie value cannot
     /// have.
     pub fn find(self, headers: &HeaderMap) -> Result<Option<&[u8]>, Refusal> {
+        self.find_with(headers, PREFIX)
+    }
+
+    fn find_with<'h>(self, headers: &'h HeaderMap, prefix: &str) -> Result<Option<&'h [u8]>, Refusal> {
         let mut found = None;
         for field in headers.get_all(COOKIE) {
             for pair in field.as_bytes().split(|&byte| byte == b';') {
                 let Some((name, value)) = pair.trim_ascii_start().split_once(|&byte| byte == b'=') else {
                     continue;
                 };
-                if name.strip_prefix(PREFIX.as_bytes()) != Some(self.0.as_bytes()) {
+                if name.strip_prefix(prefix.as_bytes()) != Some(self.0.as_bytes()) {
                     continue;
                 }
                 if found.is_some() || !value.iter().copied().all(octet) {
@@ -89,7 +94,82 @@ const fn octet(byte: u8) -> bool {
     matches!(byte, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e)
 }
 
+const ASSERTION: CookieName = CookieName::new("assertion").expect("a token");
+
 impl Site {
+    /// Shares the assertion cookie with the application at a sibling subdomain of this HTTPS site.
+    /// Supply the registrable domain from deployment configuration. All its subdomains receive the assertion.
+    /// The opaque session cookie always stays on the issuing host.
+    ///
+    /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Origin`] for a domain outside the issuing host, a single label, or an insecure origin.
+    pub fn with_assertion_domain(mut self, domain: &str) -> Result<Self, Error> {
+        let origin = self.origin.to_str().map_err(|_| Error::Origin)?;
+        let authority = origin.strip_prefix("https://").ok_or(Error::Origin)?;
+        let host = authority.split(':').next().ok_or(Error::Origin)?;
+        let suffix = host
+            .strip_suffix(domain)
+            .is_some_and(|start| start.is_empty() || start.ends_with('.'));
+        if !suffix || !domain.contains('.') || domain.starts_with('.') || domain.is_empty() {
+            return Err(Error::Origin);
+        }
+        self.assertion_domain = Some(domain.into());
+        Ok(self)
+    }
+
+    /// Checks the application assertion in the request. Call this before any application effect.
+    /// A missing or expired cookie gives [`crate::Problem::RefreshAssertion`].
+    ///
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). No allocation, storage read, or network call.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an invalid cookie, key, or clock. Refresh an ended assertion with the opaque session.
+    pub fn assertion(
+        &self,
+        headers: &HeaderMap,
+        keys: &assertion::Keys,
+        now: Reading,
+    ) -> Result<assertion::Checked, crate::Problem> {
+        let prefix = if self.assertion_domain.is_some() {
+            "__Secure-"
+        } else {
+            PREFIX
+        };
+        let text = ASSERTION
+            .find_with(headers, prefix)?
+            .ok_or(crate::Problem::RefreshAssertion)?;
+        keys.check(text, now).map_err(|error| match error {
+            assertion::Error::Ended => crate::Problem::RefreshAssertion,
+            _ => crate::Problem::Refusal(Refusal::Cookie),
+        })
+    }
+
+    pub(crate) fn write_assertion(
+        &self,
+        headers: &mut HeaderMap,
+        assertion: Option<&assertion::Assertion>,
+        now: Reading,
+    ) {
+        let (value, age) = assertion.map_or(("", Duration::ZERO), |a| {
+            (
+                str::from_utf8(a.as_bytes()).expect("an assertion is base64url"),
+                a.end().saturating_sub(now.estimate()),
+            )
+        });
+        self.write_scoped(
+            headers,
+            ASSERTION,
+            value,
+            age.as_secs(),
+            self.assertion_domain.as_deref(),
+        );
+        headers.insert("rsauthnz-assertion-max-age", HeaderValue::from(age.as_secs()));
+    }
+
     /// Adds a `set-cookie` field to `headers` for the cookie `name` with `value`, which the browser keeps for
     /// `max_age`, in whole seconds. It also sets `Cache-Control: no-store`, so that no cache keeps the response and gives
     /// the cookie to another user. The field is sensitive: its debug output does not show it, and HTTP/2 and HTTP/3 do
@@ -144,14 +224,30 @@ impl Site {
 
     /// Adds the `set-cookie` field of the cookie `name` with `value` and `max_age_s`.
     fn write(&self, headers: &mut HeaderMap, name: CookieName, value: &str, max_age_s: u64) {
+        self.write_scoped(headers, name, value, max_age_s, None);
+    }
+
+    fn write_scoped(
+        &self,
+        headers: &mut HeaderMap,
+        name: CookieName,
+        value: &str,
+        max_age_s: u64,
+        domain: Option<&str>,
+    ) {
         let same_site = match self.same_site {
             SameSite::Lax => "Lax",
             SameSite::Strict => "Strict",
         };
-        let text = format!(
-            "{PREFIX}{}={value}; Path=/; Max-Age={max_age_s}; Secure; HttpOnly; SameSite={same_site}",
+        let prefix = if domain.is_some() { "__Secure-" } else { PREFIX };
+        let mut text = format!(
+            "{prefix}{}={value}; Path=/; Max-Age={max_age_s}; Secure; HttpOnly; SameSite={same_site}",
             name.0
         );
+        if let Some(domain) = domain {
+            text.push_str("; Domain=");
+            text.push_str(domain);
+        }
         let mut field = HeaderValue::try_from(text).expect("a token and cookie octets are visible ASCII");
         field.set_sensitive(true);
         headers.append(SET_COOKIE, field);

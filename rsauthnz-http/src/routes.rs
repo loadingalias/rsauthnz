@@ -13,6 +13,7 @@
 //! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 //! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the sessions of the account |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
+//! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
 //! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
@@ -164,6 +165,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/session" if get => self.account(&request).await,
             "/sessions" if get => self.sessions(&request).await,
             "/sessions/revoke" => self.revoke(&request).await,
+            "/sessions/assertion" => self.refresh_assertion(&request).await,
             "/sessions/renew" => self.renew(&request).await,
             "/account" if get => self.account_page(&request).await,
             "/passkeys/add/options" => self.add_passkey_options(&request).await,
@@ -266,6 +268,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.auth.sign_out(&access).await.map_err(problem)?;
         let mut response = done();
         self.site.clear_cookie(response.headers_mut(), SESSION);
+        self.site.write_assertion(response.headers_mut(), None, self.auth.now());
         Ok(response)
     }
 
@@ -296,7 +299,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let mut response = done();
         if access.session().key().as_bytes() == bytes {
             self.site.clear_cookie(response.headers_mut(), SESSION);
+            self.site.write_assertion(response.headers_mut(), None, self.auth.now());
         }
+        Ok(response)
+    }
+
+    async fn refresh_assertion<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        self.site.check_change(request)?;
+        let identifier = SESSION.session(request.headers())?.ok_or(Problem::SignedOut(SESSION))?;
+        let assertion = self.auth.refresh_assertion(&identifier).await.map_err(problem)?;
+        let mut response = done();
+        self.site
+            .write_assertion(response.headers_mut(), Some(&assertion), self.auth.now());
         Ok(response)
     }
 
@@ -450,6 +464,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 issued.max_age(self.auth.now()),
             )
             .map_err(|_| Problem::Recovery(Recovery::Lookup))?;
+        self.site
+            .write_assertion(response.headers_mut(), issued.assertion(), self.auth.now());
         Ok(response)
     }
 }

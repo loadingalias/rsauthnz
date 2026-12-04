@@ -42,6 +42,7 @@ With the route set, each journey is one call:
 | `session()` | `GET /session` | `{ rpId, userId, name, displayName }` of the session, or `null` with no session |
 | `sessions()` | `GET /sessions` | The sessions of the account: `{ key, current, started }`, or `[]` with no session |
 | `revoke(key)` | `/sessions/revoke` | The session `key` ends. Another session than this one needs a fresh user verification |
+| `asserted(send)` | Application request and, when needed, `POST /sessions/assertion` | Refreshes a browser assertion before use and repeats once after the backend requests a refresh. [Session assertions](sessions.md#check-an-application-request-without-a-store-read) |
 | `renew()` | `/sessions/renew` | A new identifier for this session |
 | `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions, retired }`, each passkey `{ id, name, retired }`, and `retired` the names of the primitives that the site retired, or `null` with no session |
 | `addPasskey()` | `/passkeys/add/options`, `/passkeys/add/finish` | Another passkey of the account. Needs a fresh user verification |

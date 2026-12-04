@@ -92,6 +92,8 @@ use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover, Recovery};
 
+pub mod assertion;
+
 /// The bytes for the locator, family, account scope, recovery revision, and bearer secret.
 pub const IDENTIFIER_BYTES: usize = 104;
 
@@ -144,6 +146,7 @@ pub struct Sessions {
     retired: Key,
     audience: Id<Audience>,
     namespace: [u8; 32],
+    pub(crate) assertions: Option<assertion::Issuer>,
     policy: Policy,
     limits: Limits,
 }
@@ -176,6 +179,7 @@ impl Sessions {
             authority,
             audience,
             namespace,
+            assertions: None,
             policy,
             limits,
         })
@@ -278,6 +282,7 @@ impl Sessions {
             &tag,
             Some(&session.tag),
         )?;
+        let issued = self.issued(identifier, &session.key, &session.evidence, end, now)?;
         let version = self.version(driver.allocate_after(&session.version)?);
         proposal.change(Change::Write {
             key: session.key.clone(),
@@ -291,7 +296,7 @@ impl Sessions {
         };
         let renewal = Renewal {
             operation: proposal.operation().id.clone(),
-            issued: Issued { identifier, end },
+            issued,
         };
         Ok((proposal, plan, renewal))
     }
@@ -454,6 +459,7 @@ impl Sessions {
         let end = add(started, self.policy.idle)?;
         let data = self.record(&evidence, epoch, started, started, &tag, None)?;
         proposal.read(Dependency::Absent(key.clone()))?;
+        let issued = self.issued(identifier, &key, &evidence, end, proposal.audit().time)?;
         let version = self.version(driver.allocate()?);
         proposal.change(Change::Write {
             key,
@@ -464,7 +470,27 @@ impl Sessions {
         Ok(Opening {
             operation: proposal.operation().id.clone(),
             evidence,
-            issued: Issued { identifier, end },
+            issued,
+        })
+    }
+
+    fn issued(
+        &self,
+        identifier: Identifier,
+        key: &Key,
+        evidence: &Evidence,
+        end: Duration,
+        now: Reading,
+    ) -> Result<Issued, Error> {
+        let assertion = self
+            .assertions
+            .as_ref()
+            .map(|issuer| issuer.issue(key, &identifier, evidence, end, now))
+            .transpose()?;
+        Ok(Issued {
+            identifier,
+            end,
+            assertion,
         })
     }
 
@@ -852,6 +878,10 @@ impl Access {
         Ok(())
     }
 
+    pub(crate) const fn assertion_deadline(&self) -> Duration {
+        self.deadline
+    }
+
     /// The session.
     #[must_use]
     pub const fn session(&self) -> &Session {
@@ -910,11 +940,18 @@ pub struct Page {
 
 /// A new identifier and the end of its generation.
 pub struct Issued {
+    assertion: Option<assertion::Assertion>,
     identifier: Identifier,
     end: Duration,
 }
 
 impl Issued {
+    /// The application assertion when the short path issued this session.
+    #[must_use]
+    pub const fn assertion(&self) -> Option<&assertion::Assertion> {
+        self.assertion.as_ref()
+    }
+
     /// The identifier.
     #[must_use]
     pub const fn identifier(&self) -> &Identifier {
@@ -1023,6 +1060,8 @@ pub enum Error {
     /// This build on this CPU cannot encode or decode an identifier with data-independent timing. Build with
     /// `-C target-feature=+dit` for a CPU with DIT, on an AArch64 target where rscodec cannot detect it.
     Dit,
+    /// The assertion cookie could not fit in memory.
+    Capacity,
     /// The cookie value is not the base64url text of an identifier.
     Identifier,
     /// No session of this audience has the identifier. Treat the request as signed out, and clear the cookie.
@@ -1056,6 +1095,7 @@ impl Recover for Error {
         match self {
             Self::Transition(error) => error.recovery(),
             Self::Fresh => Recovery::Verify,
+            Self::Capacity => Recovery::Restart,
             _ => Recovery::Refuse,
         }
     }
@@ -1064,6 +1104,7 @@ impl Recover for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Capacity => f.write_str("the session assertion could not fit in memory"),
             Self::Policy => f.write_str("the times of the session policy are not valid"),
             Self::Dit => f.write_str("this build cannot handle a session identifier with data-independent timing"),
             Self::Identifier => f.write_str("the cookie value is not a session identifier"),

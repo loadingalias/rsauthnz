@@ -199,6 +199,8 @@ pub enum Problem {
     /// The session cookie of this name serves no session: its value is not valid, or its session is unknown, ended, or
     /// reused. The client is signed out, and only the server can clear an `HttpOnly` cookie.
     SignedOut(CookieName),
+    /// The application checked the assertion before any effect. Refresh it and send this request once.
+    RefreshAssertion,
     /// The host has no room for the request now. Nothing committed, so the client can send the request again later.
     Busy,
     /// A request to a protected resource of the site had no valid credential of an agent: `401 Unauthorized` with the
@@ -224,6 +226,9 @@ impl Problem {
                 let mut response = problem(Recovery::Refuse);
                 site.clear_cookie(response.headers_mut(), name);
                 response
+            }
+            Self::RefreshAssertion => {
+                response(StatusCode::UNAUTHORIZED, PROBLEM, br#"{"recovery":"refresh"}"#.to_vec())
             }
             Self::Busy => {
                 let mut response = problem(Recovery::Restart);

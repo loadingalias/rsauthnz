@@ -30,6 +30,7 @@ pub(crate) struct Site {
 #[derive(Default)]
 pub(crate) struct Browser {
     pub(crate) cookie: Option<String>,
+    pub(crate) assertion: Option<String>,
 }
 
 /// A response: its status and its body.
@@ -106,13 +107,16 @@ impl Site {
         }
         let request = request.body(Body::from(body.to_vec())).expect("a request");
         let response = self.router.clone().oneshot(request).await.expect("a response");
-        if let Some(set) = response.headers().get("set-cookie") {
-            let set = set.to_str().expect("a cookie");
-            let value = set
-                .strip_prefix("__Host-session=")
-                .and_then(|rest| rest.split_once(';'))
-                .map(|(value, _)| value.to_owned());
-            browser.cookie = value.filter(|_| !set.contains("Max-Age=0"));
+        for field in response.headers().get_all("set-cookie") {
+            let set = field.to_str().expect("a cookie");
+            let (pair, _) = set.split_once(';').expect("cookie attributes");
+            let (name, value) = pair.split_once('=').expect("a cookie name");
+            let target = match name {
+                "__Host-session" => &mut browser.cookie,
+                "__Host-assertion" => &mut browser.assertion,
+                _ => continue,
+            };
+            *target = (!set.contains("Max-Age=0")).then(|| value.to_owned());
         }
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)

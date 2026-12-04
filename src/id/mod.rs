@@ -268,14 +268,14 @@ impl fmt::Display for IdError {
 
 impl core::error::Error for IdError {}
 
-fn is_namespace(namespace: &str) -> bool {
+pub(crate) fn is_namespace(namespace: &str) -> bool {
     (1..=MAX_NAMESPACE).contains(&namespace.len())
         && namespace
             .bytes()
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
 }
 
-fn is_value(value: &str) -> bool {
+pub(crate) fn is_value(value: &str) -> bool {
     (1..=MAX_VALUE).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 

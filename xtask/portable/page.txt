@@ -16,4 +16,5 @@ approval card refusal number: ok no card and no button
 approval card refusal choice: ok no card and no button
 approval card refusal time: ok no card and no button
 approval card refusal kind: ok no card and no button
+assertion recovery: ok one repeat after refusal and none after a lost reply
 csp: ok an inline script and eval do not run

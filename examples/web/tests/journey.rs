@@ -213,6 +213,7 @@ async fn a_person_runs_each_step_of_the_journey_through_the_http_api() {
     let options = site.post(&mut new_laptop, "/recover/options", body.as_bytes()).await;
     let json = Registration::new(&recovered, RP_ID, ORIGIN, authenticator::challenge(&options)).json();
     site.post(&mut new_laptop, "/recover/finish", &json).await;
+    assert!(new_laptop.assertion.is_some(), "recovery issues a browser assertion");
     assert_eq!(site.account(&mut laptop).await.status, StatusCode::FORBIDDEN);
     let account = site.account(&mut new_laptop).await.body;
     assert!(account.contains(&base64url(&recovered.id)) && !account.contains(&base64url(&first.id)));

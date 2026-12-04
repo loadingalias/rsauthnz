@@ -42,16 +42,21 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
 /// The route set on the memory binding, with the clock of the test.
 struct Site {
     routes: Routes<Memory>,
+    seconds: Arc<AtomicU64>,
 }
 
 /// A browser: the session cookie that the site gave it.
 #[derive(Default)]
-struct Browser(Option<String>);
+struct Browser(Option<String>, Option<String>);
 
 impl Site {
     /// The site with the site secret in the custody of `dir`.
     fn new(dir: &std::path::Path) -> Self {
-        let seconds = Arc::new(AtomicU64::new(1_800_000_000));
+        Self::configured(dir, 1_800_000_000, rsauthnz::auth::audience())
+    }
+
+    fn configured(dir: &std::path::Path, start: u64, audience: rsauthnz::id::Id<rsauthnz::id::Audience>) -> Self {
+        let seconds = Arc::new(AtomicU64::new(start));
         let clock = Arc::clone(&seconds);
         let clock = move || {
             Reading::new(
@@ -63,12 +68,13 @@ impl Site {
         let custody = FileCustody::open(dir, Isolation::User).expect("a custody");
         let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
         let build = Auth::builder(ORIGIN, "Example")
+            .assertions(audience, Duration::from_secs(60))
             .random(ChaCha20Rng::from_seed([1; 32]))
             .build(store, &custody, clock);
         let routes = Routes::new(ready(build).expect("an auth")).expect("the routes");
         // The first sign-in challenge comes after the replay floor of the start.
         seconds.fetch_add(10, Ordering::SeqCst);
-        Self { routes }
+        Self { routes, seconds }
     }
 
     /// The response to `browser` of `method` `path` with `body` from a page of the site. The browser keeps the cookie.
@@ -83,14 +89,17 @@ impl Site {
             request = request.header("cookie", format!("__Host-session={cookie}"));
         }
         let response = ready(self.routes.serve(request.body(body.to_vec()).expect("a request")));
-        if let Some(set) = response.headers().get("set-cookie") {
-            let set = set.to_str().expect("a cookie");
-            let value = set
-                .strip_prefix("__Host-session=")
-                .and_then(|rest| rest.split_once(';'));
-            browser.0 = value
-                .map(|(value, _)| value.to_owned())
-                .filter(|_| !set.contains("Max-Age=0"));
+        for header in response.headers().get_all("set-cookie") {
+            assert!(header.is_sensitive());
+            let set = header.to_str().expect("a cookie");
+            let (pair, _) = set.split_once(';').expect("attributes");
+            let (name, value) = pair.split_once('=').expect("a pair");
+            let target = match name {
+                "__Host-session" => &mut browser.0,
+                "__Host-assertion" | "__Secure-assertion" => &mut browser.1,
+                _ => continue,
+            };
+            *target = (!set.contains("Max-Age=0")).then(|| value.to_owned());
         }
         response
     }
@@ -101,6 +110,20 @@ impl Site {
         let text = String::from_utf8(response.body().clone()).expect("text");
         assert_eq!(response.status(), StatusCode::OK, "{path} gives {text}");
         text
+    }
+
+    fn register(&self, browser: &mut Browser, passkey: &Passkey) -> [u8; 32] {
+        let options = self.post(browser, "/sign-up/options", br#"{"name":"Alice"}"#);
+        let json = Registration::new(passkey, RP_ID, ORIGIN, authenticator::challenge(options.as_bytes())).json();
+        self.post(browser, "/sign-up/finish", &json);
+        assert!(browser.0.is_none(), "a sign-up opens no session");
+        let account = ready(
+            self.routes
+                .auth()
+                .relying_party()
+                .find(&mut self.routes.auth().store(), &Name::new("alice").expect("a name")),
+        );
+        account.expect("a read").expect("the account").handle().to_bytes()
     }
 
     /// A sign-in of `browser` with `passkey` of the account `handle`.
@@ -133,18 +156,7 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     let (mut laptop, mut phone) = (Browser::default(), Browser::default());
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
 
-    let options = site.post(&mut laptop, "/sign-up/options", br#"{"name":"Alice"}"#);
-    let json = Registration::new(&passkey, RP_ID, ORIGIN, authenticator::challenge(options.as_bytes())).json();
-    site.post(&mut laptop, "/sign-up/finish", &json);
-    assert!(laptop.0.is_none(), "a sign-up opens no session");
-    let account = ready(
-        site.routes
-            .auth()
-            .relying_party()
-            .find(&mut site.routes.auth().store(), &Name::new("alice").expect("a name")),
-    );
-    let handle = account.expect("a read").expect("the account").handle().to_bytes();
-
+    let handle = site.register(&mut laptop, &passkey);
     site.sign_in(&mut laptop, &passkey, handle);
     let session = String::from_utf8(site.send(&mut laptop, "GET", "/session", b"").into_body()).expect("text");
     assert!(session.contains(r#""name":"alice","displayName":"alice""#), "{session}");
@@ -178,4 +190,113 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
         StatusCode::OK
     );
     std::fs::remove_dir_all(&dir).expect("remove the directory");
+}
+
+/// The previous key serves a live assertion across midnight. Refresh checks revocation and a replaced generation's grace.
+#[test]
+fn session_assertions_keep_their_audience_generation_and_deadline_across_rotation() {
+    use rsauthnz::session::assertion::Error;
+    let dir = std::env::temp_dir().join(format!("rsauthnz-http-assertion-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a custody directory");
+    let _cleanup = core::mem::DropGuard::new(&dir, |path| std::fs::remove_dir_all(path).expect("remove test custody"));
+    let midnight = 21_000 * 86_400;
+    let site = Site::configured(&dir, midnight - 30, rsauthnz::auth::audience());
+    let other = Site::configured(&dir, midnight - 30, rsauthnz::id::Id::new("app", "billing").unwrap());
+    let now = || site.routes.auth().now();
+    let keys = |site: &Site| site.routes.auth().assertion_keys(now()).unwrap();
+    let mut browser = Browser::default();
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 2);
+    let handle = site.register(&mut browser, &passkey);
+    site.sign_in(&mut browser, &passkey, handle);
+    let first = browser.1.clone().expect("an assertion at sign-in");
+    let checked = keys(&site).check(first.as_bytes(), now()).expect("a fresh sign-in");
+    let session = rsauthnz::session::Identifier::parse(browser.0.as_ref().unwrap().as_bytes()).unwrap();
+    let (access, _) = ready(site.routes.auth().session(&session)).unwrap();
+    let human = access.session().account();
+    assert_eq!(checked.account(), (human.namespace(), human.value()));
+    assert_eq!(checked.family.as_slice(), access.session().key().as_bytes());
+    assert!(checked.user_verified);
+    assert_eq!(checked.end, Duration::from_secs(midnight + 39));
+    assert!(matches!(
+        keys(&other).check(first.as_bytes(), now()),
+        Err(Error::Invalid)
+    ));
+    let mut changed = first.as_bytes().to_vec();
+    changed[48] = if changed[48] == b'A' { b'B' } else { b'A' };
+    assert!(matches!(keys(&site).check(&changed, now()), Err(Error::Invalid)));
+    assert!(matches!(
+        keys(&site).check(
+            first.as_bytes(),
+            Reading::new(now().estimate(), None, ReadingSource::Caller)
+        ),
+        Err(Error::Time(_))
+    ));
+    let domain_site = rsauthnz_http::Site::new(ORIGIN)
+        .unwrap()
+        .with_assertion_domain(RP_ID)
+        .unwrap();
+    let shared = site.routes.clone().with_site(domain_site.clone());
+    let request = Request::post("/sessions/assertion")
+        .header("origin", ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("cookie", format!("__Host-session={}", browser.0.as_ref().unwrap()))
+        .body(Vec::<u8>::new())
+        .unwrap();
+    let response = ready(shared.serve(request));
+    let cookies = response.headers().get_all("set-cookie");
+    assert_eq!(cookies.iter().count(), 1, "refresh sets only the assertion");
+    let set = cookies.iter().next().unwrap().to_str().unwrap();
+    assert!(set.starts_with("__Secure-assertion=") && set.ends_with("; Domain=app.example"));
+    let mut headers = http::HeaderMap::new();
+    headers.insert("cookie", set.split_once(';').unwrap().0.parse().unwrap());
+    assert_eq!(
+        domain_site.assertion(&headers, &keys(&site), now()).unwrap().family,
+        checked.family
+    );
+    assert!(matches!(
+        site.routes.site().assertion(&headers, &keys(&site), now()),
+        Err(rsauthnz_http::Problem::RefreshAssertion)
+    ));
+    assert!(matches!(
+        domain_site.with_assertion_domain("unrelated.example"),
+        Err(rsauthnz_http::Error::Origin)
+    ));
+    let previous = keys(&site);
+    site.seconds.store(midnight + 2, Ordering::SeqCst);
+    let rotated = keys(&site);
+    rotated
+        .check(first.as_bytes(), now())
+        .expect("the previous key serves the live assertion");
+    let mut replaced = Browser(browser.0.clone(), None);
+    site.post(&mut browser, "/sessions/renew", b"{}");
+    let next = browser.1.as_ref().expect("an assertion at renewal");
+    let renewed = rotated.check(next.as_bytes(), now()).unwrap();
+    assert_ne!(renewed.generation, checked.generation);
+    assert_eq!(renewed.family, checked.family);
+    assert_eq!(renewed.time, checked.time);
+    assert!(matches!(previous.check(next.as_bytes(), now()), Err(Error::Epoch)));
+    site.post(&mut replaced, "/sessions/assertion", b"{}");
+    let grace = rotated.check(replaced.1.as_ref().unwrap().as_bytes(), now()).unwrap();
+    assert_eq!(grace.generation, checked.generation);
+    assert_eq!(grace.end, Duration::from_secs(midnight + 31));
+    let exact_end = Reading::new(checked.end, Some(Duration::ZERO), ReadingSource::Caller);
+    assert!(matches!(rotated.check(first.as_bytes(), exact_end), Err(Error::Ended)));
+    let mut revoked = Browser(browser.0.clone(), None);
+    site.post(&mut browser, "/sign-out", b"{}");
+    let refused = site.send(&mut revoked, "POST", "/sessions/assertion", b"{}");
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(revoked.1.is_none());
+    rotated
+        .check(first.as_bytes(), now())
+        .expect("the previous key serves the live assertion");
+    site.seconds.store(midnight + 60, Ordering::SeqCst);
+    let during_overlap = Reading::new(
+        Duration::from_secs(midnight + 2),
+        Some(Duration::ZERO),
+        ReadingSource::Caller,
+    );
+    assert!(matches!(
+        keys(&site).check(first.as_bytes(), during_overlap),
+        Err(Error::Epoch)
+    ));
 }

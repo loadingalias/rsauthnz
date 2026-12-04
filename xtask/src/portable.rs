@@ -604,6 +604,7 @@ fn respond(mut stream: TcpStream, wasm: &[u8], reports: &Reports) -> io::Result<
         ("GET", "/rsauthnz.js") => ("200 OK", "text/javascript", ADAPTER.as_bytes()),
         ("GET", "/rsauthnz-approval.js") => ("200 OK", "text/javascript", COMPONENT.as_bytes()),
         ("GET", "/portable.wasm") => ("200 OK", "application/wasm", wasm),
+        ("POST", "/sessions/assertion") => ("200 OK", "application/json", b"{}"),
         ("POST", "/approvals/review") => {
             let instance = json_string(&String::from_utf8_lossy(body), "instance").map(str::to_owned);
             match REVIEWS.iter().find(|(name, _)| Some(*name) == instance.as_deref()) {

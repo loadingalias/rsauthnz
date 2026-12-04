@@ -101,6 +101,32 @@ session ([Lost responses](http-binding.md#lost-responses)).
 `access.generation()` is `Generation::Current`, or `Generation::Replaced` within the grace time after a renewal. Both
 serve the request.
 
+## Check an application request without a store read
+
+An `Auth` sets a second cookie at sign-in, renewal, and recovery. This assertion identifies the human account
+for ordinary application requests. Its default lifetime is 60 seconds. A backend can accept a revoked session until the
+last assertion expires. Use the opaque session for each action that requires immediate revocation and for each rsauthnz authority change.
+
+1. Configure the application audience and lifetime with `Builder::assertions(audience, lifetime)` when the defaults need to change.
+   The default audience is `rsauthnz:site`. The maximum lifetime is 300 seconds.
+2. Get the audience keys from `auth.assertion_keys(now)?`. Cache them until the next UTC day.
+3. Before any effect, call `routes.site().assertion(request.headers(), &keys, now)?` with a bounded clock reading.
+   The result gives the account namespace and value, family record key, generation digest, verification time, user verification, and end.
+4. In the browser, call `asserted(() => fetch("/app/orders"))` from `/rsauthnz.js`.
+   The adapter refreshes before a busy page reaches its deadline. A backend response of `401` with recovery `refresh` permits one repeat.
+
+`POST /sessions/assertion` checks the opaque session with one store read. It writes no record.
+A revoked or expired session gets no new assertion. A replaced identifier can refresh only until its grace period ends.
+A network failure on an application request propagates to its caller. Resolve a lost response before repeating a change.
+
+The default cookie is `__Host-assertion`. For sibling hosts, configure the trusted registrable domain explicitly with
+`Site::with_assertion_domain` and pass the site to `Routes::with_site`. Only `__Secure-assertion` gets the domain attribute.
+Every subdomain receives that bearer assertion. The opaque session and its refresh stay on the issuing origin.
+
+The MAC covers every field. HKDF-SHA256 derives a separate HMAC-SHA256 key for each audience and UTC day.
+The previous key serves its remaining live assertions for up to one configured lifetime. The exclusive end also respects the session generation deadline.
+The assertion contains the public family key and a digest of the generation. The opaque session identifier stays in the session cookie.
+
 ## Renew
 
 1. After a check, call `access.renewal_due(now)`. It is true for the current generation after half of the idle time.

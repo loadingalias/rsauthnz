@@ -100,6 +100,23 @@ export const revoke = (key) => change("/sessions/revoke", { key });
 /** Gives this session a new identifier. */
 export const renew = () => change("/sessions/renew");
 
+let refreshAt = Infinity;
+let refreshing;
+const refreshAssertion = () => refreshing ??= post("/sessions/assertion", {}, undefined, "restart")
+  .finally(() => { refreshing = undefined; });
+
+/** Runs an application request with its session assertion. Supply a function that creates a fresh request.
+ * Only a 401 with recovery "refresh" permits one repeat. A lost response propagates to the caller. */
+export async function asserted(send) {
+  if (performance.now() >= refreshAt) await refreshAssertion();
+  const response = await send();
+  if (response.status !== 401) return response;
+  const problem = await response.clone().json().catch(() => ({}));
+  if (problem.recovery !== "refresh") return response;
+  await refreshAssertion();
+  return send();
+}
+
 /** The account page: the names of `session`, `passkeys` as `{ id, name, retired }` with `id` in base64url, the
  * `sessions`, and `retired`, the primitives that the site retired. `null` with no session. */
 export const account = () => read("/account");
@@ -266,7 +283,11 @@ async function read(path) {
 
 // The JSON of `response`, or its Problem.
 async function answer(response) {
-  if (response.ok) return response.json();
+  if (response.ok) {
+    const age = response.headers.get("rsauthnz-assertion-max-age");
+    if (age !== null) refreshAt = Number(age) > 0 ? performance.now() + Number(age) * 800 : Infinity;
+    return response.json();
+  }
   const problem = await response.json().catch(() => ({}));
   const known = ["restart", "check", "verify", "forget"].includes(problem.recovery);
   throw new Problem(known ? problem.recovery : "refuse", response.status);
