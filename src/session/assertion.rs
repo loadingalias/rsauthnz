@@ -178,8 +178,21 @@ impl fmt::Debug for Keys {
 }
 
 impl Keys {
+    /// The exclusive cache deadline. Replace this set when the clock's latest bound reaches it.
+    /// The deadline is the end of the previous key's overlap or the next UTC midnight.
+    #[must_use]
+    pub const fn refresh_at(&self) -> Duration {
+        let start = Duration::from_secs(self.epoch.saturating_mul(EPOCH_SECS));
+        let keep = if self.previous.is_some() {
+            self.lifetime
+        } else {
+            Duration::from_secs(EPOCH_SECS)
+        };
+        start.saturating_add(keep)
+    }
+
     /// Checks a cookie value with one constant-time MAC comparison, bounded stack space, and no allocation.
-    /// Read the keys again after a change of epoch. The check performs no I/O.
+    /// Refresh the keys at [`Self::refresh_at`]. The check performs no I/O.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
@@ -204,17 +217,16 @@ impl Keys {
             } else {
                 return Err(Error::Epoch);
             };
-            crypto::hmac_sha256_verify(key.as_bytes(), body, tag).ok_or(Error::Invalid)?;
-            let end = Duration::from_nanos(word(&body[83..91]));
-            (now < end).ok_or(Error::Ended)?;
-            // A cached verifier cannot use a retired key beyond its one-lifetime overlap.
             let next = number
                 .checked_add(1)
                 .and_then(|n| n.checked_mul(EPOCH_SECS))
                 .ok_or(Error::Epoch)?;
             let last_end = Duration::from_secs(next).saturating_add(self.lifetime);
-            (number <= epoch(now) && end <= last_end && end <= now.saturating_add(self.lifetime))
-                .ok_or(Error::Epoch)?;
+            (number <= epoch(now) && now < last_end).ok_or(Error::Epoch)?;
+            crypto::hmac_sha256_verify(key.as_bytes(), body, tag).ok_or(Error::Invalid)?;
+            let end = Duration::from_nanos(word(&body[83..91]));
+            (now < end).ok_or(Error::Ended)?;
+            (end <= last_end && end <= now.saturating_add(self.lifetime)).ok_or(Error::Epoch)?;
             let split = usize::from(body[91]);
             let (namespace, value) = body[HEAD..].split_at_checked(split).ok_or(Error::Invalid)?;
             let namespace = str::from_utf8(namespace).map_err(|_| Error::Invalid)?;

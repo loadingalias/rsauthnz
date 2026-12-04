@@ -1059,7 +1059,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok((access, account.ok_or(Error::SignedOut)?))
     }
 
-    /// The verifier keys of the configured application audience at `now`. Cache them until the next UTC day.
+    /// The verifier keys of the configured application audience. Replace the cache at [`session::assertion::Keys::refresh_at`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). At most two HKDF derivations and no I/O.
     ///

@@ -109,7 +109,8 @@ last assertion expires. Use the opaque session for each action that requires imm
 
 1. Configure the application audience and lifetime with `Builder::assertions(audience, lifetime)` when the defaults need to change.
    The default audience is `rsauthnz:site`. The maximum lifetime is 300 seconds.
-2. Get the audience keys from `auth.assertion_keys(now)?`. Cache them until the next UTC day.
+2. Get the audience keys from `auth.assertion_keys(now)?`. Replace them when the clock's latest bound reaches `keys.refresh_at()`.
+   This discards the previous key when its overlap ends and loads the next key at UTC midnight.
 3. Before any effect, call `routes.site().assertion(request.headers(), &keys, now)?` with a bounded clock reading.
    The result gives the account namespace and value, family record key, generation digest, verification time, user verification, and end.
 4. In the browser, call `asserted(() => fetch("/app/orders"))` from `/rsauthnz.js`.

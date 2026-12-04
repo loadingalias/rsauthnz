@@ -264,6 +264,8 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     let previous = keys(&site);
     site.seconds.store(midnight + 2, Ordering::SeqCst);
     let rotated = keys(&site);
+    assert_eq!(previous.refresh_at(), Duration::from_secs(midnight));
+    assert_eq!(rotated.refresh_at(), Duration::from_secs(midnight + 60));
     rotated
         .check(first.as_bytes(), now())
         .expect("the previous key serves the live assertion");
@@ -290,6 +292,11 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
         .check(first.as_bytes(), now())
         .expect("the previous key serves the live assertion");
     site.seconds.store(midnight + 60, Ordering::SeqCst);
+    let cutoff = Reading::new(rotated.refresh_at(), Some(Duration::ZERO), ReadingSource::Caller);
+    for cached in [&previous, &rotated] {
+        assert!(matches!(cached.check(first.as_bytes(), cutoff), Err(Error::Epoch)));
+    }
+    assert_eq!(keys(&site).refresh_at(), Duration::from_secs(midnight + 86_400));
     let during_overlap = Reading::new(
         Duration::from_secs(midnight + 2),
         Some(Duration::ZERO),
