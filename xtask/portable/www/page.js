@@ -1,8 +1,6 @@
 // The page script of `cargo xtask portable`. It starts one dedicated Worker, which runs the core, and shows the approval
 // component of each review of `reviews/` under the Content Security Policy of the page. It posts one report to the
 // server of the command: the user agent, the report of the Worker, and the lines of the page cases.
-import "/rsauthnz-approval.js";
-
 const worker = new Promise((resolve) => {
   const worker = new Worker("worker.js");
   worker.onmessage = (event) => resolve(event.data);
@@ -21,8 +19,7 @@ const outcome = (instance) =>
   });
 
 // The card of each kind: its title, each label with the HTML of its value, the status, and the button.
-async function card() {
-  const { element, shown } = await outcome("kinds");
+function card({ element, shown }) {
   if (!shown) return ["approval card: FAIL the card refused"];
   const root = element.shadowRoot;
   const section = root.querySelector("section");
@@ -41,15 +38,11 @@ async function card() {
   return lines;
 }
 
-// Each card with a value that its kind cannot render: no card and no button.
-async function refusals() {
-  const lines = [];
-  for (const instance of ["number", "choice", "time", "kind"]) {
-    const { element, shown } = await outcome(instance);
-    const empty = !shown && !element.shadowRoot.querySelector("section, button");
-    lines.push(`approval card refusal ${instance}: ${empty ? "ok no card and no button" : "FAIL"}`);
-  }
-  return lines;
+// A refused value must leave the card and the button absent.
+function refusal({ element, shown }) {
+  const instance = element.getAttribute("instance");
+  const empty = !shown && !element.shadowRoot.querySelector("section, button");
+  return `approval card refusal ${instance}: ${empty ? "ok no card and no button" : "FAIL"}`;
 }
 
 let evaluated = false;
@@ -57,6 +50,10 @@ try {
   evaluated = eval("true");
 } catch {}
 const csp = globalThis.inline || evaluated ? "FAIL" : "ok";
-const lines = [...(await card()), ...(await refusals()), `csp: ${csp} an inline script and eval do not run`];
+// Listen to every element before the component starts its reviews. The replies can arrive in any order.
+const reviews = Promise.all(["kinds", "number", "choice", "time", "kind"].map(outcome));
+await import("/rsauthnz-approval.js");
+const [accepted, ...refused] = await reviews;
+const lines = [...card(accepted), ...refused.map(refusal), `csp: ${csp} an inline script and eval do not run`];
 const report = `${navigator.userAgent}\n${await worker}${lines.join("\n")}\n`;
 fetch(`/report${location.search}`, { method: "POST", body: report });
