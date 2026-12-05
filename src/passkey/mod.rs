@@ -1165,6 +1165,11 @@ impl UserHandle {
     pub const fn to_bytes(self) -> [u8; 32] {
         self.0
     }
+
+    /// The bytes of the user handle, for a record form that borrows them.
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 /// A registration response of a browser: `RegistrationResponseJSON`, the result of `credential.toJSON()`.
@@ -2195,7 +2200,7 @@ pub enum Error {
     CredentialId,
     /// The `credProps` extension reports a credential that is not discoverable.
     NotDiscoverable,
-    /// The account has [`CREDENTIALS_MAX`] passkeys.
+    /// The account has [`CREDENTIALS_MAX`] passkeys, or [`LINKS_MAX`](crate::account::LINKS_MAX) provider links.
     Full,
     /// The store has no record of the credential of an assertion, or the assertion names another user handle.
     Credential,
@@ -2237,15 +2242,23 @@ pub enum Error {
     /// This build on this CPU cannot encode or decode a recovery code or a challenge with data-independent timing, as on
     /// an AArch64 target where rscodec cannot detect DIT. Build with `-C target-feature=+dit` for a CPU with DIT.
     Dit,
+    /// No account links the provider identity of a sign-in. Offer a sign-up or a link: start again with that intent.
+    Unlinked,
+    /// An account links the provider identity, also the account of the link.
+    Linked,
+    /// The login transaction is for another purpose: a link given to a sign-in, or a sign-in given to a link. Start
+    /// again with the intent of the request.
+    Purpose,
 }
 
 impl Recover for Error {
-    /// The recovery of the caller: start a new ceremony after [`Error::Challenge`], verify the user again after
+    /// The recovery of the caller: start a new ceremony after [`Error::Challenge`], [`Error::Unlinked`], and
+    /// [`Error::Purpose`], verify the user again after
     /// [`Error::Fresh`], forget the passkey after [`Error::Removed`], and the recovery of the proposal after
     /// [`Error::Transition`] and [`Error::Session`]. Refuse each other request.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Challenge => Recovery::Restart,
+            Self::Challenge | Self::Unlinked | Self::Purpose => Recovery::Restart,
             Self::Fresh => Recovery::Verify,
             Self::Removed => Recovery::Forget,
             Self::Transition(error) => error.recovery(),
@@ -2293,6 +2306,9 @@ impl fmt::Display for Error {
             Self::Dit => {
                 f.write_str("this CPU cannot handle a recovery code or a challenge with data-independent timing")
             }
+            Self::Unlinked => f.write_str("no account links the provider identity"),
+            Self::Linked => f.write_str("an account links the provider identity"),
+            Self::Purpose => f.write_str("the login transaction is for another purpose"),
         }
     }
 }

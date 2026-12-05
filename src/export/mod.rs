@@ -220,7 +220,8 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::Site
         | Kind::Retired
         | Kind::BridgeToken
-        | Kind::Budget => Form::Record,
+        | Kind::Budget
+        | Kind::AccountLink => Form::Record,
     }
 }
 

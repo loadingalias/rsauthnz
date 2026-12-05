@@ -6,19 +6,18 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
-use rsauthnz::cbor::Value;
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::id::{Human, Id, Principal, Workload};
+use rsauthnz::id::{Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    Binding, Callback, ClientAuth, Config, Error, Exchange, Federated, FetchError, Fetched, IssParameter, Issuer,
-    LOGIN_LIFETIME, RelyingParty, ResponseMode,
+    Binding, Callback, ClientAuth, Config, Error, Exchange, Federated, FetchError, Fetched, Intent, IssParameter,
+    Issuer, LOGIN_LIFETIME, RelyingParty, ResponseMode,
 };
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscodec::base64::Profile::{Standard, Url};
 use rscrypto::ChaCha20Rng;
@@ -174,7 +173,7 @@ impl World {
         let site = Principal::Workload(Id::<Workload>::new("acme", "app").expect("an identifier"));
         let (proposal, plan, login) = self
             .rp
-            .start(issuer, site, max_age, at(seconds), &mut self.random)
+            .start(issuer, Intent::SignIn(site), max_age, at(seconds), &mut self.random)
             .expect("a start");
         let outcome = self.commit(proposal, plan);
         let (binding, url) = login.release(&outcome).expect("an accepted start");
@@ -280,7 +279,7 @@ fn finish(exchange: Exchange<'_>, claims: &serde_like::Claims, seconds: u64) -> 
 }
 
 #[test]
-fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims_and_consumes_its_transaction() {
+fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
     let mut world = World::new();
     let login = world.start(A, Some(Duration::from_secs(600)), 10);
     for (name, value) in [
@@ -342,24 +341,6 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims_and_consumes
             time: at(20),
         }
     );
-
-    let alice: Id<Human> = Id::new("acme", "alice").expect("an identifier");
-    let audit = Audit {
-        actor: Principal::Human(alice),
-        action: Id::new("acme", "sign-in").expect("an identifier"),
-        time: at(20),
-    };
-    let mut proposal = Proposal::new(
-        OperationId::new(b"sign-in").expect("an identity"),
-        audit,
-        &Value::Text("sign-in"),
-        Limits::default(),
-    )
-    .expect("a proposal");
-    sign_in.consume(&mut proposal).expect("the consumption");
-    assert!(matches!(world.commit(proposal, Plan::default()), Outcome::Accepted(_)));
-    // A replayed callback finds no transaction.
-    assert_eq!(world.callback_a(&login, 21).err(), Some(Error::Transaction));
 }
 
 /// The mix-up defense: the issuer of a callback comes from its transaction. A response of issuer A that comes to the

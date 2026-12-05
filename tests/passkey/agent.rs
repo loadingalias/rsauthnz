@@ -16,7 +16,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::id::{Agent as AgentId, Authority, Id, Principal};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
-use rsauthnz::recovery::Passkeys;
+use rsauthnz::recovery::Methods;
 use rsauthnz::session::{Access, Check, Revoker};
 use rsauthnz::store::Kind;
 use rsauthnz::store::driver::Plan;
@@ -591,7 +591,7 @@ fn a_recovery_of_the_owner_between_the_approval_and_the_finish_ends_the_approval
     let replacement = Passkey::new(rsauthnz::crypto::Algorithm::Ed25519, -8, 9);
     let attempt = world
         .site
-        .attempt(&replacement, challenge, 26, Passkeys::Keep)
+        .attempt(&replacement, challenge, 26, Methods::Keep)
         .expect("a recovery attempt");
     let (recovery, recovery_plan, _) = attempt.propose(&[]).expect("a recovery proposal");
     assert!(matches!(

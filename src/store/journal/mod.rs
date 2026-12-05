@@ -322,19 +322,24 @@ pub enum Role {
     /// The retired set of the authority ([`Kind::Retired`]). A restore keeps its current version, so no restore makes a
     /// retired algorithm valid again. It is no sign-in method.
     Retired(Id<Authority>),
+    /// The record of an issuer-subject pair of a provider ([`Kind::ProviderLink`]), with the digest of its key. The pair
+    /// is the owner of its turn, so two accounts never link one pair at one time. It is no sign-in method: the provider
+    /// link of the account ([`Kind::AccountLink`]) is.
+    Provider([u8; 32]),
 }
 
-/// The owner of an anchor: an account, the authority, or a name of the directory.
+/// The owner of an anchor: an account, the authority, a name of the directory, or an issuer-subject pair of a provider.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner<'a> {
     Account(&'a Id<Human>),
     Authority(&'a Id<Authority>),
     Name(&'a [u8; 32]),
+    Provider(&'a [u8; 32]),
 }
 
 impl Role {
     /// The key of the turn record of the owner of the anchor ([`Kind::Turn`]): the SHA-256 digest of the canonical CBOR
-    /// form `[0, account]`, `[1, authority]`, or `[2, name digest]` of the owner.
+    /// form `[0, account]`, `[1, authority]`, `[2, name digest]`, or `[3, pair digest]` of the owner.
     pub(crate) fn turn(&self) -> Key {
         let form = match self.owner() {
             Owner::Account(account) => cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(0), account.to_cbor()]),
@@ -343,6 +348,9 @@ impl Role {
             }
             Owner::Name(digest) => {
                 cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(2), cbor::Value::Bytes(digest)])
+            }
+            Owner::Provider(digest) => {
+                cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(3), cbor::Value::Bytes(digest)])
             }
         };
         let form = cbor::encode(&form, Limits::FORM).expect("the form of an identifier has no map and no simple value");
@@ -360,6 +368,7 @@ impl Role {
             | Self::Account(account) => Owner::Account(account),
             Self::Administrator(authority) | Self::Retired(authority) => Owner::Authority(authority),
             Self::Name(digest) => Owner::Name(digest),
+            Self::Provider(digest) => Owner::Provider(digest),
         }
     }
 

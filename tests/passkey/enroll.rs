@@ -16,7 +16,7 @@ use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::local::enroll::{CliId, ENROLLMENT_LIFETIME, Request, Status};
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Holder, HostGrant, Offer, Unlink};
-use rsauthnz::recovery::Passkeys;
+use rsauthnz::recovery::Methods;
 use rsauthnz::session::Access;
 use rsauthnz::store::Kind;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
@@ -341,7 +341,7 @@ impl World {
 
 #[test]
 fn either_recovery_cuts_off_a_connected_cli_and_its_unfinished_approvals() {
-    for policy in [Passkeys::Keep, Passkeys::End] {
+    for policy in [Methods::Keep, Methods::End] {
         let mut world = World::new();
         let other_rp = super::RelyingParty::new(
             Id::new("acme", "other-site").unwrap(),
@@ -443,7 +443,7 @@ fn full_recovery_reads_one_code_and_one_revision_at_any_cli_count() {
             &mut store,
             &response,
             &site.sessions,
-            Passkeys::End,
+            Methods::End,
             at(25),
             &mut site.random,
             &mut site.node.driver,

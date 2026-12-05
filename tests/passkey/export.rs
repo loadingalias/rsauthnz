@@ -7,7 +7,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::id::{Human, Id};
 use rsauthnz::passkey::{Error, Response};
-use rsauthnz::recovery::Passkeys;
+use rsauthnz::recovery::Methods;
 use rsauthnz::session::{self, Check, Identifier, Revoker};
 use rsauthnz::transition::Outcome;
 use rscodec::base64::Profile::Url;
@@ -79,9 +79,7 @@ fn a_moved_site_signs_in_with_each_passkey_and_refuses_each_ended_value_and_cere
     let text = site.new_code(&fresh, 12);
     let challenge = site.recovery_challenge(&alice(), &text, 13).expect("the options");
     let second = Passkey::new(Algorithm::Ed25519, -8, 2);
-    let attempt = site
-        .attempt(&second, challenge, 14, Passkeys::Keep)
-        .expect("a recovery");
+    let attempt = site.attempt(&second, challenge, 14, Methods::Keep).expect("a recovery");
     let (proposal, plan, opening) = attempt.propose(&[]).expect("a proposal");
     assert!(opening.release(&site.node.commit(proposal, plan)).is_some());
     // A session that signs out, and a session that stays.

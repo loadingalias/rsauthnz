@@ -19,7 +19,8 @@
 //! ([`Decision::Add`](crate::passkey::Decision::Add)), the removal of a passkey ([`RelyingParty::remove`]), a new
 //! recovery code ([`RelyingParty::recovery_code`]), the approval of a CLI
 //! ([`local::Authority::approve`](crate::local::Authority::approve)), and the end of another session of the account
-//! ([`Revoker::Fresh`](crate::session::Revoker::Fresh)). A rename needs only the session of the account
+//! ([`Revoker::Fresh`](crate::session::Revoker::Fresh)), and the link and the unlink of a provider identity
+//! ([`RelyingParty::link`], [`RelyingParty::unlink`]). A rename needs only the session of the account
 //! ([`RelyingParty::rename`]).
 //!
 //! The example asks for the options of an activation on the memory binding of `rsauthnz-conformance`. A value that
@@ -65,8 +66,10 @@
 
 mod directory;
 pub(crate) mod generation;
+mod link;
 
 pub use directory::{ACCOUNT_NAME_BYTES_MAX, Account, Name};
+pub use link::{LINKS_MAX, Link};
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -84,7 +87,7 @@ use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
 use crate::session::{Access, Generation};
 use crate::store::driver::{Driver, Plan};
-use crate::store::journal::{Anchor, Role};
+use crate::store::journal::Role;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Change, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
@@ -120,10 +123,11 @@ const RENAME: &str = "passkey.rename";
 const REMOVE: &str = "passkey.remove";
 
 /// A fresh user verification of a signed-in account: a session whose evidence has user verification and is at most
-/// [`FRESH_MAX`] old. A fresh verification is a passkey sign-in that replaces the session
-/// ([`SignIn::open`](crate::passkey::SignIn::open) with the current session). A sensitive change takes it: its commit
-/// reads the session at its version, so a revocation or a renewal of the session conflicts, and its deadline is the
-/// end of the verification.
+/// [`FRESH_MAX`] old. A fresh verification is a sign-in that replaces the session: a passkey sign-in
+/// ([`SignIn::open`](crate::passkey::SignIn::open) with the current session), or a provider sign-in whose start asked
+/// for a `max_age` of at most [`FRESH_MAX`] ([`RelyingParty::provider_sign_in`]). A sensitive change takes it: its
+/// commit reads the session at its version, so a revocation or a renewal of the session conflicts, and its deadline is
+/// the end of the verification.
 #[derive(Clone, Debug)]
 pub struct Fresh {
     pub(crate) epoch: generation::Epoch,
@@ -586,24 +590,24 @@ impl RelyingParty {
     }
 
     /// Proposes the removal of `passkey`, a listed passkey of the account ([`Self::passkeys`]), after a fresh user
-    /// verification of the account. The commit ends the credential record, and it reads another passkey of the account
-    /// at its version, so the account keeps a sign-in method, also when two removals run at once. Its plan holds each
-    /// passkey of the account, so the commit driver refuses the removal of the last sign-in method that the restore
-    /// journal records as live. A recovery value is no sign-in method. Add the reads of the decision of the application
-    /// to the proposal before the submission.
+    /// verification of the account. The commit ends the credential record, and it reads another sign-in method of the
+    /// account at its version, a passkey or a provider link ([`Self::links`]), so the account keeps one, also when two
+    /// removals run at once. Its plan holds each sign-in method of the account, so the commit driver refuses the removal
+    /// of the last one that the restore journal records as live. A recovery value is no sign-in method. Add the reads of
+    /// the decision of the application to the proposal before the submission.
     ///
     /// The commit also writes the removal mark of the passkey ([`Kind::Removal`]), which ends after
     /// [`REMOVAL_MARK_LIFETIME`]. Until then, a sign-in with the passkey refuses with [`passkey::Error::Removed`], whose
     /// recovery is [`Recovery::Forget`], and no registration writes the passkey again.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`CREDENTIALS_MAX`](crate::passkey::CREDENTIALS_MAX) credential
-    /// records.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most
+    /// [`CREDENTIALS_MAX`](crate::passkey::CREDENTIALS_MAX) credential records and one of at most [`LINKS_MAX`] links.
     ///
     /// # Errors
     ///
     /// [`passkey::Error::Credential`] if the store holds `passkey` for no account or for another account than the one of
     /// `fresh`, and [`passkey::Error::Transition`]
-    /// with [`transition::Error::LastAnchor`] if it is the last passkey of the account. [`passkey::Error::Record`] if a record
+    /// with [`transition::Error::LastAnchor`] if it is the last sign-in method of the account. [`passkey::Error::Record`] if a record
     /// has no valid form, [`passkey::Error::Time`] if the end of the mark overflows, [`passkey::Error::Driver`] if the
     /// driver does not serve, and [`passkey::Error::Transition`] for the proposal. [`Failure::Store`] if the read fails.
     pub async fn remove<S: Store>(
@@ -615,31 +619,29 @@ impl RelyingParty {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
-        (fresh.epoch.scope == self.scope(&passkey.handle)).ok_or(passkey::Error::Credential)?;
-        let stored = self.stored(store, &fresh.epoch).await?;
-        let mut owned = stored.iter().filter(|stored| stored.passkey.account == fresh.account);
-        let target = owned
-            .clone()
-            .find(|stored| stored.passkey.key == passkey.key)
+        (fresh.epoch.scope == self.scope(&passkey.handle) && passkey.account == fresh.account)
             .ok_or(passkey::Error::Credential)?;
-        let survivor = owned
-            .find(|stored| stored.passkey.key != target.passkey.key)
+        let held = self.methods(store, &fresh.epoch, &fresh.account).await?;
+        let target = held
+            .iter()
+            .find(|anchor| anchor.key == passkey.key)
+            .ok_or(passkey::Error::Credential)?;
+        let survivor = held
+            .iter()
+            .find(|anchor| anchor.key != passkey.key)
             .ok_or(passkey::Error::Transition(transition::Error::LastAnchor))?;
-        let request = Value::Bytes(target.passkey.key.as_bytes());
+        let request = Value::Bytes(passkey.key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), &fresh.account, REMOVE, &request, now)?;
         fresh.gate(&mut proposal).map_err(passkey::Error::from)?;
         for kept in [survivor, target] {
             proposal
-                .read(Dependency::Version(
-                    kept.passkey.key.clone(),
-                    kept.record.version.clone(),
-                ))
+                .read(Dependency::Version(kept.key.clone(), kept.version.clone()))
                 .map_err(passkey::Error::from)?;
         }
         proposal
-            .change(Change::End(target.passkey.key.clone()))
+            .change(Change::End(passkey.key.clone()))
             .map_err(passkey::Error::from)?;
-        let mark = self.removal_key(&passkey.handle, target.passkey.credential.id());
+        let mark = self.removal_key(&passkey.handle, passkey.credential.id());
         let end = now
             .estimate()
             .checked_add(REMOVAL_MARK_LIFETIME)
@@ -656,17 +658,6 @@ impl RelyingParty {
                 data: passkey::encode(&Value::Array(vec![Value::Text(REMOVAL_FORM)])),
             })
             .map_err(passkey::Error::from)?;
-        let held = stored
-            .into_iter()
-            .filter(|stored| stored.passkey.account == fresh.account)
-            .map(|stored| Anchor {
-                key: stored.passkey.key,
-                role: Role::SignIn(fresh.account.clone()),
-                version: stored.record.version,
-                end: stored.record.end,
-                data: stored.record.data,
-            })
-            .collect();
         let plan = Plan {
             held,
             ..Plan::default()

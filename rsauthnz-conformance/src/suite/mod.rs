@@ -173,6 +173,11 @@ pub enum Case {
     ReplayReclaim,
     /// Two concurrent consumptions of one value give one commit and one conflict. Properties: `OneUse`, `PendExact`.
     ConcurrentConsumption,
+    /// Two accounts link one issuer-subject pair of a provider at one time
+    /// ([`RelyingParty::link`](rsauthnz::passkey::RelyingParty::link)). Each link consumes its own login transaction,
+    /// reads the absence of the pair record and of its account link, and writes both. One commits, and the other
+    /// conflicts, so the pair names one account. The absence of the pair record is the uniqueness condition of a link.
+    ProviderLink,
     /// The charge of a budget ([`rsauthnz::grant::Budget`]) commits in one step: it reads the replay floor at its
     /// version and the window record at its version or absence, writes the new sum, and ends at the end of the window.
     /// Two concurrent charges of one window give one commit and one conflict. Two concurrent charges of two windows,
@@ -267,7 +272,7 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
@@ -276,6 +281,7 @@ impl Case {
         Self::ReplayCapacity,
         Self::ReplayReclaim,
         Self::ConcurrentConsumption,
+        Self::ProviderLink,
         Self::BudgetCharge,
         Self::AbsenceRace,
         Self::Expiry,
@@ -314,6 +320,7 @@ impl Case {
             | Self::ReplayCapacity
             | Self::ReplayReclaim
             | Self::ConcurrentConsumption
+            | Self::ProviderLink
             | Self::BudgetCharge
             | Self::AbsenceRace
             | Self::Expiry
@@ -349,6 +356,7 @@ impl Case {
             Self::ReplayCapacity => cases::replay_capacity(make()).await,
             Self::ReplayReclaim => cases::replay_reclaim(make).await,
             Self::ConcurrentConsumption => cases::concurrent_consumption(make()).await,
+            Self::ProviderLink => cases::provider_link(make()).await,
             Self::BudgetCharge => cases::budget_charge(make()).await,
             Self::AbsenceRace => cases::absence_race(make()).await,
             Self::Expiry => cases::expiry(make()).await,

@@ -14,6 +14,8 @@ mod directory;
 mod enroll;
 #[path = "passkey/export.rs"]
 mod export;
+#[path = "passkey/federated.rs"]
+mod federated;
 #[path = "passkey/grant.rs"]
 mod grant;
 #[path = "support/moved.rs"]

@@ -7,7 +7,7 @@ use crate::cbor::Value;
 use crate::crypto;
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::passkey::{CREDENTIAL_FORM, Error, Failure, RelyingParty, UserHandle};
-use crate::recovery::Passkeys;
+use crate::recovery::Methods;
 use crate::store::driver::{Driver, Plan};
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
@@ -158,18 +158,32 @@ impl Epoch {
         })
     }
 
-    pub(crate) fn passkey_prefix(&self) -> Key {
-        let digest = if self.methods == 0 {
+    /// The digest of the method generation: the scope until the first recovery that ends the other sign-in methods.
+    fn methods_digest(&self) -> [u8; 32] {
+        if self.methods == 0 {
             self.scope
         } else {
             crypto::sha256_parts(&[b"rsauthnz.passkey.methods.1", &self.scope, &self.methods.to_be_bytes()])
-        };
-        store::prefix(Kind::Credential, &digest)
+        }
+    }
+
+    pub(crate) fn passkey_prefix(&self) -> Key {
+        store::prefix(Kind::Credential, &self.methods_digest())
     }
 
     pub(crate) fn credential(&self, id: &[u8]) -> Key {
         Key::new(&[self.passkey_prefix().as_bytes(), &crypto::sha256(id)].concat())
             .expect("a credential key has 65 bytes")
+    }
+
+    /// The prefix of the provider links of the method generation.
+    pub(crate) fn link_prefix(&self) -> Key {
+        store::prefix(Kind::AccountLink, &self.methods_digest())
+    }
+
+    /// The key of the provider link of the pair with the digest `pair` in the method generation.
+    pub(crate) fn link(&self, pair: &[u8; 32]) -> Key {
+        Key::new(&[self.link_prefix().as_bytes(), pair].concat()).expect("a link key has 65 bytes")
     }
 
     pub(crate) async fn enrollments<S: Store>(&self, store: &mut S) -> Result<Revision, Failure<S::Error>> {
@@ -184,7 +198,7 @@ impl Epoch {
         &self,
         rp: &RelyingParty,
         account: &Id<Human>,
-        policy: Passkeys,
+        policy: Methods,
         proposal: &mut Proposal,
         plan: &mut Plan,
         driver: &mut Driver,
@@ -200,8 +214,8 @@ impl Epoch {
             number: revision.number,
             version: Some(version.clone()),
             methods: match policy {
-                Passkeys::Keep => self.methods,
-                Passkeys::End => serial,
+                Methods::Keep => self.methods,
+                Methods::End => serial,
             },
         };
         revision.write(account, version, next.methods.to_be_bytes().into(), proposal, plan)?;
@@ -215,7 +229,11 @@ impl RelyingParty {
     }
 
     pub(crate) async fn epoch<S: Store>(&self, store: &mut S, handle: &UserHandle) -> Result<Epoch, Failure<S::Error>> {
-        let scope = self.scope(handle);
+        self.epoch_of(store, self.scope(handle)).await
+    }
+
+    /// The current revision of the account with the scope `scope`.
+    pub(crate) async fn epoch_of<S: Store>(&self, store: &mut S, scope: [u8; 32]) -> Result<Epoch, Failure<S::Error>> {
         let Some((key, record)) = latest(store, &scope).await.map_err(Failure::Store)? else {
             return Ok(Epoch {
                 scope,

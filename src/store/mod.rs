@@ -101,7 +101,10 @@ const AUDIT_FORM: &str = "rsauthnz.store.audit.3";
 pub enum Kind {
     /// A credential: a passkey, a CLI credential, or the credential of a workload or an agent.
     Credential = 1,
-    /// The link of an account to the subject of an external identity provider.
+    /// The record of an issuer-subject pair of an external identity provider: the account that links it, and its user
+    /// handle ([`crate::account::Link`]). Its key holds a digest of the relying party, the issuer, and the subject, so
+    /// one pair names one account. The pair is the owner of its turn, so two accounts never link one pair at one time,
+    /// and a pair can name another account after an unlink.
     ProviderLink = 2,
     /// A pending passkey registration ceremony. Its consumption pays for an anchor.
     Registration = 3,
@@ -204,6 +207,10 @@ pub enum Kind {
     /// window, and it is not an anchor, so a restore can give a lower sum: the replay floor then refuses each window
     /// that started before it.
     Budget = 38,
+    /// A provider link in the sign-in methods of an account ([`crate::account::Link`]): the issuer and the subject. Its
+    /// key starts with the prefix of the method generation of the account, as a passkey does, so a full recovery ends
+    /// it. It is an anchor of the account, and it has no end.
+    AccountLink = 39,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -218,7 +225,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -257,6 +264,7 @@ impl Kind {
         Self::BridgeRefresh,
         Self::BridgeToken,
         Self::Budget,
+        Self::AccountLink,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -298,7 +306,8 @@ impl Kind {
             | Self::Site
             | Self::Retired
             | Self::BridgeToken
-            | Self::Budget => None,
+            | Self::Budget
+            | Self::AccountLink => None,
         }
     }
 
@@ -320,6 +329,7 @@ impl Kind {
                 self,
                 Self::Credential
                     | Self::ProviderLink
+                    | Self::AccountLink
                     | Self::Recovery
                     | Self::Administrator
                     | Self::AccountState
@@ -334,6 +344,7 @@ impl Kind {
         !matches!(
             self,
             Self::ProviderLink
+                | Self::AccountLink
                 | Self::Agent
                 | Self::ReplayFloor
                 | Self::Intent
@@ -357,8 +368,9 @@ impl Kind {
     /// a binding that keeps the records of each prefix of this length together, such as in one partition, serves each
     /// range from one place:
     ///
-    /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the revisions of an account
-    ///   ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
+    /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the provider links of an
+    ///   account ([`Kind::AccountLink`]), the revisions of an account ([`Kind::AccountState`]), and the administrator
+    ///   bindings of an authority ([`Kind::Administrator`]).
     /// - 17 bytes: the agents and the grants of an owner ([`Kind::Grant`]) and the sessions of an account
     ///   ([`Kind::Session`]).
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
@@ -371,7 +383,7 @@ impl Kind {
     #[must_use]
     pub const fn prefix_bytes(&self) -> Option<usize> {
         match self {
-            Self::Credential | Self::AccountState | Self::Administrator => Some(33),
+            Self::Credential | Self::AccountLink | Self::AccountState | Self::Administrator => Some(33),
             Self::Grant | Self::Session => Some(17),
             Self::Intent | Self::Turn | Self::Issuer | Self::Workload => Some(1),
             Self::ProviderLink

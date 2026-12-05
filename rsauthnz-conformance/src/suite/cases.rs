@@ -607,6 +607,43 @@ pub(super) async fn concurrent_consumption<S: Subject>(mut binding: S) -> Checke
     ensure(!holds(&mut binding, &value).await?, "a consumed value is still valid")
 }
 
+pub(super) async fn provider_link<S: Subject>(mut binding: S) -> Checked {
+    let instance = start(&mut binding).await?;
+    let pair = key(Kind::ProviderLink, "pair-1");
+    let logins = [key(Kind::Login, "login-1"), key(Kind::Login, "login-2")];
+    let seed = Build::new("l-0").writes(&logins[0], 1).writes(&logins[1], 1).done();
+    ensure(
+        committed(&mut binding, &seed, instance).await? == Commit::Accepted,
+        "a commit whose dependencies hold refused",
+    )?;
+    // Each link consumes its own transaction, and reads the absence of the pair and of its own account link.
+    let links = [key(Kind::AccountLink, "link-1"), key(Kind::AccountLink, "link-2")];
+    let proposals = [0, 1].map(|at| {
+        Build::new(&format!("l-{}", at + 1))
+            .ends(&logins[at], 1)
+            .writes(&pair, 1)
+            .writes(&links[at], 1)
+            .done()
+    });
+    let mut other = binding.clone();
+    let (first, second) = both(
+        binding.commit(&proposals[0], instance),
+        other.commit(&proposals[1], instance),
+    )
+    .await;
+    let commits = [first.map_err(failed("commit"))?, second.map_err(failed("commit"))?];
+    let accepted = commits.iter().filter(|commit| **commit == Commit::Accepted).count();
+    ensure(
+        accepted == 1 && commits.contains(&Commit::Conflict),
+        "two links of one provider identity did not give one commit and one conflict",
+    )?;
+    let mut linked = 0;
+    for link in &links {
+        linked += usize::from(holds(&mut binding, link).await?);
+    }
+    ensure(linked == 1, "two accounts link one provider identity")
+}
+
 pub(super) async fn budget_charge<S: Subject>(mut binding: S) -> Checked {
     let instance = start(&mut binding).await?;
     // The clock of the case reads 1,000 seconds with a bound of one second, so a window that ends at 1,060 is open.

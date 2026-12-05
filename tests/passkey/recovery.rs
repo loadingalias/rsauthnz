@@ -11,7 +11,7 @@ use rsauthnz::evidence::Method;
 use rsauthnz::id::{AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{Error, Response, User, UserHandle};
-use rsauthnz::recovery::{Attempt, CODE_CHARS, Code, Passkeys};
+use rsauthnz::recovery::{Attempt, CODE_CHARS, Code, Methods};
 use rsauthnz::session::{self, Check, Identifier, Opened};
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::store::journal::Role;
@@ -42,7 +42,7 @@ impl Site {
     }
 
     /// The fresh user verification of the session `opened` at `seconds`.
-    fn fresh_of(&mut self, opened: &Opened, seconds: u64) -> Fresh {
+    pub(super) fn fresh_of(&mut self, opened: &Opened, seconds: u64) -> Fresh {
         let Ok(Check::Active(access)) = self.session(opened.session.identifier(), seconds) else {
             panic!("the session does not serve");
         };
@@ -100,7 +100,7 @@ impl Site {
         passkey: &Passkey,
         challenge: Vec<u8>,
         seconds: u64,
-        policy: Passkeys,
+        policy: Methods,
     ) -> Result<Attempt, Error> {
         let response = Response::parse(&Registration::new(passkey, RP_ID, ORIGIN, challenge).json())?;
         let recover = self.rp.recover(
@@ -176,7 +176,7 @@ impl Lost {
 
     /// The proposal of the recovery of alice with her code and the new passkey `passkey`, with `passkeys`: the check of
     /// the code at 20 and the recovery at 21.
-    fn propose(&mut self, passkey: &Passkey, passkeys: Passkeys) -> (Proposal, Plan, session::Opening) {
+    fn propose(&mut self, passkey: &Passkey, passkeys: Methods) -> (Proposal, Plan, session::Opening) {
         let challenge = self
             .site
             .recovery_challenge(&alice(), &self.text, 20)
@@ -335,7 +335,7 @@ fn upgrade_accepts_the_previous_passkey_and_recovery_code_at_their_original_keys
     let new = Passkey::new(Algorithm::Ed25519, -8, 2);
     let challenge = site.recovery_challenge(&alice(), code.as_bytes(), 23).unwrap();
     let (proposal, plan, opening) = site
-        .attempt(&new, challenge, 24, Passkeys::End)
+        .attempt(&new, challenge, 24, Methods::End)
         .unwrap()
         .propose(&[])
         .unwrap();
@@ -357,7 +357,7 @@ fn a_passkey_registration_overlapping_full_recovery_cannot_leave_an_old_method()
             .unwrap()
             .propose(rsauthnz::passkey::Decision::Add(&fresh, &[]))
             .unwrap();
-        let (recovery, plan, _) = lost.propose(&Passkey::new(Algorithm::Ed25519, -8, 9), Passkeys::End);
+        let (recovery, plan, _) = lost.propose(&Passkey::new(Algorithm::Ed25519, -8, 9), Methods::End);
         let site = &mut lost.site;
         if register_first {
             assert!(matches!(
@@ -394,18 +394,18 @@ fn a_registration_and_keep_recovery_cannot_fill_the_same_passkey_place() {
         .propose(rsauthnz::passkey::Decision::Add(&fresh, &[]))
         .unwrap();
     let new = Passkey::new(Algorithm::Ed25519, -8, 33);
-    let (recovery, recovery_plan, _) = lost.propose(&new, Passkeys::Keep);
+    let (recovery, recovery_plan, _) = lost.propose(&new, Methods::Keep);
     let site = &mut lost.site;
     assert!(matches!(site.node.commit(registration, plan), Outcome::Accepted(_)));
     assert!(matches!(site.node.commit(recovery, recovery_plan), Outcome::Conflict));
     let challenge = site.recovery_challenge(&alice(), &lost.text, 23).unwrap();
     assert_eq!(
-        site.attempt(&new, challenge, 24, Passkeys::Keep).err(),
+        site.attempt(&new, challenge, 24, Methods::Keep).err(),
         Some(Error::Full)
     );
     let challenge = site.recovery_challenge(&alice(), &lost.text, 25).unwrap();
     let (proposal, plan, opening) = site
-        .attempt(&new, challenge, 26, Passkeys::End)
+        .attempt(&new, challenge, 26, Methods::End)
         .unwrap()
         .propose(&[])
         .unwrap();
@@ -420,10 +420,10 @@ fn a_code_serves_one_recovery_and_each_other_use_refuses() {
     let first = site.recovery_challenge(&alice(), &text, 20).expect("the options");
     let second = site.recovery_challenge(&alice(), &text, 20).expect("the options");
     let one = site
-        .attempt(&Passkey::new(Algorithm::Ed25519, -8, 2), first, 21, Passkeys::Keep)
+        .attempt(&Passkey::new(Algorithm::Ed25519, -8, 2), first, 21, Methods::Keep)
         .expect("a recovery");
     let two = site
-        .attempt(&Passkey::new(Algorithm::Ed25519, -8, 3), second, 21, Passkeys::Keep)
+        .attempt(&Passkey::new(Algorithm::Ed25519, -8, 3), second, 21, Methods::Keep)
         .expect("a recovery");
     let (proposal, plan, opening) = one.propose(&[]).expect("a proposal");
     let won = site.node.commit(proposal, plan);
@@ -438,7 +438,7 @@ fn a_code_serves_one_recovery_and_each_other_use_refuses() {
 
 #[test]
 fn a_recovery_ends_the_sessions_and_the_named_passkeys_and_its_evidence_is_a_recovery() {
-    for passkeys in [Passkeys::End, Passkeys::Keep] {
+    for passkeys in [Methods::End, Methods::Keep] {
         let mut lost = Lost::new();
         let new = Passkey::new(Algorithm::MlDsa65, -49, 2);
         let (proposal, plan, opening) = lost.propose(&new, passkeys);
@@ -467,7 +467,7 @@ fn a_recovery_ends_the_sessions_and_the_named_passkeys_and_its_evidence_is_a_rec
             site.session(lost.opened.session.identifier(), 22).err(),
             Some(session::Error::Ended)
         );
-        assert_eq!(site.credential(&lost.lost).is_some(), passkeys == Passkeys::Keep);
+        assert_eq!(site.credential(&lost.lost).is_some(), passkeys == Methods::Keep);
         // The new passkey signs in.
         assert_eq!(site.signed_in_with(&new, 31).evidence.method(), Method::Passkey);
     }
@@ -479,7 +479,7 @@ fn a_second_recovery_in_doubt_survives_both_earlier_snapshots() {
         let mut lost = Lost::new();
         let initial = lost.site.node.memory.snapshot();
         let first = Passkey::new(Algorithm::Ed25519, -8, 2);
-        let (proposal, plan, opening) = lost.propose(&first, Passkeys::End);
+        let (proposal, plan, opening) = lost.propose(&first, Methods::End);
         let site = &mut lost.site;
         let opened = opening.release(&site.node.commit(proposal, plan)).unwrap();
         let fresh = site.fresh_of(&opened, 22);
@@ -488,7 +488,7 @@ fn a_second_recovery_in_doubt_survives_both_earlier_snapshots() {
         let new = Passkey::new(Algorithm::Ed25519, -8, 3);
         let challenge = site.recovery_challenge(&alice(), &code, 24).unwrap();
         let (proposal, plan, _) = site
-            .attempt(&new, challenge, 25, Passkeys::End)
+            .attempt(&new, challenge, 25, Methods::End)
             .unwrap()
             .propose(&[])
             .unwrap();
@@ -526,7 +526,7 @@ fn a_second_recovery_in_doubt_survives_both_earlier_snapshots() {
 fn a_lost_recovery_response_releases_the_session_only_from_the_commit_that_consumed_the_code() {
     let mut lost = Lost::new();
     // With `Keep`, the commit ends no sign-in method, so only the consumption of the code stops a second use.
-    let (proposal, plan, opening) = lost.propose(&Passkey::new(Algorithm::Ed25519, -8, 2), Passkeys::Keep);
+    let (proposal, plan, opening) = lost.propose(&Passkey::new(Algorithm::Ed25519, -8, 2), Methods::Keep);
     let operation = proposal.operation().clone();
     let site = &mut lost.site;
     site.node.memory.inject_application(Fault::LostResponse);
@@ -571,7 +571,7 @@ fn a_new_code_ends_the_earlier_code_and_its_challenges_also_after_a_restore() {
     // The earlier code and a challenge that it gave before the new code refuse.
     assert_eq!(site.recovery_challenge(&alice(), &earlier, 34).err(), Some(Error::Code));
     assert_eq!(
-        site.attempt(&Passkey::new(Algorithm::Ed25519, -8, 2), challenge, 34, Passkeys::Keep)
+        site.attempt(&Passkey::new(Algorithm::Ed25519, -8, 2), challenge, 34, Methods::Keep)
             .err(),
         Some(Error::Code)
     );
@@ -691,7 +691,7 @@ fn a_valid_session_uses_one_store_call_and_zero_writes_before_and_after_recovery
     };
     let mut lost = Lost::new();
     check(&mut lost.site, &lost.opened, 18);
-    let (proposal, plan, opening) = lost.propose(&Passkey::new(Algorithm::Ed25519, -8, 2), Passkeys::End);
+    let (proposal, plan, opening) = lost.propose(&Passkey::new(Algorithm::Ed25519, -8, 2), Methods::End);
     let opened = opening.release(&lost.site.node.commit(proposal, plan)).unwrap();
     check(&mut lost.site, &opened, 22);
 }
@@ -719,7 +719,7 @@ fn recovery_ends_every_session_with_one_commit_of_fixed_size() {
             .recovery_challenge(&alice(), &lost.text, 20)
             .expect("a recovery code");
         let attempt = site
-            .attempt(&Passkey::new(Algorithm::Ed25519, -8, 2), challenge, 21, Passkeys::Keep)
+            .attempt(&Passkey::new(Algorithm::Ed25519, -8, 2), challenge, 21, Methods::Keep)
             .expect("a recovery");
         let (proposal, plan, opening) = attempt.propose(&[]).expect("a proposal");
         let size = (proposal.dependencies().len(), proposal.changes().len());

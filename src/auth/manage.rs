@@ -12,7 +12,7 @@ use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, 
 use crate::authz;
 use crate::id::{Action, Human, Id, Resource};
 use crate::passkey::{self, Decision, Response, UserHandle};
-use crate::recovery::{Code, Passkeys};
+use crate::recovery::{Code, Methods};
 use crate::retire::{self, Retired, Retirement, Retirements};
 use crate::session::{Access, Opened};
 use crate::store::driver::Plan;
@@ -389,15 +389,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let attempt = self
             .inner
             .rp
-            .recover(
-                store,
-                response,
-                &self.inner.sessions,
-                Passkeys::End,
-                now,
-                random,
-                driver,
-            )
+            .recover(store, response, &self.inner.sessions, Methods::End, now, random, driver)
             .await?;
         let (proposal, plan, opening) = attempt.propose(&[])?;
         let receipt = slot.commit(proposal, plan, now).await?;

@@ -38,10 +38,13 @@ journey below and its commit. This page gives the explicit path, on the same mec
   challenge is 104 bytes: 32 random bytes, the time of its creation, the digest in the invitation key, and an
   HMAC-SHA256 tag of the three under the key of the relying party. It serves for `REGISTRATION_LIFETIME` (300
   seconds).
+- A **sign-in method** of an account is a passkey or a provider link ([Link provider identities to
+  accounts](account-linking.md)). A recovery code is no sign-in method.
 - A **fresh user verification** (`Fresh`) is a session whose evidence has user verification and is at most
   `FRESH_MAX` (300 seconds) old. A **sensitive change** needs one: an additional passkey, the removal of a passkey,
   a new recovery code ([Recover an account](recovery.md#make-a-recovery-code)), the approval of a CLI ([Enroll the CLI
-  from a browser](cli.md#enroll-the-cli-from-a-browser)), and the end of another session of the account. A new account
+  from a browser](cli.md#enroll-the-cli-from-a-browser)), the link and the unlink of a provider identity, and the end
+  of another session of the account. A new account
   name that finds the account also needs one ([Rename an account](#rename-an-account)). The rename of a passkey, a new
   display name, and a sign-out need none.
 
@@ -104,9 +107,15 @@ in](passkeys.md#sign-in)).
 
 ## Fresh user verification
 
-1. The account signs in with a passkey that replaces the current session of the browser:
-   `sign_in.open(&sessions, Some(&access), &mut random, &mut driver)` ([Sign in](passkeys.md#sign-in)). The new
-   session holds the evidence of the assertion, with its time and its user verification.
+1. The account signs in again, and the new session replaces the current session of the browser:
+   - with a passkey: `sign_in.open(&sessions, Some(&access), &mut random, &mut driver)` ([Sign
+     in](passkeys.md#sign-in)). The new session holds the evidence of the assertion, with its time and its user
+     verification.
+   - with a provider, for an account that has a provider link: a sign-in whose start asked for a `max_age` of at most
+     `FRESH_MAX`, such as `Some(Duration::ZERO)`, with `Some(&access)` as `replaces` ([Sign in or sign
+     up](account-linking.md#sign-in-or-sign-up)). The provider authenticated the person within `max_age`, plus
+     `CLOCK_SKEW_MAX` (60 seconds), before the callback. A provider sign-in with no `max_age`, or a longer one, has no
+     user verification.
 2. On the request of the change, check the session (`sessions.check`), and call
    `Fresh::check(&access, max_age, now)`. `max_age` is at most `FRESH_MAX`: an application can make the window
    shorter, never longer. The check refuses with `account::Error::Stale` when the evidence has no user verification,
@@ -142,10 +151,10 @@ expired commit, verify the user again and finish again. The pending registration
 ## Remove a passkey
 
 Call `rp.remove(&mut store, &fresh, &passkey, now, &mut random, &mut driver)` with a listed `passkey`, and submit
-the proposal with its plan. The commit ends the credential record of the passkey. It reads another passkey of the
-account at its version, so two removals of the last two passkeys cannot both commit. The plan holds each passkey of
-the account, and the commit driver refuses the removal of the last sign-in method that the restore journal records as
-live.
+the proposal with its plan. The commit ends the credential record of the passkey. It reads another sign-in method of
+the account at its version, a passkey or a provider link, so two removals of the last two sign-in methods cannot both
+commit. The plan holds each sign-in method of the account, and the commit driver refuses the removal of the last one
+that the restore journal records as live.
 
 The commit also writes the **removal mark** of the passkey (`Kind::Removal`), which ends after
 `REMOVAL_MARK_LIFETIME` (400 days). A provider that no Signals call reached still offers the passkey. Until the mark
@@ -154,8 +163,9 @@ passkey that the store never held refuses with `Error::Credential`: its registra
 provider keeps it. Each commit that writes a passkey reads its removal mark as absent, so a removed passkey never
 registers again. A recovery ends passkeys with no mark ([Recover](recovery.md#recover)).
 
-The removal of the last passkey refuses with `Error::Transition(transition::Error::LastAnchor)`, also when the
-account has a [recovery code](recovery.md): a recovery code is no sign-in method. A removal ends no session. To end the sessions of
+The removal of the last sign-in method refuses with `Error::Transition(transition::Error::LastAnchor)`, also when the
+account has a [recovery code](recovery.md): a recovery code is no sign-in method. An account whose provider link stays
+can remove its last passkey. A removal ends no session. To end the sessions of
 a lost device, list them and end each one with `Revoker::Fresh` ([Sign out, list, and
 revoke](sessions.md#sign-out-list-and-revoke)).
 

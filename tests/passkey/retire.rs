@@ -9,7 +9,7 @@ use rsauthnz::crypto::{Algorithm, Authentication, Primitive};
 use rsauthnz::id::{Authority, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{self, User, UserHandle};
-use rsauthnz::recovery::{Code, Passkeys};
+use rsauthnz::recovery::{Code, Methods};
 use rsauthnz::retire::{self, Retirement, Retirements};
 use rsauthnz::session::{self, Access};
 use rsauthnz::transition::Outcome;
@@ -227,12 +227,12 @@ fn a_recovery_code_installs_a_passkey_of_an_accepted_algorithm() {
         .expect("a recovery challenge");
     let retired = Passkey::new(Algorithm::Ed25519, -8, 7);
     assert_eq!(
-        site_of.attempt(&retired, challenge.clone(), 23, Passkeys::Keep).err(),
+        site_of.attempt(&retired, challenge.clone(), 23, Methods::Keep).err(),
         Some(passkey::Error::Retired(Primitive::Ed25519))
     );
     let accepted = Passkey::new(Algorithm::Es256, -7, 8);
     let attempt = site_of
-        .attempt(&accepted, challenge, 23, Passkeys::Keep)
+        .attempt(&accepted, challenge, 23, Methods::Keep)
         .expect("a recovery");
     let (proposal, plan, opening) = attempt.propose(&[]).expect("a recovery proposal");
     let opened = opening

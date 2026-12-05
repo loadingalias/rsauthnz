@@ -92,7 +92,7 @@ let version = AuthorityVersion::new(owner, &7_u64.to_be_bytes())?;
 | The principal | `subject()` |
 | The method: a passkey, a provider sign-in, a recovery value, a bootstrap value, the possession of an enrolled key, or a bearer token of the bearer bridge, which proves no key | `method()` |
 | The physical time | `time()` |
-| User verification | `user_verified()` |
+| User verification. A provider sign-in has it only when its start asked for a `max_age` of at most `FRESH_MAX`: a fresh authentication at the provider ([Link provider identities to accounts](account-linking.md#link-an-identity-to-a-signed-in-account)) | `user_verified()` |
 | Phishing resistance: the proof binds the origin | `phishing_resistant()` |
 | Recovery | `recovery()` |
 | A device or hardware binding of the key, which an attestation or a custody check proved. A passkey has none | `binding()` |

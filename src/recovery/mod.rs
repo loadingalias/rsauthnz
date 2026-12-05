@@ -22,7 +22,8 @@
 //!    HMAC-SHA256 tag of the key of the relying party.
 //! 3. [`RelyingParty::recover`] checks the registration response and gives an [`Attempt`]. [`Attempt::propose`] gives
 //!    one commit with the decision of the application. The commit consumes the code, writes the new passkey, ends the
-//!    earlier sessions, CLI bindings, and CLI approvals at this site. [`Passkeys::End`] also ends all earlier passkeys. It opens a new
+//!    earlier sessions, CLI bindings, and CLI approvals at this site. [`Methods::End`] also ends all earlier sign-in
+//!    methods: the passkeys and the provider links. It opens a new
 //!    session, which only the accepted commit releases. The plan names the new passkey as a sign-in method, so a
 //!    restore completes a recovery that a crash left in doubt.
 //!
@@ -87,7 +88,7 @@ use core::fmt;
 use rscodec::hex;
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use crate::account::{Fresh, Stored};
+use crate::account::Fresh;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
@@ -163,13 +164,14 @@ impl fmt::Debug for Code {
     }
 }
 
-/// What a recovery does with the other passkeys of the account: the policy of the application.
+/// What a recovery does with the other sign-in methods of the account, its passkeys and its provider links
+/// ([`crate::account::Link`]): the policy of the application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Passkeys {
-    /// The other passkeys stay, so a user who still holds one keeps it. A thief of the code cannot remove them.
+pub enum Methods {
+    /// The other sign-in methods stay, so a user who still holds one keeps it. A thief of the code cannot remove them.
     Keep,
-    /// The commit ends each other passkey of the account, such as the passkey of a lost device, or of a thief who signed
-    /// in with it.
+    /// The commit ends each other sign-in method of the account, such as the passkey of a lost device, or a passkey or a
+    /// provider link that a thief added.
     End,
 }
 
@@ -236,19 +238,20 @@ impl RelyingParty {
     /// is a sensitive change, so it needs a fresh user verification: the commit reads its session at its version, and
     /// its deadline is the end of the verification. The code has [`CODE_BYTES`] bytes from `random`, and the commit
     /// writes only its keyed digest. When the account has a code, the commit ends it in the same step, and it reads a
-    /// passkey of the account at its version, so the account keeps a sign-in method.
+    /// sign-in method of the account at its version, a passkey or a provider link, so the account keeps one.
     ///
     /// Only the accepted commit releases the text of the code, [`CODE_CHARS`] ASCII bytes, as the artifact of the
     /// receipt. Show it to the user once. The operation identity is new: after a lost response, propose again, because
     /// the receipt of a lookup has no artifact, and the new code ends the code of the lost response.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One range read of at most
-    /// [`CREDENTIALS_MAX`] credential records, one keyed read, and one keyed hash.
+    /// [`CREDENTIALS_MAX`] credential records, one of at most [`LINKS_MAX`](crate::account::LINKS_MAX) provider links,
+    /// one keyed read, and one keyed hash.
     ///
     /// # Errors
     ///
     /// [`Error::RecoveryKey`] if the relying party has no recovery key, and [`Error::Credential`] if the account of
-    /// `fresh` has no passkey under `handle`. [`Error::Record`] if a record has no valid form, [`Error::Dit`] if this
+    /// `fresh` has no sign-in method under `handle`. [`Error::Record`] if a record has no valid form, [`Error::Dit`] if this
     /// CPU cannot encode the code with data-independent timing, [`Error::Driver`] if the driver does not serve, and
     /// [`Error::Transition`] for the proposal. [`Failure::Store`] if a read fails.
     pub async fn recovery_code<S: Store>(
@@ -263,33 +266,16 @@ impl RelyingParty {
         let secret = self.recovery.as_ref().ok_or(Error::RecoveryKey)?;
         let account = fresh.account();
         (fresh.epoch.scope == self.scope(handle)).ok_or(Error::Credential)?;
-        let stored = self.stored(store, &fresh.epoch).await?;
-        let owned: Vec<&Stored> = stored
-            .iter()
-            .filter(|stored| stored.passkey.account() == account)
-            .collect();
-        let survivor = owned.first().ok_or(Error::Credential)?;
+        let mut held = self.methods(store, &fresh.epoch, account).await?;
+        let survivor = held.first().ok_or(Error::Credential)?;
         let key = self.recovery_key(handle);
         let earlier = passkey::read(store, &key).await?;
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), account, ISSUE, &request, now)?;
         fresh.gate(&mut proposal).map_err(Error::from)?;
         proposal
-            .read(Dependency::Version(
-                survivor.passkey.key().clone(),
-                survivor.record.version.clone(),
-            ))
+            .read(Dependency::Version(survivor.key.clone(), survivor.version.clone()))
             .map_err(Error::from)?;
-        let mut held: Vec<Anchor> = owned
-            .iter()
-            .map(|stored| Anchor {
-                key: stored.passkey.key().clone(),
-                role: Role::SignIn(account.clone()),
-                version: stored.record.version.clone(),
-                end: stored.record.end,
-                data: stored.record.data.clone(),
-            })
-            .collect();
         let previous = earlier.as_ref().map(|record| record.version.clone());
         let replaced = match earlier {
             Some(record) => {
@@ -399,7 +385,7 @@ impl RelyingParty {
     /// the key of the relying party did not make, or that is older than
     /// [`REGISTRATION_LIFETIME`](crate::passkey::REGISTRATION_LIFETIME), before any read. Then it reads the record of the
     /// code of the challenge, checks that it is at the version of the challenge, and checks the response as
-    /// [`Self::verify`] does. Both policies advance the account recovery number. Only [`Passkeys::Keep`] reads the current passkeys.
+    /// [`Self::verify`] does. Both policies advance the account recovery number. Only [`Methods::Keep`] reads the current passkeys.
     ///
     /// The commit consumes the code, writes the credential record of the new passkey, and opens a new session of
     /// `sessions` whose evidence is a recovery. Its plan names the passkey as a sign-in method, so a restore completes a
@@ -407,7 +393,7 @@ impl RelyingParty {
     /// recoveries with one code: one commits, and the other conflicts. The deadline is the end of the challenge.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One code read and one range lookup for the newest account revision.
-    /// [`Passkeys::Keep`] also reads the enrollment revision and up to [`CREDENTIALS_MAX`] passkeys. It returns [`Error::Full`] at the limit.
+    /// [`Methods::Keep`] also reads the enrollment revision and up to [`CREDENTIALS_MAX`] passkeys. It returns [`Error::Full`] at the limit.
     ///
     /// # Errors
     ///
@@ -425,7 +411,7 @@ impl RelyingParty {
         store: &mut S,
         response: &Response,
         sessions: &Sessions,
-        passkeys: Passkeys,
+        methods: Methods,
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
@@ -442,7 +428,7 @@ impl RelyingParty {
         let (account, handle, _) = self.code_form(&record.data)?;
         let credential = self.verify(response, challenge)?;
         let epoch = self.epoch(store, &handle).await?;
-        let enrollment_guard = if passkeys == Passkeys::Keep {
+        let enrollment_guard = if methods == Methods::Keep {
             let enrollments = epoch.enrollments(store).await?;
             let stored = self.stored(store, &epoch).await?;
             (stored.len() < CREDENTIALS_MAX).ok_or(Error::Full)?;
@@ -457,7 +443,7 @@ impl RelyingParty {
         if let Some(guard) = enrollment_guard {
             proposal.read(guard).map_err(Error::from)?;
         }
-        let next = epoch.advance(self, &account, passkeys, &mut proposal, &mut plan, driver)?;
+        let next = epoch.advance(self, &account, methods, &mut proposal, &mut plan, driver)?;
         let credential_key = next.credential(credential.id());
         proposal
             .read(Dependency::Version(key.clone(), record.version))

@@ -530,6 +530,7 @@ step. This table gives the step that each case checks first:
 | `ReplayInsert` | [4](#the-replay-insert), [6](#6-expire-ended-records), [11](#11-implement-the-test-controls) |
 | `ReplayCapacity` | [4](#the-replay-insert), [1](#1-declare-the-guarantees) |
 | `ConcurrentConsumption` | [4](#4-commit-a-proposal), [1](#1-declare-the-guarantees), [11](#11-implement-the-test-controls) |
+| `ProviderLink` | [4](#4-commit-a-proposal), [1](#1-declare-the-guarantees), [11](#11-implement-the-test-controls) |
 | `AbsenceRace` | [4](#4-commit-a-proposal), [1](#1-declare-the-guarantees), [11](#11-implement-the-test-controls) |
 | `Expiry` | [6](#6-expire-ended-records) |
 | `Range` | [7](#7-read-one-key-prefix) |

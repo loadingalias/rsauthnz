@@ -5,7 +5,8 @@ the answer of the provider and gives federated evidence: the issuer, the subject
 about the authentication. The engine does no I/O: your host sends each request, with its own deadline, and gives back
 the complete result or a typed failure.
 
-The engine verifies the provider. The commit that opens a session or links an account takes the evidence.
+The engine verifies the provider. The site commits the sign-in, the sign-up, or the link, which consumes the
+transaction ([Link provider identities to accounts](account-linking.md)).
 
 ## The flow
 
@@ -19,7 +20,8 @@ hybrid flows have no API.
    against the transaction of the cookie, and gives the token request.
 3. **Token request.** Your host sends the token request to the token endpoint, and gives the response to the engine.
 4. **Finish.** The engine verifies the ID token with the keys and the algorithm list of the issuer, and gives the
-   evidence. The commit of the sign-in consumes the transaction.
+   evidence.
+5. **Commit.** The site commits the transition of the intent of the start, which consumes the transaction.
 
 The issuer of a callback comes only from its transaction, never from the response or the ID token. Each issuer has its
 own redirect URI, and the `iss` response parameter ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)) must name the
@@ -87,9 +89,19 @@ assert!(matches!(Issuer::new(&es256, Limits::default()), Err(Error::Keys(_))));
 
 ## Start a sign-in
 
-1. Call `rp.start(issuer, actor, max_age, now, random)`. `actor` is the principal that the audit of the start names:
-   the signed-in human of a link, or the workload of your site for a sign-in with no session. `max_age` asks for an
-   authentication no older than it, or `None`.
+1. Call `rp.start(issuer, intent, max_age, now, random)`. The transaction holds the `Intent`, so its callback serves
+   only that intent:
+   - `Intent::SignIn(site)`: a sign-in to the account that links the provider identity.
+   - `Intent::SignUp(site, user)`: a sign-in that makes the account of `user` when no account links the identity. The
+     display name of `user` passes the [text check](parser-limits.md#text-shown-to-a-person), else the start refuses
+     with `Error::Name`. Check its name with `site_rp.find` first: the callback commit claims it, and a name that
+     another account holds refuses there.
+   - `Intent::Link(&access)`: a link of the identity to the signed-in account of the session `access`.
+
+   `site` is the workload principal of your site, which the audit of a sign-in or a sign-up start names. The audit of a
+   link start names the account. `max_age` asks for an authentication no older than it, or `None`. A `max_age` of at
+   most `FRESH_MAX` (300 seconds) makes the sign-in a fresh user verification of its account ([Fresh user
+   verification](accounts.md#fresh-user-verification)).
 2. Commit the proposal with its plan. Call `login.release(&outcome)`. For the accepted commit it gives the `Binding` and
    the address of the authorization request. Another outcome releases nothing: start again.
 3. Set the 32 bytes of `binding.as_bytes()` in a `__Host-` cookie of the browser, for example in base64url with
@@ -143,9 +155,10 @@ reading of the verification. A provider identity is the pair of the issuer and t
 statements of the provider: the evidence derives no strength and no phishing resistance from them. No other claim, such
 as an email address, enters the evidence.
 
-The commit of the sign-in adds `sign_in.consume(&mut proposal)`: the read of the transaction at the version of the
-callback, its end, and the end of the transaction as a deadline. After the commit, the same callback refuses with
-`Error::Transaction`. The engine keeps no provider token.
+Give the `SignIn` to the site: `site_rp.provider_sign_in` for a sign-in or a sign-up, and `site_rp.link` for a link
+([Link provider identities to accounts](account-linking.md)). Each commit reads the transaction at the version of the
+callback, ends it, and takes the end of the transaction as its deadline. After the commit, the same callback refuses
+with `Error::Transaction`. The engine keeps no provider token.
 
 ## Outcomes
 
@@ -157,6 +170,7 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 | `Error::Config` | A value of the configuration is not of its form, or two issuers share an identifier or a redirect URI |
 | `Error::Keys` | The key set refuses, or gives no key for an algorithm of the list |
 | `Error::Issuer` | The relying party has no such issuer |
+| `Error::Name` | The display name of a sign-up is empty, longer than `NAME_BYTES_MAX` (256 bytes), or fails the text check |
 | `Error::Malformed` | The parameters of the callback are not form encoding within `CALLBACK_BYTES_MAX` (4,096 bytes), repeat a parameter, or have no code |
 | `Error::State` | The `state` is missing, or is not the state of the binding: the response is for another browser |
 | `Error::Transaction` | No open transaction has the state: it is unknown, or a sign-in consumed it |
@@ -193,5 +207,7 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 The engine runs in the tests on this Mac (macOS aarch64), on the memory binding, against two in-test providers with
 Ed25519 keys: one that answers in the query and advertises `iss`, and one that answers with form_post and does not. They
 cover the authorization request and PKCE S256, `client_secret_basic` and `client_secret_post`, the evidence of a valid
-ID token, the consumption, a mix-up, each refused claim, an algorithm outside the list, an expired transaction, a failed
-fetch, another browser and response mode, and the `Debug` output. No real provider has run it yet.
+ID token, a mix-up, each refused claim, an algorithm outside the list, an expired transaction, a failed
+fetch, another browser and response mode, and the `Debug` output. The commits of the site, with the consumption of the
+transaction, have their own tests ([Link provider identities to accounts](account-linking.md#support)). No real
+provider has run it yet.

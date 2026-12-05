@@ -159,7 +159,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Kind` | Record | `consumption()` |
 | --- | --- | --- |
 | `Credential` | A passkey, or the issuance record of a credential or a receipt of the format: the record of its serial ([Issue a credential](credential-format.md#issue-a-credential)) | `None` |
-| `ProviderLink` | The link of an account to the subject of an external identity provider | `None` |
+| `ProviderLink` | The pair record of a provider identity: the account that links it, and the scope of its user handle. Its key holds a digest of the relying party, the issuer, and the subject, so one identity names one account. It has no end ([Link provider identities to accounts](account-linking.md#the-model)) | `None` |
 | `Registration` | A pending passkey registration ceremony | `Pays::Anchor` |
 | `SignIn` | A pending sign-in challenge, or the challenge of the next call of a [CLI](cli.md) | `Pays::Nothing` |
 | `Login` | A pending login transaction of an external identity provider ([Sign in with an identity provider](provider-sign-in.md)) | `Pays::Anchor` |
@@ -187,7 +187,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `AgentEnrollment` | A pending enrollment request of an agent, which its owner approves in a browser, or a pairing offer of an owner, at the keyed digest of its code ([Enroll an agent](agent-enrollment.md)) | `Pays::Nothing` |
 | `Signature` | The replay record of one accepted HTTP signature of an agent: the share of the agent key in its audience, then the digest of the nonce ([Sign the requests of an agent](http-signatures.md#the-replay-store)) | `None` |
 | `Ended` | The dead version of a key that can name a record again: a grant, an agent identity, an account name, or an anchor. The commit that ends the key writes it, and the commit that creates the key again compares it. Its key is `store::ended_key(&key)`, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
-| `Turn` | The turn of one owner of anchors, an account, an authority, or a name of the directory: the anchor change that holds it, its attempt, and its phase. The driver writes it, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
+| `Turn` | The turn of one owner of anchors, an account, an authority, a name of the directory, or a provider identity: the anchor change that holds it, its attempt, and its phase. The driver writes it, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
 | `BridgeCode` | An authorization code of the bearer bridge, and after its exchange the mark of its use until its end ([Bearer bridge](bearer-bridge.md)) | `Pays::Nothing` |
 | `Name` | The name record of an account name: the account that the name finds. Its key holds a digest of the relying party and the name, so it can name a record again for another account. A rename consumes it ([Manage accounts](accounts.md#the-model)) | `Pays::Anchor` |
 | `Account` | The account record of an account: its user handle, its name, and its display name. It has no end | `None` |
@@ -195,6 +195,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Site` | The check value of the site secret of a relying party: a key that the secret derives. A server whose secret gives another value refuses to start. It has no end | `None` |
 | `BridgeRefresh` | The refresh family of a client agent of the bearer bridge: the generation of its current refresh token. It ends at the grant deadline ([Refresh a token](bearer-bridge.md#refresh-a-token)) | `Pays::Nothing` |
 | `BridgeToken` | A reference access token of the bearer bridge: the claims of the token at the digest of its handle, until its end. A restore keeps it, and introspection reads the current grant ([Introspect a reference token](bearer-bridge.md#introspect-a-reference-token)) | `None` |
+| `AccountLink` | A provider link in the sign-in methods of an account: the issuer and the subject, under the prefix of the method generation of the account, so a full recovery ends it. It has no end ([Link provider identities to accounts](account-linking.md#the-model)) | `None` |
 | `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](grants.md#set-a-budget)) | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
@@ -267,6 +268,7 @@ index serves it without a scan of other records. The core reads these prefixes:
 | The kind byte of `Kind::Administrator` and the SHA-256 digest of a local authority: 33 bytes | The administrator bindings of the authority | The report, the issue, and the unlink of a [local authority](local-authority.md), and its open after a restore lost its record |
 | That prefix and the SHA-256 digest of the authority and an administrator: 65 bytes | The bindings of the administrator | The bootstrap, the challenge, and the recovery of a credential of a [local authority](local-authority.md) |
 | `Kind::Credential` and the current passkey prefix (33 bytes) | Current passkeys of one account and passkey site | [Manage passkeys](accounts.md) |
+| `Kind::AccountLink` and the digest of the current method generation (33 bytes) | Current provider links of one account and passkey site | [Link provider identities to accounts](account-linking.md) |
 | `Kind::Credential` and the device prefix for the issuer, account, and recovery number (33 bytes) | Connected account CLIs | [List and disconnect a CLI](cli.md#list-and-disconnect-a-cli) |
 | `Kind::AccountState` and the 32-byte scope | Newest account recovery revision or newest passkey or CLI enrollment revision | [Recover](recovery.md#recover) and [enroll a CLI](cli.md) |
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
@@ -277,10 +279,11 @@ index serves it without a scan of other records. The core reads these prefixes:
 Recovery keys end with the bitwise complement of the big-endian revision number. A range of one record gives the newest revision.
 The first recovery also writes a permanent marker for revision zero. Each later recovery replaces the previous revision with a new key.
 Restore can therefore complete a second recovery from a snapshot before either one. Old session and CLI records keep their expiry.
-Full recovery selects a new passkey prefix. Stored public keys under an earlier prefix cannot authenticate.
+Full recovery selects a new method generation, so a new passkey prefix and a new provider link prefix. Stored public keys and
+provider links under an earlier prefix cannot sign in.
 
 `kind.prefix_bytes()` gives the bytes of the shortest prefix that the core reads of each kind, or `None` for a kind
-that it reads with no range: 33 for `Credential`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
+that it reads with no range: 33 for `Credential`, `AccountLink`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
 and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, and `Workload`. No range read of the core reads a shorter
 prefix, except an authority export, which reads each kind whole. A store that partitions its keys can use the first
 `prefix_bytes` bytes of each key of a kind as its partition key, and the whole key for a kind with `None`. Then each
@@ -349,7 +352,7 @@ Capture `driver.instance()?` when scheduling cleanup. Pass that instance through
 If a pass returns `ExpiryError::Superseded`, stop the job. Earlier pages can have completed.
 
 One pass of `store::expire(binding, now, limit, instance)` reads the candidates of each kind that can end
-(`kind.ends()`), and removes them in one `Store::remove` call when there are any. No call goes to the provider links, agent identities, the replay floor, the
+(`kind.ends()`), and removes them in one `Store::remove` call when there are any. No call goes to the pair records and the account links of providers, agent identities, the replay floor, the
 intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
 registrations, the account states, the owner turns, the dead-version records, or the name and account records, because their records have no end. Each pass removes
 at most `limit` records of each kind whose end is before the earliest time of `now`, so a record that a check can still

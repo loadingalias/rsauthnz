@@ -10,7 +10,7 @@ use rsauthnz::agent::{
 };
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::recovery::Passkeys;
+use rsauthnz::recovery::Methods;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::store::{Kind, Store as _};
 use rsauthnz::transition::{self, Outcome, Proposal};
@@ -181,7 +181,7 @@ fn a_recovery_of_the_owner_ends_each_earlier_offer() {
     let replacement = Passkey::new(rsauthnz::crypto::Algorithm::Ed25519, -8, 9);
     let attempt = world
         .site
-        .attempt(&replacement, challenge, 26, Passkeys::Keep)
+        .attempt(&replacement, challenge, 26, Methods::Keep)
         .expect("a recovery attempt");
     let (proposal, plan, _) = attempt.propose(&[]).expect("a recovery proposal");
     assert!(matches!(world.site.node.commit(proposal, plan), Outcome::Accepted(_)));

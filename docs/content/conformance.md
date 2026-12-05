@@ -90,6 +90,7 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 | `ReplayReclaim` | When a new replay record does not fit, the insert or the commit first removes the ended record with the earliest end of its share when the share is full, else of its shard (`store::reclaim`). It removes no record of another share for a full share, no live record, and nothing for an insert past its deadline. A share and a shard of live records stay full, and a commit that does not fit writes nothing | — | `Once` of the [store clock model](../../models/store-clock/README.md) |
 | `Deadline` | A commit with a deadline reads the clock of the binding in its atomic step. A deadline after the latest time of the reading commits. A deadline at that latest time, or a reading with no bound, gives `Commit::Expired` and writes nothing. A second submission of a commit that landed gets its outcome record, also after its deadline | — | — |
 | `ConcurrentConsumption` | Two consumptions of one value at the same time give one commit and one conflict | — | `OneUse`, `PendExact` |
+| `ProviderLink` | Two accounts link one provider identity at the same time ([Link provider identities to accounts](account-linking.md)). Each link consumes its own login transaction, reads the absence of the pair record and of its account link, and writes both. One commits and the other conflicts, so the identity names one account | — | — |
 | `BudgetCharge` | The charge of a [budget](grants.md#set-a-budget) commits in one step: it reads the replay floor at its version and the window record at its version or absence, writes the new sum, and ends at the end of the window. Two charges of one window at the same time give one commit and one conflict. Two charges of two windows, which read the same floor, both commit. A charge after the end of its window by the clock of the binding refuses and writes nothing | — | `BudgetHolds` of the `grant-approval` model |
 | `AbsenceRace` | A grant change and a revocation race. The revocation writes its record, and the change reads its absence. Only one commits | — | — |
 | `Expiry` | A stale expiry pass stops. A read of candidates gives at most its limit of ended records of its kind. A removal keeps a candidate that a commit extended after its selection, as a lagging index gives it | — | `NoLiveRemoved` |
@@ -153,7 +154,7 @@ assert!(report.skipped.is_empty(), "{report}");
 
 ## Limits
 
-- `ConcurrentConsumption`, `BudgetCharge`, and `AbsenceRace` decide two commits from one state, then run them at the same time. A
+- `ConcurrentConsumption`, `ProviderLink`, `BudgetCharge`, and `AbsenceRace` decide two commits from one state, then run them at the same time. A
   binding that does not check the dependencies in its commit fails each run. A check that is not atomic with its
   write fails only when the two commits overlap in the store. Thus a pass does not prove the isolation of the store:
   the store owns that evidence, and the declaration states it.

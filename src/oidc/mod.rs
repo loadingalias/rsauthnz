@@ -6,15 +6,17 @@
 //! The engine does no I/O. The host makes each fetch, with its own deadline, and gives back a complete payload or a
 //! typed failure:
 //!
-//! 1. [`RelyingParty::start`] proposes a one-use login transaction. Its commit writes the transaction record, and
-//!    [`Login::release`] then gives the [`Binding`] for a cookie of the browser and the address of the authorization
-//!    request. Send the browser there.
+//! 1. [`RelyingParty::start`] proposes a one-use login transaction for its [`Intent`]: a sign-in, a sign-up, or a link.
+//!    Its commit writes the transaction record, and [`Login::release`] then gives the [`Binding`] for a cookie of the
+//!    browser and the address of the authorization request. Send the browser there.
 //! 2. The provider sends the browser to the redirect URI of the issuer. [`RelyingParty::callback`] checks the response
 //!    against the transaction of the cookie: the `state`, the redirect URI, the response mode, and the `iss` response
 //!    parameter. It gives the [`TokenRequest`]. The host sends it to the token endpoint.
 //! 3. [`Exchange::finish`] takes the completed token response, verifies the ID token with the keys and the algorithm
-//!    list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence, and the consumption of the transaction,
-//!    which the commit of the sign-in adds ([`SignIn::consume`]).
+//!    list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence and the transaction.
+//! 4. The site commits the transition of the intent, which consumes the transaction: a sign-in or a sign-up
+//!    ([`passkey::RelyingParty::provider_sign_in`]), or a link ([`passkey::RelyingParty::link`]). A provider identity
+//!    is the pair of the issuer and the subject. An email address never links an account ([`crate::account::Link`]).
 //!
 //! The issuer of a callback comes only from its transaction, never from the response or the ID token. Each issuer has
 //! its own redirect URI. Implicit and hybrid flows have no API. The transaction record holds no secret: `state`,
@@ -62,13 +64,17 @@ use rscodec::base64::Profile::{Standard, Url};
 use rscodec::json::{self, Profile::IJson, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretBytes, SecretVec};
 
+use crate::account::{FRESH_MAX, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto::{self, Algorithm};
+use crate::evidence::{Evidence, Method};
 use crate::form::{self, Form};
-use crate::id::{Authority, AuthorityVersion, Id, Principal};
+use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use crate::jose;
 use crate::limits::Limits;
+use crate::passkey::{self, User, UserHandle};
+use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
@@ -102,7 +108,7 @@ pub const AMR_MAX: usize = 8;
 pub const SUBJECT_BYTES_MAX: usize = 255;
 
 /// The first item of the CBOR form of a login transaction. The number changes with the form.
-const LOGIN_FORM: &str = "rsauthnz.oidc.login.1";
+const LOGIN_FORM: &str = "rsauthnz.oidc.login.2";
 
 /// The labels of the values that the secret of a binding gives.
 const STATE: &[u8] = b"rsauthnz.oidc.state.1";
@@ -348,22 +354,31 @@ impl RelyingParty {
         })
     }
 
-    /// Proposes a login transaction with the issuer `issuer`, which asks for an authentication no older than `max_age`
-    /// when it is set. The commit writes the transaction record, which ends after [`LOGIN_LIFETIME`], and its audit
-    /// names `actor`: the signed-in human of a link, or the workload of the site for a sign-in with no session. Only
-    /// after the commit is accepted does [`Login::release`] give the binding and the address of the authorization
-    /// request.
+    /// Proposes a login transaction for `intent` with the issuer `issuer`, which asks for an authentication no older than
+    /// `max_age` when it is set. The commit writes the transaction record, which holds the intent and ends after
+    /// [`LOGIN_LIFETIME`]. Its audit names the workload of the site for a sign-in and a sign-up, and the signed-in
+    /// account for a link. Only after the commit is accepted does [`Login::release`] give the binding and the address of
+    /// the authorization request.
+    ///
+    /// A `max_age` of at most [`FRESH_MAX`] makes the sign-in a fresh user verification of its account
+    /// ([`crate::account::Fresh`]): the provider authenticated the person within `max_age`, plus [`CLOCK_SKEW_MAX`],
+    /// before the callback. Ask for it before a sensitive change, such as a link.
+    ///
+    /// A sign-up commits the name of its user at the callback. A name that another account takes first refuses there, so
+    /// check the name with [`passkey::RelyingParty::find`] before the start.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse), and its commit. Limit the rate of starts of one client.
     ///
     /// # Errors
     ///
-    /// [`Error::Issuer`] if the relying party has no issuer `issuer`. [`Error::Time`] if `now` has no bound or a time
-    /// overflows, and [`Error::Transition`] for the proposal.
+    /// [`Error::Issuer`] if the relying party has no issuer `issuer`. [`Error::Name`] if the display name of a sign-up is
+    /// empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails the
+    /// [text check](crate::text::check). [`Error::Time`] if `now` has no bound or a time overflows, and
+    /// [`Error::Transition`] for the proposal.
     pub fn start(
         &self,
         issuer: &str,
-        actor: Principal,
+        intent: Intent<'_>,
         max_age: Option<Duration>,
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -374,6 +389,23 @@ impl RelyingParty {
             .find(|known| *known.id == *issuer)
             .ok_or(Error::Issuer)?;
         now.latest().map_err(Error::Time)?;
+        let (actor, purpose) = match intent {
+            Intent::SignIn(site) => (site, Purpose::SignIn),
+            Intent::SignUp(site, user) => {
+                passkey::name_valid(user.display_name).map_err(|_| Error::Name)?;
+                let purpose = Purpose::SignUp {
+                    account: user.account.clone(),
+                    handle: user.handle,
+                    name: user.name.clone(),
+                    display_name: user.display_name.into(),
+                };
+                (site, purpose)
+            }
+            Intent::Link(access) => {
+                let account = access.session().account().clone();
+                (Principal::Human(account.clone()), Purpose::Link(account))
+            }
+        };
         let end = now
             .estimate()
             .checked_add(LOGIN_LIFETIME)
@@ -402,6 +434,7 @@ impl RelyingParty {
                 Value::Text(&issuer.id),
                 max_age.map_or(Value::Null, |max_age| Value::Unsigned(max_age.as_secs())),
                 Value::Unsigned(now.earliest().map_err(Error::Time)?.as_secs()),
+                purpose.form(),
             ]),
             Limits::FORM,
         )
@@ -474,7 +507,7 @@ impl RelyingParty {
             .ok_or(Error::Transaction)?;
         let end = record.end.ok_or(Error::Record)?;
         (latest < end).ok_or(Error::Expired)?;
-        let (issuer, max_age, created) = self.parse(&record).ok_or(Error::Record)?;
+        let (issuer, max_age, created, purpose) = self.parse(&record).ok_or(Error::Record)?;
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
         (issuer.mode == mode).ok_or(Error::ResponseMode)?;
         match iss {
@@ -490,14 +523,15 @@ impl RelyingParty {
             nonce: binding.value(NONCE),
             max_age,
             created,
+            purpose,
             key,
             version: record.version,
             end,
         })
     }
 
-    /// The issuer, the maximum age, and the start in whole seconds of the transaction record `record`.
-    fn parse(&self, record: &Record) -> Option<(&Issuer, Option<Duration>, u64)> {
+    /// The issuer, the maximum age, the start in whole seconds, and the purpose of the transaction record `record`.
+    fn parse(&self, record: &Record) -> Option<(&Issuer, Option<Duration>, u64, Purpose)> {
         let value = cbor::decode(&record.data, self.limits).ok()?;
         let Value::Array(items) = &value else {
             return None;
@@ -507,6 +541,7 @@ impl RelyingParty {
             Value::Text(issuer),
             max_age,
             Value::Unsigned(created),
+            purpose,
         ] = items.as_slice()
         else {
             return None;
@@ -517,11 +552,11 @@ impl RelyingParty {
             _ => return None,
         };
         let issuer = self.issuers.iter().find(|known| *known.id == **issuer)?;
-        Some((issuer, max_age, *created))
+        Some((issuer, max_age, *created, Purpose::parse(purpose)?))
     }
 
     /// The key of the transaction of `state`: [`Kind::Login`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.oidc.login.1", authority, state]`.
+    /// `["rsauthnz.oidc.login.2", authority, state]`.
     fn login_key(&self, state: &[u8; 43]) -> Key {
         let form = Value::Array(vec![
             Value::Text(LOGIN_FORM),
@@ -758,6 +793,7 @@ pub struct Exchange<'a> {
     max_age: Option<Duration>,
     /// The start of the transaction, in whole seconds.
     created: u64,
+    purpose: Purpose,
     key: Key,
     version: AuthorityVersion,
     end: Duration,
@@ -825,6 +861,8 @@ impl Exchange<'_> {
                 amr: extra.amr,
                 time: now,
             },
+            purpose: self.purpose,
+            max_age: self.max_age,
             key: self.key,
             version: self.version,
             end: self.end,
@@ -925,10 +963,88 @@ fn text(value: Str<'_>) -> Result<String, json::Error> {
     Ok(value.decode(&mut out)?.into())
 }
 
-/// A verified sign-in: the federated evidence, and the transaction that its commit consumes.
+/// What a login transaction is for ([`RelyingParty::start`]). The transaction holds it, so its callback serves only the
+/// transition of its purpose.
+#[derive(Clone, Debug)]
+pub enum Intent<'a> {
+    /// A sign-in to the account that links the provider identity. The principal is the workload of the site, which the
+    /// audit of the start names. An identity with no link refuses with
+    /// [`Unlinked`](crate::passkey::Error::Unlinked): offer a sign-up or a link.
+    SignIn(Principal),
+    /// A sign-in that makes the account of the user when the provider identity has no link. The commit claims the name
+    /// of the user, makes the account, links the identity, and opens a session. An identity with a link signs in to its
+    /// account. The principal is the workload of the site, which the audit of the start names.
+    SignUp(Principal, User<'a>),
+    /// A link of the provider identity to the signed-in account of the session, whose audit names the account. The link
+    /// commit needs a fresh user verification of that account ([`crate::account::Fresh`]).
+    Link(&'a Access),
+}
+
+/// The purpose of a login transaction, as its record holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    SignIn,
+    SignUp {
+        account: Id<Human>,
+        handle: UserHandle,
+        name: Name,
+        display_name: Box<str>,
+    },
+    Link(Id<Human>),
+}
+
+impl Purpose {
+    /// The form of the purpose: `[0]`, `[1, account, user handle, name, display name]`, or `[2, account]`.
+    fn form(&self) -> Value<'_> {
+        match self {
+            Self::SignIn => Value::Array(vec![Value::Unsigned(0)]),
+            Self::SignUp {
+                account,
+                handle,
+                name,
+                display_name,
+            } => Value::Array(vec![
+                Value::Unsigned(1),
+                account.to_cbor(),
+                Value::Bytes(handle.as_bytes()),
+                Value::Text(name.as_str()),
+                Value::Text(display_name),
+            ]),
+            Self::Link(account) => Value::Array(vec![Value::Unsigned(2), account.to_cbor()]),
+        }
+    }
+
+    fn parse(value: &Value<'_>) -> Option<Self> {
+        let Value::Array(items) = value else {
+            return None;
+        };
+        Some(match items.as_slice() {
+            [Value::Unsigned(0)] => Self::SignIn,
+            [
+                Value::Unsigned(1),
+                account,
+                Value::Bytes(handle),
+                Value::Text(name),
+                Value::Text(display_name),
+            ] => Self::SignUp {
+                account: Id::from_cbor(account).ok()?,
+                handle: UserHandle::from_bytes((*handle).try_into().ok()?),
+                name: Name::new(name).ok()?,
+                display_name: (*display_name).into(),
+            },
+            [Value::Unsigned(2), account] => Self::Link(Id::from_cbor(account).ok()?),
+            _ => return None,
+        })
+    }
+}
+
+/// A verified sign-in: the federated evidence, and the transaction that the commit of its purpose consumes
+/// ([`passkey::RelyingParty::provider_sign_in`], [`passkey::RelyingParty::link`]).
 #[derive(Debug)]
 pub struct SignIn {
     evidence: Federated,
+    purpose: Purpose,
+    max_age: Option<Duration>,
     key: Key,
     version: AuthorityVersion,
     end: Duration,
@@ -941,17 +1057,31 @@ impl SignIn {
         &self.evidence
     }
 
-    /// Adds the consumption of the transaction to `proposal`, the commit of the sign-in: the read of the transaction
-    /// record at the version of the callback, its end, and the end of the transaction as a deadline. So a second
-    /// commit with the same transaction conflicts, and a callback after the commit refuses with
-    /// [`Error::Transaction`].
-    ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse).
-    ///
-    /// # Errors
-    ///
-    /// [`transition::Error`] if the proposal reaches its limits or already changes the record.
-    pub fn consume(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
+    /// The purpose of the transaction.
+    pub(crate) const fn purpose(&self) -> &Purpose {
+        &self.purpose
+    }
+
+    /// The evidence of the sign-in of `account`. It has user verification when the start asked for a `max_age` of at
+    /// most [`FRESH_MAX`], so that it is a fresh user verification of the account. No other statement of the provider
+    /// gives a strength or phishing resistance.
+    pub(crate) fn evidence_of(&self, account: &Id<Human>) -> Evidence {
+        let fresh = self.max_age.is_some_and(|max_age| max_age <= FRESH_MAX);
+        Evidence::new(
+            Principal::Human(account.clone()),
+            Method::Provider,
+            self.evidence.time,
+            fresh,
+            false,
+            None,
+            None,
+        )
+    }
+
+    /// Adds the consumption of the transaction to `proposal`: the read of the transaction record at the version of the
+    /// callback, its end, and the end of the transaction as a deadline. So a second commit with the same transaction
+    /// conflicts, and a callback after the commit refuses with [`Error::Transaction`].
+    pub(crate) fn consume(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
         proposal.read(Dependency::Version(self.key.clone(), self.version.clone()))?;
         proposal.change(Change::End(self.key.clone()))?;
         proposal.until(self.end);
@@ -1000,6 +1130,9 @@ pub enum Error {
     Keys(jose::Error),
     /// The relying party has no such issuer.
     Issuer,
+    /// The display name of a sign-up is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails
+    /// the [text check](crate::text::check).
+    Name,
     /// The parameters of the callback are not form encoding within their bound, repeat a parameter, or have no code.
     Malformed,
     /// The `state` of the callback is missing, or is not the state of the binding of the browser.
@@ -1046,7 +1179,7 @@ impl Recover for Error {
     /// configuration.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Config | Self::Keys(_) | Self::Issuer | Self::Record | Self::Time(_) => Recovery::Refuse,
+            Self::Config | Self::Keys(_) | Self::Issuer | Self::Name | Self::Record | Self::Time(_) => Recovery::Refuse,
             Self::Transition(error) => error.recovery(),
             Self::Malformed
             | Self::State
@@ -1074,6 +1207,7 @@ impl fmt::Display for Error {
             Self::Config => f.write_str("a value of the configuration of the issuer is not valid"),
             Self::Keys(error) => write!(f, "the key set of the issuer refused: {error}"),
             Self::Issuer => f.write_str("the relying party has no such issuer"),
+            Self::Name => f.write_str("the display name of the sign-up is not valid"),
             Self::Malformed => f.write_str("the parameters of the callback are not valid"),
             Self::State => f.write_str("the state of the callback is not the state of this browser"),
             Self::Transaction => f.write_str("no open login transaction has the state"),

@@ -43,6 +43,9 @@ enum Defect {
     /// The commit checks each version and policy, but an absence only of a key that it writes, as snapshot isolation
     /// checks only its writes.
     WriteSkew,
+    /// The commit checks each version and policy, but no absence, so it has no uniqueness condition: a write of a key
+    /// that another commit created replaces that record.
+    NoAbsence,
     /// The journal is in the failure domain of the snapshots, so a restore also restores the journal of the snapshot.
     NoJournal,
     /// A sync that fails retries, and the retry reports success.
@@ -83,10 +86,11 @@ enum Defect {
 }
 
 impl Defect {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
+        Self::NoAbsence,
         Self::NoJournal,
         Self::RetriedSync,
         Self::NoInstanceCheck,
@@ -112,6 +116,7 @@ impl Defect {
             Self::NoAtomicCheck => &[Case::ConcurrentConsumption, Case::Bootstrap],
             Self::LostOutcomes => &[Case::LostResponse],
             Self::WriteSkew => &[Case::AbsenceRace],
+            Self::NoAbsence => &[Case::ProviderLink],
             Self::NoJournal => &[Case::RestoreJournal],
             Self::RetriedSync => &[Case::FailedSync],
             Self::NoInstanceCheck | Self::RestoredInstance => &[Case::Fencing],
@@ -235,6 +240,9 @@ impl Store for Broken {
                     .dependencies
                     .retain(|dependency| !matches!(dependency, Dependency::Absent(key) if !written.contains(key)));
             }
+            Defect::NoAbsence => request
+                .dependencies
+                .retain(|dependency| !matches!(dependency, Dependency::Absent(_))),
             Defect::NoInstanceCheck => {
                 let current = self.memory.lock().instance;
                 return self.memory.request(request, current);

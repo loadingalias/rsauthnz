@@ -49,7 +49,7 @@ A new code is a sensitive change.
    the lost response.
 
 The commit reads the session of the verification at its version, and its deadline is the end of the verification. It
-reads a passkey of the account at its version, writes the record of the new code, and ends the earlier code in the same
+reads a sign-in method of the account at its version, a passkey or a provider link, writes the record of the new code, and ends the earlier code in the same
 commit. The restore journal records the end of the earlier version, so a restore never makes the earlier code valid
 again.
 
@@ -68,8 +68,9 @@ again.
    name and the code in `body`.
 3. The browser sends `credential.toJSON()`. Check the request with `site.json_change`, and read the body with
    `Response::parse`.
-4. Call `rp.recover(&mut store, &response, &sessions, passkeys, now, &mut random, &mut driver)`.
-   Use `Passkeys::End` to replace all previous passkeys. Use `Passkeys::Keep` to retain them.
+4. Call `rp.recover(&mut store, &response, &sessions, methods, now, &mut random, &mut driver)`.
+   Use `Methods::End` to end all previous sign-in methods: the passkeys and the [provider
+   links](account-linking.md), such as a link that a thief added. Use `Methods::Keep` to retain them.
    With 32 current passkeys, `Keep` returns `Error::Full`. Both policies end earlier sessions, account CLIs, and approvals.
 5. Call `attempt.propose(&reads)` with the dependencies of the application decision. Submit the proposal and its plan together.
 6. Call `opening.release(&outcome)` and send the accepted session identifier in the cookie.
@@ -163,8 +164,8 @@ that read the store return `passkey::Failure`.
 | `Code` | The text is not a code, or the account has no code with the value: a recovery or a new code ended it, or it is the code of another account | `Refuse`: the user types the code again |
 | `Dit` | This build on this CPU cannot handle a code with data-independent timing, as on an AArch64 target where rscodec cannot detect DIT | `Refuse` |
 | `Challenge` | The challenge of the response is not a recovery challenge of the key, or it ended | `Restart`: check the code again |
-| `Credential` | The account of the verification has no passkey under the user handle of `recovery_code` | `Refuse` |
-| `Full` | `Passkeys::Keep` for an account that has `CREDENTIALS_MAX` (32) passkeys | `Refuse` |
+| `Credential` | The account of the verification has no sign-in method under the user handle of `recovery_code` | `Refuse` |
+| `Full` | `Methods::Keep` for an account that has `CREDENTIALS_MAX` (32) passkeys | `Refuse` |
 | `Transition(error)` | The proposal refuses, also for a decision with more reads than the limits permit | `error.recovery()` |
 | `Session(error)` | The new session refuses ([Keep a browser session](sessions.md#errors)) | `error.recovery()` |
 
