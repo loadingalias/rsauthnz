@@ -34,42 +34,61 @@ secret in the cookie. So a response in another browser refuses, which stops a lo
 ## Before you start
 
 - A commit driver on a storage binding ([Storage contract](storage.md)).
-- For each provider: its issuer identifier, a client ID and a client secret that the provider registered, its
-  authorization and token endpoints, the algorithms of its ID tokens, and its JWK set. Each value comes from your
-  configuration, never from a request.
+- For each provider: its issuer identifier, a client ID and a client secret that the provider registered, and the
+  algorithms that you accept for its ID tokens. Each value comes from your configuration, never from a request.
 - A redirect URI for each issuer, which no other issuer of the relying party has.
+- For a provider with OpenID Connect Discovery, such as Google, Microsoft Entra, Okta, or Keycloak: HTTPS fetches with
+  your own client, deadline, and egress policy. For a provider with no discovery: its authorization and token
+  endpoints and its JWK set.
 
 ## Configure the issuers
 
-Make each issuer from a `Config`, then make the relying party. This example is also the example of the
-`rsauthnz::oidc` module documentation, and `cargo xtask test` runs it:
+Make each issuer from a `Config`, then make the relying party. `metadata` selects the source of the endpoints and the
+keys:
+
+- `Metadata::Discovery(freshness)`: the recommended source. Your host fetches the discovery document of the configured
+  issuer, then the JWK set at its `jwks_uri` ([Keep the metadata and the keys fresh](#keep-the-metadata-and-the-keys-fresh)).
+  A rotation of the keys of the provider needs no change of your configuration.
+- `Metadata::Static { authorization_endpoint, token_endpoint, iss_parameter, key_set }`: values of your configuration.
+  The keys change only with the configuration, so use it only for a provider whose keys you pin.
+
+This example is also the example of the `rsauthnz::oidc` module documentation, and `cargo xtask test` runs it:
 
 ```rust
+use core::time::Duration;
+
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::oidc::{ClientAuth, Config, Error, IssParameter, Issuer, RelyingParty, ResponseMode};
+use rsauthnz::oidc::{ClientAuth, Config, Issuer, Metadata, Refresh, RelyingParty, ResponseMode};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::trust::Freshness;
 
-// The JWK set of the provider: here the Ed25519 key of RFC 8037, appendix A.
-let key_set = br#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+// Discovery and the key set end after one hour, and a failed fetch waits 60 seconds.
+let freshness = Freshness {
+    max_age: Duration::from_secs(3600),
+    uncertainty: Duration::from_secs(5),
+    propagation: Duration::from_secs(3605),
+    retry: Duration::from_secs(60),
+};
 let config = Config {
     issuer: "https://accounts.example",
     client_id: "app-client",
     client_auth: ClientAuth::Basic("the client secret"),
-    authorization_endpoint: "https://accounts.example/authorize",
-    token_endpoint: "https://accounts.example/token",
     redirect_uri: "https://app.example/oidc/accounts",
     response_mode: ResponseMode::Query,
-    iss_parameter: IssParameter::Required,
-    algorithms: &[Algorithm::Ed25519],
-    key_set,
+    algorithms: &[Algorithm::Es256, Algorithm::Rs256],
+    metadata: Metadata::Discovery(freshness),
 };
 let issuer = Issuer::new(&config, Limits::default())?;
-let rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
+let mut rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
 
-// An algorithm with no key in the key set refuses the configuration.
-let es256 = Config { algorithms: &[Algorithm::Es256], ..config };
-assert!(matches!(Issuer::new(&es256, Limits::default()), Err(Error::Keys(_))));
+// The first fetch is the discovery document of the configured issuer.
+let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
+let Refresh::Fetch(fetch) = rp.refresh("https://accounts.example", now)? else {
+    panic!("a fetch is due");
+};
+assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configuration");
 ```
 
 | Field | Value |
@@ -77,15 +96,50 @@ assert!(matches!(Issuer::new(&es256, Limits::default()), Err(Error::Keys(_))));
 | `issuer` | `https://`, a host, and an optional path, with no query and no fragment |
 | `client_id` | The client ID: 1 to 2,048 bytes of visible ASCII or the space |
 | `client_auth` | `ClientAuth::Basic(secret)` for `client_secret_basic`, the default of OpenID Connect, or `ClientAuth::Post(secret)` for `client_secret_post` |
-| `authorization_endpoint`, `token_endpoint` | `https://`, with an optional query and no fragment |
 | `redirect_uri` | `https://`, with no fragment. Each issuer has its own |
 | `response_mode` | `ResponseMode::Query`, or `ResponseMode::FormPost` for a `POST` of the response |
-| `iss_parameter` | `IssParameter::Required` if the metadata of the provider has `authorization_response_iss_parameter_supported`, else `IssParameter::Optional`. A response that has `iss` is compared in both cases |
-| `algorithms` | The algorithms of the ID tokens, from the trusted metadata of the provider: 1 to `ALGORITHMS_MAX` (4). An ID token of another algorithm refuses, also when the key set holds its key |
-| `key_set` | The JWK set of the provider ([Verify and sign JOSE tokens](jose.md)). It must give a key for each algorithm of the list |
+| `algorithms` | The algorithms that you accept for the ID tokens: 1 to `ALGORITHMS_MAX` (4). Discovery can only narrow the list: an ID token of an algorithm that the list or the discovery document lacks refuses, also when the key set holds its key |
+| `metadata` | `Metadata::Discovery(freshness)`, or `Metadata::Static` with the fields below |
+| `authorization_endpoint`, `token_endpoint` (static) | `https://`, with an optional query and no fragment |
+| `iss_parameter` (static) | `IssParameter::Required` if the metadata of the provider has `authorization_response_iss_parameter_supported`, else `IssParameter::Optional`. A response that has `iss` is compared in both cases |
+| `key_set` (static) | The JWK set of the provider ([Verify and sign JOSE tokens](jose.md)). It must give a key for each algorithm of the list, else `Issuer::new` refuses with `Error::Keys` |
 
-`RelyingParty::new` refuses two issuers with one issuer identifier or one redirect URI. A relying party has at most
-`ISSUERS_MAX` (32) issuers.
+`freshness` follows the rules of [Choose the times](trust-snapshots.md#choose-the-times): `Issuer::new` refuses other
+times with `Error::Trust(trust::Error::Freshness)`. `RelyingParty::new` refuses two issuers with one issuer identifier
+or one redirect URI. A relying party has at most `ISSUERS_MAX` (32) issuers.
+
+## Keep the metadata and the keys fresh
+
+An issuer of `Metadata::Discovery` has two fetched documents: its discovery document at
+`{issuer}/.well-known/openid-configuration`, and its JWK set at the `jwks_uri` of that document. Each one ends
+`max_age` after the start of its fetch, as a [key set](trust-snapshots.md#refresh-the-key-set-of-an-outside-issuer)
+does. A start, a callback, and a finish refuse with `Error::Trust(trust::Error::Missing)` or
+`Error::Trust(trust::Error::Stale)` while a document is missing or ended. Share the relying party in an `RwLock`:
+`refresh`, `unknown_key`, and `install` take the write lock, and never across a fetch.
+
+1. Call `rp.refresh(issuer, now)` before each start, or on a timer. It gives `Refresh::Fetch(fetch)` when a document is
+   due: with none installed, and after half of its maximum age. The discovery document comes first.
+2. Fetch `fetch.url()` with a `GET`. Give the result to `rp.install(fetch, fetched, now)`: `Ok(Fetched { status, body })`
+   only for the complete body, or the typed failure, as for the [token request](#send-the-token-request).
+3. On `Refresh::Pending`, a fetch is in flight, or the last one failed less than `retry` ago. On `Refresh::Fresh`, each
+   document is fresh. Fetch nothing.
+
+A discovery document installs only when its `issuer` is the configured issuer, its `authorization_endpoint`,
+`token_endpoint`, and `jwks_uri` are `https://` addresses, and its `id_token_signing_alg_values_supported` names an
+algorithm of your list. Its `authorization_response_iss_parameter_supported` sets the `iss` check. A refusal, a status
+other than `200`, and a failed fetch keep the installed document and wait `retry` before the next fetch. The key set
+comes only from the `jwks_uri` of the installed document: a token that names a key URL (`jku`, `x5u`) refuses.
+
+When the provider rotates its keys, the first ID token of the new key gives `Error::UnknownKey` at the finish:
+
+1. Call `rp.unknown_key(issuer, now)`. It gives `Refresh::Fetch(fetch)` unless a fetch of the key set started less than
+   `retry` ago, so a flood of tokens with unknown keys makes at most one fetch in each `retry`. On `Refresh::Pending`,
+   refuse the sign-in: the human starts again.
+2. Fetch and install the key set, then call `exchange.finish(&rp, fetched, now)` again with the same token response. A
+   second `Error::UnknownKey` refuses the sign-in.
+
+Choose `retry` short enough for a rotation to verify soon, such as 60 seconds: the first token of a new key verifies at
+most `retry` after the last fetch of the set.
 
 ## Start a sign-in
 
@@ -130,7 +184,7 @@ application/x-www-form-urlencoded`, `Accept: application/json`, `Authorization: 
 `Some`, and the body `request.body()`. The body and the field hold the code, the PKCE verifier, and the client secret:
 never log them.
 
-Give the result to `exchange.finish(fetched, now)`:
+Give the result to `exchange.finish(&rp, fetched, now)`:
 
 - `Ok(Fetched { status, body })` only after the complete body arrived, each framing and checksum check passed, each
   content coding was decoded within your bounds, and within the deadline of the fetch.
@@ -140,7 +194,8 @@ Give the result to `exchange.finish(fetched, now)`:
 
 ## Finish and commit the sign-in
 
-`exchange.finish` verifies the ID token before it uses a claim, and gives a `SignIn`:
+`exchange.finish` verifies the ID token with the current keys and algorithm list of the issuer before it uses a
+claim, and gives a `SignIn`:
 
 - The signature, under the profile of its algorithm in the list of the issuer, and the issuer, the audience, `exp`,
   and `nbf` ([Verify and sign JOSE tokens](jose.md)).
@@ -179,7 +234,11 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 | `Error::ResponseMode` | The response came in another response mode than the mode of its issuer |
 | `Error::Mixup` | The `iss` is missing while the issuer advertises it, or names another issuer |
 | `Error::Provider` | The provider answered with an error, such as `access_denied` |
-| `Error::Fetch` | The fetch of the token response failed |
+| `Error::Fetch` | The fetch of the token response, a discovery document, or a key set failed |
+| `Error::Document` | A fetched discovery document or key set has another status than `200`, or the discovery document is not a JSON object within `DISCOVERY_BYTES_MAX` (64 KiB), lacks an endpoint, has an address that is not `https://`, or names no algorithm of your list. The installed document stays |
+| `Error::Discovered` | The discovery document names another issuer than the configured one. The installed document stays |
+| `Error::Trust` | The discovery document or the key set is missing, stale, or refused: the `trust::Error` gives the cause, such as `Missing`, `Stale`, `KeySet`, or `Ticket` |
+| `Error::UnknownKey` | No key of the fetched key set verifies the ID token. Refresh the key set with `rp.unknown_key` and finish again |
 | `Error::Token` | The token response is not `200`, or is not a JSON object within `TOKEN_RESPONSE_BYTES_MAX` (32 KiB) with an `id_token` and a `token_type` of `Bearer` |
 | `Error::IdToken` | The ID token refuses: the `jose::Error` gives the cause, such as `Algorithm`, `Signature`, `Issuer`, `Audience`, or `Expired` |
 | `Error::AuthorizedParty` | More than one audience and no `azp`, or an `azp` that is not the client ID |
@@ -187,7 +246,7 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 | `Error::IssuedAt` | The `iat` is outside the transaction |
 | `Error::AuthTime` | The start asked for a maximum age, and the `auth_time` is missing or older |
 | `Error::Claims` | A claim is missing, has another type, or passes its bound, such as more than `AMR_MAX` (8) `amr` values |
-| `Error::Record` | A transaction record is not valid, or names an issuer that the relying party no longer has |
+| `Error::Record` | A transaction record is not valid, or names an issuer that the relying party no longer has, also at the finish |
 | `Error::Time` | The reading has no bound, or a time overflows |
 | `Error::Transition` | The proposal of the start refuses |
 
@@ -199,8 +258,11 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
   header: a profile of another algorithm refuses before signature work.
 - The secret of the binding, the `state`, the `nonce`, the PKCE verifier, the code, and the client secret never enter
   `Debug`, an error, or a log of the engine.
-- The key set and the algorithm list come from your configuration. Discovery and key set refresh are not part of this
-  engine yet, and neither are PAR, `private_key_jwt`, DPoP, the native and device flows, or logout.
+- A discovery document has at most `DISCOVERY_BYTES_MAX` (64 KiB), and a key set the bounds of
+  `jose::Profile::with_key_set`. Each issuer has at most one fetch of each document in flight, and at most one key set
+  fetch for unknown keys in each `retry`.
+- OpenID Federation trust chains, PAR, `private_key_jwt`, DPoP, the native and device flows, and logout are not part
+  of this engine yet.
 
 ## Support
 
@@ -208,6 +270,8 @@ The engine runs in the tests on this Mac (macOS aarch64), on the memory binding,
 Ed25519 keys: one that answers in the query and advertises `iss`, and one that answers with form_post and does not. They
 cover the authorization request and PKCE S256, `client_secret_basic` and `client_secret_post`, the evidence of a valid
 ID token, a mix-up, each refused claim, an algorithm outside the list, an expired transaction, a failed
-fetch, another browser and response mode, and the `Debug` output. The commits of the site, with the consumption of the
+fetch, another browser and response mode, and the `Debug` output. With discovery, they cover a document of another
+issuer, an algorithm that discovery does not name, a failed or invalid refresh of each document, a key outside the
+set, a key rotation, a flood of unknown keys, and a token that names a key URL. The commits of the site, with the consumption of the
 transaction, have their own tests ([Link provider identities to accounts](account-linking.md#support)). No real
 provider has run it yet.

@@ -11,13 +11,14 @@ use rsauthnz::id::{Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    Binding, Callback, ClientAuth, Config, Error, Exchange, Federated, FetchError, Fetched, Intent, IssParameter,
-    Issuer, LOGIN_LIFETIME, RelyingParty, ResponseMode,
+    Binding, Callback, ClientAuth, Config, Error, Exchange, Federated, Fetch, FetchError, Fetched, Intent,
+    IssParameter, Issuer, LOGIN_LIFETIME, Metadata, Refresh, RelyingParty, ResponseMode,
 };
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Outcome, Proposal};
+use rsauthnz::trust::{self, Freshness};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscodec::base64::Profile::{Standard, Url};
 use rscrypto::ChaCha20Rng;
@@ -70,25 +71,27 @@ fn config<'a>(issuer: &'a str, algorithms: &'a [Algorithm], set: &'a str) -> Con
         } else {
             ClientAuth::Post("secret-b")
         },
-        authorization_endpoint: if a {
-            "https://a.example/authorize"
-        } else {
-            "https://b.example/auth?tenant=1"
-        },
-        token_endpoint: if a {
-            "https://a.example/token"
-        } else {
-            "https://b.example/token"
-        },
         redirect_uri: if a { REDIRECT_A } else { REDIRECT_B },
         response_mode: if a { ResponseMode::Query } else { ResponseMode::FormPost },
-        iss_parameter: if a {
-            IssParameter::Required
-        } else {
-            IssParameter::Optional
-        },
         algorithms,
-        key_set: set.as_bytes(),
+        metadata: Metadata::Static {
+            authorization_endpoint: if a {
+                "https://a.example/authorize"
+            } else {
+                "https://b.example/auth?tenant=1"
+            },
+            token_endpoint: if a {
+                "https://a.example/token"
+            } else {
+                "https://b.example/token"
+            },
+            iss_parameter: if a {
+                IssParameter::Required
+            } else {
+                IssParameter::Optional
+            },
+            key_set: set.as_bytes(),
+        },
     }
 }
 
@@ -186,7 +189,7 @@ impl World {
         callback: Callback<'_>,
         binding: &Binding,
         seconds: u64,
-    ) -> Result<Exchange<'_>, Error> {
+    ) -> Result<Exchange, Error> {
         let callback = self
             .rp
             .callback(&mut self.memory, redirect_uri, callback, binding, at(seconds));
@@ -197,7 +200,7 @@ impl World {
     }
 
     /// The callback of issuer A for `login`, with the code `code`, at `seconds`.
-    fn callback_a(&mut self, login: &Started, seconds: u64) -> Result<Exchange<'_>, Error> {
+    fn callback_a(&mut self, login: &Started, seconds: u64) -> Result<Exchange, Error> {
         let query = format!("code=code-a&state={}&iss=https%3A%2F%2Fa.example", login.param("state"));
         self.callback(REDIRECT_A, Callback::Query(&query), &login.binding, seconds)
     }
@@ -267,14 +270,19 @@ fn response(token: &str) -> String {
 }
 
 /// The result of the finish of `exchange` with the response that the provider of A signs for `claims` at `seconds`.
-fn finish(exchange: Exchange<'_>, claims: &serde_like::Claims, seconds: u64) -> Result<Federated, Error> {
+fn finish(
+    rp: &RelyingParty,
+    exchange: &Exchange,
+    claims: &serde_like::Claims,
+    seconds: u64,
+) -> Result<Federated, Error> {
     let body = response(&id_token(&provider(A).0, claims));
     let fetched = Fetched {
         status: 200,
         body: body.as_bytes(),
     };
     exchange
-        .finish(Ok(fetched), at(seconds))
+        .finish(rp, Ok(fetched), at(seconds))
         .map(|sign_in| sign_in.evidence().clone())
 }
 
@@ -329,7 +337,7 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
         status: 200,
         body: body.as_bytes(),
     };
-    let sign_in = exchange.finish(Ok(fetched), at(20)).expect("a sign-in");
+    let sign_in = exchange.finish(&world.rp, Ok(fetched), at(20)).expect("a sign-in");
     assert_eq!(
         sign_in.evidence(),
         &Federated {
@@ -443,18 +451,18 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
         let mut claims = claims(&login, 19);
         change(&mut claims);
         let exchange = world.callback_a(&login, 20).expect("a callback");
-        assert_eq!(finish(exchange, &claims, 20), Err(expected), "{name}");
+        assert_eq!(finish(&world.rp, &exchange, &claims, 20), Err(expected), "{name}");
     }
     let mut claims = claims(&login, 19);
     claims.sub = None;
     let exchange = world.callback_a(&login, 20).expect("a callback");
-    assert_eq!(finish(exchange, &claims, 20), Err(Error::Claims), "no sub");
+    assert_eq!(finish(&world.rp, &exchange, &claims, 20), Err(Error::Claims), "no sub");
     // Two audiences with the client as the authorized party pass.
     let mut claims = self::claims(&login, 19);
     claims.aud.push("client-b".into());
     claims.azp = Some("client-a".into());
     let exchange = world.callback_a(&login, 20).expect("a callback");
-    finish(exchange, &claims, 20).unwrap();
+    finish(&world.rp, &exchange, &claims, 20).unwrap();
 
     // A token of another key refuses at its signature.
     let body = response(&id_token(&other, &self::claims(&login, 19)));
@@ -464,7 +472,7 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
         body: body.as_bytes(),
     };
     assert_eq!(
-        exchange.finish(Ok(fetched), at(20)).err(),
+        exchange.finish(&world.rp, Ok(fetched), at(20)).err(),
         Some(Error::IdToken(jose::Error::Signature))
     );
 }
@@ -486,7 +494,7 @@ fn an_id_token_of_an_algorithm_outside_the_list_of_its_issuer_refuses() {
     let login = world.start(A, None, 10);
     let exchange = world.callback_a(&login, 20).expect("a callback");
     assert_eq!(
-        finish(exchange, &claims(&login, 19), 20),
+        finish(&world.rp, &exchange, &claims(&login, 19), 20),
         Err(Error::IdToken(jose::Error::Algorithm))
     );
 }
@@ -509,7 +517,7 @@ fn a_failed_token_fetch_gives_no_evidence_even_after_a_complete_json_prefix() {
     let login = world.start(A, None, 10);
     let exchange = world.callback_a(&login, 20).expect("a callback");
     assert_eq!(
-        exchange.finish(Err(FetchError::Truncated), at(20)).err(),
+        exchange.finish(&world.rp, Err(FetchError::Truncated), at(20)).err(),
         Some(Error::Fetch(FetchError::Truncated))
     );
 
@@ -521,7 +529,7 @@ fn a_failed_token_fetch_gives_no_evidence_even_after_a_complete_json_prefix() {
             body: body.as_bytes(),
         };
         assert_eq!(
-            exchange.finish(Ok(fetched), at(20)).err(),
+            exchange.finish(&world.rp, Ok(fetched), at(20)).err(),
             Some(Error::Token),
             "{status}"
         );
@@ -595,4 +603,230 @@ fn a_relying_party_refuses_two_issuers_with_one_redirect_uri() {
         RelyingParty::new(authority, vec![issuer(A), shared], Limits::default()).err(),
         Some(Error::Config)
     );
+}
+
+/// The times of discovery and of the key sets of the tests: each ends after one hour, and a fetch waits 60 seconds after
+/// the start of the one before it.
+const FRESHNESS: Freshness = Freshness {
+    max_age: Duration::from_secs(3600),
+    uncertainty: Duration::from_secs(5),
+    propagation: Duration::from_secs(3605),
+    retry: Duration::from_secs(60),
+};
+
+const JWKS_A: &str = "https://keys.a.example/jwks";
+
+/// The discovery document of A that names `issuer`, with the JOSE names `algorithms`.
+fn discovery(issuer: &str, algorithms: &str) -> String {
+    format!(
+        r#"{{"issuer":"{issuer}","authorization_endpoint":"https://a.example/authorize","token_endpoint":"https://a.example/token","jwks_uri":"{JWKS_A}","response_types_supported":["code"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":[{algorithms}],"authorization_response_iss_parameter_supported":true}}"#
+    )
+}
+
+/// The Ed25519 key `k{seed}`.
+fn key(seed: u8) -> Ed25519SecretKey {
+    Ed25519SecretKey::from_bytes([seed; 32])
+}
+
+/// The JWK set of the Ed25519 keys of `seeds`, each with the `kid` `k{seed}`.
+fn set(seeds: &[u8]) -> String {
+    let keys: Vec<String> = seeds
+        .iter()
+        .map(|seed| {
+            let x = b64(&key(*seed).public_key().to_bytes());
+            format!(r#"{{"kty":"OKP","crv":"Ed25519","kid":"k{seed}","x":"{x}"}}"#)
+        })
+        .collect();
+    format!(r#"{{"keys":[{}]}}"#, keys.join(","))
+}
+
+/// The ID token of `claims` with the header `header`, signed by `key`.
+fn signed(key: &Ed25519SecretKey, header: &str, claims: &serde_like::Claims) -> String {
+    let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.json().as_bytes()));
+    jose::compact(&input, &key.sign(input.as_bytes()).to_bytes())
+}
+
+/// Issuer A with discovery and the configured algorithms `algorithms`.
+fn discovered(algorithms: &[Algorithm]) -> Issuer {
+    let config = Config {
+        issuer: A,
+        client_id: "client-a",
+        client_auth: ClientAuth::Basic("secret a"),
+        redirect_uri: REDIRECT_A,
+        response_mode: ResponseMode::Query,
+        algorithms,
+        metadata: Metadata::Discovery(FRESHNESS),
+    };
+    Issuer::new(&config, Limits::default()).expect("an issuer")
+}
+
+impl World {
+    /// The fetch that A asks for at `seconds`, or the other answer of its refresh.
+    fn due(&mut self, seconds: u64) -> Result<Fetch, Refresh> {
+        match self.rp.refresh(A, at(seconds)).expect("a refresh") {
+            Refresh::Fetch(fetch) => Ok(fetch),
+            other => Err(other),
+        }
+    }
+
+    /// Gives `body`, or `failure`, to `fetch` at `seconds`.
+    fn give(&mut self, fetch: Fetch, body: Result<&str, FetchError>, seconds: u64) -> Result<(), Error> {
+        let fetched = body.map(|body| Fetched {
+            status: 200,
+            body: body.as_bytes(),
+        });
+        self.rp.install(fetch, fetched, at(seconds))
+    }
+
+    /// Installs the discovery document of A and the key set of `seeds` at `seconds`.
+    fn discover(&mut self, seeds: &[u8], seconds: u64) {
+        let fetch = self.due(seconds).expect("the fetch of the discovery document");
+        assert_eq!(fetch.url(), "https://a.example/.well-known/openid-configuration");
+        self.give(fetch, Ok(&discovery(A, r#""EdDSA","RS256""#)), seconds)
+            .expect("the discovery document");
+        let fetch = self.due(seconds).expect("the fetch of the key set");
+        assert_eq!(fetch.url(), JWKS_A);
+        self.give(fetch, Ok(&set(seeds)), seconds).expect("the key set");
+    }
+
+    /// The finish at `seconds` of a callback of `login` with the token response of `token`.
+    fn finish_with(&mut self, login: &Started, token: &str, seconds: u64) -> Result<Federated, Error> {
+        let exchange = self.callback_a(login, seconds)?;
+        let body = response(token);
+        let fetched = Fetched {
+            status: 200,
+            body: body.as_bytes(),
+        };
+        exchange
+            .finish(&self.rp, Ok(fetched), at(seconds))
+            .map(|sign_in| sign_in.evidence().clone())
+    }
+}
+
+/// Contract: metadata comes from discovery pinned to the configured issuer. A document that names another issuer
+/// installs nothing, and the configured algorithms bound the ones that discovery names.
+#[test]
+fn discovery_for_another_issuer_installs_nothing_and_discovery_only_narrows_the_algorithms() {
+    let mut world = World::with(vec![discovered(&[Algorithm::Ed25519, Algorithm::Es256])]);
+    let fetch = world.due(0).expect("a fetch");
+    assert_eq!(
+        world.give(fetch, Ok(&discovery("https://evil.example", r#""EdDSA""#)), 0),
+        Err(Error::Discovered)
+    );
+    let site = Principal::Workload(Id::<Workload>::new("acme", "app").expect("an identifier"));
+    let refused = world.rp.start(A, Intent::SignIn(site), None, at(1), &mut world.random);
+    assert!(matches!(refused, Err(Error::Trust(trust::Error::Missing))));
+    // The failed fetch waits for the retry time.
+    assert!(matches!(world.due(30), Err(Refresh::Pending)));
+
+    // A document with no configured algorithm installs nothing either.
+    let fetch = world.due(60).expect("a fetch after the retry time");
+    assert_eq!(
+        world.give(fetch, Ok(&discovery(A, r#""RS256""#)), 60),
+        Err(Error::Document)
+    );
+
+    // Discovery names EdDSA only, so an ES256 token refuses although the key set holds its P-256 key.
+    let p256 = EcdsaP256SecretKey::from_bytes([3; 32]).expect("a P-256 scalar");
+    let point = p256.public_key().to_sec1_bytes();
+    let ec = format!(
+        r#"{{"kty":"EC","crv":"P-256","kid":"p","x":"{}","y":"{}"}}"#,
+        b64(&point[1..33]),
+        b64(&point[33..])
+    );
+    let fetch = world.due(120).expect("a fetch after the retry time");
+    world
+        .give(fetch, Ok(&discovery(A, r#""EdDSA""#)), 120)
+        .expect("a document");
+    let fetch = world.due(120).expect("the fetch of the key set");
+    let keys = format!(r#"{{"keys":[{ec}]}}"#);
+    world.give(fetch, Ok(&keys), 120).expect("a key set");
+    let login = world.start(A, None, 130);
+    let claims = claims(&login, 131);
+    let input = jose::signing_input(Algorithm::Es256, Some("p"), None, claims.json().as_bytes()).expect("an input");
+    // The algorithm refuses before signature work, so the signature can be any bytes.
+    let token = jose::compact(&input, &[0; 64]);
+    assert_eq!(
+        world.finish_with(&login, &token, 131),
+        Err(Error::IdToken(jose::Error::Algorithm))
+    );
+}
+
+/// Contract: only a complete `200` body installs. A truncated, oversized, or invalid document leaves the installed
+/// discovery document and key set, and a token of a key outside the set refuses. The refreshes at 1900, 1960, and 2020
+/// fail the discovery document, the key set, and the discovery document again.
+#[test]
+fn a_failed_refresh_keeps_the_installed_documents_and_a_key_outside_the_set_refuses() {
+    let mut world = World::with(vec![discovered(&[Algorithm::Ed25519])]);
+    world.discover(&[1], 0);
+    let login = world.start(A, None, 10);
+    let header = |kid: &str| format!(r#"{{"alg":"EdDSA","kid":"{kid}"}}"#);
+    // A key that is not in the set refuses, also after a refresh of the set.
+    let outside = signed(&key(9), &header("k9"), &claims(&login, 11));
+    assert_eq!(world.finish_with(&login, &outside, 11), Err(Error::UnknownKey));
+    let Refresh::Fetch(fetch) = world.rp.unknown_key(A, at(70)).expect("a refresh") else {
+        panic!("a fetch of the key set");
+    };
+    world.give(fetch, Ok(&set(&[1])), 70).expect("the same key set");
+    assert_eq!(world.finish_with(&login, &outside, 71), Err(Error::UnknownKey));
+
+    for (at_seconds, body) in [
+        (1900, Err(FetchError::Truncated)),
+        (1960, Err(FetchError::TooLarge)),
+        (2020, Ok(r#"{"keys":[]}{"#)),
+    ] {
+        let fetch = world.due(at_seconds).expect("a due refresh");
+        assert!(world.give(fetch, body, at_seconds).is_err(), "{body:?}");
+    }
+    let login = world.start(A, None, 2030);
+    let valid_later = signed(&key(1), &header("k1"), &claims(&login, 2031));
+    world.finish_with(&login, &valid_later, 2031).unwrap();
+}
+
+/// Contract: a flood of tokens with unknown keys makes at most one fetch in each retry time, and a rotation of the keys
+/// of the provider verifies its first token within one retry time. The rotation installs once.
+#[test]
+fn a_key_rotation_installs_once_and_a_flood_of_unknown_keys_makes_one_fetch() {
+    let mut world = World::with(vec![discovered(&[Algorithm::Ed25519])]);
+    world.discover(&[1], 0);
+    let login = world.start(A, None, 100);
+    let rotated = signed(&key(2), r#"{"alg":"EdDSA","kid":"k2"}"#, &claims(&login, 101));
+    assert_eq!(world.finish_with(&login, &rotated, 101), Err(Error::UnknownKey));
+    let mut fetches = Vec::new();
+    for _ in 0..50 {
+        if let Refresh::Fetch(fetch) = world.rp.unknown_key(A, at(101)).expect("a refresh") {
+            fetches.push(fetch);
+        }
+    }
+    assert_eq!(fetches.len(), 1);
+    let fetch = fetches.pop().expect("one fetch");
+    assert_eq!(fetch.url(), JWKS_A);
+    world.give(fetch, Ok(&set(&[1, 2])), 102).expect("the rotated key set");
+    world.finish_with(&login, &rotated, 103).unwrap();
+    // The next token of the new key verifies with no fetch.
+    assert!(matches!(world.due(104), Err(Refresh::Fresh)));
+    assert!(matches!(world.rp.unknown_key(A, at(104)), Ok(Refresh::Pending)));
+    world.finish_with(&login, &rotated, 105).unwrap();
+}
+
+/// Contract: no address in a token selects a fetch. A token that names a key URL refuses, and a refresh fetches only the
+/// `jwks_uri` of the pinned discovery document.
+#[test]
+fn a_key_url_in_a_token_selects_no_fetch() {
+    let mut world = World::with(vec![discovered(&[Algorithm::Ed25519])]);
+    world.discover(&[1], 0);
+    let login = world.start(A, None, 100);
+    let token = signed(
+        &key(9),
+        r#"{"alg":"EdDSA","kid":"k9","jku":"https://evil.example/keys"}"#,
+        &claims(&login, 101),
+    );
+    assert_eq!(
+        world.finish_with(&login, &token, 101),
+        Err(Error::IdToken(jose::Error::Header))
+    );
+    let Refresh::Fetch(fetch) = world.rp.unknown_key(A, at(101)).expect("a refresh") else {
+        panic!("a fetch of the key set");
+    };
+    assert_eq!(fetch.url(), JWKS_A);
 }

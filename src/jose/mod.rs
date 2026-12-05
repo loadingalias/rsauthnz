@@ -127,7 +127,7 @@ pub const fn alg(algorithm: Algorithm) -> Option<&'static str> {
 }
 
 /// Whether `name` names `algorithm`: its JOSE name, and also `EdDSA` for Ed25519.
-fn names(algorithm: Algorithm, name: Str<'_>) -> bool {
+pub(crate) fn names(algorithm: Algorithm, name: Str<'_>) -> bool {
     alg(algorithm).is_some_and(|alg| name == alg) || (algorithm == Algorithm::Ed25519 && name == "EdDSA")
 }
 
@@ -265,6 +265,11 @@ impl Profile {
             }
         }
         Ok(self)
+    }
+
+    /// The algorithm of the profile.
+    pub(crate) const fn algorithm(&self) -> Algorithm {
+        self.algorithm
     }
 
     /// Whether the profile has a key.

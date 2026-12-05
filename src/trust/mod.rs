@@ -386,13 +386,14 @@ impl Trust {
 /// A JWK set has no signature and no time of issue. So its age starts at the start of its fetch: the latest time of the
 /// reading of [`Self::refresh`]. The set ends after the maximum age of the [`Freshness`]. Thus a key that the issuer
 /// removes verifies for at most the maximum age plus the uncertainty after the fetch. The refresh, the one fetch at a
-/// time, and the retry are those of [`Trust`].
+/// time, and the retry are those of [`Trust`]. A token that names a key that the set lacks asks for one more fetch
+/// ([`Self::unknown_key`]).
 #[derive(Debug)]
 pub struct KeySet {
-    profile: jose::Profile,
-    /// The profile with the keys of the installed set, and the start of its fetch.
-    installed: Option<(Duration, jose::Profile)>,
-    schedule: Schedule,
+    /// The profile of each algorithm of the set, with no key.
+    profiles: Vec<jose::Profile>,
+    /// The profiles with the keys of the installed set.
+    keys: Refreshed<Vec<jose::Profile>>,
 }
 
 impl KeySet {
@@ -405,11 +406,14 @@ impl KeySet {
     ///
     /// [`Error::Freshness`] for times that cannot keep their promises, as for [`Profile::new`].
     pub fn new(profile: jose::Profile, freshness: Freshness) -> Result<Self, Error> {
-        freshness.check()?;
+        Self::of(vec![profile], freshness)
+    }
+
+    /// The key set of the profiles `profiles`, one for each algorithm of one issuer, with no set yet.
+    pub(crate) fn of(profiles: Vec<jose::Profile>, freshness: Freshness) -> Result<Self, Error> {
         Ok(Self {
-            profile,
-            installed: None,
-            schedule: Schedule::new(freshness),
+            profiles,
+            keys: Refreshed::new(freshness)?,
         })
     }
 
@@ -421,11 +425,20 @@ impl KeySet {
     ///
     /// The errors of [`Trust::refresh`].
     pub fn refresh(&mut self, now: Reading) -> Result<Refresh, Error> {
-        let due = self
-            .installed
-            .as_ref()
-            .and_then(|(start, _)| start.checked_add(self.schedule.freshness.max_age / 2));
-        self.schedule.refresh(due, now)
+        self.keys.refresh(now)
+    }
+
+    /// Whether to fetch the set at `now` because a token names a key that the set lacks, such as after a rotation of the
+    /// keys of the issuer. It gives a fetch unless a fetch started less than the retry time ago, so a flood of tokens
+    /// with unknown keys makes at most one fetch in each retry time.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Trust::refresh`].
+    pub fn unknown_key(&mut self, now: Reading) -> Result<Refresh, Error> {
+        self.keys.unknown(now)
     }
 
     /// Installs the JWK set `bytes` of the fetch `ticket` at `now`. A set past its maximum age refuses: the fetch
@@ -439,16 +452,25 @@ impl KeySet {
     /// the bounds of [`jose::Profile::with_key_set`], or has no key of the algorithm of the profile. [`Error::Stale`] as
     /// above, and [`Error::Time`] and [`Error::Uncertain`] for the reading.
     pub fn install(&mut self, ticket: Ticket, bytes: &[u8], now: Reading) -> Result<(), Error> {
-        let start = self.schedule.take(ticket)?;
-        let installed = self.accept(start, bytes, now);
-        self.schedule.settle(start, installed)
+        let profiles = &self.profiles;
+        self.keys.install(ticket, now, || {
+            let mut keyed = Vec::with_capacity(profiles.len());
+            for profile in profiles {
+                let profile = profile.clone().with_key_set(bytes).map_err(Error::KeySet)?;
+                if profile.has_keys() {
+                    keyed.push(profile);
+                }
+            }
+            (!keyed.is_empty()).ok_or(Error::KeySet(jose::Error::Key))?;
+            Ok(keyed)
+        })
     }
 
     /// Ends the fetch `ticket`, which failed, as [`Trust::fail`] does.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     pub fn fail(&mut self, ticket: Ticket) {
-        self.schedule.fail(ticket);
+        self.keys.fail(ticket);
     }
 
     /// The profile with the keys of the installed set at `now`, while the set is fresh.
@@ -460,25 +482,88 @@ impl KeySet {
     /// [`Error::Missing`] with no set, [`Error::Stale`] at or after the end of the installed one, and [`Error::Time`]
     /// and [`Error::Uncertain`] for the reading.
     pub fn view(&self, now: Reading) -> Result<&jose::Profile, Error> {
-        let now = self.schedule.time(now)?;
-        let (start, profile) = self.installed.as_ref().ok_or(Error::Missing)?;
-        (now < self.schedule.end(*start)?).ok_or(Error::Stale)?;
-        Ok(profile)
+        self.views(now)?.first().ok_or(Error::Missing)
     }
 
-    /// The profile with no key, which fixes the algorithm, the kind, the issuer, and the audience.
-    pub(crate) const fn profile(&self) -> &jose::Profile {
-        &self.profile
+    /// The profiles with keys of the installed set at `now`, one for each algorithm with a key, while the set is fresh.
+    pub(crate) fn views(&self, now: Reading) -> Result<&[jose::Profile], Error> {
+        Ok(self.keys.view(now)?)
     }
 
-    /// The checks of [`Self::install`] for a fetch that started at `start`.
-    fn accept(&mut self, start: Duration, bytes: &[u8], now: Reading) -> Result<(), Error> {
+    /// The profile of the first algorithm, with no key, which fixes the kind, the issuer, and the audience.
+    pub(crate) fn profile(&self) -> &jose::Profile {
+        self.profiles.first().expect("a key set has a profile")
+    }
+}
+
+/// A value that the host fetches with no signature, such as a JWK set or a discovery document. Its age starts at the
+/// start of its fetch, and its refresh is the one of a snapshot.
+#[derive(Debug)]
+pub(crate) struct Refreshed<T> {
+    /// The installed value, and the start of its fetch.
+    installed: Option<(Duration, T)>,
+    schedule: Schedule,
+}
+
+impl<T> Refreshed<T> {
+    pub(crate) fn new(freshness: Freshness) -> Result<Self, Error> {
+        freshness.check()?;
+        Ok(Self {
+            installed: None,
+            schedule: Schedule::new(freshness),
+        })
+    }
+
+    /// Whether to fetch at `now`: with no value, and after half of the maximum age of the installed one.
+    pub(crate) fn refresh(&mut self, now: Reading) -> Result<Refresh, Error> {
+        let due = self
+            .installed
+            .as_ref()
+            .and_then(|(start, _)| start.checked_add(self.schedule.freshness.max_age / 2));
+        self.schedule.refresh(due, now)
+    }
+
+    /// Whether to fetch at `now` although the value is not due: a fetch unless one started less than the retry time ago.
+    pub(crate) fn unknown(&mut self, now: Reading) -> Result<Refresh, Error> {
+        self.schedule.refresh_now(now)
+    }
+
+    /// Installs the value that `read` gives for the fetch `ticket` at `now`. A fetch that started the maximum age or more
+    /// ago refuses before `read`. A refusal keeps the installed value, and it counts as a failed fetch.
+    pub(crate) fn install<E: From<Error>>(
+        &mut self,
+        ticket: Ticket,
+        now: Reading,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(), E> {
+        let start = self.schedule.take(ticket)?;
+        let installed = self.accept(start, now, read);
+        self.schedule.settle(start, installed)
+    }
+
+    fn accept<E: From<Error>>(
+        &mut self,
+        start: Duration,
+        now: Reading,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(), E> {
         let now = self.schedule.time(now)?;
         (now < self.schedule.end(start)?).ok_or(Error::Stale)?;
-        let profile = self.profile.clone().with_key_set(bytes).map_err(Error::KeySet)?;
-        profile.has_keys().ok_or(Error::KeySet(jose::Error::Key))?;
-        self.installed = Some((start, profile));
+        self.installed = Some((start, read()?));
         Ok(())
+    }
+
+    /// Ends the fetch `ticket`, which failed.
+    pub(crate) fn fail(&mut self, ticket: Ticket) {
+        self.schedule.fail(ticket);
+    }
+
+    /// The installed value at `now`, while it is fresh.
+    pub(crate) fn view(&self, now: Reading) -> Result<&T, Error> {
+        let now = self.schedule.time(now)?;
+        let (start, value) = self.installed.as_ref().ok_or(Error::Missing)?;
+        (now < self.schedule.end(*start)?).ok_or(Error::Stale)?;
+        Ok(value)
     }
 }
 
@@ -493,6 +578,8 @@ struct Schedule {
     fetch: Option<(Ticket, Duration)>,
     /// The start of the last fetch that failed.
     failed: Option<Duration>,
+    /// The start of the last fetch, whatever its result.
+    started: Option<Duration>,
     tickets: u64,
 }
 
@@ -503,6 +590,7 @@ impl Schedule {
             floor: AtomicU64::new(0),
             fetch: None,
             failed: None,
+            started: None,
             tickets: 0,
         }
     }
@@ -518,9 +606,28 @@ impl Schedule {
         if due.is_some_and(|due| now < due) {
             return Ok(Refresh::Fresh);
         }
+        self.start(now)
+    }
+
+    /// Whether to fetch at `now` with no due time: a fetch unless one started less than the retry time ago.
+    fn refresh_now(&mut self, now: Reading) -> Result<Refresh, Error> {
+        let now = self.time(now)?;
+        let retry = self.freshness.retry;
+        if self
+            .started
+            .is_some_and(|start| start.checked_add(retry).is_none_or(|next| now < next))
+        {
+            return Ok(Refresh::Pending);
+        }
+        self.start(now)
+    }
+
+    /// Starts a fetch at `now`.
+    fn start(&mut self, now: Duration) -> Result<Refresh, Error> {
         self.tickets = self.tickets.checked_add(1).ok_or(Error::Time(TimeError::Overflow))?;
         let ticket = Ticket(self.tickets);
         self.fetch = Some((ticket, now));
+        self.started = Some(now);
         Ok(Refresh::Fetch(ticket))
     }
 
@@ -534,7 +641,7 @@ impl Schedule {
 
     /// Gives `installed`, the result of the install of the fetch that started at `start`. A refusal counts as a failed
     /// fetch.
-    fn settle(&mut self, start: Duration, installed: Result<(), Error>) -> Result<(), Error> {
+    fn settle<E>(&mut self, start: Duration, installed: Result<(), E>) -> Result<(), E> {
         self.failed = installed.is_err().then_some(start);
         installed
     }

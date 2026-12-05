@@ -10,7 +10,7 @@ use rsauthnz::id::{Human, Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    self, Binding, Callback, ClientAuth, Config, Fetched, Intent, IssParameter, Issuer, ResponseMode,
+    self, Binding, Callback, ClientAuth, Config, Fetched, Intent, IssParameter, Issuer, Metadata, ResponseMode,
 };
 use rsauthnz::passkey::{Error, User, UserHandle};
 use rsauthnz::recovery::Methods;
@@ -59,13 +59,15 @@ fn issuer(issuer: &str) -> Issuer {
         issuer,
         client_id: "client",
         client_auth: ClientAuth::Basic("secret"),
-        authorization_endpoint: &authorize,
-        token_endpoint: &token,
         redirect_uri: &redirect,
         response_mode: ResponseMode::Query,
-        iss_parameter: IssParameter::Required,
         algorithms: &[Algorithm::Ed25519],
-        key_set: set.as_bytes(),
+        metadata: Metadata::Static {
+            authorization_endpoint: &authorize,
+            token_endpoint: &token,
+            iss_parameter: IssParameter::Required,
+            key_set: set.as_bytes(),
+        },
     };
     Issuer::new(&config, Limits::default()).expect("an issuer")
 }
@@ -154,7 +156,7 @@ impl World {
             status: 200,
             body: body.as_bytes(),
         };
-        exchange.finish(Ok(fetched), at(seconds))
+        exchange.finish(&self.oidc, Ok(fetched), at(seconds))
     }
 
     /// The verified sign-in of `subject` at `issuer` for `intent`, started at `seconds` and finished one second later.

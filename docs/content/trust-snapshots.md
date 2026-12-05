@@ -100,6 +100,9 @@ time of issue, so its age starts at the start of its fetch: the latest time of t
    for the issuer, never from an address in a token. Give the bytes to `keys.install(ticket, &bytes, now)`, or the
    failure to `keys.fail(ticket)`.
 3. Call `keys.view(now)`. It gives the profile with the keys of the installed set while the set is fresh.
+4. When a token names a key that the set lacks, such as after a rotation of the keys of the issuer, call
+   `keys.unknown_key(now)`. It gives `Refresh::Fetch(ticket)` unless a fetch started less than `retry` ago, so a flood
+   of such tokens makes at most one fetch in each `retry`. Install the fetch, and check the token again.
 
 `install` refuses a set that is not a JWK set within the bounds of `jose::Profile::with_key_set`, or that has no key of
 the algorithm of the profile, with `Error::KeySet`. It refuses a fetch that started `max_age` or more ago with

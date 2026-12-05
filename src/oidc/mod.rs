@@ -6,15 +6,20 @@
 //! The engine does no I/O. The host makes each fetch, with its own deadline, and gives back a complete payload or a
 //! typed failure:
 //!
-//! 1. [`RelyingParty::start`] proposes a one-use login transaction for its [`Intent`]: a sign-in, a sign-up, or a link.
+//! 1. For an issuer of [`Metadata::Discovery`], [`RelyingParty::refresh`] gives the fetch of its discovery document,
+//!    then of its key set, and [`RelyingParty::install`] installs each one. The discovery document must name the
+//!    configured issuer. The key set comes from its `jwks_uri`, never from an address in a token.
+//! 2. [`RelyingParty::start`] proposes a one-use login transaction for its [`Intent`]: a sign-in, a sign-up, or a link.
 //!    Its commit writes the transaction record, and [`Login::release`] then gives the [`Binding`] for a cookie of the
 //!    browser and the address of the authorization request. Send the browser there.
-//! 2. The provider sends the browser to the redirect URI of the issuer. [`RelyingParty::callback`] checks the response
+//! 3. The provider sends the browser to the redirect URI of the issuer. [`RelyingParty::callback`] checks the response
 //!    against the transaction of the cookie: the `state`, the redirect URI, the response mode, and the `iss` response
 //!    parameter. It gives the [`TokenRequest`]. The host sends it to the token endpoint.
-//! 3. [`Exchange::finish`] takes the completed token response, verifies the ID token with the keys and the algorithm
-//!    list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence and the transaction.
-//! 4. The site commits the transition of the intent, which consumes the transaction: a sign-in or a sign-up
+//! 4. [`Exchange::finish`] takes the completed token response, verifies the ID token with the current keys and the
+//!    algorithm list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence and the transaction. An ID
+//!    token whose key the fetched set lacks gives [`Error::UnknownKey`]: [`RelyingParty::unknown_key`] gives one
+//!    fetch of the key set, and the finish runs again.
+//! 5. The site commits the transition of the intent, which consumes the transaction: a sign-in or a sign-up
 //!    ([`passkey::RelyingParty::provider_sign_in`]), or a link ([`passkey::RelyingParty::link`]). A provider identity
 //!    is the pair of the issuer and the subject. An email address never links an account ([`crate::account::Link`]).
 //!
@@ -24,32 +29,40 @@
 //! callback in another browser refuses.
 //!
 //! ```
+//! use core::time::Duration;
+//!
 //! use rsauthnz::crypto::Algorithm;
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::oidc::{ClientAuth, Config, Error, IssParameter, Issuer, RelyingParty, ResponseMode};
+//! use rsauthnz::oidc::{ClientAuth, Config, Issuer, Metadata, Refresh, RelyingParty, ResponseMode};
+//! use rsauthnz::time::{Reading, ReadingSource};
+//! use rsauthnz::trust::Freshness;
 //!
-//! // The JWK set of the provider: here the Ed25519 key of RFC 8037, appendix A.
-//! let key_set = br#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}"#;
+//! // Discovery and the key set end after one hour, and a failed fetch waits 60 seconds.
+//! let freshness = Freshness {
+//!     max_age: Duration::from_secs(3600),
+//!     uncertainty: Duration::from_secs(5),
+//!     propagation: Duration::from_secs(3605),
+//!     retry: Duration::from_secs(60),
+//! };
 //! let config = Config {
 //!     issuer: "https://accounts.example",
 //!     client_id: "app-client",
 //!     client_auth: ClientAuth::Basic("the client secret"),
-//!     authorization_endpoint: "https://accounts.example/authorize",
-//!     token_endpoint: "https://accounts.example/token",
 //!     redirect_uri: "https://app.example/oidc/accounts",
 //!     response_mode: ResponseMode::Query,
-//!     iss_parameter: IssParameter::Required,
-//!     algorithms: &[Algorithm::Ed25519],
-//!     key_set,
+//!     algorithms: &[Algorithm::Es256, Algorithm::Rs256],
+//!     metadata: Metadata::Discovery(freshness),
 //! };
 //! let issuer = Issuer::new(&config, Limits::default())?;
-//! let rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
+//! let mut rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
 //!
-//! // An algorithm with no key in the key set refuses the configuration.
-//! let es256 = Config { algorithms: &[Algorithm::Es256], ..config };
-//! assert!(matches!(Issuer::new(&es256, Limits::default()), Err(Error::Keys(_))));
-//! # let _ = rp;
+//! // The first fetch is the discovery document of the configured issuer.
+//! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
+//! let Refresh::Fetch(fetch) = rp.refresh("https://accounts.example", now)? else {
+//!     panic!("a fetch is due");
+//! };
+//! assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configuration");
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
@@ -79,6 +92,7 @@ use crate::store::driver::Plan;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use crate::trust::{self, Freshness, KeySet, Refreshed, Ticket};
 
 /// The lifetime of a login transaction: 10 minutes from its start.
 pub const LOGIN_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -125,6 +139,19 @@ const TOKEN_RESPONSE: json::Limits = json::Limits {
     string_bytes_max: 16 * 1024,
     members_max: 32,
     elements_max: 16,
+    number_digits_max: 20,
+};
+
+/// The most bytes of a discovery document.
+pub const DISCOVERY_BYTES_MAX: usize = DISCOVERY.input_bytes_max as usize;
+
+/// The limits of a discovery document. Each member that the engine does not read is skipped.
+const DISCOVERY: json::Limits = json::Limits {
+    input_bytes_max: 64 * 1024,
+    depth_max: 4,
+    string_bytes_max: 4096,
+    members_max: 128,
+    elements_max: 64,
     number_digits_max: 20,
 };
 
@@ -190,40 +217,87 @@ pub struct Config<'a> {
     pub client_id: &'a str,
     /// The client authentication at the token endpoint.
     pub client_auth: ClientAuth<'a>,
-    /// The authorization endpoint: `https://`, with an optional query and no fragment.
-    pub authorization_endpoint: &'a str,
-    /// The token endpoint: `https://`, with an optional query and no fragment.
-    pub token_endpoint: &'a str,
     /// The redirect URI of this issuer alone: `https://`, with no fragment. No other issuer of the relying party has it.
     pub redirect_uri: &'a str,
     /// The response mode.
     pub response_mode: ResponseMode,
-    /// Whether the issuer advertises the `iss` response parameter.
-    pub iss_parameter: IssParameter,
-    /// The algorithms of the ID tokens of the issuer, from its trusted metadata. An ID token of another algorithm
-    /// refuses.
+    /// The algorithms that the ID tokens of the issuer can have. Discovery can only narrow the list: an ID token of an
+    /// algorithm that the list or the discovery document lacks refuses.
     pub algorithms: &'a [Algorithm],
-    /// The JWK set of the issuer ([`jose::Profile::with_key_set`]).
-    pub key_set: &'a [u8],
+    /// The source of the endpoints and the keys.
+    pub metadata: Metadata<'a>,
 }
 
-/// A checked issuer: its configuration, and one JOSE profile for each algorithm of its list.
+/// The source of the metadata and the keys of an issuer.
+#[derive(Clone, Copy, Debug)]
+pub enum Metadata<'a> {
+    /// The metadata of the configuration, with a key set that changes only with the configuration, such as for a
+    /// provider whose keys the host pins.
+    Static {
+        /// The authorization endpoint: `https://`, with an optional query and no fragment.
+        authorization_endpoint: &'a str,
+        /// The token endpoint: `https://`, with an optional query and no fragment.
+        token_endpoint: &'a str,
+        /// Whether the issuer advertises the `iss` response parameter.
+        iss_parameter: IssParameter,
+        /// The JWK set of the issuer ([`jose::Profile::with_key_set`]).
+        key_set: &'a [u8],
+    },
+    /// The discovery document of the issuer at `{issuer}/.well-known/openid-configuration`
+    /// ([OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html)), and the JWK set at
+    /// its `jwks_uri`. The host fetches both ([`RelyingParty::refresh`]), and each one ends after the maximum age of
+    /// these times.
+    Discovery(Freshness),
+}
+
+/// A checked issuer: its configuration, and the source of its metadata and its keys.
 pub struct Issuer {
     id: Box<str>,
     client_id: Box<str>,
     secret: SecretVec,
     post: bool,
-    authorization: Box<str>,
-    token: Box<str>,
     redirect: Box<str>,
     mode: ResponseMode,
+    source: Source,
+}
+
+/// The endpoints of an issuer, and the algorithms of its ID tokens.
+#[derive(Debug)]
+struct Endpoints {
+    authorization: Box<str>,
+    token: Box<str>,
     iss: IssParameter,
-    profiles: Vec<jose::Profile>,
+    /// The configured algorithms, narrowed by discovery.
+    algorithms: Vec<Algorithm>,
+}
+
+/// The source of the metadata and the keys of an issuer.
+#[derive(Debug)]
+enum Source {
+    /// The metadata of the configuration, and one JOSE profile with its keys for each configured algorithm.
+    Static {
+        endpoints: Endpoints,
+        profiles: Vec<jose::Profile>,
+    },
+    /// The fetched discovery document and key set.
+    Discovery(Box<Discovery>),
+}
+
+/// The fetched metadata of an issuer of [`Metadata::Discovery`].
+#[derive(Debug)]
+struct Discovery {
+    /// The configured algorithms.
+    configured: Vec<Algorithm>,
+    /// The address of the discovery document.
+    document: Box<str>,
+    /// The endpoints of the discovery document, and its `jwks_uri`.
+    metadata: Refreshed<(Endpoints, Box<str>)>,
+    keys: KeySet,
 }
 
 impl Issuer {
-    /// Checks `config`, and reads the keys of its key set for each algorithm of its list. `limits` bound the signature
-    /// checks of each ID token.
+    /// Checks `config`. Static metadata reads the keys of its key set for each algorithm of the list. `limits` bound the
+    /// signature checks of each ID token.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). A P-256 key checks its point, and an RSA key its modulus.
     ///
@@ -231,8 +305,9 @@ impl Issuer {
     ///
     /// [`Error::Config`] if an address is not of its form, a client value is empty, longer than
     /// [`CONFIG_BYTES_MAX`], or has a byte that is not visible ASCII or a space, or the algorithm list is empty, longer than
-    /// [`ALGORITHMS_MAX`], or names an algorithm twice. [`Error::Keys`] if the key set refuses, or gives no key for an
-    /// algorithm of the list.
+    /// [`ALGORITHMS_MAX`], or names an algorithm twice. [`Error::Keys`] if a static key set refuses, or gives no key for
+    /// an algorithm of the list. [`Error::Trust`] with [`trust::Error::Freshness`] for times of discovery that cannot
+    /// keep their promises.
     pub fn new(config: &Config<'_>, limits: Limits) -> Result<Self, Error> {
         let id = address(config.issuer, Part::Issuer)?;
         // A client ID and a secret are VSCHAR (RFC 6749, appendix A): visible ASCII and the space.
@@ -253,23 +328,48 @@ impl Issuer {
         let mut profiles = Vec::with_capacity(algorithms.len());
         for &algorithm in algorithms {
             let profile = jose::Profile::new(algorithm, jose::Kind::Jwt, &id, config.client_id, limits)
-                .map_err(|_| Error::Config)?
-                .with_key_set(config.key_set)
-                .map_err(Error::Keys)?;
-            profile.has_keys().ok_or(Error::Keys(jose::Error::Key))?;
+                .map_err(|_| Error::Config)?;
             profiles.push(profile);
         }
+        let source = match config.metadata {
+            Metadata::Static {
+                authorization_endpoint,
+                token_endpoint,
+                iss_parameter,
+                key_set,
+            } => {
+                let mut keyed = Vec::with_capacity(profiles.len());
+                for profile in profiles {
+                    let profile = profile.with_key_set(key_set).map_err(Error::Keys)?;
+                    profile.has_keys().ok_or(Error::Keys(jose::Error::Key))?;
+                    keyed.push(profile);
+                }
+                let endpoints = Endpoints {
+                    authorization: address(authorization_endpoint, Part::Endpoint)?,
+                    token: address(token_endpoint, Part::Endpoint)?,
+                    iss: iss_parameter,
+                    algorithms: algorithms.to_vec(),
+                };
+                Source::Static {
+                    endpoints,
+                    profiles: keyed,
+                }
+            }
+            Metadata::Discovery(freshness) => Source::Discovery(Box::new(Discovery {
+                configured: algorithms.to_vec(),
+                document: format!("{}/.well-known/openid-configuration", id.trim_end_matches('/')).into(),
+                metadata: Refreshed::new(freshness)?,
+                keys: KeySet::of(profiles, freshness)?,
+            })),
+        };
         Ok(Self {
             id,
             client_id: config.client_id.into(),
             secret: SecretVec::from_vec(secret.as_bytes().to_vec()),
             post,
-            authorization: address(config.authorization_endpoint, Part::Endpoint)?,
-            token: address(config.token_endpoint, Part::Endpoint)?,
             redirect: address(config.redirect_uri, Part::Redirect)?,
             mode: config.response_mode,
-            iss: config.iss_parameter,
-            profiles,
+            source,
         })
     }
 
@@ -284,6 +384,28 @@ impl Issuer {
     pub fn redirect_uri(&self) -> &str {
         &self.redirect
     }
+
+    /// The endpoints of the issuer at `now`: the static ones, or the ones of the fresh discovery document.
+    fn endpoints(&self, now: Reading) -> Result<&Endpoints, Error> {
+        match &self.source {
+            Source::Static { endpoints, .. } => Ok(endpoints),
+            Source::Discovery(discovery) => Ok(&discovery.metadata.view(now)?.0),
+        }
+    }
+
+    /// The profiles with keys of each algorithm of the ID tokens at `now`, and whether the host fetches the key set.
+    fn verifiers(&self, now: Reading) -> Result<(Vec<&jose::Profile>, bool), Error> {
+        let algorithms = &self.endpoints(now)?.algorithms;
+        let (profiles, fetched) = match &self.source {
+            Source::Static { profiles, .. } => (profiles.as_slice(), false),
+            Source::Discovery(discovery) => (discovery.keys.views(now)?, true),
+        };
+        let allowed = profiles
+            .iter()
+            .filter(|profile| algorithms.contains(&profile.algorithm()))
+            .collect();
+        Ok((allowed, fetched))
+    }
 }
 
 // The client secret never enters `Debug`.
@@ -294,8 +416,81 @@ impl fmt::Debug for Issuer {
             .field("client_id", &self.client_id)
             .field("redirect", &self.redirect)
             .field("mode", &self.mode)
-            .field("iss", &self.iss)
             .finish_non_exhaustive()
+    }
+}
+
+/// The discovery document of an issuer, as [`RelyingParty::install`] reads it.
+#[derive(Default)]
+struct Discovered {
+    issuer: Option<String>,
+    authorization: Option<String>,
+    token: Option<String>,
+    jwks: Option<String>,
+    iss: bool,
+    algorithms: Vec<Algorithm>,
+}
+
+impl Discovered {
+    /// The endpoints and the `jwks_uri` of the discovery document `body` of the issuer `id`, with the algorithms of
+    /// `configured` that it names.
+    fn read(id: &str, configured: &[Algorithm], body: &[u8]) -> Result<(Endpoints, Box<str>), Error> {
+        let mut scratch = [Slot::EMPTY; SLOTS];
+        let document = json::read(body, &DISCOVERY, IJson, &mut scratch, |reader| {
+            let mut document = Self::default();
+            let mut members = reader.value().members()?;
+            while let Some((name, value)) = members.next()? {
+                if name == "authorization_response_iss_parameter_supported" {
+                    document.iss = value.bool()?;
+                } else if name == "id_token_signing_alg_values_supported" {
+                    let mut items = value.elements()?;
+                    while let Some(item) = items.next()? {
+                        let named = item.str()?;
+                        let algorithm = configured.iter().find(|algorithm| jose::names(**algorithm, named));
+                        if let Some(&algorithm) = algorithm
+                            && !document.algorithms.contains(&algorithm)
+                        {
+                            document.algorithms.push(algorithm);
+                        }
+                    }
+                } else {
+                    let slot = if name == "issuer" {
+                        &mut document.issuer
+                    } else if name == "authorization_endpoint" {
+                        &mut document.authorization
+                    } else if name == "token_endpoint" {
+                        &mut document.token
+                    } else if name == "jwks_uri" {
+                        &mut document.jwks
+                    } else {
+                        continue;
+                    };
+                    *slot = Some(text(value.str()?)?);
+                }
+            }
+            Ok(document)
+        })
+        .map_err(|_| Error::Document)?;
+        (document.issuer.as_deref() == Some(id)).ok_or(Error::Discovered)?;
+        let endpoint =
+            |text: Option<String>| address(&text.ok_or(Error::Document)?, Part::Endpoint).map_err(|_| Error::Document);
+        let endpoints = Endpoints {
+            authorization: endpoint(document.authorization)?,
+            token: endpoint(document.token)?,
+            iss: if document.iss {
+                IssParameter::Required
+            } else {
+                IssParameter::Optional
+            },
+            // The order of the configuration, so the configuration decides the order of the checks.
+            algorithms: configured
+                .iter()
+                .copied()
+                .filter(|algorithm| document.algorithms.contains(algorithm))
+                .collect(),
+        };
+        (!endpoints.algorithms.is_empty()).ok_or(Error::Document)?;
+        Ok((endpoints, endpoint(document.jwks)?))
     }
 }
 
@@ -354,6 +549,163 @@ impl RelyingParty {
         })
     }
 
+    /// The issuers of the relying party, in the order of [`Self::new`].
+    #[must_use]
+    pub fn issuers(&self) -> &[Issuer] {
+        &self.issuers
+    }
+
+    /// The issuer with the identifier `id`.
+    fn issuer(&self, id: &str) -> Option<&Issuer> {
+        self.issuers.iter().find(|issuer| *issuer.id == *id)
+    }
+
+    /// Whether the host fetches a document of the issuer `issuer` at `now`. An issuer of [`Metadata::Discovery`]
+    /// fetches its discovery document first, then its key set from the `jwks_uri` of the document. Each one is due
+    /// with no installed value and after half of its maximum age, and one fetch of each is in flight at a time, as for a
+    /// [trust snapshot](crate::trust). An issuer of [`Metadata::Static`] fetches nothing.
+    ///
+    /// Fetch the address of [`Fetch::url`] with a `GET`, under the egress policy of the host, and give the result to
+    /// [`Self::install`]. No address comes from a request or a token.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Issuer`] if the relying party has no issuer `issuer`, and [`Error::Trust`] for a reading with no bound
+    /// or with a larger bound than the declared uncertainty.
+    pub fn refresh(&mut self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
+        let (at, issuer) = self.issuer_mut(issuer)?;
+        let Source::Discovery(found) = &mut issuer.source else {
+            return Ok(Refresh::Fresh);
+        };
+        let Discovery {
+            document,
+            metadata,
+            keys,
+            ..
+        } = &mut **found;
+        let discovery = metadata.refresh(now)?;
+        if let trust::Refresh::Fetch(ticket) = discovery {
+            return Ok(Refresh::Fetch(Fetch {
+                issuer: at,
+                document: Document::Discovery,
+                ticket,
+                url: document.clone(),
+            }));
+        }
+        let Ok((_, jwks)) = metadata.view(now) else {
+            return Ok(Refresh::Pending);
+        };
+        Ok(match (keys.refresh(now)?, discovery) {
+            (trust::Refresh::Fetch(ticket), _) => Refresh::Fetch(Fetch {
+                issuer: at,
+                document: Document::Keys,
+                ticket,
+                url: jwks.clone(),
+            }),
+            (trust::Refresh::Pending, _) | (_, trust::Refresh::Pending) => Refresh::Pending,
+            (trust::Refresh::Fresh, _) => Refresh::Fresh,
+        })
+    }
+
+    /// Whether the host fetches the key set of the issuer `issuer` at `now` because an ID token named a key that the set
+    /// lacks ([`Error::UnknownKey`]). It gives a fetch unless one started less than the retry time of the issuer ago, so
+    /// a flood of tokens with unknown keys makes at most one fetch in each retry time. An issuer of [`Metadata::Static`]
+    /// fetches nothing.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::refresh`].
+    pub fn unknown_key(&mut self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
+        let (at, issuer) = self.issuer_mut(issuer)?;
+        let Source::Discovery(found) = &mut issuer.source else {
+            return Ok(Refresh::Fresh);
+        };
+        let Discovery { metadata, keys, .. } = &mut **found;
+        let Ok((_, jwks)) = metadata.view(now) else {
+            return Ok(Refresh::Pending);
+        };
+        Ok(match keys.unknown_key(now)? {
+            trust::Refresh::Fetch(ticket) => Refresh::Fetch(Fetch {
+                issuer: at,
+                document: Document::Keys,
+                ticket,
+                url: jwks.clone(),
+            }),
+            trust::Refresh::Pending | trust::Refresh::Fresh => Refresh::Pending,
+        })
+    }
+
+    /// Installs the result `fetched` of `fetch` at `now`. Only a complete `200` body installs, and a refusal keeps the
+    /// installed document and counts as a failed fetch, as a failure does. A discovery document installs when its
+    /// `issuer` is the issuer of the configuration, its `authorization_endpoint`, `token_endpoint`, and `jwks_uri` are
+    /// `https://` addresses, and its `id_token_signing_alg_values_supported` names an algorithm of the configuration.
+    /// Its `authorization_response_iss_parameter_supported` gives the [`IssParameter`]. A key set installs as
+    /// [`KeySet::install`] gives it.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One JSON read of at most [`DISCOVERY_BYTES_MAX`] bytes, or
+    /// one trusted key for each key of the set and algorithm.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Fetch`] if the fetch failed: no part of its body is read.
+    /// - [`Error::Document`] if the status is not `200`, or the discovery document is not a JSON object within
+    ///   [`DISCOVERY_BYTES_MAX`], lacks an endpoint, has an address that is not of its form, or names no algorithm of
+    ///   the configuration.
+    /// - [`Error::Discovered`] if the discovery document names another issuer.
+    /// - [`Error::Trust`] if the key set refuses ([`trust::Error::KeySet`]), the fetch started the maximum age or more
+    ///   ago ([`trust::Error::Stale`]), `fetch` is not the fetch in flight ([`trust::Error::Ticket`]), or the reading
+    ///   refuses.
+    pub fn install(
+        &mut self,
+        fetch: Fetch,
+        fetched: Result<Fetched<'_>, FetchError>,
+        now: Reading,
+    ) -> Result<(), Error> {
+        let issuer = self.issuers.get_mut(fetch.issuer).ok_or(Error::Issuer)?;
+        let Source::Discovery(found) = &mut issuer.source else {
+            return Err(Error::Issuer);
+        };
+        let Discovery {
+            configured,
+            metadata,
+            keys,
+            ..
+        } = &mut **found;
+        let body = match fetched {
+            Ok(Fetched { status: 200, body }) => Ok(body),
+            Ok(_) => Err(Error::Document),
+            Err(error) => Err(Error::Fetch(error)),
+        };
+        match (fetch.document, body) {
+            (Document::Discovery, Ok(body)) => {
+                let id = &issuer.id;
+                metadata.install(fetch.ticket, now, || Discovered::read(id, configured, body))
+            }
+            (Document::Keys, Ok(body)) => Ok(keys.install(fetch.ticket, body, now)?),
+            (Document::Discovery, Err(error)) => {
+                metadata.fail(fetch.ticket);
+                Err(error)
+            }
+            (Document::Keys, Err(error)) => {
+                keys.fail(fetch.ticket);
+                Err(error)
+            }
+        }
+    }
+
+    /// The index and the issuer with the identifier `id`.
+    fn issuer_mut(&mut self, id: &str) -> Result<(usize, &mut Issuer), Error> {
+        self.issuers
+            .iter_mut()
+            .enumerate()
+            .find(|(_, issuer)| *issuer.id == *id)
+            .ok_or(Error::Issuer)
+    }
+
     /// Proposes a login transaction for `intent` with the issuer `issuer`, which asks for an authentication no older than
     /// `max_age` when it is set. The commit writes the transaction record, which holds the intent and ends after
     /// [`LOGIN_LIFETIME`]. Its audit names the workload of the site for a sign-in and a sign-up, and the signed-in
@@ -371,7 +723,8 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
-    /// [`Error::Issuer`] if the relying party has no issuer `issuer`. [`Error::Name`] if the display name of a sign-up is
+    /// [`Error::Issuer`] if the relying party has no issuer `issuer`. [`Error::Trust`] if the discovery document of the
+    /// issuer is missing or stale: refresh it ([`Self::refresh`]). [`Error::Name`] if the display name of a sign-up is
     /// empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails the
     /// [text check](crate::text::check). [`Error::Time`] if `now` has no bound or a time overflows, and
     /// [`Error::Transition`] for the proposal.
@@ -389,6 +742,7 @@ impl RelyingParty {
             .find(|known| *known.id == *issuer)
             .ok_or(Error::Issuer)?;
         now.latest().map_err(Error::Time)?;
+        let endpoints = issuer.endpoints(now)?;
         let (actor, purpose) = match intent {
             Intent::SignIn(site) => (site, Purpose::SignIn),
             Intent::SignUp(site, user) => {
@@ -449,7 +803,7 @@ impl RelyingParty {
                 data: data.into_boxed_slice(),
             })
             .map_err(Error::Transition)?;
-        let url = issuer.authorization_url(&binding, max_age);
+        let url = issuer.authorization_url(endpoints, &binding, max_age);
         Ok((
             proposal,
             Plan::default(),
@@ -488,7 +842,7 @@ impl RelyingParty {
         callback: Callback<'_>,
         binding: &Binding,
         now: Reading,
-    ) -> Result<Exchange<'_>, Failure<S::Error>> {
+    ) -> Result<Exchange, Failure<S::Error>> {
         let (params, mode) = match callback {
             Callback::Query(query) => (query.as_bytes(), ResponseMode::Query),
             Callback::Form(body) => (body, ResponseMode::FormPost),
@@ -510,15 +864,16 @@ impl RelyingParty {
         let (issuer, max_age, created, purpose) = self.parse(&record).ok_or(Error::Record)?;
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
         (issuer.mode == mode).ok_or(Error::ResponseMode)?;
+        let endpoints = issuer.endpoints(now)?;
         match iss {
             Some(iss) => (iss.as_str() == &*issuer.id).ok_or(Error::Mixup)?,
-            None => (issuer.iss == IssParameter::Optional).ok_or(Error::Mixup)?,
+            None => (endpoints.iss == IssParameter::Optional).ok_or(Error::Mixup)?,
         }
         error.is_none().ok_or(Error::Provider)?;
         let code = code.ok_or(Error::Malformed)?;
-        let request = issuer.token_request(code.as_str(), binding);
+        let request = issuer.token_request(endpoints, code.as_str(), binding);
         Ok(Exchange {
-            issuer,
+            issuer: issuer.id.clone(),
             request,
             nonce: binding.value(NONCE),
             max_age,
@@ -571,10 +926,10 @@ impl RelyingParty {
 }
 
 impl Issuer {
-    /// The address of the authorization request of `binding`.
-    fn authorization_url(&self, binding: &Binding, max_age: Option<Duration>) -> String {
+    /// The address of the authorization request of `binding` at the endpoint of `endpoints`.
+    fn authorization_url(&self, endpoints: &Endpoints, binding: &Binding, max_age: Option<Duration>) -> String {
         let challenge = base64url(&crypto::sha256(&binding.value(VERIFIER)));
-        let mut url = String::from(&*self.authorization);
+        let mut url = String::from(&*endpoints.authorization);
         url.push(if url.contains('?') { '&' } else { '?' });
         let mut form = Form::new(url);
         form.pair("response_type", "code");
@@ -594,14 +949,15 @@ impl Issuer {
         form.into_string()
     }
 
-    /// The token request of the authorization code `code`, with the PKCE verifier of `binding`.
-    fn token_request(&self, code: &str, binding: &Binding) -> TokenRequest {
-        cleared(|| self.token_request_of(code, binding))
+    /// The token request of the authorization code `code` at the endpoint of `endpoints`, with the PKCE verifier of
+    /// `binding`.
+    fn token_request(&self, endpoints: &Endpoints, code: &str, binding: &Binding) -> TokenRequest {
+        cleared(|| self.token_request_of(&endpoints.token, code, binding))
     }
 
     /// The token request of [`Self::token_request`], in the frames that [`cleared`] zeroes: its form and its
     /// authorization hold the client secret and the code verifier.
-    fn token_request_of(&self, code: &str, binding: &Binding) -> TokenRequest {
+    fn token_request_of(&self, token: &str, code: &str, binding: &Binding) -> TokenRequest {
         let mut form = Form::new(String::new());
         form.pair("grant_type", "authorization_code");
         form.pair("code", code);
@@ -633,11 +989,48 @@ impl Issuer {
             Some(SecretVec::from_vec([b"Basic ".as_slice(), &out].concat()))
         };
         TokenRequest {
-            url: self.token.clone(),
+            url: token.into(),
             authorization,
             body: SecretVec::from_vec(form.into_string().into_bytes()),
         }
     }
+}
+
+/// What the host does for an issuer after [`RelyingParty::refresh`] or [`RelyingParty::unknown_key`].
+#[derive(Debug)]
+pub enum Refresh {
+    /// Fetch the document at [`Fetch::url`], and give the result to [`RelyingParty::install`].
+    Fetch(Fetch),
+    /// A fetch is in flight, the last one failed or started less than the retry time ago, or the discovery document
+    /// that names the key set is missing. Fetch nothing.
+    Pending,
+    /// Each document of the issuer is fresh, or the issuer has static metadata. Fetch nothing.
+    Fresh,
+}
+
+/// One fetch of a document of an issuer: its discovery document or its key set.
+#[derive(Debug)]
+pub struct Fetch {
+    issuer: usize,
+    document: Document,
+    ticket: Ticket,
+    url: Box<str>,
+}
+
+impl Fetch {
+    /// The address to fetch with a `GET`: the discovery address of the configured issuer, or the `jwks_uri` of its
+    /// installed discovery document.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
+/// The document of a fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Document {
+    Discovery,
+    Keys,
 }
 
 /// The secret of a login transaction: 32 random bytes in a cookie of the browser. `state`, `nonce`, and the PKCE
@@ -786,8 +1179,9 @@ pub enum FetchError {
 }
 
 /// A callback that passed its checks: the token request, and the transaction that the ID token must fit.
-pub struct Exchange<'a> {
-    issuer: &'a Issuer,
+pub struct Exchange {
+    /// The identifier of the issuer of the transaction.
+    issuer: Box<str>,
     request: TokenRequest,
     nonce: [u8; 43],
     max_age: Option<Duration>,
@@ -799,16 +1193,16 @@ pub struct Exchange<'a> {
     end: Duration,
 }
 
-impl Exchange<'_> {
+impl Exchange {
     /// The token request. The host sends it, and gives the result to [`Self::finish`].
     #[must_use]
     pub const fn request(&self) -> &TokenRequest {
         &self.request
     }
 
-    /// Verifies the token response `fetched` at `now`, and gives the sign-in. The response is `200` with a JSON
-    /// object that has an `id_token` and a `token_type` of `Bearer`. The ID token is verified with the keys of the
-    /// issuer, under its algorithm list, before any claim is used: `iss`, `aud` (with `azp` for more than one
+    /// Verifies the token response `fetched` with the current keys of the issuer in `rp` at `now`, and gives the
+    /// sign-in. The response is `200` with a JSON object that has an `id_token` and a `token_type` of `Bearer`. The ID
+    /// token is verified with the keys of the issuer, under its algorithm list, before any claim is used: `iss`, `aud` (with `azp` for more than one
     /// audience), `exp`, `nbf`, `iat` within [`CLOCK_SKEW_MAX`] of the transaction and of `now`, the `nonce` of the
     /// transaction, `sub`, and `auth_time` against the maximum age of the start. The engine keeps no provider token.
     ///
@@ -821,16 +1215,27 @@ impl Exchange<'_> {
     ///   [`TOKEN_RESPONSE_BYTES_MAX`].
     /// - [`Error::IdToken`] if the ID token refuses: another algorithm than the list of the issuer, another key, a
     ///   signature that does not verify, another issuer or audience, or a token that expired.
+    /// - [`Error::UnknownKey`] if no key of the fetched key set of the issuer verifies the ID token, such as after a
+    ///   rotation of the keys of the provider. Call [`RelyingParty::unknown_key`], install its fetch, and finish again
+    ///   with the same response. A second refusal after a fresh key set refuses the sign-in.
+    /// - [`Error::Trust`] if the discovery document or the key set of the issuer is missing or stale, and
+    ///   [`Error::Record`] if `rp` no longer has the issuer.
     /// - [`Error::AuthorizedParty`], [`Error::Nonce`], [`Error::IssuedAt`], [`Error::AuthTime`], and [`Error::Claims`]
     ///   for the claims of the ID token. [`Error::Time`] if `now` has no bound.
-    pub fn finish(self, fetched: Result<Fetched<'_>, FetchError>, now: Reading) -> Result<SignIn, Error> {
+    pub fn finish(
+        &self,
+        rp: &RelyingParty,
+        fetched: Result<Fetched<'_>, FetchError>,
+        now: Reading,
+    ) -> Result<SignIn, Error> {
         let fetched = fetched.map_err(Error::Fetch)?;
         (fetched.status == 200).ok_or(Error::Token)?;
+        let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let token = id_token(fetched.body)?;
-        let jwt = self.verify(&token, now)?;
+        let jwt = verify(issuer, &token, now)?;
         let claims = jwt.claims();
         let extra = Extra::parse(jwt.jws().payload())?;
-        let client_id = &*self.issuer.client_id;
+        let client_id = &*issuer.client_id;
         match extra.azp.as_deref() {
             Some(azp) => (azp == client_id).ok_or(Error::AuthorizedParty)?,
             None => (claims.aud.len() == 1).ok_or(Error::AuthorizedParty)?,
@@ -854,43 +1259,46 @@ impl Exchange<'_> {
         }
         Ok(SignIn {
             evidence: Federated {
-                issuer: self.issuer.id.clone(),
+                issuer: issuer.id.clone(),
                 subject,
                 auth_time,
                 acr: extra.acr,
                 amr: extra.amr,
                 time: now,
             },
-            purpose: self.purpose,
+            purpose: self.purpose.clone(),
             max_age: self.max_age,
-            key: self.key,
-            version: self.version,
+            key: self.key.clone(),
+            version: self.version.clone(),
             end: self.end,
         })
     }
-
-    /// The ID token `token` under the profile of its algorithm, or the refusal of the first profile that took its
-    /// algorithm. Each other profile refuses before signature work.
-    fn verify(&self, token: &str, now: Reading) -> Result<jose::Jwt, Error> {
-        let mut refusal = jose::Error::Algorithm;
-        for profile in &self.issuer.profiles {
-            match profile.verify_jwt(token, now) {
-                Ok(jwt) => return Ok(jwt),
-                Err(jose::Error::Algorithm) => {}
-                Err(error) => {
-                    refusal = error;
-                    break;
-                }
-            }
-        }
-        Err(Error::IdToken(refusal))
-    }
 }
 
-impl fmt::Debug for Exchange<'_> {
+/// The ID token `token` of `issuer` under the profile of its algorithm at `now`, or the refusal of the first profile
+/// that took its algorithm. Each other profile refuses before signature work. A token that no key of a fetched key set
+/// verifies refuses with [`Error::UnknownKey`].
+fn verify(issuer: &Issuer, token: &str, now: Reading) -> Result<jose::Jwt, Error> {
+    let (profiles, fetched) = issuer.verifiers(now)?;
+    let mut refusal = jose::Error::Algorithm;
+    for profile in profiles {
+        match profile.verify_jwt(token, now) {
+            Ok(jwt) => return Ok(jwt),
+            Err(jose::Error::Algorithm) => {}
+            Err(jose::Error::Key) if fetched => return Err(Error::UnknownKey),
+            Err(error) => {
+                refusal = error;
+                break;
+            }
+        }
+    }
+    Err(Error::IdToken(refusal))
+}
+
+impl fmt::Debug for Exchange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Exchange")
-            .field("issuer", &self.issuer.id)
+            .field("issuer", &self.issuer)
             .field("request", &self.request)
             .finish_non_exhaustive()
     }
@@ -1149,8 +1557,19 @@ pub enum Error {
     Mixup,
     /// The provider answered with an error, such as `access_denied`. Start again if the human asks.
     Provider,
-    /// The fetch of the token response failed. No part of its body counts.
+    /// The fetch of the token response, a discovery document, or a key set failed. No part of its body counts.
     Fetch(FetchError),
+    /// A fetched discovery document or key set has another status than `200`, or the discovery document is not valid:
+    /// not a JSON object within [`DISCOVERY_BYTES_MAX`], an endpoint that is missing or not of its form, or no
+    /// algorithm of the configuration. The installed document stays.
+    Document,
+    /// The discovery document names another issuer than the configured one. The installed document stays.
+    Discovered,
+    /// The discovery document or the key set of the issuer is missing, stale, or refused. The error gives the cause.
+    Trust(trust::Error),
+    /// No key of the fetched key set of the issuer verifies the ID token. Refresh the key set
+    /// ([`RelyingParty::unknown_key`]) and finish again.
+    UnknownKey,
     /// The token response is not `200`, or is not a JSON object with an `id_token` and a `token_type` of `Bearer`.
     Token,
     /// The ID token refuses. The error gives the cause.
@@ -1179,7 +1598,15 @@ impl Recover for Error {
     /// configuration.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Config | Self::Keys(_) | Self::Issuer | Self::Name | Self::Record | Self::Time(_) => Recovery::Refuse,
+            Self::Config
+            | Self::Keys(_)
+            | Self::Issuer
+            | Self::Name
+            | Self::Record
+            | Self::Time(_)
+            | Self::Document
+            | Self::Discovered
+            | Self::Trust(_) => Recovery::Refuse,
             Self::Transition(error) => error.recovery(),
             Self::Malformed
             | Self::State
@@ -1190,6 +1617,7 @@ impl Recover for Error {
             | Self::Mixup
             | Self::Provider
             | Self::Fetch(_)
+            | Self::UnknownKey
             | Self::Token
             | Self::IdToken(_)
             | Self::AuthorizedParty
@@ -1216,7 +1644,11 @@ impl fmt::Display for Error {
             Self::ResponseMode => f.write_str("the callback came in another response mode"),
             Self::Mixup => f.write_str("the iss of the callback does not name the issuer of the transaction"),
             Self::Provider => f.write_str("the provider answered with an error"),
-            Self::Fetch(error) => write!(f, "the fetch of the token response failed: {error:?}"),
+            Self::Fetch(error) => write!(f, "the fetch failed: {error:?}"),
+            Self::Document => f.write_str("a fetched document of the issuer is not valid"),
+            Self::Discovered => f.write_str("the discovery document names another issuer"),
+            Self::Trust(error) => write!(f, "the metadata or the keys of the issuer refused: {error}"),
+            Self::UnknownKey => f.write_str("no key of the key set of the issuer verifies the ID token"),
             Self::Token => f.write_str("the token response is not valid"),
             Self::IdToken(error) => write!(f, "the ID token refused: {error}"),
             Self::AuthorizedParty => f.write_str("the authorized party of the ID token is not the client"),
@@ -1232,6 +1664,12 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+impl From<trust::Error> for Error {
+    fn from(error: trust::Error) -> Self {
+        Self::Trust(error)
+    }
+}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;
