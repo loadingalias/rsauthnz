@@ -31,6 +31,8 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the first page of the sessions of the account, `started` in seconds since the Unix epoch |
 | `POST /sessions/revoke` | `{"key":"…"}` | `{}`. Another session than the one of the request needs a fresh user verification |
+| `POST /sessions/assertion` | `{}` | `{}` and a new assertion cookie. It writes no record ([Check an application request without a store read](sessions.md#check-an-application-request-without-a-store-read)) |
+| `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys. Needs `Builder::workloads` ([Check in a backend in another process](sessions.md#check-in-a-backend-in-another-process)) |
 | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
 | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the `"sessions"` of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired ([Retire a broken algorithm](algorithm-retirement.md)) |
 | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |

@@ -14,6 +14,7 @@
 //! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the sessions of the account |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
+//! | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys ([`Auth::backend_keys`]). Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
 //! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
@@ -74,6 +75,7 @@ use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
 use rsauthnz::agent;
 use rsauthnz::auth::{self, Auth};
+use rsauthnz::cbor::Value;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{Access, Issued, Page};
@@ -166,6 +168,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/sessions" if get => self.sessions(&request).await,
             "/sessions/revoke" => self.revoke(&request).await,
             "/sessions/assertion" => self.refresh_assertion(&request).await,
+            "/sessions/keys" => self.backend_keys(&request).await,
             "/sessions/renew" => self.renew(&request).await,
             "/account" if get => self.account_page(&request).await,
             "/passkeys/add/options" => self.add_passkey_options(&request).await,
@@ -312,6 +315,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.site
             .write_assertion(response.headers_mut(), Some(&assertion), self.auth.now());
         Ok(response)
+    }
+
+    /// The assertion keys of a backend in another process: `[credential, proof]` gives the key set.
+    async fn backend_keys<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let [Value::Bytes(credential), Value::Bytes(proof)] = cli::input(request)? else {
+            return Err(refuse());
+        };
+        let keys = self.auth.backend_keys(credential, proof).await.map_err(problem)?;
+        Ok(crate::response::octets(keys.to_bytes()))
     }
 
     async fn renew<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
@@ -475,7 +487,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
 /// with [`SESSION`] for a session that does not serve, and else the recovery of the error.
 pub fn problem<E>(error: auth::Error<E>) -> Problem {
     match error {
-        auth::Error::Overload | auth::Error::Early(_) | auth::Error::Agent(agent::Error::Trust(_)) => Problem::Busy,
+        auth::Error::Overload
+        | auth::Error::Early(_)
+        | auth::Error::Trust(_)
+        | auth::Error::Agent(agent::Error::Trust(_)) => Problem::Busy,
         auth::Error::SignedOut => Problem::SignedOut(SESSION),
         error => Problem::from(error),
     }

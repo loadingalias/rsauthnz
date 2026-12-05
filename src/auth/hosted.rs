@@ -1,6 +1,7 @@
-//! The workload trust of the hosted agents of an [`Auth`]: the key sets of its platforms ([`Builder::platform`]) and the
-//! snapshots of its workload authority ([`Builder::workloads`]). The host gives a fetch of each with its own I/O, and
-//! the request that finds a value due fetches it, one fetch at a time.
+//! The workload trust of an [`Auth`]: the key sets of the platforms of its hosted agents ([`Builder::platform`]) and the
+//! snapshots of its workload authority ([`Builder::workloads`]), which hosted agents and backends present credentials
+//! of. The host gives a fetch of each with its own I/O, and the request that finds a value due fetches it, one fetch at
+//! a time.
 //!
 //! [`Builder::platform`]: super::Builder::platform
 //! [`Builder::workloads`]: super::Builder::workloads
@@ -14,6 +15,8 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use super::{Auth, Error};
 use crate::agent::{self, Bootstrap, KEY_BYTES, Platform, Workload};
 use crate::id::{Audience, Authority, Id};
+use crate::limits::SignatureBudget;
+use crate::session::{self, assertion};
 use crate::store::{Journal, Store};
 use crate::time::Reading;
 use crate::trust::{self, Refresh, Ticket, Trust};
@@ -105,7 +108,7 @@ impl<T: fmt::Debug> fmt::Debug for Fetched<T> {
     }
 }
 
-/// The workload authority of hosted agents ([`Builder::workloads`](super::Builder::workloads)).
+/// The workload authority of hosted agents and backends ([`Builder::workloads`](super::Builder::workloads)).
 #[derive(Debug)]
 pub(super) struct Workloads {
     pub(super) trust: Fetched<Trust>,
@@ -114,6 +117,56 @@ pub(super) struct Workloads {
 }
 
 impl<S: Store + Journal + Clone> Auth<S> {
+    /// The assertion keys of the `Auth` for a backend in another process. The backend gives its workload credential
+    /// `credential` for the assertion audience ([`Builder::assertions`](super::Builder::assertions)) from the workload
+    /// authority ([`Builder::workloads`](super::Builder::workloads)). It also gives a proof `proof` by the `cnf` key of
+    /// the credential over [`assertion::KEYS_CHALLENGE`], whose `iat` is in the window of a DPoP proof. A fresh snapshot
+    /// of the authority must admit the credential, so a revocation ends the delivery at the next snapshot. The request
+    /// that finds the snapshot due fetches it first. Each check runs before the derivation of a key.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The signature checks of the credential and of the proof,
+    /// and at most two HKDF derivations. No store read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Workload`] for an `Auth` with no workload authority, for an issuer that the snapshot does not hold or
+    /// that has no assertion audience, and for a credential that the snapshot does not admit. [`Error::Trust`] while no
+    /// fresh snapshot serves. [`Error::Credential`] for each refusal of the credential or the proof, such as a
+    /// credential of another audience or a [`Stale`](crate::credential::Error::Stale) proof.
+    pub async fn backend_keys(
+        &self,
+        credential: &[u8],
+        proof: &[u8],
+    ) -> Result<assertion::Keys, Error<<S as Store>::Error>> {
+        let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
+        let refreshed = workloads.trust.refresh(|| self.now()).await;
+        let now = self.now();
+        let trust = workloads.trust.read();
+        let view = trust
+            .view(now)
+            .map_err(|error| Error::Trust(refreshed.err().unwrap_or(error)))?;
+        let assertions = self.inner.sessions.assertions.as_ref();
+        let assertions = assertions.expect("the short path configures its assertion issuer");
+        let issuer = view.issuer(&workloads.issuer).ok_or(Error::Workload)?;
+        let limits = self.inner.limits;
+        let profile = issuer.profile(assertions.audience(), limits);
+        let profile = profile.map_err(|_| Error::Workload)?;
+        let verified = profile.verify(credential, now, &mut SignatureBudget::new(&limits));
+        let verified = verified.map_err(Error::Credential)?;
+        view.admits(&verified).map_err(|_| Error::Workload)?;
+        verified
+            .fresh_possession(
+                proof,
+                assertion::KEYS_CHALLENGE,
+                now,
+                &mut SignatureBudget::new(&limits),
+            )
+            .map_err(Error::Credential)?;
+        assertions
+            .keys(now)
+            .map_err(|error| Error::Session(session::Error::Time(error)))
+    }
+
     /// The verified workload of the bootstrap `bootstrap` of the agent key `key`: a token of the platform of its
     /// issuer, or a workload credential of the workload authority. It first fetches the key set or the snapshot when it
     /// is due.

@@ -1,0 +1,30 @@
+[package]
+name = "backend"
+version = "0.0.0"
+description = "A backend in another process than its `Auth`: it gets the assertion keys with its workload credential, and checks the assertion of each request with no store read."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The header fields of a request, which hold the assertion cookie.
+http = "1.5"
+# The workload credential, its proof, custody, and the check of an assertion.
+rsauthnz = { version = "=0.1.0-alpha.1", path = "../.." }
+# The assertion cookie of the site, and the problem response of a refusal.
+rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
+# The seeded random generator that custody takes.
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng"] }
+
+[dev-dependencies]
+# The file custody of the backend key and of the site secret.
+rsauthnz = { version = "=0.1.0-alpha.1", path = "../..", features = ["native-custody"] }
+# The memory binding of the site and of the workload authority.
+rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conformance" }
+# The keys of the issuer and of the trust root, and of the test authenticator.
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
+# The JSON of the test authenticator.
+rscodec = { version = "0.1.0", default-features = false, features = ["json"] }
+
+[lints]
+workspace = true

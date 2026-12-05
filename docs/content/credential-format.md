@@ -326,6 +326,7 @@ claims or the key.
 | `Validity` | The validity interval of a draft is empty: `expires` is not after `iat` and `not_before` |
 | `NoConfirmation` | The artifact has no `cnf` key, so it cannot prove possession |
 | `Proof` | The proof does not bind the credential, the audience, and the challenge in the encoding of `ProofDraft::new`, or it has another claim |
+| `Stale` | The `iat` of a proof with a fixed challenge, such as the key request of a [backend](sessions.md#check-in-a-backend-in-another-process), is more than 30 seconds after the clock of the verifier, or 90 seconds or more before it |
 | `Form` | The artifact or the proof is not in the exact form of this format: another tag, another protected or unprotected bucket, or another encoding of its claims, such as an `aud` array or a float time |
 
 ## Limits

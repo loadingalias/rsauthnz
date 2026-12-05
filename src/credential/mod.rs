@@ -140,6 +140,7 @@ use crate::cose::{self, Confirmation, Key as CoseKey, PublicKey, Sign1, TrustedK
 use crate::crypto::{self, Algorithm, Authentication, Report};
 use crate::evidence::{Artifact, Evidence, Method};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Purpose, Workload};
+use crate::jose::dpop;
 use crate::limits::{Limits, SignatureBudget};
 use crate::store::Kind;
 use crate::time::Reading;
@@ -966,9 +967,41 @@ impl<'a> Verified<'a, '_> {
         now: Reading,
         budget: &mut SignatureBudget,
     ) -> Result<Evidence, Error> {
+        self.proven(proof, challenge, now, budget).map(|(evidence, _)| evidence)
+    }
+
+    /// The evidence of [`Self::possession`] for a proof whose `iat` is in the DPoP window at `now`
+    /// ([`dpop::AGE_MAX`] and [`dpop::SKEW`]). A request with a fixed challenge, such as the key request of a backend,
+    /// is fresh only by this window.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stale`] for an `iat` outside the window, and the errors of [`Self::possession`].
+    pub(crate) fn fresh_possession(
+        &self,
+        proof: &[u8],
+        challenge: &[u8],
+        now: Reading,
+        budget: &mut SignatureBudget,
+    ) -> Result<Evidence, Error> {
+        let (evidence, issued) = self.proven(proof, challenge, now, budget)?;
+        let latest = now.latest().map_err(cose::Error::Time)?;
+        dpop::fresh(issued, latest).ok_or(Error::Stale)?;
+        Ok(evidence)
+    }
+
+    /// The evidence of [`Self::possession`], and the `iat` of the proof.
+    fn proven(
+        &self,
+        proof: &[u8],
+        challenge: &[u8],
+        now: Reading,
+        budget: &mut SignatureBudget,
+    ) -> Result<(Evidence, Duration), Error> {
         let cose = &self.profile.cose;
-        self.proved(now, |key| {
-            check_proof(
+        let mut issued = Duration::ZERO;
+        let evidence = self.proved(now, |key| {
+            issued = check_proof(
                 key,
                 self.artifact,
                 &cose.audience,
@@ -976,8 +1009,10 @@ impl<'a> Verified<'a, '_> {
                 challenge,
                 cose.limits,
                 budget,
-            )
-        })
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok((evidence, issued))
     }
 
     /// The evidence of a proof of possession of the `cnf` key at the physical time `now`, after `prove` checks the proof
@@ -1065,7 +1100,8 @@ impl<'a> Verified<'a, '_> {
 }
 
 /// Checks that `key` signed `proof`, a proof of possession ([`ProofDraft`]) that binds the exact bytes of `artifact`,
-/// `audience` in its text form, and `challenge`. The decode uses `limits`, and the signature check charges `budget`.
+/// `audience` in its text form, and `challenge`, and gives its `iat`. The decode uses `limits`, and the signature check
+/// charges `budget`.
 ///
 /// Cost class: [`Verify`](crate::limits::Class::Verify).
 ///
@@ -1081,7 +1117,7 @@ pub(crate) fn check_proof(
     challenge: &[u8],
     limits: Limits,
     budget: &mut SignatureBudget,
-) -> Result<(), Error> {
+) -> Result<Duration, Error> {
     if proof.len() > MAX_BYTES {
         return Err(Error::Size);
     }
@@ -1094,7 +1130,7 @@ pub(crate) fn check_proof(
     let expected = proof_payload(audience, issued.as_secs(), &crypto::sha256(artifact), challenge);
     (sign1.payload() == expected).ok_or(Error::Proof)?;
     sign1.verify(key, budget)?;
-    Ok(())
+    Ok(issued)
 }
 
 /// Refuses an artifact or a proof `input`, decoded as `sign1`, that is not in the envelope of this format: the tag
@@ -1236,6 +1272,8 @@ pub enum Error {
     /// The proof does not bind the credential, the audience of the profile, and the challenge, or it has another
     /// claim.
     Proof,
+    /// The `iat` of a proof with a fixed challenge is outside the window of a fresh proof.
+    Stale,
     /// The artifact or the proof is not in the exact form of this format: another tag, another protected or
     /// unprotected bucket, or another encoding of its claims, such as an `aud` array or a float time.
     Form,
@@ -1255,6 +1293,7 @@ impl fmt::Display for Error {
             Self::NoConfirmation => f.write_str("the credential has no proof-of-possession key"),
             Self::Bearer => f.write_str("the credential has a proof-of-possession key, and the request proves none"),
             Self::Proof => f.write_str("the proof does not bind the credential, the audience, and the challenge"),
+            Self::Stale => f.write_str("the proof is too old or from the future"),
             Self::Form => f.write_str("the artifact is not in the exact form of the credential format"),
         }
     }

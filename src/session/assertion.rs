@@ -2,6 +2,7 @@
 //! Each authority change still requires the opaque session identifier.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
@@ -22,12 +23,26 @@ pub const LIFETIME_DEFAULT: Duration = Duration::from_secs(60);
 pub const LIFETIME_MAX: Duration = Duration::from_secs(300);
 /// A key epoch starts each UTC day. Adjacent days overlap for one assertion lifetime.
 const EPOCH_SECS: u64 = 86_400;
+/// The time before a UTC midnight from which a key set also holds the key of the next day. A verifier in another
+/// process thus gets that key before the authority signs with it, also with a clock ahead of the authority.
+pub const NEXT_LEAD: Duration = Duration::from_secs(300);
+/// The time after a UTC midnight from which a key set holds the key of the next day.
+const NEXT_FROM: Duration = Duration::from_secs(EPOCH_SECS).saturating_sub(NEXT_LEAD);
 /// Version, epoch, family record key, generation digest, evidence time, UV, end, and namespace length.
 const HEAD: usize = 1 + 8 + 33 + 32 + 8 + 1 + 8 + 1;
 const TAG: usize = 32;
 const ACCOUNT_MAX: usize = id::MAX_NAMESPACE + id::MAX_VALUE;
 const BYTES_MAX: usize = HEAD + ACCOUNT_MAX + TAG;
 const TEXT_MAX: usize = BYTES_MAX.saturating_mul(4).div_ceil(3);
+/// The version, the epoch, the lifetime in nanoseconds, and the adjacent key of the form of a key set.
+const KEYS_HEAD: usize = 1 + 8 + 8 + 1;
+/// The most bytes of the form of a key set ([`Keys::to_bytes`]): its head, the current key, and an adjacent key.
+pub const KEYS_BYTES_MAX: usize = KEYS_HEAD + 2 * 32;
+
+/// The challenge that the proof of a key request binds ([`crate::credential::ProofDraft::new`]). The proof also binds
+/// the workload credential and the assertion audience. Its `iat` makes it fresh, in the window of a DPoP proof
+/// ([`crate::jose::dpop::AGE_MAX`] and [`crate::jose::dpop::SKEW`]).
+pub const KEYS_CHALLENGE: &[u8] = b"rsauthnz.session.keys.1";
 
 fn epoch(time: Duration) -> u64 {
     time.as_secs() / EPOCH_SECS
@@ -37,6 +52,7 @@ fn epoch(time: Duration) -> u64 {
 pub(crate) struct Issuer {
     /// This key derives only the epoch keys of the configured audience.
     seed: Arc<SecretBytes<32>>,
+    audience: Id<Audience>,
     lifetime: Duration,
 }
 
@@ -55,7 +71,16 @@ impl Issuer {
                 .expect("one HKDF block");
             Arc::new(SecretBytes::new(key))
         });
-        Ok(Self { seed, lifetime })
+        Ok(Self {
+            seed,
+            audience: audience.clone(),
+            lifetime,
+        })
+    }
+
+    /// The audience of each assertion, and of the workload credential of a key request.
+    pub(crate) const fn audience(&self) -> &Id<Audience> {
+        &self.audience
     }
 
     fn key(&self, number: u64) -> SecretBytes<32> {
@@ -71,13 +96,17 @@ impl Issuer {
         let current = epoch(latest);
         let since_rotation =
             Duration::from_secs(latest.as_secs() % EPOCH_SECS) + Duration::from_nanos(u64::from(latest.subsec_nanos()));
+        let adjacent = if since_rotation < self.lifetime {
+            current.checked_sub(1).map(|number| (Adjacent::Previous, number))
+        } else if since_rotation >= NEXT_FROM {
+            current.checked_add(1).map(|number| (Adjacent::Next, number))
+        } else {
+            None
+        };
         Ok(cleared(|| Keys {
             epoch: current,
             current: self.key(current),
-            previous: current
-                .checked_sub(1)
-                .filter(|_| since_rotation < self.lifetime)
-                .map(|number| self.key(number)),
+            adjacent: adjacent.map(|(adjacent, number)| (adjacent, self.key(number))),
             lifetime: self.lifetime,
         }))
     }
@@ -161,32 +190,95 @@ impl Assertion {
     }
 }
 
-/// The keys of one audience. Their debug representation omits the keys.
+/// The keys of one audience: the key of the current UTC day, and an adjacent key. Their debug representation omits the
+/// keys.
 pub struct Keys {
     epoch: u64,
     current: SecretBytes<32>,
-    previous: Option<SecretBytes<32>>,
+    adjacent: Option<(Adjacent, SecretBytes<32>)>,
     lifetime: Duration,
+}
+
+/// The day of the adjacent key of a set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Adjacent {
+    /// The previous day, for one lifetime after midnight.
+    Previous,
+    /// The next day, from [`NEXT_LEAD`] before midnight.
+    Next,
 }
 
 impl fmt::Debug for Keys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Keys")
             .field("epoch", &self.epoch)
+            .field("adjacent", &self.adjacent.as_ref().map(|(adjacent, _)| adjacent))
             .finish_non_exhaustive()
     }
 }
 
 impl Keys {
-    /// The exclusive cache deadline. Replace this set when the clock's latest bound reaches it.
-    /// The deadline is the end of the previous key's overlap or the next UTC midnight.
+    /// The form of this set for a backend in another process: the version 1, the epoch and the lifetime in nanoseconds
+    /// as big-endian 64-bit numbers, and the adjacent day: 0 for none, 1 for the previous day, or 2 for the next day.
+    /// Then the current key, and the adjacent key. Treat it as a secret.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let lifetime = u64::try_from(self.lifetime.as_nanos()).expect("a lifetime of at most 300 seconds");
+        let mut bytes = Vec::with_capacity(KEYS_BYTES_MAX);
+        bytes.push(1);
+        bytes.extend_from_slice(&self.epoch.to_be_bytes());
+        bytes.extend_from_slice(&lifetime.to_be_bytes());
+        bytes.push(match &self.adjacent {
+            None => 0,
+            Some((Adjacent::Previous, _)) => 1,
+            Some((Adjacent::Next, _)) => 2,
+        });
+        bytes.extend_from_slice(self.current.as_bytes());
+        if let Some((_, key)) = &self.adjacent {
+            bytes.extend_from_slice(key.as_bytes());
+        }
+        bytes
+    }
+
+    /// The key set of the form of [`Self::to_bytes`], which a backend gets from the key route of the HTTP binding.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). No allocation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for another version, an unknown adjacent day, a length that its keys do not have, or a
+    /// lifetime that is zero or longer than [`LIFETIME_MAX`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let (head, keys) = bytes.split_first_chunk::<KEYS_HEAD>().ok_or(Error::Invalid)?;
+        let lifetime = Duration::from_nanos(word(&head[9..17]));
+        (head[0] == 1 && !lifetime.is_zero() && lifetime <= LIFETIME_MAX).ok_or(Error::Invalid)?;
+        let (current, adjacent) = match (head[17], keys.as_chunks::<32>()) {
+            (0, ([current], [])) => (current, None),
+            (1, ([current, key], [])) => (current, Some((Adjacent::Previous, key))),
+            (2, ([current, key], [])) => (current, Some((Adjacent::Next, key))),
+            _ => return Err(Error::Invalid),
+        };
+        Ok(cleared(|| Self {
+            epoch: word(&head[1..9]),
+            current: SecretBytes::new(*current),
+            adjacent: adjacent.map(|(adjacent, key)| (adjacent, SecretBytes::new(*key))),
+            lifetime,
+        }))
+    }
+
+    /// The exclusive cache deadline. Replace this set when the clock's latest bound reaches it: at the end of the
+    /// overlap of the previous key, at [`NEXT_LEAD`] before the next UTC midnight, or at the end of the overlap after
+    /// that midnight for a set with the next key.
     #[must_use]
     pub const fn refresh_at(&self) -> Duration {
         let start = Duration::from_secs(self.epoch.saturating_mul(EPOCH_SECS));
-        let keep = if self.previous.is_some() {
-            self.lifetime
-        } else {
-            Duration::from_secs(EPOCH_SECS)
+        let day = Duration::from_secs(EPOCH_SECS);
+        let keep = match &self.adjacent {
+            Some((Adjacent::Previous, _)) => self.lifetime,
+            Some((Adjacent::Next, _)) => day.saturating_add(self.lifetime),
+            None => NEXT_FROM,
         };
         start.saturating_add(keep)
     }
@@ -210,12 +302,11 @@ impl Keys {
             (len >= HEAD + 2 + TAG && bytes[0] == 1).ok_or(Error::Invalid)?;
             let (body, tag) = bytes[..len].split_last_chunk::<TAG>().ok_or(Error::Invalid)?;
             let number = word(&body[1..9]);
-            let key = if number == self.epoch {
-                &self.current
-            } else if Some(number) == self.epoch.checked_sub(1) {
-                self.previous.as_ref().ok_or(Error::Epoch)?
-            } else {
-                return Err(Error::Epoch);
+            let key = match &self.adjacent {
+                _ if number == self.epoch => &self.current,
+                Some((Adjacent::Previous, key)) if Some(number) == self.epoch.checked_sub(1) => key,
+                Some((Adjacent::Next, key)) if Some(number) == self.epoch.checked_add(1) => key,
+                _ => return Err(Error::Epoch),
             };
             let next = number
                 .checked_add(1)

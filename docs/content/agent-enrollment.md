@@ -179,7 +179,8 @@ On the short path, `Auth` checks the workload, and `POST /agents/enroll` takes t
    the trust domain of `sub` for a JWT-SVID. Give one platform for each issuer.
 2. For workload credentials of rsauthnz, give the trust of the snapshots of the workload authority, the issuer of the
    credentials, and the audience of the site: `.workloads(trust, issuer, audience, fetch)`
-   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)).
+   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)). The same authority serves the assertion keys
+   of a [backend](sessions.md#check-in-a-backend-in-another-process), with a credential for the assertion audience.
 3. Write each `fetch` as a function that gives a future of `Option<Vec<u8>>`: the complete body that the host fetched
    over TLS, within its own body limit and deadline, or `None` for a failure. Fetch from the address that you configure
    for the issuer, never from an address in a token. Log the failure in the fetch, because `Auth` sees only `None`.

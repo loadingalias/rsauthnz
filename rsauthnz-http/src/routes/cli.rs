@@ -134,8 +134,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 }
 
-/// The `N` values of the CBOR array of the body of `request` from a CLI.
-fn input<const N: usize, B: AsRef<[u8]>>(request: &Request<B>) -> Result<[Value<'_>; N], Problem> {
+/// The `N` values of the CBOR array of the body of `request` from a machine client, such as a CLI or a backend.
+pub(super) fn input<const N: usize, B: AsRef<[u8]>>(request: &Request<B>) -> Result<[Value<'_>; N], Problem> {
     let body = machine_cbor(request, BODY_BYTES_MAX)?;
     let mut limits = Limits::default();
     limits.bytes = BODY_BYTES_MAX;

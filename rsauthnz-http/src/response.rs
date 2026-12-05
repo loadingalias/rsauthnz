@@ -20,6 +20,15 @@ pub fn json(body: Vec<u8>) -> Response<Vec<u8>> {
     response(StatusCode::OK, HeaderValue::from_static("application/json"), body)
 }
 
+/// A `200 OK` response with the binary `body`, such as the assertion keys of a backend.
+pub(crate) fn octets(body: Vec<u8>) -> Response<Vec<u8>> {
+    response(
+        StatusCode::OK,
+        HeaderValue::from_static("application/octet-stream"),
+        body,
+    )
+}
+
 /// A `200 OK` response with the CBOR `body`, such as the answer of a CLI route.
 pub(crate) fn cbor(body: Vec<u8>) -> Response<Vec<u8>> {
     response(StatusCode::OK, HeaderValue::from_static("application/cbor"), body)

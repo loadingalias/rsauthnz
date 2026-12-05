@@ -192,7 +192,8 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 
-/// The previous key serves a live assertion across midnight. Refresh checks revocation and a replaced generation's grace.
+/// The previous key serves a live assertion across midnight, and a key set of the last five minutes before midnight
+/// holds the next key. Refresh checks revocation and a replaced generation's grace.
 #[test]
 fn session_assertions_keep_their_audience_generation_and_deadline_across_rotation() {
     use rsauthnz::session::assertion::Error;
@@ -261,10 +262,24 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
         domain_site.with_assertion_domain("unrelated.example"),
         Err(rsauthnz_http::Error::Origin)
     ));
+    let at = |seconds| {
+        Reading::new(
+            Duration::from_secs(seconds),
+            Some(Duration::ZERO),
+            ReadingSource::Caller,
+        )
+    };
+    let due = |seconds| site.routes.auth().assertion_keys(at(seconds)).unwrap().refresh_at();
+    assert_eq!(due(midnight - 301), Duration::from_secs(midnight - 300));
+    assert_eq!(
+        due(midnight - 300),
+        Duration::from_secs(midnight + 60),
+        "the set at its due time has the next key"
+    );
     let previous = keys(&site);
     site.seconds.store(midnight + 2, Ordering::SeqCst);
     let rotated = keys(&site);
-    assert_eq!(previous.refresh_at(), Duration::from_secs(midnight));
+    assert_eq!(previous.refresh_at(), Duration::from_secs(midnight + 60));
     assert_eq!(rotated.refresh_at(), Duration::from_secs(midnight + 60));
     rotated
         .check(first.as_bytes(), now())
@@ -276,7 +291,9 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     assert_ne!(renewed.generation, checked.generation);
     assert_eq!(renewed.family, checked.family);
     assert_eq!(renewed.time, checked.time);
-    assert!(matches!(previous.check(next.as_bytes(), now()), Err(Error::Epoch)));
+    previous
+        .check(next.as_bytes(), now())
+        .expect("the next key of the set serves the new day");
     site.post(&mut replaced, "/sessions/assertion", b"{}");
     let grace = rotated.check(replaced.1.as_ref().unwrap().as_bytes(), now()).unwrap();
     assert_eq!(grace.generation, checked.generation);
@@ -296,7 +313,7 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     for cached in [&previous, &rotated] {
         assert!(matches!(cached.check(first.as_bytes(), cutoff), Err(Error::Epoch)));
     }
-    assert_eq!(keys(&site).refresh_at(), Duration::from_secs(midnight + 86_400));
+    assert_eq!(keys(&site).refresh_at(), Duration::from_secs(midnight + 86_400 - 300));
     let during_overlap = Reading::new(
         Duration::from_secs(midnight + 2),
         Some(Duration::ZERO),

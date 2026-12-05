@@ -354,10 +354,12 @@ impl Builder {
         self
     }
 
-    /// The workload authority of hosted agents: a hosted agent enrolls with a workload credential of this library that
-    /// `issuer` issued for `audience`, and a proof by its registered key ([`Workload::credential`]). The snapshots of
-    /// `trust` admit the credential, so a rotation, a recovery, or a revocation ends it at the next snapshot. `fetch`
-    /// fetches a snapshot of the authority, as [`Builder::platform`] fetches a key set.
+    /// The workload authority of hosted agents and backends: a hosted agent enrolls with a workload credential of this
+    /// library that `issuer` issued for `audience`, and a proof by its registered key ([`Workload::credential`]). A
+    /// backend in another process gets the assertion keys with a credential of `issuer` for the assertion audience
+    /// ([`Auth::backend_keys`]). The snapshots of `trust` admit the credential, so a rotation, a recovery, or a
+    /// revocation ends it at the next snapshot. `fetch` fetches a snapshot of the authority, as [`Builder::platform`]
+    /// fetches a key set.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -1335,9 +1337,12 @@ pub enum Error<E> {
     /// The `Auth` has no bearer bridge, or no resource of the bridge has the audience of the site
     /// ([`Builder::bridge`]).
     NoBridge,
-    /// An enrollment request with a workload that the `Auth` does not trust: no platform has the issuer of its token
-    /// ([`Builder::platform`]), or the `Auth` has no workload authority ([`Builder::workloads`]).
+    /// A request with a workload that the `Auth` does not trust: no platform has the issuer of its token
+    /// ([`Builder::platform`]), the `Auth` has no workload authority ([`Builder::workloads`]), or the snapshot of the
+    /// authority does not admit its credential for the assertion keys of a backend ([`Auth::backend_keys`]).
     Workload,
+    /// No fresh snapshot of the workload authority serves the assertion keys of a backend now. Ask again later.
+    Trust(crate::trust::Error),
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
     SignedOut,
@@ -1369,7 +1374,8 @@ pub enum Error<E> {
     Bridge(crate::bridge::Error),
     /// The HTTP message signature of an agent refused.
     Signature(crate::httpsig::Error),
-    /// The issuer key gives no verifier of credentials, such as a key that signs no credential.
+    /// The issuer key gives no verifier of credentials, such as a key that signs no credential, or the workload
+    /// credential or the proof of a backend refused.
     Credential(crate::credential::Error),
     /// The proposal refused.
     Transition(transition::Error),
@@ -1384,7 +1390,7 @@ impl<E> Recover for Error<E> {
     /// refusal of an operation, and [`Recovery::Refuse`] for a value of the host.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Overload | Self::Early(_) | Self::Store(_) => Recovery::Restart,
+            Self::Overload | Self::Early(_) | Self::Trust(_) | Self::Store(_) => Recovery::Restart,
             Self::Clock
             | Self::Random
             | Self::Fork
@@ -1430,6 +1436,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::NoIssuer => f.write_str("the auth has no issuer key"),
             Self::NoBridge => f.write_str("the auth has no bearer bridge for the audience of the site"),
             Self::Workload => f.write_str("the auth trusts no platform or workload authority of the workload"),
+            Self::Trust(error) => write!(f, "no fresh snapshot of the workload authority serves: {error}"),
             Self::SignedOut => f.write_str("the session serves no request"),
             Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),

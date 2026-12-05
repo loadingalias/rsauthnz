@@ -36,6 +36,12 @@ pub const AGE_MAX: Duration = Duration::from_secs(60);
 /// arrive after [`AGE_MAX`].
 pub const SKEW: Duration = Duration::from_secs(30);
 
+/// Whether a proof issued at `issued` is in the window at the latest time `latest`: not later than `latest` plus
+/// [`SKEW`], and less than [`AGE_MAX`] plus [`SKEW`] before it. The proof of a workload key request uses it too.
+pub(crate) fn fresh(issued: Duration, latest: Duration) -> bool {
+    issued <= latest.saturating_add(SKEW) && latest < issued.saturating_add(AGE_MAX).saturating_add(SKEW)
+}
+
 /// The most bytes of a `jti`.
 pub const JTI_BYTES_MAX: usize = 256;
 
@@ -229,10 +235,7 @@ impl Claims {
         let target = htu.split(['?', '#']).next().unwrap_or_default();
         (target == uri).ok_or(Error::Uri)?;
         let issued = Duration::from_secs(iat);
-        let latest = now.latest().map_err(Error::Time)?;
-        let early = issued > latest.saturating_add(SKEW);
-        let late = latest >= issued.saturating_add(AGE_MAX).saturating_add(SKEW);
-        (!early && !late).ok_or(Error::Window)?;
+        fresh(issued, now.latest().map_err(Error::Time)?).ok_or(Error::Window)?;
         if let Some(token) = token {
             let digest = crypto::sha256(token.as_bytes());
             let mut expected = [0; 43];
