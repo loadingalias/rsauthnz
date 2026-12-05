@@ -522,6 +522,34 @@ pub(crate) fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize()
 }
 
+/// The SHA-256 digest of a stream of parts, such as the records of one kind of an authority export, with no buffer that
+/// holds the stream.
+#[derive(Clone)]
+pub(crate) struct Sha256(rscrypto::Sha256);
+
+impl Sha256 {
+    /// The digest of no part.
+    pub(crate) fn new() -> Self {
+        Self(rscrypto::Sha256::new())
+    }
+
+    /// Adds `part` to the stream.
+    pub(crate) fn update(&mut self, part: &[u8]) {
+        self.0.update(part);
+    }
+
+    /// The digest of the parts so far.
+    pub(crate) fn finish(&self) -> [u8; 32] {
+        self.0.finalize()
+    }
+}
+
+impl core::fmt::Debug for Sha256 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Sha256")
+    }
+}
+
 /// The keyed BLAKE3 digest of the concatenation of `parts` under `key`, with no buffer that holds it. Thus a part can
 /// be a secret: the hasher clears its state when it drops.
 pub(crate) fn blake3_keyed(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {

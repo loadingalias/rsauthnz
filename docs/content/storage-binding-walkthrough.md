@@ -179,6 +179,18 @@ The test `the_binding_with_a_journal_passes_each_case_of_the_suite` in `tests/bi
 call of `make` gives a binding in a new directory. The futures are ready at their first poll, so one poll runs the
 suite. The report has no failure and no skipped case.
 
+### 13. Take an authority export
+
+- An import write on a binding with no instance file writes the file with `Instance(0)`, then opens the files in that
+  instance. A binding that a start opened gives `Installed::Open`.
+- `Import::install` writes the batch as one frame of the store log and syncs it, after a check that no record has a key
+  of the batch.
+- `Import::install_journal` takes the low-water mark of the stream as the head of an empty journal. Then it writes one
+  frame for each entry and syncs the file. Each later open takes the head from the last frame, as for each other
+  journal.
+- The tests `a_move_from_the_file_binding_to_the_memory_binding_passes_each_case` and
+  `a_move_from_the_memory_binding_to_the_file_binding_passes_each_case` run `suite::moves` in each direction.
+
 ## Journal cost
 
 The program `examples/journal_cost.rs` measures 500 commits of each transition kind through the commit driver, with

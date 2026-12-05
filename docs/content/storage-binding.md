@@ -6,6 +6,7 @@ or a store with a single writer. It takes the author from the primitives to a bi
 
 - The declaration of the guarantees of the binding.
 - Each primitive of `rsauthnz::store::Store` and `rsauthnz::store::Journal`, and what it makes atomic or durable.
+- The two writes of `rsauthnz::store::Import` for a binding that takes an [authority export](export.md).
 - The loop that runs the commit driver on the binding.
 - The test controls of `rsauthnz_conformance::suite::Subject`, and the four faults of the suite.
 - How to read a failed case, with the effects of the commit driver.

@@ -12,8 +12,8 @@ use super::{
     AlphaSource, Committing, Core, Counter, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing,
     Scanning, Settled, Status, Writing, release, written,
 };
-use crate::store::journal::{self, Body, History, Reads};
-use crate::store::{Commit, Expiry, Instance, Kind, ended_key};
+use crate::store::journal::{self, Body, History, Mark, Reads};
+use crate::store::{Commit, Expiry, Instance, Kind, Sequence, ended_key};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
 
 /// The blocks of the counter that a start reserves: one in use and one spare.
@@ -29,13 +29,22 @@ pub(super) enum Begin {
     Start,
     Restore,
     Reviewed(AlphaSource),
+    /// The cut-over of an export: an activation that ends with the store closed.
+    CutOver,
+    /// An activation that opens a closed store.
+    Reopen,
+    /// The restore of an import, whose stream has the low-water mark `mark` and the journal head `head`.
+    Import {
+        mark: Mark,
+        head: Mark,
+    },
 }
 
 impl Begin {
     fn source(self) -> Option<AlphaSource> {
         match self {
-            Self::Start => None,
-            Self::Restore => Some(AlphaSource::Snapshot),
+            Self::Start | Self::CutOver | Self::Reopen => None,
+            Self::Restore | Self::Import { .. } => Some(AlphaSource::Snapshot),
             Self::Reviewed(source) => Some(source),
         }
     }
@@ -136,7 +145,7 @@ impl Start {
             joining: false,
             phase: match begin {
                 Begin::Start => StartPhase::Installed,
-                Begin::Restore => StartPhase::Instance,
+                Begin::Restore | Begin::CutOver | Begin::Reopen | Begin::Import { .. } => StartPhase::Instance,
                 Begin::Reviewed(_) => StartPhase::Mark,
             },
             owed: Vec::new(),
@@ -212,6 +221,17 @@ impl Start {
                 };
                 if matches!(self.begin, Begin::Reviewed(_)) && !core.record.ambiguous() {
                     return Err(Error::Superseded);
+                }
+                // A start of a closed store refuses before it writes, so the export reads a store that no write
+                // changes. A restore keeps it closed. A reopen and the import of its export open it.
+                match (self.begin, core.record.closed) {
+                    (Begin::Start | Begin::Reviewed(_), Some(_)) => return Err(Error::Closed),
+                    (Begin::Import { mark, .. }, closed) => {
+                        (closed.is_some() && core.record.mark == mark).ok_or(Error::Record)?;
+                        core.record.closed = None;
+                    }
+                    (Begin::Reopen, _) => core.record.closed = None,
+                    (Begin::Start | Begin::Reviewed(_) | Begin::Restore | Begin::CutOver, _) => {}
                 }
                 if self.joining && core.record.restore == RestoreMark::Instance(core.instance) {
                     // The replay floor names the restore instance, so its recovery finished.
@@ -304,7 +324,18 @@ impl Start {
                         .collect();
                     StartPhase::Reads(Fetching::new(keys, []))
                 }
-                StartPhase::Journal(_) => StartPhase::Intents(Scanning::all(core)),
+                StartPhase::Journal(_) => {
+                    if let Begin::Import { head, .. } = self.begin {
+                        let found = core.history.head();
+                        let refusal = if found.sequence < head.sequence {
+                            journal::Error::Missing(Sequence(found.sequence.0.saturating_add(1)))
+                        } else {
+                            journal::Error::Changed(head.sequence)
+                        };
+                        (found == head).ok_or(Error::Journal(refusal))?;
+                    }
+                    StartPhase::Intents(Scanning::all(core))
+                }
                 StartPhase::Intents(scanning) => {
                     self.owed = scanning.owed;
                     StartPhase::Reads(self.reading(core))
@@ -352,8 +383,13 @@ impl Start {
                     if self.activation.is_some() {
                         core.record.restore = RestoreMark::Instance(core.instance);
                     }
+                    if self.begin == Begin::CutOver {
+                        core.record.closed = Some(core.instance);
+                    }
                     Self::close(core)?
                 }
+                // A closed store publishes no replay floor and serves nothing.
+                StartPhase::Close(_) if core.record.closed.is_some() => return Err(Error::Closed),
                 StartPhase::Close(_) => self.open(core)?,
                 StartPhase::Open(_) => {
                     core.record.restore = RestoreMark::Settled;

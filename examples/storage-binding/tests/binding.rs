@@ -21,6 +21,7 @@ use rsauthnz::store::journal::{Append, Body, Floor, Mark};
 use rsauthnz::store::{Commit, Journal, JournalWrite, Kind, Restore, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::{self, Case, Report, Subject as _};
 use storage_binding::{Error, Files, INSTANCE_FILE, JOURNAL_FILE, STORE_FILE};
 
@@ -75,6 +76,32 @@ fn run(root: &Path, restore: fn(&Path) -> Restore) -> Report {
 fn the_binding_with_a_journal_passes_each_case_of_the_suite() {
     let root = scratch("journal");
     let report = run(&root, journal);
+    assert!(report.failures.is_empty(), "{report}");
+    assert!(report.skipped.is_empty(), "{report}");
+}
+
+/// A maker of bindings with a journal in new directories under `root`.
+fn files(root: &Path) -> impl FnMut() -> Files {
+    let mut bindings = 0_u32;
+    move || {
+        bindings += 1;
+        let dir = root.join(bindings.to_string());
+        Files::new(dir.join("store"), journal(&dir), RETENTION)
+    }
+}
+
+#[test]
+fn a_move_from_the_file_binding_to_the_memory_binding_passes_each_case() {
+    let root = scratch("move-out");
+    let report = ready(suite::moves(files(&root), || Memory::new(Schedule::None)));
+    assert!(report.failures.is_empty(), "{report}");
+    assert!(report.skipped.is_empty(), "{report}");
+}
+
+#[test]
+fn a_move_from_the_memory_binding_to_the_file_binding_passes_each_case() {
+    let root = scratch("move-in");
+    let report = ready(suite::moves(|| Memory::new(Schedule::None), files(&root)));
     assert!(report.failures.is_empty(), "{report}");
     assert!(report.skipped.is_empty(), "{report}");
 }

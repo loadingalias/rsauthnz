@@ -16,7 +16,9 @@ use crate::time::{Reading, ReadingSource};
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
 
 /// The first item of the CBOR form of the mark record. Its number changes with the form.
-const FORM: &str = "rsauthnz.store.mark.2";
+const FORM: &str = "rsauthnz.store.mark.3";
+/// The form before the closed state of a cut-over.
+const SECOND_FORM: &str = "rsauthnz.store.mark.2";
 const FIRST_FORM: &str = "rsauthnz.store.mark.1";
 
 /// The action of the commit that writes the mark record.
@@ -66,11 +68,11 @@ pub(super) enum RestoreMark {
 
 /// The state of the mark record.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct State {
+pub(crate) struct State {
     /// The version of the record, or `None` before its first write.
     pub(super) version: Option<AuthorityVersion>,
     /// The low-water mark of the store state.
-    pub(super) mark: Mark,
+    pub(crate) mark: Mark,
     pub(super) restore: RestoreMark,
     /// The number of this write of the record. After each write, the driver appends a floor entry of
     /// [`Kind::Mark`] with it, so a journal with a higher number shows a store state older than its journal.
@@ -79,6 +81,9 @@ pub(super) struct State {
     pub(super) owed: Vec<Sequence>,
     /// The floor of each counter, for a binding with no journal.
     pub(super) floors: BTreeMap<Kind, u64>,
+    /// The instance that the cut-over of an export activated, while the store is closed. Each start refuses until a
+    /// reopen or the activation of an import clears it.
+    pub(crate) closed: Option<Instance>,
 }
 
 impl Default for State {
@@ -90,12 +95,13 @@ impl Default for State {
             written: 0,
             owed: Vec::new(),
             floors: BTreeMap::new(),
+            closed: None,
         }
     }
 }
 
 /// The key of the mark record.
-pub(super) fn mark_key() -> Key {
+pub(crate) fn mark_key() -> Key {
     Kind::Mark.key(&[]).expect("a key of one byte is valid")
 }
 
@@ -106,25 +112,35 @@ impl State {
     }
 
     /// The state of the stored mark record, or `None` for another form within `limits`.
-    pub(super) fn read(record: &Record, limits: Limits) -> Option<Self> {
+    pub(crate) fn read(record: &Record, limits: Limits) -> Option<Self> {
         let Value::Array(items) = cbor::decode(&record.data, limits).ok()? else {
             return None;
         };
-        let [
-            Value::Text(form),
-            Value::Unsigned(sequence),
-            Value::Bytes(link),
-            phase,
-            Value::Unsigned(written),
-            Value::Array(owed),
-            Value::Array(floors),
-        ] = items.as_slice()
+        let (
+            [
+                Value::Text(form),
+                Value::Unsigned(sequence),
+                Value::Bytes(link),
+                phase,
+                Value::Unsigned(written),
+                Value::Array(owed),
+                Value::Array(floors),
+            ],
+            rest,
+        ) = items.split_first_chunk::<7>()?
         else {
             return None;
         };
+        let closed = match (*form, rest) {
+            (FORM, [Value::Null]) | (SECOND_FORM | FIRST_FORM, []) => None,
+            (FORM, [Value::Unsigned(instance)]) => Some(Instance(*instance)),
+            _ => return None,
+        };
         let restore = match (*form, phase) {
-            (FORM, Value::Unsigned(instance)) => RestoreMark::Instance(Instance(*instance)),
-            (FORM, Value::Null) | (FIRST_FORM, Value::Bool(false)) if owed.is_empty() => RestoreMark::Settled,
+            (FORM | SECOND_FORM, Value::Unsigned(instance)) => RestoreMark::Instance(Instance(*instance)),
+            (FORM | SECOND_FORM, Value::Null) | (FIRST_FORM, Value::Bool(false)) if owed.is_empty() => {
+                RestoreMark::Settled
+            }
             (FIRST_FORM, Value::Bool(true)) => RestoreMark::Alpha,
             _ => return None,
         };
@@ -160,6 +176,7 @@ impl State {
             written: *written,
             owed,
             floors,
+            closed,
         })
     }
 
@@ -186,6 +203,7 @@ impl State {
                     })
                     .collect(),
             ),
+            self.closed.map_or(Value::Null, |instance| Value::Unsigned(instance.0)),
         ]);
         // The driver reads the record back within `limits`, and `bytes_max` counts on it.
         let data = cbor::encode(&form, limits).ok()?;

@@ -84,8 +84,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
-    self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
-    Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Size, Store,
+    self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed,
+    Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Size, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, OperationId, Proposal};
@@ -1027,6 +1027,42 @@ impl Store for Memory {
             .take(limit.get())
             .map(|(key, record)| (key.clone(), record.clone()))
             .collect())
+    }
+}
+
+/// The writes of an import, under the one lock, into a binding that no start opened.
+impl Import for Memory {
+    async fn install(&mut self, records: &[(Key, Record)]) -> Result<Installed, Error> {
+        let mut binding = self.lock();
+        if binding.instance != Instance(0) {
+            return Ok(Installed::Open);
+        }
+        if records.iter().any(|(key, _)| binding.store.records.contains_key(key)) {
+            return Ok(Installed::Occupied);
+        }
+        for (key, record) in records {
+            binding.store.put(key.clone(), record.clone());
+        }
+        Ok(Installed::Accepted)
+    }
+
+    async fn install_journal(&mut self, after: Mark, entries: &[Entry]) -> Result<Installed, Error> {
+        let mut binding = self.lock();
+        if binding.instance != Instance(0) {
+            return Ok(Installed::Open);
+        }
+        // A journal with no entry takes the low-water mark of the stream as its head.
+        if !binding.journal.is_empty() && binding.head != after {
+            return Ok(Installed::Occupied);
+        }
+        let mut head = after;
+        for entry in entries {
+            binding.journal.insert(entry.sequence, entry.data.clone());
+            head = Mark::of(entry.sequence, &entry.data);
+        }
+        binding.head = head;
+        binding.synced = head;
+        Ok(Installed::Accepted)
     }
 }
 

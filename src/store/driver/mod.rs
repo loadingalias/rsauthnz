@@ -386,6 +386,10 @@ pub enum Error {
     /// The store state is older than its journal: a restore made it. Call [`Driver::restore`], not
     /// [`Driver::start`].
     Restored,
+    /// The cut-over of an authority export closed the store ([`Driver::cut_over`]). Nothing committed: send the
+    /// request again when the destination of the export serves. [`Driver::reopen`] serves the store again if the move
+    /// stops.
+    Closed,
     /// The binding has a clock record ([`Clock::Record`](super::Clock::Record)), and the audit time of a proposal with a
     /// deadline can be at or after the latest raise that this driver made. Each driver may have stopped its raises, so
     /// the record may give no bound on the time of the commit. Call [`Driver::raise_clock`] at least once in each
@@ -396,13 +400,13 @@ pub enum Error {
 impl Recover for Error {
     /// The recovery of a call that commits nothing when it refuses, such as [`Driver::submit`]. A refused lookup of an
     /// operation in doubt is an [`InDoubt`], with its own recovery. The recovery of the proposal after
-    /// [`Error::Transition`]. [`Recovery::Restart`] after [`Error::Full`], [`Error::Exhausted`], and [`Error::Down`]:
-    /// nothing committed, and the driver serves the operation later. [`Recovery::Refuse`] after each other error: the
+    /// [`Error::Transition`]. [`Recovery::Restart`] after [`Error::Full`], [`Error::Exhausted`], [`Error::Down`], and
+    /// [`Error::Closed`]: nothing committed, and the driver or the destination of an export serves the operation later. [`Recovery::Refuse`] after each other error: the
     /// record bound, a counter, the binding, or the state of the store refuses the request until the operator acts.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
-            Self::Full | Self::Exhausted | Self::Down | Self::Clock => Recovery::Restart,
+            Self::Full | Self::Exhausted | Self::Down | Self::Clock | Self::Closed => Recovery::Restart,
             Self::Unsupported
             | Self::Journal(_)
             | Self::Long
@@ -465,6 +469,7 @@ impl fmt::Display for Error {
                 sequence.0, instance.0
             ),
             Self::Restored => f.write_str("the store state is older than its journal: call restore, not start"),
+            Self::Closed => f.write_str("the cut-over of an export closed the store"),
             Self::Clock => f.write_str("the clock record of the binding is not ahead of the proposal: raise it again"),
         }
     }
@@ -814,6 +819,52 @@ impl Driver {
         Ok(())
     }
 
+    /// The cut-over of an authority export ([`crate::export`]) at `now`. The driver activates a new instance, which
+    /// fences the commits and the journal appends of each peer. It reconciles the journal as a start does, and writes
+    /// the mark record closed. It publishes no replay floor, so each replay insert refuses. Then its status is
+    /// [`Status::Refused`] with [`Error::Closed`]: each request refuses with [`Error::Closed`], and each start of a peer
+    /// refuses with it before it writes. A restore keeps the store closed. Only [`Driver::reopen`] serves it again.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The work of an activation.
+    pub fn cut_over(&mut self, now: Reading) {
+        self.begin(now, Begin::CutOver);
+    }
+
+    /// Serves a closed store again at `now`, when its export stops: the driver activates a new instance, reconciles as a
+    /// start does, and writes the mark record open. Never reopen a store whose export an import activated: two
+    /// deployments would then serve one authority.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The work of an activation.
+    pub fn reopen(&mut self, now: Reading) {
+        self.begin(now, Begin::Reopen);
+    }
+
+    /// Activates the store of an import at `now`, after the importer checked the whole stream ([`Checked`]). The
+    /// activation is a restore: the driver activates a new instance, checks that the mark record and the journal head
+    /// are those of the stream, applies the journal after the mark, completes each in-doubt consumption, writes the
+    /// mark record open, publishes the replay floor of `now`, and then serves.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The work of a restore.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a binding with no journal. The activation refuses with [`Error::Record`] for a store
+    /// whose mark record is not the closed mark of the stream, and with [`Error::Journal`] for a journal whose head is
+    /// not the head of the stream.
+    ///
+    /// [`Checked`]: crate::export::Checked
+    pub fn import(&mut self, checked: &crate::export::Checked, now: Reading) -> Result<(), Error> {
+        self.core.journal.ok_or(Error::Unsupported)?;
+        let (mark, head) = checked.marks();
+        self.begin(now, Begin::Import { mark, head });
+        Ok(())
+    }
+
+    /// Refuses a request after a cut-over closed the store.
+    fn open(&self) -> Result<(), Error> {
+        (self.core.status != Status::Refused(Error::Closed)).ok_or(Error::Closed)
+    }
+
     /// Continue the alpha upgrade after an operator verifies the origin of this primary.
     /// Use the instance from [`Error::AlphaReview`]. The driver checks the records again in that instance.
     ///
@@ -975,9 +1026,10 @@ impl Driver {
     /// the binding hold only the commits within them. [`Error::Clock`] for a proposal with a deadline at a binding with
     /// a clock record, when its audit time can be at or after the latest raise of this driver. [`Error::Journal`] for a
     /// plan that does not fit the proposal, [`Error::RecordBytes`] for a
-    /// proposal that the binding cannot store ([`Profile::admit`]), and [`Error::Full`]. A refused proposal never
-    /// reaches the binding.
+    /// proposal that the binding cannot store ([`Profile::admit`]), [`Error::Full`], and [`Error::Closed`] after a
+    /// cut-over. A refused proposal never reaches the binding.
     pub fn submit(&mut self, proposal: Proposal, plan: Plan) -> Result<Ticket, Error> {
+        self.open()?;
         (self.queue.len() < QUEUE_MAX).ok_or(Error::Full)?;
         // The commit bounds of the binding hold each commit within the limits of the driver, not of the proposal.
         let limits = self.core.limits;
@@ -1015,8 +1067,9 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// [`InDoubt`] with [`Error::Full`]: the operation stays in doubt.
+    /// [`InDoubt`] with [`Error::Full`], or with [`Error::Closed`] after a cut-over: the operation stays in doubt.
     pub fn lookup(&mut self, operation: Operation) -> Result<Ticket, InDoubt> {
+        self.open().map_err(InDoubt)?;
         (self.queue.len() < QUEUE_MAX).ok_or(InDoubt(Error::Full))?;
         let ticket = self.ticket();
         self.queue.push_back(Job {
@@ -1039,8 +1092,9 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// [`InDoubt`] with [`Error::Full`]: the operation stays in doubt.
+    /// [`InDoubt`] with [`Error::Full`], or with [`Error::Closed`] after a cut-over: the operation stays in doubt.
     pub fn recover(&mut self, handle: Handle, now: Reading) -> Result<Ticket, InDoubt> {
+        self.open().map_err(InDoubt)?;
         (self.queue.len() < QUEUE_MAX).ok_or(InDoubt(Error::Full))?;
         let ticket = self.ticket();
         self.queue.push_back(Job {

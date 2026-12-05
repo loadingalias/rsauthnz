@@ -6,8 +6,9 @@
 //! again. The outcome lookup [`Store::outcome`] reads the outcome record of the commit with a keyed read. The current
 //! policy version of an owner is a record too ([`policy_key`]), so the commit checks it in the same atomic step. A
 //! binding that supports restore also implements [`Journal`]: a durable append, a sync, and a read of the restore
-//! journal. The commit driver of the core orders the primitives. A binding executes them and decides no step of the
-//! protocol.
+//! journal. A binding that takes an authority export ([`crate::export`]) also implements [`Import`]: two writes into a
+//! store that no start opened. The commit driver of the core orders the primitives. A binding executes them and decides
+//! no step of the protocol.
 //!
 //! A [`Declaration`] states the isolation, what a crash can lose, the outcome retention, crash injection, restore
 //! support, and the key, record, and commit bounds of a binding. [`Profile::new`] refuses a binding without an atomic
@@ -365,7 +366,8 @@ impl Kind {
     ///   These reads are rare, so a binding can also serve them from each place in turn.
     ///
     /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
-    /// the intents of one operation.
+    /// the intents of one operation. An authority export ([`crate::export::Exporter`]) reads each kind whole, with
+    /// the prefix of its byte alone, after the cut-over closed the store.
     #[must_use]
     pub const fn prefix_bytes(&self) -> Option<usize> {
         match self {
@@ -851,7 +853,7 @@ pub trait Store {
     /// another prefix. A prefix is the key of a kind alone, such as the prefix of the intent records ([`Kind::Intent`])
     /// that a worker reads after a crash. It can also be a kind and a 32-byte digest of an owner, such as the prefix of
     /// the administrator bindings of one local authority. The core reads no prefix shorter than
-    /// [`Kind::prefix_bytes`] of its kind.
+    /// [`Kind::prefix_bytes`] of its kind, except an authority export, which reads each kind whole.
     fn range(
         &mut self,
         prefix: &Key,
@@ -889,6 +891,39 @@ pub trait Journal {
 
     /// Reads at most `limit` durable entries after `after`, in the order of their sequences.
     fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> impl Future<Output = Result<Vec<Entry>, Self::Error>>;
+}
+
+/// The result of a write of an import ([`Import`]). Each result except `Accepted` writes nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Installed {
+    /// The binding made each write durable.
+    Accepted,
+    /// A record has a key of the write, or the journal has another head: the store holds another import.
+    Occupied,
+    /// A start opened the store: [`Store::instance`] gives an instance other than `Instance(0)`.
+    Open,
+}
+
+/// The writes of a binding that takes an authority export ([`crate::export`]), into a store that no start opened. The
+/// importer ([`crate::export::Importer`]) orders them, and only [`driver::Driver::import`] activates the store, after
+/// the importer checked the whole stream. A store that an import wrote refuses each start until that activation
+/// finishes, because its mark record is closed.
+pub trait Import: Store + Journal {
+    /// Writes each record of `records` at its key, in one atomic step, and makes the writes durable before it returns.
+    /// Give [`Installed::Occupied`] when a record has a key of `records`, and [`Installed::Open`] when a start opened the
+    /// store.
+    fn install(&mut self, records: &[(Key, Record)])
+    -> impl Future<Output = Result<Installed, <Self as Store>::Error>>;
+
+    /// Appends `entries`, at least one, to the journal after `after`, in the order of their sequences, and makes them
+    /// durable before it returns. A journal with no entry takes `after` as its head first, so the first entry follows
+    /// the low-water mark of the stream. Give [`Installed::Occupied`] when the journal has another head, and
+    /// [`Installed::Open`] when a start opened the store.
+    fn install_journal(
+        &mut self,
+        after: journal::Mark,
+        entries: &[Entry],
+    ) -> impl Future<Output = Result<Installed, <Self as Store>::Error>>;
 }
 
 /// The declaration of a storage binding.

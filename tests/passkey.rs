@@ -12,8 +12,12 @@ mod authenticator;
 mod directory;
 #[path = "passkey/enroll.rs"]
 mod enroll;
+#[path = "passkey/export.rs"]
+mod export;
 #[path = "passkey/grant.rs"]
 mod grant;
+#[path = "support/moved.rs"]
+mod moved;
 #[path = "passkey/recovery.rs"]
 mod recovery;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

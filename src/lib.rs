@@ -23,6 +23,7 @@ pub mod credential;
 pub mod crypto;
 pub mod custody;
 pub mod evidence;
+pub mod export;
 mod form;
 pub mod grant;
 pub mod httpsig;

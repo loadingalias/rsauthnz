@@ -31,6 +31,9 @@
 
 mod bootstrap;
 mod cases;
+mod export;
+
+pub use export::{Move, moves};
 
 use core::fmt;
 use core::future::poll_fn;
@@ -380,38 +383,47 @@ impl fmt::Display for Case {
     }
 }
 
-/// A case that failed, and the check that failed in it.
+/// A case that failed, and the check that failed in it: a [`Case`] of [`run`], or a [`Move`] of [`moves`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Failure {
+pub struct Failure<C = Case> {
     /// The case.
-    pub case: Case,
+    pub case: C,
     /// What the binding did that the contract does not permit.
     pub detail: String,
 }
 
-impl fmt::Display for Failure {
+impl<C: fmt::Debug> fmt::Display for Failure<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the case {} failed: {}", self.case, self.detail)
+        write!(f, "the case {:?} failed: {}", self.case, self.detail)
     }
 }
 
-/// The result of [`run`]. The binding conforms when no case failed.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Report {
+/// The result of [`run`], or of [`moves`]. The binding conforms when no case failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report<C = Case> {
     /// Each case that failed.
-    pub failures: Vec<Failure>,
+    pub failures: Vec<Failure<C>>,
     /// Each case that the declaration of the binding did not select: a crash case of a binding without crash
     /// injection, or a restore case of a binding without a journal.
-    pub skipped: Vec<Case>,
+    pub skipped: Vec<C>,
 }
 
-impl fmt::Display for Report {
+impl<C> Default for Report<C> {
+    fn default() -> Self {
+        Self {
+            failures: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+}
+
+impl<C: fmt::Debug> fmt::Display for Report<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for failure in &self.failures {
             writeln!(f, "{failure}")?;
         }
         for case in &self.skipped {
-            writeln!(f, "the declaration of the binding does not select the case {case}")?;
+            writeln!(f, "the declaration of the binding does not select the case {case:?}")?;
         }
         Ok(())
     }

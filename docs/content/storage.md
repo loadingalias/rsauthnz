@@ -1,8 +1,8 @@
 # Storage contract
 
 rsauthnz stores nothing itself and ships no storage backend. The application chooses a store and implements a
-storage binding: the primitives of `rsauthnz::store::Store`, and of `rsauthnz::store::Journal` when it supports
-restore. The commit driver of the core orders the primitives. A binding executes each primitive and decides no step
+storage binding: the primitives of `rsauthnz::store::Store`, of `rsauthnz::store::Journal` when it supports
+restore, and of `rsauthnz::store::Import` when it takes an [authority export](export.md). The commit driver of the core orders the primitives. A binding executes each primitive and decides no step
 of the protocol. [Propose a transition](transitions.md) gives the proposal that a commit takes.
 
 This release has the contract, its reference binding (the [memory binding](memory-binding.md)), and the commit driver
@@ -66,6 +66,18 @@ handle. The binding gives its own error type, `Store::Error` or `Journal::Error`
 
 The entries of the journal have the record format of `rsauthnz::store::journal`. [Restore journal](restore.md) gives
 the format, the chain check, and the rules of a restore.
+
+A binding that takes an [authority export](export.md) also implements `Import`. Its two writes go into a store that no
+start opened, and the importer orders them. Each write is durable before it returns, and each result except
+`Installed::Accepted` writes nothing:
+
+| Primitive | Effect |
+| --- | --- |
+| `Import::install(&records)` | Writes each record at its key in one atomic step. Gives `Installed::Occupied` when a record has a key of the batch, and `Installed::Open` when a start opened the store (`Store::instance` gives another instance than `Instance(0)`) |
+| `Import::install_journal(after, &entries)` | Appends the entries, at least one, after the mark `after`. A journal with no entry takes `after` as its head first, so the first entry follows the low-water mark of the stream. Gives `Installed::Occupied` when the journal has another head, and `Installed::Open` as `install` does |
+
+The importer writes the closed mark record of the stream first, alone. Thus each start of the store refuses with
+`driver::Error::Closed` until `driver.import` activates it, also after a partial import.
 
 ## Commit
 
@@ -166,7 +178,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Outcome` | The outcome record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
 | `Intent` | An effect intent that the application did not end yet | `None` |
 | `Policy` | The current policy version of an owner ([Policy records](#policy-records)) | `None` |
-| `Mark` | The low-water mark, its write number, the restore instance, and the consumptions that still need completion. The driver also reads earlier mark formats. [Upgrade an alpha store](restore.md#upgrade-an-alpha-store) | `None` |
+| `Mark` | The low-water mark, its write number, the restore instance, the consumptions that still need completion, and the instance of a cut-over that closed the store ([Move an authority to another store](export.md)). The driver also reads earlier mark formats. [Upgrade an alpha store](restore.md#upgrade-an-alpha-store) | `None` |
 | `Local` | The record of a [local authority](local-authority.md): its host grant, its issuer key, and the log of its bootstrap values | `None` |
 | `Issuer` | An issuer of workload credentials: its authority, its current key and its previous key, its audiences, and its ceiling ([Issue and manage workload credentials](workload.md)) | `None` |
 | `Workload` | The registration of a workload: the workload, its registered proof key, and its generation | `None` |
@@ -260,6 +272,7 @@ index serves it without a scan of other records. The core reads these prefixes:
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
 | `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#the-active-access-page) |
 | `Kind::Issuer.key(&[])` and `Kind::Workload.key(&[])`: the kind byte | The workload issuers and registrations | The issue of a [trust snapshot](trust-snapshots.md) |
+| The kind byte of each kind of `export::Form::Record` | Each record of the kind | An [authority export](export.md), after the cut-over closed the store |
 
 Recovery keys end with the bitwise complement of the big-endian revision number. A range of one record gives the newest revision.
 The first recovery also writes a permanent marker for revision zero. Each later recovery replaces the previous revision with a new key.
@@ -269,10 +282,11 @@ Full recovery selects a new passkey prefix. Stored public keys under an earlier 
 `kind.prefix_bytes()` gives the bytes of the shortest prefix that the core reads of each kind, or `None` for a kind
 that it reads with no range: 33 for `Credential`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
 and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, and `Workload`. No range read of the core reads a shorter
-prefix. A store that partitions its keys can use the first `prefix_bytes` bytes of each key of a kind as its partition
-key, and the whole key for a kind with `None`. Then each range read of the core reads one partition, except the read
-of a whole kind. These reads come only at an activation, at a move of the mark, and at the issue of a trust snapshot,
-so a binding can read each partition of the kind in turn and merge them in key order.
+prefix, except an authority export, which reads each kind whole. A store that partitions its keys can use the first
+`prefix_bytes` bytes of each key of a kind as its partition key, and the whole key for a kind with `None`. Then each
+range read of the core reads one partition, except the read of a whole kind. These reads come only at an activation,
+at a move of the mark, at the issue of a trust snapshot, and at an export, so a binding can read each partition of the
+kind in turn and merge them in key order.
 
 ## The replay insert
 

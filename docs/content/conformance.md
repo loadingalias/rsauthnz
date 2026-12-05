@@ -115,6 +115,42 @@ the journal needs `Restore::Journal`. Each property names the rule exercised by 
 | `Bootstrap` | The [local authority](local-authority.md) on the binding: a bootstrap value of one authority refuses at another, and after its end. Two concurrent uses of one value give one commit and one conflict or refusal, and a used value refuses. A remote call is admitted only for a live administrator binding, with a proof over the pending challenge of the binding. An owner re-bootstrap gives a new administrator, which ends the earlier binding with an unlink. Two concurrent unlinks of the last two administrators give one commit, also when the mark of the journal passes the first one, and the last binding stays. The report gives each issue and each consumption | — | `OneUse`, `OneBootValid`, `AdminKeptP` |
 | `Rebootstrap` | An owner re-bootstrap of the local authority ends the earlier value. A restore from a snapshot before it does not make the ended value valid again, and loses the new value. After a restore, the report gives the live binding of an issue after the snapshot, and that administrator unlinks an earlier one. The unlink of the last administrator still refuses. A lookup of a lost re-bootstrap shows its commit and no value, and the next issue ends that value. A restore completes an in-doubt bootstrap only when the snapshot holds its value and no re-bootstrap ended it, and its client then proves the possession of its key | Journal; the lost responses and the in-doubt bootstraps need crash | `OneBootValid`, `NothingEndedValid`, `AdminKeptP` |
 
+## Move cases
+
+`suite::moves(make_source, make_destination)` runs the cases of an [authority export](export.md) (`suite::Move`). Each
+case closes a source with the records of the seed of the suite, exports it, and imports the stream into a new
+destination, which implements `rsauthnz::store::Import`. Both bindings need a journal, else each case is skipped. Run
+it from a binding to itself, and between the binding and another one in each direction. It gives a
+`Report<Move>`. This example is the rustdoc example of `rsauthnz_conformance::suite::moves`, and `cargo xtask test`
+runs it:
+
+```rust
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rsauthnz_conformance::suite;
+
+let new = || Memory::new(Schedule::None);
+let mut moves = pin!(suite::moves(new, new));
+let Poll::Ready(report) = moves.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+    unreachable!("the memory binding does no I/O");
+};
+assert!(report.failures.is_empty(), "{report}");
+assert!(report.skipped.is_empty(), "{report}");
+```
+
+| `Move` | Contract |
+| --- | --- |
+| `RoundTrip` | The import of a whole stream and its activation give the destination each record of each kind of `Form::Record` with its version, end, and form, and no record of a kind of `Form::Ended`. Each counter continues above each value of the source, a lookup finds a commit of the source, and the report of the import is the report of the export. Property: `NoCounterReuse` |
+| `Closed` | After the cut-over, the source refuses a request and the start of a peer with `Error::Closed`. A reopen serves it again, and the peer then joins |
+| `Site`, `Key` | A stream of another relying-party ID, or under a key without the fingerprint of the import, refuses with `Error::Site` or `Error::Key` and writes nothing: the whole stream imports after it |
+| `Signature`, `Digest`, `Count` | A stream with a changed signature, a changed record, or one record less refuses with `Error::Signature`, `Error::Digest`, or `Error::Count`, and the destination refuses each start |
+| `Journal`, `Gap` | A stream with no journal entry, or with a gap in its journal, refuses with `Error::Journal`, and the destination refuses each start |
+| `Floor` | An import at a reading that is not after the export refuses with `Error::Floor`, and the destination refuses each start |
+| `Partial` | A stream that ends before its manifest gives `Error::Incomplete`, and the destination refuses each start |
+| `Occupied` | An import into a store that a start opened refuses with `Error::Started`, and into a store that holds an import with `Error::Occupied` |
+
 ## Limits
 
 - `ConcurrentConsumption`, `BudgetCharge`, and `AbsenceRace` decide two commits from one state, then run them at the same time. A

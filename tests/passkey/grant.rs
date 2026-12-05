@@ -511,6 +511,21 @@ fn a_grant_keeps_only_what_its_owner_holds_and_each_use_checks_her_current_autho
     assert_eq!(grantor.check(API, "repo-x", "repo.read", 34).err(), Some(Error::Policy));
 }
 
+/// A move of the store through an authority export keeps each grant with its deadline.
+#[test]
+fn a_moved_grant_keeps_its_deadline() {
+    let mut grantor = Grantor::new();
+    let (_, fresh) = grantor.world.session();
+    let read = [permission("repo-x", "repo.read")];
+    grantor.issue(&fresh, &read, time(100), 30);
+    grantor.world.site.moved(40, 50);
+    grantor.check(API, "repo-x", "repo.read", 98).unwrap();
+    assert_eq!(
+        grantor.check(API, "repo-x", "repo.read", 99).err(),
+        Some(Error::Expired)
+    );
+}
+
 /// A grant needs a deadline after the reading, and each use refuses from the deadline on. A draft names at least one
 /// audience and one permission, each once, within the limits.
 #[test]

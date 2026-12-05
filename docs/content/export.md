@@ -1,0 +1,233 @@
+# Move an authority to another store
+
+An authority export moves the store of an authority to another deployment or storage binding, for example from a
+managed service to your own hosts. After the move, each user signs in with the same passkeys. No revoked session or
+grant comes back, and no used one-use value works again.
+
+The module `rsauthnz::export` gives the export and the import. The commit driver gives the cut-over and the
+activation. The move is a [restore](restore.md) at the destination, so it adds a format, not a second recovery path.
+
+## Before you start
+
+- The source and the destination bindings each keep a restore journal (`Restore::Journal`).
+- The destination binding implements `rsauthnz::store::Import`, and no start opened its store. The
+  [memory binding](memory-binding.md) and the file binding of `examples/storage-binding` implement it.
+- The destination uses the same relying-party ID as the source. A passkey works only at its relying-party ID, so an
+  import into another one refuses.
+- The destination servers use the same custody as the source: the same site secret and the same issuer keys. This
+  release moves no key. Keep each custody key where both deployments can open it.
+- The key of the source authority signs the manifest. It is an ML-DSA-65 + Ed25519 key in [custody](custody.md), such
+  as `auth::ISSUER_KEY`.
+- The clock of the destination has a bound, and its reading at the import is after the reading of the export.
+
+## Move a store
+
+The example is also the example of the `rsauthnz::export` module documentation, and `cargo xtask test` runs it. It
+moves a store from one memory binding to another:
+
+```rust
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+use core::time::Duration;
+
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Handle, KeyId};
+use rsauthnz::export::{self, Exporter, Importer};
+use rsauthnz::id::Id;
+use rsauthnz::limits::Limits;
+use rsauthnz::passkey::RelyingParty;
+use rsauthnz::store::driver::{self, Driver, Status};
+use rsauthnz::store::{Profile, Store as _};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rscrypto::ChaCha20Rng;
+use rscrypto::auth::MlDsa65Ed25519;
+
+/// The output of a future of the memory binding, which is ready at its first poll.
+fn ready<F: Future>(future: F) -> F::Output {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => unreachable!("the memory binding does no I/O"),
+    }
+}
+
+let at = |seconds| Reading::new(Duration::from_secs(seconds), Some(Duration::from_secs(1)), ReadingSource::Caller);
+let authority = Id::new("acme", "auth")?;
+let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
+// The key of the source authority. Custody holds it in production. Here rscrypto signs in place of custody.
+let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+    out.fill(7);
+    Ok(())
+})?;
+let key = Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65Ed25519, &public.to_bytes())?;
+
+// The source: a store that a driver serves.
+let mut source = Memory::new(Schedule::None);
+let profile = Profile::new(source.declaration())?;
+let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
+driver.start(at(1_000));
+ready(driver.run(&mut source))?;
+
+// 1. The cut-over closes the source.
+driver.cut_over(at(1_010));
+ready(driver.run(&mut source))?;
+assert_eq!(driver.status(), Status::Refused(driver::Error::Closed));
+
+// 2. The export reads the closed store, and the key of the authority signs the manifest.
+let mut exporter = Exporter::new(authority, &rp, &key, Limits::default())?;
+let mut stream = Vec::new();
+while let Some(effect) = exporter.effect() {
+    let output = ready(driver::execute(&mut source, effect));
+    stream.extend(exporter.give(output)?);
+}
+let unsigned = exporter.finish(at(1_010))?;
+let signature = secret.sign_deterministic(unsigned.message(), &[])?;
+let (last, report) = unsigned.sign(signature.as_bytes())?;
+stream.extend(last);
+// The operator gives this fingerprint to the import.
+let fingerprint = export::fingerprint(&key);
+
+// 3. The import writes the stream into a store that no start opened.
+let mut destination = Memory::new(Schedule::None);
+let mut importer = Importer::new(&rp, fingerprint, Limits::default());
+let mut rest = stream.as_slice();
+loop {
+    while let Some(effect) = importer.effect() {
+        let installed = ready(export::install(&mut destination, effect))?;
+        importer.give(installed)?;
+    }
+    match importer.read(rest)? {
+        Some(read) => rest = &rest[read..],
+        None => break,
+    }
+}
+let checked = importer.finish(at(1_020))?;
+assert_eq!(*checked.report(), report);
+
+// 4. The activation is a restore. Then the destination serves.
+let profile = Profile::new(destination.declaration())?;
+let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([2; 32]))?;
+driver.import(&checked, at(1_020))?;
+ready(driver.run(&mut destination))?;
+assert_eq!(driver.status(), Status::Serving);
+# Ok::<(), Box<dyn core::error::Error>>(())
+```
+
+The steps of a move in production:
+
+1. Run the cut-over on one server: `driver.cut_over(now)`, then `driver.run(&mut binding)`. The driver activates a new
+   store instance, which fences the commits and journal appends of each peer. It reconciles the journal as a start
+   does, and writes the mark record closed. Its status is then `Status::Refused(Error::Closed)`.
+2. Send the traffic of the site to a page that says that the service is unavailable, or let the requests refuse.
+   Nothing commits after the cut-over. A request of the closed driver refuses with `Error::Closed`
+   (`Recovery::Restart`). A peer that commits stops with `Error::Superseded`, and its request gets an unknown outcome.
+   Its next start refuses with `Error::Closed` before it writes, and then each of its requests refuses with
+   `Error::Closed`.
+3. Run the export on the closed store. Write the bytes of each `exporter.give(output)` to the stream in order. Then
+   sign `unsigned.message()` with the key of the authority (`Custody::sign`), and write the last item of
+   `unsigned.sign(&signature)`. Give `export::fingerprint(&key)` to the operator of the destination, as 64
+   hexadecimal digits.
+4. Run the import at the destination with that fingerprint. Read the stream in chunks. Give the buffered bytes to
+   `importer.read`, and run each write of `importer.effect()` with `export::install` before the next read.
+   `importer.read` gives `None` when the buffer ends inside an item: read more bytes. At the end of the stream,
+   `importer.finish(now)` gives the `Checked` value.
+5. Activate the destination with `driver.import(&checked, now)` and `driver.run`. Then start each other server of the
+   destination with `driver.start`, and send the traffic there.
+
+A buffer of the stream holds at most one item and one chunk. An item holds at most `Limits::bytes` of record or entry
+data, and 16 KiB more.
+
+## What the destination holds
+
+The export holds each record of each kind of `export::Form::Record`, with its key, version, end, and form, and the
+journal after the low-water mark. `export::form(kind)` gives the form of each kind. The activation then applies the
+journal as a restore does: the counters continue above their floors, so a new credential serial is above each serial
+of the source.
+
+| What the user had | After the move |
+| --- | --- |
+| A passkey, a session, a recovery code, an invitation, a bootstrap value, a grant, an agent | The same. A grant keeps its deadline |
+| A revoked session, an ended grant revision, a used recovery code or bootstrap value | It refuses, as at the source |
+| A sign-in or registration challenge, a provider login, a CLI or agent enrollment, a pairing offer, an operation approval, a bridge code or refresh family | It refuses (`export::Form::Ended`): start the ceremony again. The cut-over settled each consumption in doubt, so none is lost |
+| A signed request or DPoP proof from before the export | It refuses: the replay floor of the activation is after the export |
+
+A lookup of an operation that committed at the source finds its outcome record at the destination. The store holds
+only digests and public keys, so the stream holds no secret, and `Debug` of each value of the move shows no record
+data.
+
+## The stream
+
+The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742)) of items, each one a CBOR array:
+
+| Item | Form |
+| --- | --- |
+| Header | `["rsauthnz.export.1", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
+| Record | `["record", key, version, end, data]`, with the end `[seconds, nanoseconds]` or null. The closed mark record comes first, then each record in key order |
+| Entry | `["entry", sequence, data]`: each journal entry after the low-water mark, in the order of the sequences |
+| Last | `["signed", manifest, signature]` |
+
+The manifest is `["rsauthnz.export.manifest.1", authority, rp_id, [origin, …], generation, [sequence, link], head,
+time, [[kind, count, digest], …], [count, digest]]`. It names the values of the header again, the journal head, the
+latest time of the reading of the export, and the count and the SHA-256 digest of the items of each kind and of the
+journal entries. The key of the header signs it.
+
+## Operations
+
+| Operation | Use |
+| --- | --- |
+| `driver.cut_over(now)` | Closes the store for an export. A restore of the store keeps it closed |
+| `driver.reopen(now)` | Serves a closed store again, when a move stops before its activation |
+| `driver.import(&checked, now)` | Activates the destination with a restore. `Error::Unsupported` for a binding with no journal |
+| `Exporter::new(authority, &rp, &key, limits)` | The export of a closed store. `Error::Key` for a key that is not ML-DSA-65 + Ed25519 |
+| `exporter.effect()`, `exporter.give(output)` | The next read of the store (`driver::Effect`), and the bytes of the stream that its output makes |
+| `exporter.finish(now)` | The manifest to sign (`Unsigned`). `Error::Time` for a reading with no bound |
+| `unsigned.message()`, `unsigned.sign(&signature)` | The bytes to sign, and the last item of the stream with the `Report` of the export |
+| `export::fingerprint(&key)` | The SHA-256 digest of the public key, which the import pins |
+| `Importer::new(&rp, fingerprint, limits)` | The import of a stream for the relying party of the destination |
+| `importer.read(input)` | Reads one item. `None` when `input` is empty or ends in the item |
+| `importer.effect()`, `export::install(&mut binding, effect)`, `importer.give(installed)` | The next write into the destination, and its result |
+| `importer.finish(now)` | The `Checked` stream, after the manifest and the last write |
+| `checked.report()` | The count of the records of each kind and of the journal entries |
+
+## Errors
+
+The export refuses with `export::Error`. After an error, start the export or the import again.
+
+| Error | Cause | Recovery |
+| --- | --- | --- |
+| `Open` | The store is not closed | Run the cut-over, then export |
+| `Changed` | The mark record changed during the export: a reopen or a restore ran | Run the cut-over again, and export again |
+| `Key` | The key of the export is not ML-DSA-65 + Ed25519, or the key of the stream does not have the fingerprint of the import | Use the key of the source authority, and its fingerprint |
+| `Signature` | The signature of the manifest does not verify | Refuse the stream |
+| `Site` | The stream names another relying-party ID | Refuse the stream. No passkey works at another relying-party ID |
+| `RecordBytes` | A record or an entry has more bytes than `Limits::bytes` | Export and import with larger limits |
+| `Journal(journal::Error::Missing(sequence))` | The journal of the stream has a gap, or ends before the head of the manifest | Refuse the stream, or export again from a journal that has each entry |
+| `Journal(other)` | The journal of the source does not reach back to its mark, or an entry changed | Repair the journal of the source |
+| `Long` | The journal has more than `driver::JOURNAL_ENTRIES_MAX` entries after the mark | Reopen the source, move its mark (`driver.advance(now)`), and run the move again |
+| `Form`, `Manifest` | An item has no valid form, is out of order, or follows the manifest. Or the manifest names other values than the header | Refuse the stream |
+| `Count(kind)`, `Digest(kind)` | The records of a kind, or the journal entries (`None`), differ from the manifest | Refuse the stream |
+| `Incomplete` | The stream ended before its manifest, or a write waits | Read the rest of the stream, and run each write |
+| `Floor` | The reading of the destination is not after the reading of the export, so its replay floor would be lower | Import with a clock that has a bound and is after the export |
+| `Time` | The reading of the export has no bound | Export with a reading that has a bound |
+| `Occupied` | The destination holds another import | Import into a new store |
+| `Started` | A start opened the destination | Import into a new store |
+| `Binding` | The binding gave an output that the export did not ask for | Fix the binding |
+
+The activation refuses with `driver::Error::Record` when the mark record of the store is not the closed mark of the
+stream, and with `driver::Error::Journal` when the journal head is not the head of the stream.
+
+## Stop a move
+
+- Before the activation, the destination is not active. The import writes the closed mark record first, so each start
+  of the destination refuses with `Error::Closed`, also after a partial import. Import again into a new store.
+- To serve the source again, call `driver.reopen(now)` on the source. Never reopen the source after an activation of
+  its export: two deployments would then serve one authority.
+
+## Limits
+
+- This release moves no custody key. The destination needs the same site secret and issuer keys as the source.
+- `Auth` has no method for the cut-over, the export, or the import. A host of `Auth` reaches the driver with
+  `auth.slot().await?.parts()`, the store with `auth.store()`, and the values of the header with `auth.authority()`
+  and `auth.relying_party()`. No test runs a move of an `Auth` site yet.
+- The conformance suite runs the move between the memory binding and the file binding of `examples/storage-binding`,
+  in each direction ([Move cases](conformance.md#move-cases)). Another binding needs its own run of the move cases.

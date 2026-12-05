@@ -625,6 +625,14 @@ fn the_memory_binding_passes_every_case() {
     assert_eq!(report, Report::default(), "{report}");
 }
 
+/// A move from one memory binding to another passes each case of an authority export.
+#[test]
+fn a_move_between_memory_bindings_passes_every_case() {
+    let new = || Memory::new(Schedule::None);
+    let report = ready(suite::moves(new, new));
+    assert_eq!(report, Report::default(), "{report}");
+}
+
 /// Each broken binding fails each case that names its defect. The write-skew binding passes each other case, so the
 /// suite needs its absence-race case.
 #[test]

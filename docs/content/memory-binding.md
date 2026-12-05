@@ -127,6 +127,9 @@ These operations are the methods of `rsauthnz_conformance::suite::Subject`, the 
 | `memory.with_commit(size)` | The binding whose atomic commit holds at most `size`, a `store::Size` of records and bytes, as a store with a finite transaction does. A larger commit gives `Error::CommitSize` and writes nothing. The declaration states the bound, so `Driver::new` refuses limits whose largest commit does not fit it |
 | `memory.with_clock(clock)` | The binding whose commits read `clock`, an `Arc<dyn Fn() -> Reading + Send + Sync>`: the clock of the host, such as the system clock with its bound. The web example and the native CLI example give it |
 
+The memory binding also implements `rsauthnz::store::Import`, so it can take an [authority export](export.md). Its
+writes land under the one lock while no start opened the binding, and a start keeps them.
+
 If a restored share or shard exceeds its limit, a new record in that group gets `Full`.
 The binding keeps every record on refusal. An expiry pass can remove ended records and make room.
 

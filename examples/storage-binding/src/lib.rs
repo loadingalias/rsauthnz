@@ -29,9 +29,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rsauthnz::id::AuthorityVersion;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
-    self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance,
-    Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Store, audit_record, intent_records,
-    outcome_of, outcome_record, policy_key,
+    self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Import, Insert, Inserted,
+    Installed, Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Store,
+    audit_record, intent_records, outcome_of, outcome_record, policy_key,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -632,6 +632,26 @@ impl Log {
         Ok(())
     }
 
+    /// Appends `entries` after `after` and syncs them, for an import. A journal with no entry takes `after` as its
+    /// head. After the entries, its head is the last frame, as at each open.
+    fn install(&mut self, after: Mark, entries: &[Entry]) -> Result<Installed, Error> {
+        if self.entries.is_empty() {
+            self.head = after;
+        }
+        if self.head != after {
+            return Ok(Installed::Occupied);
+        }
+        for entry in entries {
+            let frame = form::frame(&form::entry(entry.sequence, &entry.data));
+            self.file.write_all(&frame)?;
+            self.entries.push((entry.sequence, self.len));
+            self.len += frame.len() as u64;
+            self.head = Mark::of(entry.sequence, &entry.data);
+        }
+        self.sync()?;
+        Ok(Installed::Accepted)
+    }
+
     /// At most `limit` durable entries after `after`, in one read of the file.
     fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, Error> {
         let (count, len) = self.synced;
@@ -784,6 +804,56 @@ impl Store for Files {
                 .map(|(key, record)| (key.clone(), record.clone()))
                 .collect())
         })
+    }
+}
+
+impl Files {
+    /// Runs the write of an import `write` on the files of a binding that no start opened, which it opens in
+    /// `Instance(0)`. A binding that a start opened gives [`Installed::Open`].
+    fn import(&self, write: impl FnOnce(&mut Open) -> Result<Installed, Error>) -> Result<Installed, Error> {
+        let mut inner = self.lock()?;
+        if let State::Stopped(durable) = inner.state {
+            let dir = self.journal().unwrap_or(&self.store);
+            match fs::read(dir.join(INSTANCE_FILE)) {
+                Ok(bytes) if bytes.as_slice() != Instance(0).0.to_le_bytes() => return Ok(Installed::Open),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(dir)?;
+                    replace(dir, INSTANCE_FILE, &Instance(0).0.to_le_bytes())?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            inner.state = State::Serving(self.open(durable, None, false)?);
+        }
+        inner.serve(|open| {
+            if open.instance != Instance(0) {
+                return Ok(Installed::Open);
+            }
+            write(open)
+        })
+    }
+}
+
+/// The writes of an import, in a binding that no start opened.
+impl Import for Files {
+    async fn install(&mut self, records: &[(Key, Record)]) -> Result<Installed, Error> {
+        self.import(|open| {
+            if records.iter().any(|(key, _)| open.records.by_key.contains_key(key)) {
+                return Ok(Installed::Occupied);
+            }
+            open.write(
+                records
+                    .iter()
+                    .map(|(key, record)| (key.clone(), Some(record.clone())))
+                    .collect(),
+                None,
+            )?;
+            Ok(Installed::Accepted)
+        })
+    }
+
+    async fn install_journal(&mut self, after: Mark, entries: &[Entry]) -> Result<Installed, Error> {
+        self.import(|open| open.log()?.install(after, entries))
     }
 }
 

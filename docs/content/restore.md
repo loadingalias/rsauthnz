@@ -253,6 +253,12 @@ the recovery of a lost reply, and the cost of each shared operation.
 5. Recover a lost outcome with `driver.recover(handle, now)`, with the handle of `driver.handle(&proposal)` before the
    submission. A missing record in the instance and the retention of the handle gives `Recovered::Fresh`: a closure
    fences the original. [Recover a lost reply](servers.md#recover-a-lost-reply).
+6. Move the store to another binding with `driver.cut_over(now)`, the export and the import of `rsauthnz::export`, and
+   `driver.import(&checked, now)` at the destination ([Move an authority to another store](export.md)). The cut-over
+   activates a new instance, reconciles, writes the mark record closed, and publishes no replay floor. Then the status
+   is `Status::Refused(Error::Closed)`, and each request and each start refuses with `Error::Closed` before it writes.
+   A restore keeps the store closed. `driver.reopen(now)` serves it again. `driver.import` is a restore that checks the
+   closed mark and the journal head of the stream first.
 
 A stale primary commit or expiry returns `Superseded`, and the driver stops with `Error::Superseded`. Keep the
 original identity of each uncertain operation. A journal write that returns `JournalWrite::Conflict` reads the new

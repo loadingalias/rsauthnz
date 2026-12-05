@@ -6,6 +6,9 @@
 
 #![cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 
+#[path = "support/moved.rs"]
+mod moved;
+
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -20,6 +23,7 @@ use rsauthnz::custody::{Custody, FileCustody, Handle, Isolation, KeyId};
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Error, Failure, HostGrant, Offer, Unlink};
+use rsauthnz::passkey::RelyingParty;
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{self, Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -902,4 +906,60 @@ fn a_reading_with_no_bound_refuses_each_operation_before_its_first_read() {
         &mut world.random,
     ));
     assert_eq!(unlinked.err(), Some(time), "a valid credential");
+}
+
+/// A move of the store through an authority export, which the issuer key of the authority signs, keeps the CLI: its
+/// credential proves possession on a call, its used bootstrap value refuses, and each new serial is above the serial of
+/// its credential.
+#[test]
+fn a_moved_authority_refuses_a_used_bootstrap_value_and_issues_each_serial_above_the_source() {
+    let files = Files::new("moved");
+    let mut world = World::new(&files.custody);
+    let auth = world.open("auth");
+    let key = world.key();
+    let value = world.issue(&auth, "alice", now()).unwrap();
+    let serial = world.driver.allocate().unwrap();
+    let pending = ready(auth.bootstrap(&mut world.memory, &value, &holder(&key), Serial(serial), now())).unwrap();
+    let signature = world.sign(&pending.to_be_signed());
+    let bootstrap = pending.finish(&signature, world.operation()).unwrap();
+    let credential = world.artifact(bootstrap);
+
+    let authority = Id::new("acme", "auth").unwrap();
+    let rp = RelyingParty::new(
+        authority.clone(),
+        "app.example",
+        "https://app.example",
+        "Acme",
+        [3; 32],
+        Limits::default(),
+    )
+    .unwrap();
+    let issuer = world.issuer.clone();
+    let mut random = ChaCha20Rng::from_seed([8; 32]);
+    let sign = |message: &[u8]| {
+        files
+            .custody
+            .sign(&issuer, Algorithm::MlDsa65Ed25519, message, &mut random)
+            .unwrap()
+    };
+    let source = moved::Source {
+        memory: &mut world.memory,
+        driver: &mut world.driver,
+        authority,
+        rp: &rp,
+    };
+    moved::moved(source, &issuer, sign, now(), at(Duration::from_secs(10)));
+
+    let later = at(Duration::from_secs(20));
+    let again = Serial(world.driver.allocate().unwrap());
+    assert!(again.0 > serial);
+    assert_matches!(
+        ready(auth.bootstrap(&mut world.memory, &value, &holder(&key), again, later)),
+        Err(Failure::Refused(Error::Unknown))
+    );
+    let first = call(world.challenge(&auth, "alice", later), "call-1", "status");
+    let proof = world.prove(&key, &credential, &first);
+    let (proposal, admission) = world.admit(&auth, &credential, &proof, &first, later).unwrap();
+    let outcome = world.commit((proposal, Plan::default()));
+    assert_eq!(admission.release(&outcome).unwrap().subject().value(), "alice");
 }

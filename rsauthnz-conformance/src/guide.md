@@ -37,6 +37,7 @@ to order two writes, or to coordinate two servers. Each step names the public it
 10. [Run the commit driver](#10-run-the-commit-driver).
 11. [Implement the test controls](#11-implement-the-test-controls).
 12. [Run the suite](#12-run-the-suite).
+13. [Take an authority export](#13-take-an-authority-export), optional.
 
 ## 1. Declare the guarantees
 
@@ -335,8 +336,8 @@ reads them without a scan of other records.
 credentials, account states, and administrator bindings, 17 for the grants and sessions, and the kind byte alone for
 the intents, owner turns, issuers, and workloads. A store that partitions its keys can use the first `prefix_bytes`
 bytes of each key as its partition key. Then each range of the core reads one partition, except a read of a whole
-kind. Such a read comes only at an activation, at a move of the mark, or at the issue of a trust snapshot, so read
-each partition of the kind in turn and merge the records in key order. The `Range` case of the suite reads a prefix
+kind. Such a read comes only at an activation, at a move of the mark, at the issue of a trust snapshot, or at an
+authority export, so read each partition of the kind in turn and merge the records in key order. The `Range` case of the suite reads a prefix
 of each length that `prefix_bytes` gives.
 
 [`Store::range`]: rsauthnz::store::Store::range
@@ -488,6 +489,32 @@ and the check that failed. The documentation of the [conformance suite] gives a 
 [`Report::failures`]: crate::suite::Report::failures
 [`Failure`]: crate::suite::Failure
 [`Case`]: crate::suite::Case
+
+## 13. Take an authority export
+
+A binding that takes an [authority export] implements [`Import`] beside [`Journal`]. Its two writes go into a store
+that no start opened ([`Store::instance`] gives `Instance(0)`). The importer orders them, and only
+[`Driver::import`] activates the store.
+
+1. Implement [`Import::install`]. In one atomic step, write each record of the batch at its key, with its version,
+   end, and data, and make the step durable. Give [`Installed::Open`] when a start opened the store, and
+   [`Installed::Occupied`] when a record has a key of the batch. Then write nothing.
+2. Implement [`Import::install_journal`]. Append the entries, at least one, after the mark `after`, and sync them. A
+   journal with no entry takes `after` as its head first, so the first entry follows the low-water mark of the
+   stream. Give [`Installed::Occupied`] when the journal has another head, and [`Installed::Open`] as `install` does.
+3. Keep the writes through a start. The start of the activation then writes the next instance number above
+   `Instance(0)`.
+4. Run [`suite::moves`] in a test, from the binding to itself, and between the binding and the memory binding in each
+   direction. The binding takes an export when [`Report::failures`] is empty.
+
+[authority export]: rsauthnz::export
+[`Import`]: rsauthnz::store::Import
+[`Driver::import`]: rsauthnz::store::driver::Driver::import
+[`Import::install`]: rsauthnz::store::Import::install
+[`Import::install_journal`]: rsauthnz::store::Import::install_journal
+[`Installed::Open`]: rsauthnz::store::Installed::Open
+[`Installed::Occupied`]: rsauthnz::store::Installed::Occupied
+[`suite::moves`]: crate::suite::moves
 
 ## Read a failed case
 

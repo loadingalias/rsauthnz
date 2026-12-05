@@ -23,13 +23,13 @@ use super::{
 };
 
 /// A composite key pair. rscrypto signs in place of custody. A fixed filler makes the key reproducible.
-struct Keys {
+pub(super) struct Keys {
     public: [u8; 1984],
     secret: MlDsa65Ed25519SecretKey,
 }
 
 impl Keys {
-    fn new(filler: u8) -> Self {
+    pub(super) fn new(filler: u8) -> Self {
         let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
             out.fill(filler);
             Ok(())
@@ -41,7 +41,7 @@ impl Keys {
         }
     }
 
-    fn sign(&self, message: &[u8]) -> Vec<u8> {
+    pub(super) fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.secret
             .sign_deterministic(message, &[])
             .expect("a composite key signs a message with an empty context")
@@ -50,7 +50,7 @@ impl Keys {
     }
 
     /// The custody handle of the key, as the issuer key of an authority.
-    fn handle(&self) -> Handle {
+    pub(super) fn handle(&self) -> Handle {
         Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65Ed25519, &self.public)
             .expect("the public key of a composite key pair makes a handle")
     }
