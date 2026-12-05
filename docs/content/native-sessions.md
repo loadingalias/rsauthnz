@@ -51,5 +51,5 @@ Refuse early data, unavailable evidence, and a closed local write side. If the t
 
 The four loopback TLS tests of `rsauthnz-rsnetwork` run on macOS arm64. They cover a proof after the peer alert and the
 reply, a partial proof at the alert, an expired challenge, and a renewal that reuses the initial instance. They also
-cover a swapped artifact, key, profile, or connection, and an early-exporter proof. The x86_64 Linux musl test binary
-links, but no Linux host has run it yet. QUIC connections are not supported yet.
+cover a swapped artifact, key, profile, or connection, and an early-exporter proof. The same four tests pass on x86_64
+Linux with musl, on an AWS c8i.2xlarge host with Ubuntu 26.04. QUIC connections are not supported yet.
