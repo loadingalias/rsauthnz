@@ -8,7 +8,7 @@ use core::hint::black_box;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{MlDsa65Ed25519, SlhDsaSha2_128s};
+use rscrypto::auth::{EcdsaP256SecretKey, MlDsa65Ed25519, SlhDsaSha2_128s};
 
 #[path = "residue/scan.rs"]
 mod scan;
@@ -92,6 +92,38 @@ fn custody_frees_no_heap_block_that_holds_root_key_bytes() {
             .unwrap();
         custody
             .rotate(&handle, KeyId::random(&mut random), &mut random)
+            .unwrap();
+        custody.delete(id).unwrap();
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found, 0);
+}
+
+/// rscrypto builds a P-256 key by value, so custody builds it in a cleared frame and moves it to a box.
+#[test]
+fn custody_frees_no_heap_block_that_holds_client_key_bytes() {
+    os::open();
+    let dir = std::env::temp_dir().join(format!("rsauthnz-custody-client-residue-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let custody = FileCustody::open(&dir, Isolation::User).unwrap();
+    let seed = [8; 32];
+    let mut random = ChaCha20Rng::from_seed(seed);
+    let id = KeyId::random(&mut random);
+    let mut twin = ChaCha20Rng::from_seed(seed);
+    assert_eq!(KeyId::random(&mut twin), id);
+    let key = EcdsaP256SecretKey::generate(|out| twin.fill_bytes(out)).unwrap();
+    KEY.set(key.as_bytes().to_vec()).unwrap();
+    let public = key.public_key().to_sec1_bytes();
+    drop(key);
+
+    // The positive control: a copy of the key in a `Vec` that drops with no zeroization.
+    assert_eq!(freed_with_key(|| drop(black_box(KEY.get().unwrap().to_vec()))), 1);
+
+    let found = freed_with_key(|| {
+        let handle = custody.enroll(id, Algorithm::Es256, &mut random).unwrap();
+        assert_eq!(handle.public_key(), public, "enroll made the key of the twin");
+        custody
+            .sign(&handle, Algorithm::Es256, b"client assertion", &mut random)
             .unwrap();
         custody.delete(id).unwrap();
     });

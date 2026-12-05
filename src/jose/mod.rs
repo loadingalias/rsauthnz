@@ -49,9 +49,11 @@ use core::time::Duration;
 
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::IJson, Slot, Str};
+use rscrypto::ChaCha20Rng;
 
 use crate::cose::{Key, PublicKey, TrustedKey};
-use crate::crypto::Algorithm;
+use crate::crypto::{self, Algorithm};
+use crate::custody::{self, Custody, Handle};
 use crate::limits::{Limits, SignatureBudget};
 use crate::time::{Reading, TimeError};
 
@@ -756,6 +758,92 @@ pub fn signing_input(
     input.push('.');
     input.push_str(&encode(payload));
     Ok(input)
+}
+
+/// The JWK of the public key `public` of `algorithm`, in the encoding of [`Handle::public_key`], with only its required
+/// members, in lexicographic order and with no space (RFC 7638, section 3, and RFC 9964, section 6). It is the input of
+/// the JWK SHA-256 thumbprint. `None` for a key of another algorithm than ML-DSA-65, ES256, or Ed25519.
+pub(crate) fn required(algorithm: Algorithm, public: &[u8]) -> Option<String> {
+    Some(match algorithm {
+        Algorithm::Ed25519 => format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{}"}}"#, encode(public)),
+        Algorithm::Es256 => {
+            let (x, y) = public.get(1..)?.split_at_checked(32)?;
+            format!(
+                r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+                encode(x),
+                encode(y)
+            )
+        }
+        Algorithm::MlDsa65 => format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{}"}}"#, encode(public)),
+        _ => return None,
+    })
+}
+
+/// The base64url of the JWK SHA-256 thumbprint of the JWK `required` of [`required`] (RFC 7638).
+pub(crate) fn thumbprint(required: &str) -> String {
+    encode(&crypto::sha256(required.as_bytes()))
+}
+
+/// The JWK set of the client keys `keys` in custody, for the registration of the client at a provider, or for its
+/// `jwks_uri`. Each key has its JWK SHA-256 thumbprint as its `kid`, which each JWT that it signs names, and the `use`
+/// `sig`. Give the current key and, during a rotation, the next one.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+///
+/// # Errors
+///
+/// [`Error::Algorithm`] for a key of another algorithm than ML-DSA-65, ES256, or Ed25519. [`Error::Limit`] for more
+/// than [`KEYS_MAX`] keys.
+pub fn key_set(keys: &[&Handle]) -> Result<String, Error> {
+    (keys.len() <= KEYS_MAX).ok_or(Error::Limit)?;
+    let mut set = String::from(r#"{"keys":["#);
+    for (at, key) in keys.iter().enumerate() {
+        let required = required(key.algorithm(), &key.public_key()).ok_or(Error::Algorithm)?;
+        if at > 0 {
+            set.push(',');
+        }
+        set.push_str(required.strip_suffix('}').expect("a JSON object"));
+        set.push_str(&format!(r#","kid":"{}","use":"sig"}}"#, thumbprint(&required)));
+    }
+    set.push_str("]}");
+    Ok(set)
+}
+
+/// A random `jti` of 16 bytes from `random`, in base64url.
+pub(crate) fn jti(random: &mut ChaCha20Rng) -> String {
+    let mut jti = [0; 16];
+    random.fill_bytes(&mut jti);
+    encode(&jti)
+}
+
+/// The JSON object that `members` writes, within `bytes_max` bytes.
+pub(crate) fn object(
+    bytes_max: usize,
+    members: impl FnOnce(&mut json::Object<'_>) -> Result<(), json::Error>,
+) -> Result<String, json::Error> {
+    let mut out = vec![0; bytes_max];
+    let len = json::write(&mut out, |place| place.object(members))?;
+    out.truncate(len);
+    Ok(String::from_utf8(out).expect("the writer writes UTF-8"))
+}
+
+/// The compact JWS of `payload` with the JSON header `header`, signed in `custody` by the key of `handle`.
+///
+/// # Errors
+///
+/// The errors of [`Custody::sign`].
+pub(crate) fn sign_with(
+    custody: &dyn Custody,
+    handle: &Handle,
+    header: &str,
+    payload: &[u8],
+    random: &mut ChaCha20Rng,
+) -> Result<String, custody::Error> {
+    let mut input = encode(header.as_bytes());
+    input.push('.');
+    input.push_str(&encode(payload));
+    let signature = custody.sign(handle, handle.algorithm(), input.as_bytes(), random)?;
+    Ok(compact(&input, &signature))
 }
 
 /// The JWS compact serialization of the signing input `input` and the signature `signature`.

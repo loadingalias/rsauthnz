@@ -20,8 +20,11 @@ use core::time::Duration;
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::IJson, Slot, Str};
 
-use super::{CLAIMS, Jwk, SLOTS, base64url, names};
+use rscrypto::ChaCha20Rng;
+
+use super::{CLAIMS, Jwk, SLOTS, base64url, names, required};
 use crate::crypto::{self, Algorithm};
+use crate::custody::{self, Custody, Handle};
 use crate::limits::SignatureBudget;
 use crate::time::{Reading, TimeError};
 
@@ -162,26 +165,50 @@ impl Proof {
 /// The JWK SHA-256 thumbprint of `jwk`, a key of `algorithm` (RFC 7638): the digest of the JSON object of its
 /// required members in lexicographic order, with no space. Each base64url member is in its canonical text.
 fn thumbprint(jwk: &Jwk<'_>, algorithm: Algorithm) -> Result<[u8; 32], Error> {
-    let member = |member: Option<Str<'_>>| -> Result<String, Error> {
+    let member = |member: Option<Str<'_>>| -> Result<Vec<u8>, Error> {
         let mut buffer = [0; 4096];
         let text = member.ok_or(Error::Key)?.decode(&mut buffer).map_err(|_| Error::Key)?;
-        let bytes = base64url(text.as_bytes()).map_err(|_| Error::Key)?;
-        let mut out = alloc::vec![0; Url.encoded_len(bytes.len()).ok_or(Error::Key)?];
-        let len = Url.encode(&bytes, &mut out).map_err(|_| Error::Key)?.len();
-        out.truncate(len);
-        String::from_utf8(out).map_err(|_| Error::Key)
+        base64url(text.as_bytes()).map_err(|_| Error::Key)
     };
-    let json = match algorithm {
-        Algorithm::Es256 => format!(
-            r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
-            member(jwk.x)?,
-            member(jwk.y)?
-        ),
-        Algorithm::Ed25519 => format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{}"}}"#, member(jwk.x)?),
-        // RFC 9964, section 6: the required members of an AKP key are `alg`, `kty`, and `pub`.
-        _ => format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{}"}}"#, member(jwk.public)?),
+    let public = match algorithm {
+        Algorithm::Es256 => [&[0x04][..], &member(jwk.x)?, &member(jwk.y)?].concat(),
+        Algorithm::Ed25519 => member(jwk.x)?,
+        _ => member(jwk.public)?,
     };
-    Ok(crypto::sha256(json.as_bytes()))
+    let required = required(algorithm, &public).ok_or(Error::Key)?;
+    Ok(crypto::sha256(required.as_bytes()))
+}
+
+/// The DPoP proof of the key of `handle` in `custody`, with the JOSE name `name`, for a `POST` to `uri` at `now`: its
+/// header holds the public key, and its claims a random `jti`, `htm`, `htu` (`uri` with no query and no fragment),
+/// `iat`, and `nonce` when the server gave one. A request with no access token has no `ath`.
+///
+/// # Errors
+///
+/// [`Error::Time`] for a reading with no bound, and [`Error::Custody`] if the custody refuses the signature.
+pub(crate) fn sign(
+    custody: &dyn Custody,
+    handle: &Handle,
+    name: &str,
+    uri: &str,
+    nonce: Option<&str>,
+    now: Reading,
+    random: &mut ChaCha20Rng,
+) -> Result<String, Error> {
+    let jwk = required(handle.algorithm(), &handle.public_key()).ok_or(Error::Algorithm)?;
+    let header = format!(r#"{{"alg":"{name}","typ":"{TYP}","jwk":{jwk}}}"#);
+    let jti = super::jti(random);
+    let iat = now.estimate().as_secs();
+    let htu = uri.split(['?', '#']).next().unwrap_or_default();
+    let claims = super::object(PROOF_BYTES_MAX, |claims| {
+        claims.member("jti").str(&jti)?;
+        claims.member("htm").str("POST")?;
+        claims.member("htu").str(htu)?;
+        claims.member("iat").u64(iat)?;
+        nonce.map_or(Ok(()), |nonce| claims.member("nonce").str(nonce))
+    })
+    .map_err(|_| Error::Size)?;
+    super::sign_with(custody, handle, &header, claims.as_bytes(), random).map_err(Error::Custody)
 }
 
 /// The claims of a proof that the check reads.
@@ -274,6 +301,8 @@ pub enum Error {
     TokenHash,
     /// The reading has no bound.
     Time(TimeError),
+    /// The custody refused the signature of a proof. The error gives the cause.
+    Custody(custody::Error),
 }
 
 impl fmt::Display for Error {
@@ -291,6 +320,7 @@ impl fmt::Display for Error {
             Self::Window => f.write_str("the DPoP proof is too old or from the future"),
             Self::TokenHash => f.write_str("the DPoP proof does not bind the access token"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
+            Self::Custody(error) => write!(f, "the custody refused the signature of the DPoP proof: {error}"),
         }
     }
 }

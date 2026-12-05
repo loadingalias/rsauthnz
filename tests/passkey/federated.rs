@@ -1,21 +1,27 @@
 //! Provider sign-in, link, and unlink at the site of the passkey tests: two providers, A and B, whose Ed25519 keys the
-//! tests hold, sign ID tokens for a subject, with an email address that no transition reads.
+//! tests hold, sign ID tokens for a subject, with an email address that no transition reads. The clients authenticate
+//! with a client secret and turn the other FAPI 2.0 protections off. Their file custody holds no key.
 
 use core::time::Duration;
 
+use core::num::NonZeroUsize;
 use rsauthnz::account::{FRESH_MAX, Fresh, Link, Name};
+
 use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::evidence::Method;
 use rsauthnz::id::{Human, Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    self, Binding, Callback, ClientAuth, Config, Fetched, Intent, IssParameter, Issuer, Metadata, ResponseMode,
+    self, Authorization, Binding, Callback, ClientAuth, Config, Dpop, Fetched, Intent, IssParameter, Issuer, Jar, Jarm,
+    Metadata, Par, ResponseMode, Security,
 };
 use rsauthnz::passkey::{Error, User, UserHandle};
 use rsauthnz::recovery::Methods;
 use rsauthnz::session::{Access, Check, Opened};
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
+use rsauthnz::store::{Kind, Store as _};
 use rsauthnz::transition::{self, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
@@ -26,6 +32,10 @@ use super::{HANDLE, Site, alice, at, authority, ready, refused};
 
 const A: &str = "https://a.example";
 const B: &str = "https://b.example";
+
+/// The provider tokens of each token response, which a sign-in with no provider API access never keeps.
+const ACCESS_TOKEN: &str = "provider-access-token-5f0c";
+const REFRESH_TOKEN: &str = "provider-refresh-token-91d2";
 
 fn bob() -> Id<Human> {
     Id::new("acme", "bob").expect("an identifier")
@@ -58,13 +68,20 @@ fn issuer(issuer: &str) -> Issuer {
     let config = Config {
         issuer,
         client_id: "client",
-        client_auth: ClientAuth::Basic("secret"),
+        security: Security {
+            client_auth: ClientAuth::Basic("secret"),
+            dpop: Dpop::Off,
+            par: Par::Off,
+            jar: Jar::Off,
+            jarm: Jarm::Off,
+        },
         redirect_uri: &redirect,
         response_mode: ResponseMode::Query,
         algorithms: &[Algorithm::Ed25519],
         metadata: Metadata::Static {
             authorization_endpoint: &authorize,
             token_endpoint: &token,
+            pushed_authorization_request_endpoint: None,
             iss_parameter: IssParameter::Required,
             key_set: set.as_bytes(),
         },
@@ -90,19 +107,34 @@ impl Started {
     }
 }
 
-/// The site of the passkey tests, and its relying party of issuers A and B.
+/// The site of the passkey tests, its relying party of issuers A and B, and the file custody of the relying party.
 struct World {
     site: Site,
     oidc: oidc::RelyingParty,
+    custody: FileCustody,
+}
+
+/// The directory of the file custody of the test process.
+fn custody_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rsauthnz-federated-{}", std::process::id()))
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Each test runs in its own process, so no other test uses the directory.
+        std::fs::remove_dir_all(custody_dir()).unwrap_or_default();
+    }
 }
 
 impl World {
     fn new() -> Self {
         let oidc = oidc::RelyingParty::new(authority(), vec![issuer(A), issuer(B)], Limits::default())
             .expect("a relying party");
+        std::fs::create_dir_all(custody_dir()).expect("the directory of the custody");
         Self {
             site: Site::new(),
             oidc,
+            custody: FileCustody::open(custody_dir(), Isolation::User).expect("a file custody"),
         }
     }
 
@@ -111,10 +143,19 @@ impl World {
     fn start(&mut self, issuer: &'static str, intent: Intent<'_>, max_age: Option<Duration>, seconds: u64) -> Started {
         let (proposal, plan, login) = self
             .oidc
-            .start(issuer, intent, max_age, at(seconds), &mut self.site.random)
+            .start(
+                issuer,
+                intent,
+                max_age,
+                &self.custody,
+                at(seconds),
+                &mut self.site.random,
+            )
             .expect("a start");
         let outcome = self.site.node.commit(proposal, plan);
-        let (binding, url) = login.release(&outcome).expect("an accepted start");
+        let (binding, Authorization::Redirect(url)) = login.release(&outcome).expect("an accepted start") else {
+            panic!("a request in the address");
+        };
         Started { issuer, binding, url }
     }
 
@@ -137,10 +178,11 @@ impl World {
             &login.binding,
             at(seconds),
         );
-        let exchange = ready(callback).map_err(|failure| match failure {
+        let mut exchange = ready(callback).map_err(|failure| match failure {
             oidc::Failure::Refused(error) => error,
             oidc::Failure::Store(error) => panic!("the read failed: {error:?}"),
         })?;
+        exchange.request(&self.oidc, None, &self.custody, at(seconds), &mut self.site.random)?;
         let time = at(seconds).estimate().as_secs();
         let claims = format!(
             r#"{{"iss":"{}","sub":"{subject}","aud":["client"],"iat":{time},"exp":{},"nonce":"{}","auth_time":{},"email":"{email}"}}"#,
@@ -151,7 +193,9 @@ impl World {
         );
         let input = jose::signing_input(Algorithm::Ed25519, None, None, claims.as_bytes()).expect("an input");
         let token = jose::compact(&input, &provider(login.issuer).sign(input.as_bytes()).to_bytes());
-        let body = format!(r#"{{"token_type":"Bearer","id_token":"{token}"}}"#);
+        let body = format!(
+            r#"{{"token_type":"Bearer","access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","id_token":"{token}"}}"#
+        );
         let fetched = Fetched {
             status: 200,
             body: body.as_bytes(),
@@ -537,4 +581,40 @@ fn a_provider_sign_in_is_fresh_only_with_a_max_age_of_at_most_fresh_max() {
         let access = world.access(&opened, 22);
         assert_eq!(Fresh::check(&access, FRESH_MAX, at(22)).is_ok(), fresh, "{max_age:?}");
     }
+}
+
+/// Contract: a sign-in that asks for no provider API access keeps no provider token. After the sign-up and a sign-in,
+/// no record of the store holds the access token or the refresh token of the token responses. The FAPI 2.0 sign-in of
+/// `tests/oidc.rs` checks the files of a custody that holds client keys.
+#[test]
+fn a_sign_in_keeps_no_provider_token_in_the_store() {
+    let mut world = World::new();
+    world
+        .sign_up(A, "248289761001", &alice(), HANDLE, "alice", 10)
+        .expect("a sign-up");
+    world.sign_in(A, "248289761001", None, 20).expect("a sign-in");
+    let holds = |bytes: &[u8]| {
+        [ACCESS_TOKEN, REFRESH_TOKEN]
+            .iter()
+            .any(|token| bytes.windows(token.len()).any(|window| window == token.as_bytes()))
+    };
+    let mut records = 0;
+    for kind in Kind::ALL {
+        let prefix = kind.key(&[]).expect("a prefix");
+        let mut after = None;
+        loop {
+            let limit = NonZeroUsize::new(64).expect("a limit");
+            let page = ready(world.site.node.memory.range(&prefix, after.as_ref(), limit)).expect("a range read");
+            for (key, record) in &page {
+                records += 1;
+                assert!(!holds(key.as_bytes()) && !holds(&record.data), "{kind:?}");
+            }
+            match page.last() {
+                Some((key, _)) if page.len() == 64 => after = Some(key.clone()),
+                _ => break,
+            }
+        }
+    }
+    // The positive control: the scan read the records of the account, the link, and the sessions.
+    assert!(records >= 4, "{records}");
 }

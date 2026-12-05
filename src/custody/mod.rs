@@ -10,7 +10,10 @@
 //! `native-custody`, on Linux, macOS, and Windows, `FileCustody` keeps each key in a key file under OS file
 //! permissions. On macOS, `KeychainCustody` keeps each key in the login keychain. A custody holds the composite keys,
 //! [`Algorithm::MlDsa65Ed25519`] and [`Algorithm::MlDsa65EcdsaP256`], and the trust-root keys of
-//! [`Algorithm::SlhDsaSha2_128s`], which sign issuer keys.
+//! [`Algorithm::SlhDsaSha2_128s`], which sign issuer keys. It also holds the keys of a client of another service, such
+//! as an OpenID provider ([`crate::oidc`]), which verifies no composite: [`Algorithm::MlDsa65`], and the classical
+//! [`Algorithm::Es256`] and [`Algorithm::Ed25519`]. Only the caller selects a classical key, for a service that
+//! verifies nothing else.
 //!
 //! Each random value comes from the seeded [`ChaCha20Rng`] of the caller: the key ID, each key, and the randomness
 //! of each signature. The signing is hedged: rscrypto takes fresh randomness from the generator for each signature.
@@ -215,13 +218,10 @@ impl Handle {
     ///
     /// # Errors
     ///
-    /// [`Error::Algorithm`] if `algorithm` is not a composite or SLH-DSA. [`Error::Mismatch`] if `public` is not a
-    /// public key of `algorithm`.
+    /// [`Error::Algorithm`] if a custody holds no key of `algorithm`: ES384, RS256, or PS256. [`Error::Mismatch`] if
+    /// `public` is not a public key of `algorithm`.
     pub fn new(id: KeyId, algorithm: Algorithm, public: &[u8]) -> Result<Self, Error> {
-        let held = matches!(
-            algorithm,
-            Algorithm::MlDsa65Ed25519 | Algorithm::MlDsa65EcdsaP256 | Algorithm::SlhDsaSha2_128s
-        );
+        let held = !matches!(algorithm, Algorithm::Es384 | Algorithm::Rs256 | Algorithm::Ps256);
         held.ok_or(Error::Algorithm)?;
         Ok(Self {
             id,
@@ -241,8 +241,9 @@ impl Handle {
         self.key.algorithm()
     }
 
-    /// The public key: the encoding of the LAMPS draft for a composite key (the `pub` of its `COSE_Key`), and PK.seed
-    /// then PK.root for an SLH-DSA key.
+    /// The public key: the encoding of the LAMPS draft for a composite key (the `pub` of its `COSE_Key`), PK.seed then
+    /// PK.root for an SLH-DSA key, the encoding of FIPS 204 for an ML-DSA-65 key, the 32 bytes of an Ed25519 key, and
+    /// the uncompressed SEC1 point of a P-256 key.
     #[must_use]
     pub fn public_key(&self) -> Vec<u8> {
         self.key.to_bytes()
@@ -261,8 +262,8 @@ impl Handle {
         self.key.verify(message, signature, budget)
     }
 
-    /// The trusted key of the public key, which checks the artifacts that the key signs, or `None` for an SLH-DSA
-    /// key, which has no COSE identifier and signs no artifact of this crate.
+    /// The trusted key of the public key, which checks the artifacts that the key signs, or `None` for a key that
+    /// signs no artifact of this crate: an SLH-DSA key, and the key of a client of another service.
     pub(crate) fn trusted(&self) -> Option<TrustedKey> {
         let bytes = self.key.to_bytes();
         let public = match self.algorithm() {

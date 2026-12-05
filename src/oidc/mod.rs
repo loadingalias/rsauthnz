@@ -11,14 +11,19 @@
 //!    configured issuer. The key set comes from its `jwks_uri`, never from an address in a token.
 //! 2. [`RelyingParty::start`] proposes a one-use login transaction for its [`Intent`]: a sign-in, a sign-up, or a link.
 //!    Its commit writes the transaction record, and [`Login::release`] then gives the [`Binding`] for a cookie of the
-//!    browser and the address of the authorization request. Send the browser there.
+//!    browser and the [`Authorization`] request. Send the browser to its address. With [`Par::Pushed`], send its
+//!    pushed request first: [`Pushed::finish`] gives the address from the answer, and a refusal sends the browser
+//!    nowhere.
 //! 3. The provider sends the browser to the redirect URI of the issuer. [`RelyingParty::callback`] checks the response
 //!    against the transaction of the cookie: the `state`, the redirect URI, the response mode, and the `iss` response
-//!    parameter. It gives the [`TokenRequest`]. The host sends it to the token endpoint.
+//!    parameter, or the signature of a JARM response. It gives the [`Exchange`] of the code. [`Exchange::request`]
+//!    gives the token [`Request`], which the custody authenticates and binds to the DPoP key. The host sends it to the
+//!    token endpoint.
 //! 4. [`Exchange::finish`] takes the completed token response, verifies the ID token with the current keys and the
-//!    algorithm list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence and the transaction. An ID
-//!    token whose key the fetched set lacks gives [`Error::UnknownKey`]: [`RelyingParty::unknown_key`] gives one
-//!    fetch of the key set, and the finish runs again.
+//!    algorithm list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence, which names each protection
+//!    that ran, and the transaction. A `use_dpop_nonce` refusal gives [`Error::DpopNonce`]: one more
+//!    [`Exchange::request`] takes the nonce. An ID token whose key the fetched set lacks gives [`Error::UnknownKey`]:
+//!    [`RelyingParty::unknown_key`] gives one fetch of the key set, and the finish runs again.
 //! 5. The site commits the transition of the intent, which consumes the transaction: a sign-in or a sign-up
 //!    ([`passkey::RelyingParty::provider_sign_in`]), or a link ([`passkey::RelyingParty::link`]). A provider identity
 //!    is the pair of the issuer and the subject. An email address never links an account ([`crate::account::Link`]).
@@ -28,15 +33,35 @@
 //! `nonce`, and the PKCE verifier each come from the 32 secret bytes of the binding, which only the browser holds, so a
 //! callback in another browser refuses.
 //!
+//! The client protections of an issuer are its [`Security`]: by default the ones of the FAPI 2.0 Security Profile,
+//! PAR, `private_key_jwt`, and DPoP, with keys in custody ([`Security::fapi2`]). JAR and JARM are options. Each
+//! downgrade is a field of the configuration, and metadata that lacks a protection that is on refuses the issuer
+//! ([`Error::Unsupported`]). [`jose::key_set`] gives the JWK set of the client key for its registration.
+//!
 //! ```
 //! use core::time::Duration;
 //!
 //! use rsauthnz::crypto::Algorithm;
+//! use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 //! use rsauthnz::id::Id;
+//! use rsauthnz::jose;
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::oidc::{ClientAuth, Config, Issuer, Metadata, Refresh, RelyingParty, ResponseMode};
+//! use rsauthnz::oidc::{Config, Issuer, Metadata, Refresh, RelyingParty, ResponseMode, Security};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::trust::Freshness;
+//! use rscrypto::ChaCha20Rng;
+//!
+//! # let dir = std::env::temp_dir().join(format!("rsauthnz-oidc-example-{}", std::process::id()));
+//! # std::fs::create_dir(&dir)?;
+//! // The client key and the DPoP key of the issuer. The custody opens each one, or makes it at the first run. This
+//! // provider takes ML-DSA-65. For a provider that takes only classical keys, name `Algorithm::Es256` here.
+//! let custody = FileCustody::open(&dir, Isolation::User)?;
+//! let mut random = ChaCha20Rng::from_seed([7; 32]);
+//! let client_key = custody.key(KeyId::from_bytes(*b"oidc-client-key1"), Algorithm::MlDsa65, &mut random)?;
+//! let dpop_key = custody.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::MlDsa65, &mut random)?;
+//! // Register this JWK set of the client key at the provider, or serve it at the `jwks_uri` of the client.
+//! let registration = jose::key_set(&[&client_key])?;
+//! assert!(registration.contains(r#""kty":"AKP""#));
 //!
 //! // Discovery and the key set end after one hour, and a failed fetch waits 60 seconds.
 //! let freshness = Freshness {
@@ -48,10 +73,10 @@
 //! let config = Config {
 //!     issuer: "https://accounts.example",
 //!     client_id: "app-client",
-//!     client_auth: ClientAuth::Basic("the client secret"),
+//!     security: Security::fapi2(&client_key, &dpop_key),
 //!     redirect_uri: "https://app.example/oidc/accounts",
 //!     response_mode: ResponseMode::Query,
-//!     algorithms: &[Algorithm::Es256, Algorithm::Rs256],
+//!     algorithms: &[Algorithm::MlDsa65, Algorithm::Es256],
 //!     metadata: Metadata::Discovery(freshness),
 //! };
 //! let issuer = Issuer::new(&config, Limits::default())?;
@@ -63,6 +88,7 @@
 //!     panic!("a fetch is due");
 //! };
 //! assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configuration");
+//! # std::fs::remove_dir_all(&dir)?;
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
@@ -75,16 +101,17 @@ use core::time::Duration;
 
 use rscodec::base64::Profile::{Standard, Url};
 use rscodec::json::{self, Profile::IJson, Slot, Str};
-use rscrypto::{ChaCha20Rng, SecretBytes, SecretVec};
+use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 
 use crate::account::{FRESH_MAX, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto::{self, Algorithm};
+use crate::custody::{self, Custody, Handle};
 use crate::evidence::{Evidence, Method};
 use crate::form::{self, Form};
 use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
-use crate::jose;
+use crate::jose::{self, dpop};
 use crate::limits::Limits;
 use crate::passkey::{self, User, UserHandle};
 use crate::session::Access;
@@ -109,8 +136,9 @@ pub const ALGORITHMS_MAX: usize = 4;
 /// The most bytes of each address and each client value of the configuration.
 pub const CONFIG_BYTES_MAX: usize = 2048;
 
-/// The most bytes of the parameters of a callback.
-pub const CALLBACK_BYTES_MAX: usize = 4096;
+/// The most bytes of the parameters of a callback: a signed response (JARM) of [`jose::TOKEN_BYTES_MAX`] bytes, such
+/// as one with an ML-DSA-65 signature, and 1 KiB more.
+pub const CALLBACK_BYTES_MAX: usize = jose::TOKEN_BYTES_MAX + 1024;
 
 /// The most bytes of a token response. An ID token has at most [`jose::TOKEN_BYTES_MAX`] bytes.
 pub const TOKEN_RESPONSE_BYTES_MAX: usize = TOKEN_RESPONSE.input_bytes_max as usize;
@@ -121,8 +149,14 @@ pub const AMR_MAX: usize = 8;
 /// The most bytes of `sub` (OpenID Connect Core 1.0, section 2).
 pub const SUBJECT_BYTES_MAX: usize = 255;
 
+/// The lifetime of a client assertion of `private_key_jwt`: 60 seconds from the reading.
+pub const ASSERTION_LIFETIME: Duration = Duration::from_secs(60);
+
+/// The most bytes of a DPoP nonce of a provider.
+pub const NONCE_BYTES_MAX: usize = 512;
+
 /// The first item of the CBOR form of a login transaction. The number changes with the form.
-const LOGIN_FORM: &str = "rsauthnz.oidc.login.2";
+const LOGIN_FORM: &str = "rsauthnz.oidc.login.3";
 
 /// The labels of the values that the secret of a binding gives.
 const STATE: &[u8] = b"rsauthnz.oidc.state.1";
@@ -131,6 +165,20 @@ const VERIFIER: &[u8] = b"rsauthnz.oidc.pkce.1";
 
 /// The action of the audit of a start.
 const START: &str = "oidc.start";
+
+/// The most bytes of the claims of a request object or a client assertion: each value of the configuration, with an
+/// escape for each byte, and the parameters of the engine.
+const CLIENT_CLAIMS_BYTES_MAX: usize = 32 * 1024;
+
+/// The limits of a response to a pushed authorization request.
+const PUSHED: json::Limits = json::Limits {
+    input_bytes_max: 8 * 1024,
+    depth_max: 2,
+    string_bytes_max: 4096,
+    members_max: 16,
+    elements_max: 16,
+    number_digits_max: 20,
+};
 
 /// The limits of a token response.
 const TOKEN_RESPONSE: json::Limits = json::Limits {
@@ -188,23 +236,134 @@ pub enum IssParameter {
     Optional,
 }
 
-/// The client authentication at the token endpoint, with the client secret (RFC 6749, section 2.3.1).
+/// The client authentication at the token endpoint and at the pushed authorization request endpoint.
 #[derive(Clone, Copy)]
 pub enum ClientAuth<'a> {
-    /// `client_secret_basic`: the HTTP Basic authentication of the client ID and the secret. The default of OpenID
-    /// Connect.
+    /// `private_key_jwt` ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)): for each request, a JWT that the client
+    /// key in custody signs, with the issuer identifier as its audience, as FAPI 2.0 requires. The key is of
+    /// ML-DSA-65, ES256, or Ed25519. The default ([`Security::fapi2`]).
+    PrivateKeyJwt(&'a Handle),
+    /// `client_secret_basic`: the HTTP Basic authentication of the client ID and the secret (RFC 6749, section
+    /// 2.3.1). A downgrade.
     Basic(&'a str),
-    /// `client_secret_post`: the client ID and the secret in the body of the token request.
+    /// `client_secret_post`: the client ID and the secret in the body of the request. A downgrade.
     Post(&'a str),
 }
 
 // The secret never enters `Debug`.
 impl fmt::Debug for ClientAuth<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Basic(_) => "Basic(..)",
-            Self::Post(_) => "Post(..)",
-        })
+        match self {
+            Self::PrivateKeyJwt(key) => f.debug_tuple("PrivateKeyJwt").field(key).finish(),
+            Self::Basic(_) => f.write_str("Basic(..)"),
+            Self::Post(_) => f.write_str("Post(..)"),
+        }
+    }
+}
+
+/// Whether the authorization request goes to the provider in a pushed authorization request
+/// ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Par {
+    /// The request goes in a `POST` with the client authentication, and the browser takes only the `request_uri` of
+    /// the answer. The default.
+    Pushed,
+    /// The browser takes the request in the address. A downgrade.
+    Off,
+}
+
+/// The DPoP key of the token requests ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
+#[derive(Clone, Copy, Debug)]
+pub enum Dpop<'a> {
+    /// Each token request has a proof of this key in custody, and the authorization request binds the code to it
+    /// (`dpop_jkt`). The key is of ML-DSA-65, ES256, or Ed25519. The default.
+    Key(&'a Handle),
+    /// No proof. A downgrade.
+    Off,
+}
+
+/// Whether the authorization request is a request object that the client key signs
+/// ([RFC 9101](https://www.rfc-editor.org/rfc/rfc9101)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Jar {
+    /// The request is a JWT of the client key: it needs [`ClientAuth::PrivateKeyJwt`].
+    Signed,
+    /// The request is its parameters. The default.
+    Off,
+}
+
+/// Whether the authorization response is a JWT that the provider signs
+/// ([JARM](https://openid.net/specs/oauth-v2-jarm-final.html)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Jarm {
+    /// The response is a JWT of the keys of the issuer, in the response mode `query.jwt` or `form_post.jwt`.
+    Signed,
+    /// The response is its parameters. The default.
+    Off,
+}
+
+/// The client protections of an issuer: [`Security::fapi2`], or that profile with explicit downgrades. An issuer whose
+/// metadata lacks a protection that is on refuses with [`Error::Unsupported`], and a protection that is off never
+/// runs.
+#[derive(Clone, Copy, Debug)]
+pub struct Security<'a> {
+    /// The client authentication.
+    pub client_auth: ClientAuth<'a>,
+    /// The DPoP key.
+    pub dpop: Dpop<'a>,
+    /// Whether the authorization request is pushed.
+    pub par: Par,
+    /// Whether the authorization request is signed.
+    pub jar: Jar,
+    /// Whether the authorization response is signed.
+    pub jarm: Jarm,
+}
+
+impl<'a> Security<'a> {
+    /// The default: the client protections of the
+    /// [FAPI 2.0 Security Profile](https://openid.net/specs/fapi-security-profile-2_0-final.html). PAR,
+    /// `private_key_jwt` with `client_key`, and DPoP with `dpop_key`. JAR and JARM are off. Turn one protection off for
+    /// a provider that lacks it, such as `Security { par: Par::Off, ..Security::fapi2(&client, &dpop) }`.
+    ///
+    /// FAPI 2.0 lets a JWT use only PS256, ES256, or EdDSA. Keys of ML-DSA-65 keep each protection of the profile, but
+    /// leave its algorithm list.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn fapi2(client_key: &'a Handle, dpop_key: &'a Handle) -> Self {
+        Self {
+            client_auth: ClientAuth::PrivateKeyJwt(client_key),
+            dpop: Dpop::Key(dpop_key),
+            par: Par::Pushed,
+            jar: Jar::Off,
+            jarm: Jarm::Off,
+        }
+    }
+}
+
+/// A client protection that an issuer can run. The evidence of a sign-in names each one that ran
+/// ([`Federated::protections`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Protection {
+    /// A pushed authorization request.
+    Par,
+    /// `private_key_jwt` client authentication.
+    PrivateKeyJwt,
+    /// A token request with a DPoP proof, and a token that DPoP binds.
+    Dpop,
+    /// A signed request object.
+    Jar,
+    /// A signed authorization response.
+    Jarm,
+}
+
+impl Protection {
+    /// Each protection, in the order of the evidence.
+    const ALL: [Self; 5] = [Self::Par, Self::PrivateKeyJwt, Self::Dpop, Self::Jar, Self::Jarm];
+
+    /// The bit of the protection in a set of protections.
+    const fn bit(self) -> u8 {
+        1 << self as u8
     }
 }
 
@@ -215,14 +374,14 @@ pub struct Config<'a> {
     pub issuer: &'a str,
     /// The client ID that the provider registered.
     pub client_id: &'a str,
-    /// The client authentication at the token endpoint.
-    pub client_auth: ClientAuth<'a>,
+    /// The client authentication and the other client protections.
+    pub security: Security<'a>,
     /// The redirect URI of this issuer alone: `https://`, with no fragment. No other issuer of the relying party has it.
     pub redirect_uri: &'a str,
     /// The response mode.
     pub response_mode: ResponseMode,
-    /// The algorithms that the ID tokens of the issuer can have. Discovery can only narrow the list: an ID token of an
-    /// algorithm that the list or the discovery document lacks refuses.
+    /// The algorithms that the ID tokens and the signed responses of the issuer can have. Discovery can only narrow the
+    /// list: a token of an algorithm that the list or the discovery document lacks refuses.
     pub algorithms: &'a [Algorithm],
     /// The source of the endpoints and the keys.
     pub metadata: Metadata<'a>,
@@ -238,6 +397,9 @@ pub enum Metadata<'a> {
         authorization_endpoint: &'a str,
         /// The token endpoint: `https://`, with an optional query and no fragment.
         token_endpoint: &'a str,
+        /// The pushed authorization request endpoint, for [`Par::Pushed`]: `https://`, with an optional query and no
+        /// fragment.
+        pushed_authorization_request_endpoint: Option<&'a str>,
         /// Whether the issuer advertises the `iss` response parameter.
         iss_parameter: IssParameter,
         /// The JWK set of the issuer ([`jose::Profile::with_key_set`]).
@@ -254,21 +416,88 @@ pub enum Metadata<'a> {
 pub struct Issuer {
     id: Box<str>,
     client_id: Box<str>,
-    secret: SecretVec,
-    post: bool,
+    client: Client,
     redirect: Box<str>,
-    mode: ResponseMode,
     source: Source,
 }
 
-/// The endpoints of an issuer, and the algorithms of its ID tokens.
+/// The client of an issuer: its authentication and its other protections.
+struct Client {
+    auth: Auth,
+    dpop: Option<Handle>,
+    par: Par,
+    jar: Jar,
+    jarm: Jarm,
+    mode: ResponseMode,
+}
+
+impl Client {
+    /// The client key of `private_key_jwt`.
+    const fn key(&self) -> Option<&Handle> {
+        match &self.auth {
+            Auth::Key(key) => Some(key),
+            Auth::Basic(_) | Auth::Post(_) => None,
+        }
+    }
+
+    /// The value of the `response_mode` parameter, or `None` for the default of the code flow: `query`.
+    const fn response_mode(&self) -> Option<&'static str> {
+        match (self.mode, self.jarm) {
+            (ResponseMode::Query, Jarm::Off) => None,
+            (ResponseMode::FormPost, Jarm::Off) => Some("form_post"),
+            (ResponseMode::Query, Jarm::Signed) => Some("query.jwt"),
+            (ResponseMode::FormPost, Jarm::Signed) => Some("form_post.jwt"),
+        }
+    }
+}
+
+/// The client authentication of an issuer, with its secret or its key.
+enum Auth {
+    Key(Handle),
+    Basic(SecretVec),
+    Post(SecretVec),
+}
+
+/// The endpoints of an issuer, the algorithms of its tokens, and the JOSE names of the client keys that it takes.
 #[derive(Debug)]
 struct Endpoints {
     authorization: Box<str>,
     token: Box<str>,
+    /// The pushed authorization request endpoint, for [`Par::Pushed`].
+    par: Option<Box<str>>,
     iss: IssParameter,
-    /// The configured algorithms, narrowed by discovery.
+    /// The configured algorithms of the ID tokens, narrowed by discovery.
     algorithms: Vec<Algorithm>,
+    /// The configured algorithms of the signed responses, narrowed by discovery, for [`Jarm::Signed`].
+    jarm: Vec<Algorithm>,
+    /// The JOSE name of the client key, for [`ClientAuth::PrivateKeyJwt`].
+    client: Option<&'static str>,
+    /// The JOSE name of the DPoP key.
+    dpop: Option<&'static str>,
+}
+
+/// Notes in `found` the name `name` of a list of JOSE names of a provider if it names the key `algorithm`. For Ed25519,
+/// `EdDSA`, the name of FAPI 2.0, wins over `Ed25519` (RFC 9864).
+fn note(found: &mut Option<&'static str>, algorithm: Option<Algorithm>, name: Str<'_>) {
+    if let Some(algorithm) = algorithm
+        && jose::names(algorithm, name)
+        && *found != Some("EdDSA")
+    {
+        *found = if name == "EdDSA" {
+            Some("EdDSA")
+        } else {
+            jose::alg(algorithm)
+        };
+    }
+}
+
+/// The JOSE name of the key `algorithm` at a provider with static metadata: `EdDSA` for Ed25519.
+fn named_static(algorithm: Algorithm) -> &'static str {
+    if algorithm == Algorithm::Ed25519 {
+        "EdDSA"
+    } else {
+        jose::alg(algorithm).expect("a client key has a JOSE name")
+    }
 }
 
 /// The source of the metadata and the keys of an issuer.
@@ -304,21 +533,50 @@ impl Issuer {
     /// # Errors
     ///
     /// [`Error::Config`] if an address is not of its form, a client value is empty, longer than
-    /// [`CONFIG_BYTES_MAX`], or has a byte that is not visible ASCII or a space, or the algorithm list is empty, longer than
-    /// [`ALGORITHMS_MAX`], or names an algorithm twice. [`Error::Keys`] if a static key set refuses, or gives no key for
-    /// an algorithm of the list. [`Error::Trust`] with [`trust::Error::Freshness`] for times of discovery that cannot
-    /// keep their promises.
+    /// [`CONFIG_BYTES_MAX`], or has a byte that is not visible ASCII or a space, the algorithm list is empty, longer than
+    /// [`ALGORITHMS_MAX`], or names an algorithm twice, a client key or a DPoP key is not of ML-DSA-65, ES256, or
+    /// Ed25519, or [`Jar::Signed`] has no client key. [`Error::Unsupported`] for [`Par::Pushed`] with static metadata
+    /// that has no pushed authorization request endpoint. [`Error::Keys`] if a static key set refuses, or gives no key
+    /// for an algorithm of the list. [`Error::Trust`] with [`trust::Error::Freshness`] for times of discovery that
+    /// cannot keep their promises.
     pub fn new(config: &Config<'_>, limits: Limits) -> Result<Self, Error> {
         let id = address(config.issuer, Part::Issuer)?;
         // A client ID and a secret are VSCHAR (RFC 6749, appendix A): visible ASCII and the space.
         let visible = |text: &str| {
             (1..=CONFIG_BYTES_MAX).contains(&text.len()) && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
         };
-        let (secret, post) = match config.client_auth {
-            ClientAuth::Basic(secret) => (secret, false),
-            ClientAuth::Post(secret) => (secret, true),
+        visible(config.client_id).ok_or(Error::Config)?;
+        // A client key signs JOSE for a provider, which verifies no composite.
+        let signs = |key: &Handle| {
+            let signs = matches!(
+                key.algorithm(),
+                Algorithm::MlDsa65 | Algorithm::Es256 | Algorithm::Ed25519
+            );
+            signs.then(|| key.clone()).ok_or(Error::Config)
         };
-        (visible(config.client_id) && visible(secret)).ok_or(Error::Config)?;
+        let security = config.security;
+        let secret = |secret: &str| {
+            visible(secret)
+                .then(|| SecretVec::from_vec(secret.as_bytes().to_vec()))
+                .ok_or(Error::Config)
+        };
+        let auth = match security.client_auth {
+            ClientAuth::PrivateKeyJwt(key) => Auth::Key(signs(key)?),
+            ClientAuth::Basic(text) => Auth::Basic(secret(text)?),
+            ClientAuth::Post(text) => Auth::Post(secret(text)?),
+        };
+        let client = Client {
+            dpop: match security.dpop {
+                Dpop::Key(key) => Some(signs(key)?),
+                Dpop::Off => None,
+            },
+            auth,
+            par: security.par,
+            jar: security.jar,
+            jarm: security.jarm,
+            mode: config.response_mode,
+        };
+        (client.jar == Jar::Off || client.key().is_some()).ok_or(Error::Config)?;
         let algorithms = config.algorithms;
         let distinct = algorithms
             .iter()
@@ -335,6 +593,7 @@ impl Issuer {
             Metadata::Static {
                 authorization_endpoint,
                 token_endpoint,
+                pushed_authorization_request_endpoint,
                 iss_parameter,
                 key_set,
             } => {
@@ -344,11 +603,23 @@ impl Issuer {
                     profile.has_keys().ok_or(Error::Keys(jose::Error::Key))?;
                     keyed.push(profile);
                 }
+                let par = match (client.par, pushed_authorization_request_endpoint) {
+                    (Par::Pushed, Some(endpoint)) => Some(address(endpoint, Part::Endpoint)?),
+                    (Par::Pushed, None) => return Err(Error::Unsupported(Protection::Par)),
+                    (Par::Off, _) => None,
+                };
                 let endpoints = Endpoints {
                     authorization: address(authorization_endpoint, Part::Endpoint)?,
                     token: address(token_endpoint, Part::Endpoint)?,
+                    par,
                     iss: iss_parameter,
                     algorithms: algorithms.to_vec(),
+                    jarm: match client.jarm {
+                        Jarm::Signed => algorithms.to_vec(),
+                        Jarm::Off => Vec::new(),
+                    },
+                    client: client.key().map(|key| named_static(key.algorithm())),
+                    dpop: client.dpop.as_ref().map(|key| named_static(key.algorithm())),
                 };
                 Source::Static {
                     endpoints,
@@ -365,10 +636,8 @@ impl Issuer {
         Ok(Self {
             id,
             client_id: config.client_id.into(),
-            secret: SecretVec::from_vec(secret.as_bytes().to_vec()),
-            post,
+            client,
             redirect: address(config.redirect_uri, Part::Redirect)?,
-            mode: config.response_mode,
             source,
         })
     }
@@ -393,9 +662,8 @@ impl Issuer {
         }
     }
 
-    /// The profiles with keys of each algorithm of the ID tokens at `now`, and whether the host fetches the key set.
-    fn verifiers(&self, now: Reading) -> Result<(Vec<&jose::Profile>, bool), Error> {
-        let algorithms = &self.endpoints(now)?.algorithms;
+    /// The profiles with keys of each algorithm of `algorithms` at `now`, and whether the host fetches the key set.
+    fn verifiers(&self, algorithms: &[Algorithm], now: Reading) -> Result<(Vec<&jose::Profile>, bool), Error> {
         let (profiles, fetched) = match &self.source {
             Source::Static { profiles, .. } => (profiles.as_slice(), false),
             Source::Discovery(discovery) => (discovery.keys.views(now)?, true),
@@ -415,10 +683,21 @@ impl fmt::Debug for Issuer {
             .field("id", &self.id)
             .field("client_id", &self.client_id)
             .field("redirect", &self.redirect)
-            .field("mode", &self.mode)
+            .field("mode", &self.client.mode)
             .finish_non_exhaustive()
     }
 }
+
+/// The lists of the discovery document that [`Discovered::read`] reads.
+const LISTS: [&str; 7] = [
+    "id_token_signing_alg_values_supported",
+    "authorization_signing_alg_values_supported",
+    "token_endpoint_auth_methods_supported",
+    "token_endpoint_auth_signing_alg_values_supported",
+    "dpop_signing_alg_values_supported",
+    "request_object_signing_alg_values_supported",
+    "response_modes_supported",
+];
 
 /// The discovery document of an issuer, as [`RelyingParty::install`] reads it.
 #[derive(Default)]
@@ -426,15 +705,33 @@ struct Discovered {
     issuer: Option<String>,
     authorization: Option<String>,
     token: Option<String>,
+    par: Option<String>,
     jwks: Option<String>,
     iss: bool,
+    /// The configured algorithms that `id_token_signing_alg_values_supported` names.
     algorithms: Vec<Algorithm>,
+    /// The configured algorithms that `authorization_signing_alg_values_supported` names.
+    jarm: Vec<Algorithm>,
+    /// Whether `token_endpoint_auth_methods_supported` names `private_key_jwt`.
+    private_key_jwt: bool,
+    /// The names of the client key in `token_endpoint_auth_signing_alg_values_supported`, and of the DPoP key in
+    /// `dpop_signing_alg_values_supported`.
+    client: Option<&'static str>,
+    dpop: Option<&'static str>,
+    /// The name of the client key in `request_object_signing_alg_values_supported`.
+    request_object: Option<&'static str>,
+    /// Whether `request_parameter_supported` is `true`.
+    request_parameter: bool,
+    /// Whether `response_modes_supported` names the response mode of the client.
+    mode: bool,
 }
 
 impl Discovered {
     /// The endpoints and the `jwks_uri` of the discovery document `body` of the issuer `id`, with the algorithms of
-    /// `configured` that it names.
-    fn read(id: &str, configured: &[Algorithm], body: &[u8]) -> Result<(Endpoints, Box<str>), Error> {
+    /// `configured` that it names, for `client`. Each protection that `client` turns on needs its metadata.
+    fn read(id: &str, configured: &[Algorithm], client: &Client, body: &[u8]) -> Result<(Endpoints, Box<str>), Error> {
+        let key = client.key().map(Handle::algorithm);
+        let mode = client.response_mode().unwrap_or("query");
         let mut scratch = [Slot::EMPTY; SLOTS];
         let document = json::read(body, &DISCOVERY, IJson, &mut scratch, |reader| {
             let mut document = Self::default();
@@ -442,15 +739,41 @@ impl Discovered {
             while let Some((name, value)) = members.next()? {
                 if name == "authorization_response_iss_parameter_supported" {
                     document.iss = value.bool()?;
-                } else if name == "id_token_signing_alg_values_supported" {
+                } else if name == "request_parameter_supported" {
+                    document.request_parameter = value.bool()?;
+                } else if let Some(&list) = LISTS.iter().find(|list| name == **list) {
                     let mut items = value.elements()?;
                     while let Some(item) = items.next()? {
-                        let named = item.str()?;
-                        let algorithm = configured.iter().find(|algorithm| jose::names(**algorithm, named));
+                        let item = item.str()?;
+                        let algorithms = match list {
+                            "id_token_signing_alg_values_supported" => &mut document.algorithms,
+                            "authorization_signing_alg_values_supported" => &mut document.jarm,
+                            "token_endpoint_auth_methods_supported" => {
+                                document.private_key_jwt |= item == "private_key_jwt";
+                                continue;
+                            }
+                            "token_endpoint_auth_signing_alg_values_supported" => {
+                                note(&mut document.client, key, item);
+                                continue;
+                            }
+                            "dpop_signing_alg_values_supported" => {
+                                note(&mut document.dpop, client.dpop.as_ref().map(Handle::algorithm), item);
+                                continue;
+                            }
+                            "request_object_signing_alg_values_supported" => {
+                                note(&mut document.request_object, key, item);
+                                continue;
+                            }
+                            _ => {
+                                document.mode |= item == mode;
+                                continue;
+                            }
+                        };
+                        let algorithm = configured.iter().find(|algorithm| jose::names(**algorithm, item));
                         if let Some(&algorithm) = algorithm
-                            && !document.algorithms.contains(&algorithm)
+                            && !algorithms.contains(&algorithm)
                         {
-                            document.algorithms.push(algorithm);
+                            algorithms.push(algorithm);
                         }
                     }
                 } else {
@@ -460,6 +783,8 @@ impl Discovered {
                         &mut document.authorization
                     } else if name == "token_endpoint" {
                         &mut document.token
+                    } else if name == "pushed_authorization_request_endpoint" {
+                        &mut document.par
                     } else if name == "jwks_uri" {
                         &mut document.jwks
                     } else {
@@ -474,20 +799,50 @@ impl Discovered {
         (document.issuer.as_deref() == Some(id)).ok_or(Error::Discovered)?;
         let endpoint =
             |text: Option<String>| address(&text.ok_or(Error::Document)?, Part::Endpoint).map_err(|_| Error::Document);
+        // The order of the configuration, so the configuration decides the order of the checks.
+        let narrowed = |named: &[Algorithm]| -> Vec<Algorithm> {
+            configured
+                .iter()
+                .copied()
+                .filter(|algorithm| named.contains(algorithm))
+                .collect()
+        };
+        let needs = |on: bool, supported: bool, protection| (!on || supported).ok_or(Error::Unsupported(protection));
+        let par = match client.par {
+            Par::Pushed => Some(endpoint(Some(
+                document.par.ok_or(Error::Unsupported(Protection::Par))?,
+            ))?),
+            Par::Off => None,
+        };
+        let jarm = narrowed(&document.jarm);
+        needs(
+            key.is_some(),
+            document.private_key_jwt && document.client.is_some(),
+            Protection::PrivateKeyJwt,
+        )?;
+        needs(client.dpop.is_some(), document.dpop.is_some(), Protection::Dpop)?;
+        // A request object goes in the pushed request, or in the address when the provider takes the `request`
+        // parameter.
+        let request_object = document.request_object.is_some() && (par.is_some() || document.request_parameter);
+        needs(client.jar == Jar::Signed, request_object, Protection::Jar)?;
+        needs(
+            client.jarm == Jarm::Signed,
+            document.mode && !jarm.is_empty(),
+            Protection::Jarm,
+        )?;
         let endpoints = Endpoints {
             authorization: endpoint(document.authorization)?,
             token: endpoint(document.token)?,
+            par,
             iss: if document.iss {
                 IssParameter::Required
             } else {
                 IssParameter::Optional
             },
-            // The order of the configuration, so the configuration decides the order of the checks.
-            algorithms: configured
-                .iter()
-                .copied()
-                .filter(|algorithm| document.algorithms.contains(algorithm))
-                .collect(),
+            algorithms: narrowed(&document.algorithms),
+            jarm,
+            client: document.client,
+            dpop: document.dpop,
         };
         (!endpoints.algorithms.is_empty()).ok_or(Error::Document)?;
         Ok((endpoints, endpoint(document.jwks)?))
@@ -682,8 +1037,8 @@ impl RelyingParty {
         };
         match (fetch.document, body) {
             (Document::Discovery, Ok(body)) => {
-                let id = &issuer.id;
-                metadata.install(fetch.ticket, now, || Discovered::read(id, configured, body))
+                let (id, client) = (&issuer.id, &issuer.client);
+                metadata.install(fetch.ticket, now, || Discovered::read(id, configured, client, body))
             }
             (Document::Keys, Ok(body)) => Ok(keys.install(fetch.ticket, body, now)?),
             (Document::Discovery, Err(error)) => {
@@ -709,8 +1064,9 @@ impl RelyingParty {
     /// Proposes a login transaction for `intent` with the issuer `issuer`, which asks for an authentication no older than
     /// `max_age` when it is set. The commit writes the transaction record, which holds the intent and ends after
     /// [`LOGIN_LIFETIME`]. Its audit names the workload of the site for a sign-in and a sign-up, and the signed-in
-    /// account for a link. Only after the commit is accepted does [`Login::release`] give the binding and the address of
-    /// the authorization request.
+    /// account for a link. Only after the commit is accepted does [`Login::release`] give the binding and the
+    /// authorization request. With [`Jar::Signed`] or [`Par::Pushed`], `custody` signs the request object or the client
+    /// assertion of the pushed request.
     ///
     /// A `max_age` of at most [`FRESH_MAX`] makes the sign-in a fresh user verification of its account
     /// ([`crate::account::Fresh`]): the provider authenticated the person within `max_age`, plus [`CLOCK_SKEW_MAX`],
@@ -726,13 +1082,14 @@ impl RelyingParty {
     /// [`Error::Issuer`] if the relying party has no issuer `issuer`. [`Error::Trust`] if the discovery document of the
     /// issuer is missing or stale: refresh it ([`Self::refresh`]). [`Error::Name`] if the display name of a sign-up is
     /// empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails the
-    /// [text check](crate::text::check). [`Error::Time`] if `now` has no bound or a time overflows, and
-    /// [`Error::Transition`] for the proposal.
+    /// [text check](crate::text::check). [`Error::Custody`] if the custody refuses a signature. [`Error::Time`] if `now`
+    /// has no bound or a time overflows, and [`Error::Transition`] for the proposal.
     pub fn start(
         &self,
         issuer: &str,
         intent: Intent<'_>,
         max_age: Option<Duration>,
+        custody: &dyn Custody,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, Login), Error> {
@@ -782,6 +1139,14 @@ impl RelyingParty {
         proposal
             .read(Dependency::Absent(key.clone()))
             .map_err(Error::Transition)?;
+        // The protections of the start, so the evidence names them also if the configuration changes before the callback.
+        let mut ran = 0;
+        if issuer.client.par == Par::Pushed {
+            ran |= Protection::Par.bit();
+        }
+        if issuer.client.jar == Jar::Signed {
+            ran |= Protection::Jar.bit();
+        }
         let data = cbor::encode(
             &Value::Array(vec![
                 Value::Text(LOGIN_FORM),
@@ -789,6 +1154,7 @@ impl RelyingParty {
                 max_age.map_or(Value::Null, |max_age| Value::Unsigned(max_age.as_secs())),
                 Value::Unsigned(now.earliest().map_err(Error::Time)?.as_secs()),
                 purpose.form(),
+                Value::Unsigned(ran.into()),
             ]),
             Limits::FORM,
         )
@@ -803,29 +1169,33 @@ impl RelyingParty {
                 data: data.into_boxed_slice(),
             })
             .map_err(Error::Transition)?;
-        let url = issuer.authorization_url(endpoints, &binding, max_age);
+        let authorization = issuer.authorization(endpoints, &binding, max_age, custody, now, random)?;
         Ok((
             proposal,
             Plan::default(),
             Login {
                 operation,
                 binding,
-                url,
+                authorization,
             },
         ))
     }
 
     /// Checks the authorization response `callback`, which the browser of `binding` brought to the redirect URI
-    /// `redirect_uri` of the route, and gives the token request. In order: the `state` of the response is the state of
-    /// `binding`, the transaction of the state is open, `redirect_uri` and the response mode are the ones of the issuer of
-    /// the transaction, the `iss` parameter names that issuer, and the response holds no `error` and one `code`.
+    /// `redirect_uri` of the route, and gives the exchange of its code. In order: the `state` of the response is the
+    /// state of `binding`, the transaction of the state is open, `redirect_uri` and the response mode are the ones of the
+    /// issuer of the transaction, the `iss` parameter names that issuer, and the response holds no `error` and one
+    /// `code`. With [`Jarm::Signed`], the response is one `response` JWT that the keys of the issuer sign, with the
+    /// algorithms of the issuer, for the client: its claims give the `state`, the `code`, and the `error`, and its `iss`
+    /// names the issuer.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One HMAC-SHA256 tag and one keyed lookup.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One HMAC-SHA256 tag and one keyed lookup, and with JARM one
+    /// signature check.
     ///
     /// # Errors
     ///
     /// - [`Error::Malformed`] if the parameters are not form encoding within [`CALLBACK_BYTES_MAX`], repeat a
-    ///   parameter, or have no `code`.
+    ///   parameter, or have no `code`, or a signed response has other parameters.
     /// - [`Error::State`] if the `state` is missing or is not the state of `binding`: the response is not for this
     ///   browser.
     /// - [`Error::Transaction`] if no transaction has the state: it is unknown, or a sign-in consumed it.
@@ -833,6 +1203,8 @@ impl RelyingParty {
     /// - [`Error::RedirectUri`], [`Error::ResponseMode`], and [`Error::Mixup`] if the response came to the redirect URI
     ///   of another issuer, in another response mode, or with no `iss` or the `iss` of another issuer.
     /// - [`Error::Provider`] if the response is an error of the provider, such as `access_denied`.
+    /// - [`Error::Protection`] with [`Protection::Jarm`] for a response with no `response` JWT while JARM is on, and
+    ///   [`Error::Response`] if the JWT refuses. [`Error::UnknownKey`] as for [`Exchange::finish`].
     /// - [`Error::Record`] if the record has no valid form or names an issuer that the relying party has no longer,
     ///   [`Error::Time`] if `now` has no bound, and [`Failure::Store`] if the read fails.
     pub async fn callback<S: Store>(
@@ -847,11 +1219,19 @@ impl RelyingParty {
             Callback::Query(query) => (query.as_bytes(), ResponseMode::Query),
             Callback::Form(body) => (body, ResponseMode::FormPost),
         };
-        let [code, state, iss, error] =
-            form::parameters(params, ["code", "state", "iss", "error"], CALLBACK_BYTES_MAX).ok_or(Error::Malformed)?;
-        let state = state.ok_or(Error::State)?;
+        let [code, state, iss, error, response] = form::parameters(
+            params,
+            ["code", "state", "iss", "error", "response"],
+            CALLBACK_BYTES_MAX,
+        )
+        .ok_or(Error::Malformed)?;
         let expected = binding.value(STATE);
-        (state.as_bytes() == expected.as_slice()).ok_or(Error::State)?;
+        // The state of a plain response is the state of this browser before any read. A signed response gives its state
+        // after its signature check.
+        if response.is_none() {
+            let state = state.as_ref().ok_or(Error::State)?;
+            (state.as_bytes() == expected.as_slice()).ok_or(Error::State)?;
+        }
         let latest = now.latest().map_err(Error::Time)?;
         let key = self.login_key(&expected);
         let record = store
@@ -861,20 +1241,46 @@ impl RelyingParty {
             .ok_or(Error::Transaction)?;
         let end = record.end.ok_or(Error::Record)?;
         (latest < end).ok_or(Error::Expired)?;
-        let (issuer, max_age, created, purpose) = self.parse(&record).ok_or(Error::Record)?;
+        let (issuer, max_age, created, purpose, mut ran) = self.parse(&record).ok_or(Error::Record)?;
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
-        (issuer.mode == mode).ok_or(Error::ResponseMode)?;
+        (issuer.client.mode == mode).ok_or(Error::ResponseMode)?;
         let endpoints = issuer.endpoints(now)?;
-        match iss {
-            Some(iss) => (iss.as_str() == &*issuer.id).ok_or(Error::Mixup)?,
-            None => (endpoints.iss == IssParameter::Optional).ok_or(Error::Mixup)?,
-        }
-        error.is_none().ok_or(Error::Provider)?;
-        let code = code.ok_or(Error::Malformed)?;
-        let request = issuer.token_request(endpoints, code.as_str(), binding);
+        let code = match issuer.client.jarm {
+            Jarm::Off => {
+                response.is_none().ok_or(Error::Malformed)?;
+                match iss {
+                    Some(iss) => (iss.as_str() == &*issuer.id).ok_or(Error::Mixup)?,
+                    None => (endpoints.iss == IssParameter::Optional).ok_or(Error::Mixup)?,
+                }
+                error.is_none().ok_or(Error::Provider)?;
+                code.ok_or(Error::Malformed)?
+            }
+            Jarm::Signed => {
+                // JARM: a plain response refuses, and never passes as a plain one.
+                let response = response.ok_or(Error::Protection(Protection::Jarm))?;
+                (code.is_none() && state.is_none() && iss.is_none() && error.is_none()).ok_or(Error::Malformed)?;
+                let jwt = verify(issuer, response.as_str(), &endpoints.jarm, now).map_err(|error| match error {
+                    Error::IdToken(error) => Error::Response(error),
+                    error => error,
+                })?;
+                let signed = Signed::parse(jwt.jws().payload())?;
+                (signed.state.as_deref().map(str::as_bytes) == Some(expected.as_slice())).ok_or(Error::State)?;
+                signed.error.is_none().ok_or(Error::Provider)?;
+                ran |= Protection::Jarm.bit();
+                signed.code.ok_or(Error::Malformed)?
+            }
+        };
+        let grant = cleared(|| {
+            let mut form = Form::new(String::new());
+            form.pair("grant_type", "authorization_code");
+            form.pair("code", code.as_str());
+            form.pair("redirect_uri", &issuer.redirect);
+            form.pair("code_verifier", ascii(&binding.value(VERIFIER)));
+            SecretVec::from_vec(form.into_string().into_bytes())
+        });
         Ok(Exchange {
             issuer: issuer.id.clone(),
-            request,
+            grant,
             nonce: binding.value(NONCE),
             max_age,
             created,
@@ -882,11 +1288,14 @@ impl RelyingParty {
             key,
             version: record.version,
             end,
+            ran,
+            sent: Sent::No,
         })
     }
 
-    /// The issuer, the maximum age, the start in whole seconds, and the purpose of the transaction record `record`.
-    fn parse(&self, record: &Record) -> Option<(&Issuer, Option<Duration>, u64, Purpose)> {
+    /// The issuer, the maximum age, the start in whole seconds, the purpose, and the protections of the start of the
+    /// transaction record `record`.
+    fn parse(&self, record: &Record) -> Option<(&Issuer, Option<Duration>, u64, Purpose, u8)> {
         let value = cbor::decode(&record.data, self.limits).ok()?;
         let Value::Array(items) = &value else {
             return None;
@@ -897,21 +1306,25 @@ impl RelyingParty {
             max_age,
             Value::Unsigned(created),
             purpose,
+            Value::Unsigned(ran),
         ] = items.as_slice()
         else {
             return None;
         };
+        let ran = u8::try_from(*ran)
+            .ok()
+            .filter(|ran| ran & !(Protection::Par.bit() | Protection::Jar.bit()) == 0)?;
         let max_age = match max_age {
             Value::Null => None,
             Value::Unsigned(seconds) => Some(Duration::from_secs(*seconds)),
             _ => return None,
         };
         let issuer = self.issuers.iter().find(|known| *known.id == **issuer)?;
-        Some((issuer, max_age, *created, Purpose::parse(purpose)?))
+        Some((issuer, max_age, *created, Purpose::parse(purpose)?, ran))
     }
 
     /// The key of the transaction of `state`: [`Kind::Login`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.oidc.login.2", authority, state]`.
+    /// `["rsauthnz.oidc.login.3", authority, state]`.
     fn login_key(&self, state: &[u8; 43]) -> Key {
         let form = Value::Array(vec![
             Value::Text(LOGIN_FORM),
@@ -925,75 +1338,238 @@ impl RelyingParty {
     }
 }
 
+/// A value of an authorization request: a text, or a number of seconds, which a request object writes as a JSON number.
+enum Param {
+    Text(String),
+    Seconds(u64),
+}
+
 impl Issuer {
-    /// The address of the authorization request of `binding` at the endpoint of `endpoints`.
-    fn authorization_url(&self, endpoints: &Endpoints, binding: &Binding, max_age: Option<Duration>) -> String {
+    /// The parameters of the authorization request of `binding`, in the order of the request.
+    fn parameters(&self, binding: &Binding, max_age: Option<Duration>) -> Vec<(&'static str, Param)> {
+        let text = |value: &str| Param::Text(value.into());
         let challenge = base64url(&crypto::sha256(&binding.value(VERIFIER)));
-        let mut url = String::from(&*endpoints.authorization);
-        url.push(if url.contains('?') { '&' } else { '?' });
-        let mut form = Form::new(url);
-        form.pair("response_type", "code");
-        form.pair("client_id", &self.client_id);
-        form.pair("redirect_uri", &self.redirect);
-        form.pair("scope", "openid");
-        form.pair("state", ascii(&binding.value(STATE)));
-        form.pair("nonce", ascii(&binding.value(NONCE)));
-        form.pair("code_challenge", ascii(&challenge));
-        form.pair("code_challenge_method", "S256");
-        if self.mode == ResponseMode::FormPost {
-            form.pair("response_mode", "form_post");
+        let mut parameters = vec![
+            ("response_type", text("code")),
+            ("client_id", text(&self.client_id)),
+            ("redirect_uri", text(&self.redirect)),
+            ("scope", text("openid")),
+            ("state", text(ascii(&binding.value(STATE)))),
+            ("nonce", text(ascii(&binding.value(NONCE)))),
+            ("code_challenge", text(ascii(&challenge))),
+            ("code_challenge_method", text("S256")),
+        ];
+        if let Some(mode) = self.client.response_mode() {
+            parameters.push(("response_mode", text(mode)));
         }
         if let Some(max_age) = max_age {
-            form.pair("max_age", &max_age.as_secs().to_string());
+            parameters.push(("max_age", Param::Seconds(max_age.as_secs())));
         }
-        form.into_string()
+        // RFC 9449, section 10: the code binds to the DPoP key, so only a proof of that key redeems it.
+        if let Some(key) = &self.client.dpop {
+            parameters.push(("dpop_jkt", Param::Text(jose::thumbprint(&required(key)))));
+        }
+        parameters
     }
 
-    /// The token request of the authorization code `code` at the endpoint of `endpoints`, with the PKCE verifier of
-    /// `binding`.
-    fn token_request(&self, endpoints: &Endpoints, code: &str, binding: &Binding) -> TokenRequest {
-        cleared(|| self.token_request_of(&endpoints.token, code, binding))
-    }
-
-    /// The token request of [`Self::token_request`], in the frames that [`cleared`] zeroes: its form and its
-    /// authorization hold the client secret and the code verifier.
-    fn token_request_of(&self, token: &str, code: &str, binding: &Binding) -> TokenRequest {
-        let mut form = Form::new(String::new());
-        form.pair("grant_type", "authorization_code");
-        form.pair("code", code);
-        form.pair("redirect_uri", &self.redirect);
-        form.pair("code_verifier", ascii(&binding.value(VERIFIER)));
-        let secret = core::str::from_utf8(self.secret.as_bytes()).expect("the secret is ASCII");
-        let authorization = if self.post {
-            form.pair("client_id", &self.client_id);
-            form.pair("client_secret", secret);
-            None
-        } else {
-            // RFC 6749, section 2.3.1: the form encoding of each value, then base64 of `id:secret`.
-            let mut pair = Form::new(String::new());
-            pair.value(&self.client_id);
-            pair.raw(":");
-            pair.value(secret);
-            let credentials = pair.into_string().into_bytes();
-            let mut out = vec![
-                0;
-                Standard
-                    .encoded_len(credentials.len())
-                    .expect("a bounded length encodes")
-            ];
-            let len = Standard
-                .encode(&credentials, &mut out)
-                .expect("the buffer has the encoded length")
-                .len();
-            out.truncate(len);
-            Some(SecretVec::from_vec([b"Basic ".as_slice(), &out].concat()))
+    /// The authorization request of `binding` at the endpoints `endpoints`: its address, or with [`Par::Pushed`] its
+    /// pushed request. With [`Jar::Signed`], the request is the client ID and a request object of its parameters.
+    fn authorization(
+        &self,
+        endpoints: &Endpoints,
+        binding: &Binding,
+        max_age: Option<Duration>,
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Authorization, Error> {
+        let parameters = self.parameters(binding, max_age);
+        let request = match self.client.jar {
+            Jar::Off => parameters,
+            Jar::Signed => vec![
+                ("client_id", Param::Text(self.client_id.to_string())),
+                (
+                    "request",
+                    Param::Text(self.request_object(endpoints, &parameters, custody, now, random)?),
+                ),
+            ],
         };
-        TokenRequest {
-            url: token.into(),
-            authorization,
-            body: SecretVec::from_vec(form.into_string().into_bytes()),
+        let start = |url: &str| {
+            let mut url = String::from(url);
+            url.push(if url.contains('?') { '&' } else { '?' });
+            Form::new(url)
+        };
+        let mut form = match &endpoints.par {
+            Some(_) => Form::new(String::new()),
+            None => start(&endpoints.authorization),
+        };
+        for (name, value) in &request {
+            match value {
+                Param::Text(text) => form.pair(name, text),
+                Param::Seconds(seconds) => form.pair(name, &seconds.to_string()),
+            }
+        }
+        let Some(par) = &endpoints.par else {
+            return Ok(Authorization::Redirect(form.into_string()));
+        };
+        let authorization = self.authenticate(&mut form, endpoints, custody, now, random)?;
+        // FAPI 2.0: the browser takes only the client ID and the `request_uri`.
+        let mut url = start(&endpoints.authorization);
+        url.pair("client_id", &self.client_id);
+        Ok(Authorization::Push(Pushed {
+            request: Request {
+                url: par.clone(),
+                authorization,
+                dpop: None,
+                body: SecretVec::from_vec(form.into_string().into_bytes()),
+            },
+            url: url.into_string(),
+        }))
+    }
+
+    /// The request object of `parameters` (RFC 9101): a JWT of the client key, for the issuer, that ends with the
+    /// login transaction.
+    fn request_object(
+        &self,
+        endpoints: &Endpoints,
+        parameters: &[(&str, Param)],
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<String, Error> {
+        let (key, name) = self.client.key().zip(endpoints.client).ok_or(Error::Config)?;
+        let iat = now.estimate().as_secs();
+        // The earliest time of the reading, so a provider whose clock is within the bound of the reading takes it.
+        let nbf = now.earliest().map_err(Error::Time)?.as_secs();
+        let exp = iat
+            .checked_add(LOGIN_LIFETIME.as_secs())
+            .ok_or(Error::Time(TimeError::Overflow))?;
+        let claims = jose::object(CLIENT_CLAIMS_BYTES_MAX, |claims| {
+            claims.member("iss").str(&self.client_id)?;
+            claims.member("aud").str(&self.id)?;
+            claims.member("jti").str(&jose::jti(random))?;
+            claims.member("iat").u64(iat)?;
+            claims.member("nbf").u64(nbf)?;
+            claims.member("exp").u64(exp)?;
+            for (name, value) in parameters {
+                match value {
+                    Param::Text(text) => claims.member(name).str(text)?,
+                    Param::Seconds(seconds) => claims.member(name).u64(*seconds)?,
+                }
+            }
+            Ok(())
+        })
+        .expect("the claims of the bounded configuration fit");
+        let kid = jose::thumbprint(&required(key));
+        let header = format!(r#"{{"alg":"{name}","kid":"{kid}","typ":"oauth-authz-req+jwt"}}"#);
+        jose::sign_with(custody, key, &header, claims.as_bytes(), random).map_err(Error::Custody)
+    }
+
+    /// Adds the client authentication of the issuer to `form`, and gives the `Authorization` field of
+    /// `client_secret_basic`. With `private_key_jwt`, the client assertion is a JWT of the client key for the issuer
+    /// identifier, which ends after [`ASSERTION_LIFETIME`]. Run it in [`cleared`]: `form` holds the secret.
+    fn authenticate(
+        &self,
+        form: &mut Form,
+        endpoints: &Endpoints,
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Option<SecretVec>, Error> {
+        match &self.client.auth {
+            Auth::Key(key) => {
+                let name = endpoints.client.ok_or(Error::Config)?;
+                let iat = now.estimate().as_secs();
+                let exp = iat
+                    .checked_add(ASSERTION_LIFETIME.as_secs())
+                    .ok_or(Error::Time(TimeError::Overflow))?;
+                let claims = jose::object(CLIENT_CLAIMS_BYTES_MAX, |claims| {
+                    claims.member("iss").str(&self.client_id)?;
+                    claims.member("sub").str(&self.client_id)?;
+                    // FAPI 2.0: the audience is the issuer identifier alone.
+                    claims.member("aud").str(&self.id)?;
+                    claims.member("jti").str(&jose::jti(random))?;
+                    claims.member("iat").u64(iat)?;
+                    claims.member("exp").u64(exp)
+                })
+                .expect("the claims of the bounded configuration fit");
+                let header = format!(r#"{{"alg":"{name}","kid":"{}"}}"#, jose::thumbprint(&required(key)));
+                let assertion =
+                    jose::sign_with(custody, key, &header, claims.as_bytes(), random).map_err(Error::Custody)?;
+                form.pair(
+                    "client_assertion_type",
+                    "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+                );
+                form.pair("client_assertion", &assertion);
+                Ok(None)
+            }
+            Auth::Post(text) => {
+                form.pair("client_secret", ascii(text.as_bytes()));
+                Ok(None)
+            }
+            Auth::Basic(text) => {
+                // RFC 6749, section 2.3.1: the form encoding of each value, then base64 of `id:secret`.
+                let mut pair = Form::new(String::new());
+                pair.value(&self.client_id);
+                pair.raw(":");
+                pair.value(ascii(text.as_bytes()));
+                let credentials = pair.into_string().into_bytes();
+                let mut out = vec![
+                    0;
+                    Standard
+                        .encoded_len(credentials.len())
+                        .expect("a bounded length encodes")
+                ];
+                let len = Standard
+                    .encode(&credentials, &mut out)
+                    .expect("the buffer has the encoded length")
+                    .len();
+                out.truncate(len);
+                Ok(Some(SecretVec::from_vec([b"Basic ".as_slice(), &out].concat())))
+            }
         }
     }
+
+    /// The token request of the grant `grant` at the endpoints `endpoints`, with the client authentication, and with a
+    /// DPoP proof that holds `nonce` when the provider gave one. Run it in [`cleared`]: the body holds the code, the
+    /// PKCE verifier, and the client secret.
+    fn token_request(
+        &self,
+        endpoints: &Endpoints,
+        grant: &SecretVec,
+        nonce: Option<&str>,
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Request, Error> {
+        let mut form = Form::new(String::new());
+        form.raw(core::str::from_utf8(grant.as_bytes()).expect("the grant is a form"));
+        if !matches!(self.client.auth, Auth::Basic(_)) {
+            form.pair("client_id", &self.client_id);
+        }
+        let authorization = self.authenticate(&mut form, endpoints, custody, now, random)?;
+        let dpop = match (&self.client.dpop, endpoints.dpop) {
+            (Some(key), Some(name)) => Some(
+                dpop::sign(custody, key, name, &endpoints.token, nonce, now, random).map_err(|error| match error {
+                    dpop::Error::Custody(error) => Error::Custody(error),
+                    _ => Error::Config,
+                })?,
+            ),
+            (Some(_), None) => return Err(Error::Config),
+            (None, _) => None,
+        };
+        Ok(Request {
+            url: endpoints.token.clone(),
+            authorization,
+            dpop,
+            body: SecretVec::from_vec(form.into_string().into_bytes()),
+        })
+    }
+}
+
+/// The JWK of the required members of the client key `key`, which [`Issuer::new`] checked.
+fn required(key: &Handle) -> String {
+    jose::required(key.algorithm(), &key.public_key()).expect("a client key has a JWK")
 }
 
 /// What the host does for an issuer after [`RelyingParty::refresh`] or [`RelyingParty::unknown_key`].
@@ -1075,28 +1651,101 @@ impl fmt::Debug for Binding {
     }
 }
 
-/// A started login transaction: its binding and the address of its authorization request. The address holds the
-/// `state`, so `Debug` shows neither.
+/// A started login transaction: its binding and its authorization request. The request holds the `state`, so `Debug`
+/// shows neither.
 pub struct Login {
     operation: OperationId,
     binding: Binding,
-    url: String,
+    authorization: Authorization,
 }
 
 impl Login {
-    /// The binding and the address of the authorization request, if `outcome` is the accepted commit of the start.
-    /// Set the binding in a cookie of the browser, then send the browser to the address. A conflict, a refusal, and an
+    /// The binding and the authorization request, if `outcome` is the accepted commit of the start. Set the binding in a
+    /// cookie of the browser, then send the browser to the address of the request. A conflict, a refusal, and an
     /// unknown outcome release nothing: start again.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn release(self, outcome: &transition::Outcome) -> Option<(Binding, String)> {
+    pub fn release(self, outcome: &transition::Outcome) -> Option<(Binding, Authorization)> {
         match outcome {
             transition::Outcome::Accepted(receipt) if *receipt.operation() == self.operation => {
-                Some((self.binding, self.url))
+                Some((self.binding, self.authorization))
             }
             _ => None,
         }
+    }
+}
+
+/// The authorization request of a login transaction. The address holds the `state`, so `Debug` shows no address.
+pub enum Authorization {
+    /// Send the browser to this address.
+    Redirect(String),
+    /// Send the pushed authorization request first ([`Par::Pushed`]). Its answer gives the address of the browser.
+    Push(Pushed),
+}
+
+impl fmt::Debug for Authorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Redirect(_) => "Redirect(..)",
+            Self::Push(_) => "Push(..)",
+        })
+    }
+}
+
+/// A pushed authorization request (RFC 9126), and the address of the browser that its answer completes.
+pub struct Pushed {
+    request: Request,
+    url: String,
+}
+
+impl Pushed {
+    /// The pushed request. The host sends it, and gives the result to [`Self::finish`].
+    #[must_use]
+    pub const fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// The address of the browser: the authorization endpoint, with the client ID and the `request_uri` of the answer
+    /// `fetched`. The answer is `201` with a JSON object that has a `request_uri` (RFC 9126, section 2.2). Each other
+    /// answer refuses the sign-in: no request in the address replaces it.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Fetch`] if the fetch failed. [`Error::Protection`] with [`Protection::Par`] if the provider refused the
+    /// request, or its answer is not `201` with a `request_uri` of at most [`CONFIG_BYTES_MAX`] visible ASCII bytes.
+    pub fn finish(self, fetched: Result<Fetched<'_>, FetchError>) -> Result<String, Error> {
+        let fetched = fetched.map_err(Error::Fetch)?;
+        let refused = Error::Protection(Protection::Par);
+        (fetched.status == 201).ok_or(refused)?;
+        let mut scratch = [Slot::EMPTY; SLOTS];
+        let uri = json::read(fetched.body, &PUSHED, IJson, &mut scratch, |reader| {
+            let mut uri = None;
+            let mut members = reader.value().members()?;
+            while let Some((name, value)) = members.next()? {
+                if name == "request_uri" {
+                    uri = Some(text(value.str()?)?);
+                }
+            }
+            Ok(uri)
+        })
+        .ok()
+        .flatten()
+        .filter(|uri| (1..=CONFIG_BYTES_MAX).contains(&uri.len()) && uri.bytes().all(|byte| byte.is_ascii_graphic()))
+        .ok_or(refused)?;
+        let mut url = Form::new(self.url);
+        url.pair("request_uri", &uri);
+        Ok(url.into_string())
+    }
+}
+
+impl fmt::Debug for Pushed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pushed")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1115,18 +1764,20 @@ pub enum Callback<'a> {
     Form(&'a [u8]),
 }
 
-/// The token request of a callback ([RFC 6749, section 4.1.3](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.3)).
-/// Send it as a `POST` to its address, with `Content-Type: application/x-www-form-urlencoded`, `Accept:
-/// application/json`, and its `Authorization` field when it has one. Its body and its field hold secrets: the code, the
-/// PKCE verifier, and the client secret. So `Debug` shows only the address. Never log them.
-pub struct TokenRequest {
+/// A form `POST` to the provider: a token request
+/// ([RFC 6749, section 4.1.3](https://www.rfc-editor.org/rfc/rfc6749#section-4.1.3)) or a pushed authorization request.
+/// Send it to its address, with `Content-Type: application/x-www-form-urlencoded`, `Accept: application/json`, its
+/// `Authorization` field when it has one, and its `DPoP` field when it has one. Its body and its fields hold secrets: the
+/// code, the PKCE verifier, the client secret, and one-use proofs. So `Debug` shows only the address. Never log them.
+pub struct Request {
     url: Box<str>,
     authorization: Option<SecretVec>,
+    dpop: Option<String>,
     body: SecretVec,
 }
 
-impl TokenRequest {
-    /// The token endpoint of the issuer.
+impl Request {
+    /// The endpoint of the issuer.
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
@@ -1138,6 +1789,12 @@ impl TokenRequest {
         self.authorization.as_ref().map(SecretVec::as_bytes)
     }
 
+    /// The value of the `DPoP` field: the proof of the DPoP key.
+    #[must_use]
+    pub fn dpop(&self) -> Option<&str> {
+        self.dpop.as_deref()
+    }
+
     /// The form body.
     #[must_use]
     pub fn body(&self) -> &[u8] {
@@ -1145,9 +1802,9 @@ impl TokenRequest {
     }
 }
 
-impl fmt::Debug for TokenRequest {
+impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TokenRequest")
+        f.debug_struct("Request")
             .field("url", &self.url)
             .finish_non_exhaustive()
     }
@@ -1178,11 +1835,12 @@ pub enum FetchError {
     Transport,
 }
 
-/// A callback that passed its checks: the token request, and the transaction that the ID token must fit.
+/// A callback that passed its checks: the grant of its code, and the transaction that the ID token must fit.
 pub struct Exchange {
     /// The identifier of the issuer of the transaction.
     issuer: Box<str>,
-    request: TokenRequest,
+    /// The form of the grant: `grant_type`, the code, `redirect_uri`, and the PKCE verifier.
+    grant: SecretVec,
     nonce: [u8; 43],
     max_age: Option<Duration>,
     /// The start of the transaction, in whole seconds.
@@ -1191,28 +1849,88 @@ pub struct Exchange {
     key: Key,
     version: AuthorityVersion,
     end: Duration,
+    /// The protections that ran, as bits of [`Protection`].
+    ran: u8,
+    sent: Sent,
+}
+
+/// The token requests of an exchange: one, and one more after a `use_dpop_nonce` refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sent {
+    No,
+    Once,
+    /// The provider refused the first request with `use_dpop_nonce`.
+    Nonce,
+    Twice,
 }
 
 impl Exchange {
-    /// The token request. The host sends it, and gives the result to [`Self::finish`].
-    #[must_use]
-    pub const fn request(&self) -> &TokenRequest {
-        &self.request
+    /// The token request of the code, which `custody` authenticates and binds to the DPoP key of the issuer in `rp` at
+    /// `now`. The host sends it, and gives the result to [`Self::finish`]. Give `nonce` only after
+    /// [`Error::DpopNonce`]: the value of the `DPoP-Nonce` field of that answer. The exchange gives one request, and one
+    /// more with a nonce: a second request with no `use_dpop_nonce` refusal could spend the code twice. A lost answer
+    /// is an unknown outcome: start again.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External): one custody signature for each key of the client.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Requested`] for a request out of that order. [`Error::Token`] for a nonce that is empty, longer than
+    /// [`NONCE_BYTES_MAX`], or not of the characters of RFC 9449. [`Error::Custody`] if the custody refuses a signature.
+    /// [`Error::Trust`] if the discovery document of the issuer is missing or stale, [`Error::Record`] if `rp` no
+    /// longer has the issuer, and [`Error::Time`] if a time overflows.
+    pub fn request(
+        &mut self,
+        rp: &RelyingParty,
+        nonce: Option<&str>,
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Request, Error> {
+        let next = match (self.sent, nonce) {
+            (Sent::No, None) => Sent::Once,
+            (Sent::Nonce, Some(nonce)) => {
+                // RFC 9449, section 8: `nonce = 1*NQCHAR`.
+                let valid = (1..=NONCE_BYTES_MAX).contains(&nonce.len())
+                    && nonce
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\');
+                valid.ok_or(Error::Token)?;
+                Sent::Twice
+            }
+            _ => return Err(Error::Requested),
+        };
+        let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
+        let endpoints = issuer.endpoints(now)?;
+        let request = cleared(|| issuer.token_request(endpoints, &self.grant, nonce, custody, now, random))?;
+        self.sent = next;
+        if issuer.client.key().is_some() {
+            self.ran |= Protection::PrivateKeyJwt.bit();
+        }
+        if request.dpop.is_some() {
+            self.ran |= Protection::Dpop.bit();
+        }
+        Ok(request)
     }
 
     /// Verifies the token response `fetched` with the current keys of the issuer in `rp` at `now`, and gives the
-    /// sign-in. The response is `200` with a JSON object that has an `id_token` and a `token_type` of `Bearer`. The ID
-    /// token is verified with the keys of the issuer, under its algorithm list, before any claim is used: `iss`, `aud` (with `azp` for more than one
-    /// audience), `exp`, `nbf`, `iat` within [`CLOCK_SKEW_MAX`] of the transaction and of `now`, the `nonce` of the
-    /// transaction, `sub`, and `auth_time` against the maximum age of the start. The engine keeps no provider token.
+    /// sign-in. The response is `200` with a JSON object that has an `id_token` and a `token_type` of `DPoP` for a
+    /// request with a DPoP proof, or `Bearer`. The ID token is verified with the keys of the issuer, under its algorithm
+    /// list, before any claim is used: `iss`, `aud` (with `azp` for more than one audience), `exp`, `nbf`, `iat` within
+    /// [`CLOCK_SKEW_MAX`] of the transaction and of `now`, the `nonce` of the transaction, `sub`, and `auth_time`
+    /// against the maximum age of the start. The engine keeps no provider token.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, after the checks of the header.
     ///
     /// # Errors
     ///
+    /// - [`Error::Requested`] if the exchange gave no token request.
     /// - [`Error::Fetch`] if the fetch failed: no part of its body is read.
+    /// - [`Error::DpopNonce`] if the provider refused the request with a DPoP proof with `use_dpop_nonce`: give the
+    ///   nonce to [`Self::request`] once.
     /// - [`Error::Token`] if the status is not `200`, or the body is not a token response within
-    ///   [`TOKEN_RESPONSE_BYTES_MAX`].
+    ///   [`TOKEN_RESPONSE_BYTES_MAX`]. [`Error::Protection`] with [`Protection::Dpop`] if the request had a DPoP proof
+    ///   and the token is not of the type `DPoP`: the provider did not bind it.
     /// - [`Error::IdToken`] if the ID token refuses: another algorithm than the list of the issuer, another key, a
     ///   signature that does not verify, another issuer or audience, or a token that expired.
     /// - [`Error::UnknownKey`] if no key of the fetched key set of the issuer verifies the ID token, such as after a
@@ -1223,16 +1941,33 @@ impl Exchange {
     /// - [`Error::AuthorizedParty`], [`Error::Nonce`], [`Error::IssuedAt`], [`Error::AuthTime`], and [`Error::Claims`]
     ///   for the claims of the ID token. [`Error::Time`] if `now` has no bound.
     pub fn finish(
-        &self,
+        &mut self,
         rp: &RelyingParty,
         fetched: Result<Fetched<'_>, FetchError>,
         now: Reading,
     ) -> Result<SignIn, Error> {
+        (self.sent != Sent::No).ok_or(Error::Requested)?;
         let fetched = fetched.map_err(Error::Fetch)?;
+        let bound = self.ran & Protection::Dpop.bit() != 0;
+        if bound && fetched.status == 400 && refusal(fetched.body).as_deref() == Some("use_dpop_nonce") {
+            if self.sent == Sent::Once {
+                self.sent = Sent::Nonce;
+            }
+            return Err(Error::DpopNonce);
+        }
         (fetched.status == 200).ok_or(Error::Token)?;
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
-        let token = id_token(fetched.body)?;
-        let jwt = verify(issuer, &token, now)?;
+        let (token, kind) = id_token(fetched.body)?;
+        match (
+            bound,
+            kind.eq_ignore_ascii_case("dpop"),
+            kind.eq_ignore_ascii_case("bearer"),
+        ) {
+            (true, true, _) | (false, _, true) => {}
+            (true, false, _) => return Err(Error::Protection(Protection::Dpop)),
+            (false, _, false) => return Err(Error::Token),
+        }
+        let jwt = verify(issuer, &token, &issuer.endpoints(now)?.algorithms, now)?;
         let claims = jwt.claims();
         let extra = Extra::parse(jwt.jws().payload())?;
         let client_id = &*issuer.client_id;
@@ -1264,6 +1999,10 @@ impl Exchange {
                 auth_time,
                 acr: extra.acr,
                 amr: extra.amr,
+                protections: Protection::ALL
+                    .into_iter()
+                    .filter(|protection| self.ran & protection.bit() != 0)
+                    .collect(),
                 time: now,
             },
             purpose: self.purpose.clone(),
@@ -1275,11 +2014,11 @@ impl Exchange {
     }
 }
 
-/// The ID token `token` of `issuer` under the profile of its algorithm at `now`, or the refusal of the first profile
-/// that took its algorithm. Each other profile refuses before signature work. A token that no key of a fetched key set
-/// verifies refuses with [`Error::UnknownKey`].
-fn verify(issuer: &Issuer, token: &str, now: Reading) -> Result<jose::Jwt, Error> {
-    let (profiles, fetched) = issuer.verifiers(now)?;
+/// The JWT `token` of `issuer`, an ID token or a signed response, under the profile of its algorithm of `algorithms` at
+/// `now`, or the refusal of the first profile that took its algorithm. Each other profile refuses before signature
+/// work. A token that no key of a fetched key set verifies refuses with [`Error::UnknownKey`].
+fn verify(issuer: &Issuer, token: &str, algorithms: &[Algorithm], now: Reading) -> Result<jose::Jwt, Error> {
+    let (profiles, fetched) = issuer.verifiers(algorithms, now)?;
     let mut refusal = jose::Error::Algorithm;
     for profile in profiles {
         match profile.verify_jwt(token, now) {
@@ -1299,9 +2038,56 @@ impl fmt::Debug for Exchange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Exchange")
             .field("issuer", &self.issuer)
-            .field("request", &self.request)
+            .field("sent", &self.sent)
             .finish_non_exhaustive()
     }
+}
+
+/// The claims of a signed authorization response (JARM) that the callback reads.
+#[derive(Default)]
+struct Signed {
+    state: Option<String>,
+    code: Option<SecretString>,
+    error: Option<String>,
+}
+
+impl Signed {
+    /// Reads the claims of the verified payload `payload`.
+    fn parse(payload: &[u8]) -> Result<Self, Error> {
+        let mut scratch = [Slot::EMPTY; SLOTS];
+        json::read(payload, &CLAIMS, IJson, &mut scratch, |reader| {
+            let mut signed = Self::default();
+            let mut members = reader.value().members()?;
+            while let Some((name, value)) = members.next()? {
+                if name == "state" {
+                    signed.state = Some(text(value.str()?)?);
+                } else if name == "code" {
+                    signed.code = Some(SecretString::from_string(text(value.str()?)?));
+                } else if name == "error" {
+                    signed.error = Some(text(value.str()?)?);
+                }
+            }
+            Ok(signed)
+        })
+        .map_err(|_| Error::Response(jose::Error::Claims))
+    }
+}
+
+/// The `error` of the refusal `body` of a token endpoint (RFC 6749, section 5.2), or `None` if it is not a refusal.
+fn refusal(body: &[u8]) -> Option<String> {
+    let mut scratch = [Slot::EMPTY; SLOTS];
+    json::read(body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
+        let mut error = None;
+        let mut members = reader.value().members()?;
+        while let Some((name, value)) = members.next()? {
+            if name == "error" {
+                error = Some(text(value.str()?)?);
+            }
+        }
+        Ok(error)
+    })
+    .ok()
+    .flatten()
 }
 
 /// The claims of an ID token that [`jose::Claims`] does not read.
@@ -1344,8 +2130,8 @@ impl Extra {
     }
 }
 
-/// The ID token of the token response `body`, whose `token_type` is `Bearer`.
-fn id_token(body: &[u8]) -> Result<String, Error> {
+/// The ID token and the `token_type` of the token response `body`.
+fn id_token(body: &[u8]) -> Result<(String, String), Error> {
     let mut scratch = [Slot::EMPTY; SLOTS];
     let (token, kind) = json::read(body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
         let (mut token, mut kind) = (None, None);
@@ -1360,9 +2146,7 @@ fn id_token(body: &[u8]) -> Result<String, Error> {
         Ok((token, kind))
     })
     .map_err(|_| Error::Token)?;
-    kind.is_some_and(|kind| kind.eq_ignore_ascii_case("bearer"))
-        .ok_or(Error::Token)?;
-    token.ok_or(Error::Token)
+    token.zip(kind).ok_or(Error::Token)
 }
 
 /// The text of a JSON string, with its escapes read.
@@ -1512,6 +2296,8 @@ pub struct Federated {
     pub acr: Option<Box<str>>,
     /// The authentication methods (`amr`).
     pub amr: Vec<Box<str>>,
+    /// The client protections that ran for this sign-in, in the order of [`Protection`].
+    pub protections: Vec<Protection>,
     /// The reading of the verification.
     pub time: Reading,
 }
@@ -1524,9 +2310,9 @@ fn base64url(bytes: &[u8; 32]) -> [u8; 43] {
     out
 }
 
-/// The text of base64url bytes.
+/// The text of ASCII bytes: base64url, or a client secret, which [`Issuer::new`] checked.
 fn ascii(bytes: &[u8]) -> &str {
-    core::str::from_utf8(bytes).expect("base64url is ASCII")
+    core::str::from_utf8(bytes).expect("the bytes are ASCII")
 }
 
 /// The cause of a refused operation of the relying party. No error holds a secret, a code, or a byte of a token.
@@ -1541,6 +2327,22 @@ pub enum Error {
     /// The display name of a sign-up is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails
     /// the [text check](crate::text::check).
     Name,
+    /// The metadata of the issuer lacks a protection that its configuration turns on ([`Security`]). Turn the
+    /// protection off in the configuration of the issuer, or ask the provider for it.
+    Unsupported(Protection),
+    /// The provider failed a protection that it advertises: it refused the pushed authorization request, gave a token
+    /// that DPoP does not bind, or a response that JARM does not sign. No other request replaces it. Start again.
+    Protection(Protection),
+    /// The provider asks for a DPoP nonce (`use_dpop_nonce`): give the value of the `DPoP-Nonce` field of its answer to
+    /// [`Exchange::request`], once.
+    DpopNonce,
+    /// The exchange gave its token request already, and no `use_dpop_nonce` refusal asks for one more, or it gave no
+    /// request yet. A second request could spend the code twice. Start again.
+    Requested,
+    /// The signed authorization response (JARM) refuses. The error gives the cause.
+    Response(jose::Error),
+    /// The custody refused a signature of the client key or of the DPoP key. The error gives the cause.
+    Custody(custody::Error),
     /// The parameters of the callback are not form encoding within their bound, repeat a parameter, or have no code.
     Malformed,
     /// The `state` of the callback is missing, or is not the state of the binding of the browser.
@@ -1606,7 +2408,10 @@ impl Recover for Error {
             | Self::Time(_)
             | Self::Document
             | Self::Discovered
-            | Self::Trust(_) => Recovery::Refuse,
+            | Self::Trust(_)
+            | Self::Unsupported(_)
+            | Self::Requested
+            | Self::Custody(_) => Recovery::Refuse,
             Self::Transition(error) => error.recovery(),
             Self::Malformed
             | Self::State
@@ -1624,7 +2429,10 @@ impl Recover for Error {
             | Self::Nonce
             | Self::IssuedAt
             | Self::AuthTime
-            | Self::Claims => Recovery::Restart,
+            | Self::Claims
+            | Self::Protection(_)
+            | Self::DpopNonce
+            | Self::Response(_) => Recovery::Restart,
         }
     }
 }
@@ -1636,6 +2444,14 @@ impl fmt::Display for Error {
             Self::Keys(error) => write!(f, "the key set of the issuer refused: {error}"),
             Self::Issuer => f.write_str("the relying party has no such issuer"),
             Self::Name => f.write_str("the display name of the sign-up is not valid"),
+            Self::Unsupported(protection) => {
+                write!(f, "the metadata of the issuer lacks the protection {protection:?}")
+            }
+            Self::Protection(protection) => write!(f, "the provider failed the protection {protection:?}"),
+            Self::DpopNonce => f.write_str("the provider asks for a DPoP nonce"),
+            Self::Requested => f.write_str("the exchange gives no more token requests"),
+            Self::Response(error) => write!(f, "the signed authorization response refused: {error}"),
+            Self::Custody(error) => write!(f, "the custody refused a signature: {error}"),
             Self::Malformed => f.write_str("the parameters of the callback are not valid"),
             Self::State => f.write_str("the state of the callback is not the state of this browser"),
             Self::Transaction => f.write_str("no open login transaction has the state"),

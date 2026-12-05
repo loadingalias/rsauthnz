@@ -1,18 +1,22 @@
 //! The OpenID Connect relying-party engine: a login transaction, its callback, the token request, and the
 //! verification of the ID token, against two providers whose keys the tests hold. Issuer A answers in the query and
-//! advertises the `iss` response parameter. Issuer B answers with form_post and does not advertise it.
+//! advertises the `iss` response parameter. Issuer B answers with form_post and does not advertise it. Each issuer
+//! with static metadata turns the FAPI 2.0 protections off, and the FAPI 2.0 tests run issuer A with discovery and
+//! the client keys of a file custody.
 
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Custody as _, FileCustody, Handle, Isolation, KeyId};
 use rsauthnz::id::{Id, Principal, Workload};
 use rsauthnz::jose;
-use rsauthnz::limits::Limits;
+use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::oidc::{
-    Binding, Callback, ClientAuth, Config, Error, Exchange, Federated, Fetch, FetchError, Fetched, Intent,
-    IssParameter, Issuer, LOGIN_LIFETIME, Metadata, Refresh, RelyingParty, ResponseMode,
+    Authorization, Binding, Callback, ClientAuth, Config, Dpop, Error, Exchange, Federated, Fetch, FetchError, Fetched,
+    Intent, IssParameter, Issuer, Jar, Jarm, LOGIN_LIFETIME, Metadata, Par, Protection, Pushed, Refresh, RelyingParty,
+    Request, ResponseMode, Security,
 };
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
@@ -60,17 +64,28 @@ fn provider(issuer: &str) -> (Ed25519SecretKey, String) {
     (key, format!(r#"{{"kty":"OKP","crv":"Ed25519","x":"{x}"}}"#))
 }
 
+/// The client protections of a client secret, with each FAPI 2.0 protection turned off.
+fn downgraded(client_auth: ClientAuth<'_>) -> Security<'_> {
+    Security {
+        client_auth,
+        dpop: Dpop::Off,
+        par: Par::Off,
+        jar: Jar::Off,
+        jarm: Jarm::Off,
+    }
+}
+
 /// The configuration of issuer A or B, with the ID token algorithms `algorithms` and the key set `set`.
 fn config<'a>(issuer: &'a str, algorithms: &'a [Algorithm], set: &'a str) -> Config<'a> {
     let a = issuer == A;
     Config {
         issuer,
         client_id: if a { "client-a" } else { "client-b" },
-        client_auth: if a {
+        security: downgraded(if a {
             ClientAuth::Basic("secret a")
         } else {
             ClientAuth::Post("secret-b")
-        },
+        }),
         redirect_uri: if a { REDIRECT_A } else { REDIRECT_B },
         response_mode: if a { ResponseMode::Query } else { ResponseMode::FormPost },
         algorithms,
@@ -85,6 +100,7 @@ fn config<'a>(issuer: &'a str, algorithms: &'a [Algorithm], set: &'a str) -> Con
             } else {
                 "https://b.example/token"
             },
+            pushed_authorization_request_endpoint: None,
             iss_parameter: if a {
                 IssParameter::Required
             } else {
@@ -100,12 +116,53 @@ fn issuer(issuer: &str) -> Issuer {
     Issuer::new(&config(issuer, &[Algorithm::Ed25519], &set), Limits::default()).expect("an issuer")
 }
 
-/// The memory binding, the commit driver on it, and the relying party of issuers A and B.
+/// The memory binding, the commit driver on it, the relying party of issuers A and B, and the file custody of the client
+/// keys.
 struct World {
     memory: Memory,
     driver: Driver,
     rp: RelyingParty,
+    custody: FileCustody,
     random: ChaCha20Rng,
+}
+
+/// The directory of the file custody of the test process.
+fn custody_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rsauthnz-oidc-{}", std::process::id()))
+}
+
+/// The file custody of the test process, which holds the client keys.
+fn custody() -> FileCustody {
+    let dir = custody_dir();
+    std::fs::create_dir_all(&dir).expect("the directory of the custody");
+    FileCustody::open(&dir, Isolation::User).expect("a file custody")
+}
+
+/// The client key `id` of `algorithm` in the file custody of the test process.
+fn client_key(id: &[u8; 16], algorithm: Algorithm) -> Handle {
+    let mut random = ChaCha20Rng::from_seed([9; 32]);
+    custody()
+        .key(KeyId::from_bytes(*id), algorithm, &mut random)
+        .expect("a client key")
+}
+
+/// The value of the parameter `name` of the form `form`, decoded, or `None`.
+fn field(form: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    let value = form.split('&').find_map(|pair| pair.strip_prefix(&prefix))?;
+    let mut out = Vec::new();
+    let mut bytes = value.bytes();
+    while let Some(byte) = bytes.next() {
+        out.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let hex = [bytes.next()?, bytes.next()?];
+                u8::from_str_radix(core::str::from_utf8(&hex).ok()?, 16).ok()?
+            }
+            byte => byte,
+        });
+    }
+    String::from_utf8(out).ok()
 }
 
 /// A started login: its binding, and the parameters of its authorization request.
@@ -118,13 +175,14 @@ impl Started {
     /// The value of the parameter `name` of the authorization request.
     fn param(&self, name: &str) -> String {
         let (_, query) = self.url.split_once('?').expect("a query");
-        let prefix = format!("{name}=");
-        query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix(&prefix))
-            .unwrap_or_else(|| panic!("no parameter {name}"))
-            .replace("%3A", ":")
-            .replace("%2F", "/")
+        field(query, name).unwrap_or_else(|| panic!("no parameter {name}"))
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Each test runs in its own process, so no other test uses the directory.
+        std::fs::remove_dir_all(custody_dir()).unwrap_or_default();
     }
 }
 
@@ -151,6 +209,7 @@ impl World {
             memory,
             driver,
             rp,
+            custody: custody(),
             random: ChaCha20Rng::from_seed([5; 32]),
         };
         world.driver.start(at(0));
@@ -171,16 +230,38 @@ impl World {
         }
     }
 
-    /// Commits a login with `issuer` at `seconds`, which asks for an authentication no older than `max_age`.
-    fn start(&mut self, issuer: &str, max_age: Option<Duration>, seconds: u64) -> Started {
+    /// Commits a login with `issuer` at `seconds`, which asks for an authentication no older than `max_age`, and gives
+    /// its binding and its authorization request.
+    fn authorize(&mut self, issuer: &str, max_age: Option<Duration>, seconds: u64) -> (Binding, Authorization) {
         let site = Principal::Workload(Id::<Workload>::new("acme", "app").expect("an identifier"));
         let (proposal, plan, login) = self
             .rp
-            .start(issuer, Intent::SignIn(site), max_age, at(seconds), &mut self.random)
+            .start(
+                issuer,
+                Intent::SignIn(site),
+                max_age,
+                &self.custody,
+                at(seconds),
+                &mut self.random,
+            )
             .expect("a start");
         let outcome = self.commit(proposal, plan);
-        let (binding, url) = login.release(&outcome).expect("an accepted start");
+        login.release(&outcome).expect("an accepted start")
+    }
+
+    /// Commits a login with `issuer` at `seconds` whose browser goes to the authorization endpoint at once.
+    fn start(&mut self, issuer: &str, max_age: Option<Duration>, seconds: u64) -> Started {
+        let (binding, Authorization::Redirect(url)) = self.authorize(issuer, max_age, seconds) else {
+            panic!("a request in the address");
+        };
         Started { binding, url }
+    }
+
+    /// The first token request of `exchange` at `seconds`.
+    fn request(&mut self, exchange: &mut Exchange, seconds: u64) -> Request {
+        exchange
+            .request(&self.rp, None, &self.custody, at(seconds), &mut self.random)
+            .expect("a token request")
     }
 
     fn callback(
@@ -199,10 +280,12 @@ impl World {
         })
     }
 
-    /// The callback of issuer A for `login`, with the code `code`, at `seconds`.
+    /// The callback of issuer A for `login`, with the code `code-a`, at `seconds`, and its token request.
     fn callback_a(&mut self, login: &Started, seconds: u64) -> Result<Exchange, Error> {
         let query = format!("code=code-a&state={}&iss=https%3A%2F%2Fa.example", login.param("state"));
-        self.callback(REDIRECT_A, Callback::Query(&query), &login.binding, seconds)
+        let mut exchange = self.callback(REDIRECT_A, Callback::Query(&query), &login.binding, seconds)?;
+        self.request(&mut exchange, seconds);
+        Ok(exchange)
     }
 }
 
@@ -272,7 +355,7 @@ fn response(token: &str) -> String {
 /// The result of the finish of `exchange` with the response that the provider of A signs for `claims` at `seconds`.
 fn finish(
     rp: &RelyingParty,
-    exchange: &Exchange,
+    exchange: &mut Exchange,
     claims: &serde_like::Claims,
     seconds: u64,
 ) -> Result<Federated, Error> {
@@ -302,9 +385,13 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
     assert!(login.url.starts_with("https://a.example/authorize?response_type=code&"));
     assert_eq!(login.param("max_age"), "600");
 
-    let exchange = world.callback_a(&login, 20).expect("a callback");
-    let request = exchange.request();
+    let query = format!("code=code-a&state={}&iss=https%3A%2F%2Fa.example", login.param("state"));
+    let mut exchange = world
+        .callback(REDIRECT_A, Callback::Query(&query), &login.binding, 20)
+        .expect("a callback");
+    let request = world.request(&mut exchange, 20);
     assert_eq!(request.url(), "https://a.example/token");
+    assert_eq!(request.dpop(), None);
     // client_secret_basic: the base64 of the form encodings of the client ID and the secret.
     let mut basic = vec![0; Standard.encoded_len(17).expect("a length")];
     let basic = Standard
@@ -346,6 +433,7 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
             auth_time: Some(Duration::from_secs(START + 14)),
             acr: Some("urn:mace:incommon:iap:silver".into()),
             amr: vec!["pwd".into(), "otp".into()],
+            protections: Vec::new(),
             time: at(20),
         }
     );
@@ -367,12 +455,13 @@ fn a_mix_up_callback_refuses_before_its_token_request() {
     );
     // Issuer B does not advertise `iss`, so its own response with no `iss` passes.
     let form = format!("code=code-b&state={}", login.param("state"));
-    let exchange = world
+    let mut exchange = world
         .callback(REDIRECT_B, Callback::Form(form.as_bytes()), &login.binding, 20)
         .expect("a callback");
-    assert_eq!(exchange.request().url(), "https://b.example/token");
+    let request = world.request(&mut exchange, 20);
+    assert_eq!(request.url(), "https://b.example/token");
     assert!(
-        core::str::from_utf8(exchange.request().body())
+        core::str::from_utf8(request.body())
             .expect("ASCII")
             .ends_with("&client_id=client-b&client_secret=secret-b")
     );
@@ -450,23 +539,27 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
     for (name, change, expected) in cases {
         let mut claims = claims(&login, 19);
         change(&mut claims);
-        let exchange = world.callback_a(&login, 20).expect("a callback");
-        assert_eq!(finish(&world.rp, &exchange, &claims, 20), Err(expected), "{name}");
+        let mut exchange = world.callback_a(&login, 20).expect("a callback");
+        assert_eq!(finish(&world.rp, &mut exchange, &claims, 20), Err(expected), "{name}");
     }
     let mut claims = claims(&login, 19);
     claims.sub = None;
-    let exchange = world.callback_a(&login, 20).expect("a callback");
-    assert_eq!(finish(&world.rp, &exchange, &claims, 20), Err(Error::Claims), "no sub");
+    let mut exchange = world.callback_a(&login, 20).expect("a callback");
+    assert_eq!(
+        finish(&world.rp, &mut exchange, &claims, 20),
+        Err(Error::Claims),
+        "no sub"
+    );
     // Two audiences with the client as the authorized party pass.
     let mut claims = self::claims(&login, 19);
     claims.aud.push("client-b".into());
     claims.azp = Some("client-a".into());
-    let exchange = world.callback_a(&login, 20).expect("a callback");
-    finish(&world.rp, &exchange, &claims, 20).unwrap();
+    let mut exchange = world.callback_a(&login, 20).expect("a callback");
+    finish(&world.rp, &mut exchange, &claims, 20).unwrap();
 
     // A token of another key refuses at its signature.
     let body = response(&id_token(&other, &self::claims(&login, 19)));
-    let exchange = world.callback_a(&login, 20).expect("a callback");
+    let mut exchange = world.callback_a(&login, 20).expect("a callback");
     let fetched = Fetched {
         status: 200,
         body: body.as_bytes(),
@@ -492,9 +585,9 @@ fn an_id_token_of_an_algorithm_outside_the_list_of_its_issuer_refuses() {
     let only_es256 = Issuer::new(&config(A, &[Algorithm::Es256], &set), Limits::default()).expect("an issuer");
     let mut world = World::with(vec![only_es256]);
     let login = world.start(A, None, 10);
-    let exchange = world.callback_a(&login, 20).expect("a callback");
+    let mut exchange = world.callback_a(&login, 20).expect("a callback");
     assert_eq!(
-        finish(&world.rp, &exchange, &claims(&login, 19), 20),
+        finish(&world.rp, &mut exchange, &claims(&login, 19), 20),
         Err(Error::IdToken(jose::Error::Algorithm))
     );
 }
@@ -515,7 +608,7 @@ fn an_expired_transaction_refuses() {
 fn a_failed_token_fetch_gives_no_evidence_even_after_a_complete_json_prefix() {
     let mut world = World::new();
     let login = world.start(A, None, 10);
-    let exchange = world.callback_a(&login, 20).expect("a callback");
+    let mut exchange = world.callback_a(&login, 20).expect("a callback");
     assert_eq!(
         exchange.finish(&world.rp, Err(FetchError::Truncated), at(20)).err(),
         Some(Error::Fetch(FetchError::Truncated))
@@ -523,7 +616,7 @@ fn a_failed_token_fetch_gives_no_evidence_even_after_a_complete_json_prefix() {
 
     let body = response(&id_token(&provider(A).0, &claims(&login, 19)));
     for (status, body) in [(200, format!("{body}{{")), (400, body)] {
-        let exchange = world.callback_a(&login, 20).expect("a callback");
+        let mut exchange = world.callback_a(&login, 20).expect("a callback");
         let fetched = Fetched {
             status,
             body: body.as_bytes(),
@@ -573,12 +666,14 @@ fn the_secrets_of_a_transaction_never_enter_debug() {
     let (state, nonce) = (login.param("state"), login.param("nonce"));
     let binding = format!("{:?}", login.binding);
     let rp = format!("{:?}", world.rp);
-    let exchange = world.callback_a(&login, 20).expect("a callback");
-    let body = core::str::from_utf8(exchange.request().body())
-        .expect("ASCII")
-        .to_owned();
+    let query = format!("code=code-a&state={}&iss=https%3A%2F%2Fa.example", login.param("state"));
+    let mut exchange = world
+        .callback(REDIRECT_A, Callback::Query(&query), &login.binding, 20)
+        .expect("a callback");
+    let request = world.request(&mut exchange, 20);
+    let body = core::str::from_utf8(request.body()).expect("ASCII").to_owned();
     let verifier = body.rsplit_once("code_verifier=").expect("a verifier").1.to_owned();
-    let output = format!("{exchange:?} {rp} {binding} {:?}", exchange.request());
+    let output = format!("{exchange:?} {rp} {binding} {request:?}");
     for secret in [
         &state,
         &nonce,
@@ -651,7 +746,7 @@ fn discovered(algorithms: &[Algorithm]) -> Issuer {
     let config = Config {
         issuer: A,
         client_id: "client-a",
-        client_auth: ClientAuth::Basic("secret a"),
+        security: downgraded(ClientAuth::Basic("secret a")),
         redirect_uri: REDIRECT_A,
         response_mode: ResponseMode::Query,
         algorithms,
@@ -691,7 +786,7 @@ impl World {
 
     /// The finish at `seconds` of a callback of `login` with the token response of `token`.
     fn finish_with(&mut self, login: &Started, token: &str, seconds: u64) -> Result<Federated, Error> {
-        let exchange = self.callback_a(login, seconds)?;
+        let mut exchange = self.callback_a(login, seconds)?;
         let body = response(token);
         let fetched = Fetched {
             status: 200,
@@ -714,7 +809,9 @@ fn discovery_for_another_issuer_installs_nothing_and_discovery_only_narrows_the_
         Err(Error::Discovered)
     );
     let site = Principal::Workload(Id::<Workload>::new("acme", "app").expect("an identifier"));
-    let refused = world.rp.start(A, Intent::SignIn(site), None, at(1), &mut world.random);
+    let refused = world
+        .rp
+        .start(A, Intent::SignIn(site), None, &world.custody, at(1), &mut world.random);
     assert!(matches!(refused, Err(Error::Trust(trust::Error::Missing))));
     // The failed fetch waits for the retry time.
     assert!(matches!(world.due(30), Err(Refresh::Pending)));
@@ -829,4 +926,450 @@ fn a_key_url_in_a_token_selects_no_fetch() {
         panic!("a fetch of the key set");
     };
     assert_eq!(fetch.url(), JWKS_A);
+}
+
+/// The members of the FAPI 2.0 discovery document of A: each protection, with the JOSE names of the provider. A test
+/// changes a member with `change`, or drops it with an empty value.
+fn fapi_discovery(change: &[(&str, &str)]) -> String {
+    let members = [
+        ("issuer", format!(r#""{A}""#)),
+        ("authorization_endpoint", r#""https://a.example/authorize""#.into()),
+        ("token_endpoint", r#""https://a.example/token""#.into()),
+        (
+            "pushed_authorization_request_endpoint",
+            r#""https://a.example/par""#.into(),
+        ),
+        ("jwks_uri", format!(r#""{JWKS_A}""#)),
+        ("id_token_signing_alg_values_supported", r#"["EdDSA"]"#.into()),
+        ("authorization_response_iss_parameter_supported", "true".into()),
+        ("token_endpoint_auth_methods_supported", r#"["private_key_jwt"]"#.into()),
+        (
+            "token_endpoint_auth_signing_alg_values_supported",
+            r#"["PS256","ES256","EdDSA","ML-DSA-65"]"#.into(),
+        ),
+        ("dpop_signing_alg_values_supported", r#"["ES256","ML-DSA-65"]"#.into()),
+        (
+            "request_object_signing_alg_values_supported",
+            r#"["EdDSA","ML-DSA-65"]"#.into(),
+        ),
+        ("response_modes_supported", r#"["query","query.jwt"]"#.into()),
+        ("authorization_signing_alg_values_supported", r#"["EdDSA"]"#.into()),
+    ];
+    let members: Vec<String> = members
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = change
+                .iter()
+                .find(|(changed, _)| *changed == name)
+                .map_or(value, |(_, value)| (*value).to_owned());
+            (!value.is_empty()).then(|| format!(r#""{name}":{value}"#))
+        })
+        .collect();
+    format!("{{{}}}", members.join(","))
+}
+
+/// Issuer A with discovery, the client protections `security`, and the response mode `mode`.
+fn fapi(security: Security<'_>) -> Issuer {
+    let config = Config {
+        issuer: A,
+        client_id: "client-a",
+        security,
+        redirect_uri: REDIRECT_A,
+        response_mode: ResponseMode::Query,
+        algorithms: &[Algorithm::Ed25519],
+        metadata: Metadata::Discovery(FRESHNESS),
+    };
+    Issuer::new(&config, Limits::default()).expect("an issuer")
+}
+
+impl World {
+    /// Installs the discovery document `document` of A and the key set of the key `k1` at `seconds`.
+    fn discover_fapi(&mut self, document: &str, seconds: u64) -> Result<(), Error> {
+        let fetch = self.due(seconds).expect("the fetch of the discovery document");
+        self.give(fetch, Ok(document), seconds)?;
+        let fetch = self.due(seconds).expect("the fetch of the key set");
+        self.give(fetch, Ok(&set(&[1])), seconds)
+    }
+
+    /// Commits a login with A at `seconds`, and gives its binding and its pushed request.
+    fn push(&mut self, seconds: u64) -> (Binding, Pushed) {
+        let (binding, Authorization::Push(pushed)) = self.authorize(A, None, seconds) else {
+            panic!("a pushed request");
+        };
+        (binding, pushed)
+    }
+}
+
+/// The verified claims of the JWT `token` of the client key `key` for the audience A, as a provider checks a client
+/// assertion or a request object: the issuer is the client, and the `kid` names the key in the registered key set.
+fn client_jwt(key: &Handle, token: &str, seconds: u64) -> jose::Jwt {
+    let registered = jose::key_set(&[key]).expect("a key set");
+    jose::Profile::new(key.algorithm(), jose::Kind::Jwt, "client-a", A, Limits::default())
+        .and_then(|profile| profile.with_key_set(registered.as_bytes()))
+        .and_then(|profile| profile.verify_jwt(token, at(seconds)))
+        .expect("a JWT of the client key")
+}
+
+/// The base64url thumbprint of the key of the DPoP proof `proof` of a `POST` to the token endpoint of A, as a provider
+/// checks it.
+fn dpop_thumbprint(proof: &str, seconds: u64) -> String {
+    let checked = jose::dpop::Proof::check(
+        proof,
+        "POST",
+        "https://a.example/token",
+        None,
+        at(seconds),
+        &mut SignatureBudget::new(&Limits::default()),
+    )
+    .expect("a proof of the DPoP key");
+    b64(checked.thumbprint())
+}
+
+/// The token response of `token` with the token type `kind`, and a provider access token and refresh token.
+fn typed_response(token: &str, kind: &str) -> String {
+    format!(
+        r#"{{"access_token":"provider-access-token","refresh_token":"provider-refresh-token","token_type":"{kind}","expires_in":3600,"id_token":"{token}"}}"#
+    )
+}
+
+/// The claims of an ID token of A for the nonce `nonce` at `seconds`.
+fn claims_with(nonce: String, seconds: u64) -> serde_like::Claims {
+    serde_like::Claims {
+        iss: A.into(),
+        sub: Some("248289761001".into()),
+        aud: vec!["client-a".into()],
+        azp: None,
+        iat: START + seconds,
+        exp: START + seconds + 300,
+        nonce: Some(nonce),
+        auth_time: None,
+    }
+}
+
+/// Contract: against a provider with each protection, a sign-in of the FAPI 2.0 profile pushes its request with a
+/// client assertion of the client key, the browser takes only the client ID and the `request_uri`, the token request
+/// has a client assertion and a proof of the DPoP key that the request bound the code to, and the evidence names PAR,
+/// `private_key_jwt`, and DPoP. A token that DPoP does not bind refuses. No proof and no assertion enters `Debug`.
+#[test]
+fn a_fapi2_sign_in_pushes_its_request_authenticates_by_the_client_key_and_binds_its_token_by_dpop() {
+    let client = client_key(b"client-key-mldsa", Algorithm::MlDsa65);
+    let dpop = client_key(b"dpop-key-es256..", Algorithm::Es256);
+    let mut world = World::with(vec![fapi(Security::fapi2(&client, &dpop))]);
+    world
+        .discover_fapi(&fapi_discovery(&[]), 0)
+        .expect("the discovery document");
+    let (binding, pushed) = world.push(10);
+
+    let request = pushed.request();
+    assert_eq!(request.url(), "https://a.example/par");
+    assert_eq!((request.authorization(), request.dpop()), (None, None));
+    let body = core::str::from_utf8(request.body()).expect("ASCII").to_owned();
+    assert_eq!(field(&body, "client_id").as_deref(), Some("client-a"));
+    assert_eq!(
+        field(&body, "client_assertion_type").as_deref(),
+        Some("urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+    );
+    let assertion = field(&body, "client_assertion").expect("a client assertion");
+    let jwt = client_jwt(&client, &assertion, 10);
+    assert_eq!(jwt.claims().sub.as_deref(), Some("client-a"));
+    assert_eq!(jwt.claims().exp, Some(START + 10 + 60));
+    let jkt = field(&body, "dpop_jkt").expect("the code binds to the DPoP key");
+    let state = field(&body, "state").expect("a state");
+    let nonce = field(&body, "nonce").expect("a nonce");
+
+    let answer = r#"{"request_uri":"urn:ietf:params:oauth:request_uri:6esc_11ACC5bwc014ltc14eY22c","expires_in":60}"#;
+    let debug = format!("{pushed:?}");
+    let url = pushed
+        .finish(Ok(Fetched {
+            status: 201,
+            body: answer.as_bytes(),
+        }))
+        .expect("the address of the browser");
+    assert_eq!(
+        url,
+        "https://a.example/authorize?client_id=client-a&request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3A6esc_11ACC5bwc014ltc14eY22c"
+    );
+
+    let query = format!("code=code-a&state={state}&iss=https%3A%2F%2Fa.example");
+    let mut exchange = world
+        .callback(REDIRECT_A, Callback::Query(&query), &binding, 20)
+        .expect("a callback");
+    let request = world.request(&mut exchange, 20);
+    let body = core::str::from_utf8(request.body()).expect("ASCII").to_owned();
+    assert_eq!(field(&body, "client_id").as_deref(), Some("client-a"));
+    let token_assertion = field(&body, "client_assertion").expect("a client assertion");
+    client_jwt(&client, &token_assertion, 20);
+    let proof = request.dpop().expect("a DPoP proof").to_owned();
+    assert_eq!(dpop_thumbprint(&proof, 20), jkt);
+    let debug = format!("{debug} {request:?} {exchange:?} {:?}", world.rp);
+    for secret in [&assertion, &token_assertion, &proof, &state, &"code-a".to_owned()] {
+        assert!(!debug.contains(secret.as_str()), "{secret}");
+    }
+
+    let token = id_token(&key(1), &claims_with(nonce, 19));
+    for (kind, expected) in [
+        ("Bearer", Err(Error::Protection(Protection::Dpop))),
+        (
+            "DPoP",
+            Ok(vec![Protection::Par, Protection::PrivateKeyJwt, Protection::Dpop]),
+        ),
+    ] {
+        let body = typed_response(&token, kind);
+        let fetched = Fetched {
+            status: 200,
+            body: body.as_bytes(),
+        };
+        let finished = exchange.finish(&world.rp, Ok(fetched), at(20));
+        assert_eq!(
+            finished.map(|sign_in| sign_in.evidence().protections.clone()),
+            expected,
+            "{kind}"
+        );
+    }
+    // A sign-in with no provider API access keeps no provider token: no file of the custody, which holds the client
+    // keys, has one. The store side is in `tests/passkey/federated.rs`.
+    let files: Vec<Vec<u8>> = std::fs::read_dir(custody_dir())
+        .expect("the custody directory")
+        .map(|file| std::fs::read(file.expect("a file").path()).expect("a file of the custody"))
+        .collect();
+    assert_eq!(files.len(), 2, "the positive control: the client key and the DPoP key");
+    for token in ["provider-access-token", "provider-refresh-token"] {
+        assert!(
+            !files
+                .iter()
+                .any(|file| file.windows(token.len()).any(|window| window == token.as_bytes()))
+        );
+    }
+}
+
+/// Contract: a provider that advertises PAR and then refuses the pushed request fails the sign-in with a typed outcome,
+/// and the browser gets no address: the engine never sends the request in the address in its place.
+#[test]
+fn a_provider_that_advertises_par_and_refuses_it_fails_the_sign_in_with_no_request_in_the_address() {
+    let client = client_key(b"client-key-es256", Algorithm::Es256);
+    let dpop = client_key(b"dpop-key-es256..", Algorithm::Es256);
+    let mut world = World::with(vec![fapi(Security::fapi2(&client, &dpop))]);
+    world
+        .discover_fapi(&fapi_discovery(&[]), 0)
+        .expect("the discovery document");
+    let refusal = r#"{"error":"invalid_request","error_description":"PAR is not available"}"#;
+    for (status, body) in [
+        (400, refusal),
+        (200, r#"{"request_uri":"urn:x","expires_in":60}"#),
+        (201, r#"{"expires_in":60}"#),
+    ] {
+        let (_, pushed) = world.push(10);
+        let fetched = Fetched {
+            status,
+            body: body.as_bytes(),
+        };
+        assert_eq!(
+            pushed.finish(Ok(fetched)),
+            Err(Error::Protection(Protection::Par)),
+            "{status} {body}"
+        );
+    }
+    let (_, pushed) = world.push(10);
+    assert_eq!(
+        pushed.finish(Err(FetchError::Deadline)),
+        Err(Error::Fetch(FetchError::Deadline))
+    );
+}
+
+/// Contract: metadata that lacks a protection of the profile refuses the issuer with the protection, until the
+/// configuration turns it off. Discovery only confirms the algorithm of the configured key: a provider that takes
+/// ES256 and not ML-DSA-65 refuses the ML-DSA-65 key, and never selects a classical key in its place.
+#[test]
+fn metadata_that_lacks_a_protection_refuses_the_issuer_and_never_selects_another_key_algorithm() {
+    let client = client_key(b"client-key-mldsa", Algorithm::MlDsa65);
+    let dpop = client_key(b"dpop-key-mldsa..", Algorithm::MlDsa65);
+    let strict = Security::fapi2(&client, &dpop);
+    for (change, protection) in [
+        ([("pushed_authorization_request_endpoint", "")], Protection::Par),
+        (
+            [("token_endpoint_auth_methods_supported", r#"["client_secret_basic"]"#)],
+            Protection::PrivateKeyJwt,
+        ),
+        (
+            [(
+                "token_endpoint_auth_signing_alg_values_supported",
+                r#"["PS256","ES256"]"#,
+            )],
+            Protection::PrivateKeyJwt,
+        ),
+        ([("dpop_signing_alg_values_supported", "")], Protection::Dpop),
+    ] {
+        let mut world = World::with(vec![fapi(strict)]);
+        let fetch = world.due(0).expect("a fetch");
+        assert_eq!(
+            world.give(fetch, Ok(&fapi_discovery(&change)), 0),
+            Err(Error::Unsupported(protection)),
+            "{change:?}"
+        );
+    }
+    // The same document installs when the configuration turns the protection off.
+    let off = Security {
+        par: Par::Off,
+        ..strict
+    };
+    let mut world = World::with(vec![fapi(off)]);
+    let document = fapi_discovery(&[("pushed_authorization_request_endpoint", "")]);
+    world.discover_fapi(&document, 0).expect("a downgraded issuer");
+    let started = world.start(A, None, 10);
+    assert!(
+        started
+            .url
+            .starts_with("https://a.example/authorize?response_type=code&")
+    );
+    assert_eq!(started.param("dpop_jkt").len(), 43);
+}
+
+/// Contract: a `use_dpop_nonce` refusal gives one more token request, whose proof holds the nonce. A second refusal,
+/// and a second request with no refusal, give no more requests, so the code goes to the provider at most twice.
+#[test]
+fn a_use_dpop_nonce_refusal_gives_one_more_request_with_the_nonce() {
+    let client = client_key(b"client-key-ed255", Algorithm::Ed25519);
+    let dpop = client_key(b"dpop-key-ed255..", Algorithm::Ed25519);
+    let mut world = World::with(vec![fapi(Security {
+        par: Par::Off,
+        ..Security::fapi2(&client, &dpop)
+    })]);
+    let document = fapi_discovery(&[("dpop_signing_alg_values_supported", r#"["EdDSA"]"#)]);
+    world.discover_fapi(&document, 0).expect("the discovery document");
+    let login = world.start(A, None, 10);
+    let query = format!("code=code-a&state={}&iss=https%3A%2F%2Fa.example", login.param("state"));
+    let mut exchange = world
+        .callback(REDIRECT_A, Callback::Query(&query), &login.binding, 20)
+        .expect("a callback");
+    let first = world.request(&mut exchange, 20);
+    assert_eq!(
+        exchange
+            .request(&world.rp, None, &world.custody, at(20), &mut world.random)
+            .err(),
+        Some(Error::Requested)
+    );
+    let refusal =
+        r#"{"error":"use_dpop_nonce","error_description":"Authorization server requires nonce in DPoP proof"}"#;
+    let refused = || Fetched {
+        status: 400,
+        body: refusal.as_bytes(),
+    };
+    assert_eq!(
+        exchange.finish(&world.rp, Ok(refused()), at(20)).err(),
+        Some(Error::DpopNonce)
+    );
+    let second = exchange
+        .request(
+            &world.rp,
+            Some("eyJ7S_zG.eyJH0-Z.HX4w-7v"),
+            &world.custody,
+            at(21),
+            &mut world.random,
+        )
+        .expect("one more request");
+    let proof = second.dpop().expect("a proof");
+    dpop_thumbprint(proof, 21);
+    let payload = proof.split('.').nth(1).expect("claims");
+    let mut claims = vec![0; Url.decoded_len(payload.as_bytes()).expect("base64url")];
+    Url.decode(payload.as_bytes(), &mut claims).expect("base64url");
+    let claims = String::from_utf8(claims).expect("JSON");
+    assert!(claims.contains(r#""nonce":"eyJ7S_zG.eyJH0-Z.HX4w-7v""#), "{claims}");
+    assert!(!first.dpop().expect("a proof").contains(payload));
+
+    assert_eq!(
+        exchange.finish(&world.rp, Ok(refused()), at(21)).err(),
+        Some(Error::DpopNonce)
+    );
+    assert_eq!(
+        exchange
+            .request(&world.rp, Some("another"), &world.custody, at(22), &mut world.random)
+            .err(),
+        Some(Error::Requested)
+    );
+}
+
+/// Contract: with JAR and JARM, the pushed request is the client ID and a request object of the client key, and the
+/// response is a JWT of the provider whose claims give the state and the code. A plain response refuses, and so does
+/// a response of another key. The evidence names each protection that ran.
+#[test]
+fn a_signed_request_and_a_signed_response_run_and_a_plain_response_refuses() {
+    let client = client_key(b"client-key-ed255", Algorithm::Ed25519);
+    let dpop = client_key(b"dpop-key-es256..", Algorithm::Es256);
+    let mut world = World::with(vec![fapi(Security {
+        jar: Jar::Signed,
+        jarm: Jarm::Signed,
+        ..Security::fapi2(&client, &dpop)
+    })]);
+    world
+        .discover_fapi(&fapi_discovery(&[]), 0)
+        .expect("the discovery document");
+    let (binding, pushed) = world.push(10);
+    let body = core::str::from_utf8(pushed.request().body()).expect("ASCII").to_owned();
+    assert_eq!(field(&body, "state"), None, "each parameter is in the request object");
+    let object = client_jwt(&client, &field(&body, "request").expect("a request object"), 10);
+    assert_eq!(object.jws().typ(), Some("oauth-authz-req+jwt"));
+    let payload = core::str::from_utf8(object.jws().payload()).expect("JSON").to_owned();
+    assert!(payload.contains(r#""response_mode":"query.jwt""#), "{payload}");
+    assert!(payload.contains(r#""code_challenge_method":"S256""#), "{payload}");
+    let quoted = |name: &str| {
+        let (_, rest) = payload.split_once(&format!(r#""{name}":""#)).expect("a claim");
+        rest.split('"').next().expect("a value").to_owned()
+    };
+    let (state, nonce) = (quoted("state"), quoted("nonce"));
+    let answer = r#"{"request_uri":"urn:ietf:params:oauth:request_uri:jar","expires_in":60}"#;
+    pushed
+        .finish(Ok(Fetched {
+            status: 201,
+            body: answer.as_bytes(),
+        }))
+        .expect("the address of the browser");
+
+    let plain = format!("code=code-a&state={state}&iss=https%3A%2F%2Fa.example");
+    assert_eq!(
+        world.callback(REDIRECT_A, Callback::Query(&plain), &binding, 20).err(),
+        Some(Error::Protection(Protection::Jarm))
+    );
+    let response = |signer: &Ed25519SecretKey, state: &str| {
+        let claims = format!(
+            r#"{{"iss":"{A}","aud":"client-a","exp":{},"state":"{state}","code":"code-a"}}"#,
+            START + 80
+        );
+        let input = format!("{}.{}", b64(br#"{"alg":"EdDSA","kid":"k1"}"#), b64(claims.as_bytes()));
+        format!(
+            "response={}",
+            jose::compact(&input, &signer.sign(input.as_bytes()).to_bytes())
+        )
+    };
+    assert_eq!(
+        world
+            .callback(REDIRECT_A, Callback::Query(&response(&key(9), &state)), &binding, 20)
+            .err(),
+        Some(Error::Response(jose::Error::Signature))
+    );
+    assert_eq!(
+        world
+            .callback(REDIRECT_A, Callback::Query(&response(&key(1), "another")), &binding, 20)
+            .err(),
+        Some(Error::State)
+    );
+    let mut exchange = world
+        .callback(REDIRECT_A, Callback::Query(&response(&key(1), &state)), &binding, 20)
+        .expect("a signed response");
+    world.request(&mut exchange, 20);
+    let body = typed_response(&id_token(&key(1), &claims_with(nonce, 19)), "DPoP");
+    let fetched = Fetched {
+        status: 200,
+        body: body.as_bytes(),
+    };
+    let sign_in = exchange.finish(&world.rp, Ok(fetched), at(20)).expect("a sign-in");
+    assert_eq!(
+        sign_in.evidence().protections,
+        [
+            Protection::Par,
+            Protection::PrivateKeyJwt,
+            Protection::Dpop,
+            Protection::Jar,
+            Protection::Jarm
+        ]
+    );
 }

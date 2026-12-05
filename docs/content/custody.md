@@ -27,7 +27,14 @@ A handle is not a permission. The authority of a key comes from the authority th
 A custody holds the composite keys, `MlDsa65Ed25519`, the default profile, and `MlDsa65EcdsaP256`, and the
 trust-root keys of `SlhDsaSha2_128s`. A root key signs issuer keys, and no credential or proof: as the issuer key of
 a local authority or the key of a CLI, it refuses with `credential::Error::Profile`. [Signature profiles](profiles.md)
-gives the profiles. Each random value comes from the seeded `rscrypto::ChaCha20Rng` of the
+gives the profiles.
+
+A custody also holds the keys of a client of another service, such as the client key and the DPoP key of an OpenID
+provider ([Choose the client protections](provider-sign-in.md#choose-the-client-protections)). Such a service verifies
+no composite, so these keys are `MlDsa65` ([RFC 9964](https://www.rfc-editor.org/info/rfc9964)), and the classical
+`Es256` and `Ed25519`. Use `MlDsa65` where the service takes it. The library never selects a classical key: only your
+call names its algorithm. A client key signs no credential of this library: as an issuer key, it refuses with
+`credential::Error::Profile`. Each random value comes from the seeded `rscrypto::ChaCha20Rng` of the
 caller: the key ID, each key, and the randomness of each signature. The signing is hedged: rscrypto takes fresh
 randomness from the generator for each signature.
 
@@ -96,7 +103,9 @@ custody.delete(id)?;
 std::fs::remove_dir(&dir)?;
 ```
 
-`Handle::public_key` gives the public key in the encoding of the LAMPS draft: the `pub` of a composite `COSE_Key`.
+`Handle::public_key` gives the public key in the encoding of the LAMPS draft for a composite key: the `pub` of a
+composite `COSE_Key`. It gives the encoding of FIPS 204 for an `MlDsa65` key, the 32 bytes of an `Ed25519` key, and the
+uncompressed SEC1 point of an `Es256` key. `jose::key_set(&[&handle])` gives the JWK set of a client key.
 
 ## Use the Keychain custody
 
@@ -146,7 +155,7 @@ custody.delete(id)?;
 | Class | Generic password |
 | Service | The service name that you give to `KeychainCustody::open` |
 | Account | The key ID as 32 lowercase hexadecimal digits |
-| Data | The PKCS #8 (version 1) DER encoding of the composite key, as rscrypto writes it |
+| Data | The PKCS #8 (version 1) DER encoding of the key, as rscrypto writes it |
 | Synchronization | None. The item does not synchronize through iCloud |
 | Access | The default access of macOS: the program that made the item reads it without a dialog |
 | Durability | macOS writes the item before enroll returns |
@@ -265,12 +274,12 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `KeychainCustody::open(service, required)` | `Parse` | The custody of the keychain items of `service`. It does no keychain work | `Isolation` |
 | `Custody::enroll(id, algorithm, random)` | `External` | The handle of a new key. The key is durable first | `Algorithm`, `Exists`, `Storage`, `Vault`, `Crypto` |
 | `Custody::rotate(from, id, random)` | `External` | The handle of the successor of `from` | The refusals of `sign` for `from`, then those of `enroll` |
-| `Custody::sign(handle, algorithm, message, random)` | `External` | The signature of `message`: a composite signature, or an SLH-DSA signature of 7,856 bytes for a root key | `Algorithm`, `Unknown`, `Mismatch`, `Permissions`, `Storage`, `Vault`, `Crypto` |
+| `Custody::sign(handle, algorithm, message, random)` | `External` | The signature of `message`: a composite signature, an SLH-DSA signature of 7,856 bytes for a root key, an ML-DSA-65 signature of 3,309 bytes, or the 64 bytes of an Ed25519 signature or of the `r \|\| s` of an ES256 signature, as JOSE needs | `Algorithm`, `Unknown`, `Mismatch`, `Permissions`, `Storage`, `Vault`, `Crypto` |
 | `Custody::delete(id)` | `External` | The key file or the keychain item is gone | `Unknown`, `Storage`, `Vault` |
 | `Custody::secret(id, random)` | `External` | The secret of 32 bytes of `id`, which the custody opens or makes. It is durable first | `Mismatch`, `Permissions`, `Storage`, `Vault` |
 | `Custody::key(id, algorithm, random)` | `External` | The handle of the key of `id`, which the custody opens or makes. It is durable first, so a repeat opens the same key | `Algorithm`, `Mismatch`, `Permissions`, `Storage`, `Vault` |
 | `Handle::new(id, algorithm, public)` | `Verify` | The handle of a stored key | `Algorithm`, `Mismatch` |
-| `Handle::verify(message, signature, budget)` | `Verify` | Whether the signature is valid | `Limit::SignatureChecks` if the budget has less than the checks of the key: two for a composite key, and one for a root key |
+| `Handle::verify(message, signature, budget)` | `Verify` | Whether the signature is valid | `Limit::SignatureChecks` if the budget has less than the checks of the key: two for a composite key, and one for each other key |
 
 [Admit rsauthnz work](admission.md) explains the cost classes. A root signature is about 2.5 million SHA-256
 compressions, because SLH-DSA signs with hashes only. A root signs rarely, so the cost is named and not optimized: a
@@ -283,7 +292,7 @@ debug build takes several seconds for one signature.
 | Error | Cause | Recovery |
 | --- | --- | --- |
 | `Isolation` | The custody cannot give the isolation that the caller requires | Use a custody whose report gives it |
-| `Algorithm` | The custody holds no keys of the algorithm, or the algorithm is not that of the handle | Sign with the algorithm of the handle. Enroll a composite key |
+| `Algorithm` | The custody holds no keys of the algorithm (ES384, RS256, or PS256), or the algorithm is not that of the handle | Sign with the algorithm of the handle. Enroll a key of an algorithm that the custody holds |
 | `Unknown` | No key has the ID: the key was deleted, or another custody holds it | Use the custody of the key. Enroll a new key |
 | `Exists` | A key with the ID exists | Delete the ID, or draw another ID |
 | `Mismatch` | The stored key does not match the handle: another public key, or a damaged key file or item | Delete the key, and enroll a new key |

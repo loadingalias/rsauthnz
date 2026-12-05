@@ -110,6 +110,15 @@ assert_eq!(profile.verify(&forged).err(), Some(Error::Algorithm));
    custody](custody.md)).
 4. Call `jose::compact(&input, &signature)` for the token.
 
+## Publish the key set of a client key
+
+A client of another service, such as an OpenID provider, registers the public keys of its client keys there.
+`jose::key_set(&[&key])` gives the JWK set of keys in custody of ML-DSA-65, ES256, or Ed25519. Each key has its
+required members, its JWK SHA-256 thumbprint ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638)) as its `kid`, and
+the `use` `sig`. It refuses with `Error::Algorithm` for a key of another algorithm, and with `Error::Limit` for more
+than `KEYS_MAX` (16) keys. The relying party of [Sign in with an identity provider](provider-sign-in.md) names the same
+`kid` in each JWT of the key.
+
 ## Errors
 
 Each `jose::Error` is a small `Copy` value with no part of the token. For each one, refuse the token.
@@ -131,7 +140,8 @@ Each `jose::Error` is a small `Copy` value with no part of the token. For each o
 | `Time` | The reading has no bound |
 
 The cost class of `verify` and `verify_jwt` is `Verify`: the header checks, then one signature check. The cost class
-of `with_key_set` is `Verify`, and of `signing_input` and `compact` is `Parse` ([Admit rsauthnz work](admission.md)).
+of `with_key_set` is `Verify`, and of `signing_input`, `compact`, and `key_set` is `Parse` ([Admit rsauthnz
+work](admission.md)).
 
 ## Support
 
