@@ -32,7 +32,7 @@ gives the explicit path, on the same mechanisms.
 - A key rotation of the agent keeps its grant: the grant names the agent identity, not its key. A credential of the
   old key refuses, so the agent presents a credential of its new key. A revocation of the grant, or of the agent,
   ends it.
-- The agent presents an **agent credential** at each request. It names the agent, its owner, the current revision,
+- The agent presents an **agent credential** when it authenticates. It names the agent, its owner, the current revision,
   and one audience of the grant, with the key of the agent as its proof key. It lives 15 minutes by default, and it
   never ends after the grant deadline, so a refresh never extends the grant.
 - The **last use** of a grant is the start of the window in which a host last recorded a use. A host records at most
@@ -121,9 +121,10 @@ key, add the previous key with `profile.with_previous(previous_key, until)`.
 
 ## Check each request
 
-Each request of the agent presents an agent credential that names its owner and the revision of its grant. The agent
-proves its key with a proof of possession ([Prove possession](credential-format.md#prove-possession)), or with an HTTP
-message signature of each request ([Sign the requests of an agent](http-signatures.md)). Both give the same evidence.
+An agent can prove its key once on a native TLS connection or sign each HTTP request.
+The native server keeps the evidence on the connection. [Authenticate an agent on a TLS connection](native-sessions.md).
+For HTTP, verify the signature of each request. [Sign the requests of an agent](http-signatures.md).
+The credential format also supports a verifier-issued challenge. [Prove possession](credential-format.md#prove-possession).
 `authz::check_agent` checks it against the store and the policy, and gives a `Granted` scope. The operation enforces
 the scope at each use, and an operation that commits takes its proposal from the scope. A revocation, a change, a key
 rotation, or a policy change stops the work at its next use and refuses a later commit.

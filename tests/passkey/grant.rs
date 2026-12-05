@@ -857,6 +857,23 @@ fn a_credential_ends_at_the_grant_deadline_and_a_refresh_past_it_refuses() {
         .expect("a credential");
     assert_eq!(end(&short), time(100));
 
+    // The connection keeps the evidence from time 41. The grant lives until 600, but the credential ends at 100.
+    let verified = profile.verify(short.as_bytes(), at(41), &mut budget()).unwrap();
+    let proof = prove(2, short.as_bytes(), &audience(API), &CHALLENGE, 41);
+    let evidence = verified.possession(&proof, &CHALLENGE, at(41), &mut budget()).unwrap();
+    for (seconds, expected) in [(98, None), (99, Some(Error::Expired))] {
+        let checked = ready(authz::check_agent(
+            &grantor.grants,
+            &mut grantor.world.site.node.memory,
+            &evidence,
+            &action("repo.read"),
+            &resource("repo-x"),
+            &grantor.policy,
+            at(seconds),
+        ));
+        assert_eq!(checked.map_err(refused).err(), expected);
+    }
+
     for lifetime in [LIFETIME_MAX + Duration::from_secs(1), Duration::from_millis(999)] {
         assert_eq!(grantor.issued(2, API, Some(lifetime), 41).err(), Some(Error::Lifetime));
     }

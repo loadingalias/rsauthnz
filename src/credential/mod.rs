@@ -999,9 +999,8 @@ impl<'a> Verified<'a, '_> {
         budget: &mut SignatureBudget,
     ) -> Result<(Evidence, Duration), Error> {
         let cose = &self.profile.cose;
-        let mut issued = Duration::ZERO;
-        let evidence = self.proved(now, |key| {
-            issued = check_proof(
+        self.proved(now, |key| {
+            check_proof(
                 key,
                 self.artifact,
                 &cose.audience,
@@ -1009,24 +1008,22 @@ impl<'a> Verified<'a, '_> {
                 challenge,
                 cose.limits,
                 budget,
-            )?;
-            Ok::<_, Error>(())
-        })?;
-        Ok((evidence, issued))
+            )
+        })
     }
 
     /// The evidence of a proof of possession of the `cnf` key at the physical time `now`, after `prove` checks the proof
     /// with that key: the checks and the evidence of [`Self::possession`], for a proof of another form, such as an HTTP
     /// message signature ([`crate::httpsig`]).
-    pub(crate) fn proved<E: From<Error>>(
+    pub(crate) fn proved<T, E: From<Error>>(
         &self,
         now: Reading,
-        prove: impl FnOnce(&TrustedKey) -> Result<(), E>,
-    ) -> Result<Evidence, E> {
+        prove: impl FnOnce(&TrustedKey) -> Result<T, E>,
+    ) -> Result<(Evidence, T), E> {
         let key = self.confirmation.as_ref().ok_or(Error::NoConfirmation)?;
         self.valid(now)?;
-        prove(key)?;
-        Ok(self.evidence(now, Some(key)))
+        let result = prove(key)?;
+        Ok((self.evidence(now, Some(key)), result))
     }
 
     /// The evidence of a bearer token at the physical time `now`: a credential with no `cnf` key, which its request

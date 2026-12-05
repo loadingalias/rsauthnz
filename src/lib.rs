@@ -36,6 +36,7 @@ pub mod random;
 pub mod recovery;
 pub mod retire;
 pub mod session;
+pub mod session_binding;
 pub mod store;
 pub mod text;
 pub mod transition;

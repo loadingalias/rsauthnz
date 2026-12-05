@@ -99,7 +99,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
 ]
 
 [[package]]
@@ -110,7 +110,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
 ]
 
 [[package]]
@@ -493,7 +493,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
  "tokio",
  "tower",
  "web",
@@ -533,7 +533,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
  "tokio",
  "tower",
 ]
@@ -624,7 +624,7 @@ name = "rsasync"
 version = "0.1.0-alpha.2"
 source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
 dependencies = [
- "rscrypto 0.13.0",
+ "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rstypes",
 ]
 
@@ -634,7 +634,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
  "rstypes",
 ]
 
@@ -643,7 +643,7 @@ name = "rsauthnz-conformance"
 version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
 ]
 
 [[package]]
@@ -654,7 +654,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
 ]
 
 [[package]]
@@ -664,7 +664,17 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+]
+
+[[package]]
+name = "rsauthnz-rsnetwork"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rsauthnz",
+ "rsauthnz-conformance",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rsnetwork",
 ]
 
 [[package]]
@@ -675,19 +685,74 @@ checksum = "e1e86428b080924f11b1d9176c02248ff4ef1aadbb2b1a002197b9d297371c95"
 
 [[package]]
 name = "rscrypto"
-version = "0.12.0"
-source = "git+https://github.com/loadingalias/rscrypto?branch=main#0154011b1eb89ef1688f720b21b77a9ceb6d3dbf"
-
-[[package]]
-name = "rscrypto"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
 
 [[package]]
+name = "rscrypto"
+version = "0.13.0"
+source = "git+https://github.com/loadingalias/rscrypto?branch=main#6cb8753082214841e1da576ede87828799b71590"
+
+[[package]]
+name = "rscrypto-rustls"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df3d7c21ef74255d0932a9dced053b1bf4c5fa53b2b8b3cfa9bcd405d34d1b13"
+dependencies = [
+ "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "zeroize",
+]
+
+[[package]]
+name = "rsnetwork"
+version = "0.1.0-alpha.1"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#c7a87e5ff4ba46d26a189a45d8593ee4f8589106"
+dependencies = [
+ "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto-rustls",
+ "rstypes",
+ "rustls",
+]
+
+[[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
 source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
+
+[[package]]
+name = "rustls"
+version = "0.24.0-dev.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7378b5d914866a2f4314e852d1d54293aea3f5781f1191841821c63f7ef6af7"
+dependencies = [
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.104.0-alpha.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4f05eb03bb89c8b88908947d1add6fbe564e58db7b686dbda59691aaec0e450"
+dependencies = [
+ "rustls-pki-types",
+ "untrusted",
+]
 
 [[package]]
 name = "same-file"
@@ -785,8 +850,14 @@ version = "0.0.0"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
 ]
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"
@@ -920,6 +991,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -947,7 +1024,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
  "tokio",
  "tower",
 ]
@@ -1002,7 +1079,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "rscrypto 0.12.0",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
 ]
 
 [[package]]
@@ -1024,6 +1101,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "zeroize"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
 
 [[package]]
 name = "zmij"

@@ -50,7 +50,7 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// [`Error::Issuer`] for a credential of another authority. [`Error::NotEnrolled`] if the store holds no identity of the agent, [`Error::Owner`] if the
 /// credential names another owner, and [`Error::Key`] if a rotation replaced the key. [`Error::NoGrant`] if the agent
 /// has no grant, and [`Error::Revision`] if the credential names another revision. [`Error::Expired`] at or after the
-/// deadline of the grant, [`Error::Audience`] and [`Error::Permission`] for an audience or a permission that the grant
+/// end of the credential, its issuer key, or the grant. [`Error::Audience`] and [`Error::Permission`] for an audience or a permission that the grant
 /// does not name, [`Error::Policy`] for a grant of another policy version, and [`Error::Authority`] if the owner does
 /// not hold the permission now. [`Error::Record`] for a record with no valid form, [`Error::Time`] for a reading with
 /// no bound, and [`Failure::Store`] if the read fails.

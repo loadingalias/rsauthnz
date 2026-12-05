@@ -371,7 +371,7 @@ impl Profile {
         let verified = self
             .credential
             .verify(&credential, now, &mut SignatureBudget::new(&limits))?;
-        let evidence = verified.proved(now, |key| {
+        let (evidence, ()) = verified.proved(now, |key| {
             check(key, &base, &signature, &mut SignatureBudget::new(&limits))
         })?;
         let insert = self.insert(&evidence, nonce, created, expires, now)?;

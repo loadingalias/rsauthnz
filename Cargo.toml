@@ -36,7 +36,7 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = [".", "rsauthnz-conformance", "rsauthnz-http", "xtask", "xtask/portable", "bench", "examples/storage-binding", "examples/native-cli", "examples/operation-approval", "examples/quickstart", "examples/web", "examples/backend"]
+members = [".", "rsauthnz-conformance", "rsauthnz-http", "rsauthnz-rsnetwork", "xtask", "xtask/portable", "bench", "examples/storage-binding", "examples/native-cli", "examples/operation-approval", "examples/quickstart", "examples/web", "examples/backend"]
 
 # `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
 # refuses an older toolchain with one message. A crate that turns on an unstable feature also needs

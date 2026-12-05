@@ -1,0 +1,20 @@
+[package]
+name = "rsauthnz-rsnetwork"
+version = "0.1.0-alpha.1"
+description = "Native agent session proofs over rsnetwork TLS connections."
+repository = "https://github.com/loadingalias/rsauthnz"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
+rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["mldsa65-ed25519", "hkdf", "sha2"] }
+
+[lints]
+workspace = true
