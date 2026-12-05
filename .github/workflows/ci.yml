@@ -121,3 +121,10 @@ jobs:
       - name: cargo xtask test on x86_64 musl
         shell: bash
         run: cargo xtask test --target x86_64-unknown-linux-musl
+
+      # xtask removes CARGO_INCREMENTAL, so each build writes incremental data, and
+      # no later run reads it. The post step of the cache compresses `target` with
+      # one gzip thread: with that data, the save passed timeout-minutes.
+      - name: Remove incremental data before the cache save
+        shell: bash
+        run: find target -type d -name incremental -prune -exec rm -rf {} +
