@@ -775,12 +775,13 @@ fn slots(cores: usize, available_kib: u64) -> usize {
         .map_or(cores, |by_memory| by_memory.min(cores))
         .max(1)
 }
-/// Poll every active result before starting another group. One clock covers all waves.
+/// Poll every active result before starting another group. One clock covers all waves:
+/// `elapsed` gives the time since the run started.
 fn schedule(
     checkers: &Checkers,
     jobs: &[(Profile, PathBuf)],
     slots: usize,
-    started: Instant,
+    elapsed: impl Fn() -> Duration,
     budget: Duration,
     record: &mut fs::File,
 ) -> (usize, Result<(), Failure>) {
@@ -789,7 +790,7 @@ fn schedule(
     let mut completed = 0_usize;
     let io_error = |error: std::io::Error| Failure::new(error.to_string());
     let within_budget = || {
-        if started.elapsed() >= budget {
+        if elapsed() >= budget {
             Err(Failure::new(format!(
                 "aggregate preservation exceeded {:.3} seconds",
                 budget.as_secs_f64()
@@ -813,7 +814,7 @@ fn schedule(
                         record,
                         "job-{}={name}\nstatus={status}\nelapsed-seconds={:.6}",
                         if result.is_ok() { "pass" } else { "fail" },
-                        started.elapsed().as_secs_f64()
+                        elapsed().as_secs_f64()
                     )
                     .map_err(io_error)?;
                     record.sync_all().map_err(io_error)?;
@@ -831,7 +832,7 @@ fn schedule(
                     record,
                     "job-start={}\nelapsed-seconds={:.6}",
                     profile.name,
-                    started.elapsed().as_secs_f64()
+                    elapsed().as_secs_f64()
                 )
                 .map_err(io_error)?;
                 record.sync_all().map_err(io_error)?;
@@ -936,7 +937,7 @@ pub(crate) fn run(checkers: &Checkers, profile: &Profile, out: &Path) -> Result<
             checkers,
             &jobs,
             slots,
-            started,
+            || started.elapsed(),
             Duration::from_secs(PROFILE_SECONDS),
             &mut record,
         ),
@@ -1278,15 +1279,18 @@ actions Proof GroupRestore ProofStepRestoreJobs
         }
 
         fn run(&self, slots: usize, budget: core::time::Duration) -> (usize, Result<(), crate::Failure>) {
+            let started = std::time::Instant::now();
+            self.run_on(slots, budget, || started.elapsed())
+        }
+
+        fn run_on(
+            &self,
+            slots: usize,
+            budget: core::time::Duration,
+            elapsed: impl Fn() -> core::time::Duration,
+        ) -> (usize, Result<(), crate::Failure>) {
             let mut record = std::fs::File::create(self.root.join("run.txt")).expect("aggregate record");
-            super::schedule(
-                &self.checkers,
-                &self.jobs,
-                slots,
-                std::time::Instant::now(),
-                budget,
-                &mut record,
-            )
+            super::schedule(&self.checkers, &self.jobs, slots, elapsed, budget, &mut record)
         }
 
         fn events(&self) -> String {
@@ -1403,15 +1407,23 @@ actions Proof GroupRestore ProofStepRestoreJobs
         fixture.assert_reaped();
     }
 
-    /// A later wave receives only the time left in the aggregate budget.
+    /// A later wave receives only the time left in the aggregate budget. The jobs set the clock, so the
+    /// result does not depend on the load of the host.
     #[cfg(unix)]
     #[test]
     fn preservation_scheduler_keeps_one_deadline_across_waves() {
         let mut fixture = CheckerFixture::new();
-        fixture.job("first", "time.sleep(1)", "NoError", 0);
-        fixture.job("second", "time.sleep(1.5)", "NoError", 0);
+        let clock = fixture.root.join("clock");
+        std::fs::write(&clock, "0").expect("controlled clock");
+        let set =
+            |seconds: &str| format!("c=root/'clock.next'; c.write_text('{seconds}'); os.replace(c, root/'clock')");
+        fixture.job("first", &set("1"), "NoError", 0);
+        fixture.job("second", &format!("{}; time.sleep(60)", set("2.5")), "NoError", 0);
         fixture.job("queued", "pass", "NoError", 0);
-        let (completed, result) = fixture.run(1, core::time::Duration::from_secs(2));
+        let (completed, result) = fixture.run_on(1, core::time::Duration::from_secs(2), || {
+            let seconds = std::fs::read_to_string(&clock).expect("controlled clock");
+            core::time::Duration::from_secs_f64(seconds.trim().parse().expect("clock seconds"))
+        });
         assert_eq!(completed, 1);
         assert!(matches!(result, Err(error) if error.message.contains("exceeded 2.000 seconds")));
         let events = fixture.events();
