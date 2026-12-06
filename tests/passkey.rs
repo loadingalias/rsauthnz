@@ -711,6 +711,17 @@ fn a_response_that_differs_from_the_ceremony_or_the_profile_refuses() {
     assert_eq!(check(&registration).err(), Some(Error::Algorithm));
 }
 
+/// The JSON text of a response has at most 64 KiB, so a hostile client cannot make the parser read more.
+#[test]
+fn a_response_over_64_kib_refuses() {
+    let passkey = Passkey::new(Algorithm::Es256, -7, 1);
+    let mut json = Registration::new(&passkey, RP_ID, ORIGIN, vec![7; 32]).json();
+    json.resize(64 * 1024, b' ');
+    Response::parse(&json).unwrap();
+    json.push(b' ');
+    assert_eq!(Response::parse(&json).err(), Some(Error::Malformed));
+}
+
 #[test]
 fn a_passkey_reports_its_backup_flags_and_no_binding() {
     let rp = rp();

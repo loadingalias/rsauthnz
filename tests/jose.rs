@@ -266,6 +266,21 @@ fn a_signing_input_gives_only_tokens_that_verify() {
     assert_eq!(token(Some(&"\"".repeat(513)), b"{}").err(), Some(Error::Limit));
 }
 
+/// The JSON text of a key set has at most 128 KiB, so a hostile key URL cannot make the reader read more.
+#[test]
+fn a_key_set_over_128_kib_refuses() {
+    let (_, jwk) = ed25519();
+    let mut text = set(&[&jwk]);
+    let padding = 128 * 1024 - text.len();
+    text.push_str(&" ".repeat(padding));
+    profile(Algorithm::Ed25519, Kind::Jwt, &text).unwrap();
+    text.push(' ');
+    assert_eq!(
+        profile(Algorithm::Ed25519, Kind::Jwt, &text).err(),
+        Some(Error::Malformed)
+    );
+}
+
 #[test]
 fn a_header_that_does_not_match_its_profile_refuses() {
     let rs256 = profile(Algorithm::Rs256, Kind::Jwt, &set(&[vectors::RS256_KEY])).expect("a profile");

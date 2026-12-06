@@ -50,6 +50,13 @@ The production limit checks read these values as they read the defaults. `rsauth
 reads them. Eight `0xff` bytes give the default limits, with 65,535 for `bytes`. The other targets use the default
 limits.
 
+The `passkey` and `jose` targets read JSON with fixed bounds: 64 KiB for a passkey response, 16 KiB
+(`jose::TOKEN_BYTES_MAX`) for a token, and 128 KiB for a key set. A drawn limit cannot change a fixed bound, so the
+tests of the crate check these bounds in each run. `a_response_over_64_kib_refuses` and
+`a_key_set_over_128_kib_refuses` read a text at the bound and one byte past it.
+`a_signing_input_gives_only_tokens_that_verify` and `a_header_that_does_not_match_its_profile_refuses` verify a token
+one byte under the bound and refuse one a byte over it.
+
 ## Before you start
 
 - The toolchain of `rust-toolchain.toml`, a nightly. cargo-fuzz needs one.
