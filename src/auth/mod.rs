@@ -63,6 +63,7 @@ mod approvals;
 mod cli;
 mod hosted;
 mod manage;
+mod moves;
 mod pool;
 
 use alloc::boxed::Box;
@@ -80,6 +81,7 @@ use rscrypto::{ChaCha20Rng, HkdfSha256};
 
 use hosted::{Fetched, Workloads};
 pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
+pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
 
@@ -712,7 +714,12 @@ fn nanos(time: Duration) -> u64 {
 async fn start<S: Store + Journal>(driven: &mut Driven<S>, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
     driven.driver.start(now);
     driven.driver.run(&mut driven.store).await.map_err(Error::Driver)?;
-    match driven.driver.status() {
+    serving(driven.driver.status())
+}
+
+/// Refuses a driver that does not serve after its start or activation.
+fn serving<E>(status: Status) -> Result<(), Error<E>> {
+    match status {
         Status::Serving => Ok(()),
         Status::Refused(error) => Err(Error::Driver(error)),
         Status::Down | Status::Starting => Err(Error::Driver(driver::Error::Down)),
@@ -1346,8 +1353,11 @@ pub enum Error<E> {
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.
     SignedOut,
-    /// The custody refused the site secret.
+    /// The custody refused an operation on the site secret or the issuer key, such as the seal of a key that cannot
+    /// leave it.
     Custody(custody::Error),
+    /// An export or an import of a move refused ([`crate::export`]).
+    Export(crate::export::Error),
     /// The store declares a binding that the core refuses.
     Profile(store::Error),
     /// The driver refused, or it does not serve.
@@ -1403,6 +1413,7 @@ impl<E> Recover for Error<E> {
             | Self::Credential(_)
             | Self::SignedOut
             | Self::Custody(_)
+            | Self::Export(_)
             | Self::Profile(_) => Recovery::Refuse,
             Self::Driver(error) => error.recovery(),
             Self::Passkey(error) => error.recovery(),
@@ -1438,7 +1449,8 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Workload => f.write_str("the auth trusts no platform or workload authority of the workload"),
             Self::Trust(error) => write!(f, "no fresh snapshot of the workload authority serves: {error}"),
             Self::SignedOut => f.write_str("the session serves no request"),
-            Self::Custody(error) => write!(f, "the custody refused the site secret: {error}"),
+            Self::Custody(error) => write!(f, "the custody refused an operation on a site key: {error}"),
+            Self::Export(error) => write!(f, "the move refused: {error}"),
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),
             Self::Driver(error) => error.fmt(f),
             Self::Passkey(error) => error.fmt(f),

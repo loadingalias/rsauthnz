@@ -216,11 +216,11 @@ const RP_ID: &str = "app.example";
 const KEY: u8 = 9;
 
 /// The relying party of `id`.
-fn rp(id: &str) -> RelyingParty {
+fn rp() -> RelyingParty {
     RelyingParty::new(
         authority(),
-        id,
-        &format!("https://{id}"),
+        RP_ID,
+        &format!("https://{RP_ID}"),
         "Acme",
         [3; 32],
         Limits::default(),
@@ -298,7 +298,7 @@ async fn exported<S: Subject>(binding: S) -> Result<Exported<S>, String> {
     let keys = Keys::new(KEY);
     let refused = |what: &'static str| move |error: Error| format!("{what} refused: {error}");
     let mut exporter =
-        Exporter::new(authority(), &rp(RP_ID), &keys.handle(), Limits::default()).map_err(refused("the export"))?;
+        Exporter::new(authority(), &rp(), &keys.handle(), Limits::default()).map_err(refused("the export"))?;
     let mut stream = Vec::new();
     for _ in 0..EFFECTS_MAX {
         let Some(effect) = exporter.effect() else {
@@ -336,7 +336,7 @@ async fn import<D: Import>(
     pin: [u8; 32],
     at: Reading,
 ) -> Result<Result<Checked, Error>, String> {
-    let mut importer = Importer::new(&rp(rp_id), pin, Limits::default());
+    let mut importer = Importer::new(rp_id, pin, Limits::default());
     for item in items {
         match importer.read(item) {
             Ok(Some(read)) if read == item.len() => {}

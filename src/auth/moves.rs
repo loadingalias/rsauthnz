@@ -1,0 +1,285 @@
+//! The move of the site of an [`Auth`] to another store and custody, with one call on each side ([`crate::export`]).
+
+use alloc::vec::Vec;
+use core::fmt;
+
+use super::{Auth, Builder, Error, ISSUER_KEY, Issuer, IssuerCustody, SITE_SECRET, Slot, serving, system};
+use crate::custody::{Custody, Item, KeyId, Recipient, Sealed};
+use crate::export::{self, Exporter, Importer, Report};
+use crate::store::driver::{self, Driver, Status};
+use crate::store::{Journal, Profile, Store};
+use crate::time::Reading;
+
+impl<S: Store + Journal + Clone> Auth<S> {
+    /// The export of the site to the recipient `to` of the destination custody ([`Custody::recipient`]), with the site
+    /// secret in `custody`: the cut-over, then the stream of the move from [`Export::next`]. The export seals the site
+    /// secret and the issuer key first, so a key that cannot leave its custody refuses before the cut-over. After the
+    /// cut-over, each commit of the site refuses ([`driver::Error::Closed`]).
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). Two seals of the custody, and the cut-over.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoIssuer`] with no issuer key, which signs the manifest. [`Error::Custody`] if a custody refuses a seal,
+    /// with [`custody::Error::Bound`](crate::custody::Error::Bound) for a key that cannot leave it. The errors of
+    /// [`Auth::slot`], and [`Error::Driver`] if the cut-over does not close the store.
+    ///
+    /// ```
+    /// use core::time::Duration;
+    ///
+    /// use rsauthnz::auth::Auth;
+    /// use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
+    /// use rsauthnz::time::{Reading, ReadingSource};
+    /// use rsauthnz_conformance::memory::{Memory, Schedule};
+    ///
+    /// # fn ready<T>(future: impl Future<Output = T>) -> T {
+    /// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
+    /// #     output
+    /// # }
+    /// # let dir = |name: &str| std::env::temp_dir().join(format!("rsauthnz-move-example-{}-{name}", std::process::id()));
+    /// # let (source_dir, destination_dir) = (dir("source"), dir("destination"));
+    /// # std::fs::create_dir(&source_dir)?;
+    /// # std::fs::create_dir(&destination_dir)?;
+    /// // A clock at `seconds`. A real host reads its system clock, which moves on during the move.
+    /// let at = |seconds| move || Reading::new(Duration::from_secs(seconds), Some(Duration::from_secs(1)), ReadingSource::Caller);
+    /// let custody = |dir| FileCustody::open(dir, Isolation::User);
+    /// let source = custody(&source_dir)?;
+    /// let builder = Auth::builder("https://app.example", "Example").issuer(custody(&source_dir)?);
+    /// let auth = ready(builder.build(Memory::new(Schedule::None), &source, at(1_800_000_000)))?;
+    ///
+    /// // 1. The destination gives the recipient of its custody. Carry its bytes to the source.
+    /// let destination = custody(&destination_dir)?;
+    /// let with = KeyId::from_bytes(*b"move recipient 1");
+    /// let recipient = destination.recipient(with, &mut rsauthnz::random::system())?;
+    ///
+    /// // 2. The source closes its store and gives the stream. Carry the stream and the fingerprint to the destination.
+    /// let mut export = ready(auth.export(&recipient, &source))?;
+    /// let mut stream = Vec::new();
+    /// while let Some(part) = ready(export.next())? {
+    ///     stream.extend(part);
+    /// }
+    /// let pin = export.fingerprint();
+    ///
+    /// // 3. The destination imports the stream, opens both keys, and builds. Its issuer keeps its key in the same custody.
+    /// let builder = Auth::builder("https://app.example", "Example").issuer(custody(&destination_dir)?);
+    /// let mut import = builder.import(Memory::new(Schedule::None), &destination, with, pin);
+    /// for part in stream.chunks(64 * 1024) {
+    ///     ready(import.read(part))?;
+    /// }
+    /// let moved = ready(import.finish(at(1_800_000_010)))?;
+    /// assert_eq!(moved.authority(), auth.authority());
+    /// # std::fs::remove_dir_all(&source_dir)?;
+    /// # std::fs::remove_dir_all(&destination_dir)?;
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub async fn export<'a>(
+        &'a self,
+        to: &Recipient,
+        custody: &dyn Custody,
+    ) -> Result<Export<'a, S>, Error<<S as Store>::Error>> {
+        let issuer = self.issuer()?;
+        let mut random = self.random()?;
+        let key = Item::Key(issuer.handle.algorithm());
+        let sealed = [
+            custody
+                .seal(SITE_SECRET, Item::Secret, to, &mut random)
+                .map_err(Error::Custody)?,
+            issuer
+                .custody
+                .seal(ISSUER_KEY, key, to, &mut random)
+                .map_err(Error::Custody)?,
+        ];
+        let exporter = Exporter::new(self.authority().clone(), &self.inner.rp, &issuer.handle, self.limits())
+            .map_err(Error::Export)?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, _) = slot.parts();
+        driver.cut_over(now);
+        driver.run(store).await.map_err(Error::Driver)?;
+        match driver.status() {
+            Status::Refused(driver::Error::Closed) => {}
+            Status::Refused(error) => return Err(Error::Driver(error)),
+            Status::Down | Status::Starting | Status::Serving => return Err(Error::Driver(driver::Error::Down)),
+        }
+        Ok(Export {
+            slot,
+            issuer,
+            exporter: Some(exporter),
+            sealed,
+            report: None,
+        })
+    }
+}
+
+/// The export of the site of an [`Auth`] ([`Auth::export`]): the stream of the move, in parts. It holds the driver of
+/// the cut-over until it drops.
+pub struct Export<'a, S: Store + Journal + Clone> {
+    slot: Slot<'a, S>,
+    issuer: &'a Issuer,
+    /// The export, until the last part.
+    exporter: Option<Exporter>,
+    sealed: [Sealed; 2],
+    report: Option<Report>,
+}
+
+impl<S: Store + Journal + Clone> fmt::Debug for Export<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Export")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: Store + Journal + Clone> Export<'_, S> {
+    /// The next part of the stream, which can be empty, or `None` after the last part. Write each part in order. A part
+    /// holds the records of at most one page of the store.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). One read of the store, or at the end one signature of
+    /// the issuer key.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Export`] if the export refuses, and [`Error::Custody`] if the custody of the issuer refuses the signature.
+    /// Then export again.
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error<<S as Store>::Error>> {
+        let Some(exporter) = self.exporter.as_mut() else {
+            return Ok(None);
+        };
+        let now = self.slot.auth.now();
+        let (store, _, random) = self.slot.parts();
+        if let Some(effect) = exporter.effect() {
+            let output = driver::execute(store, effect).await;
+            return exporter.give(output).map(Some).map_err(Error::Export);
+        }
+        let mut part = Vec::new();
+        for sealed in &self.sealed {
+            part.extend(exporter.sealed(sealed).map_err(Error::Export)?);
+        }
+        let unsigned = self
+            .exporter
+            .take()
+            .expect("the export has a part to give")
+            .finish(now)
+            .map_err(Error::Export)?;
+        let signature = self.issuer.sign(unsigned.message(), random)?;
+        let (last, report) = unsigned.sign(&signature).map_err(Error::Export)?;
+        part.extend(last);
+        self.report = Some(report);
+        Ok(Some(part))
+    }
+
+    /// The fingerprint of the issuer key, which signs the stream. Give it to the import of the destination
+    /// ([`Builder::import`]).
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 32] {
+        export::fingerprint(&self.issuer.handle)
+    }
+
+    /// The count of each case of the move, after the last part.
+    #[must_use]
+    pub const fn report(&self) -> Option<&Report> {
+        self.report.as_ref()
+    }
+}
+
+impl Builder {
+    /// The import of the stream of a move ([`Auth::export`]) into `store`, which no start opened, under the issuer key
+    /// with the fingerprint `pin` ([`Export::fingerprint`]). `custody` is the custody of the site secret. It and the
+    /// custody of the issuer ([`Builder::issuer`]) hold the secret `with` of the recipient of the export, so both keep
+    /// their key in one custody. Give the stream to [`Import::read`] in parts, then build with [`Import::finish`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn import<S>(self, store: S, custody: &dyn Custody, with: KeyId, pin: [u8; 32]) -> Import<'_, S>
+    where
+        S: Store + Journal + Clone + crate::store::Import,
+    {
+        let rp_id = self.rp_id.as_deref().or_else(|| super::host(&self.origin));
+        let importer = Importer::new(rp_id.unwrap_or_default(), pin, self.limits);
+        Import {
+            builder: self,
+            store,
+            custody,
+            with,
+            importer,
+            buffer: Vec::new(),
+        }
+    }
+}
+
+/// The import of the stream of a move ([`Builder::import`]). It holds at most one item of the stream and one part.
+pub struct Import<'a, S> {
+    builder: Builder,
+    store: S,
+    custody: &'a dyn Custody,
+    with: KeyId,
+    importer: Importer,
+    buffer: Vec<u8>,
+}
+
+impl<S> fmt::Debug for Import<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Import").finish_non_exhaustive()
+    }
+}
+
+impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
+    /// Takes the next part of the stream, and writes the records of each item that it completes into the store.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). The writes of the records of the part.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Export`] for a stream that the import refuses, and [`Error::Store`] for a write that fails. Then import
+    /// again into a new store.
+    pub async fn read(&mut self, part: &[u8]) -> Result<(), Error<<S as Store>::Error>> {
+        self.buffer.extend_from_slice(part);
+        loop {
+            while let Some(effect) = self.importer.effect() {
+                let installed = export::install(&mut self.store, effect).await.map_err(Error::Store)?;
+                self.importer.give(installed).map_err(Error::Export)?;
+            }
+            match self.importer.read(&self.buffer).map_err(Error::Export)? {
+                Some(read) => drop(self.buffer.drain(..read)),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// The `Auth` of the destination with the time of `clock`. The import checks the whole stream, opens the site secret
+    /// and the issuer key in their custody, and activates the store. Then it builds as [`Builder::build`] does.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two opens of the custody, the activation, and the build.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Export`] for a stream that is not whole, or a clock that is not after the export. [`Error::NoIssuer`]
+    /// for an issuer key with no custody of the issuer, and [`Error::Custody`] for an open that refuses.
+    /// [`Error::Profile`] and [`Error::Driver`] for an activation that refuses. Then the errors of [`Builder::build`].
+    pub async fn finish<C>(mut self, clock: C) -> Result<Auth<S>, Error<<S as Store>::Error>>
+    where
+        C: Fn() -> Reading + Send + Sync + 'static,
+    {
+        self.buffer.is_empty().ok_or(Error::Export(export::Error::Incomplete))?;
+        let now = clock();
+        let checked = self.importer.finish(now).map_err(Error::Export)?;
+        let mut random = match &self.builder.random {
+            Some(root) => root.child(b"import\0\0", 0),
+            None => system().ok_or(Error::Random)?,
+        };
+        for sealed in checked.sealed() {
+            let custody = match (sealed.id(), &self.builder.issuer) {
+                (ISSUER_KEY, Some(IssuerCustody(issuer))) => &**issuer,
+                (ISSUER_KEY, None) => return Err(Error::NoIssuer),
+                _ => self.custody,
+            };
+            custody.open(sealed, self.with, &mut random).map_err(Error::Custody)?;
+        }
+        let profile = Profile::new(self.store.declaration()).map_err(Error::Profile)?;
+        let mut driver = Driver::new(profile, self.builder.limits, &mut random).map_err(Error::Driver)?;
+        driver.import(&checked, now).map_err(Error::Driver)?;
+        driver.run(&mut self.store).await.map_err(Error::Driver)?;
+        serving(driver.status())?;
+        self.builder.build(self.store, self.custody, clock).await
+    }
+}

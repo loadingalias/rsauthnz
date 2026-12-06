@@ -4,8 +4,10 @@ An authority export moves the store of an authority to another deployment or sto
 managed service to your own hosts. After the move, each user signs in with the same passkeys. No revoked session or
 grant comes back, and no used one-use value works again.
 
-The module `rsauthnz::export` gives the export and the import. The commit driver gives the cut-over and the
-activation. The move is a [restore](restore.md) at the destination, so it adds a format, not a second recovery path.
+A site of `Auth` moves with one call on each side: `auth.export` at the source and the `import` of the builder at the
+destination ([Move an `Auth` site](#move-an-auth-site)). The explicit path is the module `rsauthnz::export`, with the
+cut-over and the activation of the commit driver ([Move a store](#move-a-store)). The move is a
+[restore](restore.md) at the destination, so it adds a format, not a second recovery path.
 
 ## Before you start
 
@@ -20,6 +22,62 @@ activation. The move is a [restore](restore.md) at the destination, so it adds a
 - The key of the source authority signs the manifest. It is an ML-DSA-65 + Ed25519 key in [custody](custody.md), such
   as `auth::ISSUER_KEY`.
 - The clock of the destination has a bound, and its reading at the import is after the reading of the export.
+
+## Move an `Auth` site
+
+The source `Auth` needs an issuer (`.issuer(custody)`): its key signs the manifest. Both keys of the site, the site
+secret and the issuer key, go to one recipient, so the destination keeps them in one custody: give its builder the
+same custody for the site and for the issuer. The example is also the example of `Auth::export`, and
+`cargo xtask test` runs it:
+
+```rust
+use core::time::Duration;
+
+use rsauthnz::auth::Auth;
+use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz_conformance::memory::{Memory, Schedule};
+
+// A clock at `seconds`. A real host reads its system clock, which moves on during the move.
+let at = |seconds| move || Reading::new(Duration::from_secs(seconds), Some(Duration::from_secs(1)), ReadingSource::Caller);
+let custody = |dir| FileCustody::open(dir, Isolation::User);
+let source = custody(&source_dir)?;
+let builder = Auth::builder("https://app.example", "Example").issuer(custody(&source_dir)?);
+let auth = ready(builder.build(Memory::new(Schedule::None), &source, at(1_800_000_000)))?;
+
+// 1. The destination gives the recipient of its custody. Carry its bytes to the source.
+let destination = custody(&destination_dir)?;
+let with = KeyId::from_bytes(*b"move recipient 1");
+let recipient = destination.recipient(with, &mut rsauthnz::random::system())?;
+
+// 2. The source closes its store and gives the stream. Carry the stream and the fingerprint to the destination.
+let mut export = ready(auth.export(&recipient, &source))?;
+let mut stream = Vec::new();
+while let Some(part) = ready(export.next())? {
+    stream.extend(part);
+}
+let pin = export.fingerprint();
+
+// 3. The destination imports the stream, opens both keys, and builds. Its issuer keeps its key in the same custody.
+let builder = Auth::builder("https://app.example", "Example").issuer(custody(&destination_dir)?);
+let mut import = builder.import(Memory::new(Schedule::None), &destination, with, pin);
+for part in stream.chunks(64 * 1024) {
+    ready(import.read(part))?;
+}
+let moved = ready(import.finish(at(1_800_000_010)))?;
+assert_eq!(moved.authority(), auth.authority());
+```
+
+1. `auth.export(&recipient, &custody)` seals the site secret of `custody` and the issuer key first. A key that cannot
+   leave its custody refuses with `Error::Custody(custody::Error::Bound)`, and the site keeps serving. Then the export
+   runs the cut-over: each commit of the site refuses from then on.
+2. `export.next()` gives the next part of the stream, or `None` after the last part. Write each part in order. A part
+   holds at most one page of records. `export.fingerprint()` gives the fingerprint of the issuer key, and
+   `export.report()` the count of each case after the last part.
+3. `builder.import(store, &custody, with, pin)` takes a store that no start opened. Give each part of the stream to
+   `import.read(part)`, then build with `import.finish(clock)`. The finish checks the whole stream, opens both keys in
+   the custody, activates the store, and builds as `build` does. A refusal of the move is `Error::Export(error)`, with
+   the `export::Error` of the [Errors](#errors) table.
 
 ## Move a store
 
@@ -90,7 +148,7 @@ let fingerprint = export::fingerprint(&key);
 
 // 3. The import writes the stream into a store that no start opened.
 let mut destination = Memory::new(Schedule::None);
-let mut importer = Importer::new(&rp, fingerprint, Limits::default());
+let mut importer = Importer::new(rp.id(), fingerprint, Limits::default());
 let mut rest = stream.as_slice();
 loop {
     while let Some(effect) = importer.effect() {
@@ -197,6 +255,10 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 
 | Operation | Use |
 | --- | --- |
+| `auth.export(&recipient, &custody)` | Seals the keys of an `Auth` site, runs the cut-over, and gives the `Export` |
+| `export.next()`, `export.fingerprint()`, `export.report()` | The next part of the stream, the fingerprint of the issuer key, and the report after the last part |
+| `builder.import(store, &custody, with, pin)` | The `Import` of a stream into a store that no start opened |
+| `import.read(part)`, `import.finish(clock)` | Takes a part of the stream, then checks it, opens the keys, activates the store, and gives the `Auth` |
 | `driver.cut_over(now)` | Closes the store for an export. A restore of the store keeps it closed |
 | `driver.reopen(now)` | Serves a closed store again, when a move stops before its activation |
 | `driver.import(&checked, now)` | Activates the destination with a restore. `Error::Unsupported` for a binding with no journal |
@@ -206,7 +268,7 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 | `exporter.finish(now)` | The manifest to sign (`Unsigned`). `Error::Time` for a reading with no bound |
 | `unsigned.message()`, `unsigned.sign(&signature)` | The bytes to sign, and the last item of the stream with the `Report` of the export |
 | `export::fingerprint(&key)` | The SHA-256 digest of the public key, which the import pins |
-| `Importer::new(&rp, fingerprint, limits)` | The import of a stream for the relying party of the destination |
+| `Importer::new(rp_id, fingerprint, limits)` | The import of a stream for the relying-party ID of the destination |
 | `importer.read(input)` | Reads one item. `None` when `input` is empty or ends in the item |
 | `importer.effect()`, `export::install(&mut binding, effect)`, `importer.give(installed)` | The next write into the destination, and its result |
 | `importer.finish(now)` | The `Checked` stream, after the manifest and the last write |
@@ -250,11 +312,9 @@ stream, and with `driver::Error::Journal` when the journal head is not the head 
 
 ## Limits
 
-- This release names each key that stays behind, but it does not yet recover the records under it. With a site secret
-  that stays behind, an `Auth` at the destination refuses to start (`auth::Error::Secret`). So move a site only from a
-  custody that can seal its site secret and its issuer key.
-- `Auth` has no method for the cut-over, the export, or the import. A host of `Auth` reaches the driver with
-  `auth.slot().await?.parts()`, the store with `auth.store()`, and the values of the header with `auth.authority()`
-  and `auth.relying_party()`. No test runs a move of an `Auth` site yet.
+- This release names each key that stays behind, but it does not yet recover the records under it. So `auth.export`
+  refuses a key that cannot leave its custody, and a move of the explicit path with a site secret that stays behind
+  gives a destination that refuses to start (`auth::Error::Secret`). Move a site only from a custody that can seal its
+  site secret and its issuer key.
 - The conformance suite runs the move between the memory binding and the file binding of `examples/storage-binding`,
   in each direction ([Move cases](conformance.md#move-cases)). Another binding needs its own run of the move cases.

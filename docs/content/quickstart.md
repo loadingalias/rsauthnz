@@ -274,7 +274,7 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | --- | --- | --- |
 | `Error::Clock` | The clock gives no uncertainty bound | Give a bound, or synchronize the clock on Linux |
 | `Error::Secret` | The store holds the check value of another site secret | Use the custody of the site. A new secret ends each open challenge and recovery code |
-| `Error::Custody` | The custody refused the secret, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
+| `Error::Custody` | The custody refused the secret or the issuer key, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
 | `Error::Passkey` | The origin is not `https://` and a domain name, or `http://localhost` | Correct the origin |
 | `Error::Fork` | The process is a copy that a fork made | Build the `Auth` in the child |
 | `Error::NoIssuer` | A bearer bridge with no issuer | Give the custody of the issuer: `.issuer(custody)` |
@@ -286,3 +286,4 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 - [Register and sign in with passkeys](passkeys.md): the explicit path of each ceremony, on the same mechanisms.
 - [Run the web example](web-example.md): the full account journey on `Auth`, with invitations, recovery, and the CLI.
 - [Run several servers on one store](servers.md).
+- [Move a site to another store](export.md#move-an-auth-site), with its passkeys, sessions, and recovery codes.

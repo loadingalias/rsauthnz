@@ -88,7 +88,7 @@ pub(super) fn import(
     key: &Handle,
     at: Reading,
 ) -> Result<Checked, export::Error> {
-    let mut importer = Importer::new(rp, export::fingerprint(key), Limits::default());
+    let mut importer = Importer::new(rp.id(), export::fingerprint(key), Limits::default());
     let mut buffer = Vec::new();
     let mut chunks = stream.chunks(CHUNK);
     loop {

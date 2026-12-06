@@ -93,7 +93,7 @@
 //!
 //! // 3. The import writes the stream into a store that no start opened.
 //! let mut destination = Memory::new(Schedule::None);
-//! let mut importer = Importer::new(&rp, fingerprint, Limits::default());
+//! let mut importer = Importer::new(rp.id(), fingerprint, Limits::default());
 //! let mut rest = stream.as_slice();
 //! loop {
 //!     while let Some(effect) = importer.effect() {
@@ -943,15 +943,15 @@ pub struct Importer {
 }
 
 impl Importer {
-    /// The import of a stream for the relying party `rp`, under the key with the fingerprint `pin` ([`fingerprint`]),
-    /// which the operator takes from the export. Each record and entry stays within `limits`, and each item of the
-    /// stream within these limits and 16 KiB more.
+    /// The import of a stream for the relying-party ID `rp_id` of the destination ([`RelyingParty::id`]), under the key
+    /// with the fingerprint `pin` ([`fingerprint`]), which the operator takes from the export. Each record and entry
+    /// stays within `limits`, and each item of the stream within these limits and 16 KiB more.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn new(rp: &RelyingParty, pin: [u8; 32], limits: Limits) -> Self {
+    pub fn new(rp_id: &str, pin: [u8; 32], limits: Limits) -> Self {
         Self {
-            rp_id: String::from(rp.id()),
+            rp_id: String::from(rp_id),
             pin,
             limits,
             step: Step::Header,
