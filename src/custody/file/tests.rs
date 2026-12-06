@@ -14,7 +14,7 @@ use rscrypto::auth::MlDsa65Ed25519SecretKey;
 
 use super::FileCustody;
 use crate::crypto::Algorithm;
-use crate::custody::{Custody, Error, Handle, Isolation, KeyId};
+use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId};
 use crate::limits::{Limits, SignatureBudget};
 
 /// A new directory for the test `name`. The guard removes it.
@@ -389,4 +389,81 @@ fn a_key_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
     assert_eq!(names, [format!("{id}.key")]);
     let other = custody.key(id, Algorithm::MlDsa65EcdsaP256, &mut ChaCha20Rng::from_seed([5; 32]));
     assert_eq!(other.err(), Some(Error::Mismatch));
+}
+
+#[test]
+fn a_sealed_key_and_secret_open_only_in_the_custody_of_their_recipient() {
+    let (source_dir, destination_dir, other_dir) = (
+        scratch("seal-source"),
+        scratch("seal-destination"),
+        scratch("seal-other"),
+    );
+    let source = FileCustody::open(&*source_dir, Isolation::User).unwrap();
+    let destination = FileCustody::open(&*destination_dir, Isolation::User).unwrap();
+    let other = FileCustody::open(&*other_dir, Isolation::User).unwrap();
+    let mut random = ChaCha20Rng::from_seed([9; 32]);
+    let (key, secret, with) = (
+        KeyId::random(&mut random),
+        KeyId::random(&mut random),
+        KeyId::random(&mut random),
+    );
+    let handle = source.enroll(key, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+    let kept = source.secret(secret, &mut random).unwrap();
+    let recipient = destination.recipient(with, &mut random).unwrap();
+    let sealed = [
+        source
+            .seal(key, Item::Key(Algorithm::MlDsa65Ed25519), &recipient, &mut random)
+            .unwrap(),
+        source.seal(secret, Item::Secret, &recipient, &mut random).unwrap(),
+    ];
+    // Another custody has its own secret under the recipient ID, so it opens neither.
+    other.recipient(with, &mut random).unwrap();
+    for sealed in &sealed {
+        assert_eq!(other.open(sealed, with, &mut random), Err(Error::Recipient));
+        destination.open(sealed, with, &mut random).unwrap();
+        // A repeat after a lost response opens it again with no change.
+        destination.open(sealed, with, &mut random).unwrap();
+    }
+    let signature = destination
+        .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
+        .unwrap();
+    assert!(verifies(&handle, b"message", &signature));
+    assert_eq!(
+        destination.secret(secret, &mut random).unwrap().as_bytes(),
+        kept.as_bytes()
+    );
+}
+
+#[test]
+fn an_open_keeps_no_key_under_an_id_that_holds_another_one() {
+    let (source_dir, destination_dir) = (scratch("open-source"), scratch("open-destination"));
+    let source = FileCustody::open(&*source_dir, Isolation::User).unwrap();
+    let destination = FileCustody::open(&*destination_dir, Isolation::User).unwrap();
+    let mut random = ChaCha20Rng::from_seed([10; 32]);
+    let (key, secret, with) = (
+        KeyId::random(&mut random),
+        KeyId::random(&mut random),
+        KeyId::random(&mut random),
+    );
+    source.enroll(key, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
+    source.secret(secret, &mut random).unwrap();
+    // The destination made its own key and secret under the same IDs, such as a start before the import.
+    let own = destination
+        .enroll(key, Algorithm::MlDsa65EcdsaP256, &mut random)
+        .unwrap();
+    let own_secret = destination.secret(secret, &mut random).unwrap();
+    let recipient = destination.recipient(with, &mut random).unwrap();
+    let item = Item::Key(Algorithm::MlDsa65EcdsaP256);
+    let sealed = source.seal(key, item, &recipient, &mut random).unwrap();
+    assert_eq!(destination.open(&sealed, with, &mut random), Err(Error::Exists));
+    let sealed = source.seal(secret, Item::Secret, &recipient, &mut random).unwrap();
+    assert_eq!(destination.open(&sealed, with, &mut random), Err(Error::Exists));
+    let signature = destination
+        .sign(&own, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)
+        .unwrap();
+    assert!(verifies(&own, b"message", &signature));
+    assert_eq!(
+        destination.secret(secret, &mut random).unwrap().as_bytes(),
+        own_secret.as_bytes()
+    );
 }

@@ -114,7 +114,7 @@ approval of the owner.
 | `recovery` | One recovery code in its text form |
 | `agent` | One enrollment body with a loopback address, and one finish body with a redirect code |
 | `text` | Text in NFC of several scripts, and "ᾂ" with 27 combining acute accents: a run of 30 non-starters in the NFKD form, which fills the fixed buffer |
-| `export` | One export stream of a site with one passkey and one session, and the default drawn limits. `rsauthnz_fuzz::EXPORT` is the fingerprint of the key that signed its manifest |
+| `export` | One export stream of a site with one passkey and one session, two sealed custody keys, and a key that stays behind, and the default drawn limits. `rsauthnz_fuzz::EXPORT` is the fingerprint of the key that signed its manifest |
 | `httpsig` | One signed request of the profile with the credential of `credential` and the body `{}`, and the default drawn limits. Its signature is 64 zero bytes, so it does not verify |
 
 ## Campaign record

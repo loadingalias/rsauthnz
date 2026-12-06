@@ -111,28 +111,14 @@ impl SecretKey {
         (Self::Es256(pair), public)
     }
 
-    /// The length of the PKCS #8 encoding of a key of `algorithm`, or `None` if custody holds no key of `algorithm`.
-    /// An SLH-DSA key has the form of RFC 9909: 84 bytes.
-    pub(crate) const fn pkcs8_len(algorithm: Algorithm) -> Option<usize> {
-        match algorithm {
-            Algorithm::MlDsa65Ed25519 => Some(MlDsa65Ed25519SecretKey::PKCS8_DER_LENGTH),
-            Algorithm::MlDsa65EcdsaP256 => Some(MlDsa65EcdsaP256SecretKey::PKCS8_DER_LENGTH),
-            Algorithm::SlhDsaSha2_128s => Some(SlhDsaSha2_128sSecretKey::PKCS8_DER_LENGTH),
-            Algorithm::MlDsa65 => Some(MlDsa65SecretKey::PKCS8_DER_LENGTH),
-            Algorithm::Ed25519 => Some(Ed25519SecretKey::PKCS8_DER_LENGTH),
-            Algorithm::Es256 => Some(EcdsaP256SecretKey::PKCS8_DER_LENGTH),
-            Algorithm::Es384 | Algorithm::Rs256 | Algorithm::Ps256 => None,
-        }
-    }
-
-    /// The key of `algorithm` whose PKCS #8 encoding `read` writes into a buffer of [`Self::pkcs8_len`] bytes. The
+    /// The key of `algorithm` whose PKCS #8 encoding `read` writes into a buffer of [`Algorithm::pkcs8_len`] bytes. The
     /// buffer is memory that rscrypto clears when it drops.
     ///
     /// # Errors
     ///
     /// [`Error::Storage`] if the allocator or `read` refuses, and the errors of [`Self::from_pkcs8`].
     pub(crate) fn read(algorithm: Algorithm, read: impl FnOnce(&mut [u8]) -> io::Result<()>) -> Result<Self, Error> {
-        let len = Self::pkcs8_len(algorithm).ok_or(Error::Algorithm)?;
+        let len = algorithm.pkcs8_len().ok_or(Error::Algorithm)?;
         let der = SecretVec::try_fill_with(len, read).map_err(|error| match error {
             SecretVecConstructionError::Allocation(_) => Error::Storage(ErrorKind::OutOfMemory),
             SecretVecConstructionError::Fill(error) => error.into(),
@@ -176,7 +162,7 @@ impl SecretKey {
         key.ok_or(Error::Mismatch)
     }
 
-    /// Writes the PKCS #8 encoding of the key into `out`, which has the [`Self::pkcs8_len`] of its algorithm.
+    /// Writes the PKCS #8 encoding of the key into `out`, which has the [`Algorithm::pkcs8_len`] of its algorithm.
     ///
     /// # Errors
     ///

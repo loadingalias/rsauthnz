@@ -278,6 +278,9 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `Custody::delete(id)` | `External` | The key file or the keychain item is gone | `Unknown`, `Storage`, `Vault` |
 | `Custody::secret(id, random)` | `External` | The secret of 32 bytes of `id`, which the custody opens or makes. It is durable first | `Mismatch`, `Permissions`, `Storage`, `Vault` |
 | `Custody::key(id, algorithm, random)` | `External` | The handle of the key of `id`, which the custody opens or makes. It is durable first, so a repeat opens the same key | `Algorithm`, `Mismatch`, `Permissions`, `Storage`, `Vault` |
+| `Custody::recipient(id, random)` | `External` | The recipient of a move into the custody: the X-Wing public key of the secret `id` | The refusals of `secret` |
+| `Custody::seal(id, item, to, random)` | `External` | The key or the secret `id`, sealed to the recipient `to` | `Bound`, then the refusals of `sign` or `secret` |
+| `Custody::open(sealed, with, random)` | `External` | The sealed key, kept under its ID. A repeat gives `Ok` | `Bound`, `Recipient`, `Exists`, `Unknown`, `Storage`, `Vault` |
 | `Handle::new(id, algorithm, public)` | `Verify` | The handle of a stored key | `Algorithm`, `Mismatch` |
 | `Handle::verify(message, signature, budget)` | `Verify` | Whether the signature is valid | `Limit::SignatureChecks` if the budget has less than the checks of the key: two for a composite key, and one for each other key |
 
@@ -294,12 +297,14 @@ debug build takes several seconds for one signature.
 | `Isolation` | The custody cannot give the isolation that the caller requires | Use a custody whose report gives it |
 | `Algorithm` | The custody holds no keys of the algorithm (ES384, RS256, or PS256), or the algorithm is not that of the handle | Sign with the algorithm of the handle. Enroll a key of an algorithm that the custody holds |
 | `Unknown` | No key has the ID: the key was deleted, or another custody holds it | Use the custody of the key. Enroll a new key |
-| `Exists` | A key with the ID exists | Delete the ID, or draw another ID |
+| `Exists` | A key with the ID exists, or an open finds another key or secret under the ID | Delete the ID, or draw another ID |
 | `Mismatch` | The stored key does not match the handle: another public key, or a damaged key file or item | Delete the key, and enroll a new key |
 | `Permissions` | Another account can read or change the key file, or the custody cannot read its permissions | Delete the key, and enroll a new key |
 | `Storage(kind)` | The storage refused the operation. `kind` is the kind of the OS error | Correct the cause, such as the directory or the free space |
 | `Vault(code)` | The keychain refused the operation. `code` is the `OSStatus` of macOS | See the codes in the next table |
 | `Crypto` | rscrypto refused to make the key or the signature | Enroll a new key |
+| `Bound` | The key cannot leave or enter the custody, such as a key of a Secure Enclave | The key stays behind in a move. Its records follow their recovery |
+| `Recipient` | The sealed key was sealed to another recipient, or it changed | Seal it again to the recipient of this custody |
 
 These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` header.
 
@@ -310,11 +315,34 @@ These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` h
 | `-25293` | `errSecAuthFailed` | The authorization or the authentication failed, for example with a wrong keychain password | Do the operation again with the keychain password |
 | `-25291` | `errSecNotAvailable` | No keychain is available | Restore or make the login keychain of the user |
 
+## Move keys to another custody
+
+A [move of an authority](export.md#move-the-custody-keys) carries each key and secret that can leave its custody:
+
+1. The destination custody gives its recipient: `custody.recipient(id, random)`, the X-Wing public key of its secret
+   `id`, which it opens or makes as `secret` does. Carry `recipient.as_bytes()` (1,216 bytes) to the source over a
+   channel that an attacker cannot change, and read it there with `Recipient::from_bytes`.
+2. The source custody seals each key: `custody.seal(id, item, &recipient, random)`, with `Item::Key(algorithm)` for a
+   key and `Item::Secret` for a secret. The key also stays in the source custody.
+3. The destination custody opens each sealed key, and keeps it under its own ID: `custody.open(&sealed, id, random)`,
+   with the ID of the recipient. A repeat after a lost response opens it again with no change.
+
+The seal is HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) in Base mode with the X-Wing KEM (ML-KEM-768 +
+X25519), HKDF-SHA256, and ChaCha20-Poly1305. Its associated data names the ID and the item of the key, so a sealed key
+opens only as that key. A sealed key holds no plaintext, and its `Debug` shows only its ID and its item.
+
+`FileCustody` and `KeychainCustody` seal and open each key and secret, in cleared frames. An open never replaces an
+item: when the destination holds another key or secret under the ID, it refuses with `Error::Exists`. A test of the
+library reads each heap block that a seal and an open free, through the OS, and it finds no key bytes. That test passes
+on macOS 27.2.1 on aarch64. A custody that keeps the default `seal` and `open`, such as a custody of a Secure Enclave,
+refuses with `Error::Bound`, and its keys stay behind.
+
 ## Supply a custody
 
 A host, such as a browser application, can supply its own custody. Implement the `Custody` trait, and give a
 `Report` that states your own guarantees. Its `secret` must make one secret for each ID, also for two callers at one
-time, and keep it durable before it returns. Make each handle with `Handle::new`. The trait is object safe, so a
+time, and keep it durable before it returns. Make each handle with `Handle::new`. For keys that can move, implement
+`seal` with `Sealed::seal` and `open` with `Sealed::open`. Their defaults refuse with `Error::Bound`. The trait is object safe, so a
 consumer takes `&dyn Custody`. `HostCustody` in `xtask/portable/src/lib.rs` is a custody for a browser Worker, and
 [A custody of the host](portable-core.md#a-custody-of-the-host) gives its limits.
 

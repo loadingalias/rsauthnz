@@ -12,7 +12,7 @@ use rscrypto::ChaCha20Rng;
 
 use super::{KeychainCustody, sys};
 use crate::crypto::Algorithm;
-use crate::custody::{Custody, Error, Handle, Isolation, KeyId};
+use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId};
 use crate::limits::{Limits, SignatureBudget};
 
 /// A custody with the service of one test, and the IDs of its keys. It deletes each key that remains when it drops.
@@ -157,4 +157,43 @@ fn a_secret_is_made_once_and_a_repeat_opens_it() {
     assert_eq!(again.expose(), made);
     // The item of the secret has its own account, so the drop of the scratch deletes it with this call.
     sys::delete(&scratch.custody.service, &format!("{id}.secret")).unwrap();
+}
+
+#[test]
+fn a_sealed_key_and_secret_open_in_the_keychain_of_their_recipient() {
+    let mut random = ChaCha20Rng::from_seed([12; 32]);
+    let source = Scratch::<3>::new("seal-source", &mut random);
+    let service = format!("rsauthnz-test-{}-seal-destination", std::process::id());
+    let destination = Scratch {
+        custody: KeychainCustody::open(service, Isolation::User).unwrap(),
+        ids: source.ids,
+    };
+    let [key, secret, with] = source.ids;
+    let handle = source
+        .custody
+        .enroll(key, Algorithm::MlDsa65Ed25519, &mut random)
+        .unwrap();
+    let kept = source.custody.secret(secret, &mut random).unwrap();
+    let recipient = destination.custody.recipient(with, &mut random).unwrap();
+    for (id, item) in [(key, Item::Key(Algorithm::MlDsa65Ed25519)), (secret, Item::Secret)] {
+        let sealed = source.custody.seal(id, item, &recipient, &mut random).unwrap();
+        destination.custody.open(&sealed, with, &mut random).unwrap();
+        // A repeat after a lost response opens it again with no change.
+        destination.custody.open(&sealed, with, &mut random).unwrap();
+    }
+    let signature = destination
+        .custody
+        .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
+        .unwrap();
+    assert!(verifies(&handle, b"message", &signature));
+    let moved = destination.custody.secret(secret, &mut random).unwrap();
+    assert_eq!(moved.as_bytes(), kept.as_bytes());
+    // The items of the secrets have their own accounts, so the drop of the scratches deletes them with these calls.
+    for (custody, id) in [
+        (&source.custody, secret),
+        (&destination.custody, secret),
+        (&destination.custody, with),
+    ] {
+        sys::delete(&custody.service, &format!("{id}.secret")).unwrap();
+    }
 }

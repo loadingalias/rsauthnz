@@ -14,8 +14,9 @@ activation. The move is a [restore](restore.md) at the destination, so it adds a
   [memory binding](memory-binding.md) and the file binding of `examples/storage-binding` implement it.
 - The destination uses the same relying-party ID as the source. A passkey works only at its relying-party ID, so an
   import into another one refuses.
-- The destination servers use the same custody as the source: the same site secret and the same issuer keys. This
-  release moves no key. Keep each custody key where both deployments can open it.
+- Each custody key and secret of the source moves sealed to the custody of the destination
+  ([Move the custody keys](#move-the-custody-keys)). The source custody must be able to seal them: `FileCustody` and
+  `KeychainCustody` can.
 - The key of the source authority signs the manifest. It is an ML-DSA-65 + Ed25519 key in [custody](custody.md), such
   as `auth::ISSUER_KEY`.
 - The clock of the destination has a bound, and its reading at the import is after the reading of the export.
@@ -137,6 +138,26 @@ The steps of a move in production:
 A buffer of the stream holds at most one item and one chunk. An item holds at most `Limits::bytes` of record or entry
 data, and 16 KiB more.
 
+## Move the custody keys
+
+The store holds no secret, so the keys of the site move apart from the records, in the same stream. An `Auth` keeps
+its site secret at `auth::SITE_SECRET` (`Item::Secret`) in its custody, and its issuer key at `auth::ISSUER_KEY`
+(`Item::Key(Algorithm::MlDsa65Ed25519)`) in the custody of its issuer.
+
+1. Before the export, the operator of the destination calls `custody.recipient(id, random)` on the destination custody,
+   with an ID that no key of the move has. Carry `recipient.as_bytes()` (1,216 bytes) to the source over a channel that
+   an attacker cannot change, as you carry the fingerprint the other way. Read it with `Recipient::from_bytes`.
+2. After the last `exporter.give`, seal each key: `custody.seal(id, item, &recipient, random)`, and write the bytes of
+   `exporter.sealed(&sealed)` to the stream. When the custody refuses with `custody::Error::Bound`, the key cannot leave
+   its custody: write the bytes of `exporter.stays(id, item)`. Then run `exporter.finish`.
+3. After `importer.finish`, and before the activation, open each key of `checked.sealed()` in the destination custody:
+   `custody.open(&sealed, id, random)`, with the ID of the recipient. A repeat after a lost response opens it again with
+   no change. The secret of the recipient can stay: it opens only keys that the destination custody holds.
+
+`checked.report().sealed` names each key that the stream carries, and `checked.report().stayed` each key that stays
+behind. The manifest holds the count and the digest of the key items, so the import refuses a changed, added, or
+removed key with `Error::Keys`. [Move keys to another custody](custody.md#move-keys-to-another-custody) gives the seal.
+
 ## What the destination holds
 
 The export holds each record of each kind of `export::Form::Record`, with its key, version, end, and form, and the
@@ -152,8 +173,8 @@ of the source.
 | A signed request or DPoP proof from before the export | It refuses: the replay floor of the activation is after the export |
 
 A lookup of an operation that committed at the source finds its outcome record at the destination. The store holds
-only digests and public keys, so the stream holds no secret, and `Debug` of each value of the move shows no record
-data.
+only digests and public keys, and a custody key is only in the stream sealed to the recipient. So the stream holds no
+plaintext secret, and `Debug` of each value of the move shows no record data and no key.
 
 ## The stream
 
@@ -161,15 +182,16 @@ The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742
 
 | Item | Form |
 | --- | --- |
-| Header | `["rsauthnz.export.1", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
+| Header | `["rsauthnz.export.2", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
 | Record | `["record", key, version, end, data]`, with the end `[seconds, nanoseconds]` or null. The closed mark record comes first, then each record in key order |
 | Entry | `["entry", sequence, data]`: each journal entry after the low-water mark, in the order of the sequences |
+| Key | `["key", id, item, [encapsulation, ciphertext]]`: a custody key sealed to the recipient, or null in place of the array for a key that stays behind. `item` is 0 for a secret, else the number of the algorithm: 1 Ed25519, 2 ES256, 6 ML-DSA-65, 7 ML-DSA-65 + Ed25519, 8 ML-DSA-65 + P-256, 9 SLH-DSA-SHA2-128s |
 | Last | `["signed", manifest, signature]` |
 
-The manifest is `["rsauthnz.export.manifest.1", authority, rp_id, [origin, …], generation, [sequence, link], head,
-time, [[kind, count, digest], …], [count, digest]]`. It names the values of the header again, the journal head, the
-latest time of the reading of the export, and the count and the SHA-256 digest of the items of each kind and of the
-journal entries. The key of the header signs it.
+The manifest is `["rsauthnz.export.manifest.2", authority, rp_id, [origin, …], generation, [sequence, link], head,
+time, [[kind, count, digest], …], [count, digest], [count, digest]]`. It names the values of the header again, the
+journal head, the latest time of the reading of the export, and the count and the SHA-256 digest of the items of each
+kind, of the journal entries, and of the keys. The key of the header signs it.
 
 ## Operations
 
@@ -180,6 +202,7 @@ journal entries. The key of the header signs it.
 | `driver.import(&checked, now)` | Activates the destination with a restore. `Error::Unsupported` for a binding with no journal |
 | `Exporter::new(authority, &rp, &key, limits)` | The export of a closed store. `Error::Key` for a key that is not ML-DSA-65 + Ed25519 |
 | `exporter.effect()`, `exporter.give(output)` | The next read of the store (`driver::Effect`), and the bytes of the stream that its output makes |
+| `exporter.sealed(&sealed)`, `exporter.stays(id, item)` | The item of a sealed key, or of a key that stays behind, after the last read. `Error::Keys` for a repeated ID or more than `Limits::keys` keys |
 | `exporter.finish(now)` | The manifest to sign (`Unsigned`). `Error::Time` for a reading with no bound |
 | `unsigned.message()`, `unsigned.sign(&signature)` | The bytes to sign, and the last item of the stream with the `Report` of the export |
 | `export::fingerprint(&key)` | The SHA-256 digest of the public key, which the import pins |
@@ -187,7 +210,8 @@ journal entries. The key of the header signs it.
 | `importer.read(input)` | Reads one item. `None` when `input` is empty or ends in the item |
 | `importer.effect()`, `export::install(&mut binding, effect)`, `importer.give(installed)` | The next write into the destination, and its result |
 | `importer.finish(now)` | The `Checked` stream, after the manifest and the last write |
-| `checked.report()` | The count of the records of each kind and of the journal entries |
+| `checked.report()` | The count of the records of each kind and of the journal entries, and each key that moved or stayed behind |
+| `checked.sealed()` | The sealed keys, to open in the destination custody before the activation |
 
 ## Errors
 
@@ -206,6 +230,7 @@ The export refuses with `export::Error`. After an error, start the export or the
 | `Long` | The journal has more than `driver::JOURNAL_ENTRIES_MAX` entries after the mark | Reopen the source, move its mark (`driver.advance(now)`), and run the move again |
 | `Form`, `Manifest` | An item has no valid form, is out of order, or follows the manifest. Or the manifest names other values than the header | Refuse the stream |
 | `Count(kind)`, `Digest(kind)` | The records of a kind, or the journal entries (`None`), differ from the manifest | Refuse the stream |
+| `Keys` | A key ID repeats, the keys pass `Limits::keys`, or the key items differ from the manifest | Refuse the stream, or export each key once |
 | `Incomplete` | The stream ended before its manifest, or a write waits | Read the rest of the stream, and run each write |
 | `Floor` | The reading of the destination is not after the reading of the export, so its replay floor would be lower | Import with a clock that has a bound and is after the export |
 | `Time` | The reading of the export has no bound | Export with a reading that has a bound |
@@ -225,7 +250,9 @@ stream, and with `driver::Error::Journal` when the journal head is not the head 
 
 ## Limits
 
-- This release moves no custody key. The destination needs the same site secret and issuer keys as the source.
+- This release names each key that stays behind, but it does not yet recover the records under it. With a site secret
+  that stays behind, an `Auth` at the destination refuses to start (`auth::Error::Secret`). So move a site only from a
+  custody that can seal its site secret and its issuer key.
 - `Auth` has no method for the cut-over, the export, or the import. A host of `Auth` reaches the driver with
   `auth.slot().await?.parts()`, the store with `auth.store()`, and the values of the header with `auth.authority()`
   and `auth.relying_party()`. No test runs a move of an `Auth` site yet.

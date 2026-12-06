@@ -518,7 +518,7 @@ fn a_moved_grant_keeps_its_deadline() {
     let (_, fresh) = grantor.world.session();
     let read = [permission("repo-x", "repo.read")];
     grantor.issue(&fresh, &read, time(100), 30);
-    grantor.world.site.moved(40, 50);
+    grantor.world.site.moved(40, 50, |_| Vec::new());
     grantor.check(API, "repo-x", "repo.read", 98).unwrap();
     assert_eq!(
         grantor.check(API, "repo-x", "repo.read", 99).err(),

@@ -5,7 +5,7 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
 use rsauthnz::custody::Handle;
-use rsauthnz::export::{self, Exporter, Importer, Report};
+use rsauthnz::export::{self, Checked, Exporter, Importer};
 use rsauthnz::id::{Authority, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::RelyingParty;
@@ -42,15 +42,16 @@ pub(super) struct Source<'a> {
 }
 
 /// Moves the store of `source` to a new memory binding: the cut-over at `cut`, the export under `key`, whose signatures
-/// `sign` gives, and the import and its activation at `at`. Then the source holds the binding and the driver of the
-/// destination. Gives the stream and the report of the import.
+/// `sign` gives, with the items of the custody keys that `keys` adds, and the import and its activation at `at`. Then the
+/// source holds the binding and the driver of the destination. Gives the stream and the checked import.
 pub(super) fn moved(
     source: Source<'_>,
     key: &Handle,
     sign: impl FnOnce(&[u8]) -> Vec<u8>,
+    keys: impl FnOnce(&mut Exporter) -> Vec<u8>,
     cut: Reading,
     at: Reading,
-) -> (Vec<u8>, Report) {
+) -> (Vec<u8>, Checked) {
     source.driver.cut_over(cut);
     run(source.driver, source.memory);
     assert_eq!(source.driver.status(), Status::Refused(driver::Error::Closed));
@@ -60,21 +61,42 @@ pub(super) fn moved(
         let output = ready(driver::execute(source.memory, effect));
         stream.extend(exporter.give(output).expect("the export takes the read"));
     }
+    stream.extend(keys(&mut exporter));
     let unsigned = exporter.finish(cut).expect("a manifest");
     let signature = sign(unsigned.message());
     let (last, exported) = unsigned.sign(&signature).expect("the key of the export signs");
     stream.extend(last);
 
     let mut destination = Memory::new(Schedule::None);
-    let mut importer = Importer::new(source.rp, export::fingerprint(key), Limits::default());
+    let checked = import(&mut destination, &stream, source.rp, key, at).expect("the whole stream checks");
+    assert_eq!(*checked.report(), exported);
+    let profile = Profile::new(destination.declaration()).expect("a profile");
+    let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32])).expect("a driver");
+    driver.import(&checked, at).expect("the binding has a journal");
+    run(&mut driver, &mut destination);
+    assert_eq!(driver.status(), Status::Serving);
+    *source.memory = destination;
+    *source.driver = driver;
+    (stream, checked)
+}
+
+/// Imports `stream`, which `key` signed for `rp`, into `destination` at `at`, as a host reads it in chunks.
+pub(super) fn import(
+    destination: &mut Memory,
+    stream: &[u8],
+    rp: &RelyingParty,
+    key: &Handle,
+    at: Reading,
+) -> Result<Checked, export::Error> {
+    let mut importer = Importer::new(rp, export::fingerprint(key), Limits::default());
     let mut buffer = Vec::new();
     let mut chunks = stream.chunks(CHUNK);
     loop {
         while let Some(effect) = importer.effect() {
-            let installed = ready(export::install(&mut destination, effect)).expect("the write lands");
-            importer.give(installed).expect("the destination takes the write");
+            let installed = ready(export::install(destination, effect)).expect("the write lands");
+            importer.give(installed)?;
         }
-        match importer.read(&buffer).expect("the import takes the item") {
+        match importer.read(&buffer)? {
             Some(read) => {
                 buffer.drain(..read);
             }
@@ -85,14 +107,5 @@ pub(super) fn moved(
         }
     }
     assert!(buffer.is_empty(), "the stream ends after an item");
-    let checked = importer.finish(at).expect("the whole stream checks");
-    assert_eq!(*checked.report(), exported);
-    let profile = Profile::new(destination.declaration()).expect("a profile");
-    let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32])).expect("a driver");
-    driver.import(&checked, at).expect("the binding has a journal");
-    run(&mut driver, &mut destination);
-    assert_eq!(driver.status(), Status::Serving);
-    *source.memory = destination;
-    *source.driver = driver;
-    (stream, exported)
+    importer.finish(at)
 }

@@ -35,9 +35,11 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use rscrypto::auth::{
-    EcdsaP256PublicKey, EcdsaP256Signature, EcdsaP384PublicKey, EcdsaP384Signature, Ed25519PublicKey, Ed25519Signature,
-    MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256Signature, MlDsa65Ed25519PublicKey, MlDsa65Ed25519Signature,
-    MlDsa65PublicKey, MlDsa65Signature, SlhDsaSha2_128s, SlhDsaSha2_128sPublicKey,
+    EcdsaP256PublicKey, EcdsaP256SecretKey, EcdsaP256Signature, EcdsaP384PublicKey, EcdsaP384Signature,
+    Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey,
+    MlDsa65EcdsaP256Signature, MlDsa65Ed25519PublicKey, MlDsa65Ed25519SecretKey, MlDsa65Ed25519Signature,
+    MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SlhDsaSha2_128s, SlhDsaSha2_128sPublicKey,
+    SlhDsaSha2_128sSecretKey,
 };
 use rscrypto::{HmacSha256, HmacSha256Tag, RsaPkcs1v15Profile, RsaPssProfile, RsaPublicKey, RsaPublicKeyPolicy};
 
@@ -166,6 +168,20 @@ impl Algorithm {
             Self::MlDsa65Ed25519 => 7,
             Self::MlDsa65EcdsaP256 => 8,
             Self::SlhDsaSha2_128s => 9,
+        }
+    }
+
+    /// The length of the PKCS #8 encoding of a key of the profile, or `None` if custody holds no key of it. An SLH-DSA
+    /// key has the form of RFC 9909: 84 bytes.
+    pub(crate) const fn pkcs8_len(self) -> Option<usize> {
+        match self {
+            Self::MlDsa65Ed25519 => Some(MlDsa65Ed25519SecretKey::PKCS8_DER_LENGTH),
+            Self::MlDsa65EcdsaP256 => Some(MlDsa65EcdsaP256SecretKey::PKCS8_DER_LENGTH),
+            Self::SlhDsaSha2_128s => Some(SlhDsaSha2_128sSecretKey::PKCS8_DER_LENGTH),
+            Self::MlDsa65 => Some(MlDsa65SecretKey::PKCS8_DER_LENGTH),
+            Self::Ed25519 => Some(Ed25519SecretKey::PKCS8_DER_LENGTH),
+            Self::Es256 => Some(EcdsaP256SecretKey::PKCS8_DER_LENGTH),
+            Self::Es384 | Self::Rs256 | Self::Ps256 => None,
         }
     }
 

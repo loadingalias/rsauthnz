@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use super::{Custody, Error, Handle, Isolation, KeyId, Report};
+use super::{Custody, Error, Handle, Isolation, Item, KeyId, Recipient, Report, Sealed};
 use crate::clear::cleared;
-use crate::crypto::Algorithm;
 use crate::crypto::secret::SecretKey;
+use crate::crypto::{self, Algorithm};
 
 /// The custody of keys in the login keychain of macOS. Available with the feature `native-custody`, on macOS.
 ///
@@ -95,7 +95,7 @@ impl KeychainCustody {
     /// The key of `handle`, after the checks of its item: the length, the algorithm, and the public key. rscrypto
     /// reads the key from the memory of macOS in place, so the custody makes no other copy of the encoding.
     fn load(&self, handle: &Handle) -> Result<SecretKey, Error> {
-        let len = SecretKey::pkcs8_len(handle.algorithm()).ok_or(Error::Algorithm)?;
+        let len = handle.algorithm().pkcs8_len().ok_or(Error::Algorithm)?;
         // The item releases its data at the end of the block, before the signature work.
         let key = {
             let item = sys::copy(&self.service, &account(handle.id()))?;
@@ -150,7 +150,7 @@ impl Custody for KeychainCustody {
             Err(Error::Exists) => {}
             made => return made,
         }
-        let len = SecretKey::pkcs8_len(algorithm).ok_or(Error::Algorithm)?;
+        let len = algorithm.pkcs8_len().ok_or(Error::Algorithm)?;
         let key = cleared(|| {
             let item = sys::copy(&self.service, &account(id))?;
             let der = item.bytes();
@@ -166,7 +166,7 @@ impl Custody for KeychainCustody {
     /// Adds an item with a new secret. The keychain adds one item of an account, so a caller that adds second reads the
     /// item of the first.
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
-        let account = format!("{id}.secret");
+        let account = item_account(id, Item::Secret);
         cleared(|| {
             let data = sys::Secret::new(32, |out| {
                 random.fill_bytes(out);
@@ -176,21 +176,72 @@ impl Custody for KeychainCustody {
                 Ok(()) | Err(Error::Exists) => {}
                 Err(error) => return Err(error),
             }
-            let item = sys::copy(&self.service, &account)?;
-            let bytes = item.bytes();
-            (bytes.len() == 32).ok_or(Error::Mismatch)?;
-            let Ok(secret) = SecretBytes::try_fill_with(|out| {
-                out.copy_from_slice(bytes);
-                Ok::<_, !>(())
-            });
-            Ok(secret)
+            self.read_secret(&account)
+        })
+    }
+
+    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
+        cleared(|| {
+            Sealed::seal(
+                id,
+                item,
+                sys::copy(&self.service, &item_account(id, item))?.bytes(),
+                to,
+                random,
+            )
+        })
+    }
+
+    /// Adds an item with the opened key or secret. The keychain adds one item of an account, so the item holds the
+    /// opened key only if it is new or a repeat added it.
+    fn open(&self, sealed: &Sealed, with: KeyId, _random: &mut ChaCha20Rng) -> Result<(), Error> {
+        cleared(|| {
+            let plain = sealed.open(&self.read_secret(&item_account(with, Item::Secret))?)?;
+            if let Item::Key(algorithm) = sealed.item() {
+                SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
+            }
+            let account = item_account(sealed.id(), sealed.item());
+            let data = sys::Secret::new(plain.len(), |out| {
+                out.copy_from_slice(plain.as_bytes());
+                Ok(())
+            })?;
+            match sys::add(&self.service, &account, data) {
+                // Digests, so the time of the compare tells nothing of the stored key.
+                Err(Error::Exists) => {
+                    let stored = crypto::sha256(sys::copy(&self.service, &account)?.bytes());
+                    (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
+                }
+                added => added,
+            }
         })
     }
 }
 
-/// The account of the item of `id`: the text form of the key ID.
+impl KeychainCustody {
+    /// The secret of the item of `account`, after the check of its length.
+    fn read_secret(&self, account: &str) -> Result<SecretBytes<32>, Error> {
+        let item = sys::copy(&self.service, account)?;
+        let bytes = item.bytes();
+        (bytes.len() == 32).ok_or(Error::Mismatch)?;
+        let Ok(secret) = SecretBytes::try_fill_with(|out| {
+            out.copy_from_slice(bytes);
+            Ok::<_, !>(())
+        });
+        Ok(secret)
+    }
+}
+
+/// The account of the key item of `id`: the text form of the key ID.
 fn account(id: KeyId) -> String {
     format!("{id}")
+}
+
+/// The account of the item `item` of `id`: the account of a key, or the text form of the ID and `.secret`.
+fn item_account(id: KeyId, item: Item) -> String {
+    match item {
+        Item::Key(_) => account(id),
+        Item::Secret => format!("{id}.secret"),
+    }
 }
 
 #[cfg(test)]

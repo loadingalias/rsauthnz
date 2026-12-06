@@ -11,10 +11,10 @@ use std::path::PathBuf;
 
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use super::{Custody, Error, Handle, Isolation, KeyId, Report};
+use super::{Custody, Error, Handle, Isolation, Item, KeyId, Recipient, Report, Sealed};
 use crate::clear::cleared;
-use crate::crypto::Algorithm;
 use crate::crypto::secret::SecretKey;
+use crate::crypto::{self, Algorithm};
 
 /// The software custody of the key files in one directory. Available with the feature `native-custody`, on Linux,
 /// macOS, and Windows.
@@ -96,6 +96,11 @@ impl FileCustody {
         self.dir.join(alloc::format!("{id}.key"))
     }
 
+    /// The path of the file of the secret `id`.
+    fn secret_path(&self, id: KeyId) -> PathBuf {
+        self.dir.join(alloc::format!("{id}.secret"))
+    }
+
     /// The secret in the file `path`, after the checks of its file: the permissions and the length.
     fn open_secret(path: &std::path::Path) -> Result<SecretBytes<32>, Error> {
         let mut file = os::open(path).map_err(|error| match fs::symlink_metadata(path) {
@@ -124,7 +129,7 @@ impl FileCustody {
             _ => unknown(error),
         })?;
         os::check(&file)?;
-        let len = SecretKey::pkcs8_len(algorithm).ok_or(Error::Algorithm)?;
+        let len = algorithm.pkcs8_len().ok_or(Error::Algorithm)?;
         (usize::try_from(file.metadata()?.len()) == Ok(len)).ok_or(Error::Mismatch)?;
         SecretKey::read(algorithm, |out| file.read_exact(out))
     }
@@ -202,7 +207,7 @@ impl Custody for FileCustody {
     /// replaces a file, so two processes that make the secret at one time keep the secret of the first link, and a
     /// reader never sees a part of a secret.
     fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
-        let path = self.dir.join(alloc::format!("{id}.secret"));
+        let path = self.secret_path(id);
         match Self::open_secret(&path) {
             Err(Error::Unknown) => {}
             opened => return opened,
@@ -238,6 +243,48 @@ impl Custody for FileCustody {
         Ok(Handle {
             id,
             key: key.verifier(),
+        })
+    }
+
+    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
+        cleared(|| match item {
+            Item::Key(algorithm) => Sealed::seal(
+                id,
+                item,
+                self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes(),
+                to,
+                random,
+            ),
+            Item::Secret => Sealed::seal(
+                id,
+                item,
+                Self::open_secret(&self.secret_path(id))?.as_bytes(),
+                to,
+                random,
+            ),
+        })
+    }
+
+    /// Links the file of the key or the secret to a file of a random name, as [`Custody::secret`] makes a secret. A link
+    /// never replaces a file, so the file holds the opened key only if it is new or a repeat wrote it.
+    fn open(&self, sealed: &Sealed, with: KeyId, random: &mut ChaCha20Rng) -> Result<(), Error> {
+        cleared(|| {
+            let plain = sealed.open(&Self::open_secret(&self.secret_path(with))?)?;
+            let id = sealed.id();
+            let stored = match sealed.item() {
+                Item::Key(algorithm) => {
+                    SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
+                    self.link_new(&self.path(id), random, plain.as_bytes())?;
+                    crypto::sha256(self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes())
+                }
+                Item::Secret => {
+                    let path = self.secret_path(id);
+                    self.link_new(&path, random, plain.as_bytes())?;
+                    crypto::sha256(Self::open_secret(&path)?.as_bytes())
+                }
+            };
+            // Digests, so the time of the compare tells nothing of the stored key.
+            (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
         })
     }
 }

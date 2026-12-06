@@ -18,6 +18,12 @@
 //! Each random value comes from the seeded [`ChaCha20Rng`] of the caller: the key ID, each key, and the randomness
 //! of each signature. The signing is hedged: rscrypto takes fresh randomness from the generator for each signature.
 //!
+//! A move of an authority ([`crate::export`]) carries each key and secret that can leave its custody:
+//! [`Custody::seal`] seals it to the [`Recipient`] of the destination custody, and [`Custody::open`] keeps it there
+//! under its ID. The seal is HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) in Base mode under the X-Wing
+//! KEM (ML-KEM-768 + X25519), HKDF-SHA256, and ChaCha20-Poly1305. A key that cannot leave its custody, such as a key of
+//! a Secure Enclave, stays behind.
+//!
 //! [`ChaCha20Rng`]: rscrypto::ChaCha20Rng
 
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
@@ -25,17 +31,24 @@ mod file;
 #[cfg(all(feature = "native-custody", target_os = "macos"))]
 mod keychain;
 
+use alloc::alloc::Global;
+use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use std::io;
 
-use rscrypto::{ChaCha20Rng, SecretBytes};
+use rscrypto::{
+    ChaCha20Rng, HpkeSuite, HpkeXWingHkdfSha256ChaCha20Poly1305 as Hpke, SecretBytes, SecretVec, XWingCiphertext,
+    XWingEncapsulationKey,
+};
 
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 pub use file::FileCustody;
 #[cfg(all(feature = "native-custody", target_os = "macos"))]
 pub use keychain::KeychainCustody;
 
+use crate::clear::cleared;
 use crate::cose::{Key, PublicKey, TrustedKey};
 use crate::crypto::{Algorithm, Verifier};
 use crate::limits::{Limit, SignatureBudget};
@@ -125,6 +138,48 @@ pub trait Custody {
     /// a key of `algorithm`. [`Error::Permissions`] if another account can read it. [`Error::Storage`] and
     /// [`Error::Vault`] if the storage or the OS vault refuses.
     fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error>;
+
+    /// The recipient of the keys of a move into the custody: the X-Wing public key of the secret `id`, which the custody
+    /// opens or makes as [`Self::secret`] does. Give it to the source of the move over a channel that an attacker cannot
+    /// change.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::secret`].
+    fn recipient(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<Recipient, Error> {
+        let secret = self.secret(id, random)?;
+        Ok(cleared(|| {
+            Recipient(Hpke::derive_keypair_in(secret.as_bytes(), Global).encapsulation_key())
+        }))
+    }
+
+    /// The key or the secret `item` with the ID `id`, sealed to `to` for a move. The key stays in the custody too.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bound`] if the key cannot leave the custody: the default. Then the move names the key, and its records
+    /// follow their recovery. The errors of [`Self::sign`] for a key, and of [`Self::secret`] for a secret.
+    fn seal(&self, _id: KeyId, _item: Item, _to: &Recipient, _random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
+        Err(Error::Bound)
+    }
+
+    /// Opens `sealed` with the secret of the recipient `with` ([`Self::recipient`]), and keeps its key or secret under
+    /// its ID. A repeat after a lost response gives `Ok` again with no change.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bound`] if the custody takes no key: the default. [`Error::Recipient`] if `sealed` was sealed to another
+    /// recipient, or changed. [`Error::Exists`] if another key or secret has its ID. [`Error::Unknown`] if the custody
+    /// has no secret `with`. [`Error::Storage`] and [`Error::Vault`] if the storage or the OS vault refuses.
+    fn open(&self, _sealed: &Sealed, _with: KeyId, _random: &mut ChaCha20Rng) -> Result<(), Error> {
+        Err(Error::Bound)
+    }
 }
 
 /// A custody that several owners share, such as the custody of the site secret and of the issuer key of an
@@ -162,6 +217,18 @@ impl<C: Custody + ?Sized> Custody for alloc::sync::Arc<C> {
 
     fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
         (**self).key(id, algorithm, random)
+    }
+
+    fn recipient(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<Recipient, Error> {
+        (**self).recipient(id, random)
+    }
+
+    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
+        (**self).seal(id, item, to, random)
+    }
+
+    fn open(&self, sealed: &Sealed, with: KeyId, random: &mut ChaCha20Rng) -> Result<(), Error> {
+        (**self).open(sealed, with, random)
     }
 }
 
@@ -290,6 +357,188 @@ impl fmt::Debug for Handle {
     }
 }
 
+/// What a custody holds under one ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Item {
+    /// A key of the algorithm, in its PKCS #8 encoding.
+    Key(Algorithm),
+    /// A secret of 32 bytes ([`Custody::secret`]).
+    Secret,
+}
+
+impl Item {
+    /// The bytes of the item, or `None` for an algorithm whose keys no custody holds.
+    const fn len(self) -> Option<usize> {
+        match self {
+            Self::Key(algorithm) => algorithm.pkcs8_len(),
+            Self::Secret => Some(32),
+        }
+    }
+
+    /// The number of the item in a record: 0 for a secret, and the number of the algorithm of a key.
+    pub(crate) const fn number(self) -> u64 {
+        match self {
+            Self::Key(algorithm) => algorithm.number(),
+            Self::Secret => 0,
+        }
+    }
+
+    /// The item of the number `number` of a record.
+    pub(crate) fn from_number(number: u64) -> Option<Self> {
+        match number {
+            0 => Some(Self::Secret),
+            number => Algorithm::from_number(number).map(Self::Key),
+        }
+    }
+}
+
+/// The `info` of each seal: the name and the version of its form.
+const SEAL_INFO: &[u8] = b"rsauthnz.custody.seal.1";
+
+/// The key that receives the keys of a move: an X-Wing public key. It holds no secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Recipient(XWingEncapsulationKey);
+
+impl Recipient {
+    /// The recipient of the 1,216 bytes `bytes` of [`Self::as_bytes`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Mismatch`] if `bytes` is not an X-Wing public key.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        XWingEncapsulationKey::try_from_slice(bytes)
+            .map(Self)
+            .map_err(|_| Error::Mismatch)
+    }
+
+    /// The bytes of the public key.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recipient").finish_non_exhaustive()
+    }
+}
+
+/// A key or a secret of a custody, sealed to a [`Recipient`]. Its associated data names its ID and its item, so it opens
+/// only as that key. It holds no plaintext.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sealed {
+    id: KeyId,
+    item: Item,
+    encapsulation: Box<XWingCiphertext>,
+    ciphertext: Box<[u8]>,
+}
+
+impl Sealed {
+    /// Seals `plaintext`, the bytes of the key or the secret `item` with the ID `id`, to `to`. A custody calls it in its
+    /// [`Custody::seal`].
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Algorithm`] if no custody holds keys of the algorithm of `item`, [`Error::Mismatch`] if `plaintext` does
+    /// not have the length of `item`, and [`Error::Crypto`] if rscrypto refuses.
+    pub fn seal(
+        id: KeyId,
+        item: Item,
+        plaintext: &[u8],
+        to: &Recipient,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Self, Error> {
+        (plaintext.len() == item.len().ok_or(Error::Algorithm)?).ok_or(Error::Mismatch)?;
+        let mut ciphertext = vec![0; plaintext.len() + Hpke::TAG_SIZE].into_boxed_slice();
+        let encapsulation = Hpke::seal(
+            &to.0.prepare(),
+            SEAL_INFO,
+            &aad(id, item),
+            plaintext,
+            &mut ciphertext,
+            |out| {
+                random.fill_bytes(out);
+                Ok(())
+            },
+        )
+        .map_err(|_| Error::Crypto)?;
+        Ok(Self {
+            id,
+            item,
+            encapsulation: Box::new(encapsulation),
+            ciphertext,
+        })
+    }
+
+    /// The key or the secret, opened with `secret`, the secret of its recipient, into memory that clears itself when it
+    /// drops. A custody calls it in its [`Custody::open`], in a frame that it clears.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Recipient`] if the key was sealed to another recipient, or it changed.
+    pub fn open(&self, secret: &SecretBytes<32>) -> Result<SecretVec, Error> {
+        let key = Hpke::derive_keypair_in(secret.as_bytes(), Global);
+        let len = self.ciphertext.len().saturating_sub(Hpke::TAG_SIZE);
+        SecretVec::try_fill_with(len, |out| {
+            let aad = aad(self.id, self.item);
+            Hpke::open(&self.encapsulation, &key, SEAL_INFO, &aad, &self.ciphertext, out)
+        })
+        .map_err(|_| Error::Recipient)
+    }
+
+    /// The ID of the key.
+    #[must_use]
+    pub const fn id(&self) -> KeyId {
+        self.id
+    }
+
+    /// The item of the key.
+    #[must_use]
+    pub const fn item(&self) -> Item {
+        self.item
+    }
+
+    /// The encapsulation and the ciphertext, for the stream of a move.
+    pub(crate) fn parts(&self) -> (&[u8], &[u8]) {
+        (self.encapsulation.as_bytes(), &self.ciphertext)
+    }
+
+    /// The sealed key of `parts` from the stream of a move, or `None` if a part does not have its length.
+    pub(crate) fn from_parts(id: KeyId, item: Item, encapsulation: &[u8], ciphertext: &[u8]) -> Option<Self> {
+        (ciphertext.len() == item.len()?.checked_add(Hpke::TAG_SIZE)?).then_some(())?;
+        Some(Self {
+            id,
+            item,
+            encapsulation: Box::new(XWingCiphertext::try_from_slice(encapsulation).ok()?),
+            ciphertext: ciphertext.into(),
+        })
+    }
+}
+
+impl fmt::Debug for Sealed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sealed")
+            .field("id", &self.id)
+            .field("item", &self.item)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The associated data of the seal of the item `item` with the ID `id`: the ID, then the number of the item.
+fn aad(id: KeyId, item: Item) -> [u8; 24] {
+    let mut aad = [0; 24];
+    aad[..16].copy_from_slice(&id.0);
+    aad[16..].copy_from_slice(&item.number().to_be_bytes());
+    aad
+}
+
 /// The isolation of a key: the boundary that the OS enforces around it. A later variant is stronger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Isolation {
@@ -352,6 +601,11 @@ pub enum Error {
     Vault(i32),
     /// rscrypto refused to make the key or the signature.
     Crypto,
+    /// The key cannot leave or enter the custody, such as a key of a Secure Enclave. It stays behind in a move, and its
+    /// records follow their recovery ([`crate::export`]).
+    Bound,
+    /// The sealed key was sealed to another recipient, or it changed. Seal it again to the recipient of this custody.
+    Recipient,
 }
 
 impl fmt::Display for Error {
@@ -366,6 +620,8 @@ impl fmt::Display for Error {
             Self::Storage(kind) => write!(f, "the storage refused the operation: {kind}"),
             Self::Vault(code) => write!(f, "the OS vault refused the operation: status {code}"),
             Self::Crypto => f.write_str("rscrypto refused the operation"),
+            Self::Bound => f.write_str("the key cannot leave or enter the custody"),
+            Self::Recipient => f.write_str("the key was sealed to another recipient, or it changed"),
         }
     }
 }

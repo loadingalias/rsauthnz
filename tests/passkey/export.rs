@@ -5,33 +5,29 @@
 use rsauthnz::account::{FRESH_MAX, Fresh};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
+use rsauthnz::export::{Checked, Exporter};
 use rsauthnz::id::{Human, Id};
 use rsauthnz::passkey::{Error, Response};
 use rsauthnz::recovery::Methods;
 use rsauthnz::session::{self, Check, Identifier, Revoker};
 use rsauthnz::transition::Outcome;
 use rscodec::base64::Profile::Url;
-use rscrypto::auth::MlDsa65Ed25519;
+use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
 
 use super::authenticator::{self, Get, Passkey, Registration};
 use super::moved::{Source, moved};
 use super::{HANDLE, ORIGIN, RP_ID, Site, alice, at, authority, hex, ready, refused};
 
 impl Site {
-    /// Moves the store of the site to a new memory binding: the cut-over and the export at `cut`, and the import at
-    /// `seconds`. Gives the stream.
-    pub(super) fn moved(&mut self, cut: u64, seconds: u64) -> Vec<u8> {
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
-            out.fill(6);
-            Ok(())
-        })
-        .expect("a fixed filler makes a key pair");
-        let key = Handle::new(
-            KeyId::from_bytes([6; 16]),
-            Algorithm::MlDsa65Ed25519,
-            &public.to_bytes(),
-        )
-        .expect("a composite public key makes a handle");
+    /// Moves the store of the site to a new memory binding: the cut-over and the export at `cut`, with the items of the
+    /// custody keys that `keys` adds, and the import at `seconds`. Gives the stream and the checked import.
+    pub(super) fn moved(
+        &mut self,
+        cut: u64,
+        seconds: u64,
+        keys: impl FnOnce(&mut Exporter) -> Vec<u8>,
+    ) -> (Vec<u8>, Checked) {
+        let (key, secret) = export_key();
         let sign = |message: &[u8]| {
             secret
                 .sign_deterministic(message, &[])
@@ -45,7 +41,7 @@ impl Site {
             authority: authority(),
             rp: &self.rp,
         };
-        moved(source, &key, sign, at(cut), at(seconds)).0
+        moved(source, &key, sign, keys, at(cut), at(seconds))
     }
 
     /// The check of the session `identifier` at `seconds`.
@@ -56,6 +52,22 @@ impl Site {
             Err(session::Failure::Store(error)) => panic!("the memory binding reads with no failure: {error}"),
         }
     }
+}
+
+/// The key that signs the manifest of each move of the site, the key of `rsauthnz_fuzz::EXPORT`, and its secret key.
+fn export_key() -> (Handle, MlDsa65Ed25519SecretKey) {
+    let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        out.fill(6);
+        Ok(())
+    })
+    .expect("a fixed filler makes a key pair");
+    let key = Handle::new(
+        KeyId::from_bytes([6; 16]),
+        Algorithm::MlDsa65Ed25519,
+        &public.to_bytes(),
+    )
+    .expect("a composite public key makes a handle");
+    (key, secret)
 }
 
 /// The secret bytes of a session identifier: the bytes of its cookie value after its locator of 16 bytes.
@@ -105,7 +117,7 @@ fn a_moved_site_signs_in_with_each_passkey_and_refuses_each_ended_value_and_cere
     )
     .json();
 
-    let stream = site.moved(30, 40);
+    let (stream, _) = site.moved(30, 40, |_| Vec::new());
 
     for passkey in [&first, &second] {
         site.session_of(passkey, HANDLE, 51, None);
@@ -134,4 +146,81 @@ fn a_moved_site_signs_in_with_each_passkey_and_refuses_each_ended_value_and_cere
     ] {
         assert!(!holds(needle));
     }
+}
+
+/// A move carries each custody key and secret that can leave its custody, and names each one that stays behind.
+#[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
+#[test]
+fn a_move_carries_each_sealed_key_and_names_each_key_that_stays() {
+    use core::mem::DropGuard;
+
+    use rsauthnz::auth::{ISSUER_KEY, SITE_SECRET};
+    use rsauthnz::custody::{Custody, FileCustody, Isolation, Item};
+    use rsauthnz::export;
+    use rsauthnz_conformance::memory::{Memory, Schedule};
+    use rscrypto::ChaCha20Rng;
+
+    let custody = |name: &str| {
+        let dir = std::env::temp_dir().join(format!("rsauthnz-export-{}-{name}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a new directory");
+        let custody = FileCustody::open(&dir, Isolation::User).expect("a custody");
+        (
+            custody,
+            DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap_or_default()),
+        )
+    };
+    let ((source, _source_dir), (destination, _destination_dir)) = (custody("source"), custody("destination"));
+    let mut random = ChaCha20Rng::from_seed([14; 32]);
+    let secret = source.secret(SITE_SECRET, &mut random).expect("the site secret");
+    let issuer = source
+        .key(ISSUER_KEY, Algorithm::MlDsa65Ed25519, &mut random)
+        .expect("the issuer key");
+    let with = KeyId::from_bytes([15; 16]);
+    let recipient = destination.recipient(with, &mut random).expect("a recipient");
+    let carried = [
+        (SITE_SECRET, Item::Secret),
+        (ISSUER_KEY, Item::Key(Algorithm::MlDsa65Ed25519)),
+    ];
+    // A key of a Secure Enclave cannot leave its custody, so the stream only names it.
+    let enclave = (KeyId::from_bytes([16; 16]), Item::Key(Algorithm::MlDsa65EcdsaP256));
+    let mut site = Site::new();
+    let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
+    site.session_of(&passkey, HANDLE, 11, None);
+    let mut last = Vec::new();
+    let (stream, checked) = site.moved(30, 40, |exporter| {
+        let mut items = Vec::new();
+        for (id, item) in carried {
+            let sealed = source.seal(id, item, &recipient, &mut random).expect("a sealed key");
+            last = exporter.sealed(&sealed).expect("the export takes the key");
+            items.extend(&last);
+        }
+        items.extend(exporter.stays(enclave.0, enclave.1).expect("the export names the key"));
+        items
+    });
+    assert_eq!(checked.report().sealed, carried);
+    assert_eq!(checked.report().stayed, [enclave]);
+    for sealed in checked.sealed() {
+        destination
+            .open(sealed, with, &mut random)
+            .expect("the destination opens the key");
+    }
+    let opened = destination.secret(SITE_SECRET, &mut random).expect("the site secret");
+    assert_eq!(opened.as_bytes(), secret.as_bytes());
+    let opened = destination
+        .key(ISSUER_KEY, Algorithm::MlDsa65Ed25519, &mut random)
+        .expect("the issuer key");
+    assert_eq!(opened.public_key(), issuer.public_key());
+    let holds = |needle: &[u8]| stream.windows(needle.len()).any(|window| window == needle);
+    // The positive control: the stream holds the records of alice, which hold her user handle.
+    assert!(holds(&HANDLE) && !holds(secret.as_bytes()));
+    // A changed sealed key refuses at the manifest, which holds the count and the digest of the key items.
+    let start = stream
+        .windows(last.len())
+        .position(|window| window == last)
+        .expect("the item of the issuer key");
+    let mut changed = stream.clone();
+    changed[start + last.len() - 1] ^= 1;
+    let mut destination = Memory::new(Schedule::None);
+    let imported = super::moved::import(&mut destination, &changed, &site.rp, &export_key().0, at(40));
+    assert_eq!(imported.err(), Some(export::Error::Keys));
 }

@@ -6,16 +6,23 @@
 //! 1. The cut-over closes the source store ([`Driver::cut_over`]). Each request and each start of a peer then refuses
 //!    with [`driver::Error::Closed`], so no write lands after the export reads.
 //! 2. The [`Exporter`] reads the closed store in bounded pages and gives the stream: a header, the records of each kind
-//!    that the export holds ([`form`]), the restore journal after the low-water mark, and a manifest that the key of the
-//!    source authority signs. It gives the [`fingerprint`] of that key to the operator.
+//!    that the export holds ([`form`]), the restore journal after the low-water mark, each custody key and secret of
+//!    the source, and a manifest that the key of the source authority signs. It gives the [`fingerprint`] of that key to
+//!    the operator.
 //! 3. The [`Importer`] reads the stream at the destination, and writes it into a store that no start opened
 //!    ([`store::Import`]). It checks the key against the fingerprint of the operator, the relying-party ID, the
-//!    signature, and the count and digest of each kind and of the journal.
+//!    signature, and the count and digest of each kind, of the journal, and of the keys. Then [`Custody::open`] keeps
+//!    each sealed key of [`Checked::sealed`] in the custody of the destination, before its start.
 //! 4. [`Driver::import`] activates the destination only with the [`Checked`] value of a whole stream. The activation is
 //!    a restore: the counters continue above their floors, each pending ceremony ends, and a missing or gapped journal
 //!    refuses.
 //!
-//! The store holds digests and public keys, never a secret, so the stream holds no secret. The keys stay in custody.
+//! The store holds digests and public keys, never a secret. The keys and secrets stay in custody: [`Custody::seal`]
+//! seals each one to the [`Recipient`](crate::custody::Recipient) of the destination custody, which the operator carries
+//! to the source, and [`Exporter::sealed`] adds it to the stream. A key that cannot leave its custody, such as a key of a
+//! Secure Enclave, stays behind ([`Exporter::stays`]), and the [`Report`] names it. An [`Auth`](crate::auth::Auth)
+//! keeps its site secret at [`SITE_SECRET`](crate::auth::SITE_SECRET) and its issuer key at
+//! [`ISSUER_KEY`](crate::auth::ISSUER_KEY).
 //!
 //! The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742)) of bounded items. The first item
 //! names the format, [`FORMAT`]. A reader of a later release keeps each released format.
@@ -112,6 +119,8 @@
 //!
 //! [`Driver::cut_over`]: driver::Driver::cut_over
 //! [`Driver::import`]: driver::Driver::import
+//! [`Custody::seal`]: crate::custody::Custody::seal
+//! [`Custody::open`]: crate::custody::Custody::open
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -124,7 +133,7 @@ use core::time::Duration;
 
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Sha256, Verifier};
-use crate::custody::Handle;
+use crate::custody::{Handle, Item, KeyId, Sealed};
 use crate::id::{Authority, AuthorityVersion, Id};
 use crate::limits::{Limits, SignatureBudget};
 use crate::passkey::RelyingParty;
@@ -135,16 +144,19 @@ use crate::time::Reading;
 use crate::transition::Key;
 
 /// The first item of the header of a stream. Its number changes with the form of the stream.
-pub const FORMAT: &str = "rsauthnz.export.1";
+pub const FORMAT: &str = "rsauthnz.export.2";
 
 /// The first item of the manifest, the bytes that the key of the source signs.
-const MANIFEST: &str = "rsauthnz.export.manifest.1";
+const MANIFEST: &str = "rsauthnz.export.manifest.2";
 
 /// The first item of an item of a record.
 const RECORD: &str = "record";
 
 /// The first item of an item of a journal entry.
 const ENTRY: &str = "entry";
+
+/// The first item of an item of a custody key.
+const KEY: &str = "key";
 
 /// The first item of the last item: the manifest and its signature.
 const SIGNED: &str = "signed";
@@ -284,6 +296,9 @@ pub enum Error {
     Started,
     /// The binding gave an output that the export did not ask for.
     Binding,
+    /// A key ID repeats, the keys pass [`Limits::keys`], or their count or digest is not that of the manifest. Refuse the
+    /// stream.
+    Keys,
 }
 
 impl fmt::Display for Error {
@@ -317,6 +332,7 @@ impl fmt::Display for Error {
             Self::Occupied => f.write_str("the destination holds another import"),
             Self::Started => f.write_str("a start opened the destination"),
             Self::Binding => f.write_str("the binding gave an output that the export did not ask for"),
+            Self::Keys => f.write_str("the keys repeat an ID, pass the limit, or differ from the manifest"),
         }
     }
 }
@@ -324,13 +340,32 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 /// The count of each case of a move: the records of each kind that the stream holds, in the order of their numbers,
-/// and the journal entries after the low-water mark.
+/// the journal entries after the low-water mark, and each custody key in the order of the stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     /// The count of the records of each kind of [`Form::Record`].
     pub records: Vec<(Kind, u64)>,
     /// The count of the journal entries.
     pub entries: u64,
+    /// Each key and secret that the stream carries sealed.
+    pub sealed: Vec<(KeyId, Item)>,
+    /// Each key and secret that stays behind in the custody of the source.
+    pub stayed: Vec<(KeyId, Item)>,
+}
+
+impl Report {
+    /// Adds the key `id` of `item` to the report: sealed with the encapsulation and the ciphertext of `parts`, or staying
+    /// behind with none. Refuses a repeated ID or a key past `limits`.
+    fn key(&mut self, id: KeyId, item: Item, parts: Option<(&[u8], &[u8])>, limits: Limits) -> Result<(), Error> {
+        let mut keys = self.sealed.iter().chain(&self.stayed);
+        let count = keys.clone().count();
+        (count < limits.keys && keys.all(|(other, _)| *other != id)).ok_or(Error::Keys)?;
+        match parts {
+            Some(_) => self.sealed.push((id, item)),
+            None => self.stayed.push((id, item)),
+        }
+        Ok(())
+    }
 }
 
 /// The count and the digest of the items of one kind, or of the journal.
@@ -458,6 +493,21 @@ fn record_item(key: &Key, record: &Record) -> Vec<u8> {
     cbor::encode(&form, Limits::FORM).expect("a record item has no map and no simple value")
 }
 
+/// The item of the custody key `id` of `item`: `["key", id, item, [encapsulation, ciphertext]]`, with null in place
+/// of the array for a key that stays behind.
+fn key_item(id: KeyId, item: Item, parts: Option<(&[u8], &[u8])>) -> Vec<u8> {
+    let id = id.to_bytes();
+    let form = Value::Array(vec![
+        Value::Text(KEY),
+        Value::Bytes(&id),
+        Value::Unsigned(item.number()),
+        parts.map_or(Value::Null, |(encapsulation, ciphertext)| {
+            Value::Array(vec![Value::Bytes(encapsulation), Value::Bytes(ciphertext)])
+        }),
+    ]);
+    cbor::encode(&form, Limits::FORM).expect("a key item has no map and no simple value")
+}
+
 /// The item of the journal entry `entry`: `["entry", sequence, data]`.
 fn entry_item(entry: &Entry) -> Vec<u8> {
     let form = Value::Array(vec![
@@ -520,6 +570,8 @@ pub struct Exporter {
     tallies: Vec<(Kind, Tally)>,
     journal: Tally,
     head: Mark,
+    keys: Tally,
+    report: Report,
 }
 
 impl Exporter {
@@ -558,6 +610,8 @@ impl Exporter {
             tallies: Vec::new(),
             journal: Tally::new(),
             head: Mark::EMPTY,
+            keys: Tally::new(),
+            report: Report::default(),
         })
     }
 
@@ -646,6 +700,39 @@ impl Exporter {
         Ok(out)
     }
 
+    /// Adds `sealed`, a key or a secret of the source that [`Custody::seal`](crate::custody::Custody::seal) sealed to the
+    /// recipient of the destination, after the last read. Gives the bytes of its item.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Incomplete`] before the last read, and [`Error::Keys`] for a repeated ID or a key past [`Limits::keys`].
+    pub fn sealed(&mut self, sealed: &Sealed) -> Result<Vec<u8>, Error> {
+        self.key(sealed.id(), sealed.item(), Some(sealed.parts()))
+    }
+
+    /// Names the key or the secret `id` of `item` that cannot leave its custody
+    /// ([`custody::Error::Bound`](crate::custody::Error::Bound)), after the last read. It stays behind, and its records
+    /// follow their recovery. Gives the bytes of its item.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// As [`Exporter::sealed`].
+    pub fn stays(&mut self, id: KeyId, item: Item) -> Result<Vec<u8>, Error> {
+        self.key(id, item, None)
+    }
+
+    fn key(&mut self, id: KeyId, item: Item, parts: Option<(&[u8], &[u8])>) -> Result<Vec<u8>, Error> {
+        (self.read == Read::Done).ok_or(Error::Incomplete)?;
+        self.report.key(id, item, parts, self.limits)?;
+        let item = key_item(id, item, parts);
+        self.keys.add(&item);
+        Ok(item)
+    }
+
     /// The tally of `kind`. The export reads the kinds in order, so a new kind is the last one.
     fn tally(&mut self, kind: Kind) -> &mut Tally {
         if self.tallies.last().is_none_or(|(last, _)| *last != kind) {
@@ -665,8 +752,9 @@ impl Exporter {
         cbor::encode(&Value::Array(items), Limits::FORM).expect("the header has no map and no simple value")
     }
 
-    /// The manifest of the export at `now`, after the last read: the values of the header, the journal head, the latest
-    /// time of `now`, and the count and digest of each held kind, in the order of their numbers, and of the journal.
+    /// The manifest of the export at `now`, after the last read and each key: the values of the header, the journal
+    /// head, the latest time of `now`, and the count and digest of each held kind, in the order of their numbers, of the
+    /// journal, and of the keys.
     /// Sign its message with the key of the export ([`Custody::sign`](crate::custody::Custody::sign)).
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -683,7 +771,7 @@ impl Exporter {
             .iter()
             .map(|(kind, tally)| (*kind, tally.count, tally.digest.finish()))
             .collect();
-        let journal = self.journal.digest.finish();
+        let (journal, keys) = (self.journal.digest.finish(), self.keys.digest.finish());
         let mut items = vec![Value::Text(MANIFEST)];
         items.extend(self.header.values());
         items.extend([
@@ -702,11 +790,13 @@ impl Exporter {
                     .collect(),
             ),
             Value::Array(vec![Value::Unsigned(self.journal.count), Value::Bytes(&journal)]),
+            Value::Array(vec![Value::Unsigned(self.keys.count), Value::Bytes(&keys)]),
         ]);
         let manifest = cbor::encode(&Value::Array(items), Limits::FORM).expect("the manifest has no map");
         let report = Report {
             records: tallies.iter().map(|(kind, count, _)| (*kind, *count)).collect(),
             entries: self.journal.count,
+            ..self.report
         };
         Ok(Unsigned {
             manifest,
@@ -781,6 +871,8 @@ enum Step {
     Records,
     /// The journal entries.
     Journal,
+    /// The custody keys.
+    Keys,
     /// The manifest checked.
     Checked,
 }
@@ -843,6 +935,9 @@ pub struct Importer {
     waiting: VecDeque<Write>,
     tallies: Vec<(Kind, Tally)>,
     journal: Tally,
+    keys: Tally,
+    sealed: Vec<Sealed>,
+    report: Report,
     /// The latest time of the reading of the export, after the manifest checked.
     time: Option<Duration>,
 }
@@ -871,6 +966,9 @@ impl Importer {
             waiting: VecDeque::new(),
             tallies: Vec::new(),
             journal: Tally::new(),
+            keys: Tally::new(),
+            sealed: Vec::new(),
+            report: Report::default(),
             time: None,
         }
     }
@@ -913,7 +1011,8 @@ impl Importer {
             (Step::Header, FORMAT) => self.header(fields)?,
             (Step::Mark | Step::Records, RECORD) => self.record(fields, item)?,
             (Step::Records | Step::Journal, ENTRY) => self.entry(fields, item)?,
-            (Step::Records | Step::Journal, SIGNED) => self.signed(fields)?,
+            (Step::Journal | Step::Keys, KEY) => self.key(fields, item)?,
+            (Step::Records | Step::Journal | Step::Keys, SIGNED) => self.signed(fields)?,
             _ => return Err(Error::Form),
         }
         Ok(Some(length))
@@ -997,6 +1096,30 @@ impl Importer {
         Ok(())
     }
 
+    fn key(&mut self, fields: &[Value<'_>], item: &[u8]) -> Result<(), Error> {
+        let [Value::Bytes(id), Value::Unsigned(number), parts] = fields else {
+            return Err(Error::Form);
+        };
+        let id = KeyId::from_bytes((*id).try_into().map_err(|_| Error::Form)?);
+        let held = Item::from_number(*number).ok_or(Error::Form)?;
+        let sealed = match parts {
+            Value::Null => None,
+            Value::Array(parts) => match parts.as_slice() {
+                [Value::Bytes(encapsulation), Value::Bytes(ciphertext)] => {
+                    Some(Sealed::from_parts(id, held, encapsulation, ciphertext).ok_or(Error::Form)?)
+                }
+                _ => return Err(Error::Form),
+            },
+            _ => return Err(Error::Form),
+        };
+        self.report
+            .key(id, held, sealed.as_ref().map(Sealed::parts), self.limits)?;
+        self.keys.add(item);
+        self.sealed.extend(sealed);
+        self.step = Step::Keys;
+        Ok(())
+    }
+
     fn signed(&mut self, fields: &[Value<'_>]) -> Result<(), Error> {
         self.flush_records();
         if !self.entries.is_empty() {
@@ -1012,7 +1135,16 @@ impl Importer {
         let Some((Value::Text(MANIFEST), items)) = items.split_first() else {
             return Err(Error::Form);
         };
-        let Some((values, [head, time, Value::Array(kinds), Value::Array(journal)])) = items.split_first_chunk::<5>()
+        let Some((
+            values,
+            [
+                head,
+                time,
+                Value::Array(kinds),
+                Value::Array(journal),
+                Value::Array(keys),
+            ],
+        )) = items.split_first_chunk::<5>()
         else {
             return Err(Error::Form);
         };
@@ -1028,6 +1160,10 @@ impl Importer {
         (*count == self.journal.count).ok_or(Error::Count(None))?;
         (*digest == self.journal.digest.finish()).ok_or(Error::Digest(None))?;
         (head == self.head).ok_or(Error::Journal(journal::Error::Changed(head.sequence)))?;
+        let [Value::Unsigned(count), Value::Bytes(digest)] = keys.as_slice() else {
+            return Err(Error::Form);
+        };
+        (*count == self.keys.count && *digest == self.keys.digest.finish()).ok_or(Error::Keys)?;
         let mut listed = kinds.iter();
         for kind in held() {
             let Some(Value::Array(listing)) = listed.next() else {
@@ -1131,18 +1267,21 @@ impl Importer {
             report: Report {
                 records: held().map(|kind| (kind, self.found(kind).0)).collect(),
                 entries: self.journal.count,
+                ..self.report
             },
+            sealed: self.sealed,
         })
     }
 }
 
 /// A stream that the importer checked whole: its key, its relying-party ID, its signature, and the count and digest of
-/// each kind and of the journal. Only it activates the destination ([`driver::Driver::import`]).
+/// each kind, of the journal, and of the keys. Only it activates the destination ([`driver::Driver::import`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     mark: Mark,
     head: Mark,
     report: Report,
+    sealed: Vec<Sealed>,
 }
 
 impl Checked {
@@ -1150,6 +1289,13 @@ impl Checked {
     #[must_use]
     pub const fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// The sealed keys and secrets of the stream. Open each one in the custody of the destination
+    /// ([`Custody::open`](crate::custody::Custody::open)) before its start.
+    #[must_use]
+    pub fn sealed(&self) -> &[Sealed] {
+        &self.sealed
     }
 
     /// The low-water mark and the journal head of the stream.

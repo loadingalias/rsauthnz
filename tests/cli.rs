@@ -948,7 +948,14 @@ fn a_moved_authority_refuses_a_used_bootstrap_value_and_issues_each_serial_above
         authority,
         rp: &rp,
     };
-    moved::moved(source, &issuer, sign, now(), at(Duration::from_secs(10)));
+    moved::moved(
+        source,
+        &issuer,
+        sign,
+        |_| Vec::new(),
+        now(),
+        at(Duration::from_secs(10)),
+    );
 
     let later = at(Duration::from_secs(20));
     let again = Serial(world.driver.allocate().unwrap());
