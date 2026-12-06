@@ -692,7 +692,7 @@ checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
 [[package]]
 name = "rscrypto"
 version = "0.13.0"
-source = "git+https://github.com/loadingalias/rscrypto?branch=main#6cb8753082214841e1da576ede87828799b71590"
+source = "git+https://github.com/loadingalias/rscrypto?branch=main#a0a0d9c80fcd6e5993ba53da4dc145136cbde79c"
 
 [[package]]
 name = "rscrypto-rustls"
