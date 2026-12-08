@@ -1,14 +1,16 @@
 //! The payment agent of the operation approval example. It talks to the bank on `http://localhost:8090`.
 //!
 //! ```sh
-//! cargo run --locked -p operation-approval --bin payment-agent -- pair CODE
+//! cargo run --locked -p operation-approval --bin payment-agent -- pair
 //! cargo run --locked -p operation-approval --bin payment-agent -- pay AMOUNT PAYEE
 //! ```
 //!
-//! The agent keeps its key and its identity in `.rsauthnz-payment-agent` in the home directory.
+//! `pair` reads the pairing code from standard input, so the code never enters the process arguments, where another
+//! process can read it. The agent keeps its key and its identity in `.rsauthnz-payment-agent` in the home directory.
 
 #[cfg(not(target_os = "linux"))]
 use core::time::Duration;
+use std::io::{BufRead as _, Read as _};
 use std::sync::Arc;
 
 use operation_approval::agent::{Agent, Answer, Client};
@@ -19,7 +21,10 @@ use rsasync::clock::PhysicalClock;
 #[cfg(not(target_os = "linux"))]
 const STATED_BOUND: Duration = Duration::from_secs(1);
 
-const USAGE: &str = "Use: payment-agent pair CODE, or payment-agent pay AMOUNT PAYEE, with AMOUNT in euros.";
+const USAGE: &str = "Use: payment-agent pair, with the pairing code on standard input, or payment-agent pay AMOUNT PAYEE, with AMOUNT in euros.";
+
+/// The most bytes of the line that holds the pairing code. A code has 37 bytes.
+const CODE_LINE_MAX: u64 = 64;
 
 /// A command of the agent.
 enum Command {
@@ -45,7 +50,14 @@ async fn main() -> Result<(), Error> {
     let mut random = rsauthnz::random::system();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["pair", code] => Command::Pair((*code).to_owned()),
+        ["pair"] => {
+            println!("Paste the pairing code of the owner, then press Return.");
+            let mut line = String::new();
+            let read = std::io::stdin().lock().take(CODE_LINE_MAX + 1).read_line(&mut line)?;
+            (u64::try_from(read).is_ok_and(|read| read <= CODE_LINE_MAX))
+                .ok_or("the line of the pairing code is too long")?;
+            Command::Pair(line.trim_end_matches(['\n', '\r']).to_owned())
+        }
         ["pay", amount, payee] => {
             let payment = Payment::new(PaymentId::draw(&mut random), amount, payee);
             Command::Pay(payment.ok_or("a payment is like 120.00 DE89370400440532013000")?)

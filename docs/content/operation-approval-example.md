@@ -35,13 +35,16 @@ Run each command from the root of the repository.
    and serves until you stop it with Ctrl-C.
 2. Open `http://localhost:8090`. Sign up with a name and a passkey, then sign in.
 3. Select **Make a pairing code**, and copy the code. It needs a sign-in in the last 5 minutes.
-4. In a second terminal, pair the agent with the code:
+4. In a second terminal, start the pairing:
 
    ```sh
-   cargo run --locked -p operation-approval --bin payment-agent -- pair pair_0123456789abcdef0123456789abcdef
+   cargo run --locked -p operation-approval --bin payment-agent -- pair
    ```
 
-   It prints: Paired. Allow payments on the page of the bank, then run `pay`.
+   It prints `Paste the pairing code of the owner, then press Return.` Paste the code, such as
+   `pair_0123456789abcdef0123456789abcdef`, and press Return. The agent reads the code from standard input, so the code
+   never enters the process arguments, where another process of the host can read it. The agent refuses a code in
+   its arguments. It prints: Paired. Allow payments on the page of the bank, then run `pay`.
 5. Reload the page of the bank. In **Budget for each week, in EUR** and **Approve each payment over, in EUR**, keep
    `500.00` and `100.00`, or type other amounts with two decimals. Select **Allow payments for 4 weeks** for
    `payment-agent`. It needs a sign-in in the last 5 minutes, as the pairing code does. The list shows
