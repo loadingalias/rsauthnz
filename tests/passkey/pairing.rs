@@ -32,7 +32,12 @@ impl World {
 
     /// The proposal of the pairing of `pairing` at `seconds`.
     fn pair(&mut self, pairing: &Pairing, seconds: u64) -> Result<(Proposal, Plan, Identity), Error> {
-        ready(self.agents.pair(&mut self.site.node.memory, pairing, at(seconds))).map_err(refused)
+        let node = &mut self.site.node;
+        ready(
+            self.agents
+                .pair(&mut node.memory, pairing, at(seconds), &mut node.driver),
+        )
+        .map_err(refused)
     }
 
     /// The identity of the pairing of `pairing`, after a lost reply.

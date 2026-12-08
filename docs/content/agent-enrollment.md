@@ -340,7 +340,8 @@ verification.
 2. Commit the proposal and its plan. The commit ends the identity, its grant, and its entry under the owner at the
    versions that the proposal read.
 
-After the commit, `agents.identity`, a rotation, and a second revocation refuse with `Error::NotEnrolled`. The
+After the commit, `agents.identity`, a rotation, and a second revocation refuse with `Error::NotEnrolled`. To end
+each agent of the owner at once, use the [one stop](grants.md#stop-each-agent-at-once). The
 proposal reads the session, so a revocation from a session that ended refuses at the commit. A revocation by another
 human also refuses with `Error::NotEnrolled`, so the answer tells no other human that the agent exists.
 

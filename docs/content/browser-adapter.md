@@ -68,6 +68,7 @@ With the route set, each journey is one call:
 | `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |
 | `approvalReview(instance)` | `/approvals/review` | On the approval page: the pending instance for its owner, `{ instance, agent, audience, action, resource, operation, expires, options }`. `instance` defaults to `?instance=` of the page. The [approval component](#show-an-approval-with-the-component) renders the card of `operation`. A page that renders its own card shows the title, and each field with its label and its value, as text |
 | `approvalApprove(review)` | `/approvals/approve` | The approval of the instance of `review` with a passkey and user verification, then `{}` |
+| `approvalDeny(review)` | `/approvals/deny` | The denial of the instance of `review`, then `{}`. Each new request of its agent refuses until the end of its cool-down |
 
 `addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).
 [Quickstart: passkeys and sessions](quickstart.md) gives a complete page with these calls.
@@ -148,19 +149,21 @@ The card shows the title of the type, and each field with its label and its valu
 times for the `lang` of the element or of its nearest ancestor. Give the page the language of the labels of the type.
 An amount shows its exact digits, also above 2^53 − 1. A text field shows as quoted text, followed by "from the
 request". [Declare a type of operation](operation-approval.md#declare-a-type-of-operation) gives the card of each
-kind. A card with a value that its kind cannot render shows nothing and no button.
+kind. Below the card, the element shows two buttons: **Approve with a passkey** and **Deny**. A card with a value that
+its kind cannot render shows nothing and no button.
 
 Each event bubbles:
 
 | Event | When | `detail` |
 | --- | --- | --- |
-| `reviewed` | The card and its button show | The answer of `approvalReview`. Show the context of the request beside the card, such as the agent |
+| `reviewed` | The card and its buttons show | The answer of `approvalReview`. Show the context of the request beside the card, such as the agent |
 | `approved` | The approval committed | None |
-| `failed` | The review or the approval failed, or the card cannot render | The error: a `Problem` of the routes, a `DOMException` of the passkey step, or another `Error` for a card that the element cannot render |
+| `denied` | The denial committed | None |
+| `failed` | The review, the approval, or the denial failed, or the card cannot render | The error: a `Problem` of the routes, a `DOMException` of the passkey step, or another `Error` for a card that the element cannot render |
 
-After a `DOMException` of the passkey step, such as a cancel, the element sent nothing, so the button stays for a new
-attempt. After a `Problem`, the button goes, and the status shows the action of its recovery. The element never sends
-an approval again by itself.
+After a `DOMException` of the passkey step, such as a cancel, the element sent nothing, so the buttons stay for a new
+attempt. After a `Problem`, the buttons go, and the status shows the action of its recovery. The element never sends
+an approval or a denial again by itself.
 
 The element has no inline script and no inline style: its style is a constructed style sheet. Thus it runs under
 `Content-Security-Policy: default-src 'self'`. The card takes the color and the font of the page. The words of the

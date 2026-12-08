@@ -228,3 +228,30 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
     );
     assert_eq!(site.spent().await, 10_000);
 }
+
+/// Contract: the owner denies a payment over the threshold on the approval page. The agent that waits learns the denial,
+/// the bank charges nothing, and the next payment of the agent over the threshold refuses until the end of the
+/// cool-down.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_denies_a_payment_and_the_agent_stops() {
+    let mut site = Site::start("denial").await;
+    let mut agent = site.agent(50_000, 10_000).await;
+    let mut random = ChaCha20Rng::from_seed([10; 32]);
+    let large = payment(&mut random, "120.00");
+    let Answer::Asked(asked) = agent.pay(&large, None).await.expect("an answer") else {
+        panic!("the bank asks the owner to approve a payment over the threshold");
+    };
+    let instance = asked.instance.as_str();
+    let body = format!(r#"{{"instance":"{instance}"}}"#);
+    let denied = site
+        .owner
+        .browser
+        .accepted(&site.router, "/approvals/deny", body.as_bytes());
+    assert_eq!(denied.await, "{}");
+    let stopped = agent.wait(instance).await.expect_err("a denial");
+    assert_eq!(stopped.to_string(), "the owner denied the payment");
+    assert_eq!(site.spent().await, 0);
+    let again = payment(&mut random, "130.00");
+    let refused = agent.pay(&again, None).await.expect("an answer");
+    assert_matches!(refused, Answer::Refused(StatusCode::CONFLICT, _));
+}

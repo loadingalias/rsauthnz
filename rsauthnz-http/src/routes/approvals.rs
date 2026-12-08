@@ -5,6 +5,7 @@ use http::{Request, Response};
 use rsauthnz::approval::{
     self, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, Status, Type,
 };
+use rsauthnz::auth;
 use rsauthnz::id::{Action, OperationType, Resource};
 use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
@@ -63,16 +64,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    /// The status of an instance, for its agent: `{"status":"pending"}` or `{"status":"approved"}`.
+    /// The status of an instance, for its agent: `{"status":"pending"}`, `{"status":"approved"}`, or
+    /// `{"status":"denied"}`.
     pub(super) async fn approval_status<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
         let [instance] = fields(machine_json(request, BODY_BYTES_MAX)?, ["instance"])?;
-        let status = self.auth.approval_status(&InstanceId::parse(&instance)?).await;
-        let status = match status.map_err(problem)? {
-            Status::Pending => "pending",
-            Status::Approved => "approved",
+        let status = match self.auth.approval_status(&InstanceId::parse(&instance)?).await {
+            Ok(Status::Pending) => "pending",
+            Ok(Status::Approved) => "approved",
+            Err(auth::Error::Approval(approval::Error::Denied)) => "denied",
+            Err(error) => return Err(problem(error)),
         };
         reply(|place| place.object(|out| out.member("status").str(status)))
     }
@@ -107,6 +110,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 })
             })
         })
+    }
+
+    /// The denial of an instance by its owner: `{}` after its commit.
+    pub(super) async fn approval_deny<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [instance] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["instance"])?;
+        let id = InstanceId::parse(&instance)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.approval_deny(&access, &id).await.map_err(problem)?;
+        Ok(done())
     }
 
     /// The approval of the instance of the query `?instance=…` by its owner, with the passkey assertion of the body:

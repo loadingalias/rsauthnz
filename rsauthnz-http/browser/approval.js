@@ -1,7 +1,7 @@
 // The approval component of rsauthnz: the element `<rsauthnz-approval>`, the card of one pending operation and its
 // approval with a passkey, with no dependency. Each kind of field has one renderer, which gives text, never markup. A
 // card with a value that its kind cannot render shows nothing, so the element approves nothing that it did not show.
-import { approvalApprove, approvalReview } from "./rsauthnz.js";
+import { approvalApprove, approvalDeny, approvalReview } from "./rsauthnz.js";
 
 // A constructed style sheet, which a Content Security Policy with no inline style admits. Color and font come from
 // the page.
@@ -35,11 +35,12 @@ const FAILED = {
   verify: "Sign in again, then load this page again.",
 };
 
-/** `<rsauthnz-approval>`: the card of the pending approval `instance` (attribute; default `?instance=` of the page)
- * and a button that approves it with a passkey and user verification. The card shows the title of the type, and each
+/** `<rsauthnz-approval>`: the card of the pending approval `instance` (attribute; default `?instance=` of the page),
+ * a button that approves it with a passkey and user verification, and a button that denies it. The card shows the title of the type, and each
  * field with its label and its value, formatted for the `lang` of the page. A time shows in the zone of the device, or
  * in the IANA zone of the attribute `time-zone`, such as the zone of the account. Events: `reviewed` after the card
- * shows (`detail`: the answer of `approvalReview`), `approved` after the commit, and `failed` (`detail`: the error). */
+ * shows (`detail`: the answer of `approvalReview`), `approved` and `denied` after the commit, and `failed` (`detail`: the
+ * error). */
 export class Approval extends HTMLElement {
   #started = false;
 
@@ -62,26 +63,40 @@ export class Approval extends HTMLElement {
       const shown = card(review.operation, lang, time);
       const ends = time.format(new Date(review.expires * 1000));
       const approve = element("button", "Approve with a passkey");
-      approve.type = "button";
+      const deny = element("button", "Deny");
+      const buttons = [approve, deny];
+      const settle = (state) => buttons.forEach((button) => (button.disabled = state));
+      const done = (text, event) => {
+        buttons.forEach((button) => button.remove());
+        status.textContent = text;
+        this.dispatchEvent(new CustomEvent(event, { bubbles: true }));
+      };
+      for (const button of buttons) button.type = "button";
       approve.onclick = () => {
-        approve.disabled = true;
+        settle(true);
         approvalApprove(review).then(
-          () => {
-            approve.remove();
-            status.textContent = "Approved.";
-            this.dispatchEvent(new CustomEvent("approved", { bubbles: true }));
-          },
+          () => done("Approved.", "approved"),
           (error) => {
             // The passkey step sent nothing, so the person can try again. After a request, the outcome is the server's.
-            if (error instanceof DOMException) approve.disabled = false;
-            else approve.remove();
+            if (error instanceof DOMException) settle(false);
+            else buttons.forEach((button) => button.remove());
+            failed(error);
+          },
+        );
+      };
+      deny.onclick = () => {
+        settle(true);
+        approvalDeny(review).then(
+          () => done("Denied.", "denied"),
+          (error) => {
+            buttons.forEach((button) => button.remove());
             failed(error);
           },
         );
       };
       status.textContent = `This request ends at ${ends}.`;
       root.prepend(shown);
-      root.append(approve);
+      root.append(...buttons);
       this.dispatchEvent(new CustomEvent("reviewed", { bubbles: true, detail: review }));
     }).catch(failed);
   }

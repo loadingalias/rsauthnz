@@ -68,7 +68,7 @@ const FORM: &str = "rsauthnz.grant.2";
 const OWNER: &str = "rsauthnz.grant.owner.1";
 
 /// The first item of the record form of the entry of an agent under its owner.
-const ENTRY_FORM: &str = "rsauthnz.grant.agent.1";
+const ENTRY_FORM: &str = "rsauthnz.grant.agent.2";
 
 /// The actions of the audit records.
 const ISSUE: &str = "grant.issue";
@@ -546,7 +546,8 @@ impl Grants {
     /// at the first key. Show it on the active-access page with the sessions of [`crate::session::Sessions::list`].
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PAGE_MAX`] records: for each
-    /// agent, its grant, the last use of the grant, and its entry, next to each other. A full page that ends within the
+    /// agent, its grant, the last use of the grant, and its entry, next to each other. One keyed read of the anchor of
+    /// the agents of the owner: an agent of an anchor that a stop ended is not listed. A full page that ends within the
     /// records of an agent leaves that agent to the next page. Then one store call for each
     /// [`READ_KEYS_MAX`](crate::store::READ_KEYS_MAX) budgets of the grants of the page.
     ///
@@ -565,6 +566,11 @@ impl Grants {
         let owner = access.session().account();
         let prefix = store::prefix(Kind::Grant, &locator(&self.authority, owner));
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
+        let anchor = store
+            .read(&self.agents.anchor_key(owner))
+            .await
+            .map_err(Failure::Store)?;
+        let anchor = anchor.map(|record| record.version);
         let full = records.len() == PAGE_MAX;
         let mut records = &records[..];
         if full && let Some((last, _)) = records.last() {
@@ -584,11 +590,15 @@ impl Grants {
                     _ => return Err(Error::Record.into()),
                 }
             }
-            let Some((agent, name, route, created)) = entry else {
+            let Some((agent, name, route, created, bound)) = entry else {
                 // A last use whose agent ended stays until its own end.
                 grant.is_none().ok_or(Error::Record)?;
                 continue;
             };
+            if anchor.as_ref() != Some(&bound) {
+                // The one stop of the owner ended the agent: its records stay, and serve nothing.
+                continue;
+            }
             if let Some(grant) = &mut grant {
                 (grant.agent == agent && grant.owner == *owner).ok_or(Error::Record)?;
                 if let Some((revision, window)) = used {
@@ -828,6 +838,7 @@ pub(crate) fn enter(
         Value::Text(&identity.name),
         Value::Unsigned(identity.created.as_secs()),
         Value::Unsigned(route.number()),
+        identity.anchor.to_cbor(),
     ]);
     proposal.change(Change::Write {
         key,
@@ -839,7 +850,10 @@ pub(crate) fn enter(
 
 /// The agent, the name, the route, and the time of the entry record `record`, or `None` for another form within
 /// `limits`.
-fn entry_parse(record: &Record, limits: Limits) -> Option<(Id<Agent>, String, agent::Route, Duration)> {
+fn entry_parse(
+    record: &Record,
+    limits: Limits,
+) -> Option<(Id<Agent>, String, agent::Route, Duration, AuthorityVersion)> {
     let value = cbor::decode(&record.data, limits).ok()?;
     let Value::Array(items) = &value else {
         return None;
@@ -850,6 +864,7 @@ fn entry_parse(record: &Record, limits: Limits) -> Option<(Id<Agent>, String, ag
         Value::Text(name),
         Value::Unsigned(created),
         Value::Unsigned(route),
+        anchor,
     ] = items.as_slice()
     else {
         return None;
@@ -859,6 +874,7 @@ fn entry_parse(record: &Record, limits: Limits) -> Option<(Id<Agent>, String, ag
         (*name).into(),
         agent::Route::from_number(*route)?,
         Duration::from_secs(*created),
+        AuthorityVersion::from_cbor(anchor).ok()?,
     ))
 }
 

@@ -511,7 +511,7 @@ pub(super) fn run(
         check(&resumed, &evidence, boundary).err() == stale && check(&resumed, &evidence, at(36)).err() == stale,
         || "a narrower or earlier reading revived an ended window".into(),
     )?;
-    let mut ended = Trust::resume(profile, &resumed.checkpoint().ok_or("missing clock record")?)?;
+    let mut ended = Trust::resume(profile.clone(), &resumed.checkpoint().ok_or("missing clock record")?)?;
     expect(
         install(&mut ended, &current, at(36)) == Err(trust::Error::Stale),
         || "a restart extended the disconnected window".into(),
@@ -519,6 +519,26 @@ pub(super) fn run(
     cases.push((
         "offline grant deadlines",
         Ok("the grant and disconnected window expire at their original ends, with a 14-second residual bound".into()),
+    ));
+
+    // The one stop of the owner (A447): the next snapshot signs no member for the agent, so an offline check refuses.
+    tick.store(38, Ordering::Relaxed);
+    site.grant(at(70).estimate(), &permits)?;
+    let evidence = site.present(site.credential(random)?.as_bytes(), random)?;
+    let mut stopped = Trust::new(profile);
+    install(&mut stopped, &site.snapshot(at(38), random)?, at(38))?;
+    let served = check(&stopped, &evidence, at(38)).is_ok();
+    ready(site.auth.stop_agents(&site.access))??;
+    // The reader fetches again when its snapshot is due: 12 seconds after the last one.
+    tick.store(51, Ordering::Relaxed);
+    install(&mut stopped, &site.snapshot(at(51), random)?, at(51))?;
+    expect(
+        served && check(&stopped, &evidence, at(51)).err() == Some(OfflineError::Grant(grant::Error::NoGrant)),
+        || "a snapshot after the stop served the agent".into(),
+    )?;
+    cases.push((
+        "offline grant stop",
+        Ok("the first snapshot after the one stop of the owner refuses each agent".into()),
     ));
     Ok(())
 }

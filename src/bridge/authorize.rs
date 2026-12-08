@@ -13,7 +13,7 @@ use rscrypto::ChaCha20Rng;
 
 use super::{Bridge, Client, DETAILS_TYPE, Error, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id, release};
 use crate::account::Fresh;
-use crate::agent::Route;
+use crate::agent::{Anchor, Route};
 use crate::authz::Policy;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
@@ -271,7 +271,9 @@ impl Bridge {
     /// Proposes the approval of `authorization` by the human of `fresh`: the grant of `permissions` at the resource of
     /// the request until `deadline`. The grant keeps only the permissions that `policy` permits the human now, and
     /// binds the policy version. One commit writes a new client agent of the client, owned by the human
-    /// ([`crate::agent::Holder::Client`]), its grant at a revision from `driver`, and an authorization code that ends
+    /// ([`crate::agent::Holder::Client`]) that binds `anchor`, the anchor of the agents of the human
+    /// ([`Agents::anchor`](crate::agent::Agents::anchor)), its grant at a revision from `driver`, and an authorization
+    /// code that ends
     /// after [`CODE_LIFETIME`](super::CODE_LIFETIME). The code binds the client, the redirect URI, and the code
     /// challenge. Give the outcome of the commit to [`Approved::release`] for the redirect to the client. When the
     /// human declines, redirect to [`Authorization::deny`] and commit nothing.
@@ -292,6 +294,7 @@ impl Bridge {
         permissions: &[Permission],
         deadline: Duration,
         policy: &(impl Policy + ?Sized),
+        anchor: &Anchor,
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
@@ -309,7 +312,10 @@ impl Bridge {
             .permitted(owner, &draft, policy, now)
             .map_err(Error::Grant)?;
         let client = &authorization.client;
-        let (identity, identity_key) = self.grants.agents.client(owner, &client.id, &client.name, now, random);
+        let (identity, _) = self
+            .grants
+            .agents
+            .client(owner, &client.id, &client.name, anchor, now, random);
         let audit = Audit {
             actor: Principal::Human(owner.clone()),
             action: Id::new("rsauthnz", APPROVE).expect("the action is a valid identifier"),
@@ -325,18 +331,8 @@ impl Bridge {
         let mut proposal =
             Proposal::new(operation.clone(), audit, &request, self.grants.limits).map_err(Error::Transition)?;
         fresh.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Absent(identity_key.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key: identity_key,
-                version: identity.version.clone(),
-                end: None,
-                data: identity.form(),
-            })
-            .map_err(Error::Transition)?;
-        grant::enter(&mut proposal, &self.grants.authority, &identity, Route::Client).map_err(Error::Transition)?;
+        let bound = self.grants.agents.bind(&mut proposal, &identity, Route::Client, anchor);
+        bound.map_err(Error::Transition)?;
         let revision = driver.allocate().map_err(Error::Driver)?;
         let grant = self.grants.revision(
             owner,

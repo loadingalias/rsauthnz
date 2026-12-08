@@ -19,3 +19,4 @@ offline grant scope: ok audience, key, action, resource, policy, and owner are c
 offline grant change and restart: ok the new revision supersedes the old one, the protected deadline and clock survive restart
 offline grant revocation: ok the next chunk refuses, including after restart
 offline grant deadlines: ok the grant and disconnected window expire at their original ends, with a 14-second residual bound
+offline grant stop: ok the first snapshot after the one stop of the owner refuses each agent

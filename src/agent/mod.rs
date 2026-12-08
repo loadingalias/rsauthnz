@@ -76,7 +76,7 @@ use crate::crypto;
 use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::session::Access;
-use crate::store::driver::Plan;
+use crate::store::driver::{self, Driver, Plan};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{
@@ -128,8 +128,9 @@ pub(crate) const SLOTS: usize = 1 + 8;
 
 /// The first item of each CBOR form of this module. The number changes with the form.
 const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.3";
-const AGENT_FORM: &str = "rsauthnz.agent.3";
-const CLIENT_FORM: &str = "rsauthnz.agent.client.1";
+const AGENT_FORM: &str = "rsauthnz.agent.4";
+const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
+const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
 const ROTATION_FORM: &str = "rsauthnz.agent.rotation.2";
 
 /// The actions of the audit records.
@@ -140,6 +141,7 @@ const ENROLL: &str = "agent.enroll";
 const DECLINE: &str = "agent.decline";
 const ROTATE: &str = "agent.rotate";
 const REVOKE: &str = "agent.revoke";
+const STOP: &str = "agent.stop";
 
 /// The letters of a user code: the base20 alphabet of RFC 8628, section 6.1, with no vowel, so no code spells a word.
 const LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
@@ -714,6 +716,9 @@ pub struct Identity {
     pub generation: u64,
     /// The version of the identity record. A rotation writes a new one, and a revocation ends the record.
     pub version: AuthorityVersion,
+    /// The version of the anchor record of the agents of the owner at the enrollment. The one stop of the owner
+    /// ([`Agents::stop`]) ends that record, so each identity that binds it refuses from then on.
+    pub anchor: AuthorityVersion,
 }
 
 impl Identity {
@@ -746,9 +751,10 @@ impl Identity {
         out
     }
 
-    /// The record form of an enrolled agent: `["rsauthnz.agent.2", owner, key, name, created, workload]`, with
-    /// `created` in whole seconds and `workload` its issuer and its subject, or null. The record form of a client agent:
-    /// `["rsauthnz.agent.client.1", owner, client, name, created]`.
+    /// The record form of an enrolled agent: `["rsauthnz.agent.4", owner, key, name, created, workload, anchor]`, with
+    /// `created` in whole seconds, `workload` its issuer and its subject, or null, and `anchor` the version of the anchor
+    /// record of the agents of the owner. The record form of a client agent: `["rsauthnz.agent.client.2", owner, client,
+    /// name, created, anchor]`.
     pub(crate) fn form(&self) -> Box<[u8]> {
         match &self.holder {
             Holder::Key(key) => encode(&[
@@ -758,6 +764,7 @@ impl Identity {
                 Value::Text(&self.name),
                 Value::Unsigned(self.created.as_secs()),
                 workload_form(self.workload.as_ref()),
+                self.anchor.to_cbor(),
             ]),
             Holder::Client(client) => encode(&[
                 Value::Text(CLIENT_FORM),
@@ -765,6 +772,7 @@ impl Identity {
                 Value::Text(client),
                 Value::Text(&self.name),
                 Value::Unsigned(self.created.as_secs()),
+                self.anchor.to_cbor(),
             ]),
         }
         .into_boxed_slice()
@@ -777,7 +785,7 @@ impl Identity {
         let Value::Array(items) = &value else {
             return None;
         };
-        let (owner, holder, name, created, workload) = match items.as_slice() {
+        let (owner, holder, name, created, workload, anchor) = match items.as_slice() {
             [
                 Value::Text(AGENT_FORM),
                 owner,
@@ -785,12 +793,14 @@ impl Identity {
                 Value::Text(name),
                 Value::Unsigned(created),
                 workload,
+                anchor,
             ] => (
                 owner,
                 Holder::Key(Box::new((*key).try_into().ok()?)),
                 name,
                 created,
                 workload_parse(workload)?,
+                anchor,
             ),
             [
                 Value::Text(CLIENT_FORM),
@@ -798,7 +808,8 @@ impl Identity {
                 Value::Text(client),
                 Value::Text(name),
                 Value::Unsigned(created),
-            ] => (owner, Holder::Client((*client).into()), name, created, None),
+                anchor,
+            ] => (owner, Holder::Client((*client).into()), name, created, None, anchor),
             _ => return None,
         };
         Some(Self {
@@ -810,7 +821,34 @@ impl Identity {
             created: Duration::from_secs(*created),
             generation: u64::from_be_bytes(*record.version.coordinate().first_chunk::<8>()?),
             version: record.version.clone(),
+            anchor: AuthorityVersion::from_cbor(anchor).ok()?,
         })
+    }
+
+    /// Whether the anchor record `anchor` of the agents of the owner is the one that the identity binds: the owner did
+    /// not stop its agents since the enrollment.
+    pub(crate) fn anchored(&self, anchor: Option<&Record>) -> bool {
+        anchor.is_some_and(|anchor| anchor.version == self.anchor)
+    }
+}
+
+/// The anchor record of the agents of one owner, as an enrollment reads it: its current version, or the version of a
+/// new record when no record exists, as after a stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// The current record, at its version.
+    Current(AuthorityVersion),
+    /// No record: the enrollment writes one at this version, which the driver allocated above each dead version.
+    New(AuthorityVersion),
+}
+
+impl Anchor {
+    /// The version that the new identity binds.
+    #[must_use]
+    pub const fn version(&self) -> &AuthorityVersion {
+        match self {
+            Self::Current(version) | Self::New(version) => version,
+        }
     }
 }
 
@@ -1157,7 +1195,9 @@ impl Agents {
     /// an account approves the request, the finish gives [`Status::Waiting`] and writes nothing. Then it proposes the
     /// commit that consumes the request and writes the agent identity of [`Started::agent`], with the account of the
     /// approval as its owner and the key of the request. The proposal reads the account revision of the approval, so a
-    /// recovery of the account between the approval and the finish stops it. Its deadline is the end of the request.
+    /// recovery of the account between the approval and the finish stops it. The identity binds the anchor record of
+    /// the agents of the owner ([`Self::anchor`]): the proposal reads it, or writes a new one at a version from
+    /// `driver`, so a stop of the owner before the commit makes it conflict. Its deadline is the end of the request.
     /// Choose `operation`, and keep it for a lookup: after a lost response, read the identity
     /// ([`Self::identity`]).
     ///
@@ -1165,14 +1205,19 @@ impl Agents {
     /// request.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One request lookup, and for an approved request one
-    /// account revision lookup.
+    /// account revision lookup and one anchor lookup.
     ///
     /// # Errors
     ///
     /// [`Error::Request`] if no open request has `code` and `device`, or a recovery of the account of the approval ended
     /// the approval. [`Error::Redirect`] if a loopback request has no redirect code or another one, or a request of no
     /// loopback address has one. [`Error::Locked`], [`Error::Expired`], [`Error::Time`], [`Error::Record`], and
-    /// [`Failure::Store`] as for [`Self::request`]. [`Error::Transition`] for the proposal.
+    /// [`Failure::Store`] as for [`Self::request`]. [`Error::Driver`] if the driver allocates no anchor version, and
+    /// [`Error::Transition`] for the proposal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the two codes, the redirect, the time, the operation, and the driver of the anchor are each one input of one finish"
+    )]
     pub async fn finish<S: Store>(
         &self,
         store: &mut S,
@@ -1181,6 +1226,7 @@ impl Agents {
         redirect: Option<&RedirectCode>,
         now: Reading,
         operation: OperationId,
+        driver: &mut Driver,
     ) -> Result<Status, Failure<S::Error>> {
         let (key, record, pending) = self.open(store, code, now).await?;
         (pending.check == *code.check() && pending.device == device.digest()).ok_or(Error::Request)?;
@@ -1201,6 +1247,7 @@ impl Agents {
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
         proposal.until(record.end.ok_or(Error::Record)?);
+        let anchor = self.anchor(store, owner, driver).await?;
         let enrolled = Identity {
             agent: pending.agent.clone(),
             owner: owner.clone(),
@@ -1210,8 +1257,10 @@ impl Agents {
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
             version: self.version(1, &crypto::sha256(&*pending.key)),
+            anchor: anchor.version().clone(),
         };
-        self.bind(&mut proposal, &enrolled, route)?;
+        self.bind(&mut proposal, &enrolled, route, &anchor)
+            .map_err(Error::Transition)?;
         Ok(Status::Approved(proposal, Plan::default()))
     }
 
@@ -1267,8 +1316,9 @@ impl Agents {
     ///
     /// # Errors
     ///
-    /// [`Error::NotEnrolled`] if the store holds no identity of the agent, and [`Error::Record`] if its record has no
-    /// valid form. [`Error::Rotated`] if the new key is the current key: a rotation to it committed, for example
+    /// [`Error::NotEnrolled`] if the store holds no identity of the agent, or its owner stopped its agents
+    /// ([`Self::stop`]). [`Error::Record`] if its record has no valid form. [`Error::Rotated`] if the new key is the
+    /// current key: a rotation to it committed, for example
     /// before a lost response. [`Error::Signature`] if a signature does not verify with its key over the statement,
     /// also for a statement of another generation, or if the checks pass the limits. [`Error::Transition`] for the
     /// proposal, and [`Failure::Store`] if the read fails.
@@ -1282,6 +1332,10 @@ impl Agents {
         let key = self.agent_key(&rotation.agent);
         let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
         let mut identity = Identity::parse(&rotation.agent, &record, self.limits).ok_or(Error::Record)?;
+        let anchor_key = self.anchor_key(&identity.owner);
+        let anchor = read(store, &anchor_key).await?;
+        identity.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
+        let anchor = anchor.ok_or(Error::NotEnrolled)?;
         let current = identity.key().ok_or(Error::Client)?;
         (*current != *rotation.key).ok_or(Error::Rotated)?;
         let statement = Rotation::statement(&rotation.agent, current, &rotation.key, identity.generation);
@@ -1298,9 +1352,12 @@ impl Agents {
         let actor = Principal::Agent(rotation.agent.clone());
         let mut proposal = self.proposal(operation, actor, ROTATE, request, now)?;
         proposal.attribute(identity.owner.clone());
-        proposal
-            .read(Dependency::Version(key.clone(), record.version.clone()))
-            .map_err(Error::Transition)?;
+        for read in [
+            Dependency::Version(key.clone(), record.version.clone()),
+            Dependency::Version(anchor_key, anchor.version),
+        ] {
+            proposal.read(read).map_err(Error::Transition)?;
+        }
         identity.version = self.next(&record.version, &crypto::sha256(&*rotation.key))?;
         identity.holder = Holder::Key(rotation.key.clone());
         proposal
@@ -1380,6 +1437,7 @@ impl Agents {
         owner: &Id<Human>,
         client: &str,
         name: &str,
+        anchor: &Anchor,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> (Identity, Key) {
@@ -1394,6 +1452,7 @@ impl Agents {
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
             version: self.version(1, &crypto::sha256(client.as_bytes())),
+            anchor: anchor.version().clone(),
         };
         (identity, key)
     }
@@ -1402,15 +1461,20 @@ impl Agents {
     /// the agent reads it, so a key that no enrollment bound, that a rotation replaced, or that a revocation or a
     /// restore ended refuses.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed lookups: the identity, and the anchor record of
+    /// the agents of its owner.
     ///
     /// # Errors
     ///
-    /// [`Error::NotEnrolled`] if the store holds no identity of `agent`, [`Error::Record`] if its record has no valid
-    /// form, and [`Failure::Store`] if the read fails.
+    /// [`Error::NotEnrolled`] if the store holds no identity of `agent`, or its owner stopped its agents since its
+    /// enrollment ([`Self::stop`]). [`Error::Record`] if its record has no valid form, and [`Failure::Store`] if a read
+    /// fails.
     pub async fn identity<S: Store>(&self, store: &mut S, agent: &Id<Agent>) -> Result<Identity, Failure<S::Error>> {
         let record = read(store, &self.agent_key(agent)).await?.ok_or(Error::NotEnrolled)?;
-        Ok(Identity::parse(agent, &record, self.limits).ok_or(Error::Record)?)
+        let identity = Identity::parse(agent, &record, self.limits).ok_or(Error::Record)?;
+        let anchor = read(store, &self.anchor_key(&identity.owner)).await?;
+        identity.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
+        Ok(identity)
     }
 
     /// The key, the record, and the request of `code`, while it is open at `now` and not locked. Only the first 4
@@ -1509,26 +1573,115 @@ impl Agents {
         Id::new(self.authority.namespace(), value).expect("base64url text is a valid value")
     }
 
-    /// Adds to `proposal` the new identity `identity`, which enrolled on `route`, and its entry under its owner, each
-    /// read as absent.
-    fn bind(&self, proposal: &mut Proposal, identity: &Identity, route: Route) -> Result<(), Error> {
+    /// Adds to `proposal` the new identity `identity`, which enrolled on `route` under the anchor `anchor` of the agents
+    /// of its owner, and its entry under its owner, each read as absent. The proposal reads the anchor record at its
+    /// version, or writes a new one after reading its absence, so a stop of the owner before the commit makes it
+    /// conflict.
+    pub(crate) fn bind(
+        &self,
+        proposal: &mut Proposal,
+        identity: &Identity,
+        route: Route,
+        anchor: &Anchor,
+    ) -> Result<(), transition::Error> {
+        let anchor_key = self.anchor_key(&identity.owner);
+        match anchor {
+            Anchor::Current(version) => proposal.read(Dependency::Version(anchor_key, version.clone()))?,
+            Anchor::New(version) => {
+                proposal.read(Dependency::Absent(anchor_key.clone()))?;
+                let data = encode(&[Value::Text(ANCHOR_FORM), identity.owner.to_cbor()]).into_boxed_slice();
+                let write = Change::Write {
+                    key: anchor_key,
+                    version: version.clone(),
+                    end: None,
+                    data,
+                };
+                proposal.change(write)?;
+            }
+        }
         let key = self.agent_key(&identity.agent);
+        proposal.read(Dependency::Absent(key.clone()))?;
+        proposal.change(Change::Write {
+            key,
+            version: identity.version.clone(),
+            end: None,
+            data: identity.form(),
+        })?;
+        grant::enter(proposal, &self.authority, identity, route)
+    }
+
+    /// The key of the anchor record of the agents of `owner`: [`Kind::Agent`] with the SHA-256 digest of the canonical
+    /// CBOR form `["rsauthnz.agent.anchor.1", authority, owner]`.
+    pub(crate) fn anchor_key(&self, owner: &Id<Human>) -> Key {
+        let digest = crypto::sha256(&encode(&[
+            Value::Text(ANCHOR_FORM),
+            self.authority.to_cbor(),
+            owner.to_cbor(),
+        ]));
+        Kind::Agent.key(&digest).expect("a key of 33 bytes is valid")
+    }
+
+    /// The anchor record of the agents of `owner` for a new identity: its current version, or a new version from
+    /// `driver` when no record exists. The driver allocates above each dead version, so an anchor after a stop never
+    /// takes the version of the one that the stop ended.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Driver`] if the driver allocates no version, and [`Failure::Store`] if the read fails.
+    pub async fn anchor<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        driver: &mut Driver,
+    ) -> Result<Anchor, Failure<S::Error>> {
+        Ok(match read(store, &self.anchor_key(owner)).await? {
+            Some(record) => Anchor::Current(record.version),
+            None => {
+                let count = driver.allocate().map_err(Error::Driver)?;
+                let owner = encode(&[Value::Text(ANCHOR_FORM), owner.to_cbor()]);
+                Anchor::New(self.version(count, &crypto::sha256(&owner)))
+            }
+        })
+    }
+
+    /// Proposes the one stop of the signed-in human of `access`: the end of the anchor record of its agents. From the
+    /// commit on, each identity of an agent of the owner refuses with [`Error::NotEnrolled`] at its next check, each
+    /// grant of those agents serves nothing, and each pending approval of them refuses. The commit ends one record for
+    /// any number of agents, and the restore journal keeps the end, as it keeps each revocation. The owner enrolls and
+    /// grants again after it: the next enrollment writes a new anchor record. Its audit names the owner as the actor
+    /// and the action `rsauthnz:agent.stop`.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotEnrolled`] if the owner has no agent to stop. [`Error::Transition`] for the proposal, and
+    /// [`Failure::Store`] if the read fails.
+    pub async fn stop<S: Store>(
+        &self,
+        store: &mut S,
+        access: &Access,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<(Proposal, Plan), Failure<S::Error>> {
+        let owner = access.session().account();
+        let key = self.anchor_key(owner);
+        let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
+        let actor = Principal::Human(owner.clone());
+        let request = Value::Bytes(key.as_bytes());
+        let mut proposal = self.proposal(OperationId::random(random), actor, STOP, request, now)?;
+        access.gate(&mut proposal).map_err(Error::Transition)?;
         proposal
-            .read(Dependency::Absent(key.clone()))
+            .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key,
-                version: identity.version.clone(),
-                end: None,
-                data: identity.form(),
-            })
-            .map_err(Error::Transition)?;
-        grant::enter(proposal, &self.authority, identity, route).map_err(Error::Transition)
+        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        Ok((proposal, Plan::default()))
     }
 
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.agent.2", authority, agent]`.
+    /// `["rsauthnz.agent.4", authority, agent]`.
     fn agent_key(&self, agent: &Id<Agent>) -> Key {
         let digest = crypto::sha256(&encode(&[
             Value::Text(AGENT_FORM),
@@ -1647,6 +1800,8 @@ pub enum Error {
     Time(TimeError),
     /// The proposal refuses. The error gives the recovery.
     Transition(transition::Error),
+    /// The commit driver allocates no version of a new anchor record. The error gives the recovery.
+    Driver(driver::Error),
     /// The key set of the platform is missing or stale, or the reading refuses. Refresh the key set.
     Trust(trust::Error),
     /// The workload identity token refuses. The agent gets a new token.
@@ -1667,6 +1822,7 @@ impl Recover for Error {
         match self {
             Self::Request | Self::Expired | Self::Locked | Self::Approved | Self::Offer => Recovery::Restart,
             Self::Transition(error) => error.recovery(),
+            Self::Driver(error) => error.recovery(),
             Self::Malformed
             | Self::Name
             | Self::ShownCode
@@ -1711,6 +1867,7 @@ impl fmt::Display for Error {
             Self::Record => f.write_str("a record of agent enrollment has no valid form"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),
+            Self::Driver(error) => write!(f, "the commit driver refused: {error}"),
             Self::Trust(error) => write!(f, "the key set of the platform refused: {error}"),
             Self::Token(error) => write!(f, "the workload identity token refused: {error}"),
             Self::Credential(error) => write!(f, "the workload credential refused: {error}"),

@@ -259,6 +259,33 @@ The commit ends the grant at the revision that it read, so a change that read th
 revocation by another human refuses with `Error::NoGrant`. A revocation of the agent (`agents.revoke`) ends its grant
 in the same commit.
 
+## Stop each agent at once
+
+The **one stop** ends each agent of the owner and each of their grants in one commit: for example, after the owner
+finds that an agent leaked its key. The owner calls it from a signed-in session, with no fresh user verification, as
+a revocation.
+
+1. Check the session of the owner, and call `agents.stop(store, &access, now, random)`. On the short path, call
+   `auth.stop_agents(&access)`, or send `POST /agents/stop` with `{}`.
+2. Commit the proposal and its plan.
+
+Each owner has one anchor record of its agents, and each agent identity binds its version at the enrollment. The
+stop ends that record, so the commit has one change for any number of agents. Each check of an agent reads the anchor
+with its identity, its grant, and the retired set, in one store call, so a request pays no extra round trip:
+
+- A signed request, a native session, and a bridge token of an agent of the owner refuse with `Error::NotEnrolled` at
+  their next check. A refresh of a bridge token refuses too.
+- An operation or an enrollment that read the anchor before the stop conflicts at its commit.
+- The first trust snapshot after the stop signs no grant for each agent, so an offline verifier refuses within its
+  stated window.
+- A pending approval of an agent of the owner refuses at its approval.
+- The restore journal keeps the stop, as it keeps each revocation, so a restore from an older snapshot revives no
+  agent.
+
+The agents of other owners keep their access. After the stop, the list of the owner shows no agent, and the owner
+enrolls and grants again: the next enrollment writes a new anchor record. The records of each stopped agent stay in
+the store and serve nothing.
+
 ## The active-access page
 
 The active-access page of the owner shows the sessions and the agents together:
@@ -308,6 +335,7 @@ reviews the agents on this page and revokes each one that they did not add.
 | `Grants::new(authority, limits)` | The grants of the agents of one authority |
 | `grants.issue(store, &fresh, &agent, &draft, &policy, now, random, &mut driver)` | `(Proposal, Plan, Grant)`: an issue, or a change with a new revision |
 | `grants.revoke(store, &access, &agent, now, random)` | `(Proposal, Plan)` of the revocation by the owner |
+| `agents.stop(store, &access, now, random)`, `auth.stop_agents(&access)` | `(Proposal, Plan)` of the one stop of the owner; `Error::NotEnrolled` when the owner has no agent |
 | `grants.list(store, &access, after, now)` | The `Page` of the agents of the owner, each with its grant or none |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
 | `scope.enforce(store, &action, &resource, &policy, now)` | Checks the scope again at one use, such as one chunk of a stream |

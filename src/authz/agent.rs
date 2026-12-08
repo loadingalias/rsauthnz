@@ -74,8 +74,9 @@ pub async fn check_agent<S: Store>(
     let identity_key = grants.agents.identity_key(agent);
     let grant_key = grant::key(&grants.authority, owner, agent);
     let retired_key = crate::retire::key(&grants.authority);
-    let [identity, record, retired] = store
-        .read_keys([&identity_key, &grant_key, &retired_key])
+    let anchor_key = grants.agents.anchor_key(owner);
+    let [identity, record, retired, anchor] = store
+        .read_keys([&identity_key, &grant_key, &retired_key, &anchor_key])
         .await
         .map_err(Failure::Store)?;
     let retired = crate::retire::read(retired.as_ref(), grants.limits).map_err(|_| Error::Record)?;
@@ -83,6 +84,9 @@ pub async fn check_agent<S: Store>(
     let identity = identity.ok_or(Error::NotEnrolled)?;
     let current = Identity::parse(agent, &identity, grants.limits).ok_or(Error::Record)?;
     (current.owner == *owner).ok_or(Error::Owner)?;
+    // The one stop of the owner ended the anchor record that the identity binds.
+    current.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
+    let anchor = anchor.ok_or(Error::NotEnrolled)?;
     match (current.key(), artifact.confirmation) {
         (Some(key), Some(confirmation)) if claims.purpose == grant::purpose() => {
             (PublicKey::MlDsa65EcdsaP256(key).thumbprint() == confirmation).ok_or(Error::Key)?;
@@ -109,6 +113,7 @@ pub async fn check_agent<S: Store>(
         ends: grant.deadline,
         policy: grant.policy,
         identity: (identity_key, identity.version),
+        anchor: (anchor_key, anchor.version),
         grant: (grant_key, record.version),
         retired: (retired_key.clone(), retired.dependency(retired_key)),
         algorithms: (evidence.algorithm(), artifact.algorithm),
@@ -177,6 +182,9 @@ pub struct Granted {
     policy: AuthorityVersion,
     /// The key and the version of the identity record of the agent that the check read.
     identity: (Key, AuthorityVersion),
+    /// The key and the version of the anchor record of the agents of the owner that the check read
+    /// ([`Agents::stop`](crate::agent::Agents::stop)).
+    anchor: (Key, AuthorityVersion),
     /// The key and the version of the grant record that the check read.
     grant: (Key, AuthorityVersion),
     /// The key of the retired set of the authority, and its read.
@@ -199,13 +207,14 @@ impl Granted {
     /// at its next use. The scope keeps no copy of the state, so each call reads it from one store state
     /// ([`Store::read_keys`]).
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of three keys.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys.
     ///
     /// # Errors
     ///
     /// [`Error::Permission`] for another action or resource, [`Error::Policy`] for another policy version,
     /// [`Error::Expired`] if `now` permits a time at or after the deadline, and [`Error::Time`] if `now` has no known
-    /// bound. [`Error::NotEnrolled`] if the identity ended, [`Error::Key`] if a rotation changed it,
+    /// bound. [`Error::NotEnrolled`] if the identity ended or its owner stopped its agents, [`Error::Key`] if a rotation
+    /// changed it,
     /// [`Error::NoGrant`] if the grant ended, and [`Error::Revision`] if a change replaced it. [`Error::Retired`] if
     /// the authority retired an algorithm of the request. [`Failure::Store`] if the read fails.
     pub async fn enforce<S: Store>(
@@ -219,14 +228,15 @@ impl Granted {
         (*action == self.action && *resource == self.resource).ok_or(Error::Permission)?;
         (*policy.version() == self.policy).ok_or(Error::Policy)?;
         (now.latest().map_err(Error::Time)? < self.deadline).ok_or(Error::Expired)?;
-        let [identity, grant, retired] = store
-            .read_keys([&self.identity.0, &self.grant.0, &self.retired.0])
+        let [identity, grant, retired, anchor] = store
+            .read_keys([&self.identity.0, &self.grant.0, &self.retired.0, &self.anchor.0])
             .await
             .map_err(Failure::Store)?;
         let same = |record: Option<Record>, (_, read): &(Key, AuthorityVersion), ended, changed| {
             (record.ok_or(ended)?.version == *read).ok_or(changed)
         };
         same(identity, &self.identity, Error::NotEnrolled, Error::Key)?;
+        same(anchor, &self.anchor, Error::NotEnrolled, Error::NotEnrolled)?;
         same(grant, &self.grant, Error::NoGrant, Error::Revision)?;
         let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         let (proof, issuer) = self.algorithms;
@@ -354,6 +364,7 @@ impl Granted {
         proposal.attribute(self.owner.clone());
         for read in [
             Dependency::Version(self.identity.0.clone(), self.identity.1.clone()),
+            Dependency::Version(self.anchor.0.clone(), self.anchor.1.clone()),
             Dependency::Version(self.grant.0.clone(), self.grant.1.clone()),
             self.retired.1.clone(),
             Dependency::Policy(self.policy.clone()),

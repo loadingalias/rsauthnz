@@ -1,6 +1,6 @@
 //! The operation approvals of an [`Auth`] ([`crate::approval`]): the request of an agent for the approval of one
-//! operation, the review and the passkey approval of its owner, the status of an instance, and the consumption of the
-//! approval with the operation.
+//! operation, the review, the passkey approval, and the denial of its owner, the status of an instance, and the
+//! consumption of the approval with the operation.
 
 use super::{Auth, Error};
 use crate::approval::{self, Approvals, Approved, Instance, InstanceId, LIFETIME_MAX, Operation, Status, Type};
@@ -41,8 +41,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`Error::Approval`] for each refusal of [`Approvals::request`], such as [`approval::Error::NotRequired`] for an
-    /// operation that needs no approval, and [`approval::Error::Pending`] for an agent that holds
-    /// [`PENDING_MAX`](approval::PENDING_MAX) instances. [`Error::Store`] if a read fails. The errors of [`Auth::slot`]
+    /// operation that needs no approval, [`approval::Error::Pending`] for an agent that holds
+    /// [`PENDING_MAX`](approval::PENDING_MAX) instances, [`approval::Error::OwnerPending`] for an owner that holds
+    /// [`OWNER_PENDING_MAX`](approval::OWNER_PENDING_MAX), and [`approval::Error::CoolDown`] after a denial. [`Error::Store`]
+    /// if a read fails. The errors of [`Auth::slot`]
     /// and [`Slot::commit`](super::Slot::commit).
     pub async fn approval_request(
         &self,
@@ -109,6 +111,27 @@ impl<S: Store + Journal + Clone> Auth<S> {
         owner.ok_or(Error::Approval(approval::Error::Owner))?;
         slot.commit(proposal, plan, now).await?;
         Ok(approved)
+    }
+
+    /// The denial of the pending instance `id` by its owner, the account of `access`. It ends the instance and frees its
+    /// slots, and each new request of its agent refuses until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next
+    /// status read of the agent gives [`approval::Error::Denied`].
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Approvals::deny`] and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Approval`] for each refusal of [`Approvals::deny`], such as [`approval::Error::Owner`] for a session of
+    /// another account than the owner, and [`approval::Error::Instance`] for an instance that an approval ended. The
+    /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn approval_deny(&self, access: &Access, id: &InstanceId) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, _) = slot.parts();
+        let owner = access.session().account();
+        let (proposal, plan) = self.approvals().deny(store, owner, id, now).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
     }
 
     /// The status of the instance `id`, for the agent that waits for the approval of its owner

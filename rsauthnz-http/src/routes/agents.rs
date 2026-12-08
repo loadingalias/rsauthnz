@@ -250,6 +250,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
+    /// The one stop of the account: each of its agents and each of their grants end in one commit.
+    pub(super) async fn stop_agents<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        self.site.json_change(request, BODY_BYTES_MAX)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.stop_agents(&access).await.map_err(problem)?;
+        Ok(done())
+    }
+
     /// The agents of the account, each with its grant, the last use of the grant, and the current window of each budget,
     /// or with no grant.
     pub(super) async fn list_agents<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {

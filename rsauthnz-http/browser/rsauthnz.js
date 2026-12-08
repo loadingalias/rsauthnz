@@ -219,6 +219,11 @@ export async function approvalApprove(review, { signal } = {}) {
   return change(`/approvals/approve?instance=${review.instance}`, credential.toJSON(), { signal });
 }
 
+/** Denies the operation of `review`, the answer of `approvalReview`. The agent gets no approval, and each new request
+ * of the agent refuses until the end of its cool-down. */
+export const approvalDeny = (review, { signal } = {}) =>
+  change("/approvals/deny", { instance: review.instance }, { signal });
+
 /** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
  * session of the account ends, and the code too: give the person a new one. */
 export const recover = (name, code, { signal, consent } = {}) =>

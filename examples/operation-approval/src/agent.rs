@@ -300,7 +300,7 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// An instance that ended with no approval, and the errors of the bank.
+    /// An instance that the owner denied, an instance that ended with no approval, and the errors of the bank.
     pub async fn wait(&mut self, instance: &str) -> Result<(), Error> {
         let polls = LIFETIME_MAX.as_secs() / POLL_INTERVAL.as_secs() + 1;
         for _ in 0..polls {
@@ -310,10 +310,11 @@ impl Agent {
                 .then_some(())
                 .ok_or("the approval ended: ask again")?;
             let [state] = strings(&answer, ["status"]).ok_or("the answer has no status")?;
-            if state == "approved" {
-                return Ok(());
+            match &*state {
+                "approved" => return Ok(()),
+                "denied" => return Err("the owner denied the payment".into()),
+                _ => tokio::time::sleep(POLL_INTERVAL).await,
             }
-            tokio::time::sleep(POLL_INTERVAL).await;
         }
         Err("the owner did not approve in time".into())
     }

@@ -122,23 +122,29 @@ of the operation. The routes need the issuer key and the authorization policy of
    <script type="module" src="/rsauthnz-approval.js"></script>
    ```
 
-   The element reads the instance of `?instance=` of the page, shows its card, and approves it with a passkey and user
-   verification. Each kind has one renderer in the element, and no value becomes markup. A card with a value that its
+   The element reads the instance of `?instance=` of the page, shows its card, and has two buttons: **Approve with a
+   passkey**, which approves with a passkey and user verification, and **Deny**. Its events are `reviewed`,
+   `approved`, `denied`, and `failed`. Each kind has one renderer in the element, and no value becomes markup. A card with a value that its
    kind cannot render shows nothing, so the element approves nothing that it did not show.
 
    The review gives `operation` as `{"type","version","title","descriptor","fields"}`. Each field is
    `{"name","label","kind",…,"value"}`: an amount adds `unit` and `decimals`, a count `unit` and `unit_label`, a
    choice `choices`, and a text `max`. Each value is a string, as in the request. A page that renders its own card
-   calls `approvalReview()` and `approvalApprove(review)` of the browser adapter, and renders each value as text.
+   calls `approvalReview()`, `approvalApprove(review)`, and `approvalDeny(review)` of the browser adapter, and renders
+   each value as text.
 
    A session of another account than the owner gets `403`. A second approval refuses. An approval takes a place of
    its passkey in the admission of `Auth`, as a sign-in does ([Admit rsauthnz work](admission.md#admit-the-commits-of-an-auth)):
    when 8 approvals and sign-ins of one passkey wait or run (`share_max`), the next one gets `503`. A flood with one
    passkey thus leaves places for the approvals of each other owner.
-3. The agent asks `POST /approvals/status` with `{"instance"}` until the answer is `{"status":"approved"}`. The
-   identity of the instance is a capability for its status: 16 random bytes that only the agent and the owner know,
-   and the status tells nothing else. An instance that ended answers `409` with `{"recovery":"restart"}`: the agent
-   asks again.
+
+   The denial is `POST /approvals/deny` with `{"instance"}`, by the owner. One commit ends the instance and frees its
+   slots. Then each new `POST /approvals` of that agent answers `409` until the end of `approval::COOL_DOWN` (5
+   minutes). An approval and a denial of one instance read it at one version, so one of them commits.
+3. The agent asks `POST /approvals/status` with `{"instance"}` until the answer is `{"status":"approved"}`, or
+   `{"status":"denied"}`: then it stops the operation. The identity of the instance is a capability for its status: 16
+   random bytes that only the agent and the owner know, and the status tells nothing else. An instance that ended
+   answers `409` with `{"recovery":"restart"}`: the agent asks again.
 4. The agent sends the operation with the identity of the instance, in a form that your route defines. In the route,
    build the typed operation from the inputs of the route, check the request, charge the cost of the operation for a
    permission with a budget, consume the approval, and commit the operation with its changes:
@@ -182,9 +188,11 @@ The sections below give the same steps on the explicit path, with the store and 
 
    For a permission with a budget, the type needs a cost field in the unit of the budget, or the request refuses with
    `Error::Cost`. The cost is the value of that field. The lifetime is at most `LIFETIME_MAX` (5 minutes). The instance
-   ends at the earlier of `now` plus the lifetime and the end of the scope. The request reads the slots of the agent,
-   and the instance takes a free one at random. An agent that holds `PENDING_MAX` (8) instances gets `Error::Pending`:
-   it asks again after its owner approves and it consumes an approval, or after an instance ends. The proposal reads
+   ends at the earlier of `now` plus the lifetime and the end of the scope. Within the cool-down after a denial, the
+   request refuses with `Error::CoolDown(until)`. The request reads the slots of the agent and of its owner, and the
+   instance takes a free one of each at random. An agent that holds `PENDING_MAX` (8) instances gets `Error::Pending`,
+   and an agent whose owner holds `OWNER_PENDING_MAX` (16) across its agents gets `Error::OwnerPending`. The agent
+   asks again after an instance of the owner ends: at its consumption, its denial, or its end. The proposal reads
    the identity of the agent, its grant, and the policy version of the scope, so a revocation or a change of the grant
    before the commit refuses it. It reads the absence of the slot, so of two concurrent requests for one free slot, one
    commits and the other conflicts. Its audit names the agent as the actor, its owner, and the action
@@ -311,7 +319,9 @@ of bytes that nobody checked.
 | `auth.approval_request(&scope, &operation).await` | The pending `Instance` after its commit, on the short path |
 | `auth.approval_review(&access, &id).await` | The pending `Instance` for its owner, the account of the session |
 | `auth.approval_approve(&access, &id, &assertion).await` | The `Approved` receipt after the commit of the approval by the owner |
-| `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved` |
+| `auth.approval_deny(&access, &id).await` | The denial by the owner, the account of the session, after its commit |
+| `approvals.deny(store, &owner, &id, now).await` | `(Proposal, Plan)`: the proposal that denies the instance, ends its slots, and starts the cool-down of its agent |
+| `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved`, or `Error::Denied` |
 | `auth.approval_consume(&mut scope, &id, &operation).await` | The consumption of [`approvals.consume`](#run-the-approved-operation) with the store of `Auth` |
 | `Approvals::new(grants)` | The approvals of the grants of one authority |
 | `approvals.request(&mut store, &scope, &operation, lifetime, now, random).await` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it and its slot |
@@ -343,7 +353,10 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Form` | The bytes are not the canonical form of a request, an operation is longer than `OPERATION_BYTES_MAX`, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
 | `Error::Instance` | No pending instance has the identity: no commit wrote it, its approval consumed it, or a restore ended it. Also a text that is not of its form | The agent asks again |
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
-| `Error::Pending` | The agent holds `PENDING_MAX` (8) instances. Each ends at its consumption or its end | The agent asks again after one ends |
+| `Error::Pending` | The agent holds `PENDING_MAX` (8) instances. Each ends at its consumption, its denial, or its end | The agent asks again after one ends |
+| `Error::OwnerPending` | The owner holds `OWNER_PENDING_MAX` (16) instances across its agents | The agent asks again after one ends |
+| `Error::Denied` | The owner denied the instance | Stop the operation |
+| `Error::CoolDown(until)` | The owner denied an instance of the agent, and each new request refuses until `until`, in seconds since the Unix epoch | The agent asks again after `until` |
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
 | `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical operation, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
 | `Error::Owner` | The passkey, or on the short path the session, is of another account than the owner of the instance | Refuse |
@@ -374,9 +387,14 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 - A pending instance and an approval are not authority anchors. Their consumption writes no journal entry, and a
   restore ends each pending instance and each approval: the agent asks again.
 - The store keeps one record for each instance, with the descriptor of its type, and its approval at the same key, until
-  the end of the instance, at most 5 minutes. It keeps one slot record for each instance until its consumption or its end. Expiry removes both.
-- One agent holds at most `PENDING_MAX` (8) pending or approved instances. The limit bounds the records that one agent
-  can make its owner review. Another agent of the same owner has its own slots.
+  the end of the instance, at most 5 minutes. A denial keeps the denial at that key until the same end. The store
+  keeps one slot record of the agent and one of the owner for each instance until its consumption, its denial, or its
+  end, and one cool-down record of each denied agent until its end. Expiry removes each.
+- One agent holds at most `PENDING_MAX` (8) pending or approved instances, and one owner at most `OWNER_PENDING_MAX`
+  (16) across its agents. These limits bound the cards that agents can make one owner review. After a denial, the
+  agent waits for `COOL_DOWN` (5 minutes) before it asks again.
+- A denial pays for no anchor either. A restore ends each cool-down, as it ends each pending instance: a cool-down is
+  flood control, not authority.
 - The nonce is not a secret: it makes each challenge fresh, as WebAuthn requires.
 
 ## Support

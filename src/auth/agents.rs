@@ -191,8 +191,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent_pair(&self, pairing: &Pairing) -> Result<Identity, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
-        let (store, _, _) = slot.parts();
-        let (proposal, plan, identity) = self.inner.grants.agents.pair(store, pairing, now).await?;
+        let (store, driver, _) = slot.parts();
+        let (proposal, plan, identity) = self.inner.grants.agents.pair(store, pairing, now, driver).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(identity)
     }
@@ -222,7 +222,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent_finish(&self, finish: &Finish) -> Result<bool, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
+        let (store, driver, random) = slot.parts();
         let operation = OperationId::random(random);
         let agents = &self.inner.grants.agents;
         let status = agents
@@ -233,6 +233,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 finish.redirect.as_ref(),
                 now,
                 operation,
+                driver,
             )
             .await?;
         let Status::Approved(proposal, plan) = status else {
@@ -279,6 +280,24 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .agents
             .revoke(store, access, agent, now, random)
             .await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The one stop of the owner, the account of `access`: each agent of the owner and each of its grants end in one
+    /// commit ([`Agents::stop`](crate::agent::Agents::stop)). The owner enrolls and grants again after it.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and one commit, for any number of agents.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] with [`agent::Error::NotEnrolled`](crate::agent::Error::NotEnrolled) if the owner has no agent
+    /// to stop. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn stop_agents(&self, access: &Access) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let (proposal, plan) = self.inner.grants.agents.stop(store, access, now, random).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(())
     }
@@ -547,13 +566,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
-        let (_, driver, random) = slot.parts();
+        let (store, driver, random) = slot.parts();
+        let anchor = self.inner.grants.agents.anchor(store, fresh.account(), driver).await?;
         let approve = bridge.approve(
             &fresh,
             authorization,
             permissions,
             deadline,
             policy,
+            &anchor,
             now,
             random,
             driver,

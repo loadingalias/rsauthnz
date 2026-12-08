@@ -203,6 +203,7 @@ the seed or the time of the host.
 | `offline grant change and restart` | A new revision replaces the old one. Restart preserves the deadline and clock |
 | `offline grant revocation` | The next stream chunk refuses after revocation |
 | `offline grant deadlines` | The original deadlines hold through a partition, refresh, and restart |
+| `offline grant stop` | The first snapshot after the one stop of the owner refuses each of its agents |
 
 The conformance suite runs on the memory binding. The two defects are the positive control of the suite in the
 browser: a wrapper of the memory binding gives no outcome record, or gives each commit the instance number of its last

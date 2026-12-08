@@ -35,7 +35,7 @@ use super::{HANDLE, ORIGIN, RP_ID, START, Site, alice, at, ready, wrong};
 pub(super) struct World {
     pub(super) site: Site,
     pub(super) passkey: Passkey,
-    agents: Agents,
+    pub(super) agents: Agents,
 }
 
 /// The proposal of a check of a user code, its plan, and its answer.
@@ -76,7 +76,7 @@ impl World {
     }
 
     /// The request of an agent with the key of `seed` and the name `name` at `seconds`.
-    fn request(&mut self, seed: u8, name: &str, loopback: Option<&Loopback>, seconds: u64) -> Agent {
+    pub(super) fn request(&mut self, seed: u8, name: &str, loopback: Option<&Loopback>, seconds: u64) -> Agent {
         self.hosted(key(seed), name, loopback, None, seconds)
     }
 
@@ -160,7 +160,7 @@ impl World {
     }
 
     /// Commits the approval of the request of `agent` with `fresh` at `seconds`, and gives the outcome.
-    fn approve(&mut self, agent: &Agent, fresh: &Fresh, seconds: u64) -> Outcome {
+    pub(super) fn approve(&mut self, agent: &Agent, fresh: &Fresh, seconds: u64) -> Outcome {
         let (proposal, plan, checked) = self.approval(fresh, &agent.started.code, seconds).expect("an approval");
         let outcome = self.commit((proposal, plan));
         if matches!(outcome, Outcome::Accepted(_)) {
@@ -170,21 +170,28 @@ impl World {
     }
 
     /// The finish of `agent` at `seconds`, with the redirect code `redirect`.
-    fn finish(&mut self, agent: &Agent, redirect: Option<&RedirectCode>, seconds: u64) -> Result<Status, Error> {
+    pub(super) fn finish(
+        &mut self,
+        agent: &Agent,
+        redirect: Option<&RedirectCode>,
+        seconds: u64,
+    ) -> Result<Status, Error> {
         let operation = OperationId::new(format!("finish-{seconds}").as_bytes()).expect("an operation identity");
+        let node = &mut self.site.node;
         let finish = self.agents.finish(
-            &mut self.site.node.memory,
+            &mut node.memory,
             &agent.started.code,
             &agent.device,
             redirect,
             at(seconds),
             operation,
+            &mut node.driver,
         );
         ready(finish).map_err(refused)
     }
 
     /// Commits the finish of `agent` at `seconds`, which must be ready.
-    fn enroll(&mut self, agent: &Agent, redirect: Option<&RedirectCode>, seconds: u64) -> Outcome {
+    pub(super) fn enroll(&mut self, agent: &Agent, redirect: Option<&RedirectCode>, seconds: u64) -> Outcome {
         let Status::Approved(proposal, plan) = self.finish(agent, redirect, seconds).expect("a finish") else {
             panic!("an approved request");
         };
@@ -299,7 +306,7 @@ pub(super) fn base64url(bytes: &[u8]) -> String {
 }
 
 /// The refusal of a failure of the memory binding, which reads with no failure.
-fn refused(failure: Failure<rsauthnz_conformance::memory::Error>) -> Error {
+pub(super) fn refused(failure: Failure<rsauthnz_conformance::memory::Error>) -> Error {
     match failure {
         Failure::Refused(error) => error,
         Failure::Store(error) => panic!("the read failed: {error:?}"),

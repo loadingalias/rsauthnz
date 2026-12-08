@@ -1,7 +1,8 @@
 ----------------------------- MODULE GrantAccess -----------------------------
 (***************************************************************************)
 (* Design model of task A400, part 1: the current authority of an agent    *)
-(* grant. Task A443 adds the budget of a permission.                       *)
+(* grant. Task A443 adds the budget of a permission. Task A447 adds the    *)
+(* one stop: one owner action revokes each agent and the grant at once.    *)
 (*                                                                         *)
 (* Promise: an operation commits only while its agent is live, within its  *)
 (* grant and before the grant deadline, and within the current authority   *)
@@ -207,6 +208,21 @@ AgentRevoke(g) ==
   /\ UNCHANGED <<pol, auth, ownN, grant, held>>
   /\ UNCHANGED budgetVars
 
+\* A447: the one stop. One commit of the owner revokes each agent and the
+\* grant. Each agent check reads the stop record, so each checked operation is
+\* no longer fresh in its agent and its grant. Known-bad "stopUnread": the
+\* check does not read the stop record.
+OwnerStop ==
+  /\ (\E g \in Agents : agent[g] = "active") \/ grant.st = "active"
+  /\ agent' = [g \in Agents |-> "revoked"]
+  /\ grant' = IF grant.st = "active" THEN [grant EXCEPT !.st = "revoked"] ELSE grant
+  /\ op' = IF Bad = "stopUnread" THEN op
+           ELSE [o \in Ops |-> IF op[o].st = "checked"
+                               THEN [op[o] EXCEPT !.fresh.ag = FALSE, !.fresh.gr = FALSE]
+                               ELSE op[o]]
+  /\ UNCHANGED <<pol, auth, ownN, held>>
+  /\ UNCHANGED budgetVars
+
 -----------------------------------------------------------------------------
 (* Grants. The authenticated owner approves each transition. A change kills *)
 (* the revision that it replaces. A change keeps the windows of each budget *)
@@ -325,7 +341,7 @@ Commit(o) ==
 -----------------------------------------------------------------------------
 
 Next ==
-  \/ OwnerChange \/ PolicyChange \/ \E g \in Agents : AgentRevoke(g)
+  \/ OwnerChange \/ PolicyChange \/ OwnerStop \/ \E g \in Agents : AgentRevoke(g)
   \/ GrantIssue \/ GrantChange \/ GrantRevoke \/ Deadline
   \/ Tick \/ Restore
   \/ \E o \in Ops : Submit(o) \/ Commit(o)

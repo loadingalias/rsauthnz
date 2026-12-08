@@ -22,7 +22,7 @@ use crate::clear::cleared;
 use crate::crypto;
 use crate::id::{Agent, Human, Id, Principal};
 use crate::limits::Limits;
-use crate::store::driver::Plan;
+use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{Change, Dependency, Key, OperationId, Prepared, Proposal};
@@ -213,14 +213,16 @@ impl Agents {
     /// and writes the agent identity with the key and the name of `pairing`, owned by the account of the offer, and its
     /// entry under the owner. Thus of two pairings with one code, one commits and the other refuses. The proposal reads
     /// the account revision of the offer, so a recovery of the owner account stops it. Its deadline is the end of the
-    /// offer. The new identity has no access until its owner grants it.
+    /// offer. The new identity has no access until its owner grants it. It binds the anchor record of the agents of the
+    /// owner ([`Agents::anchor`]), or a new one at a version from `driver`, so a stop of the owner before the commit makes
+    /// it conflict.
     ///
     /// The operation identity and the agent identifier are keyed digests of the code and of the key. So after a lost
     /// reply of the commit, the server looks up the operation. After a lost reply to the agent, the agent sends the same
     /// body to [`Self::paired`]. A second submit of a consumed code refuses.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed hashes, one offer lookup, and one account
-    /// revision lookup.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed hashes, one offer lookup, one account revision
+    /// lookup, and one anchor lookup.
     ///
     /// # Errors
     ///
@@ -233,6 +235,7 @@ impl Agents {
         store: &mut S,
         pairing: &Pairing,
         now: Reading,
+        driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Identity), Failure<S::Error>> {
         let secret = self.pairing.as_deref().ok_or(Error::PairingKey)?;
         name_valid(&pairing.name)?;
@@ -247,6 +250,7 @@ impl Agents {
             .holds(read(store, &epoch.key()).await?.as_ref())
             .ok_or(Error::Offer)?;
         let (operation, agent) = self.derive(secret, pairing);
+        let anchor = self.anchor(store, &owner, driver).await?;
         let identity = Identity {
             agent,
             owner,
@@ -256,6 +260,7 @@ impl Agents {
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
             version: self.version(1, &crypto::sha256(&*pairing.key)),
+            anchor: anchor.version().clone(),
         };
         let request = Value::Array(vec![Value::Bytes(key.as_bytes()), identity.agent.to_cbor()]);
         let actor = Principal::Human(identity.owner.clone());
@@ -266,7 +271,8 @@ impl Agents {
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
         proposal.until(end);
-        self.bind(&mut proposal, &identity, Route::Pairing)?;
+        self.bind(&mut proposal, &identity, Route::Pairing, &anchor)
+            .map_err(Error::Transition)?;
         Ok((proposal, Plan::default(), identity))
     }
 

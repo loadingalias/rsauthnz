@@ -171,7 +171,14 @@ impl Mcp {
     fn approve(&mut self, at_resource: &str, deadline: Duration, seconds: u64) -> (String, Id<Agent>) {
         let authorization = self.bridge.authorization(&query(at_resource, "")).expect("a request");
         let (_, fresh) = self.grantor.world.session();
-        let site = &mut self.grantor.world.site;
+        let world = &mut self.grantor.world;
+        let anchor = world.agents.anchor(
+            &mut world.site.node.memory,
+            fresh.account(),
+            &mut world.site.node.driver,
+        );
+        let anchor = super::ready(anchor).expect("the anchor");
+        let site = &mut world.site;
         let (proposal, plan, approved) = self
             .bridge
             .approve(
@@ -180,6 +187,7 @@ impl Mcp {
                 &[permission("repo-x", "repo.read")],
                 deadline,
                 &self.grantor.policy,
+                &anchor,
                 at(seconds),
                 &mut site.random,
                 &mut site.node.driver,
@@ -799,6 +807,33 @@ fn a_refresh_after_a_revocation_or_at_the_grant_deadline_refuses() {
     assert_eq!(
         mcp.refresh(&refresh, 42).err(),
         Some(BridgeError::Grant(Error::NoGrant))
+    );
+}
+
+/// Contract: after the one stop of its owner (A447), a client agent refuses at its next request and at its next
+/// refresh, as each agent of the owner does.
+#[test]
+fn the_one_stop_ends_each_client_agent_of_its_owner() {
+    let mut mcp = Mcp::new();
+    let (token, _) = mcp.connect(MCP, time(3600), 30);
+    mcp.check(token.access_token(), MCP, 40).unwrap();
+    let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
+    let refresh = member(&json, "refresh_token");
+
+    let (access, _) = mcp.grantor.world.session();
+    let world = &mut mcp.grantor.world;
+    let stop = world
+        .agents
+        .stop(&mut world.site.node.memory, &access, at(41), &mut world.site.random);
+    let stop = ready(stop).expect("a stop");
+    assert!(matches!(mcp.grantor.world.commit(stop), Outcome::Accepted(_)));
+    assert_eq!(
+        mcp.check(token.access_token(), MCP, 42).err(),
+        Some(Refused::Grant(Error::NotEnrolled))
+    );
+    assert_eq!(
+        mcp.refresh(&refresh, 42).err(),
+        Some(BridgeError::Grant(Error::NotEnrolled))
     );
 }
 

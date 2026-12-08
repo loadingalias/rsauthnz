@@ -11,7 +11,7 @@ approval card: Reference = <q>Rent for December</q> <small>from the request</sma
 approval card: Note = <q>&lt;img src=x onerror="alert(1)"&gt;&lt;b&gt;bold&lt;/b&gt; &amp; more</q> <small>from the request</small>
 approval card text: ok only the title, the labels, and the values
 approval status: This request ends at December 2, 2026 at 2:35:00 PM UTC.
-approval button: Approve with a passkey
+approval buttons: Approve with a passkey, Deny
 approval card refusal number: ok no card and no button
 approval card refusal choice: ok no card and no button
 approval card refusal time: ok no card and no button

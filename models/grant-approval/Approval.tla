@@ -8,7 +8,8 @@
 (* revision. A lost response, a lost request, a retry, or a restore gives  *)
 (* no second effect, and a restore leaves no old approval pending. An      *)
 (* operation whose cost is over the threshold commits only with a consumed *)
-(* approval of that exact operation.                                       *)
+(* approval of that exact operation. Task A514 adds the denial: no denied  *)
+(* instance is approved, and its assertion pays for no effect.             *)
 (*                                                                         *)
 (* Failure: one passkey assertion approves two operations.                 *)
 (*                                                                         *)
@@ -39,7 +40,7 @@ CONSTANTS
 Req   == [ag : Agents, desc : Descs]       \* the request that a digest covers
 Chals == Insts \X Nonces \X Req            \* WebAuthn challenges
 
-InstSt  == {"free", "pending", "approved", "consumed", "ended"}
+InstSt  == {"free", "pending", "approved", "consumed", "ended", "denied"}
 InstRec == [st : InstSt, req : Req \cup {None}, nonce : Nonces \cup {None},
             rev : 0..MaxRev, asr : Chals \cup {None}, ep : 0..MaxRestore]
 
@@ -51,7 +52,8 @@ OpRec == [st : OpSt, req : Req \cup {None}, ap : Insts \cup {None},
           ep : 0..MaxRestore, view : Views, claim : BOOLEAN]
 
 \* For each property of an effect, whether it held at every commit so far.
-Facts == [bound : BOOLEAN, once : BOOLEAN, outcome : BOOLEAN, threshold : BOOLEAN]
+Facts == [bound : BOOLEAN, once : BOOLEAN, outcome : BOOLEAN, threshold : BOOLEAN,
+          denial : BOOLEAN]
 
 VARIABLES
   grev,    \* the current grant revision (an environment input)
@@ -63,7 +65,7 @@ VARIABLES
   used,    \* nonces in use; fresh randomness never repeats one (history)
   done,    \* identities that have an effect (history)
   paid,    \* assertions that paid for an effect (history)
-  held     \* the facts of Facts, over every commit so far (history)
+  held     \* the facts of Facts, over every commit and approval so far (history)
 
 vars == <<grev, inst, rec, ep, op, signed, used, done, paid, held>>
 
@@ -95,7 +97,8 @@ Init ==
   /\ used = {}
   /\ done = {}
   /\ paid = {}
-  /\ held = [bound |-> TRUE, once |-> TRUE, outcome |-> TRUE, threshold |-> TRUE]
+  /\ held = [bound |-> TRUE, once |-> TRUE, outcome |-> TRUE, threshold |-> TRUE,
+             denial |-> TRUE]
 
 -----------------------------------------------------------------------------
 (* Checks of the design.                                                   *)
@@ -159,11 +162,21 @@ Sign(i) ==
 \* instance, and the access check passes. One commit consumes the pending
 \* instance and records the one-use approval under the current revision.
 Approve(i) ==
-  /\ inst[i].st = "pending"
+  /\ IF Bad = "approveDenied" THEN inst[i].st \in {"pending", "denied"} ELSE inst[i].st = "pending"
   /\ \E c \in signed :
        /\ IF Bad = "otherInst" THEN c[3] = inst[i].req ELSE c = Chal(i)
        /\ inst' = [inst EXCEPT ![i].st = "approved", ![i].asr = c,
                                ![i].rev = grev]
+  /\ held' = [held EXCEPT !.denial = @ /\ inst[i].st # "denied"]
+  /\ UNCHANGED <<grev, rec, ep, op, signed, used, done, paid>>
+
+\* The owner denies a pending instance. One commit ends it and frees its place,
+\* and the cool-down of its agent starts; the cool-down is flood control, not
+\* authority, so the model leaves it out. The commit reads the state of the
+\* instance, so an approval and a denial of one instance resolve once.
+Deny(i) ==
+  /\ inst[i].st = "pending"
+  /\ inst' = [inst EXCEPT ![i].st = "denied"]
   /\ UNCHANGED <<grev, rec, ep, op, signed, used, done, paid, held>>
 
 \* Cancellation, the short expiry of the request, or a refused approval.
@@ -206,7 +219,8 @@ Commit(o) ==
                               once    |-> held.once /\ c \notin paid,
                               outcome |-> held.outcome /\ o \notin done,
                               threshold |-> held.threshold /\
-                                (OverCost(r) => a # None /\ BoundNow(r, a))]
+                                (OverCost(r) => a # None /\ BoundNow(r, a)),
+                              denial  |-> held.denial]
                   /\ paid' = IF a = None THEN paid ELSE paid \cup {c}
              /\ done' = done \cup {o}
              /\ rec' = rec \cup {o}
@@ -266,7 +280,7 @@ ConsumeLate(o) ==
 
 \* The earlier states of instance i that a restore can install: the free
 \* state, each earlier pending or approved state, and a consumed or ended
-\* state. Restore ends a pending or approved instance; the known-bad variant
+\* state, or the denied state. Restore ends a pending or approved instance; the known-bad variant
 \* "restoreKeeps" keeps it.
 Earlier(i) ==
   {FreeInst}
@@ -276,7 +290,7 @@ Earlier(i) ==
              \cup (IF inst[i].asr = None THEN {}
                    ELSE {[inst[i] EXCEPT !.st = "approved"]})
         ELSE {[inst[i] EXCEPT !.st = "ended"]})
-  \cup (IF inst[i].st \in {"consumed", "ended"} THEN {inst[i]} ELSE {})
+  \cup (IF inst[i].st \in {"consumed", "ended", "denied"} THEN {inst[i]} ELSE {})
 
 \* Restore installs an earlier state of the store. It chooses the earlier state
 \* of each part on its own, so the model holds every snapshot that a store can
@@ -295,7 +309,7 @@ Restore ==
 
 Next ==
   \/ GrantChange
-  \/ \E i \in Insts : Request(i) \/ Sign(i) \/ Approve(i) \/ EndInst(i)
+  \/ \E i \in Insts : Request(i) \/ Sign(i) \/ Approve(i) \/ Deny(i) \/ EndInst(i)
   \/ \E o \in Ops : \/ Submit(o) \/ Commit(o) \/ Retry(o) \/ CancelOp(o)
                     \/ LoseRequest(o) \/ ConsumeLate(o)
   \/ Restore
@@ -336,10 +350,17 @@ OutcomeOnce ==
 \* approval whose request binds that operation, and so its cost.
 ThresholdHolds == held.threshold
 
+\* A514: no approval approves an instance that its owner denied. Only an
+\* approved instance pays for an effect, so a denied one pays for none.
+DenialFinal == held.denial
+
 -----------------------------------------------------------------------------
 (* Reachability witness.                                                   *)
 
 \* An operation commits with the human's approval.
 NotApprovedWork == paid = {}
+
+\* The owner denies an instance.
+NotDenied == \A i \in Insts : inst[i].st # "denied"
 
 =============================================================================

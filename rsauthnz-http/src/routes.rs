@@ -46,6 +46,7 @@
 //! | `POST /agents/approve` | `{"code":…,"accountId":…}` | `{"redirect":…}` to the loopback listener of the agent, or `{}`. Needs a fresh user verification |
 //! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
 //! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end |
+//! | `POST /agents/stop` | `{}` | `{}`: each agent of the account and each of their grants end in one commit. `403` with `{"recovery":"refuse"}` when the account has no agent |
 //! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
 //! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}` | The grant after the commit. Needs a fresh user verification |
 //! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends |
@@ -55,9 +56,10 @@
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
 //! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type under the name of its field | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
-//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}` or `{"status":"approved"}`. The identity of the instance is a capability for its status |
+//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`. The identity of the instance is a capability for its status |
 //! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","operation","expires","options"}`, with the card data of the operation and the request options of the passkey assertion over its challenge |
 //! | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval by the owner, with user verification |
+//! | `POST /approvals/deny` | `{"instance":…}` | `{}` after the commit of the denial by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!
 //! Each other path gets `404`. A state change passes the checks of [`Site::check_change`], and a body has at most
@@ -200,6 +202,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/agents/approve" => self.agent_approve(&request).await,
             "/agents/decline" => self.agent_decline(&request).await,
             "/agents/revoke" => self.revoke_agent(&request).await,
+            "/agents/stop" => self.stop_agents(&request).await,
             "/agents" if get => self.list_agents(&request).await,
             "/grants" => self.grant(&request).await,
             "/grants/revoke" => self.revoke_grant(&request).await,
@@ -210,6 +213,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/approvals/status" => self.approval_status(&request).await,
             "/approvals/review" => self.approval_review(&request).await,
             "/approvals/approve" => self.approval_approve(&request).await,
+            "/approvals/deny" => self.approval_deny(&request).await,
             TOKEN => return self.token(&request).await,
             INTROSPECT => return self.introspect(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),

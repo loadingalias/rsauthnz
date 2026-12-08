@@ -52,7 +52,8 @@ pub(super) fn member(
 }
 
 impl Draft {
-    /// Reads the identity, grant, and retired algorithms in one store operation. Signs the absence of a grant too.
+    /// Reads the identity, grant, retired algorithms, and the anchor of the agents of the owner in one store operation.
+    /// Signs the absence of a grant too, and of an identity whose owner stopped its agents.
     /// The caller authorizes disclosure of this owner's grant to the recipient.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
@@ -70,11 +71,12 @@ impl Draft {
     ) -> Result<Self, Failure<S::Error>> {
         let issue = now.earliest().map_err(Error::Time)?;
         let issue = u64::try_from(issue.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
-        let [identity, grant, retired] = store
+        let [identity, grant, retired, anchor] = store
             .read_keys([
                 &grants.agents.identity_key(agent),
                 &grant::key(&grants.authority, owner, agent),
                 &retire::key(&grants.authority),
+                &grants.agents.anchor_key(owner),
             ])
             .await
             .map_err(Failure::Store)?;
@@ -85,9 +87,10 @@ impl Draft {
             .as_ref()
             .map(|record| Identity::parse(agent, record, grants.limits).ok_or(Error::Form))
             .transpose()?;
+        // An identity whose owner stopped its agents since its enrollment has no member: the snapshot signs its absence.
         let key = identity
             .as_ref()
-            .filter(|id| id.owner == *owner)
+            .filter(|id| id.owner == *owner && id.anchored(anchor.as_ref()))
             .and_then(Identity::key)
             .map(|key| PublicKey::MlDsa65EcdsaP256(key).thumbprint());
         let member = match (key.as_ref(), &grant) {

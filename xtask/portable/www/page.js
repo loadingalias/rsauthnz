@@ -20,7 +20,7 @@ const outcome = (instance) =>
     element.addEventListener("failed", () => resolve({ element, shown: false }));
   });
 
-// The card of each kind: its title, each label with the HTML of its value, the status, and the button.
+// The card of each kind: its title, each label with the HTML of its value, the status, and the buttons.
 function card({ element, shown }) {
   if (!shown) return ["approval card: FAIL the card refused"];
   const root = element.shadowRoot;
@@ -36,7 +36,7 @@ function card({ element, shown }) {
   const only = section.textContent === text ? "ok" : `FAIL ${section.textContent}`;
   lines.push(`approval card text: ${only} only the title, the labels, and the values`);
   lines.push(`approval status: ${root.querySelector("p").textContent}`);
-  lines.push(`approval button: ${root.querySelector("button")?.textContent}`);
+  lines.push(`approval buttons: ${[...root.querySelectorAll("button")].map((button) => button.textContent).join(", ")}`);
   return lines;
 }
 

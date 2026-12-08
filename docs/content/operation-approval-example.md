@@ -72,6 +72,10 @@ Run each command from the root of the repository.
 9. The agent sends the payment again with the instance. It prints `The bank paid:` and the payment. The page of the
    bank shows `160.00 EUR of 500.00 EUR spent this week`.
 
+To deny a payment, select **Deny** in step 8. The agent prints `Error: "the owner denied the payment"` and stops. The
+bank charges nothing. For 5 minutes after the denial, each payment of the agent over the threshold gets `409`, and
+the agent cannot ask you again in that time.
+
 The agent signs its first request 32 seconds or more after the start of the bank: the memory binding refuses each
 signature from before its start plus the skew of an agent and twice the bound of its clock. Steps 2 to 5 take
 longer than that.
@@ -95,6 +99,7 @@ budget of the grant before it decides.
 | A payment with another amount or payee than the approved one | `403`, `{"recovery":"refuse"}`. The approval stays for the approved payment |
 | A second payment with the same approval | `409`, `{"recovery":"restart"}`. Send the payment again with no instance for a new approval |
 | A payment after the end of the approval, 5 minutes after the request | `409`, `{"recovery":"restart"}` |
+| A payment over the threshold in the 5 minutes after a denial | `409`, `{"recovery":"restart"}`, before any instance. The bank charges nothing |
 | Two payments at one time that each need the rest of the week | One gets `200`. The other gets `409` when its commit conflicts, or `403` when it reads the sum after that commit |
 | Payments at one time that each fit the budget | Each commit charges one budget record, so a payment whose commit conflicts gets `409`, `{"recovery":"restart"}`, and charges nothing. Send it again with the same payment identity |
 | A request when the agent key holds 4,096 live replay records | `503` with `Retry-After: 1`. Send it again after one second, with a new signature |
@@ -127,7 +132,8 @@ the agent over HTTP/2, and the steps of the page in process. It checks that a pa
 approval and adds its amount to the spent sum. It checks that a payment over the threshold needs the approval of its
 card, and that a changed amount and a changed payee refuse. The approved payment serves once, and a payment over the
 rest of the week refuses. A second check sends two payments at one time that each need the rest of the week: one pays,
-and the spent sum stays at the limit.
+and the spent sum stays at the limit. A third check denies a payment: the agent stops, the bank charges nothing, and
+the next payment over the threshold refuses.
 
 Three resource runs check the bank at the limits of its `Auth`: concurrent payments of one agent, a flood of approvals
 with one passkey, and the approvals of another owner during that flood.

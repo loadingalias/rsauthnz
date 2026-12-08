@@ -702,7 +702,7 @@ impl Bridge {
     }
 
     /// The current grant of the client agent of `holder`, which must be a client agent of `client`, at `latest`, and
-    /// the reads of its identity, its grant, and the policy version.
+    /// the reads of its identity, the anchor of the agents of its owner, its grant, and the policy version.
     async fn granted<S: Store>(
         &self,
         store: &mut S,
@@ -710,16 +710,22 @@ impl Bridge {
         holder: Party<'_>,
         policy: &(impl Policy + ?Sized),
         latest: Duration,
-    ) -> Result<(Grant, [Dependency; 3]), Failure<S::Error>> {
+    ) -> Result<(Grant, [Dependency; 4]), Failure<S::Error>> {
         let (identity_key, grant_key) = self.keys(holder);
-        let [identity, record_of_grant] = store
-            .read_keys([&identity_key, &grant_key])
+        let anchor_key = self.grants.agents.anchor_key(holder.owner);
+        let [identity, record_of_grant, anchor] = store
+            .read_keys([&identity_key, &grant_key, &anchor_key])
             .await
             .map_err(Failure::Store)?;
         let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
         let current = Identity::parse(holder.agent, &identity, self.grants.limits).ok_or(Error::Record)?;
         let client_holder = agent::Holder::Client(client.id.as_str().into());
         (current.holder == client_holder && current.owner == *holder.owner).ok_or(Error::Record)?;
+        // The one stop of the owner ended the anchor record that the identity binds.
+        current
+            .anchored(anchor.as_ref())
+            .ok_or(Error::Grant(grant::Error::NotEnrolled))?;
+        let anchor = anchor.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
         let record_of_grant = record_of_grant.ok_or(Error::Grant(grant::Error::NoGrant))?;
         let grant = Grant::parse(&record_of_grant, self.grants.limits)
             .filter(|grant| grant.agent == *holder.agent && grant.owner == *holder.owner)
@@ -728,6 +734,7 @@ impl Bridge {
         (*policy.version() == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
         let reads = [
             Dependency::Version(identity_key, identity.version),
+            Dependency::Version(anchor_key, anchor.version),
             Dependency::Version(grant_key, record_of_grant.version),
             Dependency::Policy(grant.policy.clone()),
         ];
