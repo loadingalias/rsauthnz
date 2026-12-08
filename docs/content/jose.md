@@ -31,8 +31,8 @@ SHA-256 thumbprint of the key ([Bind a token to a key of the client](bearer-brid
 
 | `Algorithm` | JOSE `alg` | Key in a key set | Use |
 | --- | --- | --- | --- |
+| `MlDsa65EcdsaP256` | `ML-DSA-65-ES256` (draft 07 request) | `AKP` with `alg` and `pub` | Sign and verify; the default |
 | `MlDsa65Ed25519` | `ML-DSA-65-Ed25519` (draft 06 only) | `AKP` with `alg` and `pub` | Sign and verify |
-| `MlDsa65EcdsaP256` | `ML-DSA-65-ES256` (draft 07 request) | `AKP` with `alg` and `pub` | Sign and verify |
 | `MlDsa65` | `ML-DSA-65` ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)) | `AKP` with `alg` and `pub` | Sign and verify |
 | `Ed25519` | `Ed25519` ([RFC 9864](https://www.rfc-editor.org/rfc/rfc9864)); verification also takes `EdDSA` | `OKP` with `crv` `Ed25519` | Sign and verify |
 | `Es256` | `ES256` | `EC` with `crv` `P-256` | Sign and verify |

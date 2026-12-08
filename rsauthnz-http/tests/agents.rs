@@ -38,7 +38,7 @@ use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 const ORIGIN: &str = "https://app.example";
 const RP_ID: &str = "app.example";
@@ -145,13 +145,13 @@ impl Policy for Docs {
 
 /// A composite key pair of an agent.
 struct AgentKey {
-    public: [u8; 1984],
-    secret: MlDsa65Ed25519SecretKey,
+    public: [u8; 2017],
+    secret: MlDsa65EcdsaP256SecretKey,
 }
 
 impl AgentKey {
     fn new(seed: u8) -> Self {
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
             let _: () = out.fill(seed);
             Ok(())
         })
@@ -166,9 +166,9 @@ impl AgentKey {
         let key = Key {
             kid: None,
             alg: None,
-            public: PublicKey::MlDsa65Ed25519(&self.public),
+            public: PublicKey::MlDsa65EcdsaP256(&self.public),
         };
-        TrustedKey::new(Algorithm::MlDsa65Ed25519, &key).expect("a composite key")
+        TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).expect("a composite key")
     }
 
     fn sign(&self, message: &[u8]) -> Vec<u8> {

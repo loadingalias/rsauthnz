@@ -8,7 +8,7 @@ and a proof for one request refuses for another.
 
 ## The model
 
-- The **CLI key** is an ML-DSA-65 + Ed25519 key in custody. The CLI keeps only its handle: the key ID, the algorithm,
+- The **CLI key** is an ML-DSA-65 + ECDSA P-256 key in custody. The CLI keeps only its handle: the key ID, the algorithm,
   and the public key.
 - The **CLI credential** names its human, and its `cnf` key is the CLI key. It is valid for `local::CLI_LIFETIME` (365
   days). A **binding** holds it, without its signature. An **administrator binding** comes from a bootstrap value. An
@@ -32,8 +32,8 @@ and a proof for one request refuses for another.
 1. The local owner issues a bootstrap value for the administrator, and gives the CLI the value and the name of the
    administrator by a local path ([Open a local authority](local-authority.md)).
 2. The CLI draws a key ID with `KeyId::random`, records it with the name of the administrator, and enrolls its key
-   with `custody.enroll(id, Algorithm::MlDsa65Ed25519, random)`.
-3. The CLI submits the value and its public key of 1,984 bytes. The authority calls `authority.bootstrap`, and the
+   with `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random)`.
+3. The CLI submits the value and its public key of 2,017 bytes. The authority calls `authority.bootstrap`, and the
    artifact of the accepted commit is the CLI credential.
 4. The CLI stores its credential with the handle of its key. Neither is a secret.
 
@@ -53,8 +53,8 @@ CLI authority `rsauthnz:cli`, whose owner and origin are
 `cliApprove(code, accountId)` of the [browser adapter](browser-adapter.md#the-short-path), and a route of the
 application admits a call with `auth.admit_cli(credential, proof, &call)` ([The route set](http-binding.md#the-route-set)).
 
-1. The CLI draws a key ID, and enrolls its key with `custody.enroll(id, Algorithm::MlDsa65Ed25519, random)`.
-2. The CLI sends its public key of 1,984 bytes and a name, such as `alice-laptop`. The authority calls
+1. The CLI draws a key ID, and enrolls its key with `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random)`.
+2. The CLI sends its public key of 2,017 bytes and a name, such as `alice-laptop`. The authority calls
    `authority.enroll(&holder, name, None, now, random)`, which gives the proposal, its plan, and an `agent::UserCode`. The
    name has 1 to `CLI_NAME_BYTES_MAX` (64) bytes and passes the [text check](parser-limits.md#text-shown-to-a-person), because the owner sees it
    before the approval. The artifact of the accepted commit is the 32
@@ -199,7 +199,7 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let dir = std::env::temp_dir().join(format!("rsauthnz-cli-example-{}", std::process::id()));
 std::fs::create_dir(&dir)?;
 let custody = FileCustody::open(&dir, Isolation::User)?;
-let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &mut random)?;
+let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
 
 let mut memory = Memory::new(Schedule::None);
 let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
@@ -214,11 +214,11 @@ let issue = ready(authority.issue(&mut memory, &grant, alice.clone(), now, &mut 
 let value = Bootstrap::parse(&String::from_utf8(artifact(commit(&mut memory, &mut driver, issue)?)?)?)?;
 
 // 2. The CLI draws a key ID, records it with `alice`, and enrolls its key before it submits the value.
-let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &mut random)?;
-let holder: [u8; 1984] = key.public_key().as_slice().try_into()?;
+let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let holder: [u8; 2017] = key.public_key().as_slice().try_into()?;
 let serial = Serial(driver.allocate()?);
 let pending = ready(authority.bootstrap(&mut memory, &value, &holder, serial, now))?;
-let signature = custody.sign(&issuer, Algorithm::MlDsa65Ed25519, &pending.to_be_signed(), &mut random)?;
+let signature = custody.sign(&issuer, Algorithm::MlDsa65EcdsaP256, &pending.to_be_signed(), &mut random)?;
 let bootstrap = pending.finish(&signature, OperationId::new(b"b-1")?)?;
 let credential = artifact(commit(&mut memory, &mut driver, bootstrap)?)?;
 

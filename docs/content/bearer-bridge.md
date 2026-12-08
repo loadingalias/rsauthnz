@@ -60,7 +60,7 @@ token size matters more than one lookup for each request: a native token with th
 4 KB.
 
 A native token is the base64url text of a COSE credential. It carries one signature of the issuer key: with the default
-composite ML-DSA-65 + Ed25519 key, that signature alone has more than 3,300 bytes, so the text is longer than 4 KB. It names the client agent, its owner, and the revision of its grant, with the purpose
+composite ML-DSA-65 + ECDSA P-256 key, that signature alone has more than 3,300 bytes, so the text is longer than 4 KB. It names the client agent, its owner, and the revision of its grant, with the purpose
 `rsauthnz:bridge` and no `cnf` key.
 
 A JWT access token follows [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068): `typ` is `at+jwt`, and the issuer key

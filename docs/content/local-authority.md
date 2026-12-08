@@ -54,7 +54,7 @@ the credential.
    receipt in place, and clear each copy that you make.
 4. The client generates its key in its custody and stores it before it submits the value. A completion that the
    client never heard about then binds a key that the client has.
-5. Take the text and the public key of the client, an ML-DSA-65 + Ed25519 key of 1,984 bytes. Allocate a serial with
+5. Take the text and the public key of the client, an ML-DSA-65 + ECDSA P-256 key of 2,017 bytes. Allocate a serial with
    `driver.allocate()`, and call `authority.bootstrap(store, &value, holder, serial, now)`.
 6. Sign the bytes of `pending.to_be_signed()` with the issuer key in custody. `pending.finish(signature, operation)`
    verifies the signature and gives the proposal. Its commit consumes the value, writes the issuance record of the
@@ -88,7 +88,7 @@ use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::MlDsa65Ed25519;
+use rscrypto::auth::MlDsa65EcdsaP256;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -119,10 +119,10 @@ fn commit(memory: &mut Memory, driver: &mut Driver, (proposal, plan): (Proposal,
 let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 // Only for this example: take the seed from the entropy source of the host, and keep each key in custody.
 let mut random = ChaCha20Rng::from_seed([7; 32]);
-let (issuer_public, issuer_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(1)))?;
-let (holder_public, _) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(2)))?;
+let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
+let (holder_public, _) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 let (issuer_public, holder_public) = (issuer_public.to_bytes(), holder_public.to_bytes());
-let issuer = Handle::new(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &issuer_public)?;
+let issuer = Handle::new(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &issuer_public)?;
 
 let mut memory = Memory::new(Schedule::None);
 let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;

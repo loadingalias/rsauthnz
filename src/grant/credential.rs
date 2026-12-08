@@ -284,13 +284,13 @@ impl Grants {
             ..
         } = request;
         let identity = self.identity(store, agent).await?;
-        let public = PublicKey::MlDsa65Ed25519(identity.key().ok_or(Error::Holder)?);
+        let public = PublicKey::MlDsa65EcdsaP256(identity.key().ok_or(Error::Holder)?);
         let holder = CoseKey {
             kid: None,
             alg: None,
             public: public.clone(),
         };
-        let holder = TrustedKey::new(Algorithm::MlDsa65Ed25519, &holder).map_err(|_| Error::Record)?;
+        let holder = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &holder).map_err(|_| Error::Record)?;
         credential::check_proof(
             &holder,
             &statement(&self.authority, agent, audience, request.lifetime),

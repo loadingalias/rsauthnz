@@ -8,7 +8,7 @@ use core::hint::black_box;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, FileCustody, Isolation, Item, KeyId};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{EcdsaP256SecretKey, MlDsa65Ed25519, SlhDsaSha2_128s};
+use rscrypto::auth::{EcdsaP256SecretKey, MlDsa65EcdsaP256, MlDsa65Ed25519, SlhDsaSha2_128s};
 
 #[path = "residue/scan.rs"]
 mod scan;
@@ -237,7 +237,7 @@ fn a_bootstrap_value_leaves_no_secret_in_freed_memory() {
         Ok(())
     })
     .unwrap();
-    let (holder, _) = MlDsa65Ed25519::generate_keypair(|out| {
+    let (holder, _) = MlDsa65EcdsaP256::generate_keypair(|out| {
         let _: () = out.fill(2);
         Ok(())
     })

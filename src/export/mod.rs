@@ -45,7 +45,7 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rscrypto::ChaCha20Rng;
-//! use rscrypto::auth::MlDsa65Ed25519;
+//! use rscrypto::auth::MlDsa65EcdsaP256;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
 //! fn ready<F: Future>(future: F) -> F::Output {
@@ -59,11 +59,11 @@
 //! let authority = Id::new("acme", "auth")?;
 //! let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 //! // The key of the source authority. Custody holds it in production. Here rscrypto signs in place of custody.
-//! let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+//! let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
 //!     out.fill(7);
 //!     Ok(())
 //! })?;
-//! let key = Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65Ed25519, &public.to_bytes())?;
+//! let key = Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65EcdsaP256, &public.to_bytes())?;
 //!
 //! // The source: a store that a driver serves.
 //! let mut source = Memory::new(Schedule::None);
@@ -258,7 +258,7 @@ pub enum Error {
     Open,
     /// The mark record changed during the export: a reopen or a restore ran. Export again after a new cut-over.
     Changed,
-    /// The key of the export is not an ML-DSA-65 + Ed25519 key, or the key of the stream does not have the fingerprint
+    /// The key of the export is not a key of the default composite profile, or the key of the stream does not have the fingerprint
     /// of the import. Use the key of the source authority, and its fingerprint.
     Key,
     /// The signature of the manifest does not verify. Refuse the stream.
@@ -582,9 +582,9 @@ impl Exporter {
     ///
     /// # Errors
     ///
-    /// [`Error::Key`] for a key that is not ML-DSA-65 + Ed25519, the default composite profile.
+    /// [`Error::Key`] for a key that is not of the default composite profile, ML-DSA-65 + ECDSA P-256.
     pub fn new(authority: Id<Authority>, rp: &RelyingParty, key: &Handle, limits: Limits) -> Result<Self, Error> {
-        (key.algorithm() == Algorithm::MlDsa65Ed25519).ok_or(Error::Key)?;
+        (key.algorithm() == Algorithm::default()).ok_or(Error::Key)?;
         let origins = core::iter::once(rp.origin())
             .chain(rp.related().iter().map(String::as_str))
             .map(String::from)
@@ -846,13 +846,9 @@ impl Unsigned {
     }
 }
 
-/// Checks that `signature` is a signature of `manifest` by the ML-DSA-65 + Ed25519 key `public`.
+/// Checks that `signature` is a signature of `manifest` by the key `public` of the default composite profile.
 fn verify(public: &[u8], manifest: &[u8], signature: &[u8], limits: Limits) -> Result<(), Error> {
-    let key = public
-        .try_into()
-        .ok()
-        .and_then(Verifier::ml_dsa_65_ed25519)
-        .ok_or(Error::Key)?;
+    let key = Verifier::from_bytes(Algorithm::default(), public).ok_or(Error::Key)?;
     let mut budget = SignatureBudget::new(&limits);
     let verified = key
         .verify(manifest, signature, &mut budget)

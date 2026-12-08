@@ -134,7 +134,7 @@ fn signed(sent: &Sent, holder: u8, credential: &[u8], lifetime: Duration, second
 /// `sent` signed by the key of `holder` with `credential`, `nonce`, and `lifetime` at `seconds`.
 fn signed_with(sent: &Sent, holder: u8, credential: &[u8], nonce: &[u8; 16], lifetime: Duration, seconds: u64) -> Sent {
     let fields = view(&sent.fields);
-    let key = trusted(PublicKey::MlDsa65Ed25519(&key(holder)));
+    let key = trusted(PublicKey::MlDsa65EcdsaP256(&key(holder)));
     let draft = Draft::new(&key, credential, &sent.with(&fields), nonce, lifetime, at(seconds)).expect("a draft");
     let signature = keypair(holder)
         .1
@@ -300,7 +300,7 @@ fn a_signature_outside_its_window_refuses() {
         profile.verify(&sent.with(&fields), unbounded),
         Err(Error::Time(_))
     ));
-    let key = trusted(PublicKey::MlDsa65Ed25519(&key(2)));
+    let key = trusted(PublicKey::MlDsa65EcdsaP256(&key(2)));
     let draft = Draft::new(
         &key,
         credential,
@@ -337,6 +337,38 @@ fn by_hand(sent: &Sent, credential: &[u8], params: &str) -> Sent {
         ("signature", format!("agent=:{}:", standard(signature.as_bytes()))),
     ]);
     sent
+}
+
+/// An ECDSA signature has a second valid form, with `s` replaced by `n − s`. A signed request in that form is the same
+/// request, so its replay insert refuses: the replay record names the key and the nonce, not the signature bytes.
+#[test]
+fn the_second_form_of_a_signature_refuses_as_a_replay() {
+    let (mut grantor, credential, profile) = granted();
+    let memory = &mut grantor.world.site.node.memory;
+    let read = signed(&Sent::read(), 2, credential.as_bytes(), LIFETIME_DEFAULT, 40);
+    accept(&profile, memory, &read, 41).expect("the evidence");
+    let sent = Sent::read();
+    let fields = view(&sent.fields);
+    let key = trusted(PublicKey::MlDsa65EcdsaP256(&key(2)));
+    let draft = Draft::new(
+        &key,
+        credential.as_bytes(),
+        &sent.with(&fields),
+        &NONCE,
+        LIFETIME_DEFAULT,
+        at(40),
+    )
+    .expect("a draft");
+    let signature = keypair(2)
+        .1
+        .sign_deterministic(draft.to_be_signed(), &[])
+        .expect("a signature");
+    let second = crate::ecdsa::second_form(signature.as_bytes());
+    assert_ne!(second, signature.as_bytes());
+    let signed = draft.finish(&second, &mut budget()).expect("the second form verifies");
+    let mut again = sent.clone();
+    again.add(&owned(&signed));
+    assert_eq!(accept(&profile, memory, &again, 42).err(), Some(Error::Replayed));
 }
 
 /// The base64url text of `bytes` bytes of the nonce.

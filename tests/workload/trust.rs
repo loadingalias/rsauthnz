@@ -39,7 +39,7 @@ fn domain() -> Id<Authority> {
 
 /// The handle of the composite key `key` as a trust root.
 fn handle(key: &Custody) -> Handle {
-    Handle::new(KeyId::from_bytes([20; 16]), Algorithm::MlDsa65Ed25519, &key.public).unwrap()
+    Handle::new(KeyId::from_bytes([20; 16]), Algorithm::MlDsa65EcdsaP256, &key.public).unwrap()
 }
 
 /// A verifier that trusts the root `key`, with no snapshot.
@@ -349,7 +349,7 @@ fn a_remote_verifier_refuses_a_retired_algorithm_from_its_next_snapshot() {
     let build = host.first("i-1");
     admits(&trust, &build, "build-api", at(1)).unwrap();
 
-    for primitive in [Primitive::Ed25519, Primitive::MlDsa65] {
+    for primitive in [Primitive::EcdsaP256, Primitive::MlDsa65] {
         let retired = host.retire(primitive, at(1));
         assert!(matches!(retired, Outcome::Accepted(_)), "{retired:?}");
     }

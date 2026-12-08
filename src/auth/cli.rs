@@ -102,7 +102,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn cli_enroll(
         &self,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         name: &str,
         loopback: Option<&Loopback>,
     ) -> Result<(UserCode, SecretVec), Error<<S as Store>::Error>> {
@@ -182,7 +182,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::NoIssuer`] with no issuer key. [`Error::Local`] for a binding that ended or another key.
     /// [`Error::Custody`] if the custody refuses the signature. [`Error::Fork`] in a copy of the process that a fork
     /// made.
-    pub async fn cli_credential(&self, id: &CliId, holder: &[u8; 1984]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+    pub async fn cli_credential(&self, id: &CliId, holder: &[u8; 2017]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
         let cli = self.cli()?;
         let draft = cli
             .account_credential(&mut self.store(), id, holder, self.now())
@@ -201,7 +201,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// [`Error::NoIssuer`] with no issuer key. [`Error::Local`] for a binding that ended or another key. The errors of
     /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
-    pub async fn cli_challenge(&self, id: &CliId, holder: &[u8; 1984]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+    pub async fn cli_challenge(&self, id: &CliId, holder: &[u8; 2017]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
         let cli = self.cli()?;
         let now = self.now();
         let mut slot = self.take(None, now).await?;

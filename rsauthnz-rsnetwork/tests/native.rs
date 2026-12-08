@@ -16,7 +16,7 @@ use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::session_binding::{Challenge, Connection, Error, KeyExchange, PeerAuthentication, to_be_signed};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_rsnetwork::Tls;
-use rscrypto::auth::MlDsa65Ed25519SecretKey;
+use rscrypto::auth::MlDsa65EcdsaP256SecretKey;
 use rscrypto::{ChaCha20Rng, HkdfSha256, Sha256};
 use rsnetwork::body::Outcome;
 use rsnetwork::buffer::Lease;
@@ -46,7 +46,7 @@ fn challenge(random: &mut ChaCha20Rng) -> Challenge<'static> {
 struct Agent {
     bytes: Vec<u8>,
     key: TrustedKey,
-    secret: MlDsa65Ed25519SecretKey,
+    secret: MlDsa65EcdsaP256SecretKey,
     issuer: credential::Profile,
 }
 

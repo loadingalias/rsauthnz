@@ -62,7 +62,7 @@
 //! use rsauthnz::transition::{OperationId, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rscrypto::ChaCha20Rng;
-//! use rscrypto::auth::MlDsa65Ed25519;
+//! use rscrypto::auth::MlDsa65EcdsaP256;
 //!
 //! type Failure = Box<dyn core::error::Error>;
 //!
@@ -93,10 +93,10 @@
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //! // Only for this example: take the seed from the entropy source of the host, and keep each key in custody.
 //! let mut random = ChaCha20Rng::from_seed([7; 32]);
-//! let (issuer_public, issuer_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(1)))?;
-//! let (holder_public, _) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(2)))?;
+//! let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
+//! let (holder_public, _) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 //! let (issuer_public, holder_public) = (issuer_public.to_bytes(), holder_public.to_bytes());
-//! let issuer = Handle::new(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &issuer_public)?;
+//! let issuer = Handle::new(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &issuer_public)?;
 //!
 //! let mut memory = Memory::new(Schedule::None);
 //! let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
@@ -207,7 +207,7 @@ const PREFIX: &str = "rsauthnz-bootstrap-1-";
 const IDENTITY_FORM: &str = "rsauthnz.local.bootstrap.1";
 const RECORD_FORM: &str = "rsauthnz.local.1";
 const VALUE_FORM: &str = "rsauthnz.local.value.2";
-const BINDING_FORM: &str = "rsauthnz.local.administrator.3";
+const BINDING_FORM: &str = "rsauthnz.local.administrator.4";
 const UNLINK_FORM: &str = "rsauthnz.local.unlink.1";
 /// The actions of the audit records.
 const ISSUE: &str = "bootstrap.issue";
@@ -493,7 +493,7 @@ impl Authority {
     }
 
     /// The first step of a bootstrap: the CLI credential of the administrator of `value`, with the `cnf` key `holder`,
-    /// an ML-DSA-65 + Ed25519 key, and the serial `serial` ([`Driver::allocate`] of [`Kind::Credential`]). The client
+    /// an ML-DSA-65 + ECDSA P-256 key, and the serial `serial` ([`Driver::allocate`] of [`Kind::Credential`]). The client
     /// stores the private part of `holder` in its custody before it submits the value. Custody signs the bytes of
     /// [`Pending::to_be_signed`] with the issuer key, and [`Pending::finish`] gives the proposal. An administrator
     /// whose binding holds an ended CLI credential gets a new binding.
@@ -515,7 +515,7 @@ impl Authority {
         &self,
         store: &mut S,
         value: &Bootstrap,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         serial: Serial,
         now: Reading,
     ) -> Result<Pending<'_>, Failure<S::Error>> {
@@ -543,7 +543,7 @@ impl Authority {
             serial,
             expires,
         );
-        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65Ed25519(holder)), now)
+        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)
             .map_err(Error::Credential)?;
         Ok(Pending {
             authority: self,
@@ -585,7 +585,7 @@ impl Authority {
         &self,
         store: &mut S,
         administrator: &Id<Human>,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         now: Reading,
     ) -> Result<Reissue, Failure<S::Error>> {
         now.latest().map_err(Error::Time)?;

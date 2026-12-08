@@ -96,7 +96,7 @@ A [local authority](local-authority.md) runs in the Worker with no daemon and no
    refuses with `Error::Time`.
 3. Enroll the key of the client in custody. Then call `authority.bootstrap` with the value and the public key of the
    client, have custody sign `pending.to_be_signed()` with the issuer key, and commit the proposal of `pending.finish`.
-   Only the receipt of the accepted commit gives the ML-DSA-65 + Ed25519 CLI credential.
+   Only the receipt of the accepted commit gives the ML-DSA-65 + ECDSA P-256 CLI credential.
 4. For each call, take a challenge with `authority.challenge`, prove the key with `cli::prove(&custody, …)`, and commit
    the proposal of `authority.admit`. `Admission::release` gives the admitted call and its next challenge.
 
@@ -188,11 +188,11 @@ the seed or the time of the host.
 | `cose rfc9052 c.2.1` | verifies, and a changed payload refuses |
 | `cwt rfc8392 a.3` | verifies with the claims of A.1 |
 | `text check` | one text passes, and 3 refuse |
-| `credential issue, verify, and possession` | ML-DSA-65 + Ed25519 |
+| `credential issue, verify, and possession` | ML-DSA-65 + ECDSA P-256 |
 | `credential refusals` | a changed byte and another audience refuse |
 | `authz permit and refusals` | 6 refusals and one permit |
 | `transition refusals` | a change with no read and a read past the limit refuse |
-| `local authority bootstrap and call` | one administrator, an ML-DSA-65 + Ed25519 credential, and one admitted call |
+| `local authority bootstrap and call` | one administrator, an ML-DSA-65 + ECDSA P-256 credential, and one admitted call |
 | `local authority refusals` | another origin, a reused value, an altered credential, and each invalid composite half refuse |
 | `local authority missing host inputs` | a time with no bound, no signature, and the signature of another key commit nothing |
 | `conformance memory binding` | 33 cases pass |

@@ -105,10 +105,10 @@ pub const LOOPBACK_BYTES_MAX: usize = 128;
 /// The number of wrong checks of a user code that locks its request.
 pub const ATTEMPTS_MAX: u64 = 5;
 
-/// The bytes of the public key of an agent: a composite ML-DSA-65 + Ed25519 key.
-pub const KEY_BYTES: usize = 1984;
+/// The bytes of the public key of an agent: a key of the default composite, ML-DSA-65 + ECDSA P-256.
+pub const KEY_BYTES: usize = 2017;
 
-/// The most bytes of a JSON body of an agent. The base64url of its key is 2,646 bytes, of a workload credential and of
+/// The most bytes of a JSON body of an agent. The base64url of its key is 2,690 bytes, of a workload credential and of
 /// its proof at most 10,923 bytes each, and a token has at most [`jose::TOKEN_BYTES_MAX`] bytes.
 pub const BODY_BYTES_MAX: usize = BODY.input_bytes_max as usize;
 
@@ -127,10 +127,10 @@ pub(crate) const BODY: json::Limits = json::Limits {
 pub(crate) const SLOTS: usize = 1 + 8;
 
 /// The first item of each CBOR form of this module. The number changes with the form.
-const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.2";
-const AGENT_FORM: &str = "rsauthnz.agent.2";
+const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.3";
+const AGENT_FORM: &str = "rsauthnz.agent.3";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.1";
-const ROTATION_FORM: &str = "rsauthnz.agent.rotation.1";
+const ROTATION_FORM: &str = "rsauthnz.agent.rotation.2";
 
 /// The actions of the audit records.
 const REQUEST: &str = "agent.request";
@@ -687,7 +687,7 @@ pub enum Status {
 /// What an agent holds to prove its requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Holder {
-    /// An enrolled agent: its composite ML-DSA-65 + Ed25519 public key. Each request proves the possession of it.
+    /// An enrolled agent: its composite ML-DSA-65 + ECDSA P-256 public key. Each request proves the possession of it.
     Key(Box<[u8; KEY_BYTES]>),
     /// A client agent of the bearer bridge ([`crate::bridge`]): the client identifier of the OAuth client that its owner
     /// approved. It holds no key, so it presents bearer tokens, and it has no rotation.
@@ -1289,7 +1289,7 @@ impl Agents {
             (current, &rotation.old_signature),
             (&*rotation.key, &rotation.new_signature),
         ] {
-            let verifier = crypto::Verifier::ml_dsa_65_ed25519(public).ok_or(Error::Signature)?;
+            let verifier = crypto::Verifier::ml_dsa_65_ecdsa_p256(public).ok_or(Error::Signature)?;
             let verified = verifier.verify(&statement, signature, &mut SignatureBudget::new(&self.limits));
             verified.is_ok_and(|verified| verified).ok_or(Error::Signature)?;
         }

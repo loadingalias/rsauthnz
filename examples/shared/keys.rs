@@ -38,7 +38,7 @@ impl Keys {
         };
         let custody = FileCustody::open(directory, Isolation::User)?;
         let path = directory.join(record);
-        let algorithm = Algorithm::MlDsa65Ed25519;
+        let algorithm = Algorithm::MlDsa65EcdsaP256;
         let handle = if created {
             let id = KeyId::random(random);
             let mut file = File::create_new(path)?;
@@ -52,7 +52,7 @@ impl Keys {
         } else {
             let mut file = File::open(path)?;
             let mut id = [0; 16];
-            let mut public = [0; 1984];
+            let mut public = [0; 2017];
             file.read_exact(&mut id)?;
             file.read_exact(&mut public)?;
             if file.read(&mut [0])? != 0 {

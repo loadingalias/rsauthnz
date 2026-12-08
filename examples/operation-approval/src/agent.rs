@@ -234,15 +234,15 @@ impl Agent {
         let key = Key {
             kid: None,
             alg: None,
-            public: PublicKey::MlDsa65Ed25519(public),
+            public: PublicKey::MlDsa65EcdsaP256(public),
         };
-        Ok(TrustedKey::new(Algorithm::MlDsa65Ed25519, &key)?)
+        Ok(TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key)?)
     }
 
     /// The signature of `message` by the agent key in custody.
     fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
         let Keys { custody, handle } = &self.keys;
-        Ok(custody.sign(handle, Algorithm::MlDsa65Ed25519, message, &mut self.random)?)
+        Ok(custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random)?)
     }
 
     /// The credential of the agent under its grant: the bank checks a proof by the current key.

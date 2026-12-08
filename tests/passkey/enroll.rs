@@ -22,20 +22,20 @@ use rsauthnz::store::Kind;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 use super::authenticator::Passkey;
 use super::{START, Site, alice, at, ready, wrong};
 
 /// A key of the composite profile, as a CLI or the issuer holds it.
 struct Pair {
-    public: [u8; 1984],
-    secret: MlDsa65Ed25519SecretKey,
+    public: [u8; 2017],
+    secret: MlDsa65EcdsaP256SecretKey,
 }
 
 impl Pair {
     fn new(seed: u8) -> Self {
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
             let _: () = out.fill(seed);
             Ok(())
         })
@@ -75,7 +75,7 @@ impl World {
         let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
         let issuer = Pair::new(1);
         let handle =
-            Handle::new(KeyId::from_bytes([1; 16]), Algorithm::MlDsa65Ed25519, &issuer.public).expect("a handle");
+            Handle::new(KeyId::from_bytes([1; 16]), Algorithm::MlDsa65EcdsaP256, &issuer.public).expect("a handle");
         let grant = HostGrant {
             owner: Id::new("acme", "owner").expect("an identifier"),
             origin: Id::new("acme", "app").expect("an identifier"),
@@ -295,9 +295,9 @@ impl World {
         let public = CoseKey {
             kid: None,
             alg: None,
-            public: PublicKey::MlDsa65Ed25519(&key.public),
+            public: PublicKey::MlDsa65EcdsaP256(&key.public),
         };
-        let trusted = TrustedKey::new(Algorithm::MlDsa65Ed25519, &public).expect("a trusted key");
+        let trusted = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &public).expect("a trusted key");
         let draft =
             ProofDraft::new(&trusted, credential, &self.grant.origin, call.binding(), at(seconds)).expect("a draft");
         let signature = key.sign(&draft.to_be_signed());
@@ -782,7 +782,7 @@ fn a_restore_completes_a_finish_in_doubt_once_and_keeps_an_acknowledged_one() {
 /// A pending request of the A208 form, as a store holds it at an upgrade: `["rsauthnz.local.enrollment.2", device,
 /// holder, name, created, null]` at the key of the SHA-256 digest of `["rsauthnz.local.enrollment.2", authority,
 /// code]`, with all 8 letters of `code`.
-fn earlier_request(world: &mut World, code: &str, device: &DeviceCode, holder: &[u8; 1984], seconds: u64) {
+fn earlier_request(world: &mut World, code: &str, device: &DeviceCode, holder: &[u8; 2017], seconds: u64) {
     const FORM: &str = "rsauthnz.local.enrollment.2";
     let authority: Id<rsauthnz::id::Authority> = Id::new("acme", "cli").expect("an identifier");
     let encode =

@@ -23,7 +23,7 @@ use rsauthnz::store::Kind;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::{self, Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519PublicKey, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey};
 
 use super::agent::{Agent, World, base64url, key, keypair, rotation};
 use super::{START, alice, at, ready};
@@ -98,13 +98,13 @@ fn time(seconds: u64) -> Duration {
 
 /// The composite key of an issuer of credentials. rscrypto signs in place of custody.
 struct Issuer {
-    public: MlDsa65Ed25519PublicKey,
-    secret: MlDsa65Ed25519SecretKey,
+    public: MlDsa65EcdsaP256PublicKey,
+    secret: MlDsa65EcdsaP256SecretKey,
 }
 
 impl Issuer {
     fn new(seed: u8) -> Self {
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
             let _: () = out.fill(seed);
             Ok(())
         })
@@ -113,14 +113,14 @@ impl Issuer {
     }
 
     fn key(&self) -> TrustedKey {
-        trusted(PublicKey::MlDsa65Ed25519(&self.public.to_bytes()))
+        trusted(PublicKey::MlDsa65EcdsaP256(&self.public.to_bytes()))
     }
 
     /// The handle of the issuer key in custody.
     fn handle(&self) -> Handle {
         Handle::new(
             KeyId::from_bytes([7; 16]),
-            Algorithm::MlDsa65Ed25519,
+            Algorithm::MlDsa65EcdsaP256,
             &self.public.to_bytes(),
         )
         .expect("a handle")
@@ -146,7 +146,7 @@ fn budget() -> SignatureBudget {
 /// The proof of possession of the agent key of `holder` over `bytes` for `audience` and `challenge` at `seconds`.
 fn prove(holder: u8, bytes: &[u8], audience: &Id<Audience>, challenge: &[u8], seconds: u64) -> Vec<u8> {
     let draft = ProofDraft::new(
-        &trusted(PublicKey::MlDsa65Ed25519(&key(holder))),
+        &trusted(PublicKey::MlDsa65EcdsaP256(&key(holder))),
         bytes,
         audience,
         challenge,
@@ -167,7 +167,7 @@ fn trusted(public: PublicKey<'_>) -> TrustedKey {
         alg: None,
         public,
     };
-    TrustedKey::new(Algorithm::MlDsa65Ed25519, &key).expect("a composite key")
+    TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).expect("a composite key")
 }
 
 /// A credential of the agent that a test presents: its bytes, its issuer, its audience, and the seed of the agent key
@@ -327,7 +327,7 @@ impl Grantor {
         let draft = CredentialDraft::credential(
             &self.issuer.key(),
             &claims,
-            Some(PublicKey::MlDsa65Ed25519(&holder)),
+            Some(PublicKey::MlDsa65EcdsaP256(&holder)),
             at(seconds),
         )
         .expect("a draft");

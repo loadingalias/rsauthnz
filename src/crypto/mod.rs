@@ -2,7 +2,7 @@
 //! digests, and secret keys. Other modules use only its random generator.
 //!
 //! [`Algorithm`] is the registry of the trusted signature profiles, and [`Algorithm::report`] gives the guarantee of
-//! each profile. The default profile is composite ML-DSA-65 + Ed25519. SLH-DSA-SHA2-128s is the trust-root profile.
+//! each profile. The default profile is composite ML-DSA-65 + ECDSA P-256. SLH-DSA-SHA2-128s is the trust-root profile.
 //! Each signature check of the crate goes through one function, which charges a [`SignatureBudget`] before its work.
 //! Each digest goes through one SHA-256 function, and each keyed digest of a recovery code through one keyed BLAKE3
 //! function.
@@ -79,12 +79,13 @@ pub enum Algorithm {
     /// ML-DSA-65 (COSE algorithm -49, [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)), for a verifier that
     /// supports ML-DSA but not the composite.
     MlDsa65,
-    /// Composite ML-DSA-65 + Ed25519 (`id-MLDSA65-Ed25519-SHA512`, X.509 OID 1.3.6.1.5.5.7.6.48): the default
-    /// profile.
-    #[default]
+    /// Composite ML-DSA-65 + Ed25519 (`id-MLDSA65-Ed25519-SHA512`, X.509 OID 1.3.6.1.5.5.7.6.48), only when the
+    /// caller selects it. The JOSE and COSE composite draft gives it no identifier since its revision 07.
     MlDsa65Ed25519,
-    /// Composite ML-DSA-65 + ECDSA P-256 (`id-MLDSA65-ECDSA-P256-SHA512`, X.509 OID 1.3.6.1.5.5.7.6.45): the
-    /// hardware-bound profile, for a key whose P-256 half is in a Secure Enclave, a TPM, or StrongBox.
+    /// Composite ML-DSA-65 + ECDSA P-256 (`id-MLDSA65-ECDSA-P256-SHA512`, X.509 OID 1.3.6.1.5.5.7.6.45): the default
+    /// profile. Its P-256 half can be in a Secure Enclave, a TPM, or StrongBox. ECDSA signatures are malleable, so a
+    /// signature of this profile has two valid forms: no key or identifier of this crate derives from its bytes.
+    #[default]
     MlDsa65EcdsaP256,
     /// SLH-DSA-SHA2-128s ([FIPS 205](https://csrc.nist.gov/pubs/fips/205/final)), pure, with the empty context: the
     /// trust-root profile. A root signs issuer keys, not credentials. Its security rests only on SHA-256. It is in NIST

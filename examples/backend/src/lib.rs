@@ -56,14 +56,14 @@ where
     R: Future<Output = Option<Vec<u8>>>,
 {
     /// The backend of `site` with the workload credential `credential` for the assertion audience `audience`. The
-    /// ML-DSA-65 + Ed25519 key of `handle` in `custody` is the `cnf` key of the credential. `fetch` posts a body to
+    /// ML-DSA-65 + ECDSA P-256 key of `handle` in `custody` is the `cnf` key of the credential. `fetch` posts a body to
     /// the key route over TLS with the HTTP client of the host, with `Content-Type: application/cbor`. It gives the
     /// body of a `200 OK` answer, or `None` for each other answer. Log the failure in `fetch`, because the backend sees
     /// only `None`.
     ///
     /// # Errors
     ///
-    /// Gives the cause if `handle` is not a key of ML-DSA-65 + Ed25519.
+    /// Gives the cause if `handle` is not a key of ML-DSA-65 + ECDSA P-256.
     pub fn new(
         site: Site,
         audience: Id<Audience>,
@@ -76,9 +76,9 @@ where
         let key = Key {
             kid: None,
             alg: None,
-            public: PublicKey::MlDsa65Ed25519(public.as_slice().try_into()?),
+            public: PublicKey::MlDsa65EcdsaP256(public.as_slice().try_into()?),
         };
-        let trusted = TrustedKey::new(Algorithm::MlDsa65Ed25519, &key)?;
+        let trusted = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key)?;
         let state = State {
             keys: None,
             retry_at: Duration::ZERO,

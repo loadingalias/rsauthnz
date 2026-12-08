@@ -24,7 +24,7 @@ A handle is not a permission. The authority of a key comes from the authority th
   also keeps it from a hostile process of the same account. A custody refuses a caller that requires more than it
   gives.
 
-A custody holds the composite keys, `MlDsa65Ed25519`, the default profile, and `MlDsa65EcdsaP256`, and the
+A custody holds the composite keys, `MlDsa65EcdsaP256`, the default profile, and `MlDsa65Ed25519`, and the
 trust-root keys of `SlhDsaSha2_128s`. A root key signs issuer keys, and no credential or proof: as the issuer key of
 a local authority or the key of a CLI, it refuses with `credential::Error::Profile`. [Signature profiles](profiles.md)
 gives the profiles.
@@ -91,11 +91,11 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let custody = FileCustody::open(&dir, Isolation::User)?;
 // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 let id = KeyId::random(&mut random);
-let enrolled = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)?;
+let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
 // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 
-let signature = custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)?;
+let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
 let mut budget = SignatureBudget::new(&Limits::default());
 assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 
@@ -136,11 +136,11 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let custody = KeychainCustody::open(service, Isolation::User)?;
 // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 let id = KeyId::random(&mut random);
-let enrolled = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)?;
+let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
 // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 
-let signature = custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)?;
+let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
 let mut budget = SignatureBudget::new(&Limits::default());
 assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 

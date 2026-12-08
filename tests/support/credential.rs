@@ -15,7 +15,7 @@ use rsauthnz::time::Reading;
 use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 /// The output of `future`, which the memory binding makes ready at its first poll.
 fn ready<F: Future>(future: F) -> F::Output {
@@ -27,8 +27,8 @@ fn ready<F: Future>(future: F) -> F::Output {
 }
 
 /// The composite key pair of `seed`: the public key and the secret key.
-pub(super) fn keypair(seed: u8) -> ([u8; 1984], MlDsa65Ed25519SecretKey) {
-    let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+pub(super) fn keypair(seed: u8) -> ([u8; 2017], MlDsa65EcdsaP256SecretKey) {
+    let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
         let _: () = out.fill(seed);
         Ok(())
     })
@@ -37,18 +37,18 @@ pub(super) fn keypair(seed: u8) -> ([u8; 1984], MlDsa65Ed25519SecretKey) {
 }
 
 /// The trusted key of the composite public key `public`.
-pub(super) fn trusted(public: &[u8; 1984]) -> TrustedKey {
+pub(super) fn trusted(public: &[u8; 2017]) -> TrustedKey {
     let key = Key {
         kid: None,
         alg: None,
-        public: PublicKey::MlDsa65Ed25519(public),
+        public: PublicKey::MlDsa65EcdsaP256(public),
     };
-    TrustedKey::new(Algorithm::MlDsa65Ed25519, &key).expect("the setup of the test")
+    TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).expect("the setup of the test")
 }
 
 /// The credential with `claims` and the `cnf` key `holder`, which the issuer key of the seed 1 signs and a memory
 /// binding commits at `now`.
-pub(super) fn issued(claims: &Claims, holder: &[u8; 1984], now: Reading) -> Vec<u8> {
+pub(super) fn issued(claims: &Claims, holder: &[u8; 2017], now: Reading) -> Vec<u8> {
     let (issuer, secret) = keypair(1);
     let mut memory = Memory::new(Schedule::None);
     let mut driver = Driver::new(
@@ -62,8 +62,13 @@ pub(super) fn issued(claims: &Claims, holder: &[u8; 1984], now: Reading) -> Vec<
     };
     driver.start(now);
     settle(&mut driver);
-    let draft = Draft::credential(&trusted(&issuer), claims, Some(PublicKey::MlDsa65Ed25519(holder)), now)
-        .expect("the setup of the test");
+    let draft = Draft::credential(
+        &trusted(&issuer),
+        claims,
+        Some(PublicKey::MlDsa65EcdsaP256(holder)),
+        now,
+    )
+    .expect("the setup of the test");
     let signature = secret
         .sign_deterministic(&draft.to_be_signed(), &[])
         .expect("the setup of the test");

@@ -7,7 +7,7 @@
 //! another.
 //!
 //! The algorithm of the issuer key is the profile that an audience declares. The default is the composite
-//! ML-DSA-65 + Ed25519 profile of [`crate::crypto`]. Pure ML-DSA-65 and the classical profiles are explicit choices for
+//! ML-DSA-65 + ECDSA P-256 profile of [`crate::crypto`]. Pure ML-DSA-65 and the classical profiles are explicit choices for
 //! an audience that supports nothing stronger. An artifact of another profile refuses, with no fallback. The `cnf` key
 //! has the [`Authentication`] class of the issuer key. The SLH-DSA trust-root profile signs issuer keys, not artifacts
 //! of this format, so this format refuses it.
@@ -43,7 +43,7 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! # use rsauthnz::transition::{Audit, OperationId, Outcome, Prepared, Proposal};
 //! # use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::auth::MlDsa65Ed25519;
+//! use rscrypto::auth::MlDsa65EcdsaP256;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! # type Failure = Box<dyn core::error::Error>;
@@ -81,16 +81,16 @@
 //! # }
 //! #
 //! fn trusted(public: PublicKey<'_>) -> Result<TrustedKey, rsauthnz::cose::Error> {
-//!     TrustedKey::new(Algorithm::MlDsa65Ed25519, &Key { kid: None, alg: None, public })
+//!     TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &Key { kid: None, alg: None, public })
 //! }
 //!
 //! // Custody holds the secret keys. Here rscrypto signs in place of custody. A fixed filler makes the keys
 //! // reproducible. Use fresh randomness for real keys.
-//! let (issuer_public, issuer_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(1)))?;
-//! let (holder_public, holder_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(2)))?;
+//! let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
+//! let (holder_public, holder_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 //! let (issuer_public, holder_public) = (issuer_public.to_bytes(), holder_public.to_bytes());
-//! let issuer_key = trusted(PublicKey::MlDsa65Ed25519(&issuer_public))?;
-//! let holder_key = trusted(PublicKey::MlDsa65Ed25519(&holder_public))?;
+//! let issuer_key = trusted(PublicKey::MlDsa65EcdsaP256(&issuer_public))?;
+//! let holder_key = trusted(PublicKey::MlDsa65EcdsaP256(&holder_public))?;
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //!
 //! // 1. The issuer makes a draft. Custody signs it, and `finish` verifies the signature before it gives the
@@ -104,7 +104,7 @@
 //!     Serial(1),
 //!     Duration::from_secs(1_800_003_600),
 //! );
-//! let draft = Draft::credential(&issuer_key, &claims, Some(PublicKey::MlDsa65Ed25519(&holder_public)), now)?;
+//! let draft = Draft::credential(&issuer_key, &claims, Some(PublicKey::MlDsa65EcdsaP256(&holder_public)), now)?;
 //! let signature = issuer_secret.sign_deterministic(&draft.to_be_signed(), &[])?;
 //! let credential = issue(draft, signature.as_bytes(), now)?;
 //!
@@ -769,7 +769,7 @@ impl Profile {
         if artifact.len() > MAX_BYTES {
             return Err(Error::Size);
         }
-        let (mut until, mut payload) = (None, &[][..]);
+        let (mut until, mut payload, mut signed) = (None, &[][..], [0; 32]);
         let verified = self.cose.verify_by::<Error>(artifact, now, budget, |sign1| {
             let Some(Value::Bytes(kid)) = sign1.protected().get(4) else {
                 return Err(cose::Error::KeyId.into());
@@ -788,6 +788,7 @@ impl Profile {
             };
             envelope(artifact, sign1, key, Some(key.kid()))?;
             payload = sign1.payload();
+            signed = crypto::sha256(&cose::to_be_signed(sign1.protected_bytes(), payload));
             Ok(key)
         })?;
         let cose::Claims {
@@ -866,6 +867,7 @@ impl Profile {
             .ok_or(Error::Form)?;
         Ok(Verified {
             artifact,
+            signed,
             profile: self,
             claims,
             issued: *issued,
@@ -882,6 +884,8 @@ impl Profile {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Verified<'a, 'p> {
     artifact: &'a [u8],
+    /// The SHA-256 digest of the signed content of the artifact: its COSE `Sig_structure`, with no signature.
+    signed: [u8; 32],
     profile: &'p Profile,
     claims: Claims,
     issued: Duration,
@@ -1085,7 +1089,7 @@ impl<'a> Verified<'a, '_> {
         evidence.artifact = Some(Artifact {
             claims: self.claims.clone(),
             confirmation: key.map(|key| *key.kid()),
-            digest: crypto::sha256(self.artifact),
+            digest: self.signed,
             end: self
                 .until
                 .map_or(self.claims.expires, |until| until.min(self.claims.expires)),

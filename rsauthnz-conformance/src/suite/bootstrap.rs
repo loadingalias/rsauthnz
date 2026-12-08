@@ -15,7 +15,7 @@ use rsauthnz::local::{self, Admitted, Authority, Bootstrap, Failure, HostGrant, 
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{self, OperationId};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 use super::{
     Checked, Fault, Lookup, Outcome, Plan, Proposal, Run, Subject, account, at_commit, authority, crashes, ensure, now,
@@ -24,13 +24,13 @@ use super::{
 
 /// A composite key pair. rscrypto signs in place of custody. A fixed filler makes the key reproducible.
 pub(super) struct Keys {
-    public: [u8; 1984],
-    secret: MlDsa65Ed25519SecretKey,
+    public: [u8; 2017],
+    secret: MlDsa65EcdsaP256SecretKey,
 }
 
 impl Keys {
     pub(super) fn new(filler: u8) -> Self {
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
             out.fill(filler);
             Ok(())
         })
@@ -51,18 +51,18 @@ impl Keys {
 
     /// The custody handle of the key, as the issuer key of an authority.
     pub(super) fn handle(&self) -> Handle {
-        Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65Ed25519, &self.public)
+        Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65EcdsaP256, &self.public)
             .expect("the public key of a composite key pair makes a handle")
     }
 
     /// The proof of possession of the key, the `cnf` key of `credential`, over the request binding `binding` of a call.
     fn proof(&self, credential: &[u8], binding: &[u8]) -> Vec<u8> {
         let key = TrustedKey::new(
-            Algorithm::MlDsa65Ed25519,
+            Algorithm::MlDsa65EcdsaP256,
             &CoseKey {
                 kid: None,
                 alg: None,
-                public: PublicKey::MlDsa65Ed25519(&self.public),
+                public: PublicKey::MlDsa65EcdsaP256(&self.public),
             },
         )
         .expect("a composite public key is a trusted key");

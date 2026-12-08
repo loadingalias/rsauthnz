@@ -45,7 +45,7 @@ that leaks later signs nothing that verifies.
 
 | Issuer key `Algorithm` | Authentication | `cnf` key `Algorithm` | Use |
 | --- | --- | --- | --- |
-| `MlDsa65Ed25519` (the default) or `MlDsa65EcdsaP256` (the hardware-bound profile) | `Hybrid` | `MlDsa65Ed25519` or `MlDsa65EcdsaP256` | Each audience, unless it declares another profile |
+| `MlDsa65EcdsaP256` (the default) or `MlDsa65Ed25519` (when the caller selects it) | `Hybrid` | `MlDsa65EcdsaP256` or `MlDsa65Ed25519` | Each audience, unless it declares another profile |
 | `MlDsa65` | `PostQuantum` | `MlDsa65` | An audience that supports ML-DSA-65 but not the composite |
 | `Ed25519` or `Es256` | `Classical` | `Ed25519` or `Es256` | An audience that supports nothing else |
 
@@ -64,8 +64,8 @@ The SLH-DSA trust-root profile signs issuer keys, not artifacts of this format. 
 
 The artifact is a `COSE_Sign1` with the tag 18:
 
-- The protected bucket holds `alg` (1) and `kid` (4). `alg` is the COSE identifier of the issuer key: -59 for
-  `MlDsa65Ed25519`, -55 for `MlDsa65EcdsaP256`, -49 for `MlDsa65`, -19 for `Ed25519`, or -7 for `Es256`. The two
+- The protected bucket holds `alg` (1) and `kid` (4). `alg` is the COSE identifier of the issuer key: -55 for
+  `MlDsa65EcdsaP256`, -59 for `MlDsa65Ed25519`, -49 for `MlDsa65`, -19 for `Ed25519`, or -7 for `Es256`. The two
   composite identifiers are drafts. `kid` is the 32-byte COSE Key Thumbprint of the issuer key. A proof has only
   `alg`.
 - The unprotected bucket is empty.
@@ -103,26 +103,27 @@ counter of the store (`store::driver::Driver::allocate`), so that a restore neve
 An encoded artifact or proof has at most `credential::MAX_BYTES`: 8,192 bytes. A draft that can be longer refuses
 with `Error::Size` before custody signs it. Verification refuses a longer input before it decodes it.
 
-The example credential below is 5,517 bytes. The default profile signs it, and its `cnf` key is a default key:
+The example credential below is 5,556 bytes. The default profile signs it, and its `cnf` key is a default key:
 
 | Part | Bytes |
 | --- | --- |
 | The tag, the array head, and the empty unprotected bucket | 3 |
 | The protected bucket, with its head: `alg` and the `kid` of 32 bytes | 41 |
-| The claims, with their head | 2,097 |
-| Of the claims: the `cnf` claim | 1,997 |
-| Of the `cnf` claim: the public key of the holder | 1,984 |
-| The signature, with its head | 3,376 |
-| Total | 5,517 |
+| The claims, with their head | 2,130 |
+| Of the claims: the `cnf` claim | 2,030 |
+| Of the `cnf` claim: the public key of the holder | 2,017 |
+| The signature, with its head | 3,382 |
+| Total | 5,556 |
 
-The composite signature and the composite key of the holder make up 5,357 bytes of the total. A credential of the
-hardware-bound profile is at most 41 bytes longer: its key has 2,017 bytes, and its signature has at most 3,381
-bytes. A credential of `MlDsa65`, `Ed25519`, or `Es256` is shorter than the example, because its key and its
+The composite signature and the composite key of the holder make up 5,396 bytes of the total. The DER ECDSA half of
+a signature has at most 72 bytes, 2 more than in the example, so another signature can make a credential up to
+2 bytes longer. A credential of `MlDsa65Ed25519` is 39 bytes shorter: its key has 1,984 bytes, and its signature has
+3,373 bytes. A credential of `MlDsa65`, `Ed25519`, or `Es256` is shorter than the example, because its key and its
 signature are shorter. Longer identifiers make the claims longer. An agent credential also has the owner claim and
 the grant revision claim, which has at most 14 bytes: 5 for its key and at most 9 for its value. The example is
-2,675 bytes below the limit.
+2,636 bytes below the limit.
 
-A proof of possession of the example credential, with a challenge of 32 bytes, is 3,487 bytes. The holder sends one
+A proof of possession of the example credential, with a challenge of 32 bytes, is 3,494 bytes. The holder sends one
 proof for each check of possession.
 
 ## Issue a credential
@@ -172,19 +173,19 @@ use rsauthnz::evidence::Method;
 use rsauthnz::id::Id;
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::time::{Reading, ReadingSource};
-use rscrypto::auth::MlDsa65Ed25519;
+use rscrypto::auth::MlDsa65EcdsaP256;
 
 fn trusted(public: PublicKey<'_>) -> Result<TrustedKey, rsauthnz::cose::Error> {
-    TrustedKey::new(Algorithm::MlDsa65Ed25519, &Key { kid: None, alg: None, public })
+    TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &Key { kid: None, alg: None, public })
 }
 
 // Custody holds the secret keys. Here rscrypto signs in place of custody. A fixed filler makes the keys
 // reproducible. Use fresh randomness for real keys.
-let (issuer_public, issuer_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(1)))?;
-let (holder_public, holder_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(2)))?;
+let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
+let (holder_public, holder_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 let (issuer_public, holder_public) = (issuer_public.to_bytes(), holder_public.to_bytes());
-let issuer_key = trusted(PublicKey::MlDsa65Ed25519(&issuer_public))?;
-let holder_key = trusted(PublicKey::MlDsa65Ed25519(&holder_public))?;
+let issuer_key = trusted(PublicKey::MlDsa65EcdsaP256(&issuer_public))?;
+let holder_key = trusted(PublicKey::MlDsa65EcdsaP256(&holder_public))?;
 let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 
 // 1. The issuer makes a draft. Custody signs it, and `finish` verifies the signature before it gives the
@@ -198,7 +199,7 @@ let claims = Claims::new(
     Serial(1),
     Duration::from_secs(1_800_003_600),
 );
-let draft = Draft::credential(&issuer_key, &claims, Some(PublicKey::MlDsa65Ed25519(&holder_public)), now)?;
+let draft = Draft::credential(&issuer_key, &claims, Some(PublicKey::MlDsa65EcdsaP256(&holder_public)), now)?;
 let signature = issuer_secret.sign_deterministic(&draft.to_be_signed(), &[])?;
 let credential = issue(draft, signature.as_bytes(), now)?;
 

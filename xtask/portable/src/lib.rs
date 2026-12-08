@@ -43,7 +43,7 @@ use rsauthnz::transition::{self, Audit, Change, Dependency, OperationId, Outcome
 use rsauthnz_conformance::memory::{self, Memory, Schedule, Snapshot};
 use rsauthnz_conformance::suite::{self, Case, Fault, Subject};
 use rscodec::hex;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey, MlDsa65Ed25519Signature};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey, MlDsa65EcdsaP256Signature, MlDsa65Signature};
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
 mod grants;
@@ -76,7 +76,7 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
             "credential issue, verify, and possession",
             journey
                 .as_ref()
-                .map(|_| "ML-DSA-65 + Ed25519".to_owned())
+                .map(|_| "ML-DSA-65 + ECDSA P-256".to_owned())
                 .map_err(Clone::clone),
         ),
         (
@@ -98,7 +98,7 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
             "local authority bootstrap and call",
             local
                 .as_ref()
-                .map(|_| "one administrator, an ML-DSA-65 + Ed25519 credential, and one admitted call".to_owned())
+                .map(|_| "one administrator, an ML-DSA-65 + ECDSA P-256 credential, and one admitted call".to_owned())
                 .map_err(Clone::clone),
         ),
         (
@@ -316,18 +316,22 @@ fn id<K: rsauthnz::id::Kind>(value: &str) -> Result<Id<K>, String> {
     Id::new("acme", value).map_err(|error| format!("{value}: {error}"))
 }
 
-/// The custody of the host: composite ML-DSA-65 + Ed25519 keys and secrets in the memory of the Worker, which end with
+/// The custody of the host: composite ML-DSA-65 + ECDSA P-256 keys and secrets in the memory of the Worker, which end with
 /// it. It claims no hardware protection and no persistence. A browser application supplies its own custody in the same
 /// way.
 #[derive(Default)]
 struct HostCustody {
-    keys: Mutex<Vec<(Handle, MlDsa65Ed25519SecretKey)>>,
+    keys: Mutex<Vec<(Handle, MlDsa65EcdsaP256SecretKey)>>,
     secrets: Mutex<Vec<(KeyId, SecretBytes<32>)>>,
 }
 
 impl HostCustody {
     /// The output of `with` for the secret key of `handle`.
-    fn with<T>(&self, handle: &Handle, with: impl FnOnce(&MlDsa65Ed25519SecretKey) -> T) -> Result<T, custody::Error> {
+    fn with<T>(
+        &self,
+        handle: &Handle,
+        with: impl FnOnce(&MlDsa65EcdsaP256SecretKey) -> T,
+    ) -> Result<T, custody::Error> {
         let keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let (stored, secret) = keys
             .iter()
@@ -340,12 +344,12 @@ impl HostCustody {
     /// A new composite key.
     fn new_key(&self, random: &mut ChaCha20Rng) -> Result<Handle, String> {
         let id = KeyId::random(random);
-        Custody::enroll(self, id, Algorithm::MlDsa65Ed25519, random).map_err(|error| format!("an enroll: {error}"))
+        Custody::enroll(self, id, Algorithm::MlDsa65EcdsaP256, random).map_err(|error| format!("an enroll: {error}"))
     }
 
     /// The signature of `message` by the key of `handle`.
     fn signature(&self, handle: &Handle, message: &[u8], random: &mut ChaCha20Rng) -> Result<Vec<u8>, String> {
-        Custody::sign(self, handle, Algorithm::MlDsa65Ed25519, message, random)
+        Custody::sign(self, handle, Algorithm::MlDsa65EcdsaP256, message, random)
             .map_err(|error| format!("a signature of custody: {error}"))
     }
 }
@@ -362,12 +366,12 @@ impl Custody for HostCustody {
     }
 
     fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        (algorithm == Algorithm::MlDsa65Ed25519).ok_or(custody::Error::Algorithm)?;
+        (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(custody::Error::Algorithm)?;
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         keys.iter()
             .all(|(handle, _)| handle.id() != id)
             .ok_or(custody::Error::Exists)?;
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
             random.fill_bytes(out);
             Ok(())
         })
@@ -396,7 +400,7 @@ impl Custody for HostCustody {
                 Ok(())
             })
         })?;
-        Ok(signature.map_err(|_| custody::Error::Crypto)?.to_bytes().to_vec())
+        Ok(signature.map_err(|_| custody::Error::Crypto)?.as_bytes().to_vec())
     }
 
     fn delete(&self, id: KeyId) -> Result<(), custody::Error> {
@@ -444,7 +448,7 @@ impl Custody for HostCustody {
 
 /// The composite public key `public`.
 fn composite(public: &[u8]) -> Result<PublicKey<'_>, String> {
-    Ok(PublicKey::MlDsa65Ed25519(
+    Ok(PublicKey::MlDsa65EcdsaP256(
         public.try_into().map_err(|_| "a composite key has 1,984 bytes")?,
     ))
 }
@@ -457,7 +461,7 @@ fn trusted(handle: &Handle) -> Result<TrustedKey, String> {
         alg: None,
         public: composite(&public)?,
     };
-    TrustedKey::new(Algorithm::MlDsa65Ed25519, &key).map_err(|error| format!("a composite key: {error}"))
+    TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).map_err(|error| format!("a composite key: {error}"))
 }
 
 /// A new operation identity from `random`.
@@ -749,8 +753,8 @@ struct Local {
 }
 
 impl Local {
-    /// The ML-DSA-65 + Ed25519 public key of `key`, which a client submits with its bootstrap value.
-    fn holder(key: &Handle) -> Result<[u8; 1984], String> {
+    /// The ML-DSA-65 + ECDSA P-256 public key of `key`, which a client submits with its bootstrap value.
+    fn holder(key: &Handle) -> Result<[u8; 2017], String> {
         key.public_key()
             .try_into()
             .map_err(|_| "a composite key has 1,984 bytes".to_owned())
@@ -872,7 +876,7 @@ struct LocalJourney {
 
 /// The host opens a local authority under its grant, with the issuer key in its custody, and the local owner issues a
 /// bootstrap value for `alice`. The client keeps its key in the custody of the host, and only the receipt of the
-/// commit of its bootstrap gives its ML-DSA-65 + Ed25519 CLI credential. The credential verifies under the profile of
+/// commit of its bootstrap gives its ML-DSA-65 + ECDSA P-256 CLI credential. The credential verifies under the profile of
 /// the authority, and a call of `alice` with a proof of the key is admitted.
 fn local_journey(random: &mut ChaCha20Rng, now: Reading) -> Result<LocalJourney, String> {
     let mut seed = [0; 32];
@@ -982,26 +986,23 @@ fn local_refusals(journey: &mut LocalJourney) -> Verdict {
         .ok_or("the credential ends in the name")?
         .copy_from_slice(b"carol");
     // The composite signature ends the credential, after the CBOR header of its byte string (RFC 8949 section 3): the
-    // ML-DSA-65 signature, then the Ed25519 signature.
-    let ml_dsa = credential
-        .len()
-        .checked_sub(MlDsa65Ed25519Signature::LENGTH)
-        .ok_or("the credential is shorter than its signature")?;
-    let [high, low] = u16::try_from(MlDsa65Ed25519Signature::LENGTH)
-        .map_err(|_| "a composite signature has 3,373 bytes")?
-        .to_be_bytes();
-    let header = ml_dsa.checked_sub(3).and_then(|at| credential.get(at..ml_dsa));
-    expect(header == Some(&[0x59, high, low][..]), || {
-        format!("the signature is not the last item: {header:02x?}")
-    })?;
-    let (mut ml_dsa_invalid, mut ed25519_invalid) = (credential.clone(), credential.clone());
+    // ML-DSA-65 signature, then the DER ECDSA P-256 signature, whose length varies.
+    let ml_dsa = (MlDsa65Signature::LENGTH..=MlDsa65EcdsaP256Signature::MAX_LENGTH)
+        .find_map(|length| {
+            let start = credential.len().checked_sub(length)?;
+            let [high, low] = u16::try_from(length).ok()?.to_be_bytes();
+            let header = start.checked_sub(3).and_then(|at| credential.get(at..start));
+            (header == Some(&[0x59, high, low][..])).then_some(start)
+        })
+        .ok_or("the signature is not the last item")?;
+    let (mut ml_dsa_invalid, mut p256_invalid) = (credential.clone(), credential.clone());
     *ml_dsa_invalid.get_mut(ml_dsa).ok_or("no ML-DSA-65 signature")? ^= 1;
-    *ed25519_invalid.last_mut().ok_or("no Ed25519 signature")? ^= 1;
+    *p256_invalid.last_mut().ok_or("no P-256 signature")? ^= 1;
     let (call, proof) = local.call(journey.next, &journey.key, credential)?;
     for (name, bytes) in [
         ("another administrator", carol),
         ("an invalid ML-DSA-65 half", ml_dsa_invalid),
-        ("an invalid Ed25519 half", ed25519_invalid),
+        ("an invalid P-256 half", p256_invalid),
     ] {
         let refused = local.admit(&bytes, &proof, &call)?.err();
         expect(matches!(refused, Some(local::Error::Credential(_))), || {

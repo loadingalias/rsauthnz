@@ -33,7 +33,7 @@ use rsauthnz::workload::{
 use rsauthnz_conformance::memory::{Memory, Schedule, Snapshot};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{CompositeMlDsaError, Ed25519SecretKey, MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{CompositeMlDsaError, Ed25519SecretKey, MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 /// The time of the first request.
 const START: Duration = Duration::from_secs(1_800_000_000);
@@ -67,7 +67,7 @@ fn holds(haystack: &[u8], needle: &[u8]) -> bool {
 /// A composite key in custody. rscrypto signs in place of custody.
 struct Custody {
     public: Vec<u8>,
-    secret: MlDsa65Ed25519SecretKey,
+    secret: MlDsa65EcdsaP256SecretKey,
 }
 
 impl Custody {
@@ -77,7 +77,7 @@ impl Custody {
             out.fill(seed);
             Ok(())
         };
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(fill).unwrap();
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(fill).unwrap();
         Self {
             public: public.to_bytes().to_vec(),
             secret,
@@ -85,7 +85,7 @@ impl Custody {
     }
 
     fn public(&self) -> PublicKey<'_> {
-        PublicKey::MlDsa65Ed25519(self.public.as_slice().try_into().unwrap())
+        PublicKey::MlDsa65EcdsaP256(self.public.as_slice().try_into().unwrap())
     }
 
     fn trusted(&self) -> TrustedKey {
@@ -94,7 +94,7 @@ impl Custody {
             alg: None,
             public: self.public(),
         };
-        TrustedKey::new(Algorithm::MlDsa65Ed25519, &key).unwrap()
+        TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).unwrap()
     }
 
     fn sign(&self, message: &[u8]) -> Vec<u8> {

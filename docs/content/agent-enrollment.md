@@ -77,8 +77,8 @@ revocation, so no restore gives a revoked identity or an earlier key again.
   and its namespace is the namespace of each agent identifier.
 - For pairing, a pairing key: `agents.with_pairing(key)`, 32 bytes that the server derives from a secret of the site,
   apart from each other key. `Auth` derives it from its site secret with HKDF-SHA256. A new key ends each open offer.
-- An agent key in custody: a composite ML-DSA-65 + Ed25519 key of 1,984 bytes, from
-  `custody.enroll(id, Algorithm::MlDsa65Ed25519, random)` ([Hold keys in custody](custody.md)).
+- An agent key in custody: a composite ML-DSA-65 + ECDSA P-256 key of 2,017 bytes, from
+  `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random)` ([Hold keys in custody](custody.md)).
 
 ## Enroll with the user code
 
@@ -89,7 +89,7 @@ whether the person started the request on another device, and gives decline the 
 1. The agent stores its key in custody, then sends the enrollment body to the request route:
 
    ```json
-   {"name":"build-agent","key":"<base64url of the 1,984-byte public key>"}
+   {"name":"build-agent","key":"<base64url of the 2,017-byte public key>"}
    ```
 
    The route reads the body with `rsauthnz_http::machine_json(&request, agent::BODY_BYTES_MAX)` and
@@ -237,7 +237,7 @@ binding of its tokens to the agent key.
    `binding.audience(audience, &key)`, then sends the token in the enrollment body:
 
    ```json
-   {"name":"builder","key":"<base64url of the 1,984-byte public key>","token":"<the compact JWT>"}
+   {"name":"builder","key":"<base64url of the 2,017-byte public key>","token":"<the compact JWT>"}
    ```
 
 2. `Enrollment::parse(body)` gives `enrollment.bootstrap` as `Some(Bootstrap::Token(token))`. The route calls
@@ -284,7 +284,7 @@ workload is the authority of the credential and its workload identifier.
 2. The owner copies the code into the agent. The agent stores its key in custody, then sends its pairing body:
 
    ```json
-   {"code":"pair_3f9a08c17d2e55b0c4a91e63f0872b5d","key":"<base64url of the 1,984-byte public key>","name":"build-agent"}
+   {"code":"pair_3f9a08c17d2e55b0c4a91e63f0872b5d","key":"<base64url of the 2,017-byte public key>","name":"build-agent"}
    ```
 
 3. The route reads it with `machine_json` and `agent::Pairing::parse(body)`, and calls

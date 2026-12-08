@@ -10,8 +10,8 @@ each profile of a certificate.
 
 | `Algorithm` | COSE `alg` | Registration | Authentication | Signature checks | Public key | Signature | Use |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `MlDsa65Ed25519` | -59 | Draft | `Hybrid` | 2 | 1,984 bytes | 3,373 bytes | The default profile: `Algorithm::default()` |
-| `MlDsa65EcdsaP256` | -55 | Draft | `Hybrid` | 2 | 2,017 bytes | 3,381 bytes or fewer | The hardware-bound profile, for a key whose P-256 half is in a Secure Enclave, a TPM, or StrongBox |
+| `MlDsa65EcdsaP256` | -55 | Draft | `Hybrid` | 2 | 2,017 bytes | 3,381 bytes or fewer | The default profile: `Algorithm::default()`. Its P-256 half can be in a Secure Enclave, a TPM, or StrongBox |
+| `MlDsa65Ed25519` | -59 | Draft | `Hybrid` | 2 | 1,984 bytes | 3,373 bytes | Only when the caller selects it. The JOSE and COSE draft gives it no identifier since its revision 07 |
 | `MlDsa65` | -49 | Assigned | `PostQuantum` | 1 | 1,952 bytes | 3,309 bytes | A verifier that supports ML-DSA but not the composite |
 | `Ed25519` | -19 | Assigned | `Classical` | 1 | 32 bytes | 64 bytes | A verifier that supports nothing else |
 | `Es256` | -7 | Assigned | `Classical` | 1 | Two coordinates of 32 bytes | 64 bytes | A verifier that supports nothing else |

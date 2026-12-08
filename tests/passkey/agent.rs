@@ -25,7 +25,7 @@ use rsauthnz::trust::{self, Freshness, KeySet, Refresh};
 use rsauthnz_conformance::suite::Subject as _;
 use rscodec::base64::Profile::Url;
 use rscrypto::EcdsaP256SecretKey;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 use super::authenticator::{Get, Passkey};
 use super::session::BOB;
@@ -258,8 +258,8 @@ impl World {
 }
 
 /// The composite key pair from `seed`.
-pub(super) fn keypair(seed: u8) -> ([u8; KEY_BYTES], MlDsa65Ed25519SecretKey) {
-    let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+pub(super) fn keypair(seed: u8) -> ([u8; KEY_BYTES], MlDsa65EcdsaP256SecretKey) {
+    let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
         let _: () = out.fill(seed);
         Ok(())
     })

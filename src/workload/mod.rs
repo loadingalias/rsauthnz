@@ -51,7 +51,7 @@
 //! use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal};
 //! use rsauthnz::workload::{self, By, Ceiling, Issuer, Pending, Registration, Replace, Request};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::auth::MlDsa65Ed25519;
+//! use rscrypto::auth::MlDsa65EcdsaP256;
 //! use rscrypto::ChaCha20Rng;
 //!
 //! # /// The policy of the example: it permits each request of a workload action until one day after `now`.
@@ -99,7 +99,7 @@
 //! }
 //!
 //! fn trusted(public: PublicKey<'_>) -> Result<TrustedKey, rsauthnz::cose::Error> {
-//!     TrustedKey::new(Algorithm::MlDsa65Ed25519, &Key { kid: None, alg: None, public })
+//!     TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &Key { kid: None, alg: None, public })
 //! }
 //!
 //! # /// The evidence of an operator: a proof by the key of a credential of the operator, which a commit released.
@@ -107,17 +107,17 @@
 //! #     driver: &mut Driver,
 //! #     memory: &mut Memory,
 //! #     issuer_key: &TrustedKey,
-//! #     issuer_secret: &rscrypto::auth::MlDsa65Ed25519SecretKey,
+//! #     issuer_secret: &rscrypto::auth::MlDsa65EcdsaP256SecretKey,
 //! #     now: Reading,
 //! # ) -> Result<Evidence, Failure> {
-//! #     let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(3)))?;
+//! #     let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(3)))?;
 //! #     let public = public.to_bytes();
 //! #     let (console, purpose) = (Id::new("acme", "console")?, Id::new("acme", "operator")?);
 //! #     let expires = now.estimate() + Duration::from_secs(3_600);
 //! #     let human = Id::new("acme", "operator-1")?;
 //! #     let subject = Subject::Human(human.clone());
 //! #     let claims = Claims::new(Id::new("acme", "issuer")?, console.clone(), subject, purpose.clone(), Serial(0), expires);
-//! #     let draft = Draft::credential(issuer_key, &claims, Some(PublicKey::MlDsa65Ed25519(&public)), now)?;
+//! #     let draft = Draft::credential(issuer_key, &claims, Some(PublicKey::MlDsa65EcdsaP256(&public)), now)?;
 //! #     let signature = issuer_secret.sign_deterministic(&draft.to_be_signed(), &[])?;
 //! #     let audit = Audit { actor: Principal::Human(human), action: Id::new("acme", "operator.sign-in")?, time: now };
 //! #     let mut proposal = Proposal::new(OperationId::new(b"sign-in-1")?, audit, &Value::Null, Limits::default())?;
@@ -129,15 +129,15 @@
 //! #     let credential = receipt.artifact().ok_or("no artifact")?;
 //! #     let profile = credential::Profile::new(issuer_key.clone(), claims.issuer, console.clone(), purpose, Limits::default())?;
 //! #     let verified = profile.verify(credential, now, &mut SignatureBudget::new(&Limits::default()))?;
-//! #     let draft = ProofDraft::new(&trusted(PublicKey::MlDsa65Ed25519(&public))?, credential, &console, b"op", now)?;
+//! #     let draft = ProofDraft::new(&trusted(PublicKey::MlDsa65EcdsaP256(&public))?, credential, &console, b"op", now)?;
 //! #     let signature = secret.sign_deterministic(&draft.to_be_signed(), &[])?;
 //! #     let proof = draft.finish(signature.as_bytes(), &mut SignatureBudget::new(&Limits::default()))?;
 //! #     Ok(verified.possession(&proof, b"op", now, &mut SignatureBudget::new(&Limits::default()))?)
 //! # }
 //! // Custody holds the secret keys. Here rscrypto signs in place of custody. A fixed filler makes the keys
 //! // reproducible. Use fresh randomness for real keys.
-//! let (issuer_public, issuer_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(1)))?;
-//! let (runner_public, runner_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(2)))?;
+//! let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
+//! let (runner_public, runner_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 //! let (issuer_public, runner_public) = (issuer_public.to_bytes(), runner_public.to_bytes());
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //! let (authority, runner) = (Id::new("acme", "issuer")?, Id::new("acme", "runner-7")?);
@@ -147,12 +147,12 @@
 //! driver.start(now);
 //! settle(&mut driver, &mut memory)?;
 //! # let policy = Workloads(AuthorityVersion::new(authority.clone(), &[1])?, now.estimate() + Duration::from_secs(86_400));
-//! # let operator = operator(&mut driver, &mut memory, &trusted(PublicKey::MlDsa65Ed25519(&issuer_public))?, &issuer_secret, now)?;
+//! # let operator = operator(&mut driver, &mut memory, &trusted(PublicKey::MlDsa65EcdsaP256(&issuer_public))?, &issuer_secret, now)?;
 //!
 //! // 1. The application registers the issuer and the workload, and writes its policy version, in its own transition.
 //! let issuer = Issuer::new(
 //!     authority.clone(),
-//!     PublicKey::MlDsa65Ed25519(&issuer_public),
+//!     PublicKey::MlDsa65EcdsaP256(&issuer_public),
 //!     vec![build.clone()],
 //!     Ceiling { lifetime_max: Duration::from_secs(3_600), not_after: now.estimate() + Duration::from_secs(86_400) },
 //! )?;
@@ -163,7 +163,7 @@
 //! let version = AuthorityVersion::new(authority.clone(), &[1])?;
 //! setup.change(Change::Write { key: policy_key, version, end: None, data: Box::from(*b"policy 1") })?;
 //! issuer.register(&mut setup, &mut driver)?;
-//! let runner_key = PublicKey::MlDsa65Ed25519(&runner_public);
+//! let runner_key = PublicKey::MlDsa65EcdsaP256(&runner_public);
 //! Registration::register(&mut setup, runner.clone(), runner_key, &issuer, &mut driver)?;
 //! assert!(matches!(commit(&mut driver, &mut memory, setup, Plan::default())?, Outcome::Accepted(_)));
 //!
@@ -184,7 +184,7 @@
 //! // 4. The audience verifies the credential locally and checks a proof by the registered key. A verifier that reads
 //! // the current registration also refuses a credential that a rotation, a recovery, or a revocation ended. With no
 //! // retired set (`retire::key` of the issuer has no record), it gives `None` for the set.
-//! let runner_key = trusted(PublicKey::MlDsa65Ed25519(&runner_public))?;
+//! let runner_key = trusted(PublicKey::MlDsa65EcdsaP256(&runner_public))?;
 //! let prove = |challenge: &[u8], now: Reading| -> Result<Vec<u8>, Failure> {
 //!     let draft = ProofDraft::new(&runner_key, credential.as_bytes(), &build, challenge, now)?;
 //!     let signature = runner_secret.sign_deterministic(&draft.to_be_signed(), &[])?;
@@ -215,9 +215,9 @@
 //! // 6. The host is lost. The operator recovers the workload on a new host, which proves its new key over the key
 //! // binding and the binding of its challenge. One commit issues to the new host and ends each credential of the old
 //! // host.
-//! let (host_public, host_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(4)))?;
+//! let (host_public, host_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(4)))?;
 //! let host_public = host_public.to_bytes();
-//! let host_key = PublicKey::MlDsa65Ed25519(&host_public);
+//! let host_key = PublicKey::MlDsa65EcdsaP256(&host_public);
 //! let operation = OperationId::new(b"recover-1")?;
 //! let bound = workload::binding(b"challenge-3", &operation, &authority, &runner, &build, Some(&host_key));
 //! let key_binding = workload::key_binding(&runner, &host_key);

@@ -49,7 +49,7 @@ Signature-Input: agent=("@method" "@path" "@query" "content-digest" "content-typ
 Signature: agent=:<base64 of the signature>:
 ```
 
-The `cnf` key of the credential signs the signature base with its algorithm. Each agent key is ML-DSA-65 + Ed25519,
+The `cnf` key of the credential signs the signature base with its algorithm. Each agent key is ML-DSA-65 + ECDSA P-256,
 which signs with the empty context ([Signature profiles](profiles.md)). The verifier also checks Ed25519 and ES256
 signatures: the signatures of RFC 9421 Appendix B.2.6 and B.3 verify over their signature bases.
 

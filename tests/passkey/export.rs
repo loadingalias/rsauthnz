@@ -12,7 +12,7 @@ use rsauthnz::recovery::Methods;
 use rsauthnz::session::{self, Check, Identifier, Revoker};
 use rsauthnz::transition::Outcome;
 use rscodec::base64::Profile::Url;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 use super::authenticator::{self, Get, Passkey, Registration};
 use super::moved::{Source, moved};
@@ -55,15 +55,15 @@ impl Site {
 }
 
 /// The key that signs the manifest of each move of the site, the key of `rsauthnz_fuzz::EXPORT`, and its secret key.
-fn export_key() -> (Handle, MlDsa65Ed25519SecretKey) {
-    let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+fn export_key() -> (Handle, MlDsa65EcdsaP256SecretKey) {
+    let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
         out.fill(6);
         Ok(())
     })
     .expect("a fixed filler makes a key pair");
     let key = Handle::new(
         KeyId::from_bytes([6; 16]),
-        Algorithm::MlDsa65Ed25519,
+        Algorithm::MlDsa65EcdsaP256,
         &public.to_bytes(),
     )
     .expect("a composite public key makes a handle");
@@ -173,13 +173,13 @@ fn a_move_carries_each_sealed_key_and_names_each_key_that_stays() {
     let mut random = ChaCha20Rng::from_seed([14; 32]);
     let secret = source.secret(SITE_SECRET, &mut random).expect("the site secret");
     let issuer = source
-        .key(ISSUER_KEY, Algorithm::MlDsa65Ed25519, &mut random)
+        .key(ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, &mut random)
         .expect("the issuer key");
     let with = KeyId::from_bytes([15; 16]);
     let recipient = destination.recipient(with, &mut random).expect("a recipient");
     let carried = [
         (SITE_SECRET, Item::Secret),
-        (ISSUER_KEY, Item::Key(Algorithm::MlDsa65Ed25519)),
+        (ISSUER_KEY, Item::Key(Algorithm::MlDsa65EcdsaP256)),
     ];
     // A key of a Secure Enclave cannot leave its custody, so the stream only names it.
     let enclave = (KeyId::from_bytes([16; 16]), Item::Key(Algorithm::MlDsa65EcdsaP256));
@@ -207,7 +207,7 @@ fn a_move_carries_each_sealed_key_and_names_each_key_that_stays() {
     let opened = destination.secret(SITE_SECRET, &mut random).expect("the site secret");
     assert_eq!(opened.as_bytes(), secret.as_bytes());
     let opened = destination
-        .key(ISSUER_KEY, Algorithm::MlDsa65Ed25519, &mut random)
+        .key(ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, &mut random)
         .expect("the issuer key");
     assert_eq!(opened.public_key(), issuer.public_key());
     let holds = |needle: &[u8]| stream.windows(needle.len()).any(|window| window == needle);

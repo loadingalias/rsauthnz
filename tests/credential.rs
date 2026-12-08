@@ -1,6 +1,9 @@
 //! The contracts of the library-issued credential format: issuance in two steps, verification for one issuer,
 //! audience, purpose, and declared profile, the declared size bound, and proof of possession by the `cnf` key.
 
+#[path = "support/ecdsa.rs"]
+mod ecdsa;
+
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -40,10 +43,10 @@ struct Custody {
 }
 
 enum Secret {
-    /// An ML-DSA-65 + Ed25519 key: the default profile.
-    Default(Box<MlDsa65Ed25519SecretKey>),
-    /// An ML-DSA-65 + ECDSA P-256 key: the hardware-bound profile.
-    HardwareBound(Box<MlDsa65EcdsaP256SecretKey>),
+    /// An ML-DSA-65 + Ed25519 key: the composite that a caller selects.
+    Ed25519Composite(Box<MlDsa65Ed25519SecretKey>),
+    /// An ML-DSA-65 + ECDSA P-256 key: the default profile.
+    Default(Box<MlDsa65EcdsaP256SecretKey>),
     MlDsa65(Box<MlDsa65SecretKey>),
     Ed25519(Ed25519SecretKey),
     /// The public part is the uncompressed SEC1 point.
@@ -64,11 +67,11 @@ impl Custody {
         let (public, secret) = match algorithm {
             Algorithm::MlDsa65Ed25519 => {
                 let (public, secret) = MlDsa65Ed25519::generate_keypair(fill(seed)).expect("a composite key");
-                (public.to_bytes().to_vec(), Secret::Default(Box::new(secret)))
+                (public.to_bytes().to_vec(), Secret::Ed25519Composite(Box::new(secret)))
             }
             Algorithm::MlDsa65EcdsaP256 => {
                 let (public, secret) = MlDsa65EcdsaP256::generate_keypair(fill(seed)).expect("a composite key");
-                (public.to_bytes().to_vec(), Secret::HardwareBound(Box::new(secret)))
+                (public.to_bytes().to_vec(), Secret::Default(Box::new(secret)))
             }
             Algorithm::MlDsa65 => {
                 let (public, secret) = MlDsa65Seed::from_bytes([seed; 32]).keypair().expect("an ML-DSA-65 key");
@@ -91,8 +94,8 @@ impl Custody {
 
     fn algorithm(&self) -> Algorithm {
         match self.secret {
-            Secret::Default(_) => Algorithm::MlDsa65Ed25519,
-            Secret::HardwareBound(_) => Algorithm::MlDsa65EcdsaP256,
+            Secret::Ed25519Composite(_) => Algorithm::MlDsa65Ed25519,
+            Secret::Default(_) => Algorithm::MlDsa65EcdsaP256,
             Secret::MlDsa65(_) => Algorithm::MlDsa65,
             Secret::Ed25519(_) => Algorithm::Ed25519,
             Secret::Es256(_) => Algorithm::Es256,
@@ -102,8 +105,8 @@ impl Custody {
     fn public(&self) -> PublicKey<'_> {
         let public = self.public.as_slice();
         match self.secret {
-            Secret::Default(_) => PublicKey::MlDsa65Ed25519(public.try_into().expect("1,984 bytes")),
-            Secret::HardwareBound(_) => PublicKey::MlDsa65EcdsaP256(public.try_into().expect("2,017 bytes")),
+            Secret::Ed25519Composite(_) => PublicKey::MlDsa65Ed25519(public.try_into().expect("1,984 bytes")),
+            Secret::Default(_) => PublicKey::MlDsa65EcdsaP256(public.try_into().expect("2,017 bytes")),
             Secret::MlDsa65(_) => PublicKey::MlDsa65(public.try_into().expect("1,952 bytes")),
             Secret::Ed25519(_) => PublicKey::Ed25519(public.try_into().expect("32 bytes")),
             Secret::Es256(_) => PublicKey::P256 {
@@ -125,12 +128,12 @@ impl Custody {
     /// The signature of this key over `message`, with the empty context of ML-DSA-65 and of the composites.
     fn sign(&self, message: &[u8]) -> Vec<u8> {
         match &self.secret {
-            Secret::Default(secret) => secret
+            Secret::Ed25519Composite(secret) => secret
                 .sign_deterministic(message, &[])
                 .expect("signature")
                 .to_bytes()
                 .to_vec(),
-            Secret::HardwareBound(secret) => secret
+            Secret::Default(secret) => secret
                 .sign_deterministic(message, &[])
                 .expect("signature")
                 .as_bytes()
@@ -393,12 +396,12 @@ fn a_proof_by_the_cnf_key_gives_possession_evidence_and_each_other_proof_refuses
 
 #[test]
 fn a_default_credential_is_within_the_declared_bound_and_a_longer_draft_refuses_before_signing() {
-    let issuer = Custody::new(Algorithm::MlDsa65Ed25519, 1);
-    let holder = Custody::new(Algorithm::MlDsa65Ed25519, 2);
+    let issuer = Custody::new(Algorithm::default(), 1);
+    let holder = Custody::new(Algorithm::default(), 2);
     let credential = issue(&issuer, &claims("build-api"), Some(&holder));
     // The sums of the parts that the credential format page gives: 8,192 bytes or fewer.
-    assert_eq!(credential.len(), 5_517);
-    assert_eq!(prove(&holder, &credential, &[5; 32]).len(), 3_487);
+    assert_eq!(credential.len(), 5_556);
+    assert_eq!(prove(&holder, &credential, &[5; 32]).len(), 3_494);
 
     // Three identifiers of 2,048 bytes make the artifact longer than 8,192 bytes, so the draft refuses and custody
     // signs nothing.
@@ -414,6 +417,42 @@ fn a_default_credential_is_within_the_declared_bound_and_a_longer_draft_refuses_
         Draft::credential(&issuer.key(), &claims, None, now()).unwrap_err(),
         Error::Size
     );
+}
+
+/// An ECDSA signature has a second valid form, with `s` replaced by `n − s`. A credential of the default composite in
+/// that form holds the same signed content, so its evidence has the same digest: an application that keys a record on
+/// the digest, such as a list of revoked credentials, sees one credential.
+#[test]
+fn the_second_form_of_an_ecdsa_half_keeps_the_digest_of_the_credential() {
+    let (issuer, holder) = (
+        Custody::new(Algorithm::MlDsa65EcdsaP256, 1),
+        Custody::new(Algorithm::MlDsa65EcdsaP256, 2),
+    );
+    let claims = claims("build-api");
+    let credential = issue(&issuer, &claims, Some(&holder));
+    let Value::Tag(18, sign1) = cbor::decode(&credential, Limits::default()).expect("CBOR") else {
+        panic!("a COSE_Sign1");
+    };
+    let Value::Array(mut parts) = *sign1 else {
+        panic!("a COSE_Sign1 array");
+    };
+    let Some(Value::Bytes(signature)) = parts.pop() else {
+        panic!("a signature");
+    };
+    let second = ecdsa::second_form(signature);
+    parts.push(Value::Bytes(&second));
+    let malleated = cbor::encode(&Value::Tag(18, Box::new(Value::Array(parts))), Limits::default()).expect("CBOR");
+    assert_ne!(malleated, credential);
+    let profile = profile(&issuer, &claims);
+    let digest = |credential: &[u8]| {
+        let verified = profile.verify(credential, now(), &mut budget()).expect("a credential");
+        let proof = prove(&holder, credential, &[5; 32]);
+        let evidence = verified
+            .possession(&proof, &[5; 32], now(), &mut budget())
+            .expect("possession");
+        *evidence.artifact().expect("the credential").digest()
+    };
+    assert_eq!(digest(&malleated), digest(&credential));
 }
 
 /// The protected bucket and the payload of the credential `credential`.

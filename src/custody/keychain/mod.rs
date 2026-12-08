@@ -47,11 +47,11 @@ use crate::crypto::{self, Algorithm};
 /// let custody = KeychainCustody::open(service, Isolation::User)?;
 /// // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 /// let id = KeyId::random(&mut random);
-/// let enrolled = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)?;
+/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
 /// // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 /// let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 ///
-/// let signature = custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)?;
+/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
 /// let mut budget = SignatureBudget::new(&Limits::default());
 /// assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 ///

@@ -10,6 +10,8 @@ mod agent;
 mod authenticator;
 #[path = "passkey/directory.rs"]
 mod directory;
+#[path = "support/ecdsa.rs"]
+mod ecdsa;
 #[path = "passkey/enroll.rs"]
 mod enroll;
 #[path = "passkey/export.rs"]

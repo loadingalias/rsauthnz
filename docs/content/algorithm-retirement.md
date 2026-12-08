@@ -20,7 +20,7 @@ registry has one primitive, or two for a composite (`algorithm.primitives()`).
 | A workload credential | `workload::admits`, an issuance, and `view.admits` of a trust snapshot refuse with `workload::Error::Retired` |
 | A trust root | A snapshot whose retired set retires its root does not install: `trust::Error::Retired` |
 
-A composite, such as the default ML-DSA-65 + Ed25519, stays valid while one of its components is accepted, because
+A composite, such as the default ML-DSA-65 + ECDSA P-256, stays valid while one of its components is accepted, because
 both signatures must verify. The evidence then names the remaining guarantee: `Authentication::PostQuantum` after a
 retirement of Ed25519, or `Authentication::Classical` after a retirement of ML-DSA-65 (`evidence.authentication()`,
 `granted.authentication()`). So the default profile turns the break of one component into a planned rotation, not an

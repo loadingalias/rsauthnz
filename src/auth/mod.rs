@@ -535,7 +535,7 @@ impl Builder {
         let issuer = match self.issuer {
             Some(IssuerCustody(custody)) => {
                 let mut random = root.child(b"issuer\0\0", 0);
-                let algorithm = crate::crypto::Algorithm::MlDsa65Ed25519;
+                let algorithm = crate::crypto::Algorithm::default();
                 let handle = custody
                     .key(ISSUER_KEY, algorithm, &mut random)
                     .map_err(Error::Custody)?;

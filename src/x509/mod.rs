@@ -6,8 +6,8 @@
 //!
 //! | Algorithm | X.509 identifier |
 //! | --- | --- |
-//! | Composite ML-DSA-65 + Ed25519, the default | `id-MLDSA65-Ed25519-SHA512`, 1.3.6.1.5.5.7.6.48 (draft) |
-//! | Composite ML-DSA-65 + ECDSA P-256 | `id-MLDSA65-ECDSA-P256-SHA512`, 1.3.6.1.5.5.7.6.45 (draft) |
+//! | Composite ML-DSA-65 + ECDSA P-256, the default | `id-MLDSA65-ECDSA-P256-SHA512`, 1.3.6.1.5.5.7.6.45 (draft) |
+//! | Composite ML-DSA-65 + Ed25519 | `id-MLDSA65-Ed25519-SHA512`, 1.3.6.1.5.5.7.6.48 (draft) |
 //! | ML-DSA-65 | `id-ml-dsa-65`, 2.16.840.1.101.3.4.3.18 ([RFC 9881]) |
 //! | SLH-DSA-SHA2-128s, for issuer certificates only | `id-slh-dsa-sha2-128s`, 2.16.840.1.101.3.4.3.20 ([RFC 9909]) |
 //! | Ed25519, classical | `id-Ed25519`, 1.3.101.112 ([RFC 8410]) |

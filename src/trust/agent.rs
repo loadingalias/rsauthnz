@@ -89,7 +89,7 @@ impl Draft {
             .as_ref()
             .filter(|id| id.owner == *owner)
             .and_then(Identity::key)
-            .map(|key| PublicKey::MlDsa65Ed25519(key).thumbprint());
+            .map(|key| PublicKey::MlDsa65EcdsaP256(key).thumbprint());
         let member = match (key.as_ref(), &grant) {
             (Some(key), Some(record)) => {
                 let grant = Grant::parse(record, grants.limits).ok_or(Error::Form)?;

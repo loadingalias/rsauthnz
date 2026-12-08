@@ -4,11 +4,11 @@ cbor limits: ok 8 limits
 cose rfc9052 c.2.1: ok verifies, and a changed payload refuses
 cwt rfc8392 a.3: ok verifies with the claims of A.1
 text check: ok one text passes, and 3 refuse
-credential issue, verify, and possession: ok ML-DSA-65 + Ed25519
+credential issue, verify, and possession: ok ML-DSA-65 + ECDSA P-256
 credential refusals: ok a changed byte and another audience refuse
 authz permit and refusals: ok 6 refusals and one permit
 transition refusals: ok a change with no read and a read past the limit refuse
-local authority bootstrap and call: ok one administrator, an ML-DSA-65 + Ed25519 credential, and one admitted call
+local authority bootstrap and call: ok one administrator, an ML-DSA-65 + ECDSA P-256 credential, and one admitted call
 local authority refusals: ok another origin, a reused value, an altered credential, and each invalid composite half refuse
 local authority missing host inputs: ok a time with no bound, no signature, and the signature of another key commit nothing
 conformance memory binding: ok 33 cases pass

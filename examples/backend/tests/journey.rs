@@ -36,7 +36,7 @@ use rsauthnz::workload::{self, Ceiling, Issuer, Registration};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::{Problem, Routes};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::{MlDsa65Ed25519, MlDsa65Ed25519SecretKey};
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 const ORIGIN: &str = "https://app.example";
 const RP_ID: &str = "app.example";
@@ -101,12 +101,12 @@ fn issuer_id() -> Id<Authority> {
 /// A composite key that rscrypto makes from `seed`, in place of custody.
 struct Signer {
     public: Vec<u8>,
-    secret: MlDsa65Ed25519SecretKey,
+    secret: MlDsa65EcdsaP256SecretKey,
 }
 
 impl Signer {
     fn new(seed: u8) -> Self {
-        let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
             out.fill(seed);
             Ok(())
         })
@@ -123,9 +123,9 @@ impl Signer {
     }
 }
 
-/// The ML-DSA-65 + Ed25519 public key of `bytes`.
+/// The ML-DSA-65 + ECDSA P-256 public key of `bytes`.
 fn public(bytes: &[u8]) -> PublicKey<'_> {
-    PublicKey::MlDsa65Ed25519(bytes.try_into().expect("a composite public key"))
+    PublicKey::MlDsa65EcdsaP256(bytes.try_into().expect("a composite public key"))
 }
 
 /// The workload authority: its store and commit driver, its issuer key, and the root of its snapshots.
@@ -211,12 +211,12 @@ fn trusted(key: &[u8]) -> TrustedKey {
         alg: None,
         public: public(key),
     };
-    TrustedKey::new(Algorithm::MlDsa65Ed25519, &key).expect("a trusted key")
+    TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).expect("a trusted key")
 }
 
 /// The handle of the snapshot root `root`.
 fn root_handle(root: &Signer) -> Handle {
-    Handle::new(KeyId::from_bytes([20; 16]), Algorithm::MlDsa65Ed25519, &root.public).expect("a root handle")
+    Handle::new(KeyId::from_bytes([20; 16]), Algorithm::MlDsa65EcdsaP256, &root.public).expect("a root handle")
 }
 
 /// A proposal of the operator of the authority that writes its records.
@@ -250,7 +250,7 @@ impl World {
         std::fs::create_dir(&dir).expect("a directory");
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
         let mut random = ChaCha20Rng::from_seed([3; 32]);
-        let key = custody.key(KeyId::from_bytes([3; 16]), Algorithm::MlDsa65Ed25519, &mut random);
+        let key = custody.key(KeyId::from_bytes([3; 16]), Algorithm::MlDsa65EcdsaP256, &mut random);
         let key = key.expect("the backend key");
         let time = Arc::new(AtomicU64::new(start));
         let authority = WorkloadAuthority::new(&key.public_key(), site_reading(start));

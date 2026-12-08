@@ -85,7 +85,7 @@ pub async fn check_agent<S: Store>(
     (current.owner == *owner).ok_or(Error::Owner)?;
     match (current.key(), artifact.confirmation) {
         (Some(key), Some(confirmation)) if claims.purpose == grant::purpose() => {
-            (PublicKey::MlDsa65Ed25519(key).thumbprint() == confirmation).ok_or(Error::Key)?;
+            (PublicKey::MlDsa65EcdsaP256(key).thumbprint() == confirmation).ok_or(Error::Key)?;
         }
         (None, None) if claims.purpose == bridge::purpose() => {}
         _ => return Err(Error::Holder.into()),

@@ -139,7 +139,7 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
     println!("The store is the memory binding: a restart of this process loses each record.");
 
     // 1. The local owner opens the authority, with its issuer key in custody. Only the host builds the grant.
-    let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &mut random)?;
+    let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
     let grant = HostGrant {
         owner: Id::new("acme", "owner")?,
         origin: Id::new("acme", "build-app")?,
@@ -160,15 +160,20 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
 
     // 3. The CLI enrolls its key in custody before it submits the value. Thus a bootstrap that commits binds a key
     // that the CLI has, also if the CLI does not get the response.
-    let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &mut random)?;
-    let holder: [u8; 1984] = key.public_key().as_slice().try_into()?;
+    let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+    let holder: [u8; 2017] = key.public_key().as_slice().try_into()?;
     println!("3. The CLI enrolled its key in custody. {}", custody.report().owner);
 
     // 4. The CLI submits the text and its public key. The authority signs the CLI credential with the issuer key.
     let value = Bootstrap::parse(&text)?;
     let serial = Serial(driver.allocate()?);
     let pending = ready(authority.bootstrap(&mut memory, &value, &holder, serial, now))?;
-    let signature = custody.sign(&issuer, Algorithm::MlDsa65Ed25519, &pending.to_be_signed(), &mut random)?;
+    let signature = custody.sign(
+        &issuer,
+        Algorithm::MlDsa65EcdsaP256,
+        &pending.to_be_signed(),
+        &mut random,
+    )?;
     let bootstrap = pending.finish(&signature, OperationId::new(b"bootstrap-1")?)?;
     let credential = artifact(commit(&mut memory, &mut driver, bootstrap)?)?;
     let bytes = credential.len();

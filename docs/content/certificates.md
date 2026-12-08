@@ -22,8 +22,8 @@ build ([Check a certificate of another issuer](#check-a-certificate-of-another-i
 
 | `Algorithm` | Signature and key identifier | Use |
 | --- | --- | --- |
-| `MlDsa65Ed25519` | `id-MLDSA65-Ed25519-SHA512`, 1.3.6.1.5.5.7.6.48 (LAMPS draft) | The default |
-| `MlDsa65EcdsaP256` | `id-MLDSA65-ECDSA-P256-SHA512`, 1.3.6.1.5.5.7.6.45 (LAMPS draft) | A key whose P-256 half is in hardware |
+| `MlDsa65EcdsaP256` | `id-MLDSA65-ECDSA-P256-SHA512`, 1.3.6.1.5.5.7.6.45 (LAMPS draft) | The default. Its P-256 half can be in hardware |
+| `MlDsa65Ed25519` | `id-MLDSA65-Ed25519-SHA512`, 1.3.6.1.5.5.7.6.48 (LAMPS draft) | Only when the caller selects it |
 | `MlDsa65` | `id-ml-dsa-65`, 2.16.840.1.101.3.4.3.18 ([RFC 9881](https://www.rfc-editor.org/rfc/rfc9881)) | A verifier that supports ML-DSA but not the composite |
 | `SlhDsaSha2_128s` | `id-slh-dsa-sha2-128s`, 2.16.840.1.101.3.4.3.20 ([RFC 9909](https://www.rfc-editor.org/rfc/rfc9909)) | Issuer certificates of a trust root only |
 | `Ed25519` | `id-Ed25519`, 1.3.101.112 ([RFC 8410](https://www.rfc-editor.org/rfc/rfc8410)) | Classical |

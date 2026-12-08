@@ -19,7 +19,7 @@ cut-over and the activation of the commit driver ([Move a store](#move-a-store))
 - Each custody key and secret of the source moves sealed to the custody of the destination
   ([Move the custody keys](#move-the-custody-keys)). The source custody must be able to seal them: `FileCustody` and
   `KeychainCustody` can.
-- The key of the source authority signs the manifest. It is an ML-DSA-65 + Ed25519 key in [custody](custody.md), such
+- The key of the source authority signs the manifest. It is an ML-DSA-65 + ECDSA P-256 key in [custody](custody.md), such
   as `auth::ISSUER_KEY`.
 - The clock of the destination has a bound, and its reading at the import is after the reading of the export.
 
@@ -100,7 +100,7 @@ use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::MlDsa65Ed25519;
+use rscrypto::auth::MlDsa65EcdsaP256;
 
 /// The output of a future of the memory binding, which is ready at its first poll.
 fn ready<F: Future>(future: F) -> F::Output {
@@ -114,11 +114,11 @@ let at = |seconds| Reading::new(Duration::from_secs(seconds), Some(Duration::fro
 let authority = Id::new("acme", "auth")?;
 let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 // The key of the source authority. Custody holds it in production. Here rscrypto signs in place of custody.
-let (public, secret) = MlDsa65Ed25519::generate_keypair(|out| {
+let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
     out.fill(7);
     Ok(())
 })?;
-let key = Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65Ed25519, &public.to_bytes())?;
+let key = Handle::new(KeyId::from_bytes([7; 16]), Algorithm::MlDsa65EcdsaP256, &public.to_bytes())?;
 
 // The source: a store that a driver serves.
 let mut source = Memory::new(Schedule::None);
@@ -200,7 +200,7 @@ data, and 16 KiB more.
 
 The store holds no secret, so the keys of the site move apart from the records, in the same stream. An `Auth` keeps
 its site secret at `auth::SITE_SECRET` (`Item::Secret`) in its custody, and its issuer key at `auth::ISSUER_KEY`
-(`Item::Key(Algorithm::MlDsa65Ed25519)`) in the custody of its issuer.
+(`Item::Key(Algorithm::MlDsa65EcdsaP256)`) in the custody of its issuer.
 
 1. Before the export, the operator of the destination calls `custody.recipient(id, random)` on the destination custody,
    with an ID that no key of the move has. Carry `recipient.as_bytes()` (1,216 bytes) to the source over a channel that
@@ -243,7 +243,7 @@ The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742
 | Header | `["rsauthnz.export.2", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
 | Record | `["record", key, version, end, data]`, with the end `[seconds, nanoseconds]` or null. The closed mark record comes first, then each record in key order |
 | Entry | `["entry", sequence, data]`: each journal entry after the low-water mark, in the order of the sequences |
-| Key | `["key", id, item, [encapsulation, ciphertext]]`: a custody key sealed to the recipient, or null in place of the array for a key that stays behind. `item` is 0 for a secret, else the number of the algorithm: 1 Ed25519, 2 ES256, 6 ML-DSA-65, 7 ML-DSA-65 + Ed25519, 8 ML-DSA-65 + P-256, 9 SLH-DSA-SHA2-128s |
+| Key | `["key", id, item, [encapsulation, ciphertext]]`: a custody key sealed to the recipient, or null in place of the array for a key that stays behind. `item` is 0 for a secret, else the number of the algorithm: 1 Ed25519, 2 ES256, 6 ML-DSA-65, 7 ML-DSA-65 + ECDSA P-256, 8 ML-DSA-65 + P-256, 9 SLH-DSA-SHA2-128s |
 | Last | `["signed", manifest, signature]` |
 
 The manifest is `["rsauthnz.export.manifest.2", authority, rp_id, [origin, …], generation, [sequence, link], head,
@@ -262,7 +262,7 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 | `driver.cut_over(now)` | Closes the store for an export. A restore of the store keeps it closed |
 | `driver.reopen(now)` | Serves a closed store again, when a move stops before its activation |
 | `driver.import(&checked, now)` | Activates the destination with a restore. `Error::Unsupported` for a binding with no journal |
-| `Exporter::new(authority, &rp, &key, limits)` | The export of a closed store. `Error::Key` for a key that is not ML-DSA-65 + Ed25519 |
+| `Exporter::new(authority, &rp, &key, limits)` | The export of a closed store. `Error::Key` for a key that is not ML-DSA-65 + ECDSA P-256 |
 | `exporter.effect()`, `exporter.give(output)` | The next read of the store (`driver::Effect`), and the bytes of the stream that its output makes |
 | `exporter.sealed(&sealed)`, `exporter.stays(id, item)` | The item of a sealed key, or of a key that stays behind, after the last read. `Error::Keys` for a repeated ID or more than `Limits::keys` keys |
 | `exporter.finish(now)` | The manifest to sign (`Unsigned`). `Error::Time` for a reading with no bound |
@@ -283,7 +283,7 @@ The export refuses with `export::Error`. After an error, start the export or the
 | --- | --- | --- |
 | `Open` | The store is not closed | Run the cut-over, then export |
 | `Changed` | The mark record changed during the export: a reopen or a restore ran | Run the cut-over again, and export again |
-| `Key` | The key of the export is not ML-DSA-65 + Ed25519, or the key of the stream does not have the fingerprint of the import | Use the key of the source authority, and its fingerprint |
+| `Key` | The key of the export is not ML-DSA-65 + ECDSA P-256, or the key of the stream does not have the fingerprint of the import | Use the key of the source authority, and its fingerprint |
 | `Signature` | The signature of the manifest does not verify | Refuse the stream |
 | `Site` | The stream names another relying-party ID | Refuse the stream. No passkey works at another relying-party ID |
 | `RecordBytes` | A record or an entry has more bytes than `Limits::bytes` | Export and import with larger limits |

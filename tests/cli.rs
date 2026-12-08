@@ -62,7 +62,7 @@ fn call(challenge: Challenge, name: &str, request: &str) -> Call {
 }
 
 /// The public key of the CLI key `key`, which the CLI submits with its bootstrap value.
-fn holder(key: &Handle) -> [u8; 1984] {
+fn holder(key: &Handle) -> [u8; 2017] {
     key.public_key().as_slice().try_into().unwrap()
 }
 
@@ -106,7 +106,7 @@ impl<'c> World<'c> {
     fn new(custody: &'c dyn Custody) -> Self {
         let mut random = ChaCha20Rng::from_seed([5; 32]);
         let id = KeyId::random(&mut random);
-        let issuer = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+        let issuer = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
         let mut world = Self::with(custody, issuer, random);
         world.keys.push(id);
         world
@@ -206,7 +206,7 @@ impl<'c> World<'c> {
         let id = KeyId::random(&mut self.random);
         self.keys.push(id);
         self.custody
-            .enroll(id, Algorithm::MlDsa65Ed25519, &mut self.random)
+            .enroll(id, Algorithm::MlDsa65EcdsaP256, &mut self.random)
             .unwrap()
     }
 
@@ -233,7 +233,7 @@ impl<'c> World<'c> {
     /// The signature of the issuer key in custody over `message`.
     fn sign(&mut self, message: &[u8]) -> Vec<u8> {
         self.custody
-            .sign(&self.issuer, Algorithm::MlDsa65Ed25519, message, &mut self.random)
+            .sign(&self.issuer, Algorithm::MlDsa65EcdsaP256, message, &mut self.random)
             .unwrap()
     }
 
@@ -569,21 +569,38 @@ fn the_proposal_of_a_bootstrap_holds_no_signed_credential() {
         })
         .collect();
     let credential = world.artifact((proposal, plan));
-    // The last 64 bytes of the credential are the Ed25519 part of its composite signature.
-    let signature = &credential[credential.len() - 64..];
+    let (content, signature) = signed_parts(&credential);
+    // The first 64 bytes of the ML-DSA-65 part of the composite signature.
+    let part = &signature[..64];
     for data in &records {
         assert!(
-            !data.windows(64).any(|window| window == signature),
+            !data.windows(64).any(|window| window == part),
             "a record holds the signature"
         );
     }
-    // The control: the recovery gives a credential with the same claims and a signature of its own.
+    // The control: the recovery gives a credential with the same signed content and a signature of its own.
     let recovered = world.recover(&auth, "alice", &key).unwrap();
-    assert_eq!(recovered.len(), credential.len());
-    assert_eq!(
-        recovered[..recovered.len() - 3_373],
-        credential[..credential.len() - 3_373]
-    );
+    assert_eq!(signed_parts(&recovered).0, content);
+}
+
+/// The signed content of the `COSE_Sign1` `credential`, its protected bucket then its payload, and its signature.
+fn signed_parts(credential: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let Value::Tag(18, sign1) = rsauthnz::cbor::decode(credential, Limits::default()).expect("CBOR") else {
+        panic!("a COSE_Sign1");
+    };
+    let Value::Array(parts) = *sign1 else {
+        panic!("a COSE_Sign1 array");
+    };
+    let [
+        Value::Bytes(protected),
+        _,
+        Value::Bytes(payload),
+        Value::Bytes(signature),
+    ] = parts.as_slice()
+    else {
+        panic!("the parts of a COSE_Sign1");
+    };
+    ([*protected, *payload].concat(), signature.to_vec())
 }
 
 /// A restore from a snapshot from before the first issue keeps the administrator binding of a later bootstrap and
@@ -939,7 +956,7 @@ fn a_moved_authority_refuses_a_used_bootstrap_value_and_issues_each_serial_above
     let sign = |message: &[u8]| {
         files
             .custody
-            .sign(&issuer, Algorithm::MlDsa65Ed25519, message, &mut random)
+            .sign(&issuer, Algorithm::MlDsa65EcdsaP256, message, &mut random)
             .unwrap()
     };
     let source = moved::Source {

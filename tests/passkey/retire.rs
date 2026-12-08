@@ -169,9 +169,9 @@ fn a_composite_with_one_retired_component_serves_and_names_its_remaining_guarant
     let scope = grantor.check(API, "repo-x", "repo.read", 31).expect("a use");
     assert_eq!(scope.authentication(), Some(Authentication::Hybrid));
 
-    let ed25519 = retirement(Primitive::Ed25519);
+    let p256 = retirement(Primitive::EcdsaP256);
     assert!(matches!(
-        grantor.retire(&agents, &access, ed25519, 32),
+        grantor.retire(&agents, &access, p256, 32),
         Ok(Outcome::Accepted(_))
     ));
     let scope = grantor

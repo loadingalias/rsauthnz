@@ -79,7 +79,7 @@
 //! let dir = std::env::temp_dir().join(format!("rsauthnz-cli-example-{}", std::process::id()));
 //! std::fs::create_dir(&dir)?;
 //! let custody = FileCustody::open(&dir, Isolation::User)?;
-//! let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &mut random)?;
+//! let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
 //!
 //! let mut memory = Memory::new(Schedule::None);
 //! let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
@@ -94,11 +94,11 @@
 //! let value = Bootstrap::parse(&String::from_utf8(artifact(commit(&mut memory, &mut driver, issue)?)?)?)?;
 //!
 //! // 2. The CLI draws a key ID, records it with `alice`, and enrolls its key before it submits the value.
-//! let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65Ed25519, &mut random)?;
-//! let holder: [u8; 1984] = key.public_key().as_slice().try_into()?;
+//! let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+//! let holder: [u8; 2017] = key.public_key().as_slice().try_into()?;
 //! let serial = Serial(driver.allocate()?);
 //! let pending = ready(authority.bootstrap(&mut memory, &value, &holder, serial, now))?;
-//! let signature = custody.sign(&issuer, Algorithm::MlDsa65Ed25519, &pending.to_be_signed(), &mut random)?;
+//! let signature = custody.sign(&issuer, Algorithm::MlDsa65EcdsaP256, &pending.to_be_signed(), &mut random)?;
 //! let bootstrap = pending.finish(&signature, OperationId::new(b"b-1")?)?;
 //! let credential = artifact(commit(&mut memory, &mut driver, bootstrap)?)?;
 //!

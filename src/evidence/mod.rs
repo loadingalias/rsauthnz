@@ -4,7 +4,7 @@
 //! authentication established: user verification, phishing resistance, recovery, a device or
 //! hardware binding of the key, and the authentication of the signature: hybrid, post-quantum, or
 //! classical. Evidence of a credential also keeps the credential: its verified claims and the digest
-//! of its bytes ([`Artifact`]). Evidence of a passkey also keeps the backup state that its
+//! of its signed content ([`Artifact`]). Evidence of a passkey also keeps the backup state that its
 //! authenticator reports ([`Backup`]), which proves no binding. It has no strength score, and a
 //! recovery never records phishing resistance. Only the verifiers of this crate make evidence, so a
 //! caller cannot mark an unverified claim as proved.
@@ -46,7 +46,7 @@ pub struct Evidence {
 }
 
 /// The credential that an authentication used: its verified claims, the key that proved its possession, or none for a
-/// bearer token, the SHA-256 digest of its exact bytes, and the end of its authority. The claims hold the issuer, the audience, the purpose, the
+/// bearer token, the SHA-256 digest of its signed content, and the end of its authority. The claims hold the issuer, the audience, the purpose, the
 /// serial, the validity interval, and the owner and the grant revision of an agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact {
@@ -68,7 +68,8 @@ impl Artifact {
         &self.claims
     }
 
-    /// The SHA-256 digest of the exact bytes of the credential.
+    /// The SHA-256 digest of the signed content of the credential: its COSE `Sig_structure`, with no signature. One
+    /// issued credential has one digest, also when its signature has two valid forms, as an ECDSA signature has.
     #[must_use]
     pub const fn digest(&self) -> &[u8; 32] {
         &self.digest

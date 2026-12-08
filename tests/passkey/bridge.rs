@@ -516,7 +516,7 @@ fn a_token_ends_at_the_grant_deadline() {
     let (jwt, _) = mcp.connect(REPORTS, deadline, 40);
     assert_eq!(jwt.expires(), deadline);
     let profile = jose::Profile::new(
-        rsauthnz::crypto::Algorithm::MlDsa65Ed25519,
+        rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
         JwtKind::Access,
         ISSUER,
         REPORTS,
@@ -540,7 +540,7 @@ fn a_jwt_names_the_owner_as_subject_and_the_client_agent_as_actor() {
     let mut mcp = Mcp::new();
     let (jwt, agent) = mcp.connect(REPORTS, time(3600), 30);
     let profile = jose::Profile::new(
-        rsauthnz::crypto::Algorithm::MlDsa65Ed25519,
+        rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
         JwtKind::Access,
         ISSUER,
         REPORTS,
@@ -1228,7 +1228,7 @@ fn a_jwt_and_an_introspection_name_no_action_with_a_budget() {
     mcp.budgeted(&agent, "reports", 40);
     let refreshed = mcp.refreshed(&member(&json, "refresh_token"), 100);
     let profile = jose::Profile::new(
-        rsauthnz::crypto::Algorithm::MlDsa65Ed25519,
+        rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
         JwtKind::Access,
         ISSUER,
         REPORTS,

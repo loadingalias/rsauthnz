@@ -316,7 +316,7 @@ use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal};
 use rsauthnz::workload::{self, By, Ceiling, Issuer, Pending, Registration, Replace, Request};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rscrypto::auth::MlDsa65Ed25519;
+use rscrypto::auth::MlDsa65EcdsaP256;
 use rscrypto::ChaCha20Rng;
 
 type Failure = Box<dyn core::error::Error>;
@@ -347,13 +347,13 @@ fn commit(driver: &mut Driver, memory: &mut Memory, proposal: Proposal, plan: Pl
 }
 
 fn trusted(public: PublicKey<'_>) -> Result<TrustedKey, rsauthnz::cose::Error> {
-    TrustedKey::new(Algorithm::MlDsa65Ed25519, &Key { kid: None, alg: None, public })
+    TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &Key { kid: None, alg: None, public })
 }
 
 // Custody holds the secret keys. Here rscrypto signs in place of custody. A fixed filler makes the keys
 // reproducible. Use fresh randomness for real keys.
-let (issuer_public, issuer_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(1)))?;
-let (runner_public, runner_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(2)))?;
+let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
+let (runner_public, runner_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 let (issuer_public, runner_public) = (issuer_public.to_bytes(), runner_public.to_bytes());
 let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 let (authority, runner) = (Id::new("acme", "issuer")?, Id::new("acme", "runner-7")?);
@@ -366,7 +366,7 @@ settle(&mut driver, &mut memory)?;
 // 1. The application registers the issuer and the workload, and writes its policy version, in its own transition.
 let issuer = Issuer::new(
     authority.clone(),
-    PublicKey::MlDsa65Ed25519(&issuer_public),
+    PublicKey::MlDsa65EcdsaP256(&issuer_public),
     vec![build.clone()],
     Ceiling { lifetime_max: Duration::from_secs(3_600), not_after: now.estimate() + Duration::from_secs(86_400) },
 )?;
@@ -377,7 +377,7 @@ setup.read(Dependency::Absent(policy_key.clone()))?;
 let version = AuthorityVersion::new(authority.clone(), &[1])?;
 setup.change(Change::Write { key: policy_key, version, end: None, data: Box::from(*b"policy 1") })?;
 issuer.register(&mut setup, &mut driver)?;
-let runner_key = PublicKey::MlDsa65Ed25519(&runner_public);
+let runner_key = PublicKey::MlDsa65EcdsaP256(&runner_public);
 Registration::register(&mut setup, runner.clone(), runner_key, &issuer, &mut driver)?;
 assert!(matches!(commit(&mut driver, &mut memory, setup, Plan::default())?, Outcome::Accepted(_)));
 
@@ -397,7 +397,7 @@ let credential = awaiting.release(commit(&mut driver, &mut memory, proposal, pla
 
 // 4. The audience verifies the credential locally and checks a proof by the registered key. A verifier that reads
 // the current registration also refuses a credential that a rotation, a recovery, or a revocation ended.
-let runner_key = trusted(PublicKey::MlDsa65Ed25519(&runner_public))?;
+let runner_key = trusted(PublicKey::MlDsa65EcdsaP256(&runner_public))?;
 let prove = |challenge: &[u8], now: Reading| -> Result<Vec<u8>, Failure> {
     let draft = ProofDraft::new(&runner_key, credential.as_bytes(), &build, challenge, now)?;
     let signature = runner_secret.sign_deterministic(&draft.to_be_signed(), &[])?;
@@ -428,9 +428,9 @@ assert!(renewed.serial() > credential.serial());
 // 6. The host is lost. The operator recovers the workload on a new host, which proves its new key over the key
 // binding and the binding of its challenge. One commit issues to the new host and ends each credential of the old
 // host.
-let (host_public, host_secret) = MlDsa65Ed25519::generate_keypair(|out| Ok(out.fill(4)))?;
+let (host_public, host_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(4)))?;
 let host_public = host_public.to_bytes();
-let host_key = PublicKey::MlDsa65Ed25519(&host_public);
+let host_key = PublicKey::MlDsa65EcdsaP256(&host_public);
 let operation = OperationId::new(b"recover-1")?;
 let bound = workload::binding(b"challenge-3", &operation, &authority, &runner, &build, Some(&host_key));
 let key_binding = workload::key_binding(&runner, &host_key);

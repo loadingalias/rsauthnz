@@ -62,8 +62,8 @@ pub const CLI_NAME_BYTES_MAX: usize = 64;
 pub const ACCOUNT_CLIS_MAX: usize = 16;
 
 /// The first item of each CBOR form of this module. The number changes with the form.
-const REQUEST_FORM: &str = "rsauthnz.local.enrollment.4";
-const ACCOUNT_FORM: &str = "rsauthnz.local.cli.2";
+const REQUEST_FORM: &str = "rsauthnz.local.enrollment.5";
+const ACCOUNT_FORM: &str = "rsauthnz.local.cli.3";
 /// The actions of the audit records.
 const ENROLL: &str = "cli.enroll";
 const CHECK: &str = "cli.code";
@@ -325,7 +325,7 @@ pub(super) struct Account {
 }
 
 impl Authority {
-    /// Proposes an enrollment request of a CLI with the public key `holder`, an ML-DSA-65 + Ed25519 key, and the name
+    /// Proposes an enrollment request of a CLI with the public key `holder`, an ML-DSA-65 + ECDSA P-256 key, and the name
     /// `name`, and for a CLI in the same computer as the browser with the address `loopback`. The CLI stores the
     /// private part of `holder` in custody, and starts the listener of `loopback`, before the request. The commit writes the
     /// request, which ends after [`ENROLLMENT_LIFETIME`]. Give the CLI the user code at once, and the device code from
@@ -342,7 +342,7 @@ impl Authority {
     /// [`Error::Time`] if `now` has no bound or the end overflows, and [`Error::Transition`] for the proposal.
     pub fn enroll(
         &self,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         name: &str,
         loopback: Option<&Loopback>,
         now: Reading,
@@ -548,7 +548,7 @@ impl Authority {
     ) -> Result<Finish<'_>, Failure<S::Error>> {
         let (key, record, pending) = self.pending(store, code, now).await?;
         pending.admits(code, device, redirect)?;
-        let holder: &[u8; 1984] = pending.holder.as_slice().try_into().map_err(|_| Error::Record)?;
+        let holder: &[u8; 2017] = pending.holder.as_slice().try_into().map_err(|_| Error::Record)?;
         let Approval {
             account: approved,
             serial,
@@ -570,7 +570,7 @@ impl Authority {
             serial,
             expires,
         );
-        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65Ed25519(holder)), now)
+        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)
             .map_err(Error::Credential)?;
         Ok(Finish {
             authority: self,
@@ -602,7 +602,7 @@ impl Authority {
         &self,
         store: &mut S,
         id: &CliId,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         now: Reading,
     ) -> Result<Reissue, Failure<S::Error>> {
         let (_, _, held) = self.account_bound(store, &id.account, id.serial, holder, now).await?;
@@ -625,7 +625,7 @@ impl Authority {
         &self,
         store: &mut S,
         id: &CliId,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         now: Reading,
         random: &mut ChaCha20Rng,
         operation: OperationId,
@@ -962,7 +962,7 @@ impl Authority {
         store: &mut S,
         account: &Id<Human>,
         serial: Serial,
-        holder: &[u8; 1984],
+        holder: &[u8; 2017],
         now: Reading,
     ) -> Result<(Key, Record, Account), Failure<S::Error>> {
         let key = self.account_binding(account, serial);
