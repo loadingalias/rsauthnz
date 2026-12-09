@@ -9,6 +9,8 @@
     reason = "the route set uses a part of the test authenticator of the core"
 )]
 mod authenticator;
+#[path = "support/kept.rs"]
+mod kept;
 
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +20,11 @@ use std::sync::Arc;
 
 use authenticator::{Get, Passkey, Registration};
 use http::{Request, Response, StatusCode};
+use kept::Kept;
 use rsauthnz::account::Name;
-use rsauthnz::auth::{Auth, Error};
+use rsauthnz::auth::Auth;
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::custody::{Error as CustodyError, FileCustody, Handle, Isolation, KeyId};
+use rsauthnz::custody::{FileCustody, Isolation, KeyId};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::Routes;
@@ -325,58 +328,21 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     ));
 }
 
-/// A custody that keeps the default seal, such as a custody of a Secure Enclave: its keys cannot leave it.
-struct Kept(FileCustody);
-
-impl rsauthnz::custody::Custody for Kept {
-    fn report(&self) -> rsauthnz::custody::Report {
-        self.0.report()
-    }
-
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, CustodyError> {
-        self.0.enroll(id, algorithm, random)
-    }
-
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, CustodyError> {
-        self.0.rotate(from, id, random)
-    }
-
-    fn sign(
-        &self,
-        handle: &Handle,
-        algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, CustodyError> {
-        self.0.sign(handle, algorithm, message, random)
-    }
-
-    fn delete(&self, id: KeyId) -> Result<(), CustodyError> {
-        self.0.delete(id)
-    }
-
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<rscrypto::SecretBytes<32>, CustodyError> {
-        self.0.secret(id, random)
-    }
-
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, CustodyError> {
-        self.0.key(id, algorithm, random)
-    }
-}
-
-/// Contract: a site moves with one call on each side. Then the session of a browser serves at the destination, its
-/// passkey signs in, and its recovery code gives the options of a recovery. A custody that cannot give its site secret
-/// refuses the export before the cut-over, so the source still commits.
+/// Contract: a site moves with one call on each side, and then moves again. The first custody seals the site secret to
+/// the destination. The second keeps it, as a custody of a Secure Enclave does, so the secret stays behind, and the
+/// destination makes a new one. After each move, the session of a browser serves, its passkey signs in, and its
+/// recovery code gives the options of a recovery.
 #[test]
 fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
-    use rsauthnz::custody::Custody as _;
+    use rsauthnz::auth::SITE_SECRET;
+    use rsauthnz::custody::{Custody, Item};
 
     let dir = |name: &str| {
         let dir = std::env::temp_dir().join(format!("rsauthnz-http-move-{}-{name}", std::process::id()));
         std::fs::create_dir(&dir).expect("a custody directory");
         core::mem::DropGuard::new(dir, |path| std::fs::remove_dir_all(path).expect("remove test custody"))
     };
-    let (source_dir, destination_dir) = (dir("source"), dir("destination"));
+    let dirs = [dir("source"), dir("first"), dir("second")];
     let custody = |dir: &std::path::Path| FileCustody::open(dir, Isolation::User).expect("a custody");
     let seconds = Arc::new(AtomicU64::new(1_800_000_000));
     let clock = {
@@ -395,55 +361,52 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
             .issuer(custody(dir))
             .random(ChaCha20Rng::from_seed([seed; 32]))
     };
-    let site_custody = custody(&source_dir);
-    let build = builder(1, &source_dir).build(store(), &site_custody, clock.clone());
-    let routes = Routes::new(ready(build).expect("an auth")).expect("the routes");
-    seconds.fetch_add(10, Ordering::SeqCst);
-    let source = Site {
-        routes,
+    let first = custody(&dirs[0]);
+    let build = builder(1, &dirs[0]).build(store(), &first, clock.clone());
+    let mut site = Site {
+        routes: Routes::new(ready(build).expect("an auth")).expect("the routes"),
         seconds: Arc::clone(&seconds),
     };
+    seconds.fetch_add(10, Ordering::SeqCst);
     let (mut laptop, mut phone) = (Browser::default(), Browser::default());
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 3);
-    let handle = source.register(&mut laptop, &passkey);
-    source.sign_in(&mut laptop, &passkey, handle);
-    let code = source.post(&mut laptop, "/recovery-code", b"{}");
+    let handle = site.register(&mut laptop, &passkey);
+    site.sign_in(&mut laptop, &passkey, handle);
+    let code = site.post(&mut laptop, "/recovery-code", b"{}");
     let code = code.split('"').nth(3).expect("the code").to_owned();
 
-    let destination_custody = custody(&destination_dir);
-    let with = KeyId::from_bytes([4; 16]);
-    let recipient = destination_custody
-        .recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))
-        .expect("a recipient");
-    let kept = Kept(custody(&source_dir));
-    let refused = ready(source.routes.auth().export(&recipient, &kept));
-    assert!(matches!(refused.err(), Some(Error::Custody(CustodyError::Bound))));
-    source.sign_in(&mut phone, &passkey, handle);
-
-    let mut export = ready(source.routes.auth().export(&recipient, &site_custody)).expect("the cut-over");
-    let mut stream = Vec::new();
-    while let Some(part) = ready(export.next()).expect("a part of the stream") {
-        stream.extend(part);
+    let sources: [Box<dyn Custody>; 2] = [Box::new(custody(&dirs[0])), Box::new(Kept(custody(&dirs[1])))];
+    for (step, (source, dir)) in sources.iter().zip(&dirs[1..]).enumerate() {
+        let destination = custody(dir);
+        let with = KeyId::from_bytes([4; 16]);
+        let recipient = destination
+            .recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))
+            .expect("a recipient");
+        let mut export = ready(site.routes.auth().export(&recipient, &**source)).expect("the cut-over");
+        let mut stream = Vec::new();
+        while let Some(part) = ready(export.next()).expect("a part of the stream") {
+            stream.extend(part);
+        }
+        let stayed: &[_] = if step == 0 { &[] } else { &[(SITE_SECRET, Item::Secret)] };
+        assert_eq!(export.report().expect("the report").stayed, stayed);
+        let pin = export.fingerprint();
+        drop(export);
+        seconds.fetch_add(10, Ordering::SeqCst);
+        let seed = 2 + u8::try_from(step).expect("two moves");
+        let mut import = builder(seed, dir).import(store(), &destination, with, pin);
+        for part in stream.chunks(4_096) {
+            ready(import.read(part)).expect("the import takes the part");
+        }
+        let auth = ready(import.finish(clock.clone())).expect("the destination");
+        // The first sign-in challenge comes after the replay floor of the activation.
+        seconds.fetch_add(10, Ordering::SeqCst);
+        site = Site {
+            routes: Routes::new(auth).expect("the routes"),
+            seconds: Arc::clone(&seconds),
+        };
+        assert_eq!(site.send(&mut laptop, "GET", "/session", b"").status(), StatusCode::OK);
+        site.sign_in(&mut phone, &passkey, handle);
+        let recovery = format!(r#"{{"name":"alice","code":"{code}"}}"#);
+        site.post(&mut Browser::default(), "/recover/options", recovery.as_bytes());
     }
-    let pin = export.fingerprint();
-    drop(export);
-    seconds.fetch_add(10, Ordering::SeqCst);
-    let mut import = builder(2, &destination_dir).import(store(), &destination_custody, with, pin);
-    for part in stream.chunks(4_096) {
-        ready(import.read(part)).expect("the import takes the part");
-    }
-    let auth = ready(import.finish(clock)).expect("the destination");
-    // The first sign-in challenge comes after the replay floor of the activation.
-    seconds.fetch_add(10, Ordering::SeqCst);
-    let destination = Site {
-        routes: Routes::new(auth).expect("the routes"),
-        seconds,
-    };
-    assert_eq!(
-        destination.send(&mut laptop, "GET", "/session", b"").status(),
-        StatusCode::OK
-    );
-    destination.sign_in(&mut phone, &passkey, handle);
-    let recovery = format!(r#"{{"name":"alice","code":"{code}"}}"#);
-    destination.post(&mut Browser::default(), "/recover/options", recovery.as_bytes());
 }

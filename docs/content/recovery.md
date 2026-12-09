@@ -19,15 +19,15 @@ recovery code and the recovery. This page gives the explicit path, on the same m
   `3f9a-08c1-7d2e-55b0-c4a9-1e63-f087-2b5d`. `Code::parse` takes the digits in either case, with or without the
   hyphens and spaces, in a text of at most 64 bytes. A code is a bearer secret: `Debug` shows nothing of it, and its
   memory is cleared when it drops.
-- The **recovery key** is 32 random bytes that the host keeps in its custody, as it keeps the key of the challenges.
-  Give it with `RelyingParty::with_recovery(key)`. Keep it for the life of the codes: a new key ends each code, because
-  no stored digest verifies under it. An `Auth` derives it from the site secret in custody. A relying party with no recovery key refuses each recovery operation with
-  `Error::RecoveryKey`.
 - The **record of the code** has the kind `Kind::Recovery`. Each account has at most one. Its key is the SHA-256 digest
   of the CBOR form `["rsauthnz.recovery.1", authority, relying party ID, user handle]`, so one keyed read finds it,
-  also in a large store. The record holds the account, the user handle, and the keyed BLAKE3 digest of the code under
-  the recovery key. It holds no code, so a dump of the store and of the restore journal gives no code. The code has 128
-  random bits, so a memory-hard KDF would add no protection: it would only make each attempt cost more.
+  also in a large store. The record holds the account, the user handle, and the SHA-256 digest of the form name, the
+  key of the record, and the code. It holds no code, so a dump of the store and of the restore journal gives no code.
+  The code has 128 random bits, so a memory-hard KDF would add no protection: it would only make each attempt cost
+  more.
+- The digest needs **no key**. So each code works after each move of the store, also when the site secret stays
+  behind in its custody ([Move an authority](export.md)). A key would add no protection: a writer of the store can
+  add a passkey to an account.
 - The record is an **authority anchor** of the account: a restore keeps it ([Restore](restore.md)). It is no sign-in
   method, so the account keeps a passkey also when it has a code ([Remove a passkey](accounts.md#remove-a-passkey)).
 - The **recovery challenge** is 112 bytes: 32 random bytes, the time of its creation, the digest in the key of the
@@ -97,7 +97,7 @@ of the new passkey: the passkey profile requires it. Thus a permit that requires
 recovery session ([Authorize an operation](authorization.md)), and the session is a fresh user verification for
 `FRESH_MAX` (300 seconds).
 
-A recovery code is a keyed digest, so it depends on no public-key algorithm. After a retirement of an algorithm
+A recovery code is a digest, so it depends on no public-key algorithm. After a retirement of an algorithm
 ([Retire a broken algorithm](algorithm-retirement.md)), the recovery options offer only accepted algorithms, a
 recovery with a passkey of a retired algorithm refuses with `Error::Retired`, and the session of a recovery depends on
 no signature algorithm. So the code is the path back for a person whose passkeys all use a retired algorithm.
@@ -138,9 +138,8 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 driver.start(now);
 ready(driver.run(&mut memory))?;
-// The host keeps both keys in its custody. A new recovery key ends each recovery code.
-let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?
-    .with_recovery([4; 32]);
+// The host keeps the key of the challenges in its custody.
+let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 
 // An email address is no recovery code.
 assert_eq!(Code::parse(b"alice@app.example").err(), Some(Error::Code));
@@ -160,7 +159,6 @@ that read the store return `passkey::Failure`.
 
 | `Error` | Cause | Recovery |
 | --- | --- | --- |
-| `RecoveryKey` | The relying party has no recovery key | `Refuse` |
 | `Code` | The text is not a code, or the account has no code with the value: a recovery or a new code ended it, or it is the code of another account | `Refuse`: the user types the code again |
 | `Dit` | This build on this CPU cannot handle a code with data-independent timing, as on an AArch64 target where rscodec cannot detect DIT | `Refuse` |
 | `Challenge` | The challenge of the response is not a recovery challenge of the key, or it ended | `Restart`: check the code again |
@@ -170,13 +168,15 @@ that read the store return `passkey::Failure`.
 | `Session(error)` | The new session refuses ([Keep a browser session](sessions.md#errors)) | `error.recovery()` |
 
 The cost class of `Code::parse` and `Attempt::propose` is `Parse`. The cost class of `recovery_options` is `Verify`
-([Admit rsauthnz work](admission.md)): one keyed hash and one keyed read, which a flood of guesses pays for each
+([Admit rsauthnz work](admission.md)): one hash and one keyed read, which a flood of guesses pays for each
 attempt. Full recovery reads the code and the newest account revision. Its commit has fixed size for any number of sessions or CLIs.
 Keeping previous passkeys also reads their enrollment revision and one page of at most `CREDENTIALS_MAX` records. Issuing a code reads the current passkeys and the code record. The commit checks the revision of the fresh session.
 
 ## Upgrade existing accounts
 
-Keep the passkey authority, relying party ID, challenge key, and recovery key. Existing passkeys and recovery codes still work.
+Keep the passkey authority, relying party ID, and challenge key. Existing passkeys still work. A recovery code from an
+earlier revision of rsauthnz holds a digest under a recovery key, so it refuses with `Error::Code`: ask each user to
+make a new code.
 Clear an old session cookie on the next request and ask the user to sign in once. Ask each account CLI to enroll again.
 Restart pending registration and enrollment requests. Their earlier records did not bind the request to an account recovery number.
 

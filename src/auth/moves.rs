@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::{Auth, Builder, Error, ISSUER_KEY, Issuer, IssuerCustody, SITE_SECRET, Slot, serving, system};
-use crate::custody::{Custody, Item, KeyId, Recipient, Sealed};
+use crate::custody::{self, Custody, Item, KeyId, Recipient, Sealed};
 use crate::export::{self, Exporter, Importer, Report};
 use crate::store::driver::{self, Driver, Status};
 use crate::store::{Journal, Profile, Store};
@@ -13,16 +13,16 @@ use crate::time::Reading;
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The export of the site to the recipient `to` of the destination custody ([`Custody::recipient`]), with the site
     /// secret in `custody`: the cut-over, then the stream of the move from [`Export::next`]. The export seals the site
-    /// secret and the issuer key first, so a key that cannot leave its custody refuses before the cut-over. After the
-    /// cut-over, each commit of the site refuses ([`driver::Error::Closed`]).
+    /// secret and the issuer key first. A key that cannot leave its custody ([`custody::Error::Bound`]), such as a key of
+    /// a Secure Enclave, stays behind, and the destination makes a new one ([`Builder::import`]). After the cut-over,
+    /// each commit of the site refuses ([`driver::Error::Closed`]).
     ///
     /// Cost class: [`External`](crate::limits::Class::External). Two seals of the custody, and the cut-over.
     ///
     /// # Errors
     ///
-    /// [`Error::NoIssuer`] with no issuer key, which signs the manifest. [`Error::Custody`] if a custody refuses a seal,
-    /// with [`custody::Error::Bound`](crate::custody::Error::Bound) for a key that cannot leave it. The errors of
-    /// [`Auth::slot`], and [`Error::Driver`] if the cut-over does not close the store.
+    /// [`Error::NoIssuer`] with no issuer key, which signs the manifest. [`Error::Custody`] if a custody refuses a seal
+    /// for another cause. The errors of [`Auth::slot`], and [`Error::Driver`] if the cut-over does not close the store.
     ///
     /// ```
     /// use core::time::Duration;
@@ -80,14 +80,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let issuer = self.issuer()?;
         let mut random = self.random()?;
         let key = Item::Key(issuer.handle.algorithm());
-        let sealed = [
-            custody
-                .seal(SITE_SECRET, Item::Secret, to, &mut random)
-                .map_err(Error::Custody)?,
-            issuer
-                .custody
-                .seal(ISSUER_KEY, key, to, &mut random)
-                .map_err(Error::Custody)?,
+        let keys = [
+            Carried::new(custody, SITE_SECRET, Item::Secret, to, &mut random)?,
+            Carried::new(&*issuer.custody, ISSUER_KEY, key, to, &mut random)?,
         ];
         let exporter = Exporter::new(self.authority().clone(), &self.inner.rp, &issuer.handle, self.limits())
             .map_err(Error::Export)?;
@@ -105,9 +100,34 @@ impl<S: Store + Journal + Clone> Auth<S> {
             slot,
             issuer,
             exporter: Some(exporter),
-            sealed,
+            keys,
             report: None,
         })
+    }
+}
+
+/// A site key in the stream of a move: sealed to the recipient of the destination, or staying behind in a custody that
+/// cannot seal it.
+enum Carried {
+    Sealed(Sealed),
+    Stays(KeyId, Item),
+}
+
+impl Carried {
+    /// The key `id` of `item` in `custody`, sealed to `to`, or staying behind when the custody keeps it
+    /// ([`custody::Error::Bound`]).
+    fn new<E>(
+        custody: &dyn Custody,
+        id: KeyId,
+        item: Item,
+        to: &Recipient,
+        random: &mut rscrypto::ChaCha20Rng,
+    ) -> Result<Self, Error<E>> {
+        match custody.seal(id, item, to, random) {
+            Ok(sealed) => Ok(Self::Sealed(sealed)),
+            Err(custody::Error::Bound) => Ok(Self::Stays(id, item)),
+            Err(error) => Err(Error::Custody(error)),
+        }
     }
 }
 
@@ -118,7 +138,7 @@ pub struct Export<'a, S: Store + Journal + Clone> {
     issuer: &'a Issuer,
     /// The export, until the last part.
     exporter: Option<Exporter>,
-    sealed: [Sealed; 2],
+    keys: [Carried; 2],
     report: Option<Report>,
 }
 
@@ -152,8 +172,12 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
             return exporter.give(output).map(Some).map_err(Error::Export);
         }
         let mut part = Vec::new();
-        for sealed in &self.sealed {
-            part.extend(exporter.sealed(sealed).map_err(Error::Export)?);
+        for key in &self.keys {
+            let item = match key {
+                Carried::Sealed(sealed) => exporter.sealed(sealed),
+                Carried::Stays(id, item) => exporter.stays(*id, *item),
+            };
+            part.extend(item.map_err(Error::Export)?);
         }
         let unsigned = self
             .exporter
@@ -175,7 +199,8 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
         export::fingerprint(&self.issuer.handle)
     }
 
-    /// The count of each case of the move, after the last part.
+    /// The count of each case of the move, after the last part: the records of each kind, and each site key that moved
+    /// sealed or stays behind.
     #[must_use]
     pub const fn report(&self) -> Option<&Report> {
         self.report.as_ref()
@@ -187,6 +212,11 @@ impl Builder {
     /// with the fingerprint `pin` ([`Export::fingerprint`]). `custody` is the custody of the site secret. It and the
     /// custody of the issuer ([`Builder::issuer`]) hold the secret `with` of the recipient of the export, so both keep
     /// their key in one custody. Give the stream to [`Import::read`] in parts, then build with [`Import::finish`].
+    ///
+    /// A site key that stayed behind in the custody of the source needs no person. For a site secret, the custody makes
+    /// a new one, and the build writes its check value. Each session and each recovery code needs no site key, so each
+    /// one serves. For an issuer key, the custody of the issuer makes a new one, and the build rotates to it. The key
+    /// of the stream then verifies each CLI and agent credential that it signed, until that credential ends.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -246,15 +276,17 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         }
     }
 
-    /// The `Auth` of the destination with the time of `clock`. The import checks the whole stream, opens the site secret
-    /// and the issuer key in their custody, and activates the store. Then it builds as [`Builder::build`] does.
+    /// The `Auth` of the destination with the time of `clock`. The import checks the whole stream, opens each sealed site
+    /// key in its custody, and activates the store. Then it builds as [`Builder::build`] does, and recovers each site key
+    /// that stayed behind.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two opens of the custody, the activation, and the build.
     ///
     /// # Errors
     ///
     /// [`Error::Export`] for a stream that is not whole, or a clock that is not after the export. [`Error::NoIssuer`]
-    /// for an issuer key with no custody of the issuer, and [`Error::Custody`] for an open that refuses.
+    /// for an issuer key, sealed or staying behind, with no custody of the issuer. [`Error::Custody`] for an open that
+    /// refuses.
     /// [`Error::Profile`] and [`Error::Driver`] for an activation that refuses. Then the errors of [`Builder::build`].
     pub async fn finish<C>(mut self, clock: C) -> Result<Auth<S>, Error<<S as Store>::Error>>
     where
@@ -263,6 +295,14 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         self.buffer.is_empty().ok_or(Error::Export(export::Error::Incomplete))?;
         let now = clock();
         let checked = self.importer.finish(now).map_err(Error::Export)?;
+        for (id, _) in &checked.report().stayed {
+            if *id == SITE_SECRET {
+                self.builder.moved.secret = true;
+            } else if *id == ISSUER_KEY {
+                self.builder.issuer.as_ref().ok_or(Error::NoIssuer)?;
+                self.builder.moved.issuer = Some(checked.public_key().to_vec());
+            }
+        }
         let mut random = match &self.builder.random {
             Some(root) => root.child(b"import\0\0", 0),
             None => system().ok_or(Error::Random)?,
@@ -282,4 +322,14 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         serving(driver.status())?;
         self.builder.build(self.store, self.custody, clock).await
     }
+}
+
+/// The site keys of a move that stayed behind in the custody of the source ([`Builder::import`]). The build of the
+/// destination recovers each one.
+#[derive(Debug, Default)]
+pub(super) struct Moved {
+    /// The site secret stayed behind: the custody makes a new one, and the build writes its check value.
+    pub(super) secret: bool,
+    /// The public key of the issuer key that stayed behind: the build rotates from it to the key of the custody.
+    pub(super) issuer: Option<Vec<u8>>,
 }

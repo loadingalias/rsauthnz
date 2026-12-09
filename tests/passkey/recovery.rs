@@ -287,7 +287,7 @@ impl Store for Counting<'_> {
 }
 
 #[test]
-fn upgrade_accepts_the_previous_passkey_and_recovery_code_at_their_original_keys() {
+fn upgrade_accepts_the_previous_passkey_at_its_original_key() {
     let mut site = Site::new();
     let mut lines = include_str!("upgrade.txt").lines().skip(1);
     let audit = Audit {
@@ -303,13 +303,12 @@ fn upgrade_accepts_the_previous_passkey_and_recovery_code_at_their_original_keys
     )
     .unwrap();
     let mut plan = Plan::default();
-    for row in lines.by_ref().take(3) {
+    for row in lines.by_ref().take(2) {
         let [key, version, end, data]: [&str; 4] = row.split_ascii_whitespace().collect::<Vec<_>>().try_into().unwrap();
         let key = Key::new(&hex(key)).unwrap();
         let end: u64 = end.parse().unwrap();
         match Kind::of(&key).unwrap() {
             Kind::Credential => plan.anchors.push((key.clone(), Role::SignIn(alice()))),
-            Kind::Recovery => plan.anchors.push((key.clone(), Role::Recovery(alice()))),
             Kind::Session => (),
             kind => panic!("unexpected fixture record {kind:?}"),
         }
@@ -324,7 +323,6 @@ fn upgrade_accepts_the_previous_passkey_and_recovery_code_at_their_original_keys
             .unwrap();
     }
     assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
-    let code = lines.next().unwrap();
     let cookie = lines.next().unwrap();
     assert!(matches!(
         Identifier::parse(cookie.as_bytes()),
@@ -332,15 +330,6 @@ fn upgrade_accepts_the_previous_passkey_and_recovery_code_at_their_original_keys
     ));
     let first = Passkey::new(Algorithm::Ed25519, -8, 1);
     assert_eq!(site.signed_in_with(&first, 21).evidence.method(), Method::Passkey);
-    let new = Passkey::new(Algorithm::Ed25519, -8, 2);
-    let challenge = site.recovery_challenge(&alice(), code.as_bytes(), 23).unwrap();
-    let (proposal, plan, opening) = site
-        .attempt(&new, challenge, 24, Methods::End)
-        .unwrap()
-        .propose(&[])
-        .unwrap();
-    assert!(opening.release(&site.node.commit(proposal, plan)).is_some());
-    assert_eq!(site.signed_in_with(&new, 26).evidence.method(), Method::Passkey);
 }
 
 #[test]

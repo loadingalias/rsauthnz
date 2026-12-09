@@ -249,7 +249,8 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | Ceremonies | A registration challenge is a pending record for 300 seconds, used once, and the registration requires user verification. A sign-in challenge holds its time under an HMAC tag, writes nothing, and serves one sign-in |
 | Commits | Each ceremony commits its changes and its audit record in one atomic commit. The session cookie comes only after the commit of the sign-in |
 | Lost replies | A commit whose reply is lost is recovered by the driver. The server never signs in a second time by itself. A request that stops during its commit, as when the client disconnects, gets no cookie, and the store never gets its commit again |
-| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the recovery key, the key of the pairing codes, and the key of the refresh tokens of the bridge. The store keeps a check value, so a server with another secret refuses to start |
+| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the key of the pairing codes, the key of the refresh tokens of the bridge, and the keys of the session assertions. The store keeps a check value, so a server with another secret refuses to start. No session and no recovery code needs the secret |
+| Issuer key | An ML-DSA-65 + ECDSA P-256 key in the custody of the issuer (`.issuer(custody)`). It signs the credentials of CLIs and agents and the tokens of the bridge. The store keeps its fingerprint, so a server with another issuer key refuses to start |
 | Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier |
 | Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
 | Entropy | One root generator from the operating system. A copy of the process that a fork made refuses each draw |
@@ -273,7 +274,8 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | Error | Cause | Correction |
 | --- | --- | --- |
 | `Error::Clock` | The clock gives no uncertainty bound | Give a bound, or synchronize the clock on Linux |
-| `Error::Secret` | The store holds the check value of another site secret | Use the custody of the site. A new secret ends each open challenge and recovery code |
+| `Error::Secret` | The store holds the check value of another site secret | Use the custody of the site. A new secret ends each open challenge |
+| `Error::Issuer` | The store names another issuer key | Use the custody of the issuer. Only the import of a move whose issuer key stayed behind changes the key ([Move an authority](export.md)) |
 | `Error::Custody` | The custody refused the secret or the issuer key, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
 | `Error::Passkey` | The origin is not `https://` and a domain name, or `http://localhost` | Correct the origin |
 | `Error::Fork` | The process is a copy that a fork made | Build the `Auth` in the child |

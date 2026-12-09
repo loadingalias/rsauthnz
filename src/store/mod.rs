@@ -188,8 +188,9 @@ pub enum Kind {
     /// its display name. It is an
     /// anchor of the account, and its absence shows that the account has no name.
     Account = 33,
-    /// The check value of the site secret of a relying party ([`crate::auth`]): a key that the secret derives. A server
-    /// whose secret gives another value refuses to start.
+    /// A site key record of a relying party ([`crate::auth`]): the check value of the site secret, a key that the secret
+    /// derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret or
+    /// issuer key differs refuses to start.
     Site = 34,
     /// The retired set of an authority ([`crate::retire`]): each retired signature primitive and its time of
     /// compromise. It is an anchor of the authority, so a restore keeps it, and it has no end.

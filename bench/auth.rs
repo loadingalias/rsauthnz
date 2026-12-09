@@ -7,7 +7,7 @@
 //!
 //! `build/new store` builds on an empty memory binding: one start that installs the instance, and the commit of the
 //! check value of the site secret. `build/joined store` builds on a store with its site record: one start that joins,
-//! and one read of the check value. Each build opens the secret of an in-memory custody, so the cells time the work of
+//! and one read of the two site records, the check value and the issuer key. Each build opens the secret of an in-memory custody, so the cells time the work of
 //! the `Auth`, not of a custody. Each build seeds its root from the operating system, as production does.
 
 use core::alloc::{GlobalAlloc, Layout};

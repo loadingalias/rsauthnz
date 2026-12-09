@@ -6,17 +6,18 @@
 //! `3f9a-08c1-7d2e-55b0-c4a9-1e63-f087-2b5d`. [`Code::parse`] takes the digits in either case, with or without the
 //! hyphens and spaces.
 //!
-//! The store keeps only the keyed BLAKE3 digest of the code under the recovery key of the relying party
-//! ([`RelyingParty::with_recovery`]), so a dump of the store gives no code. The code has 128 random bits, so a
-//! memory-hard KDF would add no protection: it would only make each attempt cost more. Each account has one record of
-//! its code at a key of the account, so one keyed read finds it, also in a large store. A new recovery key ends each
-//! code, because no digest verifies under it.
+//! The store keeps only the SHA-256 digest of the code, with the form name and the key of its record. The code has 128
+//! random bits, so a dump of the store gives no code, and a memory-hard KDF would add no protection: it would only make
+//! each attempt cost more. The digest needs no key, so each code works after each move of the store, also when the site
+//! secret stays behind in its custody ([`crate::export`]). A key would add no protection either: a writer of the store
+//! can add a passkey to an account. Each account has one record of its code at a key of the account, so one keyed read
+//! finds it, also in a large store.
 //!
 //! 1. [`RelyingParty::recovery_code`] proposes a new code of a signed-in account, after a fresh user verification. The
 //!    commit writes the record of the code and ends the earlier code of the account. Only the accepted commit
 //!    releases the text of the code, as the artifact of the receipt. Show it to the user once.
 //! 2. A user who lost each passkey gives the name of the account and the code. The application finds the account by
-//!    the name, and [`RelyingParty::recovery_options`] checks the code with one keyed hash and one keyed read. The name,
+//!    the name, and [`RelyingParty::recovery_options`] checks the code with one hash and one keyed read. The name,
 //!    such as an email address, only finds the account: the code is the proof. The options are those of a new passkey of
 //!    the account, and they write nothing: the challenge holds the record of the code at its version under an
 //!    HMAC-SHA256 tag of the key of the relying party.
@@ -65,9 +66,8 @@
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
 //! ready(driver.run(&mut memory))?;
-//! // The host keeps both keys in its custody. A new recovery key ends each recovery code.
-//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?
-//!     .with_recovery([4; 32]);
+//! // The host keeps the key of the challenges in its custody.
+//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
 //!
 //! // An email address is no recovery code.
 //! assert_eq!(Code::parse(b"alice@app.example").err(), Some(Error::Code));
@@ -223,21 +223,10 @@ impl fmt::Debug for Attempt {
 }
 
 impl RelyingParty {
-    /// The relying party with the recovery key `key`: 32 random bytes that the host keeps in its custody, as it keeps
-    /// the key of the challenges. The store keeps the digest of each recovery code under this key. Keep the key for the
-    /// life of the codes: a new key ends each code, and each account makes a new one.
-    ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse).
-    #[must_use]
-    pub fn with_recovery(mut self, key: [u8; 32]) -> Self {
-        self.recovery = Some(SecretBytes::new(key));
-        self
-    }
-
     /// Proposes a new recovery code of the account of `fresh`, whose passkeys have the user handle `handle`. A new code
     /// is a sensitive change, so it needs a fresh user verification: the commit reads its session at its version, and
     /// its deadline is the end of the verification. The code has [`CODE_BYTES`] bytes from `random`, and the commit
-    /// writes only its keyed digest. When the account has a code, the commit ends it in the same step, and it reads a
+    /// writes only its digest. When the account has a code, the commit ends it in the same step, and it reads a
     /// sign-in method of the account at its version, a passkey or a provider link, so the account keeps one.
     ///
     /// Only the accepted commit releases the text of the code, [`CODE_CHARS`] ASCII bytes, as the artifact of the
@@ -246,12 +235,11 @@ impl RelyingParty {
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One range read of at most
     /// [`CREDENTIALS_MAX`] credential records, one of at most [`LINKS_MAX`](crate::account::LINKS_MAX) provider links,
-    /// one keyed read, and one keyed hash.
+    /// one keyed read, and one hash.
     ///
     /// # Errors
     ///
-    /// [`Error::RecoveryKey`] if the relying party has no recovery key, and [`Error::Credential`] if the account of
-    /// `fresh` has no sign-in method under `handle`. [`Error::Record`] if a record has no valid form, [`Error::Dit`] if this
+    /// [`Error::Credential`] if the account of `fresh` has no sign-in method under `handle`. [`Error::Record`] if a record has no valid form, [`Error::Dit`] if this
     /// CPU cannot encode the code with data-independent timing, [`Error::Driver`] if the driver does not serve, and
     /// [`Error::Transition`] for the proposal. [`Failure::Store`] if a read fails.
     pub async fn recovery_code<S: Store>(
@@ -263,7 +251,6 @@ impl RelyingParty {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
-        let secret = self.recovery.as_ref().ok_or(Error::RecoveryKey)?;
         let account = fresh.account();
         (fresh.epoch.scope == self.scope(handle)).ok_or(Error::Credential)?;
         let mut held = self.methods(store, &fresh.epoch, account).await?;
@@ -303,7 +290,7 @@ impl RelyingParty {
                 random.fill_bytes(code);
                 Ok::<_, Error>(())
             })?;
-            let digest = crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.as_bytes()]);
+            let digest = crypto::sha256_parts(&[FORM.as_bytes(), key.as_bytes(), code.as_bytes()]);
             Ok::<_, Error>((code, digest))
         })?;
         let serial = match &previous {
@@ -336,7 +323,7 @@ impl RelyingParty {
         Ok((proposal, plan))
     }
 
-    /// The options of a new passkey of `user` after a check of the recovery code `code`: one keyed hash, and one keyed
+    /// The options of a new passkey of `user` after a check of the recovery code `code`: one hash, and one keyed
     /// read of the record of the code of the account. They are `PublicKeyCredentialCreationOptionsJSON`, for
     /// `PublicKeyCredential.parseCreationOptionsFromJSON()`, and they require what the options of a registration
     /// require. They exclude no credential, so the check reads no other record. The start writes nothing: the
@@ -346,15 +333,15 @@ impl RelyingParty {
     ///
     /// The application finds `user` by the name that the user gave, such as an email address. The name only finds the
     /// account: each refusal of a code is [`Error::Code`], also for an account with no code, and the check computes the
-    /// keyed hash before the read.
+    /// hash before the read.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed hash and one keyed read.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One hash and one keyed read.
     ///
     /// # Errors
     ///
     /// [`Error::Name`] if a name of `user` is empty or longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX).
     /// `user` gives the stored display name, so no text check applies: an account recovers also with a display name from
-    /// before the [text check](crate::text::check). [`Error::RecoveryKey`] if the relying party has no recovery key. [`Error::Code`] if the account of `user` has no
+    /// before the [text check](crate::text::check). [`Error::Code`] if the account of `user` has no
     /// code with the value. [`Error::Record`] if the record has no valid form, and [`Error::Time`] if `now` has no
     /// bound. [`Error::Dit`] if this build on this CPU cannot encode the challenge with data-independent timing.
     /// [`Failure::Store`] if the read fails.
@@ -368,10 +355,8 @@ impl RelyingParty {
     ) -> Result<Vec<u8>, Failure<S::Error>> {
         // A recovery takes the stored display name of the account, so a name from before the text check recovers.
         passkey::name_bounded(user.display_name)?;
-        let secret = self.recovery.as_ref().ok_or(Error::RecoveryKey)?;
         let key = self.recovery_key(&user.handle);
-        let digest =
-            cleared(|| crypto::blake3_keyed(secret.as_bytes(), &[FORM.as_bytes(), key.as_bytes(), code.0.as_bytes()]));
+        let digest = cleared(|| crypto::sha256_parts(&[FORM.as_bytes(), key.as_bytes(), code.0.as_bytes()]));
         let record = passkey::read(store, &key).await?.ok_or(Error::Code)?;
         let (account, _, stored) = self.code_form(&record.data)?;
         (crypto::digest_eq(&digest, &stored) && account == *user.account).ok_or(Error::Code)?;
@@ -498,7 +483,7 @@ impl RelyingParty {
             .expect("a key of 33 bytes is valid")
     }
 
-    /// The account, the user handle, and the keyed digest of the record form `["rsauthnz.recovery.1", account, user
+    /// The account, the user handle, and the digest of the record form `["rsauthnz.recovery.1", account, user
     /// handle, digest]`.
     fn code_form(&self, data: &[u8]) -> Result<(Id<Human>, UserHandle, [u8; 32]), Error> {
         let form = cbor::decode(data, self.limits).map_err(|_| Error::Record)?;

@@ -17,8 +17,9 @@ cut-over and the activation of the commit driver ([Move a store](#move-a-store))
 - The destination uses the same relying-party ID as the source. A passkey works only at its relying-party ID, so an
   import into another one refuses.
 - Each custody key and secret of the source moves sealed to the custody of the destination
-  ([Move the custody keys](#move-the-custody-keys)). The source custody must be able to seal them: `FileCustody` and
-  `KeychainCustody` can.
+  ([Move the custody keys](#move-the-custody-keys)). `FileCustody` and `KeychainCustody` seal each key. A key that
+  cannot leave its custody, such as a key of a Secure Enclave, stays behind, and the destination makes a new one with
+  no person ([Keys that stay behind](#keys-that-stay-behind)).
 - The key of the source authority signs the manifest. It is an ML-DSA-65 + ECDSA P-256 key in [custody](custody.md), such
   as `auth::ISSUER_KEY`.
 - The clock of the destination has a bound, and its reading at the import is after the reading of the export.
@@ -69,15 +70,17 @@ assert_eq!(moved.authority(), auth.authority());
 ```
 
 1. `auth.export(&recipient, &custody)` seals the site secret of `custody` and the issuer key first. A key that cannot
-   leave its custody refuses with `Error::Custody(custody::Error::Bound)`, and the site keeps serving. Then the export
-   runs the cut-over: each commit of the site refuses from then on.
+   leave its custody (`custody::Error::Bound`) stays behind. Another refusal of a custody is `Error::Custody(error)`,
+   and the site keeps serving. Then the export runs the cut-over: each commit of the site refuses from then on.
 2. `export.next()` gives the next part of the stream, or `None` after the last part. Write each part in order. A part
    holds at most one page of records. `export.fingerprint()` gives the fingerprint of the issuer key, and
-   `export.report()` the count of each case after the last part.
+   `export.report()` the count of each case after the last part. Its `stayed` names each key that stays behind: read it
+   before you carry the stream ([Keys that stay behind](#keys-that-stay-behind)).
 3. `builder.import(store, &custody, with, pin)` takes a store that no start opened. Give each part of the stream to
-   `import.read(part)`, then build with `import.finish(clock)`. The finish checks the whole stream, opens both keys in
-   the custody, activates the store, and builds as `build` does. A refusal of the move is `Error::Export(error)`, with
-   the `export::Error` of the [Errors](#errors) table.
+   `import.read(part)`, then build with `import.finish(clock)`. The finish checks the whole stream, opens each sealed
+   key in the custody, activates the store, and builds as `build` does. The build recovers each key that stayed behind.
+   A refusal of the move is `Error::Export(error)`, with the `export::Error` of the [Errors](#errors) table. A key of
+   the issuer, sealed or staying behind, needs a custody of the issuer at the destination, else `Error::NoIssuer`.
 
 ## Move a store
 
@@ -216,6 +219,43 @@ its site secret at `auth::SITE_SECRET` (`Item::Secret`) in its custody, and its 
 behind. The manifest holds the count and the digest of the key items, so the import refuses a changed, added, or
 removed key with `Error::Keys`. [Move keys to another custody](custody.md#move-keys-to-another-custody) gives the seal.
 
+## Keys that stay behind
+
+A key that cannot leave its custody, such as a key of a Secure Enclave or an HSM, stays behind in the custody of the
+source. The custody refuses its seal with `custody::Error::Bound`, and the stream names the key with no sealed bytes.
+`auth.export` does this by itself, and the explicit path calls `exporter.stays(id, item)`. The destination `Auth`
+recovers each such key in its build, with no person:
+
+| Key | What the destination does | What still works |
+| --- | --- | --- |
+| Site secret (`auth::SITE_SECRET`) | The custody makes a new secret, and the build writes its check value in place of the earlier one | Each passkey, session, and recovery code: none of them needs the site secret. An open ceremony refuses, as after each move |
+| Issuer key (`auth::ISSUER_KEY`) | The custody of the issuer makes a new key, and the build rotates to it. The store keeps the public key of the stream as the previous key, until one CLI lifetime (`local::CLI_LIFETIME`, 365 days) after the import | Each CLI and agent credential that the earlier key signed, until it ends. Each new credential has the new key |
+
+The previous issuer key verifies only a credential that a record of the store pins. A CLI binding holds its exact
+credential, and an agent proves the key of its identity record and acts only within its grant. So the holder of the
+earlier key, such as the operator of the source, can make no credential that the destination accepts. A bearer token
+of the bridge has no such record, so a token of the earlier key refuses. The refresh token of the client ends at each
+move, so the client asks its owner again for a token ([Bearer bridge](bearer-bridge.md)).
+
+After the import, do these steps outside the library:
+
+1. When the site secret stayed behind, the keys of the session assertions change. Each backend fetches its key set
+   again with `POST /sessions/keys` before it checks an assertion of the destination
+   ([Check in a backend in another process](sessions.md#check-in-a-backend-in-another-process)).
+2. When the issuer key stayed behind, give the new public key of the issuer to each verifier outside the site that
+   holds the earlier key, as you gave it that key: a `Format::Jwt` resource server, and a host that checks agent grants
+   offline. `custody.key(auth::ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, random)` on the custody of the issuer at the
+   destination gives its handle, and `handle.public_key()` gives the key. An offline host can keep the earlier key as
+   the previous key (`credential::Profile::with_previous`) until the agent credentials of that key end.
+
+A second move whose issuer key stays behind keeps only the key of that move as the previous key. A CLI credential of
+an earlier key then refuses, and that CLI enrolls again.
+
+The `Auth` path is the one path that recovers a key that stays behind. A store that the explicit path moves, with a
+site key that stayed behind, refuses at the build of its `Auth`: `Error::Secret` for the site secret, and
+`Error::Issuer` for the issuer key. A server with another issuer key also refuses with `Error::Issuer`, so a wrong
+custody breaks no credential of the site.
+
 ## What the destination holds
 
 The export holds each record of each kind of `export::Form::Record`, with its key, version, end, and form, and the
@@ -255,7 +295,7 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 
 | Operation | Use |
 | --- | --- |
-| `auth.export(&recipient, &custody)` | Seals the keys of an `Auth` site, runs the cut-over, and gives the `Export` |
+| `auth.export(&recipient, &custody)` | Seals the keys of an `Auth` site, or leaves behind each key that cannot leave its custody, runs the cut-over, and gives the `Export` |
 | `export.next()`, `export.fingerprint()`, `export.report()` | The next part of the stream, the fingerprint of the issuer key, and the report after the last part |
 | `builder.import(store, &custody, with, pin)` | The `Import` of a stream into a store that no start opened |
 | `import.read(part)`, `import.finish(clock)` | Takes a part of the stream, then checks it, opens the keys, activates the store, and gives the `Auth` |
@@ -274,6 +314,7 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 | `importer.finish(now)` | The `Checked` stream, after the manifest and the last write |
 | `checked.report()` | The count of the records of each kind and of the journal entries, and each key that moved or stayed behind |
 | `checked.sealed()` | The sealed keys, to open in the destination custody before the activation |
+| `checked.public_key()` | The public key that signed the stream. When it stays behind, it verifies the credentials that it signed until they end (`credential::Profile::with_previous`, `local::Authority::with_previous`) |
 
 ## Errors
 
@@ -312,9 +353,5 @@ stream, and with `driver::Error::Journal` when the journal head is not the head 
 
 ## Limits
 
-- This release names each key that stays behind, but it does not yet recover the records under it. So `auth.export`
-  refuses a key that cannot leave its custody, and a move of the explicit path with a site secret that stays behind
-  gives a destination that refuses to start (`auth::Error::Secret`). Move a site only from a custody that can seal its
-  site secret and its issuer key.
 - The conformance suite runs the move between the memory binding and the file binding of `examples/storage-binding`,
   in each direction ([Move cases](conformance.md#move-cases)). Another binding needs its own run of the move cases.

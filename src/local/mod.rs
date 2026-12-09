@@ -312,6 +312,23 @@ impl Authority {
         self
     }
 
+    /// The authority whose profile also verifies each CLI credential of the issuer key `previous` until `until`, as the
+    /// time since the Unix epoch: the key that a rotation of the issuer key replaced ([`Profile::with_previous`]). Each
+    /// admission still compares the credential with its binding, so the previous key admits only a credential that the
+    /// authority issued.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`credential::Error::Profile`] if `previous` has another algorithm than the issuer key.
+    ///
+    /// [`Profile::with_previous`]: credential::Profile::with_previous
+    pub fn with_previous(mut self, previous: TrustedKey, until: Duration) -> Result<Self, credential::Error> {
+        self.profile = self.profile.with_previous(previous, until)?;
+        Ok(self)
+    }
+
     /// Opens the local authority `id` under `grant`, with the issuer key `issuer` in custody. The proposals and the
     /// decode of each record use `limits`: give the limits of the commit driver.
     ///

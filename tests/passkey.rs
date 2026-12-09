@@ -69,8 +69,6 @@ const RP_ID: &str = "app.example";
 const ORIGIN: &str = "https://app.example";
 /// The HMAC key of the sign-in challenges of the relying party.
 const KEY: [u8; 32] = [3; 32];
-/// The key of the digests of the recovery codes of the relying party.
-const RECOVERY_KEY: [u8; 32] = [4; 32];
 /// The user handle of alice.
 const HANDLE: [u8; 32] = [9; 32];
 
@@ -131,9 +129,7 @@ fn authority() -> Id<Authority> {
 }
 
 fn rp() -> RelyingParty {
-    RelyingParty::new(authority(), RP_ID, ORIGIN, "Acme", KEY, Limits::default())
-        .expect("a relying party")
-        .with_recovery(RECOVERY_KEY)
+    RelyingParty::new(authority(), RP_ID, ORIGIN, "Acme", KEY, Limits::default()).expect("a relying party")
 }
 
 /// The times of the sessions of the tests: a family lives 1,000 seconds, a generation 100 seconds, and a replaced

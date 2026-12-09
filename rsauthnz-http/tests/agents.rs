@@ -8,6 +8,8 @@
     reason = "the agent journeys use a part of the test authenticator of the core"
 )]
 mod authenticator;
+#[path = "support/kept.rs"]
+mod kept;
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -18,23 +20,29 @@ use std::sync::Arc;
 
 use authenticator::{Get, Passkey, Registration};
 use http::{Request, StatusCode};
+use kept::Kept;
 use rsauthnz::account::Name;
+use rsauthnz::agent::DeviceCode;
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource as BridgeResource, Scope};
+use rsauthnz::cbor::Value;
+use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::credential::ProofDraft;
 use rsauthnz::crypto::{Algorithm, Primitive};
-use rsauthnz::custody::{FileCustody, Isolation};
+use rsauthnz::custody::{Custody, FileCustody, Isolation, Item, KeyId};
 use rsauthnz::grant;
 use rsauthnz::httpsig::LIFETIME_DEFAULT;
 use rsauthnz::id::{Action, AuthorityVersion, Id, Kind, Resource};
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::local::enroll::CliId;
 use rsauthnz::retire::{self, Retirement};
 use rsauthnz::session::Access;
 use rsauthnz::store::Capacity;
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz_conformance::memory::{Memory, Schedule};
+use rsauthnz::transition::OperationId;
+use rsauthnz_conformance::memory::{self, Memory, Schedule};
 use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
@@ -177,6 +185,43 @@ impl AgentKey {
     }
 }
 
+/// The clock of a site at `seconds` since the Unix epoch, with a bound of one second.
+fn clock(seconds: &Arc<AtomicU64>) -> impl Fn() -> Reading + Clone + Send + Sync + 'static {
+    let seconds = Arc::clone(seconds);
+    move || {
+        Reading::new(
+            Duration::from_secs(seconds.load(Ordering::SeqCst)),
+            Some(Duration::from_secs(1)),
+            ReadingSource::Caller,
+        )
+    }
+}
+
+/// The builder of the site with the root generator of `seed`: the policy, the issuer key in `issuer`, and a bridge
+/// whose resource `MCP` is the site.
+fn builder(seed: u8, issuer: impl Custody + Send + Sync + 'static) -> auth::Builder {
+    let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");
+    let client = Client {
+        id: CLIENT.into(),
+        name: "An MCP client".into(),
+        redirects: vec![REDIRECT.into()],
+    };
+    let resource = BridgeResource {
+        uri: MCP.into(),
+        audience: auth::audience(),
+        format: Format::Native,
+    };
+    let scope = Scope {
+        name: "doc.read".into(),
+        action: id("test:doc.read"),
+    };
+    Auth::builder(ORIGIN, "Example")
+        .random(ChaCha20Rng::from_seed([seed; 32]))
+        .authorization(Docs { version })
+        .issuer(issuer)
+        .bridge(vec![client], vec![resource], vec![scope])
+}
+
 /// The site: an `Auth` with the policy, an issuer key, and a bridge whose resource `MCP` is the site.
 struct Site {
     routes: Routes<Memory>,
@@ -198,41 +243,50 @@ impl Site {
         let dir = std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("a directory");
         let seconds = Arc::new(AtomicU64::new(START));
-        let clock = Arc::clone(&seconds);
-        let clock = move || {
-            Reading::new(
-                Duration::from_secs(clock.load(Ordering::SeqCst)),
-                Some(Duration::from_secs(1)),
-                ReadingSource::Caller,
-            )
-        };
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
-        let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");
-        let client = Client {
-            id: CLIENT.into(),
-            name: "An MCP client".into(),
-            redirects: vec![REDIRECT.into()],
-        };
-        let resource = BridgeResource {
-            uri: MCP.into(),
-            audience: auth::audience(),
-            format: Format::Native,
-        };
-        let scope = Scope {
-            name: "doc.read".into(),
-            action: id("test:doc.read"),
-        };
-        let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
-        let build = Auth::builder(ORIGIN, "Example")
-            .random(ChaCha20Rng::from_seed([1; 32]))
-            .authorization(Docs { version })
-            .issuer(Arc::clone(&custody))
-            .bridge(vec![client], vec![resource], vec![scope]);
-        let build = more(build).build(store, &*custody, clock);
+        let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&seconds)));
+        let build = more(builder(1, Arc::clone(&custody))).build(store, &*custody, clock(&seconds));
         let routes = Routes::new(ready(build).expect("an auth")).expect("the routes");
         // The first sign-in challenge comes after the replay floor of the start.
         seconds.fetch_add(10, Ordering::SeqCst);
         Self { routes, seconds, dir }
+    }
+
+    /// The site of a move of this site to a new store, whose custody keeps each site key in the directory of `name`.
+    /// The custody of the site secret of this site seals it, and the custody of its issuer key keeps the default seal
+    /// ([`Kept`]), so the issuer key stays behind.
+    fn moved(&self, name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("a directory");
+        let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
+        let with = KeyId::from_bytes([4; 16]);
+        let recipient = custody
+            .recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))
+            .expect("a recipient");
+        let source = FileCustody::open(&self.dir, Isolation::User).expect("the custody of the site");
+        let mut export = ready(self.routes.auth().export(&recipient, &source)).expect("the cut-over");
+        let mut stream = Vec::new();
+        while let Some(part) = ready(export.next()).expect("a part of the stream") {
+            stream.extend(part);
+        }
+        let issuer = (auth::ISSUER_KEY, Item::Key(Algorithm::MlDsa65EcdsaP256));
+        assert_eq!(export.report().expect("the report").stayed, [issuer]);
+        let pin = export.fingerprint();
+        drop(export);
+        self.advance(10);
+        let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&self.seconds)));
+        let mut import = builder(2, Arc::clone(&custody)).import(store, &*custody, with, pin);
+        ready(import.read(&stream)).expect("the import takes the stream");
+        let auth = ready(import.finish(clock(&self.seconds))).expect("the destination");
+        let routes = Routes::new(auth).expect("the routes");
+        // Each signature of an agent comes after the replay floor of the activation, the skew of an agent, and twice
+        // the bound.
+        self.advance(60);
+        Self {
+            routes,
+            seconds: Arc::clone(&self.seconds),
+            dir,
+        }
     }
 
     fn now(&self) -> Reading {
@@ -390,6 +444,66 @@ impl Site {
     fn agent(&self, request: &Request<Vec<u8>>) -> Result<(), Problem> {
         let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
         ready(self.routes.agent(request, &action, &resource)).map(|_| ())
+    }
+
+    /// The access token of the client `CLIENT` for the read of `test:doc-1`, which the owner of `browser` approves.
+    fn bearer(&self, browser: &mut Browser) -> String {
+        let query = format!(
+            "?response_type=code&client_id={CLIENT}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
+             &code_challenge_method=S256&resource={}&scope=doc.read",
+            encode(REDIRECT),
+            encode(MCP)
+        );
+        let approve = format!(
+            r#"{{"query":"{query}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+            START + 3_600
+        );
+        let approved = self.post(browser, "/oauth/approve", approve.as_bytes());
+        let form = format!(
+            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={CLIENT}&code_verifier={VERIFIER}&resource={}",
+            parameter(member(&approved, "redirect"), "code"),
+            encode(REDIRECT),
+            encode(MCP)
+        );
+        let (status, issued) = self.machine("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes());
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        member(&issued, "access_token").to_owned()
+    }
+
+    /// The binding and the credential of a CLI with the key `key`, which the signed-in owner of `browser` approves.
+    fn cli(&self, browser: &Browser, key: &AgentKey) -> (CliId, Vec<u8>) {
+        let auth = self.routes.auth();
+        let access = access(self, browser);
+        let (code, device) = ready(auth.cli_enroll(&key.public, "laptop", None)).expect("a CLI request");
+        ready(auth.cli_request(&access, &code)).expect("the review of the request");
+        ready(auth.cli_approve(&access, &code)).expect("the approval");
+        let device = DeviceCode::from_bytes((*device).try_into().expect("a device code of 32 bytes"));
+        let polled = ready(auth.cli_poll(&code, &device, None)).expect("a poll");
+        let (id, _) = polled.expect("the approved CLI");
+        let credential = ready(auth.cli_finish(&code, &device, None, &id.account)).expect("the credential");
+        (id, credential)
+    }
+
+    /// The admission of one call of the CLI `id` with the key `key` and its credential `credential`.
+    fn call(&self, id: &CliId, key: &AgentKey, credential: &[u8]) -> Result<(), auth::Error<memory::Error>> {
+        let auth = self.routes.auth();
+        let challenge = ready(auth.cli_challenge(id, &key.public))?;
+        let challenge = Challenge::from_bytes(challenge.try_into().expect("a challenge of 32 bytes"));
+        let operation = OperationId::new(b"status").expect("an operation");
+        let call = Call::new(challenge, operation, &Value::Text("status"), Limits::default()).expect("a call");
+        let draft = ProofDraft::new(
+            &key.trusted(),
+            credential,
+            &auth::audience(),
+            call.binding(),
+            self.now(),
+        );
+        let draft = draft.expect("a proof draft");
+        let signature = key.sign(&draft.to_be_signed());
+        let proof = draft
+            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
+            .expect("a proof");
+        ready(auth.admit_cli(credential, &proof, &call)).map(|_| ())
     }
 }
 
@@ -709,6 +823,67 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
         site.agent(&bearer(token)).is_err(),
         "the reuse of the code revokes the grant"
     );
+}
+
+/// Contract: when the custody of the issuer keeps its key, as a custody of a Secure Enclave does, a move leaves the key
+/// behind, and the destination rotates to a new key with no person. The CLI and the agent keep their credentials of the
+/// earlier key, and a new credential of the agent has the new key. A bearer token of the earlier key refuses: no record
+/// pins it, so the earlier key must not admit it.
+#[test]
+fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
+    let kept = std::env::temp_dir().join(format!("rsauthnz-http-issuer-kept-{}", std::process::id()));
+    std::fs::create_dir(&kept).expect("a directory");
+    let kept = core::mem::DropGuard::new(kept, |dir| std::fs::remove_dir_all(dir).expect("remove test custody"));
+    let issuer = Kept(FileCustody::open(&*kept, Isolation::User).expect("a custody"));
+    let site = Site::with("issuer-source", |build| build.issuer(issuer));
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
+    let (agent, credential) = site.granted(&mut browser, &key, permissions);
+    let token = site.bearer(&mut browser);
+    let laptop = AgentKey::new(11);
+    let (cli, cli_credential) = site.cli(&browser, &laptop);
+    let bearer = Request::get(MCP)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Vec::new())
+        .expect("a request");
+    site.advance(60);
+    assert_eq!(site.agent(&bearer), Ok(()), "the token serves at the source");
+
+    let moved = site.moved("issuer-destination");
+    let signed = |credential: &[u8], nonce: u8| {
+        let request = Request::get("https://app.example/docs/doc-1")
+            .body(Vec::new())
+            .expect("a request");
+        moved.signed(&key, credential, request, nonce)
+    };
+    assert_eq!(moved.agent(&signed(&credential, 1)), Ok(()));
+    assert_eq!(moved.call(&cli, &laptop, &cli_credential), Ok(()));
+    let (status, released) = moved.credential(&key, &agent, 6);
+    assert_eq!(status, StatusCode::OK, "{released}");
+    let credential = member(&released, "credential");
+    let mut renewed = vec![0; Url.decoded_len(credential.as_bytes()).expect("base64url")];
+    Url.decode(credential.as_bytes(), &mut renewed).expect("base64url");
+    assert_eq!(moved.agent(&signed(&renewed, 2)), Ok(()));
+    assert_eq!(moved.agent(&bearer), Err(Problem::Unauthorized { token: true }));
+}
+
+/// Contract: a second server of a site starts with the custody of its issuer key. A server with another issuer key
+/// refuses to start, so it breaks no CLI or agent credential of the site.
+#[test]
+fn a_server_with_another_issuer_key_refuses_to_start() {
+    let site = Site::new("another-issuer");
+    let other = std::env::temp_dir().join(format!("rsauthnz-http-another-issuer-key-{}", std::process::id()));
+    std::fs::create_dir(&other).expect("a directory");
+    let other = core::mem::DropGuard::new(other, |dir| std::fs::remove_dir_all(dir).expect("remove test custody"));
+    let custody = |dir: &std::path::Path| FileCustody::open(dir, Isolation::User).expect("a custody");
+    let secret = custody(&site.dir);
+    let start = |seed: u8, issuer: &std::path::Path| {
+        let build = builder(seed, custody(issuer)).build(site.routes.auth().store(), &secret, clock(&site.seconds));
+        ready(build).map(|_| ())
+    };
+    assert_eq!(start(2, &site.dir), Ok(()));
+    assert_eq!(start(3, &other), Err(auth::Error::Issuer));
 }
 
 #[path = "agents/hosted.rs"]

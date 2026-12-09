@@ -359,7 +359,6 @@ gives its recovery, and `?` in a handler gives the `rsauthnz_http::Problem` of i
 | `Issuer` | The current policy does not permit the action of the issuer of the invitation | `Refuse` |
 | `Lifetime` | The lifetime of an invitation is zero or longer than `INVITATION_LIFETIME_MAX` (7 days) | `Refuse` |
 | `Authorization(refusal)` | The policy refuses the issue of an invitation ([Authorize an operation](authorization.md)) | `Refuse` |
-| `RecoveryKey` | The relying party has no recovery key ([Recover an account](recovery.md)) | `Refuse` |
 | `Code` | The text is not a recovery code, or the account has no recovery code with the value | `Refuse` |
 | `Dit` | This build on this CPU cannot handle a recovery code or a challenge with data-independent timing, as on an AArch64 target where rscodec cannot detect DIT | `Refuse` |
 

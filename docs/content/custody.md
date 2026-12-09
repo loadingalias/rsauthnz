@@ -303,7 +303,7 @@ debug build takes several seconds for one signature.
 | `Storage(kind)` | The storage refused the operation. `kind` is the kind of the OS error | Correct the cause, such as the directory or the free space |
 | `Vault(code)` | The keychain refused the operation. `code` is the `OSStatus` of macOS | See the codes in the next table |
 | `Crypto` | rscrypto refused to make the key or the signature | Enroll a new key |
-| `Bound` | The key cannot leave or enter the custody, such as a key of a Secure Enclave | The key stays behind in a move. Its records follow their recovery |
+| `Bound` | The key cannot leave or enter the custody, such as a key of a Secure Enclave | The key stays behind in a move, and the destination makes a new one ([Keys that stay behind](export.md#keys-that-stay-behind)) |
 | `Recipient` | The sealed key was sealed to another recipient, or it changed | Seal it again to the recipient of this custody |
 
 These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` header.
@@ -335,7 +335,7 @@ opens only as that key. A sealed key holds no plaintext, and its `Debug` shows o
 item: when the destination holds another key or secret under the ID, it refuses with `Error::Exists`. A test of the
 library reads each heap block that a seal and an open free, through the OS, and it finds no key bytes. That test passes
 on macOS 27.2.1 on aarch64. A custody that keeps the default `seal` and `open`, such as a custody of a Secure Enclave,
-refuses with `Error::Bound`, and its keys stay behind.
+refuses with `Error::Bound`, and its keys stay behind ([Keys that stay behind](export.md#keys-that-stay-behind)).
 
 ## Supply a custody
 

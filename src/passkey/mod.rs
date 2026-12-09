@@ -287,9 +287,6 @@ pub struct RelyingParty {
     name: String,
     /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges.
     pub(crate) key: SecretBytes<32>,
-    /// The keyed BLAKE3 key of the digests of the recovery codes ([`Self::with_recovery`]), or `None` when the relying
-    /// party offers no recovery.
-    pub(crate) recovery: Option<SecretBytes<32>>,
     pub(crate) limits: Limits,
 }
 
@@ -334,7 +331,6 @@ impl RelyingParty {
             related: Vec::new(),
             name: name.into(),
             key: SecretBytes::new(key),
-            recovery: None,
             limits,
         })
     }
@@ -2233,9 +2229,6 @@ pub enum Error {
     Lifetime,
     /// The policy refuses the issue of an invitation.
     Authorization(authz::Refusal),
-    /// The relying party has no recovery key ([`RelyingParty::with_recovery`]), so it issues and checks no recovery
-    /// code.
-    RecoveryKey,
     /// The text is not a recovery code, or the account has no recovery code with the value: a recovery or a new code
     /// ended it, or it is the code of another account.
     Code,
@@ -2301,7 +2294,6 @@ impl fmt::Display for Error {
             Self::Issuer => f.write_str("the policy does not permit the action of the issuer of the invitation"),
             Self::Lifetime => f.write_str("the lifetime of the invitation is not valid"),
             Self::Authorization(refusal) => write!(f, "the policy refuses the invitation: {refusal}"),
-            Self::RecoveryKey => f.write_str("the relying party has no recovery key"),
             Self::Code => f.write_str("the account has no recovery code with the value"),
             Self::Dit => {
                 f.write_str("this CPU cannot handle a recovery code or a challenge with data-independent timing")

@@ -153,7 +153,9 @@ In the backend:
 3. Read the body of the `200 OK` answer with `assertion::Keys::from_bytes(&body)?`. It has at most
    `assertion::KEYS_BYTES_MAX` (82) bytes.
 4. Keep the set until the latest time of the clock reaches `keys.refresh_at()`, then fetch again. A set that is still
-   due after a fetch comes from an `Auth` whose clock is behind: wait one second, and fetch again.
+   due after a fetch comes from an `Auth` whose clock is behind: wait one second, and fetch again. After a move of the
+   site whose site secret stayed behind, fetch again at once: the keys of the destination differ
+   ([Keys that stay behind](export.md#keys-that-stay-behind)).
 5. Before any effect of a request, call `site.assertion(request.headers(), &keys, now)` with the `Site` of the route
    set, as in step 3 above. For `Problem::RefreshAssertion`, answer `401` with `{"recovery":"refresh"}`.
 

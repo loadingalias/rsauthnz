@@ -318,6 +318,9 @@ fn device_key(prefix: &Key, serial: Serial) -> Key {
 /// without its signature.
 pub(super) struct Account {
     pub(super) epoch: Epoch,
+    /// The key ID of the issuer key that signed the credential of the binding: the current key, or a key that a
+    /// rotation replaced.
+    kid: [u8; 32],
     expires: u64,
     holder: [u8; 32],
     pub(super) protected: Vec<u8>,
@@ -597,7 +600,9 @@ impl Authority {
     /// # Errors
     ///
     /// [`Error::NotEnrolled`] if `id` and `holder` have no current binding. [`Error::Time`] if the reading has no bound.
-    /// [`Error::Record`], [`Error::Grant`], or [`Error::Issuer`] for an invalid binding. [`Failure::Store`] if a read fails.
+    /// [`Error::Record`] or [`Error::Grant`] for an invalid binding, and [`Error::Issuer`] for a binding of an issuer key
+    /// that a rotation replaced: custody cannot sign its credential again, so the CLI enrolls again. [`Failure::Store`]
+    /// if a read fails.
     pub async fn account_credential<S: Store>(
         &self,
         store: &mut S,
@@ -606,6 +611,7 @@ impl Authority {
         now: Reading,
     ) -> Result<Reissue, Failure<S::Error>> {
         let (_, _, held) = self.account_bound(store, &id.account, id.serial, holder, now).await?;
+        (held.kid == *self.key.kid()).ok_or(Error::Issuer)?;
         Ok(Reissue {
             unsigned: Unsigned::from_parts(self.key.clone(), &held.protected, &held.payload),
             limits: self.limits,
@@ -1006,8 +1012,10 @@ impl Authority {
         .into_boxed_slice()
     }
 
-    /// The CLI binding of the record `record`, after a check that the grant and the issuer key of the authority bound
-    /// it.
+    /// The CLI binding of the record `record`, after a check that the grant and the issuer custody of the authority bound
+    /// it. A rotation of the issuer key keeps each binding of the earlier key: its credential verifies under the
+    /// profile of the authority until the previous key ends ([`Authority::with_previous`]), and then the CLI enrolls
+    /// again.
     pub(super) fn decode_account(&self, record: &Record) -> Result<Account, Error> {
         let value = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = &value else {
@@ -1031,9 +1039,10 @@ impl Authority {
         let owner = Id::<Human>::from_cbor(owner).map_err(|_| Error::Record)?;
         let origin = Id::from_cbor(origin).map_err(|_| Error::Record)?;
         (owner == self.grant.owner && origin == self.grant.origin).ok_or(Error::Grant)?;
-        (*issuer == self.issuer.id().to_bytes() && *kid == self.key.kid()).ok_or(Error::Issuer)?;
+        (*issuer == self.issuer.id().to_bytes()).ok_or(Error::Issuer)?;
         Ok(Account {
             epoch: Epoch::parse(epoch).ok_or(Error::Record)?,
+            kid: (*kid).try_into().map_err(|_| Error::Record)?,
             expires: *expires,
             holder: (*holder).try_into().map_err(|_| Error::Record)?,
             protected: protected.to_vec(),

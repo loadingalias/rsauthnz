@@ -19,13 +19,17 @@
 //! - **Time.** `Auth` reads the clock of the host at each operation. The build reads it once and refuses a clock with
 //!   no bound ([`Error::Clock`]).
 //! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`SITE_SECRET`], and makes it at the first
-//!   build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the recovery codes, the key
-//!   of the pairing codes of agents, the key of the refresh tokens of the bridge, and a check value from it, each with
-//!   its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so a
-//!   server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
-//!   the challenges of the others.
+//!   build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the pairing codes of agents,
+//!   the key of the refresh tokens of the bridge, the keys of the session assertions, and a check value from it, each
+//!   with its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so
+//!   a server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
+//!   the challenges of the others. No session and no recovery code needs the secret.
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps one key with the ID [`ISSUER_KEY`], which the
 //!   build opens or makes ([`Custody::key`]). It signs the credentials of CLIs and agents and the tokens of the bridge.
+//!   The store keeps its fingerprint ([`Kind::Site`]), so a server with another issuer key refuses at build
+//!   ([`Error::Issuer`]).
+//! - **Moves.** A site moves to another store with [`Auth::export`] and [`Builder::import`]. A site key that cannot
+//!   leave its custody stays behind, and the destination makes a new one with no person.
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
 //! - **Expiry.** At most once in each [`EXPIRY_INTERVAL`], the next request that takes a driver first runs one expiry
 //!   pass, which removes at most [`EXPIRY_BATCH`] ended records of each kind.
@@ -81,6 +85,7 @@ use rscrypto::{ChaCha20Rng, HkdfSha256};
 
 use hosted::{Fetched, Workloads};
 pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
+use moves::Moved;
 pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
@@ -88,6 +93,7 @@ use pool::{Driven, Pool, Share};
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
+use crate::cose::TrustedKey;
 use crate::custody::{self, Custody, KeyId};
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
 use crate::limits::Limits;
@@ -121,7 +127,10 @@ pub const ADMISSION: Admission = Admission {
 /// The name of the form of the site record and the salt of the keys of the secret.
 const FORM: &str = "rsauthnz.site.1";
 
-/// The most attempts of the write of the check value at a build. A conflict shows that a peer wrote it first.
+/// The name of the record form of the issuer key of a site, and the domain of the key of its record.
+const ISSUER_FORM: &str = "rsauthnz.site.issuer.1";
+
+/// The most attempts of the write of the site keys at a build. A conflict shows that a peer wrote them first.
 const SITE_ATTEMPTS: u32 = 2;
 
 /// The time between two raises of the clock record of a binding with a clock record, by one driver.
@@ -220,6 +229,8 @@ pub struct Builder {
     admission: Admission,
     limits: Limits,
     random: Option<ChaCha20Rng>,
+    /// The site keys that stayed behind in a move ([`Builder::import`]).
+    moved: Moved,
 }
 
 impl Builder {
@@ -490,7 +501,6 @@ impl Builder {
                 self.limits,
             );
             rp.map(|rp| {
-                let rp = rp.with_recovery(key(b"recovery"));
                 (
                     rp,
                     key(b"check"),
@@ -522,16 +532,6 @@ impl Builder {
             start(&mut driven, now).await?;
             free.push(driven);
         }
-        let first = free.first_mut().expect("the pool has at least one driver");
-        site(first, &form, &check, &authority, self.limits, now).await?;
-        if let Some(Authorization(rules)) = &self.authorization {
-            policy(first, &authority, rules.version(), self.limits, now).await?;
-        }
-        let not_before = rp.sign_in_not_before(&mut store.clone()).await?;
-        let mut grants = crate::grant::Grants::new(authority.clone(), self.limits);
-        grants.agents = crate::agent::Agents::new(authority.clone(), self.limits)
-            .with_remote(self.remote)
-            .with_pairing(pairing);
         let issuer = match self.issuer {
             Some(IssuerCustody(custody)) => {
                 let mut random = root.child(b"issuer\0\0", 0);
@@ -543,6 +543,19 @@ impl Builder {
             }
             None => None,
         };
+        let first = free.first_mut().expect("the pool has at least one driver");
+        let handle = issuer.as_ref().map(|issuer| &issuer.handle);
+        // The previous key of a rotation verifies only the credentials that a record pins: a CLI binding holds its
+        // credential, and an agent proves the key of its identity record. A token of the bridge has no such record.
+        let previous = site(first, &form, &check, handle, &self.moved, self.limits, now).await?;
+        if let Some(Authorization(rules)) = &self.authorization {
+            policy(first, &authority, rules.version(), self.limits, now).await?;
+        }
+        let not_before = rp.sign_in_not_before(&mut store.clone()).await?;
+        let mut grants = crate::grant::Grants::new(authority.clone(), self.limits);
+        grants.agents = crate::agent::Agents::new(authority.clone(), self.limits)
+            .with_remote(self.remote)
+            .with_pairing(pairing);
         let cli = match &issuer {
             Some(issuer) => {
                 let (mut handle, grant) = (store.clone(), cli::grant());
@@ -554,7 +567,11 @@ impl Builder {
                     self.limits,
                 );
                 // One retirement of the site also ends the CLIs of the site.
-                Some(Box::new(open.await?.with_retired(&authority)))
+                let mut cli = open.await?.with_retired(&authority);
+                if let Some((key, until)) = &previous {
+                    cli = cli.with_previous(key.clone(), *until).map_err(Error::Credential)?;
+                }
+                Some(Box::new(cli))
             }
             None => None,
         };
@@ -563,7 +580,13 @@ impl Builder {
             .map(|issuer| issuer.handle.trusted().ok_or(Error::NoIssuer));
         let key = key.transpose()?;
         let audience = audience();
-        let signatures = key.as_ref().map(|key| grants.profile(key.clone(), &audience));
+        let signatures = key.as_ref().map(|key| {
+            let profile = grants.profile(key.clone(), &audience)?;
+            match &previous {
+                Some((old, until)) => profile.with_previous(old.clone(), *until),
+                None => Ok(profile),
+            }
+        });
         let signatures = signatures
             .transpose()
             .map_err(Error::Credential)?
@@ -726,50 +749,160 @@ fn serving<E>(status: Status) -> Result<(), Error<E>> {
     }
 }
 
-/// Checks the check value `check` of the site of `form` in the store, and writes it when the store has none.
+/// Checks the keys of the site of `form` in the store: the check value `check` of the site secret, and the fingerprint of
+/// the issuer key `issuer`. It writes each record that the store does not hold. After a move whose site key stayed
+/// behind in the custody of the source (`moved`), it writes the check value of the new secret, or it rotates the issuer
+/// key: the record names the new key, and the key of the stream as the previous key until each credential of that key
+/// ends. Gives the previous issuer key and the end of its trust.
 async fn site<S: Store + Journal>(
     driven: &mut Driven<S>,
     form: &[u8],
     check: &[u8; 32],
-    authority: &Id<Authority>,
+    issuer: Option<&custody::Handle>,
+    moved: &Moved,
     limits: Limits,
     now: Reading,
-) -> Result<(), Error<<S as Store>::Error>> {
-    let key = Kind::Site
+) -> Result<Option<(TrustedKey, Duration)>, Error<<S as Store>::Error>> {
+    let check_key = Kind::Site
         .key(&crate::crypto::sha256(form))
         .expect("a key of 33 bytes is valid");
+    let issuer_key = Kind::Site
+        .key(&crate::crypto::sha256_parts(&[ISSUER_FORM.as_bytes(), form]))
+        .expect("a key of 33 bytes is valid");
+    // The previous key signed each of its credentials before the move, so each one ends within one CLI lifetime.
+    let latest = now.latest().map_err(|_| Error::Clock)?;
+    let until = Duration::from_secs(latest.saturating_add(crate::local::CLI_LIFETIME).as_secs());
     for _ in 0..SITE_ATTEMPTS {
-        if let Some(record) = Store::read(&mut driven.store, &key).await.map_err(Error::Store)? {
-            return (record.data.as_ref() == check.as_slice()).ok_or(Error::Secret);
+        let [held, named] = driven
+            .store
+            .read_keys([&check_key, &issuer_key])
+            .await
+            .map_err(Error::Store)?;
+        let mut writes = Vec::new();
+        match held {
+            Some(record) if record.data.as_ref() == check.as_slice() => {}
+            Some(record) if moved.secret => writes.push((check_key.clone(), Some(record.version), check.to_vec())),
+            Some(_) => return Err(Error::Secret),
+            None => writes.push((check_key.clone(), None, check.to_vec())),
+        }
+        let mut previous = None;
+        if let Some(handle) = issuer {
+            let current = crate::export::fingerprint(handle);
+            match named {
+                Some(record) => {
+                    let stored = Named::read(&record.data, limits).ok_or(Error::Issuer)?;
+                    if stored.current == current {
+                        previous = stored.previous;
+                    } else {
+                        // Only the import of a move whose issuer key stayed behind rotates from the stored key.
+                        let old = moved.issuer.as_deref();
+                        let old = old.filter(|old| crate::crypto::sha256(old) == stored.current);
+                        previous = Some((old.ok_or(Error::Issuer)?.to_vec(), until));
+                        let rotated = Named {
+                            current,
+                            previous: previous.clone(),
+                        };
+                        writes.push((issuer_key.clone(), Some(record.version), rotated.form()));
+                    }
+                }
+                None => {
+                    previous = moved.issuer.clone().map(|old| (old, until));
+                    let first = Named {
+                        current,
+                        previous: previous.clone(),
+                    };
+                    writes.push((issuer_key.clone(), None, first.form()));
+                }
+            }
+        }
+        let previous = match previous {
+            Some((public, until)) => {
+                let handle = custody::Handle::new(ISSUER_KEY, crate::crypto::Algorithm::default(), &public);
+                Some((handle.ok().and_then(|key| key.trusted()).ok_or(Error::Issuer)?, until))
+            }
+            None => None,
+        };
+        if writes.is_empty() {
+            return Ok(previous);
         }
         let audit = Audit {
             actor: Principal::Workload(site_id()),
-            action: Id::new("rsauthnz", "site.secret").expect("a valid identifier"),
+            action: Id::new("rsauthnz", "site.keys").expect("a valid identifier"),
             time: now,
         };
         let operation = OperationId::random(&mut driven.random);
-        let mut proposal = Proposal::new(operation, audit, &Value::Bytes(key.as_bytes()), limits)?;
-        proposal.read(Dependency::Absent(key.clone()))?;
-        let version = driven.driver.allocate().map_err(Error::Driver)?;
-        let version = AuthorityVersion::new(authority.clone(), &version.to_be_bytes()).expect("a valid coordinate");
-        proposal.change(Change::Write {
-            key: key.clone(),
-            version,
-            end: None,
-            data: Box::from(check.as_slice()),
-        })?;
+        let mut proposal = Proposal::new(operation, audit, &Value::Bytes(check_key.as_bytes()), limits)?;
+        for (key, version, data) in writes {
+            let (dependency, serial) = match version {
+                Some(version) => {
+                    let serial = driven.driver.allocate_after(&version).map_err(Error::Driver)?;
+                    (Dependency::Version(key.clone(), version), serial)
+                }
+                None => (
+                    Dependency::Absent(key.clone()),
+                    driven.driver.allocate().map_err(Error::Driver)?,
+                ),
+            };
+            proposal.read(dependency)?;
+            proposal.change(Change::Write {
+                key,
+                version: AuthorityVersion::new(site_id(), &serial.to_be_bytes()).expect("a valid coordinate"),
+                end: None,
+                data: data.into_boxed_slice(),
+            })?;
+        }
         let outcome = driven
             .driver
             .commit(&mut driven.store, proposal, Plan::default(), now)
             .await
             .map_err(Error::Driver)?;
         match outcome {
-            Outcome::Accepted(_) => return Ok(()),
+            Outcome::Accepted(_) => return Ok(previous),
             Outcome::Conflict => {}
             outcome => return Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
         }
     }
     Err(Error::Outcome(Recovery::Restart))
+}
+
+/// The record of the issuer key of a site: the fingerprint of the current key, and the public key that a rotation
+/// replaced with the end of its trust.
+struct Named {
+    current: [u8; 32],
+    previous: Option<(Vec<u8>, Duration)>,
+}
+
+impl Named {
+    /// The record form `["rsauthnz.site.issuer.1", fingerprint, previous]`: the SHA-256 fingerprint of the current key,
+    /// and `previous` as `[public key, until]`, with `until` in seconds since the Unix epoch, or null.
+    fn form(&self) -> Vec<u8> {
+        let previous = self.previous.as_ref().map_or(Value::Null, |(public, until)| {
+            Value::Array(vec![Value::Bytes(public), Value::Unsigned(until.as_secs())])
+        });
+        let form = Value::Array(vec![Value::Text(ISSUER_FORM), Value::Bytes(&self.current), previous]);
+        cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value")
+    }
+
+    /// The record of the form of [`Self::form`], or `None` for another form.
+    fn read(data: &[u8], limits: Limits) -> Option<Self> {
+        let form = cbor::decode(data, limits).ok()?;
+        let Value::Array(items) = &form else { return None };
+        let [Value::Text(ISSUER_FORM), Value::Bytes(current), previous] = items.as_slice() else {
+            return None;
+        };
+        let previous = match previous {
+            Value::Null => None,
+            Value::Array(pair) => match pair.as_slice() {
+                [Value::Bytes(public), Value::Unsigned(until)] => Some((public.to_vec(), Duration::from_secs(*until))),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            current: (*current).try_into().ok()?,
+            previous,
+        })
+    }
 }
 
 /// Writes the record of the version `version` of the authorization policy when the store has none, at the first start of
@@ -838,6 +971,7 @@ impl Auth<()> {
             admission: ADMISSION,
             limits: Limits::default(),
             random: None,
+            moved: Moved::default(),
         }
     }
 }
@@ -1335,6 +1469,10 @@ pub enum Error<E> {
     /// The store holds the check value of another site secret: another custody, or a new secret. Use the custody of the
     /// site.
     Secret,
+    /// The store names another issuer key, or its record of the issuer key has no valid form: another custody of the
+    /// issuer, or a new key. Use the custody of the issuer. Only the import of a move whose issuer key stayed behind
+    /// rotates the key ([`Builder::import`]).
+    Issuer,
     /// Sign-up is closed: an invitation makes each account.
     Closed,
     /// The `Auth` has no authorization policy ([`Builder::authorization`]), so it makes no invitation and no grant.
@@ -1405,6 +1543,7 @@ impl<E> Recover for Error<E> {
             | Self::Random
             | Self::Fork
             | Self::Secret
+            | Self::Issuer
             | Self::Closed
             | Self::NoPolicy
             | Self::NoIssuer
@@ -1442,6 +1581,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Random => f.write_str("this target has no random source of the operating system"),
             Self::Fork => f.write_str("this process is a copy that a fork made"),
             Self::Secret => f.write_str("the store holds the check value of another site secret"),
+            Self::Issuer => f.write_str("the store names another issuer key"),
             Self::Closed => f.write_str("sign-up is closed"),
             Self::NoPolicy => f.write_str("the auth has no authorization policy"),
             Self::NoIssuer => f.write_str("the auth has no issuer key"),

@@ -713,8 +713,8 @@ impl Exporter {
     }
 
     /// Names the key or the secret `id` of `item` that cannot leave its custody
-    /// ([`custody::Error::Bound`](crate::custody::Error::Bound)), after the last read. It stays behind, and its records
-    /// follow their recovery. Gives the bytes of its item.
+    /// ([`custody::Error::Bound`](crate::custody::Error::Bound)), after the last read. It stays behind, and the
+    /// destination makes a new one. Gives the bytes of its item.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -1266,6 +1266,7 @@ impl Importer {
                 ..self.report
             },
             sealed: self.sealed,
+            public: self.public,
         })
     }
 }
@@ -1278,6 +1279,7 @@ pub struct Checked {
     head: Mark,
     report: Report,
     sealed: Vec<Sealed>,
+    public: Vec<u8>,
 }
 
 impl Checked {
@@ -1292,6 +1294,14 @@ impl Checked {
     #[must_use]
     pub fn sealed(&self) -> &[Sealed] {
         &self.sealed
+    }
+
+    /// The public key that signed the stream: the key of the source authority, with the fingerprint of the import. When
+    /// that key stays behind ([`Report::stayed`]), it verifies the credentials that it signed until they end
+    /// ([`credential::Profile::with_previous`](crate::credential::Profile::with_previous)).
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        &self.public
     }
 
     /// The low-water mark and the journal head of the stream.
