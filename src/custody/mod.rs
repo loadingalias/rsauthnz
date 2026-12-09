@@ -30,6 +30,8 @@
 mod file;
 #[cfg(all(feature = "native-custody", target_os = "macos"))]
 mod keychain;
+#[cfg(all(feature = "native-custody", target_os = "macos"))]
+mod macos;
 
 use alloc::alloc::Global;
 use alloc::boxed::Box;
@@ -43,6 +45,8 @@ use rscrypto::{
     XWingEncapsulationKey,
 };
 
+#[cfg(all(feature = "native-custody", target_os = "macos"))]
+pub use file::EnclaveCustody;
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 pub use file::FileCustody;
 #[cfg(all(feature = "native-custody", target_os = "macos"))]
@@ -161,8 +165,8 @@ pub trait Custody {
     ///
     /// # Errors
     ///
-    /// [`Error::Bound`] if the key cannot leave the custody: the default. Then the move names the key, and its records
-    /// follow their recovery. The errors of [`Self::sign`] for a key, and of [`Self::secret`] for a secret.
+    /// [`Error::Bound`] if the key cannot leave the custody: the default. Then the move names the key, and the
+    /// destination makes a new one ([`crate::export`]). The errors of [`Self::sign`] for a key, and of [`Self::secret`] for a secret.
     fn seal(&self, _id: KeyId, _item: Item, _to: &Recipient, _random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
         Err(Error::Bound)
     }
@@ -597,7 +601,8 @@ pub enum Error {
     Permissions,
     /// The storage refused the operation, with the kind of the OS error.
     Storage(io::ErrorKind),
-    /// The OS vault refused the operation, with its status code: an `OSStatus` of the macOS keychain.
+    /// The OS vault refused the operation, with its status code: an `OSStatus` of the macOS keychain, or the code of a
+    /// refusal of the Secure Enclave, such as `-3` (`TKErrorCodeCorruptedData`) for a wrapped key of another Mac.
     Vault(i32),
     /// rscrypto refused to make the key or the signature.
     Crypto,

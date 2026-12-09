@@ -223,8 +223,10 @@ removed key with `Error::Keys`. [Move keys to another custody](custody.md#move-k
 
 A key that cannot leave its custody, such as a key of a Secure Enclave or an HSM, stays behind in the custody of the
 source. The custody refuses its seal with `custody::Error::Bound`, and the stream names the key with no sealed bytes.
-`auth.export` does this by itself, and the explicit path calls `exporter.stays(id, item)`. The destination `Auth`
-recovers each such key in its build, with no person:
+`auth.export` does this by itself, and the explicit path calls `exporter.stays(id, item)`. A sealed key that the
+custody of the destination cannot take, such as an issuer key for an `EnclaveCustody` ([Use the enclave
+custody](custody.md#use-the-enclave-custody)), is the same case. The destination `Auth` recovers each such key in its
+build, with no person:
 
 | Key | What the destination does | What still works |
 | --- | --- | --- |

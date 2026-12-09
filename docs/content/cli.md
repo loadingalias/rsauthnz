@@ -254,7 +254,9 @@ proof with another request, another operation, or no proof refuses with `local::
 
 `cli::prove` takes a `&dyn Custody` and a handle. The core has no default custody. The CLI selects it:
 
-- On macOS, use `KeychainCustody`, unless the CLI runs with no user session ([Select a custody](custody.md#select-a-custody)).
+- On a Mac with a Secure Enclave, use `EnclaveCustody`: the P-256 half of the CLI key never leaves the enclave, and
+  no dialog shows ([Use the enclave custody](custody.md#use-the-enclave-custody)). On another Mac, use
+  `KeychainCustody`, unless the CLI runs with no user session ([Select a custody](custody.md#select-a-custody)).
 - On Linux and Windows, use `FileCustody`, in a directory that only the account of the CLI uses.
 
 The key never leaves custody. The CLI gives `cli::prove` the handle only, and custody signs the bytes of the proof.

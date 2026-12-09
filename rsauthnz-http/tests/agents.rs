@@ -31,7 +31,7 @@ use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::credential::ProofDraft;
 use rsauthnz::crypto::{Algorithm, Primitive};
-use rsauthnz::custody::{Custody, FileCustody, Isolation, Item, KeyId};
+use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 use rsauthnz::grant;
 use rsauthnz::httpsig::LIFETIME_DEFAULT;
 use rsauthnz::id::{Action, AuthorityVersion, Id, Kind, Resource};
@@ -87,6 +87,13 @@ fn page(browser: &Browser, method: &str, path: &str, body: &[u8]) -> Request<Vec
 fn id<K: Kind>(text: &str) -> Id<K> {
     let (namespace, value) = text.split_once(':').expect("a text form");
     Id::new(namespace, value).expect("an identifier")
+}
+
+/// The bytes of the base64url text `text`.
+fn decoded(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0; Url.decoded_len(text.as_bytes()).expect("base64url")];
+    Url.decode(text.as_bytes(), &mut bytes).expect("base64url");
+    bytes
 }
 
 /// The base64url text of `bytes`.
@@ -252,10 +259,13 @@ impl Site {
         Self { routes, seconds, dir }
     }
 
-    /// The site of a move of this site to a new store, whose custody keeps each site key in the directory of `name`.
-    /// The custody of the site secret of this site seals it, and the custody of its issuer key keeps the default seal
-    /// ([`Kept`]), so the issuer key stays behind.
-    fn moved(&self, name: &str) -> Self {
+    /// The site of a move of this site to a new store, whose custody keeps the site secret in the directory of `name`,
+    /// and whose custody of the issuer key is the custody that `issuer` opens in that directory.
+    fn moved<C: Custody + Send + Sync + 'static>(
+        &self,
+        name: &str,
+        issuer: impl FnOnce(&std::path::Path) -> C,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).expect("a directory");
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
@@ -269,13 +279,11 @@ impl Site {
         while let Some(part) = ready(export.next()).expect("a part of the stream") {
             stream.extend(part);
         }
-        let issuer = (auth::ISSUER_KEY, Item::Key(Algorithm::MlDsa65EcdsaP256));
-        assert_eq!(export.report().expect("the report").stayed, [issuer]);
         let pin = export.fingerprint();
         drop(export);
         self.advance(10);
         let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&self.seconds)));
-        let mut import = builder(2, Arc::clone(&custody)).import(store, &*custody, with, pin);
+        let mut import = builder(2, issuer(&dir)).import(store, &*custody, with, pin);
         ready(import.read(&stream)).expect("the import takes the stream");
         let auth = ready(import.finish(clock(&self.seconds))).expect("the destination");
         let routes = Routes::new(auth).expect("the routes");
@@ -415,10 +423,7 @@ impl Site {
 
         let (status, released) = self.credential(key, agent, 5);
         assert_eq!(status, StatusCode::OK, "{released}");
-        let credential = member(&released, "credential");
-        let mut bytes = vec![0; Url.decoded_len(credential.as_bytes()).expect("base64url")];
-        Url.decode(credential.as_bytes(), &mut bytes).expect("base64url");
-        (agent.to_owned(), bytes)
+        (agent.to_owned(), decoded(member(&released, "credential")))
     }
 
     /// `request`, signed by the agent key `key` with its credential `credential` and a nonce of the byte `nonce`.
@@ -850,7 +855,9 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
     site.advance(60);
     assert_eq!(site.agent(&bearer), Ok(()), "the token serves at the source");
 
-    let moved = site.moved("issuer-destination");
+    let moved = site.moved("issuer-destination", |dir| {
+        FileCustody::open(dir, Isolation::User).expect("a custody")
+    });
     let signed = |credential: &[u8], nonce: u8| {
         let request = Request::get("https://app.example/docs/doc-1")
             .body(Vec::new())
@@ -861,11 +868,40 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
     assert_eq!(moved.call(&cli, &laptop, &cli_credential), Ok(()));
     let (status, released) = moved.credential(&key, &agent, 6);
     assert_eq!(status, StatusCode::OK, "{released}");
-    let credential = member(&released, "credential");
-    let mut renewed = vec![0; Url.decoded_len(credential.as_bytes()).expect("base64url")];
-    Url.decode(credential.as_bytes(), &mut renewed).expect("base64url");
-    assert_eq!(moved.agent(&signed(&renewed, 2)), Ok(()));
+    assert_eq!(
+        moved.agent(&signed(&decoded(member(&released, "credential")), 2)),
+        Ok(())
+    );
     assert_eq!(moved.agent(&bearer), Err(Problem::Unauthorized { token: true }));
+}
+
+/// Contract: a site moves its issuer key into the Secure Enclave of this Mac. The enclave takes no sealed key, so the
+/// destination makes a new issuer key in the enclave, with no person. The agent keeps its credential of the earlier key,
+/// and its next credential, which the enclave signs, serves.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_site_moves_its_issuer_key_into_the_secure_enclave() {
+    let site = Site::new("enclave-source");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
+    let (agent, credential) = site.granted(&mut browser, &key, permissions);
+    let moved = site.moved("enclave-destination", |dir| {
+        rsauthnz::custody::EnclaveCustody::open(dir, Isolation::User).expect("a custody of the enclave")
+    });
+    let signed = |credential: &[u8], nonce: u8| {
+        let request = Request::get("https://app.example/docs/doc-1")
+            .body(Vec::new())
+            .expect("a request");
+        moved.signed(&key, credential, request, nonce)
+    };
+    assert_eq!(moved.agent(&signed(&credential, 1)), Ok(()));
+    let (status, released) = moved.credential(&key, &agent, 6);
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(
+        moved.agent(&signed(&decoded(member(&released, "credential")), 2)),
+        Ok(())
+    );
 }
 
 /// Contract: a second server of a site starts with the custody of its issuer key. A server with another issuer key

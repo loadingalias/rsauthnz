@@ -40,19 +40,22 @@ randomness from the generator for each signature.
 
 ## Select a custody
 
-The feature `native-custody` gives two custodies:
+The feature `native-custody` gives three custodies:
 
 - `FileCustody`, the software custody, keeps each key in a key file under OS file permissions. It is available on
   Linux, macOS, and Windows.
 - `KeychainCustody`, the OS-vault custody, keeps each key in the login keychain of macOS. It is available on macOS.
+- `EnclaveCustody`, the hardware-bound hybrid custody, keeps the P-256 half of each `MlDsa65EcdsaP256` key in the
+  Secure Enclave of the Mac, and the ML-DSA-65 half in a key file. It is available on macOS.
 
-Both custodies give the same operations and the same isolation. The keychain encrypts the keys at rest, and it adds
-no directory for you to protect. No custody gives hardware non-exportability: each one reads the key into process
-memory to sign.
+Each custody gives the same operations and the same isolation. The keychain encrypts the keys at rest, and it adds no
+directory for you to protect. Only `EnclaveCustody` gives hardware non-exportability: the enclave signs with the P-256
+half and never gives it. The other custodies read the key into process memory to sign.
 
-On macOS, use `KeychainCustody`. Use `FileCustody` if the program runs with no user session, or if its code
-signature changes with each build. In those cases, the keychain needs a person, or it refuses (see
-[Keychain dialogs](#keychain-dialogs)).
+On a Mac with a Secure Enclave, use `EnclaveCustody` for the issuer key: it needs no keychain item, no code signature,
+and no dialog, and a copy of its files is of no use on another Mac. Use `KeychainCustody` for a key that must move
+with its records, and `FileCustody` if the program runs with no user session, or if its code signature changes with
+each build (see [Keychain dialogs](#keychain-dialogs)).
 
 ## Use the file custody
 
@@ -180,6 +183,52 @@ for example in an SSH session. No test of the library runs that path.
 To keep access across updates, sign your program with a stable identity, such as a Developer ID certificate. If a
 program lost its access, allow it in the dialog, or enroll a new key and register it with the authority.
 
+## Use the enclave custody
+
+`EnclaveCustody` holds only the default profile, `MlDsa65EcdsaP256`. It needs the feature `native-custody`, and a Mac
+with a Secure Enclave. The example is also the example of the `EnclaveCustody` documentation, and `cargo xtask test`
+runs it:
+
+```rust
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Custody, EnclaveCustody, Handle, Isolation, KeyId};
+use rsauthnz::limits::{Limits, SignatureBudget};
+use rscrypto::ChaCha20Rng;
+
+let dir = std::env::temp_dir().join(format!("rsauthnz-enclave-example-{}", std::process::id()));
+std::fs::create_dir(&dir)?;
+// Only for this example: take the seed from the entropy source of the host.
+let mut random = ChaCha20Rng::from_seed([7; 32]);
+
+let custody = EnclaveCustody::open(&dir, Isolation::User)?;
+let id = KeyId::random(&mut random);
+let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
+
+let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+let mut budget = SignatureBudget::new(&Limits::default());
+assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
+
+custody.delete(id)?;
+std::fs::remove_dir(&dir)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+- The enclave makes the P-256 half, and gives only a **wrapped form** of it: the key that the enclave of this Mac
+  encrypts, which CryptoKit calls `dataRepresentation`. Only the enclave of this Mac opens it. So a backup or a copy of
+  the key file signs nothing on another Mac.
+- The enclave signs for each process of the OS user account that can read the key file, with no dialog and no user
+  presence. The key has the protection class `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: the enclave signs
+  with it from the first unlock of the Mac after a start.
+- A signature has two halves over one composite message: the ML-DSA-65 half in process memory, and the P-256 half in
+  the enclave. The custody verifies the composite before it gives it.
+- Each secret (`Custody::secret`) is a `FileCustody` secret in the same directory, so a move carries it sealed.
+- A key cannot leave the custody: `seal` of a key refuses with `Error::Bound`, and a move leaves the key behind. An
+  `Auth` import into an `EnclaveCustody` makes a new issuer key in the enclave ([Keys that stay
+  behind](export.md#keys-that-stay-behind)).
+- A key file whose wrapped form another enclave made, or that changed, refuses with `Error::Vault(-3)`
+  (`TKErrorCodeCorruptedData`). The custody never signs with a software P-256 key in its place.
+
 ## Lost responses and rotation
 
 A lost response is an unknown outcome, and a custody never retries an operation. Thus the caller draws each key ID
@@ -201,6 +250,9 @@ time get the same secret. A repeat after a lost response opens that secret.
 | Linux and macOS | A regular file of the effective user of the process, with the mode `0600`, set when the file is created. On macOS, also no extended ACL entry |
 | Windows | The user of the process is the owner. The DACL is protected and has one entry, which allows that user. The security descriptor applies when the file is created |
 | Durability | Enroll flushes the key file before the handle returns. On Linux and macOS, enroll and delete also flush the directory |
+
+An `EnclaveCustody` key file has the name of its key ID and `.enclave`. It holds the PKCS #8 encoding of the ML-DSA-65
+half, then the wrapped form of the P-256 half, and it has the permissions and the checks of a key file.
 
 A secret is one file with the name of its ID and `.secret`: its 32 bytes, with the permissions and the checks of a key
 file. The custody writes a new secret to a file that ends in `.draft`, flushes it, and links the file of the secret to
@@ -227,7 +279,10 @@ Exclude the directory of the key files from backups.
 
 ## The custody report
 
-`Custody::report` gives a `Report`. `FileCustody::REPORT` and `KeychainCustody::REPORT` have these values:
+`Custody::report` gives a `Report`. `FileCustody::REPORT` and `KeychainCustody::REPORT` have these values.
+`EnclaveCustody::REPORT` names the custody of each half: the P-256 half in the Secure Enclave, which never gives it,
+and the ML-DSA-65 half and each secret in a file, with the values of `FileCustody`. Its recovery is none: the P-256
+half never leaves the Mac, so a move leaves the key behind.
 
 | Field | Type | Value of `FileCustody` | Value of `KeychainCustody` |
 | --- | --- | --- | --- |
@@ -238,8 +293,8 @@ Exclude the directory of the key files from backups.
 | `isolation` | `Isolation` | `User` | `User` |
 
 `Report::require` refuses with `Error::Isolation` if a caller requires more isolation than the report gives.
-`FileCustody::open` and `KeychainCustody::open` call it before they read the storage, so `Isolation::Process`
-refuses there.
+`FileCustody::open`, `KeychainCustody::open`, and `EnclaveCustody::open` call it before they read the storage, so
+`Isolation::Process` refuses there.
 
 A custody keeps a key in memory only during one operation, and each copy that it makes is in memory that is cleared
 when it drops. rscrypto builds the key in place in its allocation, and signing reads it there. An import reads the
@@ -272,6 +327,7 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | --- | --- | --- | --- |
 | `FileCustody::open(dir, required)` | `External` | The custody of the key files in `dir` | `Isolation`, `Storage` |
 | `KeychainCustody::open(service, required)` | `Parse` | The custody of the keychain items of `service`. It does no keychain work | `Isolation` |
+| `EnclaveCustody::open(dir, required)` | `External` | The custody of the enclave keys and the secrets in `dir` | `Isolation`, `Storage` |
 | `Custody::enroll(id, algorithm, random)` | `External` | The handle of a new key. The key is durable first | `Algorithm`, `Exists`, `Storage`, `Vault`, `Crypto` |
 | `Custody::rotate(from, id, random)` | `External` | The handle of the successor of `from` | The refusals of `sign` for `from`, then those of `enroll` |
 | `Custody::sign(handle, algorithm, message, random)` | `External` | The signature of `message`: a composite signature, an SLH-DSA signature of 7,856 bytes for a root key, an ML-DSA-65 signature of 3,309 bytes, or the 64 bytes of an Ed25519 signature or of the `r \|\| s` of an ES256 signature, as JOSE needs | `Algorithm`, `Unknown`, `Mismatch`, `Permissions`, `Storage`, `Vault`, `Crypto` |
@@ -301,12 +357,13 @@ debug build takes several seconds for one signature.
 | `Mismatch` | The stored key does not match the handle: another public key, or a damaged key file or item | Delete the key, and enroll a new key |
 | `Permissions` | Another account can read or change the key file, or the custody cannot read its permissions | Delete the key, and enroll a new key |
 | `Storage(kind)` | The storage refused the operation. `kind` is the kind of the OS error | Correct the cause, such as the directory or the free space |
-| `Vault(code)` | The keychain refused the operation. `code` is the `OSStatus` of macOS | See the codes in the next table |
+| `Vault(code)` | The keychain or the Secure Enclave refused the operation. `code` is the `OSStatus` of macOS, or the code of the enclave | See the codes in the next table |
 | `Crypto` | rscrypto refused to make the key or the signature | Enroll a new key |
 | `Bound` | The key cannot leave or enter the custody, such as a key of a Secure Enclave | The key stays behind in a move, and the destination makes a new one ([Keys that stay behind](export.md#keys-that-stay-behind)) |
 | `Recipient` | The sealed key was sealed to another recipient, or it changed | Seal it again to the recipient of this custody |
 
-These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` header.
+These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` header, and each code of the enclave in
+the `TKError.h` header of CryptoTokenKit.
 
 | Code | Name | Cause | Recovery |
 | --- | --- | --- | --- |
@@ -314,6 +371,7 @@ These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` h
 | `-128` | `errSecUserCanceled` | The person canceled the dialog | Do the operation again, and allow it in the dialog |
 | `-25293` | `errSecAuthFailed` | The authorization or the authentication failed, for example with a wrong keychain password | Do the operation again with the keychain password |
 | `-25291` | `errSecNotAvailable` | No keychain is available | Restore or make the login keychain of the user |
+| `-3` | `TKErrorCodeCorruptedData` | The enclave did not make the wrapped form of an `EnclaveCustody` key file: a file of another Mac, or a changed file | Delete the key, and enroll a new key |
 
 ## Move keys to another custody
 
@@ -348,14 +406,15 @@ consumer takes `&dyn Custody`. `HostCustody` in `xtask/portable/src/lib.rs` is a
 
 ## Support
 
-| Target | `FileCustody` | `KeychainCustody` |
-| --- | --- | --- |
-| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain |
-| macOS x86_64 | No claim | No claim |
-| Linux x86_64 and aarch64, glibc and musl | The lints pass for the musl targets. The test runs are pending | Not available |
-| Windows x86_64 | The lints pass. The test run is pending | Not available |
-| iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available |
+| Target | `FileCustody` | `KeychainCustody` | `EnclaveCustody` |
+| --- | --- | --- | --- |
+| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass on macOS 27.2.1, with the Secure Enclave of an Apple silicon Mac |
+| macOS x86_64 | No claim | No claim | No claim |
+| Linux x86_64 and aarch64, glibc and musl | The lints pass for the musl targets. The test runs are pending | Not available | Not available |
+| Windows x86_64 | The lints pass. The test run is pending | Not available | Not available |
+| iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available | Not available |
 
 No custody of the library keeps a key from a hostile process of the same OS account, and none gives
-`Isolation::Process`. Such a process can read a key file. It can also start your program and make it sign, or load
+`Isolation::Process`. Such a process can read a key file. With an `EnclaveCustody` key file, it can make the enclave
+sign, but it cannot take the P-256 half off the Mac. It can also start your program and make it sign, or load
 its own code into your program, and then use the keychain item without a dialog.

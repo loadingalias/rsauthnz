@@ -1,8 +1,13 @@
 //! The native software custody: one key file for each key, under OS file permissions.
 
+#[cfg(target_os = "macos")]
+mod enclave;
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod os;
+
+#[cfg(target_os = "macos")]
+pub use enclave::EnclaveCustody;
 
 use alloc::vec::Vec;
 use std::fs;
@@ -103,11 +108,7 @@ impl FileCustody {
 
     /// The secret in the file `path`, after the checks of its file: the permissions and the length.
     fn open_secret(path: &std::path::Path) -> Result<SecretBytes<32>, Error> {
-        let mut file = os::open(path).map_err(|error| match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => Error::Permissions,
-            _ => unknown(error),
-        })?;
-        os::check(&file)?;
+        let mut file = checked(path)?;
         (file.metadata()?.len() == 32).ok_or(Error::Mismatch)?;
         cleared(|| SecretBytes::try_fill_with(|out| file.read_exact(out))).map_err(Error::from)
     }
@@ -122,26 +123,40 @@ impl FileCustody {
 
     /// The key of `algorithm` in the file of `id`, after the checks of the file: the permissions and the length.
     fn read_key(&self, id: KeyId, algorithm: Algorithm) -> Result<SecretKey, Error> {
-        let path = self.path(id);
-        let mut file = os::open(&path).map_err(|error| match fs::symlink_metadata(&path) {
-            // The open follows no link, and a link at the path is no key file of the user.
-            Ok(metadata) if metadata.file_type().is_symlink() => Error::Permissions,
-            _ => unknown(error),
-        })?;
-        os::check(&file)?;
+        let mut file = checked(&self.path(id))?;
         let len = algorithm.pkcs8_len().ok_or(Error::Algorithm)?;
         (usize::try_from(file.metadata()?.len()) == Ok(len)).ok_or(Error::Mismatch)?;
         SecretKey::read(algorithm, |out| file.read_exact(out))
     }
 
-    /// Writes `bytes` to a file of a random name, and then links the file `path` to it. A link never replaces a file,
-    /// so of two processes that make the file at one time, the first link wins, and a reader never sees a part of it.
-    fn link_new(&self, path: &std::path::Path, random: &mut ChaCha20Rng, bytes: &[u8]) -> Result<(), Error> {
+    /// Makes the file `path` with the bytes of `parts`, durable before it returns. [`Error::Exists`] if the file exists.
+    fn create(&self, path: &std::path::Path, parts: &[&[u8]]) -> Result<(), Error> {
+        let mut file = os::create(path).map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => Error::Exists,
+            kind => Error::Storage(kind),
+        })?;
+        if let Err(error) = os::check(&file) {
+            fs::remove_file(path)?;
+            return Err(error);
+        }
+        for part in parts {
+            file.write_all(part)?;
+        }
+        file.sync_all()?;
+        os::sync_dir(&self.dir)
+    }
+
+    /// Writes the bytes of `parts` to a file of a random name, and then links the file `path` to it. A link never
+    /// replaces a file, so of two processes that make the file at one time, the first link wins, and a reader never
+    /// sees a part of it.
+    fn link_new(&self, path: &std::path::Path, random: &mut ChaCha20Rng, parts: &[&[u8]]) -> Result<(), Error> {
         let draft = self.dir.join(alloc::format!("{}.draft", KeyId::random(random)));
         let written = (|| {
             let mut file = os::create(&draft)?;
             os::check(&file)?;
-            file.write_all(bytes)?;
+            for part in parts {
+                file.write_all(part)?;
+            }
             file.sync_all()?;
             // Windows links a file that no handle holds.
             drop(file);
@@ -167,18 +182,7 @@ impl Custody for FileCustody {
             let (key, public) = SecretKey::generate(algorithm, random)?;
             Ok::<_, Error>((key.to_pkcs8()?, public))
         })?;
-        let path = self.path(id);
-        let mut file = os::create(&path).map_err(|error| match error.kind() {
-            ErrorKind::AlreadyExists => Error::Exists,
-            kind => Error::Storage(kind),
-        })?;
-        if let Err(error) = os::check(&file) {
-            fs::remove_file(&path)?;
-            return Err(error);
-        }
-        file.write_all(&der)?;
-        file.sync_all()?;
-        os::sync_dir(&self.dir)?;
+        self.create(&self.path(id), &[&der])?;
         Ok(Handle { id, key: public })
     }
 
@@ -218,7 +222,7 @@ impl Custody for FileCustody {
                 Ok::<_, !>(())
             });
             let Ok(secret) = secret;
-            self.link_new(&path, random, secret.as_bytes())
+            self.link_new(&path, random, &[secret.as_bytes()])
         })?;
         Self::open_secret(&path)
     }
@@ -237,7 +241,7 @@ impl Custody for FileCustody {
         }
         cleared(|| {
             let (key, _) = SecretKey::generate(algorithm, random)?;
-            self.link_new(&self.path(id), random, &key.to_pkcs8()?)
+            self.link_new(&self.path(id), random, &[&key.to_pkcs8()?])
         })?;
         let key = self.read_key(id, algorithm)?;
         Ok(Handle {
@@ -274,12 +278,12 @@ impl Custody for FileCustody {
             let stored = match sealed.item() {
                 Item::Key(algorithm) => {
                     SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
-                    self.link_new(&self.path(id), random, plain.as_bytes())?;
+                    self.link_new(&self.path(id), random, &[plain.as_bytes()])?;
                     crypto::sha256(self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes())
                 }
                 Item::Secret => {
                     let path = self.secret_path(id);
-                    self.link_new(&path, random, plain.as_bytes())?;
+                    self.link_new(&path, random, &[plain.as_bytes()])?;
                     crypto::sha256(Self::open_secret(&path)?.as_bytes())
                 }
             };
@@ -287,6 +291,17 @@ impl Custody for FileCustody {
             (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
         })
     }
+}
+
+/// The file `path` for a read, after the checks of its permissions. The open follows no link, and a link at the path is
+/// no key file of the user.
+fn checked(path: &std::path::Path) -> Result<fs::File, Error> {
+    let file = os::open(path).map_err(|error| match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Error::Permissions,
+        _ => unknown(error),
+    })?;
+    os::check(&file)?;
+    Ok(file)
 }
 
 /// The refusal of an operation on a key file: [`Error::Unknown`] if the file does not exist.

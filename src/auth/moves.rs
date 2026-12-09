@@ -213,7 +213,8 @@ impl Builder {
     /// custody of the issuer ([`Builder::issuer`]) hold the secret `with` of the recipient of the export, so both keep
     /// their key in one custody. Give the stream to [`Import::read`] in parts, then build with [`Import::finish`].
     ///
-    /// A site key that stayed behind in the custody of the source needs no person. For a site secret, the custody makes
+    /// A site key that stayed behind in the custody of the source needs no person. So does a sealed key that the custody
+    /// of the destination cannot take ([`custody::Error::Bound`]), such as a custody of a Secure Enclave. For a site secret, the custody makes
     /// a new one, and the build writes its check value. Each session and each recovery code needs no site key, so each
     /// one serves. For an issuer key, the custody of the issuer makes a new one, and the build rotates to it. The key
     /// of the stream then verifies each CLI and agent credential that it signed, until that credential ends.
@@ -295,25 +296,31 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         self.buffer.is_empty().ok_or(Error::Export(export::Error::Incomplete))?;
         let now = clock();
         let checked = self.importer.finish(now).map_err(Error::Export)?;
-        for (id, _) in &checked.report().stayed {
-            if *id == SITE_SECRET {
-                self.builder.moved.secret = true;
-            } else if *id == ISSUER_KEY {
-                self.builder.issuer.as_ref().ok_or(Error::NoIssuer)?;
-                self.builder.moved.issuer = Some(checked.public_key().to_vec());
-            }
-        }
         let mut random = match &self.builder.random {
             Some(root) => root.child(b"import\0\0", 0),
             None => system().ok_or(Error::Random)?,
         };
+        let mut kept = Vec::new();
         for sealed in checked.sealed() {
             let custody = match (sealed.id(), &self.builder.issuer) {
                 (ISSUER_KEY, Some(IssuerCustody(issuer))) => &**issuer,
                 (ISSUER_KEY, None) => return Err(Error::NoIssuer),
                 _ => self.custody,
             };
-            custody.open(sealed, self.with, &mut random).map_err(Error::Custody)?;
+            match custody.open(sealed, self.with, &mut random) {
+                // A custody that takes no key, such as a custody of the Secure Enclave, makes its own: as for a key
+                // that stays behind.
+                Err(custody::Error::Bound) => kept.push(sealed.id()),
+                opened => opened.map_err(Error::Custody)?,
+            }
+        }
+        for id in checked.report().stayed.iter().map(|(id, _)| *id).chain(kept) {
+            if id == SITE_SECRET {
+                self.builder.moved.secret = true;
+            } else if id == ISSUER_KEY {
+                self.builder.issuer.as_ref().ok_or(Error::NoIssuer)?;
+                self.builder.moved.issuer = Some(checked.public_key().to_vec());
+            }
         }
         let profile = Profile::new(self.store.declaration()).map_err(Error::Profile)?;
         let mut driver = Driver::new(profile, self.builder.limits, &mut random).map_err(Error::Driver)?;

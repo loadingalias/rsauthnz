@@ -1,13 +1,12 @@
 //! The OS-vault custody of macOS: one item of the login keychain for each key.
 
-mod sys;
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
+use super::macos as sys;
 use super::{Custody, Error, Handle, Isolation, Item, KeyId, Recipient, Report, Sealed};
 use crate::clear::cleared;
 use crate::crypto::secret::SecretKey;
