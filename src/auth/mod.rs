@@ -107,8 +107,8 @@ use crate::transition::{self, Audit, Change, Dependency, OperationId, Outcome, P
 /// The ID of the site secret in the custody of an [`Auth`].
 pub const SITE_SECRET: KeyId = KeyId::from_bytes(*b"rsauthnz.site.1\0");
 
-/// The ID of the issuer key in the custody of the issuer of an [`Auth`] ([`Builder::issuer`]): a composite ML-DSA-65 +
-/// Ed25519 key, which the build opens or makes ([`Custody::key`]).
+/// The ID of the issuer key in the custody of the issuer of an [`Auth`] ([`Builder::issuer`]): a key of the default
+/// composite, ML-DSA-65 + ECDSA P-256, which the build opens or makes ([`Custody::key`]).
 pub const ISSUER_KEY: KeyId = KeyId::from_bytes(*b"rsauthnz.issue.1");
 
 /// The time between two expiry passes.
