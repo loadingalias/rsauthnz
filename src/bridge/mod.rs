@@ -5,7 +5,7 @@
 //! agent identity with no key ([`Holder::Client`](crate::agent::Holder::Client)), owned by the human, with the grant of the approval. The steps:
 //!
 //! 1. The client sends the human to the authorization endpoint. [`Bridge::authorization`] checks the request: a
-//!    configured client and redirect URI, the response type `code`, an S256 code challenge (RFC 7636), one configured
+//!    configured client, or a client of a metadata document ([`Document`]), and one of its redirect URIs, the response type `code`, an S256 code challenge (RFC 7636), one configured
 //!    resource (RFC 8707), and the actions that the client asks for in `scope` or in `authorization_details`
 //!    (RFC 9396). The consent page of the application shows them to the signed-in human.
 //! 2. The human chooses the resource actions and the deadline, and approves with a fresh user verification
@@ -42,6 +42,7 @@ use rscrypto::SecretBytes;
 use crate::cose::TrustedKey;
 use crate::credential::{self, Release};
 use crate::evidence::Evidence;
+use crate::form;
 use crate::grant::{self, Grants, Permission};
 use crate::id::{Action, Audience, Id, Kind as IdKind, Purpose};
 use crate::jose::dpop;
@@ -52,9 +53,14 @@ use crate::transition::{self, Change, Dependency, Proposal, Recover, Recovery};
 use crate::{cbor, crypto, jose};
 
 mod authorize;
+mod document;
 mod token;
 
 pub use authorize::{Approved, Authorization, Refusal, Requested};
+pub use document::{
+    ASSERTION_ALGORITHMS, ASSERTION_LIFETIME_MAX, ASSERTION_TYPE, Authentication, DOCUMENT_BYTES_MAX, Document,
+    DocumentError,
+};
 pub use token::{Awaiting, Exchange, INTROSPECTION_CHARS, Pending, Token, introspection_secret};
 
 /// The lifetime of an authorization code: 60 seconds.
@@ -92,16 +98,27 @@ pub fn purpose() -> Id<Purpose> {
     Id::new("rsauthnz", "bridge").expect("the purpose is a valid identifier")
 }
 
-/// An OAuth client of the bridge that the application configures. A later profile adds client metadata documents.
+/// An OAuth client of the bridge: one that the application configures, or one that a metadata document describes
+/// ([`Document::client`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Client {
     /// The client identifier (`client_id`).
     pub id: String,
     /// The name that the consent page and the active-access page show, at most [`crate::agent::NAME_BYTES_MAX`] bytes.
     pub name: String,
-    /// The redirect URIs of the client. A request names one of them exactly. Each is `https://`, or `http://` on a
-    /// loopback address for a native application (RFC 8252, section 7.3).
+    /// The redirect URIs of the client. A request names one of them exactly, except for the port of a loopback IP
+    /// literal. Each is `https://`, or `http://` on a loopback address for a native application (RFC 8252, section
+    /// 7.3).
     pub redirects: Vec<String>,
+}
+
+/// Whether a bridge serves the clients of metadata documents ([`Document`]), beside its configured clients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Documents {
+    /// Only configured clients.
+    Off,
+    /// Configured clients, and each client whose identifier is the URL of a document that the host fetches.
+    On,
 }
 
 /// A protected resource of the bridge, such as an MCP server.
@@ -154,20 +171,22 @@ pub struct Bridge {
     clients: Vec<Client>,
     resources: Vec<Resource>,
     scopes: Vec<Scope>,
+    documents: Documents,
 }
 
 impl Bridge {
     /// The bridge of the authority of `grants`, with the issuer URI `issuer` (RFC 8414): an `https://` URI with no query
     /// and no fragment. `refresh` is the secret key of the tags of the refresh tokens: 32 random bytes from custody,
-    /// the same on each server of the authority. A new key ends each refresh token of the earlier key.
+    /// the same on each server of the authority. A new key ends each refresh token of the earlier key. With
+    /// [`Documents::On`], the bridge also serves the clients of metadata documents, and needs no configured client.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
-    /// [`Error::Issuer`] for an issuer that is not of its form. [`Error::Config`] for no client or no resource, more
-    /// than [`CONFIGURED_MAX`] of a kind, a client, a resource, or a scope that is not of its form, or a client
-    /// identifier, a resource URI, or a scope value that is there twice.
+    /// [`Error::Issuer`] for an issuer that is not of its form. [`Error::Config`] for no client with
+    /// [`Documents::Off`], no resource, more than [`CONFIGURED_MAX`] of a kind, a client, a resource, or a scope that
+    /// is not of its form, or a client identifier, a resource URI, or a scope value that is there twice.
     pub fn new(
         grants: Grants,
         issuer: &str,
@@ -175,6 +194,7 @@ impl Bridge {
         clients: Vec<Client>,
         resources: Vec<Resource>,
         scopes: Vec<Scope>,
+        documents: Documents,
     ) -> Result<Self, Error> {
         (https(issuer) && !issuer.contains('?')).ok_or(Error::Issuer)?;
         let name = |name: &str| {
@@ -192,7 +212,7 @@ impl Bridge {
         let valid = clients_valid
             && resources_valid
             && scopes_valid
-            && !clients.is_empty()
+            && (!clients.is_empty() || documents == Documents::On)
             && !resources.is_empty()
             && counts.iter().all(|&count| count <= CONFIGURED_MAX)
             && distinct(&clients, |client| &client.id)
@@ -206,6 +226,7 @@ impl Bridge {
             clients,
             resources,
             scopes,
+            documents,
         })
     }
 
@@ -237,8 +258,9 @@ impl Bridge {
     }
 
     /// The authorization server metadata of RFC 8414, with the addresses of the authorization endpoint `authorize` and
-    /// of the token endpoint `token`, and the DPoP algorithms ([`dpop::ALGORITHMS`], RFC 9449). Serve it at
-    /// `/.well-known/oauth-authorization-server` of the issuer.
+    /// of the token endpoint `token`, and the DPoP algorithms ([`dpop::ALGORITHMS`], RFC 9449). With
+    /// [`Documents::On`], it names `client_id_metadata_document_supported`, and `private_key_jwt` with the algorithms of
+    /// [`ASSERTION_ALGORITHMS`]. Serve it at `/.well-known/oauth-authorization-server` of the issuer.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -256,7 +278,19 @@ impl Bridge {
                     &["authorization_code", "refresh_token"],
                 )?;
                 strings(body.member("code_challenge_methods_supported"), &["S256"])?;
-                strings(body.member("token_endpoint_auth_methods_supported"), &["none"])?;
+                if self.documents == Documents::On {
+                    strings(
+                        body.member("token_endpoint_auth_methods_supported"),
+                        &["none", "private_key_jwt"],
+                    )?;
+                    strings(
+                        body.member("token_endpoint_auth_signing_alg_values_supported"),
+                        &dpop::ALGORITHMS,
+                    )?;
+                    body.member("client_id_metadata_document_supported").bool(true)?;
+                } else {
+                    strings(body.member("token_endpoint_auth_methods_supported"), &["none"])?;
+                }
                 body.member("scopes_supported")
                     .array(|items| self.scopes.iter().try_for_each(|scope| items.item().str(&scope.name)))?;
                 strings(body.member("authorization_details_types_supported"), &[DETAILS_TYPE])?;
@@ -295,6 +329,38 @@ impl Bridge {
     /// The client with the identifier `id`, or `None`.
     fn client(&self, id: &str) -> Option<&Client> {
         self.clients.iter().find(|client| client.id == id)
+    }
+
+    /// The client with the identifier `id`: a configured client, or the client of `document` when the bridge serves
+    /// documents and `document` is the document of `id`.
+    fn resolve<'a>(&'a self, id: &str, document: Option<&'a Document>) -> Option<(&'a Client, Option<&'a Document>)> {
+        match (self.client(id), document) {
+            (Some(client), _) => Some((client, None)),
+            (None, Some(document)) if self.documents == Documents::On && document.client().id == id => {
+                Some((document.client(), Some(document)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `id` is the identifier of a client of the bridge: a configured client, or the URL of a document when the
+    /// bridge serves documents.
+    fn known(&self, id: &str) -> bool {
+        self.client(id).is_some() || (self.documents == Documents::On && document::url(id).is_some())
+    }
+
+    /// The `client_id` of the form encoding `form` of at most [`REQUEST_BYTES_MAX`] bytes, an authorization query or a
+    /// token request, when it names a client metadata document: the bridge serves documents, no configured client has
+    /// that identifier, and it is the URL of a document. The host gets the document of that URL, and gives it to
+    /// [`Self::authorization`] or [`Self::exchange`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn document_url(&self, form: &[u8]) -> Option<String> {
+        let [client] = form::parameters(form, ["client_id"], REQUEST_BYTES_MAX)?;
+        let id = form::text(&client)?;
+        let named = self.documents == Documents::On && self.client(id).is_none() && document::url(id).is_some();
+        named.then(|| id.into())
     }
 
     /// The scope values of the actions of `permissions`, separated by spaces, in the order of the configuration.
@@ -416,21 +482,20 @@ fn insert(proof: &dpop::Proof, now: Reading) -> Result<Insert, Error> {
     Ok(Insert::new(&share, proof.jti(), end, deadline, origin))
 }
 
-/// Adds the replay insert of the DPoP proof `proof` at `now` to `proposal`, the commit of a token request: the read of
-/// the replay floor of `store` at its version, the absence of the record of the proof, its write, and the end of the
-/// commit before the deadline of the proof. So a proof serves one token request, and a request that does not commit
-/// leaves the proof unused.
+/// Adds the replay insert `insert` of a DPoP proof or of a client assertion to `proposal`, the commit of a token
+/// request: the read of the replay floor of `store` at its version, the absence of the record, its write, and the end
+/// of the commit before the deadline of the insert. So a proof or an assertion serves one token request, and a request
+/// that does not commit leaves it unused. An insert from before the replay floor refuses with `used`.
 async fn join<S: Store>(
     store: &mut S,
     proposal: &mut Proposal,
-    proof: &dpop::Proof,
-    now: Reading,
+    insert: &Insert,
+    used: Error,
 ) -> Result<(), Failure<S::Error>> {
-    let insert = insert(proof, now)?;
     let floor = store.read(&store::floor_key()).await.map_err(Failure::Store)?;
-    let floor = floor.ok_or(Error::ProofUsed)?;
-    let end = store::driver::record::floor_end(&floor.data).ok_or(Error::ProofUsed)?;
-    (insert.origin() > end).ok_or(Error::ProofUsed)?;
+    let floor = floor.ok_or(used)?;
+    let end = store::driver::record::floor_end(&floor.data).ok_or(used)?;
+    (insert.origin() > end).ok_or(used)?;
     let record = insert.record();
     let changes = [
         proposal.read(Dependency::Version(store::floor_key(), floor.version)),
@@ -481,6 +546,33 @@ fn redirect_uri(text: &str) -> bool {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '?']))
         });
     https(text) || (printable(text) && !text.contains('#') && loopback)
+}
+
+/// Whether the redirect URI `requested` is one of `registered`: the same text, or for a loopback IP literal,
+/// `http://127.0.0.1` or `http://[::1]`, the same text with any port (RFC 8252, section 7.3). The name `localhost`
+/// matches only as the same text.
+fn redirect_of(registered: &[String], requested: &str) -> bool {
+    let loopback = portless(requested);
+    registered
+        .iter()
+        .any(|known| known == requested || (loopback.is_some() && portless(known) == loopback))
+}
+
+/// The loopback IP redirect URI `uri` with no port: its scheme and host, and the text after its port. `None` for a URI
+/// of another host, or with a port that is not 1 to 5 digits.
+fn portless(uri: &str) -> Option<(&str, &str)> {
+    let (host, rest) = ["http://127.0.0.1", "http://[::1]"]
+        .into_iter()
+        .find_map(|host| Some((host, uri.strip_prefix(host)?)))?;
+    let rest = match rest.strip_prefix(':') {
+        Some(port) => {
+            let rest = port.trim_start_matches(|c: char| c.is_ascii_digit());
+            let digits = port.strip_suffix(rest).map_or(0, str::len);
+            (1..=5).contains(&digits).then_some(rest)?
+        }
+        None => rest,
+    };
+    (rest.is_empty() || rest.starts_with(['/', '?'])).then_some((host, rest))
 }
 
 /// Whether `text` is a scope value of 1 to 64 characters of RFC 6749, section 3.3.
@@ -563,8 +655,17 @@ pub enum Error {
     /// The request is not form encoding within [`REQUEST_BYTES_MAX`], or repeats a parameter, or lacks one. The
     /// `state` is longer than [`STATE_BYTES_MAX`].
     Malformed,
-    /// The client is not a configured client, or the code is of another client.
+    /// The client is not a configured client or the client of its document, or the code is of another client. Or a
+    /// request of a client with no assertion carries one.
     Client,
+    /// The client metadata document refused ([`Document::parse`]).
+    Document(DocumentError),
+    /// The client assertion of a `private_key_jwt` client is missing, or refused its checks: the JWT error names the
+    /// cause.
+    Assertion(jose::Error),
+    /// The client assertion serves no more: it was used before, or it is from before the replay floor of the store.
+    /// The client makes a new assertion.
+    AssertionUsed,
     /// The redirect URI is missing, is not a redirect URI of the client, or is not the redirect URI of the code.
     Redirect,
     /// The response type is not `code`.
@@ -628,7 +729,9 @@ impl Error {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::Malformed | Self::Redirect | Self::Challenge => "invalid_request",
-            Self::Client | Self::Unauthorized => "invalid_client",
+            Self::Client | Self::Document(_) | Self::Assertion(_) | Self::AssertionUsed | Self::Unauthorized => {
+                "invalid_client"
+            }
             Self::ResponseType => "unsupported_response_type",
             Self::GrantType => "unsupported_grant_type",
             Self::Target => "invalid_target",
@@ -669,6 +772,9 @@ impl fmt::Display for Error {
             Self::Config => f.write_str("a client, a resource, or a scope of the bridge is not valid"),
             Self::Malformed => f.write_str("the request is not of its form"),
             Self::Client => f.write_str("the client is not a client of the bridge, or the code is of another client"),
+            Self::Document(error) => write!(f, "the client metadata document refused: {error}"),
+            Self::Assertion(error) => write!(f, "the client assertion refused: {error}"),
+            Self::AssertionUsed => f.write_str("the client assertion was used before, or serves no more"),
             Self::Redirect => f.write_str("the redirect URI is not the redirect URI of the client or of the code"),
             Self::ResponseType => f.write_str("the response type is not code"),
             Self::GrantType => f.write_str("the grant type is not authorization_code or refresh_token"),

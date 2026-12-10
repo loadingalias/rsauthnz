@@ -65,6 +65,7 @@
 mod agents;
 mod approvals;
 mod cli;
+mod documents;
 mod hosted;
 mod manage;
 mod moves;
@@ -83,6 +84,9 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
+pub use documents::{
+    DOCUMENT_FETCHES_MAX, DOCUMENT_LIFE_DEFAULT, DOCUMENT_LIFE_MAX, DOCUMENT_LIFE_MIN, DOCUMENTS_MAX, DocumentBody,
+};
 use hosted::{Fetched, Workloads};
 pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
 use moves::Moved;
@@ -184,6 +188,8 @@ struct Inner<S> {
     /// The bearer bridge ([`Builder::bridge`]). Each optional part is boxed, so an `Auth` with none of them stays small
     /// for a server that holds one `Auth` for each tenant: a verifier holds a composite public key of about 2 KB.
     bridge: Option<Box<crate::bridge::Bridge>>,
+    /// The client metadata documents of the bridge ([`Builder::documents`]).
+    documents: Option<Box<documents::Documents>>,
     /// The verifier of the HTTP message signatures of agents for the audience of the site.
     signatures: Option<Box<crate::httpsig::Profile>>,
     /// The resource of the bridge that is the site, and the verifier of its bearer tokens.
@@ -221,6 +227,7 @@ pub struct Builder {
     authorization: Option<Authorization>,
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
+    documents: Option<DocumentFetch>,
     remote: crate::agent::Remote,
     platforms: Vec<Fetched<crate::agent::Platform>>,
     workloads: Option<Box<Workloads>>,
@@ -329,6 +336,25 @@ impl Builder {
             resources,
             scopes,
         });
+        self
+    }
+
+    /// The fetch of the client metadata documents of the bridge ([`Builder::bridge`]): with it, the bridge also serves
+    /// each client whose `client_id` is the URL of a document ([`bridge::Document`](crate::bridge::Document)), and its
+    /// server metadata says so. `fetch` gets the URL and gives the complete body with its `max-age`, or `None` for
+    /// each failure. The host owns its egress policy: it follows no redirect, reaches no special-use address
+    /// (RFC 6890), sends `Accept: application/json` and no cookie, reads at most
+    /// [`DOCUMENT_BYTES_MAX`](crate::bridge::DOCUMENT_BYTES_MAX) bytes, and ends at a deadline that covers the body
+    /// and its decoding.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn documents<F, R>(mut self, fetch: F) -> Self
+    where
+        F: Fn(&str) -> R + Send + Sync + 'static,
+        R: Future<Output = Option<DocumentBody>> + Send + 'static,
+    {
+        self.documents = Some(DocumentFetch(Box::new(move |url| Box::pin(fetch(url)))));
         self
     }
 
@@ -599,6 +625,10 @@ impl Builder {
                     .iter()
                     .find(|resource| resource.audience == audience && resource.format == crate::bridge::Format::Native);
                 let site = site.cloned();
+                let documents = match self.documents {
+                    Some(_) => crate::bridge::Documents::On,
+                    None => crate::bridge::Documents::Off,
+                };
                 let bridge = crate::bridge::Bridge::new(
                     grants.clone(),
                     &self.origin,
@@ -606,12 +636,26 @@ impl Builder {
                     config.clients,
                     config.resources,
                     config.scopes,
+                    documents,
                 )
                 .map_err(Error::Bridge)?;
                 let bearer = site.map(|site| bridge.profile(key, &site).map(|profile| (site, profile)));
                 (Some(bridge), bearer.transpose().map_err(Error::Credential)?)
             }
             None => (None, None),
+        };
+        // A document fetch serves only the bridge, and its tables key by URLs that clients choose.
+        let documents = match self.documents {
+            Some(DocumentFetch(fetch)) => {
+                bridge.as_ref().ok_or(Error::NoBridge)?;
+                let Ok(key) = rscrypto::SipHashKey::try_generate_with(|key| {
+                    root.child(b"document", 0).fill_bytes(key);
+                    Ok::<(), !>(())
+                });
+                let hasher = rscrypto::SipRandomState::new(key);
+                Some(Box::new(documents::Documents::new(fetch, hasher, self.limits)))
+            }
+            None => None,
         };
         Ok(Auth {
             inner: Arc::new(Inner {
@@ -623,6 +667,7 @@ impl Builder {
                 cli,
                 grants,
                 bridge: bridge.map(Box::new),
+                documents,
                 signatures: signatures.map(Box::new),
                 bearer: bearer.map(Box::new),
                 platforms: self.platforms,
@@ -687,6 +732,15 @@ struct IssuerCustody(Box<dyn Custody + Send + Sync>);
 impl fmt::Debug for IssuerCustody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("IssuerCustody").field(&self.0.report().owner).finish()
+    }
+}
+
+/// The fetch of the client metadata documents before the build ([`Builder::documents`]).
+struct DocumentFetch(documents::Fetch);
+
+impl fmt::Debug for DocumentFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DocumentFetch")
     }
 }
 
@@ -963,6 +1017,7 @@ impl Auth<()> {
             authorization: None,
             issuer: None,
             bridge: None,
+            documents: None,
             remote: crate::agent::Remote::Pairing,
             platforms: Vec::new(),
             workloads: None,

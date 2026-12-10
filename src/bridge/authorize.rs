@@ -11,7 +11,10 @@ use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
 
-use super::{Bridge, Client, DETAILS_TYPE, Error, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id, release};
+use super::{
+    Bridge, Client, DETAILS_TYPE, Document, Error, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id,
+    redirect_of, release,
+};
 use crate::account::Fresh;
 use crate::agent::{Anchor, Route};
 use crate::authz::Policy;
@@ -61,6 +64,7 @@ pub struct Requested {
 #[derive(Clone)]
 pub struct Authorization {
     client: Client,
+    described: Option<Box<str>>,
     redirect: Box<str>,
     state: Option<Box<str>>,
     challenge: [u8; 32],
@@ -74,6 +78,14 @@ impl Authorization {
     #[must_use]
     pub const fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// The host of the URL of the metadata document of a client that describes itself ([`Document::host`]), or `None`
+    /// for a configured client. The name of such a client is its own claim, so the consent page shows this host beside
+    /// it.
+    #[must_use]
+    pub fn described(&self) -> Option<&str> {
+        self.described.as_deref()
     }
 
     /// The resource of the request: the only audience of its grant.
@@ -107,6 +119,7 @@ impl fmt::Debug for Authorization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Authorization")
             .field("client", &self.client.id)
+            .field("described", &self.described)
             .field("redirect", &self.redirect)
             .field("state", &self.state.is_some())
             .field("resource", &self.resource.uri)
@@ -173,8 +186,9 @@ impl Approved {
 
 impl Bridge {
     /// Checks the authorization request of the query `query` of the authorization endpoint, with no `?`. In order: the
-    /// query is form encoding within [`REQUEST_BYTES_MAX`], the client is a configured client, and `redirect_uri` is
-    /// one of its redirect URIs. Each later refusal redirects to the client: `response_type` is `code`, the code
+    /// query is form encoding within [`REQUEST_BYTES_MAX`], the client is a configured client or the client of
+    /// `document`, its metadata document ([`Self::document_url`]), and `redirect_uri` is one of its redirect URIs. A
+    /// loopback IP literal matches with any port (RFC 8252, section 7.3). Each later refusal redirects to the client: `response_type` is `code`, the code
     /// challenge has the method `S256` (RFC 7636), `resource` names one configured resource (RFC 8707), each value of
     /// `scope` is a configured scope, and `authorization_details` holds objects of [`DETAILS_TYPE`] (RFC 9396). The
     /// actions that the client asks for are at most [`Limits::permissions`]. Show the [`Authorization`] on the consent
@@ -187,7 +201,7 @@ impl Bridge {
     /// [`Refusal::Show`] with [`Error::Malformed`], [`Error::Client`], or [`Error::Redirect`]. [`Refusal::Redirect`]
     /// with [`Error::Malformed`] for a `state` longer than [`STATE_BYTES_MAX`], [`Error::ResponseType`],
     /// [`Error::Challenge`], [`Error::Target`], [`Error::Scope`], or [`Error::Details`].
-    pub fn authorization(&self, query: &str) -> Result<Authorization, Refusal> {
+    pub fn authorization(&self, query: &str, document: Option<&Document>) -> Result<Authorization, Refusal> {
         let names = [
             "response_type",
             "client_id",
@@ -210,11 +224,11 @@ impl Bridge {
             scope,
             details,
         ] = form::parameters(query.as_bytes(), names, REQUEST_BYTES_MAX).ok_or(Refusal::Show(Error::Malformed))?;
-        let client = form::text(&client)
-            .and_then(|client| self.client(client))
+        let (client, document) = form::text(&client)
+            .and_then(|client| self.resolve(client, document))
             .ok_or(Refusal::Show(Error::Client))?;
         let target = form::text(&redirect_uri)
-            .filter(|uri| client.redirects.iter().any(|known| known == uri))
+            .filter(|uri| redirect_of(&client.redirects, uri))
             .ok_or(Refusal::Show(Error::Redirect))?;
         let state_valid = state.as_ref().is_none_or(|state| state.len() <= STATE_BYTES_MAX);
         let state = state.filter(|_| state_valid);
@@ -259,6 +273,7 @@ impl Bridge {
         }
         Ok(Authorization {
             client: client.clone(),
+            described: document.map(|document| document.host().into()),
             redirect: target.into(),
             state: state.map(|state| state.as_str().into()),
             challenge,

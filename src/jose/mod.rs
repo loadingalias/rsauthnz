@@ -241,7 +241,7 @@ impl Profile {
     /// if the profile would have more than [`KEYS_MAX`] keys, and [`Error::Malformed`] if `set` is not a JWK set.
     ///
     /// [RFC 7517]: https://www.rfc-editor.org/rfc/rfc7517
-    pub fn with_key_set(mut self, set: &[u8]) -> Result<Self, Error> {
+    pub fn with_key_set(self, set: &[u8]) -> Result<Self, Error> {
         let mut scratch = [Slot::EMPTY; SLOTS];
         let jwks = json::read(set, &KEY_SET, IJson, &mut scratch, |reader| {
             let mut jwks = Vec::new();
@@ -258,6 +258,12 @@ impl Profile {
             Ok(jwks)
         })
         .map_err(|_| Error::Malformed)?;
+        self.with_jwks(&jwks)
+    }
+
+    /// The profile with each key of `jwks` whose type fits the algorithm of the profile, as [`Self::with_key_set`]
+    /// takes them.
+    pub(crate) fn with_jwks(mut self, jwks: &[Jwk<'_>]) -> Result<Self, Error> {
         for jwk in jwks {
             // A SPIFFE bundle marks each key with its SVID type (SPIFFE Trust Domain and Bundle, section 4.2.2).
             let usage = if self.kind == Kind::Svid { "jwt-svid" } else { "sig" };
@@ -423,7 +429,7 @@ type Entry = (Option<Box<str>>, TrustedKey);
 
 /// The members of a JWK that a key set reads.
 #[derive(Default)]
-struct Jwk<'a> {
+pub(crate) struct Jwk<'a> {
     kty: Option<Str<'a>>,
     crv: Option<Str<'a>>,
     alg: Option<Str<'a>>,
@@ -443,7 +449,7 @@ struct Jwk<'a> {
 
 impl<'a> Jwk<'a> {
     /// Reads the members of the JWK object `key`.
-    fn read(key: json::Value<'_, 'a, '_>) -> Result<Self, json::Error> {
+    pub(crate) fn read(key: json::Value<'_, 'a, '_>) -> Result<Self, json::Error> {
         let mut jwk = Self::default();
         let mut members = key.members()?;
         while let Some((name, mut value)) = members.next()? {

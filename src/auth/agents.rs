@@ -4,8 +4,10 @@
 //! ([`Builder::issuer`](super::Builder::issuer)) signs each credential and token.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::time::Duration;
 
+use super::documents::Lookup;
 use super::{Auth, Error, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
@@ -528,6 +530,48 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.inner.bridge.as_deref().ok_or(Error::NoBridge)
     }
 
+    /// The check of the OAuth request of the query `query` of the consent page, with no `?` ([`Bridge::authorization`]).
+    /// For a client of a metadata document, the request first gets the document: from the documents of the `Auth`, or
+    /// from the fetch of the host when it is due ([`Builder::documents`](super::Builder::documents)). The inner result
+    /// is the answer to the request: show the authorization, or the refusal.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). At most one fetch of the host and one check of a document.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoBridge`] with no bridge. [`Error::Overload`] when the document has no fetch place now: send the
+    /// request again later. [`Error::Clock`] for a reading with no bound. A failed fetch or a document that refuses
+    /// gives the inner [`Refusal::Show`](bridge::Refusal::Show) with [`bridge::Error::Document`].
+    pub async fn authorization_request(
+        &self,
+        query: &str,
+    ) -> Result<Result<Authorization, bridge::Refusal>, Error<<S as Store>::Error>> {
+        let bridge = self.bridge()?;
+        let document = match self.document(bridge, query.as_bytes()).await? {
+            Ok(document) => document,
+            Err(error) => return Ok(Err(bridge::Refusal::Show(error))),
+        };
+        Ok(bridge.authorization(query, document.as_deref()))
+    }
+
+    /// The metadata document of the client of the form `form`, an authorization query or a token request, or `None`
+    /// for a configured client. The inner error is the refusal of the document.
+    async fn document(
+        &self,
+        bridge: &Bridge,
+        form: &[u8],
+    ) -> Result<Result<Option<Arc<bridge::Document>>, bridge::Error>, Error<<S as Store>::Error>> {
+        let (Some(url), Some(documents)) = (bridge.document_url(form), self.inner.documents.as_deref()) else {
+            return Ok(Ok(None));
+        };
+        match documents.get(&url, || self.now()).await {
+            Ok(document) => Ok(Ok(Some(document))),
+            Err(Lookup::Busy) => Err(Error::Overload),
+            Err(Lookup::Clock) => Err(Error::Clock),
+            Err(Lookup::Refused(error)) => Ok(Err(bridge::Error::Document(error))),
+        }
+    }
+
     /// The approval of the OAuth request `authorization` by the account of `access`, with a fresh user verification:
     /// one commit writes a client agent of the client, owned by the account, its grant of `permissions` until
     /// `deadline`, and an authorization code. The person chooses the permissions on the consent page: each names an
@@ -602,11 +646,23 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// signature. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn token(&self, body: &[u8], proof: Option<&dpop::Proof>) -> Result<Token, Error<<S as Store>::Error>> {
         let (bridge, issuer, policy) = (self.bridge()?, self.issuer()?, self.authorization()?);
+        // The document comes before the driver: a fetch holds no place of the pool.
+        let document = self.document(bridge, body).await?.map_err(Error::Bridge)?;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let exchange = bridge
-            .exchange(store, body, proof, &issuer.handle, policy, now, random, driver)
+            .exchange(
+                store,
+                body,
+                proof,
+                document.as_deref(),
+                &issuer.handle,
+                policy,
+                now,
+                random,
+                driver,
+            )
             .await?;
         match exchange {
             bridge::Exchange::Issue(pending) => {

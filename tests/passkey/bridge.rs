@@ -5,7 +5,9 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 
 use rsauthnz::authz::{self, Granted};
-use rsauthnz::bridge::{self, Bridge, Client, Error as BridgeError, Exchange, Format, Refusal, Resource, Scope, Token};
+use rsauthnz::bridge::{
+    self, Bridge, Client, Document, Documents, Error as BridgeError, Exchange, Format, Refusal, Resource, Scope, Token,
+};
 use rsauthnz::credential::{Claims, Draft as CredentialDraft, Serial, Subject};
 use rsauthnz::grant::{Budget, Draft, Error, Grants, Permission, Window};
 use rsauthnz::id::{Agent, Id};
@@ -49,8 +51,12 @@ const REDIRECT: &str = "http://127.0.0.1:33418/callback";
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
-/// The bridge of the authority of `grants`: one client, the three resources, and the scopes of the repository actions.
-fn bridge(grants: &Grants) -> Bridge {
+#[path = "client_documents.rs"]
+mod client_documents;
+
+/// The bridge of the authority of `grants`: one client, the three resources, and the scopes of the repository actions,
+/// with the clients of metadata documents if `documents` says so.
+fn bridge(grants: &Grants, documents: Documents) -> Bridge {
     let client = Client {
         id: CLIENT.into(),
         name: "Claude".into(),
@@ -93,7 +99,16 @@ fn bridge(grants: &Grants) -> Bridge {
             action: action(name),
         })
         .to_vec();
-    Bridge::new(grants.clone(), ISSUER, [7; 32], vec![client], resources, scopes).expect("a bridge")
+    Bridge::new(
+        grants.clone(),
+        ISSUER,
+        [7; 32],
+        vec![client],
+        resources,
+        scopes,
+        documents,
+    )
+    .expect("a bridge")
 }
 
 /// The introspection secret of the seed `seed`, and its digest.
@@ -124,11 +139,17 @@ fn encode(text: &str) -> String {
 
 /// The query of an authorization request of the client for `at_resource` with the scope `repo.read`, then `extra`.
 fn query(at_resource: &str, extra: &str) -> String {
+    query_of(CLIENT, REDIRECT, at_resource, extra)
+}
+
+/// The query of an authorization request of `client` with the redirect URI `redirect` for `at_resource` with the scope
+/// `repo.read`, then `extra`.
+fn query_of(client: &str, redirect: &str, at_resource: &str, extra: &str) -> String {
     format!(
         "response_type=code&client_id={}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
          &code_challenge_method=S256&resource={}&scope=repo.read{extra}",
-        encode(CLIENT),
-        encode(REDIRECT),
+        encode(client),
+        encode(redirect),
         encode(at_resource),
     )
 }
@@ -153,23 +174,35 @@ fn credential(cose: rsauthnz::cose::Error) -> Refused {
     Refused::Token(BridgeError::Credential(rsauthnz::credential::Error::Cose(cose)))
 }
 
-/// Alice, the grantor of the grant tests, and the bridge of her authority.
+/// Alice, the grantor of the grant tests, the bridge of her authority, and the client of the requests: the configured
+/// client, or the client of a metadata document.
 struct Mcp {
     grantor: Grantor,
     bridge: Bridge,
+    client: &'static str,
+    document: Option<Document>,
 }
 
 impl Mcp {
     fn new() -> Self {
         let grantor = Grantor::new();
-        let bridge = bridge(&grantor.grants);
-        Self { grantor, bridge }
+        let bridge = bridge(&grantor.grants, Documents::Off);
+        Self {
+            grantor,
+            bridge,
+            client: CLIENT,
+            document: None,
+        }
     }
 
     /// The approval by alice at `seconds` of the request for `at_resource`: the read of `repo-x` until `deadline`. It
     /// gives the redirect that the commit releases, and the client agent.
     fn approve(&mut self, at_resource: &str, deadline: Duration, seconds: u64) -> (String, Id<Agent>) {
-        let authorization = self.bridge.authorization(&query(at_resource, "")).expect("a request");
+        let query = query_of(self.client, REDIRECT, at_resource, "");
+        let authorization = self
+            .bridge
+            .authorization(&query, self.document.as_ref())
+            .expect("a request");
         let (_, fresh) = self.grantor.world.session();
         let world = &mut self.grantor.world;
         let anchor = world.agents.anchor(
@@ -209,7 +242,7 @@ impl Mcp {
         let body = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={}&code_verifier={verifier}&resource={}",
             encode(REDIRECT),
-            encode(CLIENT),
+            encode(self.client),
             encode(at_resource),
         );
         self.post(&body, seconds)
@@ -232,6 +265,7 @@ impl Mcp {
             &mut site.node.memory,
             body.as_bytes(),
             proof.as_ref(),
+            self.document.as_ref(),
             &handle,
             &self.grantor.policy,
             at(seconds),
@@ -418,7 +452,7 @@ fn an_exchange_refuses_a_wrong_verifier_redirect_client_resource_or_an_ended_cod
 #[test]
 fn an_authorization_request_refuses_before_consent_and_redirects_only_to_a_known_client() {
     let mcp = Mcp::new();
-    let shown = |query: &str| match mcp.bridge.authorization(query) {
+    let shown = |query: &str| match mcp.bridge.authorization(query, None) {
         Err(Refusal::Show(error)) => error,
         other => panic!("a shown refusal, not {other:?}"),
     };
@@ -426,13 +460,16 @@ fn an_authorization_request_refuses_before_consent_and_redirects_only_to_a_known
         shown(&query(MCP, "").replace("claude.example", "evil.example")),
         BridgeError::Client
     );
-    assert_eq!(shown(&query(MCP, "").replace("33418", "33419")), BridgeError::Redirect);
+    assert_eq!(
+        shown(&query(MCP, "").replace("callback", "other")),
+        BridgeError::Redirect
+    );
     assert_eq!(
         shown(&format!("{}&state=again", query(MCP, ""))),
         BridgeError::Malformed
     );
 
-    let redirected = |query: &str| match mcp.bridge.authorization(query) {
+    let redirected = |query: &str| match mcp.bridge.authorization(query, None) {
         Err(Refusal::Redirect { location, .. }) => location,
         other => panic!("a redirect, not {other:?}"),
     };
@@ -466,7 +503,7 @@ fn an_authorization_request_refuses_before_consent_and_redirects_only_to_a_known
     let details = encode(r#"[{"type":"resource_actions","identifier":"acme:repo-x","actions":["acme:repo.write"]}]"#);
     let authorization = mcp
         .bridge
-        .authorization(&query(MCP, &format!("&authorization_details={details}")))
+        .authorization(&query(MCP, &format!("&authorization_details={details}")), None)
         .expect("a request");
     assert_eq!(authorization.requested().len(), 2);
     assert_eq!(authorization.requested()[1].resource, Some(resource("repo-x")));
@@ -667,7 +704,7 @@ impl Mcp {
     fn refresh(&mut self, refresh: &str, seconds: u64) -> Result<Exchange, BridgeError> {
         let body = format!(
             "grant_type=refresh_token&refresh_token={refresh}&client_id={}",
-            encode(CLIENT)
+            encode(self.client)
         );
         self.post(&body, seconds)
     }

@@ -1,0 +1,1 @@
+{"client_id":"https://agent.example/oauth/client.json","redirect_uris":["https://agent.example/cb"],"token_endpoint_auth_methods_supported":["private_key_jwt"],"jwks":{"keys":[{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}]}}

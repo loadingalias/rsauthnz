@@ -329,11 +329,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The OAuth request of the query of the consent page, for the review: the client, the resource, and the requested
-    /// actions. A request that is no longer valid gives the redirect to the client with its error.
-    pub(super) fn authorization<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    /// actions. A client of a metadata document also has `described`, the host of its URL, which the page shows beside
+    /// the name that the client claims. A request that is no longer valid gives the redirect to the client with its
+    /// error.
+    pub(super) async fn authorization<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
         let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
-        let bridge = self.auth.bridge().map_err(problem)?;
-        let authorization = match bridge.authorization(query.trim_start_matches('?')) {
+        let checked = self.auth.authorization_request(query.trim_start_matches('?'));
+        let authorization = match checked.await.map_err(problem)? {
             Ok(authorization) => authorization,
             Err(rsauthnz::bridge::Refusal::Redirect { location, .. }) => return redirect(&location),
             Err(rsauthnz::bridge::Refusal::Show(_)) => return Err(refuse()),
@@ -343,7 +348,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 let client = authorization.client();
                 out.member("client").object(|item| {
                     item.member("id").str(&client.id)?;
-                    item.member("name").str(&client.name)
+                    item.member("name").str(&client.name)?;
+                    match authorization.described() {
+                        Some(host) => item.member("described").str(host),
+                        None => item.member("described").null(),
+                    }
                 })?;
                 out.member("resource").str(&authorization.resource().uri)?;
                 out.member("requested").array(|items| {
@@ -371,10 +380,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let query = body.query.as_deref().ok_or_else(refuse)?;
         let (access, _) = self.session(request).await?;
-        let bridge = self.auth.bridge().map_err(problem)?;
-        let authorization = bridge
-            .authorization(query.trim_start_matches('?'))
-            .map_err(|_| refuse())?;
+        let checked = self.auth.authorization_request(query.trim_start_matches('?'));
+        let authorization = checked.await.map_err(problem)?.map_err(|_| refuse())?;
         let approve = self
             .auth
             .approve_client(&access, &authorization, &body.permissions, body.deadline);
@@ -383,12 +390,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The denial of the OAuth request of the query: the redirect to the client with `access_denied`. It commits
     /// nothing.
-    pub(super) fn deny_client<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn deny_client<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
-        let bridge = self.auth.bridge().map_err(problem)?;
-        let authorization = bridge
-            .authorization(query.trim_start_matches('?'))
-            .map_err(|_| refuse())?;
+        let checked = self.auth.authorization_request(query.trim_start_matches('?'));
+        let authorization = checked.await.map_err(problem)?.map_err(|_| refuse())?;
         redirect(&authorization.deny())
     }
 

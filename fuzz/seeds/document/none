@@ -1,0 +1,1 @@
+{"client_id":"https://agent.example/oauth/client.json","client_name":"Build agent","redirect_uris":["http://127.0.0.1:33418/callback"]}

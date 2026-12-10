@@ -13,17 +13,18 @@ mod kept;
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use authenticator::{Get, Passkey, Registration};
 use http::{Request, StatusCode};
 use kept::Kept;
 use rsauthnz::account::Name;
 use rsauthnz::agent::DeviceCode;
-use rsauthnz::auth::{self, Auth};
+use rsauthnz::auth::{self, Auth, DOCUMENT_FETCHES_MAX, DocumentBody};
 use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource as BridgeResource, Scope};
 use rsauthnz::cbor::Value;
@@ -930,3 +931,219 @@ mod approvals;
 
 #[path = "agents/dpop.rs"]
 mod dpop;
+
+/// The URL of the metadata document of a client that the site does not configure.
+const DOCUMENT: &str = "https://agent.example/client.json";
+
+/// The document at `url` of a client with the redirect URI `REDIRECT`.
+fn document(url: &str) -> Vec<u8> {
+    format!(r#"{{"client_id":"{url}","client_name":"Build agent","redirect_uris":["{REDIRECT}"]}}"#).into_bytes()
+}
+
+/// The host of the documents of a site: the answers that its fetches give in order, the count of its fetches, and a
+/// gate that holds each fetch while it is closed.
+#[derive(Clone)]
+struct Host {
+    answers: Arc<Mutex<VecDeque<Option<DocumentBody>>>>,
+    fetches: Arc<AtomicUsize>,
+    open: Arc<AtomicBool>,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            answers: Arc::default(),
+            fetches: Arc::default(),
+            open: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Adds the answer of a later fetch: `bytes` with the `max-age` `max_age`, or `None` for a failed fetch.
+    fn answer(&self, bytes: Option<Vec<u8>>, max_age: Option<u64>) {
+        let body = bytes.map(|bytes| DocumentBody {
+            bytes,
+            max_age: max_age.map(Duration::from_secs),
+        });
+        self.answers.lock().expect("the answers").push_back(body);
+    }
+
+    fn fetches(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
+    }
+
+    /// The builder of a site whose documents come from this host.
+    fn documents(&self) -> impl FnOnce(auth::Builder) -> auth::Builder {
+        let host = self.clone();
+        move |build| {
+            build.documents(move |_url| {
+                let host = host.clone();
+                async move {
+                    host.fetches.fetch_add(1, Ordering::SeqCst);
+                    let open = Arc::clone(&host.open);
+                    core::future::poll_fn(|_| {
+                        if open.load(Ordering::SeqCst) {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    host.answers.lock().expect("the answers").pop_front().flatten()
+                }
+            })
+        }
+    }
+}
+
+/// The request of the review of the consent page for an authorization request of the client `client`.
+fn review(client: &str) -> Request<Vec<u8>> {
+    let query = format!(
+        "?response_type=code&client_id={}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&resource={}&scope=doc.read",
+        encode(client),
+        encode(REDIRECT),
+        encode(MCP)
+    );
+    page(
+        &Browser::default(),
+        "POST",
+        "/oauth/authorization",
+        format!(r#"{{"query":"{query}"}}"#).as_bytes(),
+    )
+}
+
+impl Site {
+    /// The status and the body of the review of the request of the client `client`.
+    fn review(&self, client: &str) -> (StatusCode, String) {
+        let response = ready(self.routes.serve(review(client)));
+        let status = response.status();
+        (status, String::from_utf8(response.into_body()).expect("text"))
+    }
+}
+
+/// Contract: an OAuth client that the site does not configure names the URL of its metadata document. The review shows
+/// the host of that URL beside the name that the client claims, the server metadata announces documents, and the
+/// owner's approval gives a token that the site checks. The token request takes the document of the review, with no
+/// second fetch.
+#[test]
+fn an_oauth_client_of_a_metadata_document_gets_a_token_that_the_site_checks() {
+    let host = Host::new();
+    host.answer(Some(document(DOCUMENT)), None);
+    let site = Site::with("document", host.documents());
+    let (status, server) = site.send(
+        &mut Browser::default(),
+        "GET",
+        "/.well-known/oauth-authorization-server",
+        b"",
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        server.contains(r#""client_id_metadata_document_supported":true"#),
+        "{server}"
+    );
+
+    let (status, shown) = site.review(DOCUMENT);
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert!(
+        shown.contains(r#""name":"Build agent","described":"agent.example""#),
+        "{shown}"
+    );
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let query = format!(
+        "?response_type=code&client_id={}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
+         &code_challenge_method=S256&resource={}&scope=doc.read",
+        encode(DOCUMENT),
+        encode(REDIRECT),
+        encode(MCP)
+    );
+    let approve = format!(
+        r#"{{"query":"{query}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+        START + 3_600
+    );
+    let approved = site.post(&mut browser, "/oauth/approve", approve.as_bytes());
+    let form = format!(
+        "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={VERIFIER}&resource={}",
+        parameter(member(&approved, "redirect"), "code"),
+        encode(REDIRECT),
+        encode(DOCUMENT),
+        encode(MCP)
+    );
+    let media = "application/x-www-form-urlencoded";
+    let (status, issued) = site.machine("/oauth/token", media, form.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let request = Request::get(MCP)
+        .header("authorization", format!("Bearer {}", member(&issued, "access_token")))
+        .body(Vec::new())
+        .expect("a request");
+    assert_eq!(site.agent(&request), Ok(()));
+    assert_eq!(host.fetches(), 1, "the review fetched the only document");
+}
+
+/// Contract: a failed fetch and a document that refuses leave no document, so the next request fetches again, and the
+/// first valid document serves the requests after it with no fetch.
+#[test]
+fn a_failed_or_refused_fetch_leaves_no_document_and_the_next_request_fetches_again() {
+    let host = Host::new();
+    host.answer(None, None);
+    host.answer(Some(document("https://agent.example/other.json")), None);
+    host.answer(Some(document(DOCUMENT)), None);
+    let site = Site::with("document-failed", host.documents());
+    assert_eq!(site.review(DOCUMENT).0, StatusCode::FORBIDDEN, "the fetch failed");
+    assert_eq!(
+        site.review(DOCUMENT).0,
+        StatusCode::FORBIDDEN,
+        "the document names another client"
+    );
+    assert_eq!(site.review(DOCUMENT).0, StatusCode::OK);
+    assert_eq!(site.review(DOCUMENT).0, StatusCode::OK);
+    assert_eq!(host.fetches(), 3);
+}
+
+/// Contract: a document serves at least 5 minutes, also for a smaller `max-age`. A failed fetch of a due document
+/// keeps it until one day after its own fetch, and then the request refuses.
+#[test]
+fn a_document_serves_five_minutes_at_least_and_a_failed_refetch_keeps_it_for_a_day() {
+    let host = Host::new();
+    host.answer(Some(document(DOCUMENT)), Some(1));
+    let site = Site::with("document-life", host.documents());
+    assert_eq!(site.review(DOCUMENT).0, StatusCode::OK);
+    site.advance(4 * 60);
+    assert_eq!((site.review(DOCUMENT).0, host.fetches()), (StatusCode::OK, 1));
+    site.advance(2 * 60);
+    assert_eq!(
+        (site.review(DOCUMENT).0, host.fetches()),
+        (StatusCode::OK, 2),
+        "the failed fetch keeps the due document"
+    );
+    site.advance(24 * 60 * 60);
+    assert_eq!((site.review(DOCUMENT).0, host.fetches()), (StatusCode::FORBIDDEN, 3));
+}
+
+/// Contract: at most `DOCUMENT_FETCHES_MAX` fetches run at one time, and one more request gets `503`. A request that
+/// drops while its fetch waits frees its place, so the next request fetches.
+#[test]
+fn the_fetch_over_the_limit_gets_503_and_a_dropped_request_frees_its_place() {
+    let host = Host::new();
+    host.open.store(false, Ordering::SeqCst);
+    let site = Site::with("document-fetches", host.documents());
+    let mut context = Context::from_waker(Waker::noop());
+    let mut waiting: Vec<_> = (0..DOCUMENT_FETCHES_MAX)
+        .map(|index| {
+            let mut future = Box::pin(
+                site.routes
+                    .serve(review(&format!("https://agent.example/{index}.json"))),
+            );
+            assert!(future.as_mut().poll(&mut context).is_pending());
+            future
+        })
+        .collect();
+    let next = "https://agent.example/next.json";
+    assert_eq!(site.review(next).0, StatusCode::SERVICE_UNAVAILABLE);
+    drop(waiting.pop());
+    let mut future = std::pin::pin!(site.routes.serve(review(next)));
+    assert!(
+        future.as_mut().poll(&mut context).is_pending(),
+        "the request waits for its own fetch"
+    );
+    assert_eq!(host.fetches(), DOCUMENT_FETCHES_MAX + 1);
+}

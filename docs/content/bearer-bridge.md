@@ -11,8 +11,9 @@ agent](http-signatures.md)).
 
 For a site, start with [Give an agent access](quickstart.md#give-an-agent-access): one `Auth` and its route set run
 the bridge with `.bridge(clients, resources, scopes)`: the metadata, the authorization data of the consent page, the
-approval, and the token endpoint, and `routes.agent` checks a bearer token for the site. This page gives the explicit
-path, on the same mechanisms.
+approval, and the token endpoint, and `routes.agent` checks a bearer token for the site. Add `.documents(fetch)` to
+serve clients that you do not configure ([Accept clients of metadata documents](#accept-clients-of-metadata-documents)).
+This page gives the explicit path, on the same mechanisms.
 
 ## How the bridge works
 
@@ -39,8 +40,8 @@ agent. So the active-access page lists each connection apart, and a revocation o
 | Token lifetime | 15 minutes (`grant::LIFETIME_DEFAULT`), and never past the grant deadline |
 | Code challenge | `S256` only ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)) |
 | Resources of one request | One `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)); a token has one audience |
-| Client authentication | None (`token_endpoint_auth_methods_supported: ["none"]`): PKCE binds the code to the client |
-| Clients | Configured clients only |
+| Client authentication | None: PKCE binds the code to the client. A client of a metadata document can use `private_key_jwt` too |
+| Clients | Configured clients, and with `Documents::On`, each client whose `client_id` is the URL of its metadata document |
 | Refresh tokens | One for each token response. Each refresh replaces it, and it ends at the grant deadline |
 
 ## Formats and the revocation window
@@ -94,7 +95,7 @@ Build one `Bridge` from the grants of the authority, the issuer URI, and the cli
 comes from the configuration of the host, never from a request.
 
 ```rust
-use rsauthnz::bridge::{Bridge, Client, Format, Resource, Scope};
+use rsauthnz::bridge::{Bridge, Client, Documents, Format, Resource, Scope};
 use rsauthnz::grant::Grants;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
@@ -111,16 +112,112 @@ let mcp = Resource {
     format: Format::Native,
 };
 let read = Scope { name: "repo.read".into(), action: Id::new("acme", "repo.read")? };
-let bridge = Bridge::new(grants, "https://acme.example", refresh_key, vec![client], vec![mcp], vec![read])?;
+let bridge = Bridge::new(grants, "https://acme.example", refresh_key, vec![client], vec![mcp], vec![read], Documents::Off)?;
 ```
 
 `refresh_key` is the secret key of the refresh tokens: 32 random bytes that custody keeps, the same on each server of
 the authority. A new key ends each refresh token of the earlier key. `Auth` derives it from its site secret.
 
 `Bridge::new` refuses with `Error::Issuer` for an issuer that is not `https://` with no query and no fragment. It
-refuses with `Error::Config` for no client or no resource, more than 32 of a kind (`CONFIGURED_MAX`), or a value that
-is not of its form or is there twice. A redirect URI is `https://`, or `http://` on a loopback address for a native
-application ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), section 7.3). A resource URI is `https://`.
+refuses with `Error::Config` for no resource, no client with `Documents::Off`, more than 32 of a kind
+(`CONFIGURED_MAX`), or a value that is not of its form or is there twice. A redirect URI is `https://`, or `http://` on
+a loopback address for a native application ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), section 7.3). A
+resource URI is `https://`.
+
+A request names a redirect URI of its client exactly. The one exception is the port of a loopback IP literal. A native
+client picks a free port at each start, so `http://127.0.0.1:50123/callback` matches `http://127.0.0.1:33418/callback`
+(RFC 8252, section 7.3). The same holds for `http://[::1]`. The name `localhost` matches
+only as the same text. The redirect goes to the URI of the request, and the token request must name that URI.
+
+## Accept clients of metadata documents
+
+A client that you do not configure can name itself by the `https://` URL of a JSON document that describes it
+([draft-ietf-oauth-client-id-metadata-document-03](https://datatracker.ietf.org/doc/draft-ietf-oauth-client-id-metadata-document/)).
+MCP clients use this. The URL is the `client_id`. The document gives the name, the redirect URIs, and the client
+authentication:
+
+```json
+{"client_id":"https://agent.example/oauth/client.json","client_name":"Build agent","redirect_uris":["http://127.0.0.1:33418/callback"]}
+```
+
+On the short path, give `Auth` a fetch of your host:
+
+```rust
+use rsauthnz::auth::DocumentBody;
+
+let builder = builder.documents(|url| {
+    let url = url.to_owned();
+    async move {
+        // Your HTTP client, under your egress policy. `None` for each failure.
+        let answer = fetch_json(&url).await.ok()?;
+        Some(DocumentBody { bytes: answer.body, max_age: answer.max_age })
+    }
+});
+```
+
+The fetch is your I/O, so your host owns its egress policy. Give the bridge a body only after the fetch completes:
+
+- Follow no redirect, and reach no special-use address ([RFC 6890](https://www.rfc-editor.org/rfc/rfc6890)), such as a
+  loopback or private address of your network.
+- Send `Accept: application/json` and no cookie.
+- Read at most 5 KiB (`bridge::DOCUMENT_BYTES_MAX`), and end at a deadline that covers the body and its decoding.
+- Give `Some(DocumentBody)` only for a `200` answer whose framing, content decoding, and integrity checks passed. Give
+  the `max-age` of its `Cache-Control` field. A truncated body is `None`, also when it starts with complete JSON.
+
+`Auth` keeps the checked documents:
+
+| Rule | Value |
+| --- | --- |
+| Documents | At most 1,024 (`auth::DOCUMENTS_MAX`). A new document replaces one that serves no more, else the one that is due first |
+| Life | The `max-age` of the answer, at least 5 minutes and at most 24 hours (`DOCUMENT_LIFE_MIN`, `DOCUMENT_LIFE_MAX`), and 1 hour with none (`DOCUMENT_LIFE_DEFAULT`) |
+| Fetches | At most 8 at one time (`DOCUMENT_FETCHES_MAX`), and one for each URL. One more request gets `503` with `Retry-After: 1` |
+| A failed fetch | The earlier document of the URL serves until 24 hours after its own fetch. With none, the request refuses |
+| A document that refuses | It removes the earlier document. No refusal stays, so the next request fetches again |
+
+A request that finds a fresh document fetches nothing. A request that drops while its fetch runs frees its place.
+
+On the explicit path, `bridge.document_url(form)` gives the `client_id` of an authorization query or a token request
+when it names a document: the bridge has `Documents::On`, no configured client has that identifier, and it is a
+document URL. Fetch it, check it with `Document::parse(&url, &body, limits)`, and give the `Document` to
+`bridge.authorization` and `bridge.exchange`. Keep your own cache under the same rules.
+
+`Document::parse` checks the URL and the body in this order, and gives the `DocumentError` of the first rule that
+fails. The client fixes its document, and the next request fetches it again.
+
+| `DocumentError` | Rule |
+| --- | --- |
+| `Url` | The URL is `https://`, with a host, no userinfo, a path other than `/`, no `.` or `..` segment, and no query or fragment, in at most 512 characters |
+| `Fetch` | The host gave no complete body (`Auth` only) |
+| `Size` | The body has at most 5 KiB |
+| `Form` | The body is a JSON object within the limits, and each member that the bridge reads has its type |
+| `ClientId` | `client_id` is the URL, as the same text |
+| `Secret` | No `client_secret`, `client_secret_expires_at`, or private key of a JWK |
+| `Redirect` | `redirect_uris` names 1 to 32 redirect URIs |
+| `Name` | `client_name`, if present, passes the [text check](parser-limits.md#text-shown-to-a-person) and has at most 64 bytes. With none, the name is the host |
+| `Method` | The methods name no shared secret, and name `none` or `private_key_jwt`. `private_key_jwt` needs an inline `jwks` with a key of `ES256`, `Ed25519`, or `ML-DSA-65`. A `jwks_uri` refuses |
+| `Grant` | `grant_types`, if present, names `authorization_code`, and `response_types`, if present, names `code` |
+
+The name of a document is the claim of the client. `authorization.described()` gives the host of its URL, such as
+`agent.example`, and `None` for a configured client. Show that host beside the name on the consent page.
+
+### Authenticate with `private_key_jwt`
+
+A document whose `token_endpoint_auth_methods_supported` names `private_key_jwt` has a key in `jwks`. Its client then
+sends a new client assertion ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)) in each token request, also in each
+refresh: `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer` (`bridge::ASSERTION_TYPE`) and
+`client_assertion=<JWT>`. The bridge checks the assertion before any other check of the request:
+
+| Part | Rule |
+| --- | --- |
+| Signature | A key of `jwks` with `ES256`, `Ed25519`, `EdDSA`, or `ML-DSA-65` (`bridge::ASSERTION_ALGORITHMS`). A `kid` selects the key when `jwks` has more than one |
+| `typ` | None, `JWT`, or `client-authentication+jwt` |
+| `iss`, `sub` | The `client_id` |
+| `aud` | The issuer of the bridge, as its only value. The URL of the token endpoint refuses |
+| `iat`, `exp` | `iat` at most 30 seconds ahead, and `exp` later than now and at most 300 seconds after `iat` (`bridge::ASSERTION_LIFETIME_MAX`) |
+| `jti` | 1 to 256 bytes. The commit of the token inserts its record, so an assertion serves one request |
+
+The server metadata names `private_key_jwt` and these algorithms when the bridge has `Documents::On`. A client of a
+document with no `private_key_jwt` sends no assertion. A configured client sends none either.
 
 ## Serve the metadata
 
@@ -132,7 +229,8 @@ An MCP client finds the bridge from the resource. Serve these documents with `rs
 | `/.well-known/oauth-protected-resource` and the path of the resource (`rsauthnz_http::bridge::RESOURCE_METADATA`) | `bridge.resource_metadata(resource)` ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)) |
 
 The server metadata advertises the `S256` code challenge, the `iss` parameter, no client authentication, the scopes,
-and the type of the authorization details. The resource metadata names the issuer as its authorization server.
+and the type of the authorization details. With `Documents::On`, it also names `private_key_jwt` with its algorithms
+and `client_id_metadata_document_supported`. The resource metadata names the issuer as its authorization server.
 
 A resource answers a request with no valid token with `rsauthnz_http::bridge::unauthorized(metadata_url, had_token)`:
 `401 Unauthorized` and `WWW-Authenticate: Bearer resource_metadata="<metadata_url>"`, with `error="invalid_token"`
@@ -140,12 +238,13 @@ when the request had a token.
 
 ## Serve the authorization endpoint
 
-1. On a `GET` of the authorization endpoint, call `bridge.authorization(query)` with the query of the request, with no
-   `?`. It gives an `Authorization`, or a `bridge::Refusal`. Answer a refusal with
-   `rsauthnz_http::bridge::refusal(refusal)`.
+1. On a `GET` of the authorization endpoint, call `bridge.authorization(query, document)` with the query of the
+   request, with no `?`, and the document of its client, or `None` for a configured client. It gives an
+   `Authorization`, or a `bridge::Refusal`. Answer a refusal with `rsauthnz_http::bridge::refusal(refusal)`.
 2. Sign the human in first, if the request has no session. Then show the consent page: `authorization.client().name`,
-   `authorization.resource().uri`, and the actions of `authorization.requested()`. A requested action from a scope
-   value names no resource. An action from the authorization details names its resource.
+   the host of `authorization.described()` for a client of a document, `authorization.resource().uri`, and the actions
+   of `authorization.requested()`. A requested action from a scope value names no resource. An action from the
+   authorization details names its resource.
 3. When the human declines, redirect to `authorization.deny()` with `rsauthnz_http::bridge::client_redirect`. Commit
    nothing.
 4. When the human approves, get a fresh user verification of the session ([Fresh user
@@ -179,8 +278,9 @@ no redirect is safe. Each later refusal goes to the redirect URI of the client w
 
 1. Read the form body with `rsauthnz_http::bridge::token_body(&request)`: a `POST` of
    `application/x-www-form-urlencoded` of at most 8 KiB (`bridge::REQUEST_BYTES_MAX`).
-2. Call `bridge.exchange(store, body, &issuer_handle, &policy, now, &mut random, &mut driver).await`. It gives a
-   `bridge::Exchange`. The grant type of the body is `authorization_code` or `refresh_token`.
+2. Call `bridge.exchange(store, body, proof, document, &issuer_handle, &policy, now, &mut random, &mut driver).await`,
+   with the DPoP proof or `None`, and the document of the client or `None`. It gives a `bridge::Exchange`. The grant
+   type of the body is `authorization_code` or `refresh_token`.
 3. For `Exchange::Issue(pending)`, sign `pending.to_be_signed()` with the issuer key in custody, call
    `pending.finish(&signature, &mut budget)`, and commit the proposal. `awaiting.release(outcome)` gives the
    `Token`. Answer with `rsauthnz_http::bridge::token(&token)`.
@@ -308,7 +408,10 @@ token, or a byte of the request.
 | Error | OAuth code | Cause |
 | --- | --- | --- |
 | `Malformed` | `invalid_request` | The request is not form encoding within its bound, repeats or lacks a parameter, or has a `state` over 512 bytes |
-| `Client` | `invalid_client` | The client is not a configured client. The token endpoint answers `401` |
+| `Client` | `invalid_client` | The client is not a configured client or the client of its document, or a client that needs no assertion sends one. The token endpoint answers `401` |
+| `Document(error)` | `invalid_client` | The metadata document of the client refused (`bridge::DocumentError`) |
+| `Assertion(error)` | `invalid_client` | The client assertion of a `private_key_jwt` client is missing or refused: the `jose::Error` names the cause |
+| `AssertionUsed` | `invalid_client` | The client assertion was used before, or is from before the replay floor of the store. Make a new assertion |
 | `Unauthorized` | `invalid_client` | The caller of introspection gave no HTTP Basic credentials of a resource of reference tokens, or a wrong secret. The endpoint answers `401` with `WWW-Authenticate: Basic` |
 | `Redirect` | `invalid_request` | The redirect URI is not a redirect URI of the client, or not the redirect URI of the code |
 | `ResponseType` | `unsupported_response_type` | The response type is not `code` |
@@ -333,12 +436,15 @@ token, or a byte of the request.
 
 | Operation | Gives |
 | --- | --- |
-| `Bridge::new(grants, issuer, refresh_key, clients, resources, scopes)` | The bridge |
-| `bridge.authorization(query)` | The checked `Authorization`, or a `Refusal` |
+| `Bridge::new(grants, issuer, refresh_key, clients, resources, scopes, documents)` | The bridge, with `Documents::On` or `Documents::Off` |
+| `bridge.document_url(form)` | The `client_id` of a query or a token request that names a metadata document, or `None` |
+| `Document::parse(url, body, limits)` | The checked `Document`, or a `DocumentError` |
+| `bridge.authorization(query, document)` | The checked `Authorization`, or a `Refusal` |
+| `auth.authorization_request(query).await` | On the short path: the document first when it is due, then the `Authorization` or the `Refusal` |
 | `bridge.approve(&fresh, &authorization, &permissions, deadline, &policy, now, &mut random, &mut driver)` | The proposal of the approval and its `Approved` |
 | `approved.release(outcome)` | The redirect to the client |
 | `authorization.deny()` | The redirect with `access_denied` |
-| `bridge.exchange(store, body, proof, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token, with the DPoP proof `proof` or `None` |
+| `bridge.exchange(store, body, proof, document, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token, with the DPoP proof `proof` or `None`, and the document of the client or `None` |
 | `jose::dpop::Proof::check(proof, method, uri, token, now, &mut budget)` | The checked DPoP `Proof` of a request, with the thumbprint of its key |
 | `pending.finish(&signature, &mut budget)` | The proposal of the exchange and its `Awaiting` |
 | `awaiting.release(outcome)` | The `Token` |
@@ -351,7 +457,9 @@ token, or a byte of the request.
 | `bridge.server_metadata(authorize_url, token_url)`, `bridge.resource_metadata(resource)` | The metadata documents |
 | `bridge::challenge(metadata_url, had_token)` | The value of `WWW-Authenticate` |
 
-`authorization`, the releases, and the metadata are in the `Parse` cost class. `approve`, `exchange`, `bearer`, and
+`authorization`, `document_url`, the releases, and the metadata are in the `Parse` cost class. `Document::parse` is in
+the `Verify` class: one bounded JSON read, the text check of the name, and the check of each P-256 key. `approve`,
+`exchange`, `bearer`, and
 `introspect` are in the `Verify` class: an approval is one policy decision for each permission and its commit, an
 exchange is one keyed lookup, one read of two keys, and its commit, a check is one signature check of the issuer key,
 and an introspection is one digest, one keyed read of the token, and one read of two keys. See [Admit rsauthnz
@@ -363,7 +471,11 @@ work](admission.md).
   the length of its access token, never a token.
 - A code travels only in the redirect, an access token only in a response body and an `Authorization` field, and a
   refresh token only in a response body and a token request. Never put one in a log or a URL of your own.
-- PKCE binds the code to the client that started the request, and the redirect URI must match exactly.
+- PKCE binds the code to the client that started the request, and the redirect URI must match exactly, except for the
+  port of a loopback IP literal.
+- The bridge fetches no URL. Your host fetches each metadata document under its own egress policy, so a `client_id`
+  cannot make the bridge reach your network. The consent page shows the host of the document beside the name that the
+  client claims.
 - The `iss` parameter in each redirect lets a client that uses several authorization servers detect a mix-up.
 - A native token gives access only while its grant and the authority of its owner hold. A JWT gives access until it
   ends at its verifier outside the family: choose `Native` where the resource server can read the store. A reference

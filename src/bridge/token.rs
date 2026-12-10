@@ -31,8 +31,8 @@ use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 
 use super::authorize::{Code, code_key, digest};
 use super::{
-    Bridge, Client, Error, Failure, Format, REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, encode,
-    named, purpose, write_details,
+    ASSERTION_TYPE, Authentication, Bridge, Client, Document, Error, Failure, Format, REQUEST_BYTES_MAX, Resource,
+    URI_BYTES_MAX, details, details_bytes, encode, named, purpose, write_details,
 };
 use crate::agent::{self, Identity};
 use crate::authz::Policy;
@@ -47,7 +47,7 @@ use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Princip
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
-use crate::store::{Kind, Store};
+use crate::store::{Insert, Kind, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use crate::{crypto, jose};
@@ -467,15 +467,22 @@ impl Bridge {
     /// endpoint with no access token ([`dpop::Proof::check`]). Its key then binds the token (`cnf.jkt`, `token_type`
     /// `DPoP`), and for a code, the refresh family too: each refresh of that family needs a proof of the same key. The
     /// commit inserts the record of the proof, so a proof serves one token request.
+    ///
+    /// `document` is the metadata document of a client that is not configured ([`Self::document_url`]). A client of
+    /// [`Authentication::PrivateKeyJwt`] sends `client_assertion_type` [`ASSERTION_TYPE`] and a `client_assertion` in
+    /// each request, which its document checks ([`Error::Assertion`]) before any other check of the request. The commit
+    /// inserts the record of the assertion too, so an assertion serves one token request. Another client sends no
+    /// assertion.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the body, the DPoP proof, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
+        reason = "the store, the body, the DPoP proof, the document, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
     )]
     pub async fn exchange<S: Store>(
         &self,
         store: &mut S,
         body: &[u8],
         proof: Option<&dpop::Proof>,
+        document: Option<&Document>,
         issuer: &Handle,
         policy: &(impl Policy + ?Sized),
         now: Reading,
@@ -493,20 +500,54 @@ impl Bridge {
             "code_verifier",
             "resource",
             "refresh_token",
+            "client_assertion_type",
+            "client_assertion",
         ];
-        let [grant_type, code, redirect_uri, client, verifier, resource, refresh] =
-            form::parameters(body, names, REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
+        let [
+            grant_type,
+            code,
+            redirect_uri,
+            client,
+            verifier,
+            resource,
+            refresh,
+            assertion_type,
+            assertion,
+        ] = form::parameters(body, names, REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
         let grant_type = form::text(&grant_type);
         matches!(grant_type, Some("authorization_code" | "refresh_token")).ok_or(Error::GrantType)?;
-        let client = form::text(&client)
-            .and_then(|id| self.client(id))
+        let (client, document) = form::text(&client)
+            .and_then(|id| self.resolve(id, document))
             .ok_or(Error::Client)?;
+        let private = document.filter(|document| document.authentication() == Authentication::PrivateKeyJwt);
+        let asserted = match private {
+            Some(document) => {
+                let malformed = Error::Assertion(jose::Error::Malformed);
+                (form::text(&assertion_type) == Some(ASSERTION_TYPE)).ok_or(malformed)?;
+                let assertion = form::text(&assertion).ok_or(malformed)?;
+                Some(document.asserted(assertion, &self.issuer, now)?)
+            }
+            None => {
+                (assertion_type.is_none() && assertion.is_none()).ok_or(Error::Client)?;
+                None
+            }
+        };
         let resource = form::text(&resource);
         if grant_type == Some("refresh_token") {
             let refresh = refresh.as_ref().ok_or(Error::Refresh)?;
             return self
                 .refresh(
-                    store, client, refresh, proof, resource, issuer, policy, now, random, driver,
+                    store,
+                    client,
+                    refresh,
+                    proof,
+                    asserted.as_ref(),
+                    resource,
+                    issuer,
+                    policy,
+                    now,
+                    random,
+                    driver,
                 )
                 .await;
         }
@@ -539,7 +580,7 @@ impl Bridge {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte));
         let challenged = cleared(|| crypto::sha256(verifier.as_bytes()));
         (form_valid && challenged == code.challenge).ok_or(Error::Verifier)?;
-        let (grant, reads) = self.granted(store, client, holder, policy, latest).await?;
+        let (grant, reads) = self.granted(store, &client.id, holder, policy, latest).await?;
         let resource = self.target(resource, &grant).ok_or(Error::Target)?;
         let operation = operation(TOKEN_FORM, authority, &value);
         let request = Value::Array(vec![
@@ -589,7 +630,10 @@ impl Bridge {
             })
             .map_err(Error::Transition)?;
         if let Some(proof) = proof {
-            super::join(store, &mut proposal, proof, now).await?;
+            super::join(store, &mut proposal, &super::insert(proof, now)?, Error::ProofUsed).await?;
+        }
+        if let Some(insert) = &asserted {
+            super::join(store, &mut proposal, insert, Error::AssertionUsed).await?;
         }
         let holder = Party {
             client: &code.client,
@@ -602,11 +646,11 @@ impl Bridge {
         )?)
     }
 
-    /// The refresh with the refresh token `presented` of `client` and the DPoP proof `proof`, as [`Self::exchange`]
-    /// describes it.
+    /// The refresh with the refresh token `presented` of `client`, the DPoP proof `proof`, and the replay insert
+    /// `asserted` of the client assertion, as [`Self::exchange`] describes it.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the client, the token, the proof, the resource, the issuer key, the policy, the time, the generator, and the driver are each one input of one refresh"
+        reason = "the store, the client, the token, the proof, the assertion, the resource, the issuer key, the policy, the time, the generator, and the driver are each one input of one refresh"
     )]
     async fn refresh<S: Store>(
         &self,
@@ -614,6 +658,7 @@ impl Bridge {
         client: &Client,
         presented: &SecretString,
         proof: Option<&dpop::Proof>,
+        asserted: Option<&Insert>,
         resource: Option<&str>,
         issuer: &Handle,
         policy: &(impl Policy + ?Sized),
@@ -649,7 +694,7 @@ impl Bridge {
             (Some(_), None) => return Err(Error::Binding.into()),
             (None, proof) => proof.map(|proof| *proof.thumbprint()),
         };
-        let (grant, reads) = self.granted(store, client, family.holder(), policy, latest).await?;
+        let (grant, reads) = self.granted(store, &client.id, family.holder(), policy, latest).await?;
         let resource = self.target(resource, &grant).ok_or(Error::Target)?;
         let request = Value::Array(vec![
             authority.to_cbor(),
@@ -684,7 +729,10 @@ impl Bridge {
             .map_err(Error::Transition)?;
         proposal.until(end.min(grant.deadline));
         if let Some(proof) = proof {
-            super::join(store, &mut proposal, proof, now).await?;
+            super::join(store, &mut proposal, &super::insert(proof, now)?, Error::ProofUsed).await?;
+        }
+        if let Some(insert) = asserted {
+            super::join(store, &mut proposal, insert, Error::AssertionUsed).await?;
         }
         let bound = bound.as_ref();
         Ok(self.issue(
@@ -701,12 +749,12 @@ impl Bridge {
         )?)
     }
 
-    /// The current grant of the client agent of `holder`, which must be a client agent of `client`, at `latest`, and
-    /// the reads of its identity, the anchor of the agents of its owner, its grant, and the policy version.
+    /// The current grant of the client agent of `holder`, which must be a client agent of the client `client`, at
+    /// `latest`, and the reads of its identity, the anchor of the agents of its owner, its grant, and the policy version.
     async fn granted<S: Store>(
         &self,
         store: &mut S,
-        client: &Client,
+        client: &str,
         holder: Party<'_>,
         policy: &(impl Policy + ?Sized),
         latest: Duration,
@@ -719,7 +767,7 @@ impl Bridge {
             .map_err(Failure::Store)?;
         let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
         let current = Identity::parse(holder.agent, &identity, self.grants.limits).ok_or(Error::Record)?;
-        let client_holder = agent::Holder::Client(client.id.as_str().into());
+        let client_holder = agent::Holder::Client(client.into());
         (current.holder == client_holder && current.owner == *holder.owner).ok_or(Error::Record)?;
         // The one stop of the owner ended the anchor record that the identity binds.
         current
@@ -1069,14 +1117,14 @@ impl Bridge {
             return Ok(INACTIVE.to_vec());
         };
         let reference = Reference::parse(&record.data, self.grants.limits).ok_or(Error::Record)?;
-        let client = self.client(&reference.client);
-        let (Some(client), true) = (
-            client,
-            reference.audience == resource.audience && latest < reference.expires,
-        ) else {
+        let active = reference.audience == resource.audience && latest < reference.expires;
+        if !active || !self.known(&reference.client) {
             return Ok(INACTIVE.to_vec());
-        };
-        let grant = match self.granted(store, client, reference.holder(), policy, latest).await {
+        }
+        let grant = match self
+            .granted(store, &reference.client, reference.holder(), policy, latest)
+            .await
+        {
             Ok((grant, _)) => grant,
             Err(Failure::Refused(Error::Grant(_))) => return Ok(INACTIVE.to_vec()),
             Err(failure) => return Err(failure),
