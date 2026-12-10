@@ -21,7 +21,7 @@ use crate::time::{Reading, ReadingSource};
 
 /// The name of the stored form of evidence. Each change of the form gets a new name. After the first release, the
 /// reader keeps each released form.
-const FORM: &str = "rsauthnz.evidence.6";
+const FORM: &str = "rsauthnz.evidence.7";
 
 /// The facts that one authentication proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,10 +55,13 @@ pub struct Artifact {
     /// whose request proved no key.
     pub(crate) confirmation: Option<[u8; 32]>,
     pub(crate) digest: [u8; 32],
-    /// The end of the credential, or the end of the previous issuer key that verified it when that is earlier.
+    /// The end of the credential, or the end of the other issuer key that verified it when that is earlier.
     pub(crate) end: Duration,
     /// The algorithm of the issuer key that verified the credential.
     pub(crate) algorithm: Algorithm,
+    /// The COSE Key Thumbprint of the issuer key that verified the credential: the retired set can name it
+    /// ([`Retired::issuer_accepts`](crate::retire::Retired::issuer_accepts)).
+    pub(crate) issuer: [u8; 32],
 }
 
 impl Artifact {
@@ -66,6 +69,12 @@ impl Artifact {
     #[must_use]
     pub const fn claims(&self) -> &Claims {
         &self.claims
+    }
+
+    /// The COSE Key Thumbprint of the issuer key that verified the credential.
+    #[must_use]
+    pub const fn issuer_key(&self) -> &[u8; 32] {
+        &self.issuer
     }
 
     /// The SHA-256 digest of the signed content of the credential: its COSE `Sig_structure`, with no signature. One
@@ -76,7 +85,7 @@ impl Artifact {
     }
 
     /// The end of the authority of the credential, as the time since the Unix epoch: the end of the credential, or the
-    /// end of the previous issuer key that verified it ([`Profile::with_previous`](crate::credential::Profile::with_previous))
+    /// end of the other issuer key that verified it ([`Profile::with_key`](crate::credential::Profile::with_key))
     /// when that is earlier.
     #[must_use]
     pub const fn end(&self) -> Duration {
@@ -273,7 +282,7 @@ impl Evidence {
         self.artifact.as_ref().map(|artifact| artifact.end)
     }
 
-    /// The canonical CBOR form: the array `["rsauthnz.evidence.6", subject, method, time, user
+    /// The canonical CBOR form: the array `["rsauthnz.evidence.7", subject, method, time, user
     /// verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The
     /// name gives the version of the form. The method, the binding,
     /// the algorithm, and the backup state are numbers, with `null` for no binding, for no
@@ -282,9 +291,10 @@ impl Evidence {
     /// bound in the same form or `null` when it is unknown, the source as a number, and the bound of a measured
     /// reading relative to its reference in the same form, or `null` for another reading. The artifact
     /// is `null`, or `[issuer, audience, subject, owner, revision, purpose, serial, not before,
-    /// expires, confirmation, digest, end, algorithm]`, with `null` for no owner, for no grant revision, and for
-    /// no start, each time as `[seconds, nanoseconds]`, and the algorithm of the issuer key as a number. The confirmation is the COSE Key
-    /// Thumbprint of the `cnf` key, or `null` for a bearer token.
+    /// expires, confirmation, digest, end, algorithm, issuer key]`, with `null` for no owner, for no grant revision, and
+    /// for no start, each time as `[seconds, nanoseconds]`, and the algorithm of the issuer key as a number. The
+    /// confirmation is the COSE Key Thumbprint of the `cnf` key, or `null` for a bearer token, and the issuer key is the
+    /// COSE Key Thumbprint of the issuer key that verified the credential.
     #[must_use]
     pub fn to_cbor(&self) -> Value<'_> {
         Value::Array(vec![
@@ -315,6 +325,7 @@ impl Evidence {
                     digest,
                     end,
                     algorithm,
+                    issuer,
                 } = artifact;
                 let (owner, revision) = match &claims.subject {
                     Subject::Agent { owner, revision, .. } => (owner.to_cbor(), Value::Unsigned(*revision)),
@@ -336,6 +347,7 @@ impl Evidence {
                     Value::Bytes(digest),
                     duration_to_cbor(*end),
                     Value::Unsigned(algorithm.number()),
+                    Value::Bytes(issuer),
                 ])
             }),
             match self.backup {
@@ -446,6 +458,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         Value::Bytes(digest),
         end,
         Value::Unsigned(algorithm),
+        Value::Bytes(issuer_key),
     ] = items.as_slice()
     else {
         return None;
@@ -484,6 +497,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         digest: (*digest).try_into().ok()?,
         end,
         algorithm: Algorithm::from_number(*algorithm)?,
+        issuer: (*issuer_key).try_into().ok()?,
     })
 }
 

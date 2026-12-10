@@ -47,7 +47,8 @@ The CLI of an account enrolls in the shape of OAuth device authorization ([RFC
 secret from the human.
 
 On a site of the short path, the route set serves each step below. Give the custody of the issuer key to the builder:
-`Auth::builder(…).issuer(custody)`. The build opens or makes the issuer key `auth::ISSUER_KEY` there, and opens the
+`Auth::builder(…).issuer(custody)`. The build opens or makes the issuer key `auth::ISSUER_KEY` there, or the key of the
+latest rotation ([Rotate the issuer key](custody.md#rotate-the-issuer-key)), and opens the
 CLI authority `rsauthnz:cli`, whose owner and origin are
 `rsauthnz:site`, so a CLI proves each call for the audience `rsauthnz:site`. The page calls `cliRequest(code)` and
 `cliApprove(code, accountId)` of the [browser adapter](browser-adapter.md#the-short-path), and a route of the
@@ -325,6 +326,7 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
 | `cli::Error::Credential` | The proof can be longer than its bound, or the signature of custody does not verify with the key of the handle | A refused signature shows a fault of custody or another key |
 | `local::Error::Challenge` | The binding holds no pending challenge, another one, or one whose end passed | Refuse the call. The CLI asks for a new challenge, and makes a new call |
 | `local::Error::Retired` | The authority retired each component of the CLI key or of the issuer key. The admission reads the retired set with the challenge ([Retire a broken algorithm](algorithm-retirement.md)) | Refuse the call. The CLI enrolls again with a key of an accepted algorithm |
+| `local::Error::IssuerRetired` | An emergency rotation retired the issuer key of the CLI credential, and the credential is from its time of compromise or later ([Rotate the issuer key](custody.md#rotate-the-issuer-key)) | Refuse the call. The CLI enrolls again |
 | `local::Error::NotEnrolled` | No binding with a valid CLI credential holds the credential, the administrator, or the account and key, or the binding of its serial holds another credential. Also an unlink by the CLI of an account | Refuse the call |
 | `local::Error::Name` | The name of the CLI is empty, longer than 64 bytes, or fails the [text check](parser-limits.md#text-shown-to-a-person) | Give the name in NFC, with no control or format character |
 | `local::Error::Request` | No open request has the user code and the device code: it ended, a finish consumed it, the codes differ, or it has the form of an earlier version | Make a new request |

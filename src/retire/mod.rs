@@ -13,6 +13,10 @@
 //!   validity, and a later one ends.
 //! - **Composites.** A composite stays valid while one of its components stays accepted, because both signatures must
 //!   verify. Its evidence then names the remaining guarantee, such as post-quantum only.
+//! - **Issuer keys.** An emergency rotation of the issuer key of a site ([`crate::auth`]) adds the replaced key to the
+//!   set by its COSE Key Thumbprint, with its time of compromise. Each check of an artifact of that key then refuses,
+//!   except a credential that a record pins and that the key signed before the time of compromise, such as the
+//!   credential of a CLI binding ([`Retired::issuer_accepts`]).
 //! - **Paths to enroll again.** A recovery code is a keyed digest, so it depends on no public-key algorithm, and it
 //!   installs a passkey of an accepted algorithm. An agent rotates its key under its accepted composite.
 //!
@@ -60,10 +64,16 @@ pub struct Retirement {
     pub compromise: Option<Duration>,
 }
 
-/// The retired set of an authority: at most one retirement of each primitive, in the order of the primitives.
+/// The most issuer keys that a retired set names: the bound of the keys of the issuer record of a site.
+pub const KEYS_MAX: usize = 7;
+
+/// The retired set of an authority: at most one retirement of each primitive, in the order of the primitives, and at
+/// most [`KEYS_MAX`] retired issuer keys, in the order of their thumbprints.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Retired {
     retirements: Vec<Retirement>,
+    /// The COSE Key Thumbprint of each retired issuer key, and its time of compromise in whole seconds.
+    pub(crate) keys: Vec<([u8; 32], Duration)>,
     /// The version of the record, or `None` for an authority that retired nothing.
     version: Option<AuthorityVersion>,
 }
@@ -113,6 +123,19 @@ impl Retired {
         })
     }
 
+    /// Whether the set accepts an artifact of the issuer key with the COSE Key Thumbprint `kid`. `pinned` is the issue
+    /// time of an artifact whose exact bytes a record holds, such as the credential of a CLI binding, or `None` for
+    /// another artifact. A retired key accepts only a pinned artifact from before its time of compromise.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn issuer_accepts(&self, kid: &[u8; 32], pinned: Option<Duration>) -> bool {
+        self.keys
+            .iter()
+            .find(|(key, _)| key == kid)
+            .is_none_or(|(_, compromise)| pinned.is_some_and(|issued| issued < *compromise))
+    }
+
     /// Whether the set retires no primitive of `algorithm` for a signature of now.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -134,8 +157,8 @@ impl Retired {
     }
 
     /// The set of the record `record`, `["rsauthnz.retired.1", [[primitive, compromise], ...]]` with the number of each
-    /// primitive and its time of compromise in whole seconds or null, or the empty set for no record. `None` for
-    /// another form within `limits`.
+    /// primitive and its time of compromise in whole seconds or null, and a third item `[[kid, compromise], ...]` when
+    /// the set retires an issuer key, or the empty set for no record. `None` for another form within `limits`.
     pub(crate) fn parse(record: Option<&Record>, limits: Limits) -> Option<Self> {
         let Some(record) = record else {
             return Some(Self::default());
@@ -151,9 +174,23 @@ impl Retired {
         let Value::Array(items) = &value else {
             return None;
         };
-        let [Value::Text(FORM), Value::Array(listed)] = items.as_slice() else {
-            return None;
+        let (listed, keys) = match items.as_slice() {
+            [Value::Text(FORM), Value::Array(listed)] => (listed, &[][..]),
+            [Value::Text(FORM), Value::Array(listed), Value::Array(keys)] if !keys.is_empty() => (listed, &keys[..]),
+            _ => return None,
         };
+        (keys.len() <= KEYS_MAX).then_some(())?;
+        let keys = keys.iter().map(|key| match key {
+            Value::Array(pair) => match pair.as_slice() {
+                [Value::Bytes(kid), Value::Unsigned(compromise)] => {
+                    Some(((*kid).try_into().ok()?, Duration::from_secs(*compromise)))
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let keys: Vec<([u8; 32], Duration)> = keys.collect::<Option<_>>()?;
+        keys.is_sorted_by(|a, b| a.0 < b.0).then_some(())?;
         (listed.len() <= Primitive::ALL.len()).then_some(())?;
         let mut retirements = Vec::with_capacity(listed.len());
         for item in listed {
@@ -179,6 +216,7 @@ impl Retired {
             .then_some(())?;
         Some(Self {
             retirements,
+            keys,
             version: None,
         })
     }
@@ -197,12 +235,49 @@ impl Retired {
                 ])
             })
             .collect();
-        cbor::encode(
-            &Value::Array(vec![Value::Text(FORM), Value::Array(listed)]),
-            Limits::FORM,
-        )
-        .expect("the form has no map and no simple value")
-        .into_boxed_slice()
+        let mut form = vec![Value::Text(FORM), Value::Array(listed)];
+        if !self.keys.is_empty() {
+            let keys = self
+                .keys
+                .iter()
+                .map(|(kid, compromise)| Value::Array(vec![Value::Bytes(kid), Value::Unsigned(compromise.as_secs())]));
+            form.push(Value::Array(keys.collect()));
+        }
+        cbor::encode(&Value::Array(form), Limits::FORM)
+            .expect("the form has no map and no simple value")
+            .into_boxed_slice()
+    }
+
+    /// Adds to `proposal` the write of this set at `key`, the key of the set of `authority`, after its read at the
+    /// version of the set, and names the set as an anchor of the authority in `plan`.
+    pub(crate) fn write(
+        &self,
+        key: Key,
+        authority: &Id<Authority>,
+        proposal: &mut Proposal,
+        plan: &mut Plan,
+        driver: &mut Driver,
+    ) -> Result<(), Error> {
+        let serial = match &self.version {
+            Some(version) => {
+                plan.replaced.push(key.clone());
+                driver.allocate_after(version)
+            }
+            None => driver.allocate(),
+        };
+        let serial = serial.map_err(Error::Driver)?;
+        let version =
+            AuthorityVersion::new(authority.clone(), &serial.to_be_bytes()).expect("a coordinate of 8 bytes is valid");
+        proposal
+            .change(Change::Write {
+                key: key.clone(),
+                version,
+                end: None,
+                data: self.form(),
+            })
+            .map_err(Error::Transition)?;
+        plan.anchors.push((key, Role::Authority(authority.clone())));
+        Ok(())
     }
 }
 
@@ -326,26 +401,8 @@ impl Retirements {
             .map_err(Error::Transition)?;
         proposal.until(operator.deadline());
         let mut plan = Plan::default();
-        let serial = match &retired.version {
-            Some(version) => {
-                plan.replaced.push(key.clone());
-                driver.allocate_after(version)
-            }
-            None => driver.allocate(),
-        };
-        let serial = serial.map_err(Error::Driver)?;
-        let version = AuthorityVersion::new(self.authority.clone(), &serial.to_be_bytes())
-            .expect("a coordinate of 8 bytes is valid");
         retired.retirements.insert(at, retirement);
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version,
-                end: None,
-                data: retired.form(),
-            })
-            .map_err(Error::Transition)?;
-        plan.anchors.push((key, Role::Retired(self.authority.clone())));
+        retired.write(key, &self.authority, &mut proposal, &mut plan, driver)?;
         Ok((proposal, plan))
     }
 }

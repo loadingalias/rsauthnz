@@ -1012,10 +1012,9 @@ impl Authority {
         .into_boxed_slice()
     }
 
-    /// The CLI binding of the record `record`, after a check that the grant and the issuer custody of the authority bound
-    /// it. A rotation of the issuer key keeps each binding of the earlier key: its credential verifies under the
-    /// profile of the authority until the previous key ends ([`Authority::with_previous`]), and then the CLI enrolls
-    /// again.
+    /// The CLI binding of the record `record`, after a check that the grant of the authority bound it. A rotation of the
+    /// issuer key keeps each binding of an earlier key: its credential verifies while the profile of the authority
+    /// holds that key ([`Authority::with_key`]), and then the CLI enrolls again.
     pub(super) fn decode_account(&self, record: &Record) -> Result<Account, Error> {
         let value = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = &value else {
@@ -1025,7 +1024,7 @@ impl Authority {
             Value::Text(ACCOUNT_FORM),
             owner,
             origin,
-            Value::Bytes(issuer),
+            Value::Bytes(_),
             Value::Bytes(kid),
             Value::Unsigned(expires),
             Value::Bytes(holder),
@@ -1039,7 +1038,6 @@ impl Authority {
         let owner = Id::<Human>::from_cbor(owner).map_err(|_| Error::Record)?;
         let origin = Id::from_cbor(origin).map_err(|_| Error::Record)?;
         (owner == self.grant.owner && origin == self.grant.origin).ok_or(Error::Grant)?;
-        (*issuer == self.issuer.id().to_bytes()).ok_or(Error::Issuer)?;
         Ok(Account {
             epoch: Epoch::parse(epoch).ok_or(Error::Record)?,
             kid: (*kid).try_into().map_err(|_| Error::Record)?,

@@ -376,7 +376,7 @@ impl Grants {
 
     /// The profile that verifies the agent credentials of this authority at `audience`, with the issuer key `key`
     /// and the purpose [`purpose`]. Give its evidence to [`crate::authz::check_agent`]. During a rotation of the issuer
-    /// key, add the previous key with [`credential::Profile::with_previous`].
+    /// key, add the previous key with [`credential::Profile::with_key`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///

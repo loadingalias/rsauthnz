@@ -35,13 +35,13 @@ with `Error::Cose(cose::Error::AlgorithmMismatch)`. rsauthnz tries no other key 
 
 Each artifact names its issuer key with the `kid` of its protected bucket. The `kid` is the COSE Key Thumbprint of
 the key ([RFC 9679](https://www.rfc-editor.org/rfc/rfc9679)), with SHA-256: `TrustedKey::kid()`. During a rotation
-of the issuer key, `profile.with_previous(previous_key, until)` adds the key that the current key replaced. `until` is
-the time from which no artifact of the previous key is valid. The `kid` selects one of the two keys, and the
-signature check uses only that key. A check whose reading can be at or after `until` refuses an artifact of the
-previous key with `cose::Error::KeyId`. This also holds for `possession` through a `Verified` value that you kept
-from an earlier reading, and the evidence of a credential of the previous key ends at `until`. Thus a retired key
-that leaks later signs nothing that verifies.
-`with_previous` refuses a key of another algorithm with `Error::Profile`, so a header never selects an algorithm.
+of the issuer key, `profile.with_key(key, until)` adds another key of the issuer, such as the key that the current key
+replaced or the next key. `until` is the time from which no artifact of that key is valid, or `Duration::MAX` for no
+end. The `kid` selects one key, and the signature check uses only that key. A check whose reading can be at or after
+`until` refuses an artifact of that key with `cose::Error::KeyId`. This also holds for `possession` through a
+`Verified` value that you kept from an earlier reading, and the evidence of a credential of that key ends at `until`.
+Thus a replaced key that leaks later signs nothing that verifies.
+`with_key` refuses a key of another algorithm with `Error::Profile`, so a header never selects an algorithm.
 
 | Issuer key `Algorithm` | Authentication | `cnf` key `Algorithm` | Use |
 | --- | --- | --- | --- |
@@ -320,7 +320,7 @@ claims or the key.
 | Error | Cause |
 | --- | --- |
 | `Cose(cose::Error)` | The COSE layer refused: the decode, the issuer, the audience, the validity interval, a key, the `kid`, the signature, or the signature budget. [Verify COSE and CWT artifacts](verification.md#errors) gives each cause |
-| `Profile` | A key is the SLH-DSA trust-root key, the `cnf` key has another authentication than the issuer key, or the previous key of `with_previous` has another algorithm than the current key |
+| `Profile` | A key is the SLH-DSA trust-root key, the `cnf` key has another authentication than the issuer key, or a key of `with_key` has another algorithm than the current key |
 | `Size` | The artifact or proof is longer than 8,192 bytes, a draft can be longer, or a proof draft has a credential or a challenge longer than 8,192 bytes |
 | `Claims` | A claim is missing, has the wrong form, or is not a claim of this format |
 | `Purpose` | The purpose of the artifact is not the purpose of the profile |

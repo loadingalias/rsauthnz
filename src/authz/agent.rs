@@ -81,6 +81,9 @@ pub async fn check_agent<S: Store>(
         .map_err(Failure::Store)?;
     let retired = crate::retire::read(retired.as_ref(), grants.limits).map_err(|_| Error::Record)?;
     let authentication = evidence.remaining(&retired, None).map_err(Error::Retired)?;
+    retired
+        .issuer_accepts(&artifact.issuer, None)
+        .ok_or(Error::IssuerRetired)?;
     let identity = identity.ok_or(Error::NotEnrolled)?;
     let current = Identity::parse(agent, &identity, grants.limits).ok_or(Error::Record)?;
     (current.owner == *owner).ok_or(Error::Owner)?;
@@ -117,6 +120,7 @@ pub async fn check_agent<S: Store>(
         grant: (grant_key, record.version),
         retired: (retired_key.clone(), retired.dependency(retired_key)),
         algorithms: (evidence.algorithm(), artifact.algorithm),
+        issuer: artifact.issuer,
         authentication,
         consumption: None,
         limits: grants.limits,
@@ -191,6 +195,8 @@ pub struct Granted {
     retired: (Key, Dependency),
     /// The algorithm of the proof of the request, and of the issuer key of its credential.
     algorithms: (Option<Algorithm>, Algorithm),
+    /// The COSE Key Thumbprint of the issuer key of its credential.
+    issuer: [u8; 32],
     /// The authentication of the proof that the retired set leaves.
     authentication: Option<Authentication>,
     /// The consumption of the approval of the operation, for a permission with the approval mark
@@ -241,6 +247,7 @@ impl Granted {
         let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         let (proof, issuer) = self.algorithms;
         retired.check(issuer, None).map_err(Error::Retired)?;
+        retired.issuer_accepts(&self.issuer, None).ok_or(Error::IssuerRetired)?;
         if let Some(proof) = proof {
             retired.check(proof, None).map_err(Error::Retired)?;
         }

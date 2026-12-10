@@ -16,6 +16,7 @@ use rsauthnz::jose::dpop::{self, Proof};
 use rsauthnz::limits::SignatureBudget;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
+use rsauthnz::{cose, credential, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{BODY_BYTES_MAX, Routes, done, fields, problem, refuse, reply};
@@ -107,8 +108,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
         if !request.headers().contains_key("signature") {
             return Err(Problem::Unauthorized { token: false });
         }
-        let profile = self.auth.signatures().map_err(problem)?;
-        let checked = verify_signature(profile, request, self.auth.now())?;
+        let verify = |profile: &httpsig::Profile| verify_signature(profile, request, self.auth.now());
+        let checked = match verify(&*self.auth.signatures().map_err(problem)?) {
+            // An unknown issuer key can be the key of a rotation that this server did not load yet.
+            Err(httpsig::Error::Credential(credential::Error::Cose(cose::Error::KeyId)))
+                if self.auth.reload_issuer().await.map_err(problem)? =>
+            {
+                verify(&*self.auth.signatures().map_err(problem)?)?
+            }
+            checked => checked?,
+        };
         self.auth.signed_agent(checked, action, resource).await.map_err(problem)
     }
 

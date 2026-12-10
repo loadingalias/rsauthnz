@@ -21,8 +21,9 @@
 //! authentication [`Evidence`]. An encoded artifact or proof has at most [`MAX_BYTES`] bytes.
 //!
 //! The protected bucket of a credential or a receipt names the issuer key with its `kid`: the COSE Key Thumbprint of
-//! the key ([`TrustedKey::kid`]). A profile holds the current issuer key, and during a rotation also the previous key
-//! until its end ([`Profile::with_previous`]). The `kid` selects one of them, and a missing or unknown `kid` refuses.
+//! the key ([`TrustedKey::kid`]). A profile holds the current issuer key, and during a rotation also the other keys of
+//! the issuer, each until its end ([`Profile::with_key`]). The `kid` selects one of them, and a missing or unknown `kid`
+//! refuses.
 //! Both keys have the algorithm that the audience declares, so a header never selects an algorithm. A proof has no
 //! `kid`.
 //!
@@ -669,15 +670,15 @@ impl ProofDraft {
 /// purpose that the application fixes before it reads an artifact. The algorithm of the issuer key is the profile that
 /// the audience declares. An artifact of another algorithm refuses, and no other key is tried.
 ///
-/// During a rotation of the issuer key, the profile also holds the previous key ([`Profile::with_previous`]). The
-/// protected `kid` of an artifact selects one of the two keys. Both have one algorithm, so the `kid` never selects an
-/// algorithm, and each artifact costs one signature check.
+/// During a rotation of the issuer key, the profile also holds the other keys of the issuer ([`Profile::with_key`]).
+/// The protected `kid` of an artifact selects one key. Each has one algorithm, so the `kid` never selects an algorithm,
+/// and each artifact costs one signature check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     /// The COSE profile, with the current issuer key and the text forms of the issuer and the audience.
     cose: cose::Profile,
-    /// The issuer key that the current key replaced, with the algorithm of the current key, and the end of its trust.
-    previous: Option<(TrustedKey, Duration)>,
+    /// The other keys of the issuer, each with the algorithm of the current key and the end of its trust.
+    others: Vec<(TrustedKey, Duration)>,
     issuer: Id<Authority>,
     audience: Id<Audience>,
 }
@@ -707,7 +708,7 @@ impl Profile {
                 purpose,
                 limits,
             },
-            previous: None,
+            others: Vec::new(),
             issuer,
             audience,
         })
@@ -723,19 +724,20 @@ impl Profile {
         &self.audience
     }
 
-    /// The profile that also verifies the artifacts of `previous`: the issuer key that the key of the profile replaced.
-    /// It verifies them until `until`, the time from which no artifact that `previous` signed is valid. `until` is the
-    /// time since the Unix epoch. A check whose reading can be at or after `until` refuses an artifact of `previous`.
-    /// Thus a retired key that an attacker gets later signs nothing that verifies.
+    /// The profile that also verifies the artifacts of `key`, another key of the issuer, such as a key that a rotation
+    /// replaced or the next key of a rotation. It verifies them until `until`, the time from which no artifact that
+    /// `key` signed is valid, or with no end for [`Duration::MAX`]. `until` is the time since the Unix epoch. A check
+    /// whose reading can be at or after `until` refuses an artifact of `key`. Thus a replaced key that an attacker gets
+    /// later signs nothing that verifies.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
-    /// [`Error::Profile`] if `previous` has another algorithm than the key of the profile.
-    pub fn with_previous(mut self, previous: TrustedKey, until: Duration) -> Result<Self, Error> {
-        (previous.algorithm() == self.cose.key.algorithm()).ok_or(Error::Profile)?;
-        self.previous = Some((previous, until));
+    /// [`Error::Profile`] if `key` has another algorithm than the key of the profile.
+    pub fn with_key(mut self, key: TrustedKey, until: Duration) -> Result<Self, Error> {
+        (key.algorithm() == self.cose.key.algorithm()).ok_or(Error::Profile)?;
+        self.others.push((key, until));
         Ok(self)
     }
 
@@ -756,7 +758,7 @@ impl Profile {
     /// [`Error::Size`] for an artifact longer than [`MAX_BYTES`], and [`Error::Cose`] for each refusal of
     /// [`cose::Profile::verify`], such as [`cose::Error::AlgorithmMismatch`] for an artifact of another profile.
     /// [`Error::Cose`] with [`cose::Error::KeyId`] if the protected bucket has no `kid`, or its `kid` names no key of
-    /// the profile. It is also the error for the previous key when `now` can be at or after the end of that key.
+    /// the profile. It is also the error for another key when `now` can be at or after the end of that key.
     /// [`Error::Form`] for another tag, another protected or unprotected bucket, or another encoding of the claims.
     /// [`Error::Claims`] if a claim is missing, has the wrong form, or is not a claim of this format.
     /// [`Error::Purpose`] for another purpose, and [`Error::Profile`] for a `cnf` key of another class.
@@ -769,7 +771,7 @@ impl Profile {
         if artifact.len() > MAX_BYTES {
             return Err(Error::Size);
         }
-        let (mut until, mut payload, mut signed) = (None, &[][..], [0; 32]);
+        let (mut until, mut payload, mut signed, mut signer) = (None, &[][..], [0; 32], [0; 32]);
         let verified = self.cose.verify_by::<Error>(artifact, now, budget, |sign1| {
             let Some(Value::Bytes(kid)) = sign1.protected().get(4) else {
                 return Err(cose::Error::KeyId.into());
@@ -778,15 +780,14 @@ impl Profile {
                 &self.cose.key
             } else {
                 // The validity check came first, so the reading has a known bound.
-                match &self.previous {
-                    Some((previous, end)) if previous.kid() == *kid && now.latest().is_ok_and(|now| now < *end) => {
-                        until = Some(*end);
-                        previous
-                    }
-                    _ => return Err(cose::Error::KeyId.into()),
-                }
+                let found = (self.others.iter())
+                    .find(|(key, end)| key.kid() == *kid && now.latest().is_ok_and(|now| now < *end));
+                let (key, end) = found.ok_or(cose::Error::KeyId)?;
+                until = Some(*end);
+                key
             };
             envelope(artifact, sign1, key, Some(key.kid()))?;
+            signer = *key.kid();
             payload = sign1.payload();
             signed = crypto::sha256(&cose::to_be_signed(sign1.protected_bytes(), payload));
             Ok(key)
@@ -874,6 +875,7 @@ impl Profile {
             confirmation,
             thumbprint,
             until,
+            kid: signer,
         })
     }
 }
@@ -893,9 +895,11 @@ pub struct Verified<'a, 'p> {
     confirmation: Option<TrustedKey>,
     /// The `jkt` member of the `cnf` claim of a token that a DPoP key binds ([`Draft::bound`]).
     thumbprint: Option<[u8; 32]>,
-    /// The end of the previous issuer key of the profile when that key verified the artifact, or `None` for the
-    /// current key.
+    /// The end of the other issuer key of the profile when that key verified the artifact, or `None` for the current
+    /// key.
     until: Option<Duration>,
+    /// The COSE Key Thumbprint of the issuer key that verified the artifact.
+    kid: [u8; 32],
 }
 
 impl<'a> Verified<'a, '_> {
@@ -947,7 +951,7 @@ impl<'a> Verified<'a, '_> {
     /// agent, the COSE Key Thumbprint of the `cnf` key, and the SHA-256 digest of its bytes. Thus a check of the
     /// evidence ends with the credential ([`authz::check`](crate::authz::check)), and the check of an agent refuses a
     /// key that a rotation replaced ([`authz::check_agent`](crate::authz::check_agent)).
-    /// For a credential of the previous issuer key ([`Profile::with_previous`]), the check refuses at or after the end
+    /// For a credential of another issuer key ([`Profile::with_key`]), the check refuses at or after the end
     /// of that key, also for a [`Verified`] that an earlier reading gave, and the evidence ends there too.
     /// It records no user verification, no phishing resistance, and no device or hardware binding, because the proof
     /// does not show them.
@@ -958,7 +962,7 @@ impl<'a> Verified<'a, '_> {
     ///
     /// [`Error::NoConfirmation`] if the artifact has no `cnf` key. [`Error::Cose`] with [`cose::Error::Expired`],
     /// [`cose::Error::NotYetValid`], or [`cose::Error::Time`] if the credential is not valid at each time that `now`
-    /// permits, and with [`cose::Error::KeyId`] if `now` can be at or after the end of the previous issuer key that
+    /// permits, and with [`cose::Error::KeyId`] if `now` can be at or after the end of the other issuer key that
     /// verified it. [`Error::Size`] for a proof longer than [`MAX_BYTES`], and [`Error::Cose`] for a proof that does
     /// not decode. [`Error::Form`] for a proof with another tag or bucket. [`Error::Proof`] if the proof does not bind
     /// the credential, the audience, and the challenge in the encoding of [`ProofDraft::new`], or has another claim.
@@ -1060,11 +1064,11 @@ impl<'a> Verified<'a, '_> {
         Ok(self.evidence(now, None))
     }
 
-    /// Checks that the credential is valid at each time that `now` permits, and before the end of the previous issuer
-    /// key that verified it.
+    /// Checks that the credential is valid at each time that `now` permits, and before the end of the other issuer key
+    /// that verified it.
     fn valid(&self, now: Reading) -> Result<(), Error> {
         cose::validity(self.claims.not_before, self.claims.expires, now)?;
-        // The validity check proved a known bound. An artifact of the previous issuer key ends with that key.
+        // The validity check proved a known bound. An artifact of another issuer key ends with that key.
         let ended = self
             .until
             .is_some_and(|until| now.latest().is_ok_and(|now| now >= until));
@@ -1093,8 +1097,9 @@ impl<'a> Verified<'a, '_> {
             end: self
                 .until
                 .map_or(self.claims.expires, |until| until.min(self.claims.expires)),
-            // A previous issuer key has the algorithm of the key of the profile.
+            // Each issuer key of the profile has its algorithm.
             algorithm: self.profile.cose.key.algorithm(),
+            issuer: self.kid,
         });
         evidence
     }

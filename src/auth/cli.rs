@@ -7,14 +7,14 @@ use alloc::vec::Vec;
 
 use rscrypto::SecretVec;
 
-use super::{Auth, Error, manage, site_id};
+use super::{Auth, Error, issuer, manage, site_id};
 use crate::account::{Account, FRESH_MAX, Fresh};
 use crate::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use crate::cli::Call;
 use crate::credential::Serial;
 use crate::id::{Human, Id};
 use crate::local::enroll::{CliId, Request, Status};
-use crate::local::{self, Admitted, Authority, Offer};
+use crate::local::{self, Admitted, Offer};
 use crate::passkey;
 use crate::session::Access;
 use crate::store::driver::Plan;
@@ -46,7 +46,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::NoIssuer`] with no issuer key. [`Error::Local`] for a code that is not an open request. The errors of
     /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn cli_request(&self, access: &Access, code: &UserCode) -> Result<Request, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
+        let loaded = self.verifiers()?;
+        let cli = &loaded.cli;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
@@ -72,7 +73,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         access: &Access,
         code: &UserCode,
     ) -> Result<Option<String>, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
+        let loaded = self.verifiers()?;
+        let cli = &loaded.cli;
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
@@ -106,7 +108,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         name: &str,
         loopback: Option<&Loopback>,
     ) -> Result<(UserCode, SecretVec), Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
+        let loaded = self.verifiers()?;
+        let cli = &loaded.cli;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (_, _, random) = slot.parts();
@@ -130,7 +133,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         device: &DeviceCode,
         redirect: Option<&RedirectCode>,
     ) -> Result<Option<(CliId, Account)>, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
+        let loaded = self.verifiers()?;
+        let cli = &loaded.cli;
         let mut store = self.store();
         let status = cli.poll(&mut store, code, device, redirect, self.now()).await?;
         let Status::Approved(id) = status else {
@@ -159,12 +163,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
         redirect: Option<&RedirectCode>,
         account: &Id<Human>,
     ) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
         let now = self.now();
+        let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
-        let draft = cli.finish(store, code, device, redirect, account, now).await?;
-        let signature = self.issuer()?.sign(&draft.to_be_signed(), random)?;
+        let draft = loaded.cli.finish(store, code, device, redirect, account, now).await?;
+        let signature = self.issuer()?.sign(&loaded.signer, &draft.to_be_signed(), random)?;
         let (proposal, plan) = draft.finish(&signature, OperationId::random(random))?;
         let receipt = slot.commit(proposal, plan, now).await?;
         receipt
@@ -183,11 +187,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Custody`] if the custody refuses the signature. [`Error::Fork`] in a copy of the process that a fork
     /// made.
     pub async fn cli_credential(&self, id: &CliId, holder: &[u8; 2017]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
-        let draft = cli
-            .account_credential(&mut self.store(), id, holder, self.now())
+        let now = self.now();
+        let loaded = self.signing(now).await?;
+        let draft = loaded
+            .cli
+            .account_credential(&mut self.store(), id, holder, now)
             .await?;
-        let signature = self.issuer()?.sign(&draft.to_be_signed(), &mut self.random()?)?;
+        let signature = self
+            .issuer()?
+            .sign(&loaded.signer, &draft.to_be_signed(), &mut self.random()?)?;
         Ok(draft.finish(&signature)?)
     }
 
@@ -202,7 +210,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::NoIssuer`] with no issuer key. [`Error::Local`] for a binding that ended or another key. The errors of
     /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn cli_challenge(&self, id: &CliId, holder: &[u8; 2017]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
+        let loaded = self.verifiers()?;
+        let cli = &loaded.cli;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
@@ -232,19 +241,28 @@ impl<S: Store + Journal + Clone> Auth<S> {
         proof: &[u8],
         call: &Call,
     ) -> Result<Admitted, Error<<S as Store>::Error>> {
-        let cli = self.cli()?;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
-        let (proposal, admission) = cli.admit(store, credential, proof, call, now, random).await?;
+        let admitted = self
+            .verifiers()?
+            .cli
+            .admit(store, credential, proof, call, now, random)
+            .await;
+        let (proposal, admission) = match admitted {
+            Err(local::Failure::Refused(local::Error::Credential(error)))
+                if issuer::unknown(&error) && self.reload_issuer().await? =>
+            {
+                self.verifiers()?
+                    .cli
+                    .admit(store, credential, proof, call, now, random)
+                    .await?
+            }
+            admitted => admitted?,
+        };
         let receipt = slot.commit(proposal, Plan::default(), now).await?;
         admission
             .release(&Outcome::Accepted(receipt))
             .ok_or(Error::Outcome(Recovery::Restart))
-    }
-
-    /// The CLI authority, or [`Error::NoIssuer`].
-    fn cli(&self) -> Result<&Authority, Error<<S as Store>::Error>> {
-        self.inner.cli.as_deref().ok_or(Error::NoIssuer)
     }
 }

@@ -653,7 +653,7 @@ impl Issuer {
             limits,
         )?;
         Ok(match &self.previous {
-            Some((previous, until)) => profile.with_previous(previous.trusted.clone(), *until)?,
+            Some((previous, until)) => profile.with_key(previous.trusted.clone(), *until)?,
             None => profile,
         })
     }

@@ -163,6 +163,9 @@ impl Trust {
         evidence
             .remaining(&view.snapshot.retired, None)
             .map_err(grant::Error::Retired)?;
+        (view.snapshot.retired)
+            .issuer_accepts(artifact.issuer_key(), None)
+            .ok_or(grant::Error::IssuerRetired)?;
         let (permission, end) = member
             .grant
             .permission(artifact, action, resource, policy, now, view.latest)?;

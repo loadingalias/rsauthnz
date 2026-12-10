@@ -144,7 +144,8 @@ The check reads the identity of the agent, its grant, and the retired set of the
 
 0. `Retired`: each component of the algorithm of the proof, or of the issuer key of the credential, is retired
    ([Retire a broken algorithm](algorithm-retirement.md)). With one retired component of a composite, the check
-   serves, and `granted.authentication()` names the remaining guarantee, such as `Authentication::PostQuantum`.
+   serves, and `granted.authentication()` names the remaining guarantee, such as `Authentication::PostQuantum`. Then
+   `IssuerRetired`: an emergency rotation retired the issuer key of the credential.
 
 1. `Principal`: the evidence is not of an agent credential of the purpose `rsauthnz:agent` (`grant::purpose()`), or of
    a bearer token of the purpose `rsauthnz:bridge` (`bridge::purpose()`).

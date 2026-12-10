@@ -1298,7 +1298,7 @@ impl Checked {
 
     /// The public key that signed the stream: the key of the source authority, with the fingerprint of the import. When
     /// that key stays behind ([`Report::stayed`]), it verifies the credentials that it signed until they end
-    /// ([`credential::Profile::with_previous`](crate::credential::Profile::with_previous)).
+    /// ([`credential::Profile::with_key`](crate::credential::Profile::with_key)).
     #[must_use]
     pub fn public_key(&self) -> &[u8] {
         &self.public

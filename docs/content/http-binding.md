@@ -41,6 +41,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /passkeys/remove` | `{"id":"…"}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
 | `POST /account/rename` | `{"name":"…","displayName":"…"}` | The names of `GET /session`. A new account name needs a fresh user verification |
 | `POST /invitations` | `{"name":"…"}` | `{"invitation":…}` after the commit: the value for the recipient, in base64url. Needs a policy of invitations |
+| `POST /issuer/rotate` | `{"rotation":"routine"}`, or `{"rotation":"emergency","compromise":"…"}` with the time of compromise in decimal seconds since the Unix epoch | `{}` after the commit of the rotation of the issuer key, with a routine lead of one day ([Rotate the issuer key](custody.md#rotate-the-issuer-key)). Needs a fresh user verification and a permit of `auth::issuer::action()` |
 | `POST /invitation/options` | `{"invitation":"…"}` | The creation options of the first passkey of the invitation |
 | `POST /invitation/finish` | `credential.toJSON()` | `{}` after the commit of the activation. No session: sign in next |
 | `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code, which ends the earlier one. Needs a fresh user verification |

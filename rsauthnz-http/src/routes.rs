@@ -23,6 +23,7 @@
 //! | `POST /passkeys/remove` | `{"id":…}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
 //! | `POST /account/rename` | `{"name":…,"displayName":…}` | The names of `GET /session`. A new account name needs a fresh user verification |
 //! | `POST /invitations` | `{"name":…}` | `{"invitation":…}` after the commit: the value, in base64url, for the recipient |
+//! | `POST /issuer/rotate` | `{"rotation":"routine"}`, or `{"rotation":"emergency","compromise":…}` with the time of compromise in decimal seconds since the Unix epoch | `{}` after the commit of the rotation of the issuer key ([`Auth::rotate_issuer`]). A routine rotation has the lead [`LEAD_DEFAULT`]. Needs a fresh user verification and a permit of [`issuer::action`](rsauthnz::auth::issuer::action) |
 //! | `POST /invitation/options` | `{"invitation":…}` | The creation options of the first passkey of the invitation |
 //! | `POST /invitation/finish` | `credential.toJSON()` | `{}` after the commit of the activation. Then sign in |
 //! | `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code. Needs a fresh user verification |
@@ -73,9 +74,11 @@
 //! [`Routes::agent`], and consumes an approval with [`Auth::approval_consume`]. The application serves the pages
 //! [`AGENT_PAGE`], [`CONSENT_PAGE`], and [`APPROVAL_PAGE`].
 
+use core::time::Duration;
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
 use rsauthnz::agent;
+use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::cbor::Value;
 use rsauthnz::passkey::{self, Assertion};
@@ -179,6 +182,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/passkeys/remove" => self.remove_passkey(&request).await,
             "/account/rename" => self.rename_account(&request).await,
             "/invitations" => self.invite(&request).await,
+            "/issuer/rotate" => self.rotate_issuer(&request).await,
             "/invitation/options" => self.activation_options(&request).await,
             "/invitation/finish" => self.activate(&request).await,
             "/recovery-code" => self.recovery_code(&request).await,
@@ -433,6 +437,24 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         let invitation = self.auth.invite(&access, &name).await.map_err(problem)?;
         reply(|place| place.object(|object| object.member("invitation").base64url(&invitation)))
+    }
+
+    async fn rotate_issuer<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let body = self.site.json_change(request, BODY_BYTES_MAX)?;
+        let rotation = match &*fields(body, ["rotation"])?[0] {
+            "routine" => Rotation::Routine { lead: LEAD_DEFAULT },
+            "emergency" => {
+                let [compromise] = fields(body, ["compromise"])?;
+                let compromise = compromise.parse().map_err(|_| refuse())?;
+                Rotation::Emergency {
+                    compromise: Duration::from_secs(compromise),
+                }
+            }
+            _ => return Err(refuse()),
+        };
+        let (access, _) = self.session(request).await?;
+        self.auth.rotate_issuer(&access, rotation).await.map_err(problem)?;
+        Ok(done())
     }
 
     async fn activation_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {

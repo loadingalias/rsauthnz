@@ -240,7 +240,7 @@ impl Bridge {
 
     /// The profile that verifies the native access tokens of `resource` with the issuer key `key`. Give it to
     /// [`bearer`]. During a rotation of the issuer key, add the previous key with
-    /// [`credential::Profile::with_previous`].
+    /// [`credential::Profile::with_key`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///

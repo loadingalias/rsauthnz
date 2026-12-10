@@ -168,10 +168,10 @@ pub fn keeps_anchor(change: &Entries, held: &[Anchor], state: &State) -> Result<
         if !state.ends(&anchor.key, &anchor.version)? {
             journaled.insert(&anchor.key, &anchor.role);
         }
-        // A name of the directory, an issuer-subject pair, and the retired set of an authority hold no sign-in method, so
+        // A name of the directory, an issuer-subject pair, and a record of an authority hold no sign-in method, so
         // the check protects nothing of them.
         let guarded = !matches!(anchor.role.owner(), Owner::Name(_) | Owner::Provider(_))
-            && !matches!(anchor.role, Role::Retired(_));
+            && !matches!(anchor.role, Role::Authority(_));
         if guarded && ends(&anchor.key) && !owners.contains(&anchor.role.owner()) {
             owners.push(anchor.role.owner());
         }

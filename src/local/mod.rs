@@ -289,7 +289,7 @@ fn cli() -> Id<Purpose> {
 }
 
 /// A local authority that its host grant opened. It holds no secret: custody holds the issuer key.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Authority {
     id: Id<AuthorityKind>,
     grant: HostGrant,
@@ -312,20 +312,35 @@ impl Authority {
         self
     }
 
-    /// The authority whose profile also verifies each CLI credential of the issuer key `previous` until `until`, as the
-    /// time since the Unix epoch: the key that a rotation of the issuer key replaced ([`Profile::with_previous`]). Each
-    /// admission still compares the credential with its binding, so the previous key admits only a credential that the
-    /// authority issued.
+    /// The authority whose profile also verifies each CLI credential of the issuer key `key` until `until`, as the
+    /// time since the Unix epoch: another key of a rotation of the issuer key ([`Profile::with_key`]). Each admission
+    /// still compares the credential with its binding, so another key admits only a credential that the authority
+    /// issued.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
-    /// [`credential::Error::Profile`] if `previous` has another algorithm than the issuer key.
+    /// [`credential::Error::Profile`] if `key` has another algorithm than the issuer key.
     ///
-    /// [`Profile::with_previous`]: credential::Profile::with_previous
-    pub fn with_previous(mut self, previous: TrustedKey, until: Duration) -> Result<Self, credential::Error> {
-        self.profile = self.profile.with_previous(previous, until)?;
+    /// [`Profile::with_key`]: credential::Profile::with_key
+    pub fn with_key(mut self, key: TrustedKey, until: Duration) -> Result<Self, credential::Error> {
+        self.profile = self.profile.with_key(key, until)?;
+        Ok(self)
+    }
+
+    /// The authority that issues with the issuer key `issuer` in custody, and verifies only its credentials: the next
+    /// state of a rotation of the issuer key of a site, before [`Self::with_key`] adds the other keys.
+    pub(crate) fn with_issuer(mut self, issuer: Handle) -> Result<Self, credential::Error> {
+        self.key = issuer.trusted().ok_or(credential::Error::Profile)?;
+        self.profile = credential::Profile::new(
+            self.key.clone(),
+            self.id.clone(),
+            self.grant.origin.clone(),
+            cli(),
+            self.limits,
+        )?;
+        self.issuer = issuer;
         Ok(self)
     }
 
@@ -875,6 +890,9 @@ impl Authority {
         // A retired algorithm of the CLI key or of the issuer key admits no call.
         let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         evidence.retirement(&retired, None).map_err(Error::Retired)?;
+        // The binding holds the exact credential, so its issue time counts against a time of compromise.
+        let issuer = evidence.artifact().map(|artifact| *artifact.issuer_key());
+        (issuer.is_none_or(|kid| retired.issuer_accepts(&kid, Some(verified.issued())))).ok_or(Error::IssuerRetired)?;
         let request = Value::Bytes(call.binding());
         let mut proposal = self.proposal(call.operation().clone(), subject, action, request, now)?;
         if let Some(epoch) = epoch {
@@ -1536,6 +1554,9 @@ pub enum Error {
     /// The authority retired each primitive of the CLI key or of the issuer key ([`crate::retire`]). The CLI enrolls
     /// again with a key of an accepted algorithm.
     Retired(crate::crypto::Primitive),
+    /// An emergency rotation retired the issuer key of the CLI credential, and its binding is from its time of
+    /// compromise or later ([`crate::auth::issuer`]). The CLI enrolls again.
+    IssuerRetired,
     /// This build on this CPU cannot encode or decode a bootstrap value with data-independent timing, as on an AArch64
     /// target where rscodec cannot detect DIT. Build with `-C target-feature=+dit` for a CPU with DIT.
     Dit,
@@ -1612,6 +1633,7 @@ impl fmt::Display for Error {
         match self {
             Self::Form => f.write_str("the text is not a bootstrap value"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, an algorithm of the call"),
+            Self::IssuerRetired => f.write_str("the authority retired the issuer key of the CLI credential"),
             Self::Dit => f.write_str("this build cannot handle a bootstrap value with data-independent timing"),
             Self::Grant => f.write_str("the host grant is not the grant of the authority"),
             Self::Issuer => f.write_str("the custody key is not the issuer key of the authority"),

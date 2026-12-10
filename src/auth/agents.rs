@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use core::time::Duration;
 
 use super::documents::Lookup;
-use super::{Auth, Error, manage};
+use super::{Auth, Error, issuer, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
     DeviceCode, Enrollment, Finish, Identity, Loopback, Pairing, RedirectCode, Request, Rotation, Started, Status,
@@ -385,15 +385,16 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent_credential(&self, body: &grant::Body) -> Result<Released, Error<<S as Store>::Error>> {
         let (issuer, policy) = (self.issuer()?, self.authorization()?);
         let now = self.now();
+        let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let request = body.request();
         let pending = self
             .inner
             .grants
-            .credential(store, request, &issuer.handle, policy, now, driver);
+            .credential(store, request, &loaded.signer, policy, now, driver);
         let pending = pending.await?;
-        let signature = issuer.sign(&pending.to_be_signed(), random)?;
+        let signature = issuer.sign(&loaded.signer, &pending.to_be_signed(), random)?;
         let mut budget = SignatureBudget::new(&self.inner.limits);
         let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget)?;
         let receipt = slot.commit(proposal, plan, now).await?;
@@ -467,9 +468,20 @@ impl<S: Store + Journal + Clone> Auth<S> {
         action: &Id<Action>,
         resource: &Id<Resource>,
     ) -> Result<Granted, Error<<S as Store>::Error>> {
-        let (_, profile) = &**self.inner.bearer.as_ref().ok_or(Error::NoBridge)?;
-        let mut budget = SignatureBudget::new(&self.inner.limits);
-        let evidence = bridge::bearer(token, profile, self.now(), &mut budget).map_err(Error::Bridge)?;
+        let now = self.now();
+        let check = |loaded: &issuer::Loaded| {
+            let profile = loaded.bearer.as_ref().ok_or(Error::NoBridge)?;
+            let mut budget = SignatureBudget::new(&self.inner.limits);
+            bridge::bearer(token, profile, now, &mut budget).map_err(Error::Bridge)
+        };
+        let evidence = match check(&*self.verifiers()?) {
+            Err(Error::Bridge(bridge::Error::Credential(error)))
+                if issuer::unknown(&error) && self.reload_issuer().await? =>
+            {
+                check(&*self.verifiers()?)?
+            }
+            evidence => evidence?,
+        };
         self.check_agent(&evidence, action, resource).await
     }
 
@@ -492,10 +504,20 @@ impl<S: Store + Journal + Clone> Auth<S> {
         action: &Id<Action>,
         resource: &Id<Resource>,
     ) -> Result<Granted, Error<<S as Store>::Error>> {
-        let (_, profile) = &**self.inner.bearer.as_ref().ok_or(Error::NoBridge)?;
-        let mut budget = SignatureBudget::new(&self.inner.limits);
         let now = self.now();
-        let evidence = bridge::dpop(&mut self.store(), token, proof, profile, now, &mut budget).await?;
+        let dpop = async |loaded: &issuer::Loaded| {
+            let profile = loaded.bearer.as_ref().ok_or(Error::NoBridge)?;
+            let mut budget = SignatureBudget::new(&self.inner.limits);
+            Ok::<_, Error<_>>(bridge::dpop(&mut self.store(), token, proof, profile, now, &mut budget).await)
+        };
+        let evidence = match dpop(&*self.verifiers()?).await? {
+            Err(bridge::Failure::Refused(bridge::Error::Credential(error)))
+                if issuer::unknown(&error) && self.reload_issuer().await? =>
+            {
+                dpop(&*self.verifiers()?).await??
+            }
+            evidence => evidence?,
+        };
         self.check_agent(&evidence, action, resource).await
     }
 
@@ -505,7 +527,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn resource(&self) -> Option<&bridge::Resource> {
-        self.inner.bearer.as_deref().map(|(resource, _)| resource)
+        self.inner.site.as_ref()
     }
 
     /// The verifier of the HTTP message signatures of agents for the audience of the site, `rsauthnz:site`.
@@ -515,8 +537,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`Error::NoIssuer`] with no issuer key.
-    pub fn signatures(&self) -> Result<&httpsig::Profile, Error<<S as Store>::Error>> {
-        self.inner.signatures.as_deref().ok_or(Error::NoIssuer)
+    pub fn signatures(&self) -> Result<Arc<httpsig::Profile>, Error<<S as Store>::Error>> {
+        Ok(Arc::clone(&self.verifiers()?.signatures))
     }
 
     /// The bearer bridge of the site.
@@ -649,6 +671,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         // The document comes before the driver: a fetch holds no place of the pool.
         let document = self.document(bridge, body).await?.map_err(Error::Bridge)?;
         let now = self.now();
+        let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let exchange = bridge
@@ -657,7 +680,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 body,
                 proof,
                 document.as_deref(),
-                &issuer.handle,
+                &loaded.signer,
                 policy,
                 now,
                 random,
@@ -666,7 +689,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .await?;
         match exchange {
             bridge::Exchange::Issue(pending) => {
-                let signature = issuer.sign(&pending.to_be_signed(), random)?;
+                let signature = issuer.sign(&loaded.signer, &pending.to_be_signed(), random)?;
                 let mut budget = SignatureBudget::new(&self.inner.limits);
                 let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget).map_err(Error::Bridge)?;
                 let receipt = slot.commit(proposal, plan, now).await?;

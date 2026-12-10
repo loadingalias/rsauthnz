@@ -950,6 +950,9 @@ pub enum Error {
     /// The authority retired each primitive of the key of the agent, of the issuer key of its credential, or of its
     /// proof ([`crate::retire`]). The agent rotates its key under an accepted composite, or enrolls again.
     Retired(crate::crypto::Primitive),
+    /// An emergency rotation retired the issuer key of the credential or the token ([`crate::auth::issuer`]). The agent
+    /// gets a new credential with its key, and a client of the bridge a new token with its refresh token.
+    IssuerRetired,
     /// The store holds no identity of the agent, or the agent has another owner. The answer is the same, so it tells
     /// no other human that the agent exists.
     NotEnrolled,
@@ -1027,6 +1030,7 @@ impl fmt::Display for Error {
             Self::Spent => f.write_str("the cost is over the rest of the budget in its window"),
             Self::Restored => f.write_str("the window of the budget started at or before the replay floor"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, an algorithm of the request"),
+            Self::IssuerRetired => f.write_str("the authority retired the issuer key of the credential"),
             Self::NotEnrolled => f.write_str("the store holds no identity of the agent"),
             Self::NoGrant => f.write_str("the agent has no grant"),
             Self::Principal => f.write_str("the evidence is not of the credential of an agent"),

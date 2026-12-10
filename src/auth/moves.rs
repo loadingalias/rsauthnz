@@ -3,8 +3,9 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::{Auth, Builder, Error, ISSUER_KEY, Issuer, IssuerCustody, SITE_SECRET, Slot, serving, system};
-use crate::custody::{self, Custody, Item, KeyId, Recipient, Sealed};
+use super::issuer::Issuer;
+use super::{Auth, Builder, Error, IssuerCustody, SITE_SECRET, Slot, serving, system};
+use crate::custody::{self, Custody, Handle, Item, KeyId, Recipient, Sealed};
 use crate::export::{self, Exporter, Importer, Report};
 use crate::store::driver::{self, Driver, Status};
 use crate::store::{Journal, Profile, Store};
@@ -78,15 +79,16 @@ impl<S: Store + Journal + Clone> Auth<S> {
         custody: &dyn Custody,
     ) -> Result<Export<'a, S>, Error<<S as Store>::Error>> {
         let issuer = self.issuer()?;
+        let now = self.now();
+        let signer = self.signing(now).await?.signer.clone();
         let mut random = self.random()?;
-        let key = Item::Key(issuer.handle.algorithm());
+        let key = Item::Key(signer.algorithm());
         let keys = [
             Carried::new(custody, SITE_SECRET, Item::Secret, to, &mut random)?,
-            Carried::new(&*issuer.custody, ISSUER_KEY, key, to, &mut random)?,
+            Carried::new(&*issuer.custody, signer.id(), key, to, &mut random)?,
         ];
-        let exporter = Exporter::new(self.authority().clone(), &self.inner.rp, &issuer.handle, self.limits())
-            .map_err(Error::Export)?;
-        let now = self.now();
+        let exporter =
+            Exporter::new(self.authority().clone(), &self.inner.rp, &signer, self.limits()).map_err(Error::Export)?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();
         driver.cut_over(now);
@@ -99,6 +101,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(Export {
             slot,
             issuer,
+            signer,
             exporter: Some(exporter),
             keys,
             report: None,
@@ -136,6 +139,8 @@ impl Carried {
 pub struct Export<'a, S: Store + Journal + Clone> {
     slot: Slot<'a, S>,
     issuer: &'a Issuer,
+    /// The issuer key that signs the stream: the key that signed at the cut-over.
+    signer: Handle,
     /// The export, until the last part.
     exporter: Option<Exporter>,
     keys: [Carried; 2],
@@ -185,7 +190,7 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
             .expect("the export has a part to give")
             .finish(now)
             .map_err(Error::Export)?;
-        let signature = self.issuer.sign(unsigned.message(), random)?;
+        let signature = self.issuer.sign(&self.signer, unsigned.message(), random)?;
         let (last, report) = unsigned.sign(&signature).map_err(Error::Export)?;
         part.extend(last);
         self.report = Some(report);
@@ -196,7 +201,7 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
     /// ([`Builder::import`]).
     #[must_use]
     pub fn fingerprint(&self) -> [u8; 32] {
-        export::fingerprint(&self.issuer.handle)
+        export::fingerprint(&self.signer)
     }
 
     /// The count of each case of the move, after the last part: the records of each kind, and each site key that moved
@@ -303,9 +308,9 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         let mut kept = Vec::new();
         for sealed in checked.sealed() {
             let custody = match (sealed.id(), &self.builder.issuer) {
-                (ISSUER_KEY, Some(IssuerCustody(issuer))) => &**issuer,
-                (ISSUER_KEY, None) => return Err(Error::NoIssuer),
-                _ => self.custody,
+                (SITE_SECRET, _) => self.custody,
+                (_, Some(IssuerCustody(issuer))) => &**issuer,
+                (_, None) => return Err(Error::NoIssuer),
             };
             match custody.open(sealed, self.with, &mut random) {
                 // A custody that takes no key, such as a custody of the Secure Enclave, makes its own: as for a key
@@ -317,9 +322,9 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         for id in checked.report().stayed.iter().map(|(id, _)| *id).chain(kept) {
             if id == SITE_SECRET {
                 self.builder.moved.secret = true;
-            } else if id == ISSUER_KEY {
+            } else {
                 self.builder.issuer.as_ref().ok_or(Error::NoIssuer)?;
-                self.builder.moved.issuer = Some(checked.public_key().to_vec());
+                self.builder.moved.issuer = true;
             }
         }
         let profile = Profile::new(self.store.declaration()).map_err(Error::Profile)?;
@@ -337,6 +342,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
 pub(super) struct Moved {
     /// The site secret stayed behind: the custody makes a new one, and the build writes its check value.
     pub(super) secret: bool,
-    /// The public key of the issuer key that stayed behind: the build rotates from it to the key of the custody.
-    pub(super) issuer: Option<Vec<u8>>,
+    /// The issuer key that signs stayed behind: the build rotates to a new key of the custody, as an emergency rotation
+    /// whose time of compromise is the import.
+    pub(super) issuer: bool,
 }

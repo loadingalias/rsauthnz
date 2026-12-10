@@ -532,7 +532,7 @@ fn a_credential_refuses_without_the_kid_of_a_trusted_key_of_its_profile() {
     // credential that names it with the signature of the current key refuses.
     let rotated = profile
         .clone()
-        .with_previous(other.key(), claims.expires)
+        .with_key(other.key(), claims.expires)
         .expect("one algorithm");
     let signed_by_other = issue(&other, &claims, Some(&Custody::new(Algorithm::MlDsa65Ed25519, 2)));
     rotated
@@ -544,7 +544,7 @@ fn a_credential_refuses_without_the_kid_of_a_trusted_key_of_its_profile() {
         Error::Cose(cose::Error::Signature)
     );
     // After its end, a previous key verifies nothing, so a retired key that leaks later gives no credential.
-    let ended = profile.clone().with_previous(other.key(), now().estimate());
+    let ended = profile.clone().with_key(other.key(), now().estimate());
     assert_eq!(
         ended
             .unwrap()
@@ -555,7 +555,7 @@ fn a_credential_refuses_without_the_kid_of_a_trusted_key_of_its_profile() {
     // A previous key of another algorithm would let a header select it.
     assert_eq!(
         profile
-            .with_previous(Custody::new(Algorithm::Ed25519, 4).key(), claims.expires)
+            .with_key(Custody::new(Algorithm::Ed25519, 4).key(), claims.expires)
             .unwrap_err(),
         Error::Profile
     );
@@ -741,7 +741,7 @@ fn possession_through_a_kept_verification_refuses_after_the_end_of_the_previous_
     let credential = issue(&previous, &claims, Some(&holder));
     let until = now().estimate() + Duration::from_secs(100);
     let profile = profile(&current, &claims)
-        .with_previous(previous.key(), until)
+        .with_key(previous.key(), until)
         .expect("one algorithm");
     let verified = profile
         .verify(&credential, now(), &mut budget())

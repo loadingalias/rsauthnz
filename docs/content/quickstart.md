@@ -276,7 +276,7 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | --- | --- | --- |
 | `Error::Clock` | The clock gives no uncertainty bound | Give a bound, or synchronize the clock on Linux |
 | `Error::Secret` | The store holds the check value of another site secret | Use the custody of the site. A new secret ends each open challenge |
-| `Error::Issuer` | The store names another issuer key | Use the custody of the issuer. Only the import of a move whose issuer key stayed behind changes the key ([Move an authority](export.md)) |
+| `Error::Issuer` | The custody of the issuer does not hold the key that the issuer record names | Use the custody of the issuer: each server of a site shares it. A rotation ([Rotate the issuer key](custody.md#rotate-the-issuer-key)) and the import of a move whose issuer key stayed behind ([Move an authority](export.md)) change the key |
 | `Error::Custody` | The custody refused the secret or the issuer key, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
 | `Error::Passkey` | The origin is not `https://` and a domain name, or `http://localhost` | Correct the origin |
 | `Error::Fork` | The process is a copy that a fork made | Build the `Auth` in the child |

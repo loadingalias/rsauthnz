@@ -241,6 +241,48 @@ delete it. Delete it only after the authority commits the successor, so a lost c
 `secret` has no unknown outcome. It makes a secret only when the ID has none, and two callers that make one at the same
 time get the same secret. A repeat after a lost response opens that secret.
 
+## Rotate the issuer key
+
+The issuer key of a site signs the credentials of CLIs and agents and the tokens of the bridge. Rotate it with one
+audited commit. No server stops. The issuer record (`Kind::Site`) names each key: its public key, the time from which it
+signs, and the end of the trust of its artifacts. It is an anchor of the site, so a restore never brings back a
+replaced key. Each server of the site shares the custody of the issuer.
+
+| Kind | Use | Result |
+| --- | --- | --- |
+| Routine | A planned rotation, such as each quarter | The new key signs after the lead (`issuer::LEAD_DEFAULT`, one day). The old key verifies each artifact that it signed until that artifact ends |
+| Emergency | A key that can be in the hands of an attacker | The new key signs at once. The retired set names the old key with its time of compromise |
+
+To rotate on a site of the short path:
+
+1. Permit `auth::issuer::action()` on `auth::invite_resource()` to your operators in the authorization policy.
+2. Sign the operator in. Get a fresh user verification of the session.
+3. Call `auth.rotate_issuer(&access, Rotation::Routine { lead })`, or `POST /issuer/rotate` with
+   `{"rotation":"routine"}`. For an emergency, give the time of compromise: `Rotation::Emergency { compromise }`, or
+   `{"rotation":"emergency","compromise":"<seconds since the Unix epoch>"}`.
+4. For a routine rotation, give the new public key to each verifier outside the site within the lead:
+   `auth.issuer_keys().await` gives each key with `public_key()`, `from()`, and `until()`.
+
+After an emergency rotation, each server refuses each artifact of the old key at its next check, because each check
+reads the retired set. A bearer token of the old key refuses, and the client refreshes it. An agent credential of the
+old key refuses, and the agent gets a new credential with its key. A CLI binding holds its exact credential, so a CLI
+credential from before the time of compromise serves until its end. A verifier outside the site gets the retired set
+in its next trust snapshot.
+
+Each issuance reads the issuer record and signs with the key whose start is at or before the time now. A check reads no
+record. A server that meets an unknown `kid` reads the record again, at most once each second
+(`issuer::RELOAD_INTERVAL`), and checks once more. A route that verifies HTTP message signatures itself calls
+`auth.reload_issuer()` after `cose::Error::KeyId`, and then verifies again.
+
+The record holds at most 7 keys (`retire::KEYS_MAX`): the bound of one record of the default limits. An old key stays
+until one CLI lifetime (one year) after it stops signing. A routine rotation keeps one place free for an emergency
+rotation. A rotation with no place refuses with `Error::Rotation(time)`, the earliest time of a new attempt: the start of
+a next key that waits, or the end of the oldest key. After the commit, the custody deletes each key that left the
+record and the key that an emergency rotation replaced.
+
+A lost response of the commit is an unknown outcome, and the commit driver looks it up: one rotation writes one key.
+After a lost response of the route, read `auth.issuer_keys()` before you rotate again.
+
 ## Key files
 
 | Property | Value |

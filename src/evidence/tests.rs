@@ -63,6 +63,7 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
         digest: [4; 32],
         end: Duration::from_secs(1_800_001_800),
         algorithm: Algorithm::MlDsa65EcdsaP256,
+        issuer: [5; 32],
     });
     evidence
 }
@@ -160,18 +161,18 @@ fn evidence_reads_back_from_its_cbor_form() {
 }
 
 /// A form that another version wrote does not read as this one: the form of A216 with no name, and a form of another
-/// name with the same items, such as the fifth form, which had no NTP server source.
+/// name with the same items, such as the sixth form, which had no issuer key in its artifact.
 #[test]
 fn a_stored_form_of_another_version_refuses() {
     let evidence = Evidence::new(human(), Method::Passkey, time(None), true, true, None, None);
     let cbor::Value::Array(items) = evidence.to_cbor() else {
         panic!("evidence is an array");
     };
-    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.6"));
+    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.7"));
     let unnamed = cbor::Value::Array(items[1..].to_vec());
     assert_eq!(Evidence::from_cbor(&unnamed), Err(EvidenceError::Form));
     let mut renamed = items;
-    renamed[0] = cbor::Value::Text("rsauthnz.evidence.5");
+    renamed[0] = cbor::Value::Text("rsauthnz.evidence.6");
     assert_eq!(
         Evidence::from_cbor(&cbor::Value::Array(renamed)),
         Err(EvidenceError::Form)

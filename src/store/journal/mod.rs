@@ -319,9 +319,10 @@ pub enum Role {
     /// The name record of a name in the directory ([`Kind::Name`]), with the digest of its key. The name is the owner of
     /// its turn, so two accounts never change one name at one time. It is no sign-in method.
     Name([u8; 32]),
-    /// The retired set of the authority ([`Kind::Retired`]). A restore keeps its current version, so no restore makes a
-    /// retired algorithm valid again. It is no sign-in method.
-    Retired(Id<Authority>),
+    /// A record of the authority that holds no sign-in method: its retired set ([`Kind::Retired`]), or the issuer record
+    /// of a site ([`Kind::Site`]). A restore keeps its current version, so no restore makes a retired algorithm or a
+    /// replaced issuer key valid again.
+    Authority(Id<Authority>),
     /// The record of an issuer-subject pair of a provider ([`Kind::ProviderLink`]), with the digest of its key. The pair
     /// is the owner of its turn, so two accounts never link one pair at one time. It is no sign-in method: the provider
     /// link of the account ([`Kind::AccountLink`]) is.
@@ -366,7 +367,7 @@ impl Role {
             | Self::Recovery(account)
             | Self::AccountState(account)
             | Self::Account(account) => Owner::Account(account),
-            Self::Administrator(authority) | Self::Retired(authority) => Owner::Authority(authority),
+            Self::Administrator(authority) | Self::Authority(authority) => Owner::Authority(authority),
             Self::Name(digest) => Owner::Name(digest),
             Self::Provider(digest) => Owner::Provider(digest),
         }

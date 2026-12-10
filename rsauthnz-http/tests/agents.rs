@@ -130,7 +130,7 @@ fn parameter<'a>(location: &'a str, name: &str) -> &'a str {
 }
 
 /// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1`, and may retire an algorithm
-/// of the site within 30 seconds of a sign-in.
+/// or rotate the issuer key of the site within 30 seconds of a sign-in.
 struct Docs {
     version: AuthorityVersion,
 }
@@ -142,7 +142,8 @@ impl Policy for Docs {
 
     fn resolve(&self, request: &rsauthnz::authz::Request<'_>) -> Option<Permit> {
         let read = *request.action == id::<Action>("test:doc.read") && *request.resource == id("test:doc-1");
-        let retire = *request.action == retire::action() && *request.resource == auth::invite_resource();
+        let operator = *request.action == retire::action() || *request.action == auth::issuer::action();
+        let retire = operator && *request.resource == auth::invite_resource();
         let max_age = Duration::from_secs(if retire { 30 } else { 24 * 60 * 60 });
         (read || retire).then(|| Permit {
             principal: request.principal.clone(),
@@ -931,6 +932,9 @@ mod approvals;
 
 #[path = "agents/mcp.rs"]
 mod mcp;
+
+#[path = "agents/rotation.rs"]
+mod rotation;
 
 #[path = "agents/dpop.rs"]
 mod dpop;

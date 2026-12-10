@@ -246,12 +246,12 @@ After the import, do these steps outside the library:
    ([Check in a backend in another process](sessions.md#check-in-a-backend-in-another-process)).
 2. When the issuer key stayed behind, give the new public key of the issuer to each verifier outside the site that
    holds the earlier key, as you gave it that key: a `Format::Jwt` resource server, and a host that checks agent grants
-   offline. `custody.key(auth::ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, random)` on the custody of the issuer at the
-   destination gives its handle, and `handle.public_key()` gives the key. An offline host can keep the earlier key as
-   the previous key (`credential::Profile::with_previous`) until the agent credentials of that key end.
+   offline. `auth.issuer_keys().await` gives each key of the issuer record with `public_key()`. An offline host can
+   keep the earlier key (`credential::Profile::with_key`) until the agent credentials of that key end.
 
-A second move whose issuer key stays behind keeps only the key of that move as the previous key. A CLI credential of
-an earlier key then refuses, and that CLI enrolls again.
+The issuer record keeps the key that stayed behind until one CLI lifetime after the move, as for a rotation ([Rotate
+the issuer key](custody.md#rotate-the-issuer-key)). It verifies only the credentials of CLIs and agents, and no bearer
+token. A move whose record holds its bound of keys refuses with `Error::Rotation`.
 
 The `Auth` path is the one path that recovers a key that stays behind. A store that the explicit path moves, with a
 site key that stayed behind, refuses at the build of its `Auth`: `Error::Secret` for the site secret, and
@@ -316,7 +316,7 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 | `importer.finish(now)` | The `Checked` stream, after the manifest and the last write |
 | `checked.report()` | The count of the records of each kind and of the journal entries, and each key that moved or stayed behind |
 | `checked.sealed()` | The sealed keys, to open in the destination custody before the activation |
-| `checked.public_key()` | The public key that signed the stream. When it stays behind, it verifies the credentials that it signed until they end (`credential::Profile::with_previous`, `local::Authority::with_previous`) |
+| `checked.public_key()` | The public key that signed the stream. When it stays behind, it verifies the credentials of CLIs and agents that it signed until they end (`credential::Profile::with_key`, `local::Authority::with_key`) |
 
 ## Errors
 
