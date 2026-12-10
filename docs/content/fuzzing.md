@@ -14,6 +14,7 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `passkey` | `passkey::Response::parse`, `RelyingParty::verify`, `passkey::Assertion::parse` | A response over 64 KiB refuses |
 | `jose` | `jose::Profile::verify_jwt`, `jose::Profile::with_key_set` | A token over `jose::TOKEN_BYTES_MAX` refuses with `Error::Limit` |
 | `document` | `bridge::Document::parse` | A client metadata document over `bridge::DOCUMENT_BYTES_MAX` refuses with `DocumentError::Size`. Each input is also a client identifier |
+| `discovery` | `oidc::RelyingParty::install` | The first byte selects the document. A discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`. A key set installs after a fixed discovery document |
 | `x509` | `x509::Certificate::parse`, `Certificate::verify`, `Certificate::timestamps` | An input over `CERTIFICATE_BYTES_MAX` refuses with `Error::Bytes`. A signature check runs only for a certificate that parses. A timestamp list with no trusted log gives no timestamp and does no signature work |
 | `session` | `session::Identifier::parse` | A cookie value of another length than `IDENTIFIER_CHARS` refuses |
 | `bootstrap` | `local::Bootstrap::parse` | No input panics |
@@ -110,6 +111,7 @@ approval of the owner.
 | `cose`, `credential` | A credential of the credential format, from `credential::Draft` and its commit, and a `COSE_Key`. The Ed25519 key of the secret `[1; 32]` signed the credential; `fuzz/src/lib.rs` holds its public key |
 | `jose` | A JWT from `jose::signing_input` and `jose::compact`, signed by the same key, and a JWK set of the key |
 | `document` | A client metadata document with no client authentication, and one of `private_key_jwt` with an Ed25519 key in `jwks` |
+| `discovery` | A discovery document of one issuer that names EdDSA, and the JWK set of `jose` after it |
 | `passkey` | The registration of the ES256 case of WebAuthn Level 3, section 16.2, and an assertion of the same credential |
 | `x509` | The five OpenSSL certificates and the three Sigstore certificates of `tests/x509/`, and the two composite certificates of the LAMPS draft |
 | `session`, `bootstrap` | One identifier and one bootstrap value in their forms |
@@ -173,3 +175,20 @@ A replay of each corpus through `rsauthnz_fuzz::drawn` and `cbor::decode`, or `c
 `credential`, gave these counts. Thus the refusal of each limit of the decoder ran in each target. A copy of the
 crate whose decoder has no byte bound failed `cbor` after about 30 inputs, with an input of 14 bytes. With the default
 limits, the same defect needs an input of more than 64 KiB.
+
+The campaign of 2026-12-10 ran `discovery`, `document`, and `jose` for their budget on this Mac (macOS 27.2.1,
+aarch64), with AddressSanitizer, on rsauthnz `0c95bd6` and the `discovery` target of this page. Its named risk is a
+discovery document, a key set, or a client metadata document that allocates, or panics, before it refuses. It ran
+the command of [Run a target](#run-a-target) with `-len_control=0`, from the seeds. No target found a crash, a leak, an
+assertion failure, or an allocation of more than 16 MB:
+
+| Target | Runs | Coverage | Longest input of the corpus |
+| --- | --- | --- | --- |
+| `discovery` | 1,531,326 | 3,272 | 9,663 bytes |
+| `document` | 1,677,541 | 3,180 | 5,127 bytes |
+| `jose` | 1,742,168 | 2,843 | 16,390 bytes |
+
+The longest inputs of `document` and `jose` pass `bridge::DOCUMENT_BYTES_MAX` (5,120 bytes) and
+`jose::TOKEN_BYTES_MAX` (16,384 bytes), so their refusals at the bound ran. No input of `discovery` reached
+`oidc::DISCOVERY_BYTES_MAX` (65,536 bytes). A test of the main workspace checks that bound:
+`a_discovery_document_at_its_bound_installs_and_one_byte_more_refuses`.

@@ -16,9 +16,9 @@ use rsauthnz::id::{Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::oidc::{
-    Authorization, Binding, Callback, ClientAuth, Config, Dpop, Error, Exchange, Federated, Fetch, FetchError, Fetched,
-    Intent, IssParameter, Issuer, Jar, Jarm, LOGIN_LIFETIME, Metadata, Par, Protection, Pushed, Refresh, RelyingParty,
-    Request, ResponseMode, Security,
+    Authorization, Binding, Callback, ClientAuth, Config, DISCOVERY_BYTES_MAX, Dpop, Error, Exchange, Federated, Fetch,
+    FetchError, Fetched, Intent, IssParameter, Issuer, Jar, Jarm, LOGIN_LIFETIME, Metadata, Par, Protection, Pushed,
+    Refresh, RelyingParty, Request, ResponseMode, Security,
 };
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
@@ -849,6 +849,22 @@ fn discovery_for_another_issuer_installs_nothing_and_discovery_only_narrows_the_
         world.finish_with(&login, &token, 131),
         Err(Error::IdToken(jose::Error::Algorithm))
     );
+}
+
+/// Contract: a discovery document of `DISCOVERY_BYTES_MAX` bytes installs, and one byte more refuses.
+#[test]
+fn a_discovery_document_at_its_bound_installs_and_one_byte_more_refuses() {
+    let mut world = World::with(vec![discovered(&[Algorithm::Ed25519])]);
+    let document = discovery(A, r#""EdDSA""#);
+    // JSON allows whitespace after the value, so the padding changes no member.
+    let padded = |len: usize| format!("{document}{}", " ".repeat(len - document.len()));
+    let fetch = world.due(0).expect("a fetch");
+    assert_eq!(
+        world.give(fetch, Ok(&padded(DISCOVERY_BYTES_MAX + 1)), 0),
+        Err(Error::Document)
+    );
+    let fetch = world.due(60).expect("a fetch after the retry time");
+    assert_eq!(world.give(fetch, Ok(&padded(DISCOVERY_BYTES_MAX)), 60), Ok(()));
 }
 
 /// Contract: only a complete `200` body installs. A truncated, oversized, or invalid document leaves the installed
