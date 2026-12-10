@@ -381,14 +381,16 @@ fn retired_after(mut retired: Retired, rotation: Rotation, replaced: &[[u8; 32]]
     retired
 }
 
-/// The verifiers of the keys of one issuer record: the CLI authority, the profile of the HTTP message signatures of
-/// agents, and the profile of the bearer tokens of the site.
+/// The verifiers of the keys of one issuer record: the CLI authority, the profiles of the agent credentials and of the
+/// HTTP message signatures of agents, and the profile of the bearer tokens of the site.
 #[derive(Debug)]
 pub(super) struct Loaded {
     pub(super) keys: Keys,
     /// The handle of the key that signed at the load.
     pub(super) signer: Handle,
     pub(super) cli: crate::local::Authority,
+    /// The verifier of the agent credentials for the audience of the site.
+    pub(super) agents: credential::Profile,
     pub(super) signatures: Arc<crate::httpsig::Profile>,
     pub(super) bearer: Option<credential::Profile>,
 }
@@ -432,7 +434,7 @@ impl Loaded {
         for (other, until, _) in &others {
             cli = cli.with_key(other.clone(), *until)?;
         }
-        let signatures = with(parts.grants.profile(key.clone(), &super::audience())?, false)?;
+        let agents = with(parts.grants.profile(key.clone(), &super::audience())?, false)?;
         let bearer = (parts.bearer)
             .map(|(bridge, site)| with(bridge.profile(key, site)?, true))
             .transpose()?;
@@ -440,7 +442,8 @@ impl Loaded {
             keys,
             signer,
             cli,
-            signatures: Arc::new(crate::httpsig::Profile::new(signatures)),
+            signatures: Arc::new(crate::httpsig::Profile::new(agents.clone())),
+            agents,
             bearer,
         })
     }

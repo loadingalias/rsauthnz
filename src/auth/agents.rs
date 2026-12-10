@@ -24,6 +24,7 @@ use crate::id::{Action, Agent, Id, Resource, Unit};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::session::Access;
+use crate::session_binding::{Challenge, Connection, Session};
 use crate::store::{Journal, Store};
 use crate::transition::{OperationId, Outcome, Recover as _, Recovery};
 use rscrypto::SecretString;
@@ -519,6 +520,64 @@ impl<S: Store + Journal + Clone> Auth<S> {
             evidence => evidence?,
         };
         self.check_agent(&evidence, action, resource).await
+    }
+
+    /// The native session of an agent on a TLS connection: the agent credential `credential` for the audience of the
+    /// site, checked with the issuer keys of this server, and the `proof` of the agent for `challenge` on `connection`
+    /// ([`Challenge::verify`]). A renewal on the same connection takes the challenge of [`Session::renewal`]. The
+    /// session holds no authority: check each action with [`Auth::native_agent`].
+    ///
+    /// Bound the credential to [`credential::MAX_BYTES`](crate::credential::MAX_BYTES) and the proof to
+    /// [`PROOF_BYTES_MAX`](crate::session_binding::PROOF_BYTES_MAX) before you read them from the connection.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two signature checks and one exporter call, and after an
+    /// unknown `kid` at most one keyed lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoIssuer`] with no issuer key. [`Error::Credential`] for a credential that does not verify.
+    /// [`Error::Native`] for each refusal of the proof, such as a proof for another connection or an expired challenge.
+    pub async fn native_session(
+        &self,
+        challenge: Challenge<'_>,
+        connection: &impl Connection,
+        credential: &[u8],
+        proof: &[u8],
+    ) -> Result<Session, Error<<S as Store>::Error>> {
+        let now = self.now();
+        // One budget for each artifact: the credential, and the proof.
+        let budget = || SignatureBudget::new(&self.inner.limits);
+        let mut loaded = self.verifiers()?;
+        let verified = match loaded.agents.verify(credential, now, &mut budget()) {
+            // An unknown issuer key can be the key of a rotation that this server did not load yet.
+            Err(error) if issuer::unknown(&error) && self.reload_issuer().await? => {
+                loaded = self.verifiers()?;
+                loaded.agents.verify(credential, now, &mut budget())
+            }
+            verified => verified,
+        };
+        let verified = verified.map_err(Error::Credential)?;
+        challenge
+            .verify(connection, &verified, proof, now, &mut budget())
+            .map_err(Error::Native)
+    }
+
+    /// The scope of the agent of the native session `session` for `action` on `resource`, under its grant and the
+    /// authorization policy. Call it before each use on the connection: a revocation, the end of the grant, or a lost
+    /// permission of the owner refuses the next use.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`check_agent`](authz::check_agent).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Grant`] for each refusal of the check.
+    pub async fn native_agent(
+        &self,
+        session: &Session,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Error<<S as Store>::Error>> {
+        self.check_agent(session.evidence(), action, resource).await
     }
 
     /// The resource of the bridge that is the site: its audience is [`audience`](super::audience), and its tokens have the

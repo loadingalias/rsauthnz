@@ -1494,6 +1494,8 @@ pub enum Error<E> {
     Bridge(crate::bridge::Error),
     /// The HTTP message signature of an agent refused.
     Signature(crate::httpsig::Error),
+    /// The proof of a native session of an agent refused.
+    Native(crate::session_binding::Error),
     /// The issuer key gives no verifier of credentials, such as a key that signs no credential, or the workload
     /// credential or the proof of a backend refused.
     Credential(crate::credential::Error),
@@ -1539,6 +1541,7 @@ impl<E> Recover for Error<E> {
             Self::Authorization(_) => Recovery::Refuse,
             Self::Bridge(error) => error.recovery(),
             Self::Signature(error) => error.recovery(),
+            Self::Native(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Outcome(recovery) => *recovery,
         }
@@ -1582,6 +1585,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Authorization(refusal) => write!(f, "the authorization policy refused: {refusal}"),
             Self::Bridge(error) => error.fmt(f),
             Self::Signature(error) => error.fmt(f),
+            Self::Native(error) => error.fmt(f),
             Self::Credential(error) => write!(f, "the issuer key gives no verifier: {error}"),
             Self::Transition(error) => error.fmt(f),
             Self::Outcome(recovery) => write!(f, "the commit did not accept the proposal: {recovery:?}"),

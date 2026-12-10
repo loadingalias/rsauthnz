@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Connect an assistant</title>
+<h1>Connect an assistant</h1>
+<p id="message" role="status"></p>
+<button id="sign-in">Sign in with a passkey</button>
+<section id="details" hidden>
+  <p><strong id="client"></strong> asks to read the chart of a ward. It holds no key: it gets a token that ends with your
+    shift, and you can revoke it on <a href="/">your agents</a>.</p>
+  <p><label>Ward <select id="ward"><option>ward-4b</option><option>ward-5a</option></select></label></p>
+  <p><button id="approve">Allow chart reads for this shift</button> <button id="deny">Deny</button></p>
+</section>
+<script type="module">
+  import { authorization, approveClient, denyClient, signIn } from "/rsauthnz.js";
+  const element = (id) => document.getElementById(id);
+  const SHIFT = 12 * 60 * 60 * 1000;
+  const run = (action) => action().catch((error) => { element("message").textContent = error.message; });
+  const review = async () => {
+    const request = await authorization();
+    element("client").textContent = request.client.name;
+    element("details").hidden = false;
+  };
+  element("sign-in").onclick = () => run(async () => { await signIn(); await review(); });
+  element("approve").onclick = () => run(() => {
+    const resource = `ehr:north-general/${element("ward").value}`;
+    return approveClient([{ resource, action: "ehr:chart.read" }], new Date(Date.now() + SHIFT));
+  });
+  element("deny").onclick = () => run(() => denyClient());
+  run(review);
+</script>
+</html>

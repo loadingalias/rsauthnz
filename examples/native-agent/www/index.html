@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Regional health record</title>
+<h1>Regional health record</h1>
+<p>Synthetic patients only. North General, wards 4B and 5A.</p>
+<p id="status"></p>
+<form id="sign-up"><input name="name" required> <button>Sign up</button></form>
+<button id="sign-in">Sign in with a passkey</button>
+<section id="agents" hidden>
+  <h2>Your agents</h2>
+  <p>An agent works only on the wards that you grant, until the end of your shift. Each entry that it writes names the
+    agent and you.</p>
+  <ul id="list"></ul>
+</section>
+<script type="module">
+  import { signUp, signIn, session, agents, grant, revokeGrant, revokeAgent } from "/rsauthnz.js";
+  const status = document.getElementById("status");
+  const SHIFT = 12 * 60 * 60 * 1000;
+  // The actions of an agent on a ward of North General.
+  const ward = (name) => ["ehr:chart.read", "ehr:vitals.record", "ehr:dose.record"]
+    .map((action) => ({ resource: `ehr:north-general/${name}`, action }));
+  const wards = (grant) => [...new Set((grant?.permissions ?? []).map((item) => item.resource))].join(", ");
+  const button = (text, action) => {
+    const element = document.createElement("button");
+    element.textContent = text;
+    element.onclick = () => run(action);
+    return element;
+  };
+  const show = async () => {
+    const account = await session();
+    status.textContent = account ? `Signed in as ${account.name}` : "Signed out";
+    document.getElementById("agents").hidden = !account;
+    if (!account) return;
+    const list = document.getElementById("list");
+    list.replaceChildren();
+    for (const agent of await agents()) {
+      const item = document.createElement("li");
+      const until = agent.grant ? ` until ${new Date(agent.grant.deadline * 1000).toLocaleTimeString()}` : "";
+      item.textContent = `${agent.name} (${agent.agent}): ${agent.grant ? wards(agent.grant) : "no access"}${until} `;
+      const end = new Date(Date.now() + SHIFT);
+      item.append(
+        button("Grant ward 4B for this shift", () => grant(agent.agent, ward("ward-4b"), end)),
+        button("Add ward 5A", () => grant(agent.agent, [...ward("ward-4b"), ...ward("ward-5a")], end)),
+        button("Revoke access", () => revokeGrant(agent.agent)),
+        button("Remove agent", () => revokeAgent(agent.agent)),
+      );
+      list.append(item);
+    }
+  };
+  const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
+  document.getElementById("sign-up").onsubmit = (event) => {
+    event.preventDefault();
+    run(() => signUp(new FormData(event.target).get("name")));
+  };
+  document.getElementById("sign-in").onclick = () => run(signIn);
+  show();
+</script>
+</html>

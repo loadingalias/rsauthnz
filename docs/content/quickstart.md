@@ -208,6 +208,11 @@ each route of your API, one call checks the request of an agent and gives its gr
 let granted = routes.agent(&request, &Id::new("app", "notes.read")?, &Id::new("app", "notes")?).await?;
 ```
 
+An agent on a TLS connection of your own protocol proves its key once for the connection:
+`auth.native_session(challenge, &connection, &credential, &proof)`. Then check each action with
+`auth.native_agent(&session, &action, &resource)` ([Authenticate an agent on a TLS
+connection](native-sessions.md#establish-the-session-through-auth)).
+
 An agent on the computer of its owner enrolls on the loopback route: it sends its key to `/agents/enroll` and opens
 your page `/agent` with its user code in the address. There the owner approves it. Each other agent pairs: the owner
 makes a pairing code on your page, and copies it into the agent, which sends its key and the code to `/agents/pair`.

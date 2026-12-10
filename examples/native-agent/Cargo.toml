@@ -1,0 +1,54 @@
+[package]
+name = "native-agent"
+version = "0.0.0"
+description = "A regional health record where a nurse lets a ward agent read charts, stream vitals, and record doses, until the end of the shift."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "health-record"
+path = "src/bin/health-record.rs"
+
+[[bin]]
+name = "ward-agent"
+path = "src/bin/ward-agent.rs"
+
+[[bin]]
+name = "clinical-assistant"
+path = "src/bin/clinical-assistant.rs"
+
+[dependencies]
+# The interim host of the examples (approved 2026-11-21): HTTP/1.1 for the browser, and HTTP/2 for the agent.
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
+# The HTTP/2 client of the agent and of the assistant, from the closure of axum, as in the native CLI example.
+bytes = "1.12"
+h2 = "=0.4.20"
+http = "1.5"
+# The physical clock of the system. `std` gives the clock with no runtime of the family.
+rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
+# The `Auth` of the health record, and the file custody of the keys of the site and of the agent.
+rsauthnz = { version = "=0.1.0-alpha.1", path = "../..", features = ["native-custody"] }
+# The memory binding: a restart loses each account, grant, vital sign, and dose.
+rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conformance" }
+# The route set of the `Auth`, the browser adapter, the HTTP message signatures, and the bearer bridge.
+rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
+# The native session proof on the TLS stream of rsnetwork.
+rsauthnz-rsnetwork = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-rsnetwork" }
+# The TLS stream of the bedside link, from the closure of rsauthnz-rsnetwork.
+rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
+# The JSON of the routes, and the base64url of the keys, the credentials, and the PKCE values.
+rscodec = { version = "0.1.0", default-features = false, features = ["base64", "json", "std"] }
+# The random generator that custody takes, and SHA-256 of the PKCE challenge and of the key fingerprint.
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "sha2"] }
+# The runtime of the site, of the agent, and of the assistant.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+# The test authenticator signs with these keys.
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+# `oneshot` drives the router in process for the steps of the browser, from the closure of axum.
+tower = { version = "=0.5.3", default-features = false, features = ["util"] }
+
+[lints]
+workspace = true

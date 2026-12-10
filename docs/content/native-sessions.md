@@ -7,7 +7,32 @@ The client needs an agent credential and its composite signing key. The server n
 Configure both peers with the same application profile name, an `Id<Purpose>`. Configure TLS with `KeyExchangeProfile::Strict`.
 Keep each connection with one principal. [Issue an agent credential](grants.md).
 
-## Establish the session
+## Establish the session through `Auth`
+
+A server that has an `Auth` with an issuer key and a policy checks the session with the issuer keys of the `Auth`.
+The credential is the one that the agent gets from `/agents/credential` for the audience of the site.
+
+1. Complete the TLS 1.3 handshake.
+2. Call `Challenge::new(profile, until, random)`, and send the 32 bytes of `challenge.instance()` to the agent.
+3. Read the credential and the signature of the agent. Refuse a credential over `credential::MAX_BYTES` and a
+   signature over `session_binding::PROOF_BYTES_MAX` before you read them.
+4. Open the session, and check each action before its use:
+
+   ```rust
+   let session = auth.native_session(challenge, &Tls(&server), &credential, &signature).await?;
+   let granted = auth.native_agent(&session, &action, &resource).await?;
+   ```
+
+`native_session` refuses with `auth::Error::Credential` for a credential that does not verify, and with
+`auth::Error::Native` for a proof that refuses, such as a proof for another connection or after the deadline of the
+challenge. After a credential of an issuer key that this server did not load yet, it reads the issuer record once and
+checks again. `native_agent` reads the identity, the grant, and the policy at each call. A revocation, the end of the
+grant, or a permission that the owner lost refuses the next use with `auth::Error::Grant`. To renew on the same
+connection, give `session.renewal(until, random)` to `native_session`, and keep the new session.
+[Run the native agent example](native-agent-example.md) shows a server and an agent on the bedside port of a health
+record.
+
+## Establish the session with explicit verifiers
 
 1. Complete the TLS 1.3 handshake.
 2. On the server, call `Challenge::new(profile, until, random)`. Set an absolute Unix deadline and keep the challenge on this connection.
@@ -17,9 +42,12 @@ Keep each connection with one principal. [Issue an agent credential](grants.md).
 6. On the server, enforce `credential::MAX_BYTES` for the credential and `session_binding::PROOF_BYTES_MAX` for the signature before buffering them.
 7. Verify the credential with `grants.profile(issuer_key, &audience)`. Consume the outstanding challenge with the verified credential and the complete signature.
 
+Make one `SignatureBudget` for each artifact: the credential, and the proof. A composite signature uses the complete
+default budget of one artifact.
+
 ```rust
-let verified = credentials.verify(&credential_bytes, now, &mut budget)?;
-let session = challenge.verify(&Tls(&server), &verified, &signature, now, &mut budget)?;
+let verified = credentials.verify(&credential_bytes, now, &mut SignatureBudget::new(&limits))?;
+let session = challenge.verify(&Tls(&server), &verified, &signature, now, &mut SignatureBudget::new(&limits))?;
 ```
 
 `session.evidence()` identifies the agent and its owner. `session.negotiated()` reports the key exchange and peer certificate authentication separately.
@@ -53,3 +81,7 @@ The four loopback TLS tests of `rsauthnz-rsnetwork` run on macOS arm64. They cov
 reply, a partial proof at the alert, an expired challenge, and a renewal that reuses the initial instance. They also
 cover a swapped artifact, key, profile, or connection, and an early-exporter proof. The same four tests pass on x86_64
 Linux with musl, on an AWS c8i.2xlarge host with Ubuntu 26.04. QUIC connections are not supported yet.
+
+`Auth::native_session` and `Auth::native_agent` run in the journeys of the native agent example on macOS arm64: an
+open, a renewal after a change of the grant, a refusal after a revocation, and a refusal at the end of the grant. No
+check covers the reload of the issuer record after a rotation on this path yet.

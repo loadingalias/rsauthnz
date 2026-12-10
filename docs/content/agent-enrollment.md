@@ -159,6 +159,8 @@ A local agent also starts a listener on the loopback interface, and gives its ad
    {"user_code":"WDJB-MJHT","device_code":"<base64url>","redirect_code":"<base64url>"}
    ```
 
+[Run the native agent example](native-agent-example.md) shows this route with a ward agent of a health record.
+
 A loopback address is `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`, with at most
 `LOOPBACK_BYTES_MAX` (128) bytes. The path has only letters, digits, `-`, `.`, `_`, `~`, and `/`, so it has no query
 and no fragment. The name `localhost` refuses, because a resolver can give another address. The redirect code alone

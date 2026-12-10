@@ -122,7 +122,8 @@ key, add each other key of the issuer with `profile.with_key(key, until)`.
 ## Check each request
 
 An agent can prove its key once on a native TLS connection or sign each HTTP request.
-The native server keeps the evidence on the connection. [Authenticate an agent on a TLS connection](native-sessions.md).
+The native server keeps the evidence on the connection, and checks it before each action with `auth.native_agent`.
+[Authenticate an agent on a TLS connection](native-sessions.md).
 For HTTP, verify the signature of each request. [Sign the requests of an agent](http-signatures.md).
 The credential format also supports a verifier-issued challenge. [Prove possession](credential-format.md#prove-possession).
 `authz::check_agent` checks it against the store and the policy, and gives a `Granted` scope. The operation enforces

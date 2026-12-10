@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Approve a ward agent</title>
+<h1>Approve a ward agent</h1>
+<p id="message" role="status"></p>
+<button id="sign-in">Sign in with a passkey</button>
+<section id="details" hidden>
+  <p>The agent calls itself <q id="name"></q>. It runs on this computer: after the approval, your browser returns to
+    it.</p>
+  <p>Check that this key fingerprint matches the one in your terminal.</p>
+  <code id="fingerprint" style="overflow-wrap:anywhere"></code>
+  <p><button id="approve">Approve this agent</button> <button id="decline">Decline</button></p>
+</section>
+<p><a href="/">Your agents</a></p>
+<script type="module">
+  import { agentApprove, agentDecline, agentRequest, signIn } from "/rsauthnz.js";
+  const element = (id) => document.getElementById(id);
+  const code = new URLSearchParams(location.search).get("code") ?? "";
+  let request;
+  const run = (action) => action().catch((error) => { element("message").textContent = error.message; });
+  const review = async () => {
+    request = await agentRequest(code);
+    // The name is only what the agent says about itself. The fingerprint is the proof.
+    element("name").textContent = request.name;
+    element("fingerprint").textContent = request.fingerprint;
+    element("details").hidden = request.approved;
+    element("message").textContent = request.approved ? "Already approved. Check your agent." : "";
+  };
+  element("sign-in").onclick = () => run(async () => { await signIn(); await review(); });
+  element("approve").onclick = () => run(async () => location.assign((await agentApprove(code, request.accountId)).redirect));
+  element("decline").onclick = () => run(async () => {
+    await agentDecline(code);
+    element("details").hidden = true;
+    element("message").textContent = "Declined.";
+  });
+  run(review);
+</script>
+</html>
