@@ -190,9 +190,12 @@ of the pages in process.
 - At the end of the shift, an open session refuses with `the deadline of the grant passed`, a signed read gets `403`,
   and a token of the assistant gets `401`.
 
+[Check a host at its limits](host-limits.md#the-agents-of-the-health-record) gives one flood run for each profile of
+the agent: forged signatures, forged tokens, and forged native sessions.
+
 ## Support
 
-The journeys of `cargo xtask test -p native-agent` pass on macOS arm64. A run of the binaries with a person, a
+The journeys of `cargo xtask test -p native-agent` pass on macOS arm64, and on Ubuntu 26.04 x86_64 and aarch64, each with glibc and with musl. A run of the binaries with a person, a
 browser, and a passkey provider is not recorded yet. A start of `health-record` with the certificate of this page
 passed on macOS arm64: OpenSSL 4.1.1 verified the chain for `localhost`, and the handshake negotiated
 `X25519MLKEM768`. The agent side of that certificate ran in no check.

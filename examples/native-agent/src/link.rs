@@ -13,6 +13,7 @@
 //! | [`Frame::Refused`] | Record | The text of the refusal. The record then ends the stream |
 
 use core::alloc::Layout;
+use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::time::Duration;
 use std::sync::Arc;
@@ -25,7 +26,10 @@ use rsnetwork::capacity::Budget;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Received, TurnLimits};
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
-use rsnetwork::tls::{Limits, Stream, StreamLimits, TimeProvider, UnixTime};
+use rsnetwork::tls::{
+    CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, KeyExchangeProfile, Limits, Resumption, Stream,
+    StreamLimits, TimeProvider, UnixTime,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -178,6 +182,20 @@ impl Link {
             start: std::time::Instant::now(),
             received: Vec::new(),
         })
+    }
+
+    /// The link of a new TLS connection to the bedside port `address`, whose certificate has the name `name` under the
+    /// roots of `config`, after its handshake.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the connection and of TLS.
+    pub async fn connect(config: &ClientConfig, name: &str, address: SocketAddr) -> Result<Self, Error> {
+        let budget = budget();
+        let stream = Stream::connect(config, name, limits(), domain(), &budget)?;
+        let mut link = Self::new(stream, TcpStream::connect(address).await?, &budget)?;
+        link.handshake().await?;
+        Ok(link)
     }
 
     /// The TLS stream of the link, for the exporter of the native session.
@@ -333,6 +351,27 @@ impl Link {
         }
         Ok(())
     }
+}
+
+/// The TLS configuration of an agent: the root certificate `root` in DER, the hybrid key exchange X25519MLKEM768
+/// only, the clock `clock`, and a generator from `seed`.
+///
+/// # Errors
+///
+/// The errors of the TLS configuration, such as a root that is no certificate.
+pub fn client(root: Vec<u8>, clock: &Clock, seed: [u8; 32]) -> Result<ClientConfig, Error> {
+    let budget = budget();
+    let roots = [CertificateDer::from(root)];
+    let options = ClientOptions {
+        roots: &roots,
+        identity: None,
+        protocols: &[PROTOCOL],
+        resumption: Resumption::Off,
+        budget: &budget,
+        clock: time(clock),
+        entropy: Entropy::Seeded(ChaCha20Rng::from_seed(seed)),
+    };
+    Ok(ClientConfig::with_key_exchange(options, KeyExchangeProfile::Strict)?)
 }
 
 /// The time provider of the TLS configurations of `clock`.

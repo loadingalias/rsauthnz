@@ -33,10 +33,16 @@ impl Client {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let request = request.body(()).expect("a request");
+        self.send(request.body(()).expect("a request"), body).await
+    }
+
+    /// The status and the body of the response to `request` with `body`.
+    pub(crate) async fn send(&self, request: Request<()>, body: Bytes) -> (StatusCode, Vec<u8>) {
         let mut client = self.0.clone().ready().await.expect("a ready client");
-        let (response, mut stream) = client.send_request(request, false).expect("a stream");
-        stream.send_data(body, true).expect("the body");
+        let (response, mut stream) = client.send_request(request, body.is_empty()).expect("a stream");
+        if !body.is_empty() {
+            stream.send_data(body, true).expect("the body");
+        }
         let response = response.await.expect("a response");
         let status = response.status();
         let mut body = response.into_body();

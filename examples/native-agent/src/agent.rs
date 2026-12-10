@@ -24,12 +24,9 @@ use rsauthnz_http::{add_signature, signature_draft};
 use rsauthnz_rsnetwork::Tls;
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
-use rsnetwork::tls::{
-    CertificateDer, ChaCha20Rng as TlsRng, ClientConfig, ClientOptions, Entropy, KeyExchangeProfile, Resumption, Stream,
-};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::link::{self, Frame, Link, PROTOCOL};
+use super::link::{self, Frame, Link};
 use super::loopback::{self, parameter};
 use super::{Clock, Error, ORIGIN, PATIENTS, bedside_profile, object, strings};
 use keys::Keys;
@@ -453,6 +450,22 @@ impl Agent {
 
     /// The answer to `method` `path` with the JSON `body`, signed by the agent key with its credential.
     async fn signed(&mut self, method: Method, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
+        let request = self.signed_request(method, path, body).await?;
+        self.client.send(request).await
+    }
+
+    /// The request `method` `path` with the JSON `body`, signed by the agent key with its credential, for a host that
+    /// sends it itself.
+    ///
+    /// # Errors
+    ///
+    /// The errors of the credential and of the signature.
+    pub async fn signed_request(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Request<Vec<u8>>, Error> {
         let credential = self.credential().await?;
         let mut request = request(method, path, body)?;
         let trusted = self.trusted()?;
@@ -463,7 +476,7 @@ impl Agent {
         let signature = self.sign(draft.to_be_signed())?;
         let signed = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
         add_signature(request.headers_mut(), &signed);
-        self.client.send(request).await
+        Ok(request)
     }
 
     /// The chart of `ward`: the status and the JSON of the answer.
@@ -519,21 +532,8 @@ impl Agent {
         let credential = self.credential().await?;
         let mut seed = [0; 32];
         self.random.fill_bytes(&mut seed);
-        let budget = link::budget();
-        let roots = [CertificateDer::from(root)];
-        let options = ClientOptions {
-            roots: &roots,
-            identity: None,
-            protocols: &[PROTOCOL],
-            resumption: Resumption::Off,
-            budget: &budget,
-            clock: link::time(&self.clock),
-            entropy: Entropy::Seeded(TlsRng::from_seed(seed)),
-        };
-        let config = ClientConfig::with_key_exchange(options, KeyExchangeProfile::Strict)?;
-        let stream = Stream::connect(&config, name, link::limits(), link::domain(), &budget)?;
-        let mut link = Link::new(stream, TcpStream::connect(address).await?, &budget)?;
-        link.handshake().await?;
+        let config = link::client(root, &self.clock, seed)?;
+        let link = Link::connect(&config, name, address).await?;
         let mut bedside = Bedside { agent: self, link };
         bedside.prove(&credential).await?;
         Ok(bedside)

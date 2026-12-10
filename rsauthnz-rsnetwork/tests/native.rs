@@ -2,12 +2,15 @@
 
 #[path = "../../tests/support/credential.rs"]
 mod fixture;
+#[path = "support/quic.rs"]
+mod quic;
 #[path = "support/transport.rs"]
 mod transport;
 
 use core::time::Duration;
 use std::assert_matches;
 
+use quic::QuicPair;
 use rsauthnz::cose::{self, TrustedKey};
 use rsauthnz::credential::{self, Claims, Serial, Subject, Verified};
 use rsauthnz::crypto::Authentication;
@@ -15,7 +18,7 @@ use rsauthnz::id::{Id, Purpose};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::session_binding::{Challenge, Connection, Error, KeyExchange, PeerAuthentication, to_be_signed};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz_rsnetwork::Tls;
+use rsauthnz_rsnetwork::{Quic, Tls};
 use rscrypto::auth::MlDsa65EcdsaP256SecretKey;
 use rscrypto::{ChaCha20Rng, HkdfSha256, Sha256};
 use rsnetwork::body::Outcome;
@@ -305,4 +308,68 @@ fn an_independently_signed_regular_exporter_proof_verifies_and_an_early_exporter
             checked.expect("independent wire transcript on the same connection");
         }
     }
+}
+
+/// Contract: on a real QUIC connection, no proof derives before the handshake. After it, a proof for the instance of
+/// the server verifies, and a proof that the agent made on another QUIC connection refuses. A closed connection derives
+/// nothing.
+#[test]
+fn a_quic_proof_verifies_for_its_instance_and_a_proof_from_another_connection_refuses() {
+    let agent = Agent::new(1, 2);
+    let mut rng = ChaCha20Rng::from_seed([44; 32]);
+    let (mut first, mut second) = (QuicPair::new(3), QuicPair::new(4));
+    let early = challenge(&mut rng);
+    assert_eq!(
+        to_be_signed(
+            &Quic(&first.client),
+            &profile(),
+            early.instance(),
+            &agent.bytes,
+            &agent.key
+        )
+        .err(),
+        Some(Error::Unavailable)
+    );
+    first.drive();
+    second.drive();
+
+    let expected = challenge(&mut rng);
+    let elsewhere = agent.proof(&Quic(&second.client), expected.instance());
+    let refused = expected.verify(
+        &Quic(first.server()),
+        &agent.verified(),
+        &elsewhere,
+        at(VALID),
+        &mut budget(),
+    );
+    assert_matches!(
+        refused,
+        Err(Error::Credential(credential::Error::Cose(cose::Error::Signature)))
+    );
+
+    let expected = challenge(&mut rng);
+    let proof = agent.proof(&Quic(&first.client), expected.instance());
+    let session = expected.verify(
+        &Quic(first.server()),
+        &agent.verified(),
+        &proof,
+        at(VALID),
+        &mut budget(),
+    );
+    let session = session.expect("a proof for this instance on this connection");
+    assert_eq!(session.negotiated().exchange, KeyExchange::X25519MlKem768);
+
+    first.client.close(0, now()).expect("a close");
+    let closed = challenge(&mut rng);
+    assert_eq!(
+        to_be_signed(
+            &Quic(&first.client),
+            &profile(),
+            closed.instance(),
+            &agent.bytes,
+            &agent.key
+        )
+        .err(),
+        Some(Error::Closed)
+    );
 }

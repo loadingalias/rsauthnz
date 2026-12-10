@@ -47,6 +47,8 @@ tokio = { version = "=1.54.1", default-features = false, features = ["io-util", 
 [dev-dependencies]
 # The test authenticator signs with these keys.
 rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+# The lock of an agent that signs each legitimate request of a resource run at its planned time.
+tokio = { version = "=1.54.1", default-features = false, features = ["sync"] }
 # `oneshot` drives the router in process for the steps of the browser, from the closure of axum.
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 

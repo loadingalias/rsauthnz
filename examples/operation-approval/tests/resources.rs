@@ -34,7 +34,7 @@ use http::StatusCode;
 use load::{Client, Sample, percentile, records, times};
 use operation_approval::agent::{self, Agent, Answer};
 use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
-use rsauthnz::approval::PENDING_MAX;
+use rsauthnz::approval::{OWNER_PENDING_MAX, PENDING_MAX};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
@@ -155,7 +155,7 @@ impl Approval {
     }
 }
 
-/// The bank with two owners and their agents. Each agent has a weekly budget of 500.00 EUR and a threshold of
+/// The bank with an attacker, the tenant owners, and their agents. Each agent has a weekly budget of 500.00 EUR and a threshold of
 /// 100.00 EUR. Each pending instance asks to pay the same amount over the threshold to the same payee.
 struct World {
     host: Host,
@@ -164,13 +164,13 @@ struct World {
     forged: Approval,
     /// The approval of the same instance with the passkey of the attacker.
     attacker: Approval,
-    /// The approvals of the instances of the tenant, with the passkey of the tenant.
+    /// The approvals of the instances of the tenant owners, each with the passkey of its owner.
     tenant: Vec<Approval>,
 }
 
 impl World {
-    /// The bank, the attacker with one pending instance, and the tenant with `instances` pending instances of its
-    /// agents.
+    /// The bank, the attacker with one pending instance, and the tenant owners with `instances` pending instances of
+    /// their agents.
     async fn start(instances: usize) -> Self {
         let host = Host::start().await;
         let router = host.bank.router();
@@ -178,18 +178,24 @@ impl World {
         host.advance(10);
         let passkey = |seed| Passkey::new(Algorithm::Es256, -7, seed);
         let mut attacker = Owner::sign_up(&host.bank, &router, "attacker", passkey(1)).await;
-        let mut tenant = Owner::sign_up(&host.bank, &router, "tenant", passkey(2)).await;
         let deadline = host.seconds() + 4 * WEEK;
         let (address, clock) = (host.address, &host.clock);
         let attacker_directory = host.directory.join("attacker");
         let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock));
         let mut attacker_agent = attacker_agent.await;
         attacker.grant(&router, deadline, 50_000, 10_000).await;
-        // An agent holds at most `PENDING_MAX` pending instances, so the tenant pairs one agent for each of them.
+        // An owner holds at most `OWNER_PENDING_MAX` pending instances, and an agent at most `PENDING_MAX`, so each
+        // tenant owner pairs one agent for each `PENDING_MAX` of its instances.
+        let mut tenants = Vec::with_capacity(instances.div_ceil(OWNER_PENDING_MAX));
+        for index in 0..instances.div_ceil(OWNER_PENDING_MAX) {
+            let seed = 2 + u8::try_from(index).expect("at most 32 tenants");
+            tenants.push(Owner::sign_up(&host.bank, &router, &format!("tenant-{index}"), passkey(seed)).await);
+        }
         let mut tenant_agents = Vec::with_capacity(instances.div_ceil(PENDING_MAX));
         for index in 0..instances.div_ceil(PENDING_MAX) {
-            let directory = host.directory.join(format!("tenant-{index}"));
-            let seed = 4 + u8::try_from(index).expect("at most 251 agents of the tenant");
+            let tenant = &mut tenants[index * PENDING_MAX / OWNER_PENDING_MAX];
+            let directory = host.directory.join(format!("tenant-agent-{index}"));
+            let seed = 40 + u8::try_from(index).expect("at most 215 agents of the tenants");
             let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock));
             tenant_agents.push(agent.await);
             tenant.grant(&router, deadline, 50_000, 10_000).await;
@@ -209,9 +215,10 @@ impl World {
         for index in 0..instances {
             let agent = &mut tenant_agents[index / PENDING_MAX];
             let instance = asked(agent.pay(&payment, None).await);
+            let tenant = &mut tenants[index / OWNER_PENDING_MAX];
             let review = tenant.review(&router, &instance).await;
             approvals.push(Approval::new(
-                &tenant,
+                tenant,
                 &instance,
                 tenant.approval(&review, &tenant.passkey),
             ));

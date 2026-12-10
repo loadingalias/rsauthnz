@@ -3,9 +3,13 @@
 //! new key at its next issuance or unknown `kid`.
 
 use rsauthnz::auth::issuer::Rotation;
+use rsauthnz::id::Purpose;
 use rsauthnz::local::CLI_LIFETIME;
+use rsauthnz::session_binding::{self, Challenge, Connection, KeyExchange, Material, Negotiated, to_be_signed};
+use rsauthnz::store::driver::Driver;
+use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::transition::Recovery;
-use rsauthnz_conformance::suite::Fault;
+use rsauthnz_conformance::suite::{Fault, Subject as _};
 
 use super::*;
 
@@ -143,6 +147,45 @@ fn a_routine_rotation_serves_each_artifact_of_the_old_key_and_the_new_key_signs_
     assert_eq!(world.call(&world.peer), Ok(()));
 }
 
+/// A connection of a test after a complete hybrid handshake: its exporter gives the same material to each end.
+struct Exporter;
+
+impl Connection for Exporter {
+    fn export(&self, _: &[u8; 32]) -> Result<(Negotiated, Material), session_binding::Error> {
+        let material = Material::try_fill_with(|out| {
+            out.fill(7);
+            Ok::<_, session_binding::Error>(())
+        })?;
+        let negotiated = Negotiated {
+            exchange: KeyExchange::X25519MlKem768,
+            peer: None,
+        };
+        Ok((negotiated, material))
+    }
+}
+
+/// Contract: after a routine rotation, a server that has not read the new record opens the native session of an agent
+/// with a credential of the new key: it reads the record once, accepts the key, and checks the action of the session.
+#[test]
+fn a_server_that_has_not_read_a_rotation_opens_a_native_session_with_a_credential_of_the_new_key() {
+    let world = World::new("rotation-native");
+    assert_eq!(world.rotate(Rotation::Routine { lead: LEAD }), Ok(()));
+    world.site.advance(LEAD.as_secs() + 2);
+    let new = world.reissue(&world.site, 3);
+    assert_ne!(kid(&new), kid(&world.credential), "the new key signs after the lead");
+    let profile = id::<Purpose>("test:native");
+    let mut random = ChaCha20Rng::from_seed([5; 32]);
+    let until = world.peer.now().estimate() + Duration::from_secs(60);
+    let challenge = Challenge::new(profile.clone(), until, &mut random);
+    let input = to_be_signed(&Exporter, &profile, challenge.instance(), &new, &world.key.trusted());
+    let proof = world.key.sign(&input.expect("the input of the proof"));
+    let auth = world.peer.routes.auth();
+    let session = ready(auth.native_session(challenge, &Exporter, &new, &proof));
+    let session = session.expect("the peer reads the record, and accepts the new key");
+    let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
+    ready(auth.native_agent(&session, &action, &resource)).unwrap();
+}
+
 /// Contract: after an emergency rotation through the route set, each server refuses a bearer token and an agent
 /// credential of the replaced key at its next check, with no reload. A CLI binding pins its credential from before the
 /// time of compromise, so it serves. The agent gets a new credential of the new key with no person, and the custody no
@@ -171,6 +214,44 @@ fn an_emergency_rotation_refuses_each_unpinned_artifact_of_the_replaced_key_at_e
     assert_eq!(world.signed(&world.site, &new, 3), Ok(()));
     let custody = FileCustody::open(&world.site.dir, Isolation::User).expect("the custody");
     assert_eq!(custody.delete(auth::ISSUER_KEY), Err(rsauthnz::custody::Error::Unknown));
+}
+
+/// Contract: a restore from a snapshot before an emergency rotation keeps the new key. A server that starts on the
+/// restored store refuses a credential of the replaced key, and issues with the new key.
+#[test]
+fn a_restore_from_before_an_emergency_rotation_keeps_the_new_key() {
+    let world = World::new("rotation-restore");
+    let store = world.site.routes.auth().store();
+    let snapshot = store.snapshot();
+    world.site.advance(1);
+    let compromise = world.site.now().estimate().as_secs();
+    let body = format!(r#"{{"rotation":"emergency","compromise":"{compromise}"}}"#);
+    let mut browser = Browser(world.browser.0.clone());
+    world.site.post(&mut browser, "/issuer/rotate", body.as_bytes());
+
+    store.restore(&snapshot);
+    // The operator activates the restore with one driver, and then each server starts.
+    let mut activation = store.clone();
+    let profile = Profile::new(activation.declaration()).expect("a profile");
+    let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32])).expect("a driver");
+    driver.restore(world.site.now()).expect("a restore");
+    ready(driver.run(&mut activation)).expect("the activation");
+    let custody = Arc::new(FileCustody::open(&world.site.dir, Isolation::User).expect("the custody of the site"));
+    let build = builder(3, Arc::clone(&custody)).build(store, &*custody, clock(&world.site.seconds));
+    let restored = Site {
+        routes: Routes::new(ready(build).expect("a server on the restored store")).expect("the routes"),
+        seconds: Arc::clone(&world.site.seconds),
+        dir: world.site.dir.clone(),
+    };
+    // Each signature of an agent comes after the replay floor of the start of the restored server.
+    world.site.advance(60);
+    assert_eq!(
+        world.signed(&restored, &world.credential, 1),
+        Err(Problem::Recovery(Recovery::Refuse))
+    );
+    let new = world.reissue(&restored, 2);
+    assert_ne!(kid(&new), kid(&world.credential));
+    assert_eq!(world.signed(&restored, &new, 3), Ok(()));
 }
 
 /// Contract: a rotation whose commit response is lost resolves through the lookup of its outcome, and the record holds

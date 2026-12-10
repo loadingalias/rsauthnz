@@ -1,7 +1,8 @@
 # Authenticate an agent on a TLS connection
 
 A native agent signs once when it opens a session and once when it renews. Each resource action still needs current authority.
-Use `rsauthnz-rsnetwork` with a caller-driven `rsnetwork::tls::Stream`. Browser JavaScript has no access to the TLS exporter.
+Use `rsauthnz-rsnetwork`: `Tls` wraps a caller-driven `rsnetwork::tls::Stream`, and `Quic` wraps an
+`rsnetwork::quic::Connection`. The steps are the same on each. Browser JavaScript has no access to the TLS exporter.
 
 The client needs an agent credential and its composite signing key. The server needs the trusted issuer key and its own audience.
 Configure both peers with the same application profile name, an `Id<Purpose>`. Configure TLS with `KeyExchangeProfile::Strict`.
@@ -80,8 +81,15 @@ Refuse early data, unavailable evidence, and a closed local write side. If the t
 The four loopback TLS tests of `rsauthnz-rsnetwork` run on macOS arm64. They cover a proof after the peer alert and the
 reply, a partial proof at the alert, an expired challenge, and a renewal that reuses the initial instance. They also
 cover a swapped artifact, key, profile, or connection, and an early-exporter proof. The same four tests pass on x86_64
-Linux with musl, on an AWS c8i.2xlarge host with Ubuntu 26.04. QUIC connections are not supported yet.
+Linux with musl, on an AWS c8i.2xlarge host with Ubuntu 26.04.
+
+On a QUIC connection over two UDP sockets on loopback, no proof derives before the handshake. After it, a proof for
+the instance of the server verifies, a proof that the agent made on another QUIC connection refuses, and a closed
+connection derives nothing (`Error::Closed`). A QUIC connection has no half-close, so the server reads the proof
+before either end closes. This QUIC test and the four TLS tests pass on macOS arm64, and on Ubuntu 26.04 x86_64 and
+aarch64, each with glibc and with musl.
 
 `Auth::native_session` and `Auth::native_agent` run in the journeys of the native agent example on macOS arm64: an
-open, a renewal after a change of the grant, a refusal after a revocation, and a refusal at the end of the grant. No
-check covers the reload of the issuer record after a rotation on this path yet.
+open, a renewal after a change of the grant, a refusal after a revocation, and a refusal at the end of the grant. After a
+routine rotation of the issuer key, a server that has not read the new record opens a session with a credential of the
+new key.
