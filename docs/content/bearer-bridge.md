@@ -465,6 +465,25 @@ exchange is one keyed lookup, one read of two keys, and its commit, a check is o
 and an introspection is one digest, one keyed read of the token, and one read of two keys. See [Admit rsauthnz
 work](admission.md).
 
+## Interoperability
+
+On 2026-12-10, the MCP TypeScript SDK (`@modelcontextprotocol/client` 2.4.0, Node 26.15.0, macOS on arm64) got a token
+of the bridge for its metadata document and called an MCP resource of the site. The site ran the route set on the
+memory binding, behind HTTPS with a test certificate. Each request of the client, in order:
+
+| Request | Answer |
+| --- | --- |
+| `POST /mcp` with no token | `401` with `resource_metadata` |
+| `GET /.well-known/oauth-protected-resource/mcp` | `200` |
+| `GET /.well-known/oauth-authorization-server` | `200`, with `client_id_metadata_document_supported` |
+| The browser goes to `/oauth/authorize` with the URL of the document as `client_id`, PKCE `S256`, `scope`, and `resource` | The owner approves with a passkey. The redirect has the code and `iss` |
+| `POST /oauth/token` with the code and the code verifier | `200` |
+| `POST /mcp` (`initialize`, `tools/list`, and `tools/call`) with the token | `200` |
+
+The client checked `iss` and the authorization server of the callback (SEP-2352). The test
+`the_mcp_typescript_sdk_gets_a_token_and_calls_the_resource` of `rsauthnz-http/tests/agents/mcp.rs` repeats the run.
+It needs Node and the client, so `cargo xtask test` skips it. Its comment gives the command.
+
 ## Security
 
 - The token response and each response of the endpoints have `Cache-Control: no-store`. `Debug` of a `Token` shows

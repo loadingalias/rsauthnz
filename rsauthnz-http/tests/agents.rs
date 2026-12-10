@@ -929,6 +929,9 @@ mod hosted;
 #[path = "agents/approvals.rs"]
 mod approvals;
 
+#[path = "agents/mcp.rs"]
+mod mcp;
+
 #[path = "agents/dpop.rs"]
 mod dpop;
 
