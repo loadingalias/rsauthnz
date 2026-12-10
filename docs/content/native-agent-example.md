@@ -132,7 +132,7 @@ commits at most one dose for each identity. The commit runs to its end also when
 | Answer | What the agent does |
 | --- | --- |
 | `{"outcome":"recorded"}` | It prints `Recorded dose` |
-| A refusal, such as `403` for a ward of another grant | It prints the status and the body. The dose never commits |
+| A refusal, such as `403` for a ward of another grant, or for a ward whose chart holds 1,024 doses | It prints the status and the body. The dose never commits |
 | No answer in 10 seconds, or a lost connection | It prints `The reply was lost. Do not give the dose again.` and the `outcome` command of the dose. It never sends the dose again |
 
 The `outcome` command sends the same dose to `POST /doses/outcome`. The record looks up the operation of the dose and
