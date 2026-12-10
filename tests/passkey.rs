@@ -16,6 +16,7 @@ mod ecdsa;
 mod enroll;
 #[path = "passkey/export.rs"]
 mod export;
+#[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "passkey/federated.rs"]
 mod federated;
 #[path = "passkey/grant.rs"]

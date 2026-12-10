@@ -1,16 +1,13 @@
 //! The trust snapshots of a remote verifier: one signed snapshot of the issuers and the workload generations, installed
 //! monotonically, and fresh only from its signed time of issue.
 
-use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, Mutex};
 
-use rsauthnz::agent::{self, Bootstrap, Enrollment, KEY_BYTES};
-use rsauthnz::auth::{self, Auth};
+use rsauthnz::agent::{self, KEY_BYTES};
 use rsauthnz::authz;
 use rsauthnz::credential::{self, Released};
 use rsauthnz::crypto::{Algorithm, Primitive};
-use rsauthnz::custody::{FileCustody, Handle, Isolation, KeyId};
+use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::id::{Authority, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::retire::{self, Retirement, Retirements};
@@ -18,7 +15,6 @@ use rsauthnz::time::{Reading, ReadingSource, TimeError};
 use rsauthnz::transition::Outcome;
 use rsauthnz::trust::{Draft, Error, Freshness, Profile, Refresh, Trust};
 use rsauthnz::workload::{self, Target};
-use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
 use rscrypto::auth::{SlhDsaSha2_128s, SlhDsaSha2_128sSecretKey};
 
@@ -413,7 +409,16 @@ fn a_workload_credential_with_a_proof_over_the_agent_key_gives_its_workload() {
 /// and a proof over the agent key. A proof over another agent key refuses. A credential that a revocation ended
 /// refuses from the snapshot that the next due fetch installs.
 #[test]
+#[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 fn an_auth_enrolls_a_hosted_agent_with_a_credential_of_its_workload_authority() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rsauthnz::agent::{Bootstrap, Enrollment};
+    use rsauthnz::auth::{self, Auth};
+    use rsauthnz::custody::{FileCustody, Isolation};
+    use rsauthnz_conformance::memory::{Memory, Schedule};
+
     let (mut host, root) = (Host::new(ceiling()), Custody::new(20));
     let build = audience("build-api");
     let credential = host.first("i-1");

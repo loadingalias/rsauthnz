@@ -4,6 +4,8 @@
 //! with static metadata turns the FAPI 2.0 protections off, and the FAPI 2.0 tests run issuer A with discovery and
 //! the client keys of a file custody.
 
+#![cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
+
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
