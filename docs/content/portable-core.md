@@ -201,7 +201,8 @@ the seed or the time of the host.
 | `conformance lost outcome reads` | fails LostResponse |
 | `conformance no instance check` | fails Fencing |
 | `offline grant issue and inspection` | The read and audit identify the agent and its owner |
-| `offline grant scope` | The audience, key, action, resource, and current owner policy govern each use |
+| `offline grant scope` | The audience, key, action, resource, and current owner policy govern each use. A policy that reads a record refuses offline |
+| `policy decision from a record` | A tuple record in the store of the Worker permits the check of an agent, and its removal stops the scope at its next use |
 | `offline grant change and restart` | A new revision replaces the old one. Restart preserves the deadline and clock |
 | `offline grant revocation` | The next stream chunk refuses after revocation |
 | `offline grant deadlines` | The original deadlines hold through a partition, refresh, and restart |

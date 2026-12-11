@@ -212,20 +212,20 @@ impl Mcp {
         );
         let anchor = super::ready(anchor).expect("the anchor");
         let site = &mut world.site;
-        let (proposal, plan, approved) = self
-            .bridge
-            .approve(
-                &fresh,
-                &authorization,
-                &[permission("repo-x", "repo.read")],
-                deadline,
-                &self.grantor.policy,
-                &anchor,
-                at(seconds),
-                &mut site.random,
-                &mut site.node.driver,
-            )
-            .expect("an approval");
+        let read = [permission("repo-x", "repo.read")];
+        let approve = self.bridge.approve(
+            &mut site.node.memory,
+            &fresh,
+            &authorization,
+            &read,
+            deadline,
+            &self.grantor.policy,
+            &anchor,
+            at(seconds),
+            &mut site.random,
+            &mut site.node.driver,
+        );
+        let (proposal, plan, approved) = super::ready(approve).expect("an approval");
         let agent = approved.agent().clone();
         let outcome = self.grantor.world.commit((proposal, plan));
         (approved.release(outcome).expect("the redirect"), agent)

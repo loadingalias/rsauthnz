@@ -65,14 +65,16 @@ An `Account` gives its `account()`, its `handle()`, its `name()`, and its `displ
    two servers never draw one.
 3. Refuse a name that an account holds: `rp.find(&mut store, &name)` gives `None` for a free name. The activation
    claims the name, so this read only gives the issuer an early answer.
-4. Call `rp.invite(&evidence, &policy, &invite, now, &mut random, &mut driver)`. `invite` is an `Invite`: the
-   `recipient` account, its `handle`, its `name` and `display_name`, the `action` and the `resource` of the issuer,
-   such as `acme:team.invite` on `acme:team-1`, and the `lifetime`. `authz::check` checks that `policy` permits the action on the resource for the
-   subject of the evidence ([Authorize an operation](authorization.md)). The proposal reads the policy version, and its
-   deadline is the deadline of the checked scope.
-5. Submit the proposal with its plan. Only the accepted commit releases the invitation value:
+4. Check the issuer: `authz::check(&evidence, action, resource, &policy, now)` gives the `Checked` scope of the action
+   on the resource, such as `acme:team.invite` on `acme:team-1`. For a policy that reads records, use
+   `authz::check_stored(&mut store, …).await` ([Authorize an operation](authorization.md)).
+5. Call `rp.invite(&checked, &invite, now, &mut random, &mut driver)`. `invite` is an `Invite`: the `recipient`
+   account, its `handle`, its `name` and `display_name`, the `action` and the `resource` of the scope, and the
+   `lifetime`. A scope of another action or resource refuses with `passkey::Error::Authorization(Refusal::Scope)`. The
+   proposal reads the scope (`checked.gate`), and its deadline is the deadline of the scope.
+6. Submit the proposal with its plan. Only the accepted commit releases the invitation value:
    `receipt.artifact()`. Encode it with base64url, and send the link to the recipient.
-6. After a lost response, issue again. The receipt of a lookup has no artifact, and the earlier invitation ends
+7. After a lost response, issue again. The receipt of a lookup has no artifact, and the earlier invitation ends
    unused.
 
 ## Activate an invitation

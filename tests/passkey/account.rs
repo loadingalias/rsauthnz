@@ -4,7 +4,7 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use rsauthnz::account::{self, Activation, Fresh, INVITATION_BYTES, Invite, Name};
-use rsauthnz::authz::{Permit, Policy, Request, Requirements};
+use rsauthnz::authz::{self, Permit, Policy, Request, Requirements};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::evidence::Evidence;
 use rsauthnz::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
@@ -134,15 +134,11 @@ impl Invited {
             resource: &team(),
             lifetime: Duration::from_secs(24 * 60 * 60),
         };
+        let checked = authz::check(&self.evidence, invite.action, invite.resource, &self.policy, at(12))
+            .map_err(Error::Authorization)?;
         let site = &mut self.site;
-        site.rp.invite(
-            &self.evidence,
-            &self.policy,
-            &invite,
-            at(12),
-            &mut site.random,
-            &mut site.node.driver,
-        )
+        site.rp
+            .invite(&checked, &invite, at(12), &mut site.random, &mut site.node.driver)
     }
 
     /// The challenge of the options of the activation of `value` at `now`.

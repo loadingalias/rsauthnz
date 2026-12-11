@@ -764,8 +764,8 @@ pub trait Store {
 
     /// Reads each of the `N` keys from one store state. Each result occupies the position of its key, including an
     /// absent or repeated key. Use one indexed query, such as one `IN` list or one batch read, or hold one read lock
-    /// across the lookups. The core reads at most [`READ_KEYS_MAX`] keys at once: the records of a check and the
-    /// retired set of its authority ([`crate::retire`]).
+    /// across the lookups. The core reads at most [`READ_KEYS_MAX`] keys at once: the records of a check, the retired
+    /// set of its authority ([`crate::retire`]), and the records of the decision of its policy ([`crate::authz`]).
     fn read_keys<const N: usize>(
         &mut self,
         keys: [&Key; N],
@@ -999,9 +999,40 @@ pub enum Raise {
     Conflict,
 }
 
-/// The most keys that the core reads at once with [`Store::read_keys`]: the records of a check, and the retired set of
-/// its authority.
-pub const READ_KEYS_MAX: usize = 4;
+/// The most keys that the core reads at once with [`Store::read_keys`]: the four records of the check of an agent, with
+/// the retired set of its authority, and each record of the decision of its policy
+/// ([`authz::STEPS_MAX`](crate::authz::STEPS_MAX) × [`authz::STEP_KEYS_MAX`](crate::authz::STEP_KEYS_MAX)).
+pub const READ_KEYS_MAX: usize = 4 + crate::authz::STEPS_MAX * crate::authz::STEP_KEYS_MAX;
+
+/// The records of `keys`, at most [`READ_KEYS_MAX`], from one store state in one call of the binding: a read of the
+/// next multiple of four keys, which reads the first key again in each free place. No key reads nothing.
+pub(crate) async fn read_many<S: Store>(store: &mut S, keys: &[&Key]) -> Result<Vec<Option<Record>>, S::Error> {
+    assert!(
+        keys.len() <= READ_KEYS_MAX,
+        "the core reads at most READ_KEYS_MAX keys at once"
+    );
+    match keys.len() {
+        0 => Ok(Vec::new()),
+        1..=4 => padded::<S, 4>(store, keys).await,
+        5..=8 => padded::<S, 8>(store, keys).await,
+        9..=12 => padded::<S, 12>(store, keys).await,
+        13..=16 => padded::<S, 16>(store, keys).await,
+        _ => padded::<S, READ_KEYS_MAX>(store, keys).await,
+    }
+}
+
+/// The records of the 1 to `N` keys of `keys` from one read of `N` keys.
+async fn padded<S: Store, const N: usize>(store: &mut S, keys: &[&Key]) -> Result<Vec<Option<Record>>, S::Error> {
+    let padded = core::array::from_fn(|at| {
+        keys.get(at)
+            .or_else(|| keys.first())
+            .copied()
+            .expect("a read names a key")
+    });
+    let mut read = Vec::from(store.read_keys::<N>(padded).await?);
+    read.truncate(keys.len());
+    Ok(read)
+}
 
 /// The time after the latest time of a reading that a raise of a clock record ([`Clock::Record`]) covers. A commit with
 /// a deadline at a binding with a clock record refuses from this long before its deadline.

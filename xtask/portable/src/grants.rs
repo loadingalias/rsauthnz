@@ -8,19 +8,21 @@ use std::sync::Arc;
 use rsauthnz::account::Name;
 use rsauthnz::agent::{Pairing, PairingCode};
 use rsauthnz::auth::{self, Auth};
-use rsauthnz::authz::{self, Permit, Policy, Request, Requirements};
+use rsauthnz::authz::{self, Permit, Policy, Records, Request, Requirements, Step, Undecided};
 use rsauthnz::cbor::Value;
 use rsauthnz::credential::{ProofDraft, Released, Subject};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, Handle};
 use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{self, Approval, Budget, Grant, Grants, Permission, Window};
-use rsauthnz::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource};
+use rsauthnz::id::{self, Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::passkey;
 use rsauthnz::session::Access;
 use rsauthnz::store::driver::Plan;
+use rsauthnz::store::{self, Store};
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
+use rsauthnz::transition::{Audit, Change, Dependency, Key, Proposal};
 use rsauthnz::trust::{self, Freshness, OfflineError, Profile, Refresh, Trust};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
@@ -48,11 +50,51 @@ fn budget() -> SignatureBudget {
     SignatureBudget::new(&Limits::default())
 }
 
+/// The policy of the grant cases. A stored policy also needs the tuple record of the request in the store ([`tuple`]).
 #[derive(Clone)]
 struct Rules {
     version: AuthorityVersion,
     expires: Duration,
     enabled: bool,
+    stored: bool,
+}
+
+/// The key of the tuple record that gives the owner the action on the resource: a policy record of an owner of its own.
+fn tuple(action: &Id<Action>) -> Key {
+    store::policy_key(&Id::<id::Authority>::new("acme.tuple", action.value()).expect("an identifier"))
+}
+
+/// Commits the tuple record of `action` at `version`, or its end, through the store of `auth` at `now`.
+fn write_tuple(
+    auth: &Auth<Memory>,
+    action: &Id<Action>,
+    version: Option<u8>,
+    now: Reading,
+    random: &mut ChaCha20Rng,
+) -> Result<()> {
+    let key = tuple(action);
+    let current = ready(Store::read(&mut auth.store(), &key))??;
+    let audit = Audit {
+        actor: Principal::Human(id("admin")?),
+        action: id("tuple.change")?,
+        time: now,
+    };
+    let mut proposal = Proposal::new(operation(random)?, audit, &Value::Null, Limits::default())?;
+    proposal.read(match &current {
+        Some(record) => Dependency::Version(key.clone(), record.version.clone()),
+        None => Dependency::Absent(key.clone()),
+    })?;
+    proposal.change(match version {
+        Some(version) => Change::Write {
+            key,
+            version: AuthorityVersion::new(id("tuples")?, &[version])?,
+            end: None,
+            data: Box::from(*b"tuple"),
+        },
+        None => Change::End(key),
+    })?;
+    ready(ready(auth.slot())??.commit(proposal, Plan::default(), now))??;
+    Ok(())
 }
 
 impl Policy for Rules {
@@ -77,6 +119,16 @@ impl Policy for Rules {
                 max_age: Duration::from_secs(300),
             },
         })
+    }
+
+    fn step(&self, request: &Request<'_>, records: Records<'_>) -> Step {
+        if !self.stored {
+            return Step::Decide(self.resolve(request));
+        }
+        match records.get(&tuple(request.action)) {
+            None => Step::Read(vec![tuple(request.action)]),
+            Some(record) => Step::Decide(record.and_then(|_| self.resolve(request))),
+        }
     }
 }
 
@@ -242,6 +294,7 @@ pub(super) fn run(
         version: AuthorityVersion::new(auth::authority(), &[1])?,
         expires: at(100).estimate(),
         enabled: true,
+        stored: false,
     };
     let site = Authority::start(random, &tick, clock, &rules)?;
     let fresh = Freshness {
@@ -350,6 +403,10 @@ pub(super) fn run(
         enabled: false,
         ..rules.clone()
     };
+    let stored = Rules {
+        stored: true,
+        ..rules.clone()
+    };
     for (actual, expected) in [
         (
             denial(&other_audience, &read, &resource, &rules),
@@ -372,6 +429,10 @@ pub(super) fn run(
             OfflineError::Grant(grant::Error::Authority),
         ),
         (
+            denial(&site.audience, &read, &resource, &stored),
+            OfflineError::Grant(grant::Error::Undecided(Undecided::Store)),
+        ),
+        (
             denial(&site.audience, &permits[1].action, &resource, &rules),
             OfflineError::Online,
         ),
@@ -391,7 +452,40 @@ pub(super) fn run(
         || "an unbounded clock served".into(),
     )?;
 
-    cases.push(("offline grant scope", Ok("audience, key, action, resource, policy, and owner are checked, charges and approvals require an online commit".into())));
+    cases.push(("offline grant scope", Ok("audience, key, action, resource, policy, and owner are checked, charges and approvals require an online commit, and a policy that reads a record refuses".into())));
+
+    // The decision of a stored policy in the store of the Worker: the check reads the tuple with the records of the
+    // agent, and the removal of the tuple stops the scope at its next use.
+    write_tuple(&site.auth, &read, Some(1), at(21), random)?;
+    let check_stored = |time| {
+        ready(authz::check_agent(
+            &site.grants,
+            &mut site.auth.store(),
+            &first_evidence,
+            &read,
+            &resource,
+            &stored,
+            time,
+        ))
+    };
+    let scope = check_stored(at(21))??;
+    let enforce = |time| ready(scope.enforce(&mut site.auth.store(), &read, &resource, &stored, time));
+    enforce(at(21))??;
+    write_tuple(&site.auth, &read, None, at(22), random)?;
+    let stopped = enforce(at(22))?.err();
+    let refused = check_stored(at(22))?.err();
+    expect(
+        matches!(stopped, Some(rsauthnz::store::Failure::Refused(grant::Error::Policy)))
+            && matches!(
+                refused,
+                Some(rsauthnz::store::Failure::Refused(grant::Error::Authority))
+            ),
+        || format!("after the removal of the tuple, the use gave {stopped:?} and the check {refused:?}"),
+    )?;
+    cases.push((
+        "policy decision from a record",
+        Ok("a tuple record permits the check of an agent, and its removal stops the scope at its next use".into()),
+    ));
 
     tick.store(26, Ordering::Relaxed);
     let same_issue = site.snapshot(at(26), random)?;

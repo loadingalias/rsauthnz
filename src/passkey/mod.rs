@@ -2307,6 +2307,12 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+impl From<authz::Undecided> for Error {
+    fn from(cause: authz::Undecided) -> Self {
+        Self::Authorization(cause.into())
+    }
+}
+
 impl From<transition::Error> for Error {
     fn from(error: transition::Error) -> Self {
         Self::Transition(error)

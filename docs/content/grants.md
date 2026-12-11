@@ -300,7 +300,7 @@ The active-access page of the owner shows the sessions and the agents together:
   next one. One range read gives at most `PAGE_MAX` (64) records: for each agent, its grant, the last use of the grant,
   and its entry, next to each other. A full page that ends within the records of an agent leaves that agent to the
   next page. `page.next` is the key after which the next page starts, or `None`. Then the list reads the window
-  record of each budget on the page, four keys in each store call.
+  record of each budget on the page, at most `store::READ_KEYS_MAX` (20) keys in each store call.
 
 Each commit that binds an agent identity also writes its entry under its owner, on each route of
 [Enroll an agent](agent-enrollment.md#choose-a-route) and for each client of the bearer bridge. A revocation of the
@@ -392,7 +392,8 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Expired` | The deadline of the grant passed, or the deadline of the scope of a request: the end of the permit of the owner or of the credential | The owner can approve a new revision, or the agent gets a new credential |
 | `Error::Audience` | The grant does not name the audience | Refuse |
 | `Error::Permission` | The grant does not name the action on the resource, or the operation of a scope is another action or resource | Refuse |
-| `Error::Policy` | The grant binds another policy version | The owner can approve a new revision |
+| `Error::Policy` | The grant binds another policy version. At a use of a scope, also a change of a record that the decision of the policy read | The owner can approve a new revision. After a changed record, check again |
+| `Error::Undecided(cause)` | The check cannot finish the decision of the policy: `Store` for an offline check that needs a record, and `Bound` for a decision over its bounds ([Decide from records of the store](authorization.md#decide-from-records-of-the-store)) | Refuse |
 | `Error::Lifetime` | The lifetime of a credential request is past 1 hour or under one second | Ask for another lifetime, or for the default |
 | `Error::Credential(error)` | The proof of a credential request does not verify with the current key of the agent, the signature of custody does not verify, or the issuer key is SLH-DSA | The agent proves its current key over the statement of the request |
 | `Error::Malformed` | The JSON body of a credential request is not a request | Correct the body |

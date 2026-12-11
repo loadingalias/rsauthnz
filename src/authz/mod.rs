@@ -96,14 +96,87 @@
 //!     Ok(())
 //! }
 //! ```
+//!
+//! A policy that decides from records of the store, such as relation tuples, implements [`Policy::step`]. Each step
+//! names the keys of the records that it needs ([`Step::Read`]), and the check reads them with each earlier key from one
+//! store state. The last step decides ([`Step::Decide`]). [`check_stored`] runs the steps for a person, and
+//! [`check_agent`] joins the first step to its own read. Each use of the scope and each commit of it depends on each
+//! record that the decision read.
+//!
+//! ```
+//! use core::time::Duration;
+//!
+//! use rsauthnz::authz::{self, Failure, Permit, Policy, Records, Request, Requirements, Step};
+//! use rsauthnz::evidence::Evidence;
+//! use rsauthnz::id::{Action, AuthorityVersion, Id, Resource};
+//! use rsauthnz::store::Store;
+//! use rsauthnz::time::Reading;
+//! use rsauthnz::transition::Key;
+//!
+//! /// A policy of relation tuples: a principal can do an action on a resource while the store holds the tuple record of
+//! /// the request.
+//! struct Tuples {
+//!     version: AuthorityVersion,
+//!     /// The key of the tuple record of a request, in the key form of the records of the policy.
+//!     tuple: fn(&Request<'_>) -> Key,
+//! }
+//!
+//! impl Policy for Tuples {
+//!     fn version(&self) -> &AuthorityVersion {
+//!         &self.version
+//!     }
+//!
+//!     fn step(&self, request: &Request<'_>, records: Records<'_>) -> Step {
+//!         let key = (self.tuple)(request);
+//!         match records.get(&key) {
+//!             // The first step names the tuple, and the check reads it.
+//!             None => Step::Read(vec![key]),
+//!             // The next step decides from the record, or from its absence.
+//!             Some(record) => Step::Decide(record.map(|record| Permit {
+//!                 principal: request.principal.clone(),
+//!                 action: request.action.clone(),
+//!                 resource: request.resource.clone(),
+//!                 version: self.version.clone(),
+//!                 requires: Requirements {
+//!                     user_verified: true,
+//!                     phishing_resistant: true,
+//!                     max_age: Duration::from_secs(300),
+//!                 },
+//!                 expires: record.end.unwrap_or(Duration::MAX),
+//!             })),
+//!         }
+//!     }
+//! }
+//!
+//! /// A read of a repository by a person: one check that reads the tuple, then one use that reads it again.
+//! async fn read_repo<S: Store>(
+//!     store: &mut S,
+//!     evidence: &Evidence,
+//!     (action, resource): (&Id<Action>, &Id<Resource>),
+//!     policy: &Tuples,
+//!     now: Reading,
+//! ) -> Result<(), Failure<S::Error>> {
+//!     let scope = authz::check_stored(store, evidence, action, resource, policy, now).await?;
+//!     // Where the operation reads the repository, and before each later chunk:
+//!     scope.enforce_stored(store, action, resource, policy, now).await?;
+//!     Ok(())
+//! }
+//! ```
 
 use core::fmt;
 use core::time::Duration;
 
 pub use self::agent::{Granted, check_agent};
+pub(crate) use self::step::{Decision, Reads, decide, dependencies, unread};
+pub use self::step::{Records, STEP_KEYS_MAX, STEPS_MAX, Step, Undecided};
 use crate::evidence::Evidence;
 use crate::id::{Action, AuthorityVersion, Id, Principal, Resource};
+use crate::store::Store;
 use crate::time::{Reading, TimeError};
+use crate::transition::{self, Dependency, Proposal, Recover, Recovery};
+
+/// The failure of a check that reads the store: a refusal, or a failed read.
+pub type Failure<E> = crate::store::Failure<Refusal, E>;
 
 /// The exact operation that a principal asks to do.
 #[derive(Clone, Copy, Debug)]
@@ -117,13 +190,34 @@ pub struct Request<'a> {
 }
 
 /// The trusted policy of the application.
+///
+/// A compiled policy implements [`Self::resolve`]: one synchronous call that reads no record. A policy that decides from
+/// records of the store, such as relation tuples, implements [`Self::step`] instead. The check calls only
+/// [`Self::step`], and its default calls [`Self::resolve`].
 pub trait Policy {
     /// The current version of the policy. A permit of another version is stale.
     fn version(&self) -> &AuthorityVersion;
 
     /// The permit of `request`, or `None` when the policy does not permit it. The permit names the principal, the
-    /// action, and the resource of `request`.
-    fn resolve(&self, request: &Request<'_>) -> Option<Permit>;
+    /// action, and the resource of `request`. The default gives `None`, so a policy that implements neither method
+    /// permits nothing.
+    fn resolve(&self, _request: &Request<'_>) -> Option<Permit> {
+        None
+    }
+
+    /// One step of the decision of `request`, from the records of the keys that the earlier steps named. The first step
+    /// gets no record. A step gives the keys that it needs next ([`Step::Read`]), or the decision ([`Step::Decide`]).
+    /// The check reads the keys of each step with each earlier key from one store state, so a later step can name other
+    /// keys when an earlier record changed. Each scope and each commit of the decision depends on each record that the
+    /// decision read, also an absent one. The policy does no I/O and holds no record. The default decides at the first
+    /// step with [`Self::resolve`].
+    ///
+    /// [`STEPS_MAX`] and [`STEP_KEYS_MAX`] bound each decision, and a decision over them refuses with
+    /// [`Undecided::Bound`] before the next read. A check with no store refuses a decision that needs a record with
+    /// [`Undecided::Store`].
+    fn step(&self, request: &Request<'_>, _records: Records<'_>) -> Step {
+        Step::Decide(self.resolve(request))
+    }
 }
 
 /// The decision of the policy for one request. The application makes it in [`Policy::resolve`].
@@ -155,7 +249,8 @@ pub struct Requirements {
 }
 
 /// Checks that `policy` permits `action` on `resource` for the subject of `evidence` at the physical time `now`, and
-/// gives the checked scope.
+/// gives the checked scope. The check reads no store, so it refuses a decision that needs a record: use
+/// [`check_stored`] for a policy that reads records.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse). The check is a bounded comparison. The call of `policy` is
 /// the cost of the application.
@@ -163,12 +258,13 @@ pub struct Requirements {
 /// # Errors
 ///
 /// [`Refusal::Agent`] for the evidence of an agent, which has access only through its grant ([`check_agent`]).
-/// [`Refusal::Denied`] if the policy gives no permit, and [`Refusal::Scope`] if the permit names another principal,
-/// action, or resource. [`Refusal::Stale`] if the permit is not of the current policy version, and
-/// [`Refusal::Requirements`] if the evidence does not meet its requirements. [`Refusal::Expired`] if `now` permits a
-/// time at or after the deadline, and [`Refusal::Time`] if `now` or the time of the evidence has no known bound. The
-/// deadline is the earliest of the end of the permit, the end of the maximum age of the evidence, and the end of the
-/// credential of the evidence ([`Evidence::expires`]).
+/// [`Refusal::Undecided`] with [`Undecided::Store`] if the decision needs a record. [`Refusal::Denied`] if the policy
+/// gives no permit, and [`Refusal::Scope`] if the permit names another principal, action, or resource.
+/// [`Refusal::Stale`] if the permit is not of the current policy version, and [`Refusal::Requirements`] if the
+/// evidence does not meet its requirements. [`Refusal::Expired`] if `now` permits a time at or after the deadline, and
+/// [`Refusal::Time`] if `now` or the time of the evidence has no known bound. The deadline is the earliest of the end of
+/// the permit, the end of the maximum age of the evidence, and the end of the credential of the evidence
+/// ([`Evidence::expires`]).
 pub fn check(
     evidence: &Evidence,
     action: &Id<Action>,
@@ -176,61 +272,158 @@ pub fn check(
     policy: &(impl Policy + ?Sized),
     now: Reading,
 ) -> Result<Checked, Refusal> {
-    if let Principal::Agent(_) = evidence.subject() {
-        return Err(Refusal::Agent);
-    }
-    let request = Request {
-        principal: evidence.subject(),
-        action,
-        resource,
-    };
-    let permit = policy.resolve(&request).ok_or(Refusal::Denied)?;
-    if permit.principal != *evidence.subject() || permit.action != *action || permit.resource != *resource {
-        return Err(Refusal::Scope);
-    }
-    let requires = permit.requires;
-    if (requires.user_verified && !evidence.user_verified())
-        || (requires.phishing_resistant && !evidence.phishing_resistant())
-    {
-        return Err(Refusal::Requirements);
-    }
-    // A sum past the last representable time is no bound, so the end of the permit is the deadline. The evidence of a
-    // credential gives no authority after the credential ends.
-    let deadline = evidence
-        .time()
-        .earliest()?
-        .checked_add(requires.max_age)
-        .map_or(permit.expires, |end| end.min(permit.expires));
-    let deadline = evidence.expires().map_or(deadline, |end| end.min(deadline));
-    let checked = Checked {
-        evidence: evidence.clone(),
-        permit,
-        deadline,
-    };
-    checked.current(policy, now)?;
-    Ok(checked)
+    let request = Request::of(evidence, action, resource)?;
+    Checked::new(evidence, &request, step::unread(policy, &request)?, now)
 }
 
-/// A scope that [`check`] gave: the evidence, the permit of the policy, and the deadline. The operation enforces it.
+/// The check of [`check`] for a policy that reads records of the store ([`Policy::step`]). It reads the keys of each
+/// step of the decision with each earlier key from one store state ([`Store::read_keys`]), so the whole decision comes
+/// from one state. The scope keeps the version of each record that the decision read: each use of the scope
+/// ([`Checked::enforce_stored`]) and each commit that it permits ([`Checked::gate`]) refuses after a change of one.
+/// For a compiled policy, it reads nothing and gives the scope of [`check`].
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify). One read for each step of the decision, at most
+/// [`STEPS_MAX`], and the calls of `policy`.
+///
+/// # Errors
+///
+/// The refusals of [`check`], and [`Refusal::Undecided`] with [`Undecided::Bound`] for a decision over the bounds of
+/// its steps. [`Failure::Store`](crate::store::Failure::Store) if a read fails.
+pub async fn check_stored<S: Store>(
+    store: &mut S,
+    evidence: &Evidence,
+    action: &Id<Action>,
+    resource: &Id<Resource>,
+    policy: &(impl Policy + ?Sized),
+    now: Reading,
+) -> Result<Checked, Failure<S::Error>> {
+    let request = Request::of(evidence, action, resource)?;
+    let ([], decision) = step::decide(store, policy, &request, []).await?;
+    Ok(Checked::new(evidence, &request, decision, now)?)
+}
+
+impl<'a> Request<'a> {
+    /// The request of the subject of `evidence`, which must not be an agent.
+    const fn of(evidence: &'a Evidence, action: &'a Id<Action>, resource: &'a Id<Resource>) -> Result<Self, Refusal> {
+        if let Principal::Agent(_) = evidence.subject() {
+            return Err(Refusal::Agent);
+        }
+        Ok(Self {
+            principal: evidence.subject(),
+            action,
+            resource,
+        })
+    }
+}
+
+/// A scope that [`check`] or [`check_stored`] gave: the evidence, the permit of the policy, the deadline, and each
+/// record that the decision read. The operation enforces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     evidence: Evidence,
     permit: Permit,
     deadline: Duration,
+    reads: Reads,
 }
 
 impl Checked {
+    /// The scope of `decision` for `request` of the subject of `evidence` at `now`.
+    fn new(evidence: &Evidence, request: &Request<'_>, decision: Decision<'_>, now: Reading) -> Result<Self, Refusal> {
+        let permit = decision.permit.ok_or(Refusal::Denied)?;
+        let scope = (&permit.principal, &permit.action, &permit.resource);
+        if scope != (request.principal, request.action, request.resource) {
+            return Err(Refusal::Scope);
+        }
+        let requires = permit.requires;
+        if (requires.user_verified && !evidence.user_verified())
+            || (requires.phishing_resistant && !evidence.phishing_resistant())
+        {
+            return Err(Refusal::Requirements);
+        }
+        // A sum past the last representable time is no bound, so the end of the permit is the deadline. The evidence
+        // of a credential gives no authority after the credential ends.
+        let deadline = evidence
+            .time()
+            .earliest()?
+            .checked_add(requires.max_age)
+            .map_or(permit.expires, |end| end.min(permit.expires));
+        let deadline = evidence.expires().map_or(deadline, |end| end.min(deadline));
+        let checked = Self {
+            evidence: evidence.clone(),
+            permit,
+            deadline,
+            reads: decision.reads,
+        };
+        checked.current(decision.version, now)?;
+        Ok(checked)
+    }
+
     /// Checks that the operation does `action` on `resource`, that `policy` is still at the version of the permit,
-    /// and that `now` is before the deadline.
+    /// and that `now` is before the deadline. It reads no store, so it refuses a scope whose decision read a record:
+    /// use [`Self::enforce_stored`] for it.
     ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse). The call of `policy` is the cost of the application.
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
     /// [`Refusal::Scope`] for another action or resource, [`Refusal::Stale`] for another policy version,
     /// [`Refusal::Expired`] if `now` permits a time at or after the deadline, and [`Refusal::Time`] if `now` has no
-    /// known bound.
+    /// known bound. [`Refusal::Undecided`] with [`Undecided::Store`] for a scope whose decision read a record.
     pub fn enforce(
+        &self,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+    ) -> Result<(), Refusal> {
+        self.reads.is_empty().ok_or(Refusal::Undecided(Undecided::Store))?;
+        self.unchanged(action, resource, policy, now)
+    }
+
+    /// The use of [`Self::enforce`] for each scope, also of a decision that read records: it reads each of these
+    /// records again from one store state, and refuses when one changed. Call it at each use, for example before each
+    /// chunk of a streamed response. For a scope that read no record, it reads nothing.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). At most one read.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::enforce`] but [`Undecided::Store`], and [`Refusal::Stale`] after a change of a record
+    /// that the decision read: check again. [`Failure::Store`](crate::store::Failure::Store) if the read fails.
+    pub async fn enforce_stored<S: Store>(
+        &self,
+        store: &mut S,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+    ) -> Result<(), Failure<S::Error>> {
+        self.unchanged(action, resource, policy, now)?;
+        let ([], held) = step::reread(store, [], &self.reads)
+            .await
+            .map_err(crate::store::Failure::Store)?;
+        Ok(held.ok_or(Refusal::Stale)?)
+    }
+
+    /// Adds to `proposal` the reads of the scope: the policy version of the permit and each record that the decision
+    /// read, at its version or absent. The commit then refuses after a relevant policy change or after a change of one
+    /// of these records, and at or after the deadline of the scope ([`Proposal::until`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`transition::Error`] if the reads pass the limits of the proposal, or the proposal read a record at another
+    /// version.
+    pub fn gate(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
+        proposal.read(Dependency::Policy(self.permit.version.clone()))?;
+        step::dependencies(&self.reads).try_for_each(|read| proposal.read(read))?;
+        proposal.until(self.deadline);
+        Ok(())
+    }
+
+    /// The checks of [`Self::enforce`] that read no record.
+    fn unchanged(
         &self,
         action: &Id<Action>,
         resource: &Id<Resource>,
@@ -240,7 +433,7 @@ impl Checked {
         if *action != self.permit.action || *resource != self.permit.resource {
             return Err(Refusal::Scope);
         }
-        self.current(policy, now)
+        self.current(policy.version(), now)
     }
 
     /// The evidence of the caller.
@@ -257,15 +450,14 @@ impl Checked {
 
     /// The deadline: the earliest of the end of the permit, the end of the maximum age of the evidence, and the end of
     /// the credential of the evidence. The scope is not valid at this time and after it. A transition that the scope
-    /// permits carries it as its deadline ([`Proposal::until`](crate::transition::Proposal::until)), so its commit
-    /// refuses after it.
+    /// permits carries it as its deadline ([`Self::gate`]), so its commit refuses after it.
     #[must_use]
     pub const fn deadline(&self) -> Duration {
         self.deadline
     }
 
-    fn current(&self, policy: &(impl Policy + ?Sized), now: Reading) -> Result<(), Refusal> {
-        if self.permit.version != *policy.version() {
+    fn current(&self, version: &AuthorityVersion, now: Reading) -> Result<(), Refusal> {
+        if self.permit.version != *version {
             return Err(Refusal::Stale);
         }
         if now.latest()? >= self.deadline {
@@ -285,8 +477,10 @@ pub enum Refusal {
     Denied,
     /// The permit or the operation names another principal, action, or resource than the scope.
     Scope,
-    /// The permit is not of the current policy version.
+    /// The permit is not of the current policy version, or a record that its decision read changed. Check again.
     Stale,
+    /// The check cannot finish the decision of the policy.
+    Undecided(Undecided),
     /// The evidence does not meet the requirements of the permit.
     Requirements,
     /// The reading permits a time at or after the deadline.
@@ -301,7 +495,8 @@ impl fmt::Display for Refusal {
             Self::Agent => f.write_str("the evidence is of an agent, which has access only through its grant"),
             Self::Denied => f.write_str("the policy does not permit the request"),
             Self::Scope => f.write_str("the operation is not in the scope"),
-            Self::Stale => f.write_str("the permit is not of the current policy version"),
+            Self::Stale => f.write_str("the permit is not of the current policy version or records"),
+            Self::Undecided(cause) => cause.fmt(f),
             Self::Requirements => f.write_str("the evidence does not meet the requirements of the permit"),
             Self::Expired => f.write_str("the scope has expired"),
             Self::Time(error) => write!(f, "the time reading cannot bound the check: {error}"),
@@ -311,12 +506,26 @@ impl fmt::Display for Refusal {
 
 impl core::error::Error for Refusal {}
 
+impl Recover for Refusal {
+    /// [`Recovery::Refuse`]: each refusal refuses again until the evidence, the policy, or its records change.
+    fn recovery(&self) -> Recovery {
+        Recovery::Refuse
+    }
+}
+
 impl From<TimeError> for Refusal {
     fn from(error: TimeError) -> Self {
         Self::Time(error)
     }
 }
 
+impl From<Undecided> for Refusal {
+    fn from(cause: Undecided) -> Self {
+        Self::Undecided(cause)
+    }
+}
+
 mod agent;
+mod step;
 #[cfg(test)]
 mod tests;

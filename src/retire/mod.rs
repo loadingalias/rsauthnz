@@ -396,10 +396,7 @@ impl Retirements {
         proposal
             .read(retired.dependency(key.clone()))
             .map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Policy(operator.permit().version.clone()))
-            .map_err(Error::Transition)?;
-        proposal.until(operator.deadline());
+        operator.gate(&mut proposal).map_err(Error::Transition)?;
         let mut plan = Plan::default();
         retired.retirements.insert(at, retirement);
         retired.write(key, &self.authority, &mut proposal, &mut plan, driver)?;

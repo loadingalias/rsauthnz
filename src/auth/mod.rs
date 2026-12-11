@@ -1672,6 +1672,12 @@ impl<E> From<crate::local::Error> for Error<E> {
     }
 }
 
+impl<E> From<crate::authz::Refusal> for Error<E> {
+    fn from(refusal: crate::authz::Refusal) -> Self {
+        Self::Authorization(refusal)
+    }
+}
+
 impl<E> From<transition::Error> for Error<E> {
     fn from(error: transition::Error) -> Self {
         Self::Transition(error)

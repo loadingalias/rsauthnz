@@ -6,13 +6,13 @@ use core::time::Duration;
 
 use super::{Draft, Error, Failure, Members, Trust};
 use crate::agent::Identity;
-use crate::authz::Policy;
+use crate::authz::{self, Policy};
 use crate::cbor::Value;
 use crate::cose::PublicKey;
 use crate::custody::Handle;
 use crate::evidence::Evidence;
 use crate::grant::{self, Approval, Grant, Grants};
-use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Resource};
+use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
 use crate::retire::{self, Retired};
 use crate::store::Store;
@@ -139,7 +139,8 @@ impl Trust {
     ///
     /// # Errors
     ///
-    /// Returns the trust or grant refusal, or [`OfflineError::Online`] for a permission that needs a commit.
+    /// Returns the trust or grant refusal, or [`OfflineError::Online`] for a permission that needs a commit. A decision
+    /// of the policy that needs a record refuses with [`grant::Error::Undecided`]: the reader has no store.
     pub fn check_agent(
         &self,
         evidence: &Evidence,
@@ -166,9 +167,15 @@ impl Trust {
         (view.snapshot.retired)
             .issuer_accepts(artifact.issuer_key(), None)
             .ok_or(grant::Error::IssuerRetired)?;
+        let request = authz::Request {
+            principal: &Principal::Human(member.grant.owner.clone()),
+            action,
+            resource,
+        };
+        let decision = authz::unread(policy, &request).map_err(grant::Error::Undecided)?;
         let (permission, end) = member
             .grant
-            .permission(artifact, action, resource, policy, now, view.latest)?;
+            .permission(artifact, action, resource, &decision, now, view.latest)?;
         (permission.budget.is_none() && permission.approval == Approval::NotRequired).ok_or(OfflineError::Online)?;
         Ok(Read {
             agent: &member.grant.agent,

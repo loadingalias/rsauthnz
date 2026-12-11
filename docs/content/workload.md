@@ -225,7 +225,8 @@ refuses with `cose::Error::KeyId`. A routine rotation while the previous key sti
 
 ## The policy
 
-Each operation calls `authz::check` with the action of its mode. The policy of the application permits each one:
+Each operation calls `authz::check` with the action of its mode. The policy of the application permits each one. The
+check reads no store, so a policy that decides from records refuses with `Refusal::Undecided(Undecided::Store)`:
 
 | Mode | Action | Request | Principal of the evidence | Resource |
 | --- | --- | --- | --- | --- |

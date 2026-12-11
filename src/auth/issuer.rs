@@ -602,8 +602,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Then the custody deletes each key that left the record. Each server of the site loads the new record at its next
     /// issuance or at its next unknown `kid`, and each check reads the retired set.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision, one key of custody, one read of two
-    /// keys, and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision, with one read for each step that reads
+    /// records, one key of custody, one read of two keys, and one commit.
     ///
     /// # Errors
     ///
@@ -617,8 +617,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (issuer, policy) = (self.issuer()?, self.authorization()?);
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
-        let checked = authz::check(access.session().evidence(), &action(), &invite_resource(), policy, now);
-        let checked = checked.map_err(Error::Authorization)?;
+        let (evidence, resource) = (access.session().evidence(), invite_resource());
+        let checked = authz::check_stored(&mut self.store(), evidence, &action(), &resource, policy, now).await?;
         let limits = self.inner.limits;
         let retired_key = retire::key(&self.inner.rp.authority);
         let [record, retired] = self
@@ -648,8 +648,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let id = new.id().to_bytes();
         let request = Value::Array(vec![Value::Bytes(&id)]);
         let mut proposal = Proposal::start(OperationId::random(random), audit, &request, limits)?;
-        proposal.read(Dependency::Policy(checked.permit().version.clone()))?;
-        proposal.until(checked.deadline());
+        checked.gate(&mut proposal)?;
         fresh.gate(&mut proposal)?;
         let mut plan = Plan::default();
         let authority = &self.inner.rp.authority;

@@ -248,19 +248,25 @@ when the request had a token.
 3. When the human declines, redirect to `authorization.deny()` with `rsauthnz_http::bridge::client_redirect`. Commit
    nothing.
 4. When the human approves, get a fresh user verification of the session ([Fresh user
-   verification](accounts.md#fresh-user-verification)). Then propose the approval with the permissions and the deadline that the human chose:
+   verification](accounts.md#fresh-user-verification)). Read the anchor of the agents of the human:
+   `agents.anchor(&mut store, fresh.account(), &mut driver).await`, so the one stop of the human ends the new client
+   agent too. Then propose the approval with the permissions and the deadline that the human chose:
 
 ```rust
-let (proposal, plan, approved) = bridge.approve(
-    &fresh,
-    &authorization,
-    &[permission],
-    deadline,
-    &policy,
-    now,
-    &mut random,
-    &mut driver,
-)?;
+let (proposal, plan, approved) = bridge
+    .approve(
+        &mut store,
+        &fresh,
+        &authorization,
+        &[permission],
+        deadline,
+        &policy,
+        &anchor,
+        now,
+        &mut random,
+        &mut driver,
+    )
+    .await?;
 let outcome = commit(proposal, plan)?;
 let location = approved.release(outcome)?;
 let response = rsauthnz_http::bridge::client_redirect(&location)?;
@@ -441,7 +447,7 @@ token, or a byte of the request.
 | `Document::parse(url, body, limits)` | The checked `Document`, or a `DocumentError` |
 | `bridge.authorization(query, document)` | The checked `Authorization`, or a `Refusal` |
 | `auth.authorization_request(query).await` | On the short path: the document first when it is due, then the `Authorization` or the `Refusal` |
-| `bridge.approve(&fresh, &authorization, &permissions, deadline, &policy, now, &mut random, &mut driver)` | The proposal of the approval and its `Approved` |
+| `bridge.approve(store, &fresh, &authorization, &permissions, deadline, &policy, &anchor, now, &mut random, &mut driver).await` | The proposal of the approval and its `Approved`. Each permission is one decision of the policy, which can read records |
 | `approved.release(outcome)` | The redirect to the client |
 | `authorization.deny()` | The redirect with `access_denied` |
 | `bridge.exchange(store, body, proof, document, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token, with the DPoP proof `proof` or `None`, and the document of the client or `None` |

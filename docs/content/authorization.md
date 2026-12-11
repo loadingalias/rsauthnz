@@ -11,10 +11,16 @@ page compile, but they do not run a check: they have no verifier input.
 
 ## Implement the policy
 
-Implement `rsauthnz::authz::Policy` for the policy of the application:
+Implement `rsauthnz::authz::Policy` for the policy of the application. A policy has one of two forms:
 
-- `version()` gives the current policy version, an `AuthorityVersion`. A permit of another version is stale.
-- `resolve(&Request)` gives the `Permit` of the request, or `None` when the policy does not permit it.
+- A **compiled policy** decides in Rust from the request alone. It implements `version()` and `resolve(&Request)`.
+  The check calls it once and reads no record.
+- A **stored policy** decides from records of the store, such as relation tuples. It implements `version()` and
+  `step(&Request, Records)` ([Decide from records of the store](#decide-from-records-of-the-store)).
+
+`version()` gives the current policy version, an `AuthorityVersion`. A permit of another version is stale.
+`resolve(&Request)` gives the `Permit` of the request, or `None` when the policy does not permit it. The default of
+`resolve` gives `None`, so a policy that implements neither `resolve` nor `step` permits nothing.
 
 A `Request` has three fields: the `principal` that the evidence proved, the `action`, and the `resource`. Only these
 reach the policy. A request flag, a string prefix, a role label, an external group, or a claim of the caller is not
@@ -91,7 +97,8 @@ fn read_repo(evidence: &Evidence, policy: &OneAction, now: Reading) -> Result<()
 | `Agent` | The evidence is of an agent. Check its request with `authz::check_agent` |
 | `Denied` | The policy gives no permit |
 | `Scope` | The permit names another principal, action, or resource. A human and a workload with the same raw identifier are different principals |
-| `Stale` | The permit is not of the current policy version |
+| `Stale` | The permit is not of the current policy version, or a record that its decision read changed. Check again |
+| `Undecided(Undecided)` | The check cannot finish the decision: `Store` for a decision that needs a record and a check that reads no store, and `Bound` for a decision over its bounds |
 | `Requirements` | The evidence does not meet `requires`. A recovery is never phishing resistant |
 | `Expired` | `now` permits a time at or after the deadline |
 | `Time(TimeError)` | `now` or the time of the evidence has no known bound |
@@ -101,7 +108,8 @@ The deadline is the earliest of `expires`, the end of `max_age`, and the end of 
 key. The age starts at the earliest time that the evidence permits. Thus evidence of a credential gives no authority
 after the credential ends, also when `max_age` permits an older authentication.
 
-A transition that a check permits carries the deadline: `proposal.until(checked.deadline())`. The commit driver reads a
+A transition that a check permits calls `checked.gate(&mut proposal)`. The commit then reads the policy version of the
+permit and each record that the decision read, and it carries the deadline of the scope. The commit driver reads a
 fresh clock just before the commit, and it refuses the commit at or after the deadline with
 `transition::Error::Expired` ([Make a transition](transitions.md#deadlines)).
 
@@ -109,8 +117,107 @@ Call `Checked::enforce(action, resource, policy, now)` where the operation acts.
 resource with `Scope`. It refuses with `Stale` if the policy version changed after the check, and with `Expired`
 after the deadline. `Checked` also gives the evidence, the permit, and the deadline.
 
-`check` and `enforce` are in the `Parse` cost class. Each call of the policy is the cost of the application. See
-[Admit rsauthnz work](admission.md).
+`check` and `enforce` read no store. They are in the `Parse` cost class. Each call of the policy is the cost of the
+application. See [Admit rsauthnz work](admission.md).
+
+## Decide from records of the store
+
+A stored policy gives its decision in steps. Each step names the keys of the records that it needs, and the check
+reads them. The policy does no I/O and holds no record, so it runs in each host, also in the portable core.
+
+`step(request, records)` gives one `Step`:
+
+| Step | Meaning |
+| --- | --- |
+| `Step::Read(keys)` | The decision needs these records: 1 to `STEP_KEYS_MAX` (4) keys that no earlier step named |
+| `Step::Decide(permit)` | The decision: the `Permit`, or `None` when the policy does not permit the request |
+
+The first step gets no record. `records.get(&key)` gives `None` for a key that no earlier step named, `Some(None)`
+for an absent record, and `Some(Some(record))` for a record. Each step reads its keys with each earlier key from one
+store state (`Store::read_keys`), so the whole decision comes from one state. When an earlier record changed, the next
+step can name other keys. A decision has at most `STEPS_MAX` (4) steps that read.
+
+This example is the third example of the `rsauthnz::authz` module documentation:
+
+```rust
+use core::time::Duration;
+
+use rsauthnz::authz::{self, Failure, Permit, Policy, Records, Request, Requirements, Step};
+use rsauthnz::evidence::Evidence;
+use rsauthnz::id::{Action, AuthorityVersion, Id, Resource};
+use rsauthnz::store::Store;
+use rsauthnz::time::Reading;
+use rsauthnz::transition::Key;
+
+/// A policy of relation tuples: a principal can do an action on a resource while the store holds the tuple record of
+/// the request.
+struct Tuples {
+    version: AuthorityVersion,
+    /// The key of the tuple record of a request, in the key form of the records of the policy.
+    tuple: fn(&Request<'_>) -> Key,
+}
+
+impl Policy for Tuples {
+    fn version(&self) -> &AuthorityVersion {
+        &self.version
+    }
+
+    fn step(&self, request: &Request<'_>, records: Records<'_>) -> Step {
+        let key = (self.tuple)(request);
+        match records.get(&key) {
+            // The first step names the tuple, and the check reads it.
+            None => Step::Read(vec![key]),
+            // The next step decides from the record, or from its absence.
+            Some(record) => Step::Decide(record.map(|record| Permit {
+                principal: request.principal.clone(),
+                action: request.action.clone(),
+                resource: request.resource.clone(),
+                version: self.version.clone(),
+                requires: Requirements {
+                    user_verified: true,
+                    phishing_resistant: true,
+                    max_age: Duration::from_secs(300),
+                },
+                expires: record.end.unwrap_or(Duration::MAX),
+            })),
+        }
+    }
+}
+
+/// A read of a repository by a person: one check that reads the tuple, then one use that reads it again.
+async fn read_repo<S: Store>(
+    store: &mut S,
+    evidence: &Evidence,
+    (action, resource): (&Id<Action>, &Id<Resource>),
+    policy: &Tuples,
+    now: Reading,
+) -> Result<(), Failure<S::Error>> {
+    let scope = authz::check_stored(store, evidence, action, resource, policy, now).await?;
+    // Where the operation reads the repository, and before each later chunk:
+    scope.enforce_stored(store, action, resource, policy, now).await?;
+    Ok(())
+}
+```
+
+`authz::check_stored(store, evidence, action, resource, policy, now).await` runs the steps and gives the `Checked`
+scope, or an `authz::Failure`: a `Refusal`, or a failed read of the binding. The scope keeps the version of each record
+that the decision read, also of an absent one:
+
+- `scope.enforce_stored(store, action, resource, policy, now).await` reads these records again with one
+  `Store::read_keys`. It refuses with `Stale` when one changed: check again. A scope that read no record reads nothing.
+- `scope.enforce` and `authz::check` read no store. They refuse a decision that needs a record with
+  `Undecided(Undecided::Store)`.
+- `scope.gate(&mut proposal)` adds each record to the reads of the commit. A commit after a change of one of them
+  refuses with a conflict.
+
+A step over a bound refuses with `Undecided(Undecided::Bound)` before the next read: a fifth step that reads, a step
+with no key or more than four keys, or a key that the decision named before. A change of a record raises no policy
+version, so it stops no grant: each check of a grant asks the policy again ([Check the request of an
+agent](#check-the-request-of-an-agent)).
+
+`check_stored` is in the `Verify` cost class: one read for each step that reads, at most four. `enforce_stored` is at
+most one read. A record of a stored policy needs a record kind of the storage contract (`store::Kind`), which has no
+kind for the records of an application policy yet.
 
 ## Check the request of an agent
 
@@ -139,8 +246,10 @@ agent never asserts its own owner.
 5. For an operation that commits, take the proposal from `scope.propose(operation, request, now)`. Add the changes of
    the operation, and commit it ([Make a transition](transitions.md)).
 
-The check reads the identity of the agent, its grant, and the retired set of the authority from one store state
-(`Store::read_keys`). Then it refuses with a `grant::Error` ([Errors](grants.md#errors)) in this order:
+The check reads the identity of the agent, its grant, the anchor of the agents of its owner, and the retired set of the
+authority from one store state (`Store::read_keys`). The keys of the first step of a stored policy join that read, so
+a decision from one tuple adds no call of the binding. Each later step reads its keys with each of these keys again.
+Then it refuses with a `grant::Error` ([Errors](grants.md#errors)) in this order:
 
 0. `Retired`: each component of the algorithm of the proof, or of the issuer key of the credential, is retired
    ([Retire a broken algorithm](algorithm-retirement.md)). With one retired component of a composite, the check
@@ -159,7 +268,7 @@ The check reads the identity of the agent, its grant, and the retired set of the
 5. `Expired`, `Audience`, `Permission`: the deadline of the grant passed, or the grant does not name the audience of
    the credential or the action on the resource.
 6. `Policy`, `Authority`: the grant binds another policy version, or the policy does not permit the owner the action
-   on the resource now.
+   on the resource now. `Undecided` for a decision over its bounds.
 
 Thus effective access is the grant intersected with the current authority of the owner. The requirements of the
 permit of the owner (`user_verified`, `phishing_resistant`, `max_age`) do not apply to the agent. They are
@@ -171,15 +280,17 @@ earliest of the grant deadline, the end of the permit of the owner, and the end 
 threshold. `needs_approval()` says whether the operation needs an approval of the owner.
 
 `Granted::enforce` keeps no copy of the state. It refuses another action or resource with `Permission`, another
-policy version with `Policy`, and a time at or after the deadline with `Expired`. Then it reads the identity and the
-grant again with one `Store::read_keys`. It refuses with `NotEnrolled` after a revocation of the agent, `Key` after a
-rotation, `NoGrant` after a revocation of the grant, and `Revision` after a change. Thus pending work and a streamed
-response stop at their next use.
+policy version with `Policy`, and a time at or after the deadline with `Expired`. Then it reads the identity, the
+grant, and each record of the decision of the policy again with one `Store::read_keys`. It refuses with `NotEnrolled`
+after a revocation of the agent, `Key` after a rotation, `NoGrant` after a revocation of the grant, `Revision` after a
+change, and `Policy` after a change of a record of the decision. Thus pending work and a streamed response stop at
+their next use.
 
 `Granted::propose` gives a proposal whose audit names the agent as its actor, its owner as a separate field
 ([Audit and outcome records](storage.md#audit-and-outcome-records)), and the action of the scope. Its request is
-`[resource, request]`. The commit reads the identity, the grant, and the policy version of the check, and it ends at
-the deadline. So a revocation, a change, a rotation, or a relevant policy change before the commit refuses it.
+`[resource, request]`. The commit reads the identity, the grant, the policy version, and each record of the decision of
+the check, and it ends at the deadline. So a revocation, a change, a rotation, a relevant policy change, or a change of
+a record of the decision before the commit refuses it.
 `Proposal::new` refuses an agent actor with `transition::Error::Agent`, so no audit of an agent request lacks its
 owner.
 
@@ -200,7 +311,7 @@ async fn stream_repo<S: Store>(
     store: &mut S,
     evidence: &Evidence,
     (action, resource): (&Id<Action>, &Id<Resource>),
-    policy: &impl Policy,
+    policy: &(impl Policy + ?Sized),
     mut now: impl FnMut() -> Reading,
     chunks: &[&[u8]],
     mut send: impl FnMut(&[u8]),
@@ -214,5 +325,6 @@ async fn stream_repo<S: Store>(
 }
 ```
 
-`check_agent` and `enforce` are in the `Verify` cost class. A check reads two keys in one read, makes one SHA-256
-digest of the key of the agent, and makes one policy decision. Each `enforce` reads two keys in one read.
+`check_agent` and `enforce` are in the `Verify` cost class. A check reads four keys and the keys of the first step of
+its decision in one read, makes one SHA-256 digest of the key of the agent, and makes one policy decision. Each later
+step of the decision is one more read. Each `enforce` reads the four keys and the records of the decision in one read.

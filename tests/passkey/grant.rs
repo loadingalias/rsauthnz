@@ -7,12 +7,13 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use rsauthnz::account::{FRESH_MAX, Fresh};
-use rsauthnz::authz::{self, Granted, Permit, Policy, Request, Requirements};
+use rsauthnz::authz::{self, Granted, Permit, Policy, Records, Request, Requirements, Step};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::credential::{Claims, Draft as CredentialDraft, ProofDraft, Released, Serial, Subject};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
+use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{
     self, Approval, Draft, Error, Failure, Grant, Grants, LIFETIME_MAX, Listed, PERIOD_MIN, Page, Permission, Usage,
 };
@@ -37,10 +38,12 @@ const AUTHORITY: &str = "agents";
 /// The challenge of the verifier that each proof of possession binds.
 const CHALLENGE: [u8; 32] = [5; 32];
 
-/// The policy of the tests: alice holds each permission of `held` under `version`, until one day after [`START`].
+/// The policy of the tests: alice holds each permission of `held` under `version`, until one day after [`START`]. A
+/// stored policy also needs the tuple record of the permission in the store ([`stored::tuple`]).
 struct Held {
     version: AuthorityVersion,
     held: Vec<(Id<Resource>, Id<Action>)>,
+    stored: bool,
 }
 
 impl Policy for Held {
@@ -66,6 +69,20 @@ impl Policy for Held {
             },
             expires: START + Duration::from_secs(86_400),
         })
+    }
+
+    fn step(&self, request: &Request<'_>, records: Records<'_>) -> Step {
+        let Principal::Human(human) = request.principal else {
+            return Step::Decide(None);
+        };
+        if !self.stored {
+            return Step::Decide(self.resolve(request));
+        }
+        let key = stored::tuple(human, request.resource, request.action);
+        match records.get(&key) {
+            None => Step::Read(vec![key]),
+            Some(tuple) => Step::Decide(tuple.and_then(|_| self.resolve(request))),
+        }
     }
 }
 
@@ -213,6 +230,7 @@ impl Grantor {
             policy: Held {
                 version,
                 held: vec![(resource("repo-x"), action("repo.read"))],
+                stored: false,
             },
             issuer: Issuer::new(7),
             holder: 2,
@@ -357,16 +375,7 @@ impl Grantor {
     /// The check of the action `name` on `on` by the agent that presents `shown` at `seconds`: the profile of the issuer
     /// and the audience of `shown` verifies it, and the agent key of `shown` proves its possession.
     fn present(&mut self, shown: &Shown<'_>, on: &str, name: &str, seconds: u64) -> Result<Granted, Error> {
-        let audience = audience(shown.audience);
-        let grants = Grants::new(Id::new("acme", shown.issuer).expect("an identifier"), Limits::default());
-        let profile = grants.profile(self.issuer.key(), &audience).expect("a profile");
-        let verified = profile
-            .verify(&shown.bytes, at(seconds), &mut budget())
-            .expect("a credential");
-        let proof = prove(shown.holder, &shown.bytes, &audience, &CHALLENGE, seconds);
-        let evidence = verified
-            .possession(&proof, &CHALLENGE, at(seconds), &mut budget())
-            .expect("the evidence");
+        let evidence = self.evidence(shown, seconds);
         let (action, resource) = (action(name), resource(on));
         let check = authz::check_agent(
             &self.grants,
@@ -378,6 +387,21 @@ impl Grantor {
             at(seconds),
         );
         ready(check).map_err(refused)
+    }
+
+    /// The evidence of the agent that presents `shown` at `seconds`: the profile of the issuer and the audience of
+    /// `shown` verifies it, and the agent key of `shown` proves its possession.
+    fn evidence(&self, shown: &Shown<'_>, seconds: u64) -> Evidence {
+        let audience = audience(shown.audience);
+        let grants = Grants::new(Id::new("acme", shown.issuer).expect("an identifier"), Limits::default());
+        let profile = grants.profile(self.issuer.key(), &audience).expect("a profile");
+        let verified = profile
+            .verify(&shown.bytes, at(seconds), &mut budget())
+            .expect("a credential");
+        let proof = prove(shown.holder, &shown.bytes, &audience, &CHALLENGE, seconds);
+        verified
+            .possession(&proof, &CHALLENGE, at(seconds), &mut budget())
+            .expect("the evidence")
     }
 
     /// The credential `released` of the agent at `at_audience`, as its current key shows it.
@@ -1045,3 +1069,5 @@ mod retire;
 mod signature;
 #[path = "stop.rs"]
 mod stop;
+#[path = "stored.rs"]
+mod stored;

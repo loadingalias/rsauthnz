@@ -698,6 +698,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (store, driver, random) = slot.parts();
         let anchor = self.inner.grants.agents.anchor(store, fresh.account(), driver).await?;
         let approve = bridge.approve(
+            store,
             &fresh,
             authorization,
             permissions,
@@ -708,7 +709,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             random,
             driver,
         );
-        let (proposal, plan, approved) = approve.map_err(Error::Bridge)?;
+        let (proposal, plan, approved) = approve.await?;
         let receipt = slot.commit(proposal, plan, now).await?;
         approved
             .release(Outcome::Accepted(receipt))

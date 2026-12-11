@@ -358,8 +358,8 @@ impl Grants {
     /// Proposes the grant of `draft` to `agent` by its owner, the account of `fresh`, or a change of its grant. Each
     /// call writes a new revision with a number from `driver`. The grant keeps only the permissions of `draft` that
     /// `policy` permits the owner now, and binds the policy version. The commit reads the session of the verification,
-    /// the agent identity, the policy version, and the current grant, or its absence, so two changes of one grant, or
-    /// a change and a revocation, commit at most once. A change replaces the revision that it read: the restore journal
+    /// the agent identity, the policy version, each record that a decision of a kept permission read, and the current
+    /// grant, or its absence, so two changes of one grant, or a change and a revocation, commit at most once. A change replaces the revision that it read: the restore journal
     /// ends it. Show the [`Grant`] after the accepted commit: it holds the permissions that the grant keeps.
     ///
     /// A change of a grant that did not end keeps each budget with the same unit and window on the same permission:
@@ -368,7 +368,7 @@ impl Grants {
     /// whole grant, and it commits before the previous deadline.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed lookups, and one policy decision for each
-    /// permission of `draft`. With a new budget, one keyed read of the replay floor. With a kept budget of the whole
+    /// permission of `draft`, with one read for each step of a decision that reads records. With a new budget, one keyed read of the replay floor. With a kept budget of the whole
     /// grant and a new deadline, one store call for each [`READ_KEYS_MAX`](crate::store::READ_KEYS_MAX) such budgets.
     ///
     /// # Errors
@@ -377,7 +377,8 @@ impl Grants {
     /// permission, or one named twice, [`Error::Budget`] for a budget that is not valid, and [`Error::Limit`] for more
     /// than the limits permit. [`Error::Floor`] for a new budget that starts at or before the replay floor of the
     /// store. [`Error::NotEnrolled`] if the store holds no identity of `agent`, also for an agent of another owner.
-    /// [`Error::Authority`] if the owner holds none of the permissions now. [`Error::Record`] for a record with no
+    /// [`Error::Authority`] if the owner holds none of the permissions now, and [`Error::Undecided`] for a decision
+    /// over the bounds of its steps. [`Error::Record`] for a record with no
     /// valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver does not serve,
     /// [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
     #[expect(
@@ -399,7 +400,7 @@ impl Grants {
         let deadline = self.deadline(draft, now)?;
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
-        let mut permissions = self.permitted(owner, draft, policy, now)?;
+        let (mut permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
         let principal = Principal::Human(owner.clone());
         let key = key(&self.authority, owner, agent);
         let record = read(store, &key).await?;
@@ -423,6 +424,9 @@ impl Grants {
         fresh.gate(&mut proposal).map_err(Error::Transition)?;
         proposal
             .read(Dependency::Version(self.agents.identity_key(agent), identity.version))
+            .map_err(Error::Transition)?;
+        authz::dependencies(&reads)
+            .try_for_each(|read| proposal.read(read))
             .map_err(Error::Transition)?;
         if let Some(previous) = previous.as_ref().filter(|_| !moved.is_empty()) {
             let records = budget::records(store, &moved).await?;
@@ -655,28 +659,38 @@ impl Grants {
         Ok(deadline)
     }
 
-    /// The permissions of `draft` that `policy` permits `owner` at `now`.
+    /// The permissions of `draft` that `policy` permits `owner` at `now`, and each record that their decisions read.
+    /// Each permission is one decision in steps ([`authz::Policy::step`]).
     ///
     /// # Errors
     ///
-    /// [`Error::Time`] and [`Error::Authority`] as for [`Self::issue`].
-    pub(crate) fn permitted(
+    /// [`Error::Time`], [`Error::Authority`], and [`Error::Undecided`] as for [`Self::issue`]. [`Failure::Store`] if a
+    /// read fails.
+    pub(crate) async fn permitted<S: Store>(
         &self,
+        store: &mut S,
         owner: &Id<Human>,
         draft: &Draft<'_>,
         policy: &(impl Policy + ?Sized),
         now: Reading,
-    ) -> Result<Vec<Permission>, Error> {
+    ) -> Result<(Vec<Permission>, authz::Reads), Failure<S::Error>> {
         let latest = now.latest().map_err(Error::Time)?;
         let principal = Principal::Human(owner.clone());
-        let permissions: Vec<Permission> = draft
-            .permissions
-            .iter()
-            .filter(|permission| permit(policy, &principal, &permission.resource, &permission.action, latest).is_some())
-            .cloned()
-            .collect();
+        let (mut permissions, mut reads) = (Vec::new(), Vec::new());
+        for permission in draft.permissions {
+            let request = authz::Request {
+                principal: &principal,
+                action: &permission.action,
+                resource: &permission.resource,
+            };
+            let ([], decision) = authz::decide(store, policy, &request, []).await?;
+            if decision.expires(&request, latest).is_some() {
+                permissions.push(permission.clone());
+                reads.extend(decision.reads);
+            }
+        }
         (!permissions.is_empty()).ok_or(Error::Authority)?;
-        Ok(permissions)
+        Ok((permissions, reads))
     }
 
     /// The revision `revision` of the grant to `agent` by `owner` of the audiences of `draft`, the checked
@@ -885,32 +899,6 @@ fn locator(authority: &Id<Authority>, owner: &Id<Human>) -> [u8; 16] {
     *digest.first_chunk().expect("a digest has 32 bytes")
 }
 
-/// The end of the permit of `policy` for `principal` to do `action` on `resource`, or `None` if the policy permits it
-/// at no time after `latest`, or the permit is of another request or version.
-pub(crate) fn permit(
-    policy: &(impl Policy + ?Sized),
-    principal: &Principal,
-    resource: &Id<Resource>,
-    action: &Id<Action>,
-    latest: Duration,
-) -> Option<Duration> {
-    let request = authz::Request {
-        principal,
-        action,
-        resource,
-    };
-    policy
-        .resolve(&request)
-        .filter(|permit| {
-            permit.principal == *principal
-                && permit.action == *action
-                && permit.resource == *resource
-                && permit.version == *policy.version()
-                && latest < permit.expires
-        })
-        .map(|permit| permit.expires)
-}
-
 /// The canonical CBOR form of the array `items`.
 fn encode(items: &[Value<'_>]) -> Vec<u8> {
     cbor::encode(&Value::Array(items.to_vec()), Limits::FORM)
@@ -981,8 +969,11 @@ pub enum Error {
     /// The grant does not name the action on the resource.
     Permission,
     /// The grant binds another policy version: a relevant policy change stopped it. The owner can approve a new
-    /// revision.
+    /// revision. A use of a scope also gives it after a change of a record that the decision of the policy read: check
+    /// again.
     Policy,
+    /// The check cannot finish the decision of the policy ([`authz::Policy::step`]).
+    Undecided(authz::Undecided),
     /// A record has no valid form. Restore the store from a snapshot.
     Record,
     /// The lifetime of a credential request is past [`LIFETIME_MAX`] or under one second. Ask for a shorter or a longer
@@ -1043,6 +1034,7 @@ impl fmt::Display for Error {
             Self::Audience => f.write_str("the grant does not name the audience"),
             Self::Permission => f.write_str("the grant does not name the action on the resource"),
             Self::Policy => f.write_str("the grant binds another policy version"),
+            Self::Undecided(cause) => cause.fmt(f),
             Self::Record => f.write_str("a grant record has no valid form"),
             Self::Lifetime => f.write_str("the lifetime is past the most or under one second"),
             Self::Granularity => f.write_str("the granularity is not a whole number of seconds, at least one"),
@@ -1056,6 +1048,12 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+impl From<authz::Undecided> for Error {
+    fn from(cause: authz::Undecided) -> Self {
+        Self::Undecided(cause)
+    }
+}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;

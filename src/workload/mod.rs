@@ -1232,8 +1232,7 @@ impl Pending {
         };
         let mut proposal = Proposal::new(operation, audit, &asked, limits)?;
         proposal.read(retired_set.dependency(retire::key(&issuer.authority)))?;
-        proposal.read(Dependency::Policy(checked.permit().version.clone()))?;
-        proposal.until(checked.deadline());
+        checked.gate(&mut proposal)?;
         proposal.read(Dependency::Version(
             Issuer::store_key(&issuer.authority),
             issuer_record.version.clone(),
@@ -1356,8 +1355,7 @@ impl Revocation<'_> {
             time: now,
         };
         let mut proposal = Proposal::new(self.operation, audit, &asked, limits)?;
-        proposal.read(Dependency::Policy(checked.permit().version.clone()))?;
-        proposal.until(checked.deadline());
+        checked.gate(&mut proposal)?;
         match self.target {
             Target::Credential(serial, record) => {
                 // The issuance record names the issuer, the workload, the purpose, and the end of the credential.
@@ -1489,8 +1487,7 @@ impl IssuerRotation<'_> {
             ..issuer
         };
         let store_key = Issuer::store_key(&rotated.authority);
-        proposal.read(Dependency::Policy(checked.permit().version.clone()))?;
-        proposal.until(checked.deadline());
+        checked.gate(&mut proposal)?;
         proposal.read(Dependency::Version(store_key.clone(), record.version.clone()))?;
         proposal.change(Change::Write {
             key: store_key.clone(),

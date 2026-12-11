@@ -4,7 +4,8 @@
 use alloc::vec;
 use core::time::Duration;
 
-use super::Policy;
+use super::step::{self, Decision, Reads};
+use super::{Policy, Request};
 use crate::agent::Identity;
 use crate::approval::Consumption;
 use crate::bridge;
@@ -27,11 +28,13 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// the revision of its grant, and the audience, or the evidence of a bearer token of a client agent of the bearer bridge
 /// ([`bridge::bearer`]). Each holder has one proof: an enrolled agent proves its key with a credential of the
 /// purpose [`grant::purpose`], and a client agent presents a bearer token of the purpose [`bridge::purpose`]. The check reads the identity of the agent and its grant from one store
-/// state ([`Store::read_keys`]). Then the credential must be of the authority of `grants`, and must name the owner of
+/// state ([`Store::read_keys`]), with the records that the first step of the decision of `policy` names
+/// ([`Policy::step`]). A later step reads its keys with each of these keys from one store state again. Then the credential must be of the authority of `grants`, and must name the owner of
 /// the identity and the current revision of the grant. The key that proved the possession must be the current key of
 /// the agent. The grant must name the audience of the credential and the action on the resource, and `policy` must
 /// permit the owner the action on the resource now, under the policy version of the grant. Thus effective access is
-/// the grant intersected with the current authority of the owner, and it never exceeds either one.
+/// the grant intersected with the current authority of the owner, and it never exceeds either one. The scope keeps each
+/// record that the decision read, so each use and each commit of the scope refuses after a change of one.
 ///
 /// The requirements of the permit of the owner do not apply: they are requirements on the evidence of the owner, and
 /// the issue of the grant took a fresh user verification of the owner.
@@ -40,8 +43,9 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// algorithm of the proof or of the issuer key refuses, and the scope names the remaining guarantee of a composite
 /// ([`Granted::authentication`]).
 ///
-/// Cost class: [`Verify`](crate::limits::Class::Verify). One read of three keys, one SHA-256 digest of the key of the
-/// agent, and one policy decision.
+/// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys and of the keys of the first step of the
+/// decision, one SHA-256 digest of the key of the agent, and one policy decision. Each later step of the decision is one
+/// more read, at most [`STEPS_MAX`](super::STEPS_MAX) reads in all.
 ///
 /// # Errors
 ///
@@ -52,8 +56,8 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// has no grant, and [`Error::Revision`] if the credential names another revision. [`Error::Expired`] at or after the
 /// end of the credential, its issuer key, or the grant. [`Error::Audience`] and [`Error::Permission`] for an audience or a permission that the grant
 /// does not name, [`Error::Policy`] for a grant of another policy version, and [`Error::Authority`] if the owner does
-/// not hold the permission now. [`Error::Record`] for a record with no valid form, [`Error::Time`] for a reading with
-/// no bound, and [`Failure::Store`] if the read fails.
+/// not hold the permission now. [`Error::Undecided`] for a decision over the bounds of its steps. [`Error::Record`] for
+/// a record with no valid form, [`Error::Time`] for a reading with no bound, and [`Failure::Store`] if a read fails.
 pub async fn check_agent<S: Store>(
     grants: &Grants,
     store: &mut S,
@@ -75,10 +79,13 @@ pub async fn check_agent<S: Store>(
     let grant_key = grant::key(&grants.authority, owner, agent);
     let retired_key = crate::retire::key(&grants.authority);
     let anchor_key = grants.agents.anchor_key(owner);
-    let [identity, record, retired, anchor] = store
-        .read_keys([&identity_key, &grant_key, &retired_key, &anchor_key])
-        .await
-        .map_err(Failure::Store)?;
+    let request = Request {
+        principal: &Principal::Human(owner.clone()),
+        action,
+        resource,
+    };
+    let joined = [&identity_key, &grant_key, &retired_key, &anchor_key];
+    let ([identity, record, retired, anchor], decision) = step::decide(store, policy, &request, joined).await?;
     let retired = crate::retire::read(retired.as_ref(), grants.limits).map_err(|_| Error::Record)?;
     let authentication = evidence.remaining(&retired, None).map_err(Error::Retired)?;
     retired
@@ -101,7 +108,7 @@ pub async fn check_agent<S: Store>(
     let grant = Grant::parse(&record, grants.limits)
         .filter(|grant| grant.agent == *agent && grant.owner == *owner)
         .ok_or(Error::Record)?;
-    let (permission, deadline) = grant.permission(artifact, action, resource, policy, now, latest)?;
+    let (permission, deadline) = grant.permission(artifact, action, resource, &decision, now, latest)?;
     Ok(Granted {
         agent: agent.clone(),
         owner: owner.clone(),
@@ -119,6 +126,7 @@ pub async fn check_agent<S: Store>(
         anchor: (anchor_key, anchor.version),
         grant: (grant_key, record.version),
         retired: (retired_key.clone(), retired.dependency(retired_key)),
+        reads: decision.reads,
         algorithms: (evidence.algorithm(), artifact.algorithm),
         issuer: artifact.issuer,
         authentication,
@@ -134,7 +142,7 @@ impl Grant {
         artifact: &Artifact,
         action: &Id<Action>,
         resource: &Id<Resource>,
-        policy: &(impl Policy + ?Sized),
+        decision: &Decision<'_>,
         now: Reading,
         latest: Duration,
     ) -> Result<(&Permission, Duration), Error> {
@@ -155,9 +163,13 @@ impl Grant {
             .iter()
             .find(|p| p.resource == *resource && p.action == *action)
             .ok_or(Error::Permission)?;
-        (*policy.version() == self.policy).ok_or(Error::Policy)?;
-        let expires = grant::permit(policy, &Principal::Human(owner.clone()), resource, action, latest)
-            .ok_or(Error::Authority)?;
+        (*decision.version == self.policy).ok_or(Error::Policy)?;
+        let request = Request {
+            principal: &Principal::Human(owner.clone()),
+            action,
+            resource,
+        };
+        let expires = decision.expires(&request, latest).ok_or(Error::Authority)?;
         Ok((permission, self.deadline.min(expires).min(artifact.end())))
     }
 }
@@ -193,6 +205,8 @@ pub struct Granted {
     grant: (Key, AuthorityVersion),
     /// The key of the retired set of the authority, and its read.
     retired: (Key, Dependency),
+    /// Each record that the decision of the policy read.
+    reads: Reads,
     /// The algorithm of the proof of the request, and of the issuer key of its credential.
     algorithms: (Option<Algorithm>, Algorithm),
     /// The COSE Key Thumbprint of the issuer key of its credential.
@@ -207,13 +221,13 @@ pub struct Granted {
 
 impl Granted {
     /// Checks that the operation does the action on the resource of the scope, that `policy` is at the version of the
-    /// grant, that `now` is before the deadline, and that the identity of the agent and its grant are still the
-    /// records that the check read. Call it at each use, for example before each chunk of a streamed response: a
-    /// revocation, a change of the grant, a rotation of the key, or a retirement of its algorithm then stops the work
-    /// at its next use. The scope keeps no copy of the state, so each call reads it from one store state
-    /// ([`Store::read_keys`]).
+    /// grant, that `now` is before the deadline, and that the identity of the agent, its grant, and each record that the
+    /// decision of the policy read are still the records that the check read. Call it at each use, for example before
+    /// each chunk of a streamed response: a revocation, a change of the grant, a rotation of the key, a retirement of its
+    /// algorithm, or a change of a record of the decision then stops the work at its next use. The scope keeps no copy of
+    /// the state, so each call reads it from one store state ([`Store::read_keys`]).
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys and of the keys of the decision.
     ///
     /// # Errors
     ///
@@ -222,7 +236,8 @@ impl Granted {
     /// bound. [`Error::NotEnrolled`] if the identity ended or its owner stopped its agents, [`Error::Key`] if a rotation
     /// changed it,
     /// [`Error::NoGrant`] if the grant ended, and [`Error::Revision`] if a change replaced it. [`Error::Retired`] if
-    /// the authority retired an algorithm of the request. [`Failure::Store`] if the read fails.
+    /// the authority retired an algorithm of the request, and [`Error::Policy`] if a record of the decision changed:
+    /// check again. [`Failure::Store`] if the read fails.
     pub async fn enforce<S: Store>(
         &self,
         store: &mut S,
@@ -234,10 +249,9 @@ impl Granted {
         (*action == self.action && *resource == self.resource).ok_or(Error::Permission)?;
         (*policy.version() == self.policy).ok_or(Error::Policy)?;
         (now.latest().map_err(Error::Time)? < self.deadline).ok_or(Error::Expired)?;
-        let [identity, grant, retired, anchor] = store
-            .read_keys([&self.identity.0, &self.grant.0, &self.retired.0, &self.anchor.0])
-            .await
-            .map_err(Failure::Store)?;
+        let joined = [&self.identity.0, &self.grant.0, &self.retired.0, &self.anchor.0];
+        let ([identity, grant, retired, anchor], held) =
+            step::reread(store, joined, &self.reads).await.map_err(Failure::Store)?;
         let same = |record: Option<Record>, (_, read): &(Key, AuthorityVersion), ended, changed| {
             (record.ok_or(ended)?.version == *read).ok_or(changed)
         };
@@ -251,7 +265,7 @@ impl Granted {
         if let Some(proof) = proof {
             retired.check(proof, None).map_err(Error::Retired)?;
         }
-        Ok(())
+        Ok(held.ok_or(Error::Policy)?)
     }
 
     /// The authentication of the proof of the request that the retired set of the authority leaves at the check: the
@@ -306,6 +320,7 @@ impl Granted {
     /// action of the scope. The commit reads the identity, the grant, and the policy version of the check, so a
     /// revocation, a change, or a relevant policy change before the commit refuses it, and it refuses at or after the
     /// deadline. Add the changes of the operation to the proposal. Its request is `[resource, request]`.
+    /// The commit also reads each record of the decision of the policy, so a change of one before the commit refuses it.
     ///
     /// A permission with a budget needs the charge of the cost of the operation in the scope ([`Self::charge`]). The
     /// proposal then charges the window, and the audit keeps the cost.
@@ -369,13 +384,14 @@ impl Granted {
         let request = Value::Array(vec![self.resource.to_cbor(), request]);
         let mut proposal = Proposal::start(operation, audit, &request, self.limits)?;
         proposal.attribute(self.owner.clone());
-        for read in [
+        let reads = [
             Dependency::Version(self.identity.0.clone(), self.identity.1.clone()),
             Dependency::Version(self.anchor.0.clone(), self.anchor.1.clone()),
             Dependency::Version(self.grant.0.clone(), self.grant.1.clone()),
             self.retired.1.clone(),
             Dependency::Policy(self.policy.clone()),
-        ] {
+        ];
+        for read in reads.into_iter().chain(step::dependencies(&self.reads)) {
             proposal.read(read)?;
         }
         proposal.until(self.deadline);

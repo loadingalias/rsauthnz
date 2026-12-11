@@ -82,7 +82,6 @@ use rscrypto::ChaCha20Rng;
 use crate::authz::{self, Policy};
 use crate::cbor::Value;
 use crate::crypto;
-use crate::evidence::Evidence;
 use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
 use crate::session::{Access, Generation};
@@ -319,25 +318,24 @@ pub(crate) struct Stored {
 }
 
 impl RelyingParty {
-    /// Proposes an invitation of `invite` by the subject of `evidence`. [`authz::check`] checks that `policy` permits
-    /// the action of the invitation on its resource for the issuer. The commit writes the invitation record, which ends
-    /// after the lifetime, and only the accepted commit releases the invitation value as the artifact of the receipt.
-    /// The operation identity is new: after a lost response, issue again, because the receipt of a lookup has no
-    /// artifact, and the earlier invitation ends unused.
+    /// Proposes an invitation of `invite` by the subject of `checked`, the scope of the action of the invitation on its
+    /// resource for the issuer ([`authz::check`] or [`authz::check_stored`]). The commit reads the scope
+    /// ([`authz::Checked::gate`]) and writes the invitation record, which ends after the lifetime, and only the accepted
+    /// commit releases the invitation value as the artifact of the receipt. The operation identity is new: after a lost
+    /// response, issue again, because the receipt of a lookup has no artifact, and the earlier invitation ends unused.
     ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse). The call of `policy` is the cost of the application.
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
     /// [`passkey::Error::Lifetime`] for a lifetime that is zero or longer than [`INVITATION_LIFETIME_MAX`],
     /// [`passkey::Error::Name`] for a display name that is empty, too long, or fails the [text check](crate::text::check), and
-    /// [`passkey::Error::Authorization`] if
-    /// the policy refuses the issuer. [`passkey::Error::Time`] if the end overflows,
+    /// [`passkey::Error::Authorization`] with [`authz::Refusal::Scope`] for a scope of another action or resource.
+    /// [`passkey::Error::Time`] if the end overflows,
     /// [`passkey::Error::Driver`] if the driver does not serve, and [`passkey::Error::Transition`] for the proposal.
     pub fn invite(
         &self,
-        evidence: &Evidence,
-        policy: &(impl Policy + ?Sized),
+        checked: &authz::Checked,
         invite: &Invite<'_>,
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -345,8 +343,9 @@ impl RelyingParty {
     ) -> Result<(Proposal, Plan), passkey::Error> {
         (!invite.lifetime.is_zero() && invite.lifetime <= INVITATION_LIFETIME_MAX).ok_or(passkey::Error::Lifetime)?;
         passkey::name_valid(invite.display_name)?;
-        let checked = authz::check(evidence, invite.action, invite.resource, policy, now)
-            .map_err(passkey::Error::Authorization)?;
+        let permit = checked.permit();
+        let scope = permit.action == *invite.action && permit.resource == *invite.resource;
+        scope.ok_or(passkey::Error::Authorization(authz::Refusal::Scope))?;
         let mut value = vec![0; INVITATION_BYTES];
         random.fill_bytes(&mut value);
         let key = self.invitation_key(&value);
@@ -354,15 +353,14 @@ impl RelyingParty {
             .estimate()
             .checked_add(invite.lifetime)
             .ok_or(passkey::Error::Time(TimeError::Overflow))?;
-        let issuer = evidence.subject();
+        let issuer = checked.evidence().subject();
         let request = Value::Array(vec![
             invite.recipient.to_cbor(),
             invite.action.to_cbor(),
             invite.resource.to_cbor(),
         ]);
         let mut proposal = self.proposal_by(OperationId::random(random), issuer.clone(), INVITE, &request, now)?;
-        proposal.read(Dependency::Policy(checked.permit().version.clone()))?;
-        proposal.until(checked.deadline());
+        checked.gate(&mut proposal)?;
         proposal.read(Dependency::Absent(key.clone()))?;
         let version = self.version(driver.allocate()?);
         let data = passkey::encode(&Value::Array(vec![
@@ -438,13 +436,15 @@ impl RelyingParty {
     /// challenge, of the invitation, and of the permit of the issuer.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). Registration verification, the invitation, both revisions, and one passkey page.
-    /// The application supplies `policy`.
+    /// The application supplies `policy`, and each step of its decision that reads records is one more read. The commit
+    /// reads each of these records.
     ///
     /// # Errors
     ///
     /// The errors of [`Self::verify`]. [`passkey::Error::Challenge`] if the challenge is not an activation challenge of the key,
     /// or it ended. [`passkey::Error::Invitation`] if the store has no open invitation of the challenge, also after its end or
     /// its activation. [`passkey::Error::Activated`] if the account has a passkey. [`passkey::Error::Issuer`] if the current policy does not permit the action of the issuer.
+    /// [`passkey::Error::Authorization`] with [`authz::Refusal::Undecided`] for a decision over the bounds of its steps.
     /// [`passkey::Error::Record`] if a record has no valid form, [`passkey::Error::Time`] if `now` has no bound, [`passkey::Error::Driver`] if the
     /// driver does not serve, and [`passkey::Error::Transition`] for the proposal. [`Failure::Store`] if a read fails.
     pub async fn activate<S: Store>(
@@ -471,12 +471,9 @@ impl RelyingParty {
             action: &invitation.action,
             resource: &invitation.resource,
         };
-        let permit = policy.resolve(&request).ok_or(passkey::Error::Issuer)?;
-        let scope = (&permit.principal, &permit.action, &permit.resource);
-        let current = scope == (request.principal, request.action, request.resource)
-            && permit.version == *policy.version()
-            && now.latest().map_err(passkey::Error::Time)? < permit.expires;
-        current.ok_or(passkey::Error::Issuer)?;
+        let ([], decision) = authz::decide(store, policy, &request, []).await?;
+        let latest = now.latest().map_err(passkey::Error::Time)?;
+        let permitted = decision.expires(&request, latest).ok_or(passkey::Error::Issuer)?;
 
         let credential_key = epoch.credential(credential.id());
         let data = credential.record(recipient, &invitation.handle);
@@ -490,7 +487,10 @@ impl RelyingParty {
             .map_err(passkey::Error::from)?;
         proposal.change(Change::End(key)).map_err(passkey::Error::from)?;
         proposal
-            .read(Dependency::Policy(permit.version))
+            .read(Dependency::Policy(decision.version.clone()))
+            .map_err(passkey::Error::from)?;
+        authz::dependencies(&decision.reads)
+            .try_for_each(|read| proposal.read(read))
             .map_err(passkey::Error::from)?;
         self.accept(&retired, credential.algorithm(), &mut proposal)?;
         proposal
@@ -510,7 +510,7 @@ impl RelyingParty {
                 data,
             })
             .map_err(passkey::Error::from)?;
-        proposal.until(expires.min(end).min(permit.expires));
+        proposal.until(expires.min(end).min(permitted));
         let mut plan = Plan {
             anchors: vec![(credential_key, Role::SignIn(recipient.clone()))],
             ..Plan::default()

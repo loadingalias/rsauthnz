@@ -198,13 +198,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Only the accepted commit gives the invitation: a value of [`INVITATION_BYTES`] that the recipient activates within
     /// [`INVITATION_LIFETIME`]. The activation claims the name.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One read of the name, the call of the policy, and one
-    /// commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One read of the name, the decision of the policy, with one
+    /// read for each step that reads records, and one commit.
     ///
     /// # Errors
     ///
     /// [`Error::NoPolicy`] with no authorization policy. [`Error::Passkey`] with [`passkey::Error::Taken`] if an
-    /// account holds `name`, and with [`passkey::Error::Authorization`] if the policy refuses. The errors of
+    /// account holds `name`, and [`Error::Authorization`] if the policy refuses. The errors of
     /// [`Auth::slot`] and [`Slot::commit`].
     pub async fn invite(&self, access: &Access, name: &Name) -> Result<SecretVec, Error<<S as Store>::Error>> {
         let policy = self.authorization()?;
@@ -212,10 +212,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let held = self.inner.rp.find(&mut self.store(), name).await?;
         held.is_none().ok_or(passkey::Error::Taken)?;
         let now = self.now();
+        let (action, resource) = (invite_action(), invite_resource());
+        let evidence = access.session().evidence();
+        let checked = authz::check_stored(&mut self.store(), evidence, &action, &resource, policy, now).await?;
         let mut slot = self.take(None, now).await?;
         let (_, driver, random) = slot.parts();
         let (recipient, handle) = draft(random);
-        let (action, resource) = (invite_action(), invite_resource());
         let invite = Invite {
             recipient: &recipient,
             handle,
@@ -225,10 +227,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             resource: &resource,
             lifetime: INVITATION_LIFETIME,
         };
-        let proposal = self
-            .inner
-            .rp
-            .invite(access.session().evidence(), policy, &invite, now, random, driver)?;
+        let proposal = self.inner.rp.invite(&checked, &invite, now, random, driver)?;
         artifact(&mut slot, proposal, now, secret).await
     }
 
@@ -238,7 +237,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// retired primitive then refuses at its next check, and the registration options no longer offer it. A retirement
     /// only removes authority, and it cannot be undone.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision, one keyed lookup, and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision, with one read for each step that reads
+    /// records, one keyed lookup, and one commit.
     ///
     /// # Errors
     ///
@@ -250,8 +250,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let evidence = access.session().evidence();
-        let checked = authz::check(evidence, &retire::action(), &invite_resource(), policy, now);
-        let checked = checked.map_err(Error::Authorization)?;
+        let (action, resource) = (retire::action(), invite_resource());
+        let checked = authz::check_stored(&mut self.store(), evidence, &action, &resource, policy, now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let retirements = Retirements::new(self.inner.rp.authority.clone(), self.inner.limits);

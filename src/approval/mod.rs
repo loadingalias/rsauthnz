@@ -70,7 +70,7 @@ pub use operation::{
 };
 
 use crate::agent::Identity;
-use crate::authz::{Granted, Policy};
+use crate::authz::{self, Granted, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Primitive};
 use crate::grant::{self, Grant, Grants};
@@ -90,15 +90,15 @@ pub const LIFETIME_MAX: Duration = Duration::from_secs(5 * 60);
 /// consumption or its end, also after its approval. A restore ends each slot with its instance.
 pub const PENDING_MAX: usize = 8;
 
-// A request reads the slots of its agent in calls of `READ_KEYS_MAX` keys, and an instance keeps its slot in one byte.
-const _: () = assert!(PENDING_MAX.is_multiple_of(READ_KEYS_MAX) && PENDING_MAX <= 256);
+// A request reads the slots of its agent in one call, and an instance keeps its slot in one byte.
+const _: () = assert!(PENDING_MAX <= READ_KEYS_MAX && PENDING_MAX <= 256);
 
 /// The most pending instances of one owner, across each of its agents: 16. An instance holds one slot of its owner as it
 /// holds one slot of its agent.
 pub const OWNER_PENDING_MAX: usize = 16;
 
-// A request reads the slots of its owner in calls of `READ_KEYS_MAX` keys, and an instance keeps its slot in one byte.
-const _: () = assert!(OWNER_PENDING_MAX.is_multiple_of(READ_KEYS_MAX) && OWNER_PENDING_MAX <= 256);
+// A request reads the slots of its owner in one call, and an instance keeps its slot in one byte.
+const _: () = assert!(OWNER_PENDING_MAX <= READ_KEYS_MAX && OWNER_PENDING_MAX <= 256);
 
 /// The time after a denial in which each new request of the denied agent refuses: 5 minutes, the longest lifetime of an
 /// instance. A restore can end it early.
@@ -539,7 +539,8 @@ impl Approvals {
     /// commit.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of the bounds, one keyed read,
-    /// [`PENDING_MAX`] and [`OWNER_PENDING_MAX`] keyed reads in calls of [`READ_KEYS_MAX`] keys, and the commit.
+    /// one read of the [`PENDING_MAX`] slots of the agent, one read of the [`OWNER_PENDING_MAX`] slots of the owner,
+    /// and the commit.
     ///
     /// # Errors
     ///
@@ -743,10 +744,13 @@ impl Approvals {
         let identity_key = self.grants.agents.identity_key(&request.agent);
         let grant_key = grant::key(authority, &request.owner, &request.agent);
         let anchor_key = self.grants.agents.anchor_key(&request.owner);
-        let [identity, record, anchor] = store
-            .read_keys([&identity_key, &grant_key, &anchor_key])
-            .await
-            .map_err(Failure::Store)?;
+        let asked = authz::Request {
+            principal: &Principal::Human(request.owner.clone()),
+            action: &request.action,
+            resource: &request.resource,
+        };
+        let joined = [&identity_key, &grant_key, &anchor_key];
+        let ([identity, record, anchor], decision) = authz::decide(store, policy, &asked, joined).await?;
         let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
         let current = Identity::parse(&request.agent, &identity, limits).ok_or(Error::Record)?;
         (current.owner == request.owner).ok_or(Error::Grant(grant::Error::Owner))?;
@@ -759,7 +763,10 @@ impl Approvals {
         let grant = Grant::parse(&record, limits)
             .filter(|grant| grant.agent == request.agent && grant.owner == request.owner)
             .ok_or(Error::Record)?;
-        self.current(&grant, request, policy, latest)?;
+        self.current(&grant, request, latest)?;
+        (*decision.version == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
+        let permitted = decision.expires(&asked, latest).is_some();
+        permitted.ok_or(Error::Grant(grant::Error::Authority))?;
         let approved = Approved {
             digest,
             algorithm: asserted.algorithm(),
@@ -791,6 +798,7 @@ impl Approvals {
             Dependency::Policy(grant.policy.clone()),
         ]
         .into_iter()
+        .chain(authz::dependencies(&decision.reads))
         .try_for_each(|read| proposal.read(read))
         .map_err(Error::Transition)?;
         asserted.propose(rp, &mut proposal, driver).map_err(Error::Passkey)?;
@@ -1040,15 +1048,8 @@ impl Approvals {
         Ok(())
     }
 
-    /// Checks that `grant` is still the grant of `request` at `latest`, and that `policy` permits its owner the action
-    /// on the resource now.
-    fn current(
-        &self,
-        grant: &Grant,
-        request: &Request,
-        policy: &(impl Policy + ?Sized),
-        latest: Duration,
-    ) -> Result<(), Error> {
+    /// Checks that `grant` is still the grant of `request` at `latest`, and that it marks the permission of `request`.
+    fn current(&self, grant: &Grant, request: &Request, latest: Duration) -> Result<(), Error> {
         (grant.revision == request.revision).ok_or(Error::Grant(grant::Error::Revision))?;
         (latest < grant.deadline).ok_or(Error::Grant(grant::Error::Expired))?;
         let audience = grant.audiences.contains(&request.audience);
@@ -1058,11 +1059,7 @@ impl Approvals {
                 && permission.action == request.action
                 && permission.approval.needs(request.cost())
         });
-        marked.ok_or(Error::Grant(grant::Error::Permission))?;
-        (*policy.version() == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
-        let owner = Principal::Human(request.owner.clone());
-        let permit = grant::permit(policy, &owner, &request.resource, &request.action, latest);
-        permit.map(|_| ()).ok_or(Error::Grant(grant::Error::Authority))
+        marked.ok_or(Error::Grant(grant::Error::Permission))
     }
 
     /// The operation identity of the approval of the instance `id`: the SHA-256 digest of
@@ -1229,22 +1226,14 @@ fn owner_slot_record(id: &InstanceId) -> Box<[u8]> {
     form.into_boxed_slice()
 }
 
-/// A free slot of `keys`, or `None`: the first free one from a random start. Each read takes [`READ_KEYS_MAX`] keys.
-/// The commit reads the absence of the slot again, so a read here needs no common state.
+/// A free slot of `keys`, or `None`: the first free one from a random start. One read takes each key. The commit reads
+/// the absence of the slot again.
 async fn free<S: Store, const N: usize>(
     store: &mut S,
     keys: [Key; N],
     random: &mut ChaCha20Rng,
 ) -> Result<Option<u8>, S::Error> {
-    let mut free = [false; N];
-    let refs = keys.each_ref();
-    let (batches, _) = refs.as_chunks::<READ_KEYS_MAX>();
-    for (batch, flags) in batches.iter().zip(free.as_chunks_mut::<READ_KEYS_MAX>().0) {
-        let records = store.read_keys(*batch).await?;
-        for (flag, record) in flags.iter_mut().zip(records) {
-            *flag = record.is_none();
-        }
-    }
+    let free = store.read_keys(keys.each_ref()).await?.map(|record| record.is_none());
     let start = usize::from(draw::<1>(random)[0]);
     Ok((0..N)
         .map(|step| (start + step) % N)
@@ -1409,6 +1398,12 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+impl From<authz::Undecided> for Error {
+    fn from(cause: authz::Undecided) -> Self {
+        Self::Grant(cause.into())
+    }
+}
 
 /// The failure of an operation of approval that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;

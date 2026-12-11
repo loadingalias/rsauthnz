@@ -185,10 +185,8 @@ pub(crate) fn read(key: Key, record: Option<&Record>) -> Dependency {
 pub(crate) async fn records<S: Store>(store: &mut S, keys: &[Key]) -> Result<Vec<Option<Record>>, Failure<S::Error>> {
     let mut records = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(READ_KEYS_MAX) {
-        // A short chunk reads its first key again in each free place.
-        let keys = core::array::from_fn(|at| chunk.get(at).or_else(|| chunk.first()).expect("a chunk is not empty"));
-        let read = store.read_keys::<READ_KEYS_MAX>(keys).await.map_err(Failure::Store)?;
-        records.extend(read.into_iter().take(chunk.len()));
+        let chunk: Vec<&Key> = chunk.iter().collect();
+        records.extend(store::read_many(store, &chunk).await.map_err(Failure::Store)?);
     }
     Ok(records)
 }

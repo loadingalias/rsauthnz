@@ -12,12 +12,12 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
 
 use super::{
-    Bridge, Client, DETAILS_TYPE, Document, Error, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id,
+    Bridge, Client, DETAILS_TYPE, Document, Error, Failure, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id,
     redirect_of, release,
 };
 use crate::account::Fresh;
 use crate::agent::{Anchor, Route};
-use crate::authz::Policy;
+use crate::authz::{self, Policy};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::credential::Release;
@@ -26,8 +26,8 @@ use crate::form::{self, Form};
 use crate::grant::{self, Permission};
 use crate::id::{Action, Agent, Authority, AuthorityVersion, Human, Id, Principal, Resource as ResourceId};
 use crate::limits::Limits;
-use crate::store::Kind;
 use crate::store::driver::{Driver, Plan};
+use crate::store::{Kind, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal};
 
@@ -295,15 +295,18 @@ impl Bridge {
     ///
     /// The code pays for no anchor: its exchange writes no journal entry, and a restore ends each code.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One policy decision for each permission, and the commit.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One policy decision for each permission, with one read for
+    /// each step of a decision that reads records, and the commit.
     ///
     /// # Errors
     ///
     /// [`Error::Grant`] with the errors of [`grant::Grants::issue`] for the draft and the policy. [`Error::Time`] if a
     /// time overflows, [`Error::Driver`] if the driver gives no revision, and [`Error::Transition`] for the proposal.
+    /// [`Failure::Store`] if a read fails.
     #[expect(clippy::too_many_arguments, reason = "each argument is one input of one approval")]
-    pub fn approve(
+    pub async fn approve<S: Store>(
         &self,
+        store: &mut S,
         fresh: &Fresh,
         authorization: &Authorization,
         permissions: &[Permission],
@@ -313,7 +316,7 @@ impl Bridge {
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
-    ) -> Result<(Proposal, Plan, Approved), Error> {
+    ) -> Result<(Proposal, Plan, Approved), Failure<S::Error>> {
         let owner = fresh.account();
         let audiences = [authorization.resource.audience.clone()];
         let draft = grant::Draft {
@@ -322,10 +325,11 @@ impl Bridge {
             deadline,
         };
         let deadline = self.grants.deadline(&draft, now).map_err(Error::Grant)?;
-        let permitted = self
-            .grants
-            .permitted(owner, &draft, policy, now)
-            .map_err(Error::Grant)?;
+        let permitted = self.grants.permitted(store, owner, &draft, policy, now).await;
+        let (permitted, reads) = permitted.map_err(|failure| match failure {
+            crate::store::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
+            crate::store::Failure::Store(error) => Failure::Store(error),
+        })?;
         let client = &authorization.client;
         let (identity, _) = self
             .grants
@@ -346,6 +350,9 @@ impl Bridge {
         let mut proposal =
             Proposal::new(operation.clone(), audit, &request, self.grants.limits).map_err(Error::Transition)?;
         fresh.gate(&mut proposal).map_err(Error::Transition)?;
+        authz::dependencies(&reads)
+            .try_for_each(|read| proposal.read(read))
+            .map_err(Error::Transition)?;
         let bound = self.grants.agents.bind(&mut proposal, &identity, Route::Client, anchor);
         bound.map_err(Error::Transition)?;
         let revision = driver.allocate().map_err(Error::Driver)?;

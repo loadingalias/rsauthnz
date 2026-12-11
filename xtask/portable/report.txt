@@ -15,7 +15,8 @@ conformance memory binding: ok 33 cases pass
 conformance lost outcome reads: ok fails LostResponse
 conformance no instance check: ok fails Fencing
 offline grant issue and inspection: ok the signed proof, read, and audit name the agent and its human owner
-offline grant scope: ok audience, key, action, resource, policy, and owner are checked, charges and approvals require an online commit
+offline grant scope: ok audience, key, action, resource, policy, and owner are checked, charges and approvals require an online commit, and a policy that reads a record refuses
+policy decision from a record: ok a tuple record permits the check of an agent, and its removal stops the scope at its next use
 offline grant change and restart: ok the new revision supersedes the old one, the protected deadline and clock survive restart
 offline grant revocation: ok the next chunk refuses, including after restart
 offline grant deadlines: ok the grant and disconnected window expire at their original ends, with a 14-second residual bound

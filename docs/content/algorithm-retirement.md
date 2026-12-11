@@ -84,10 +84,10 @@ the same primitive refuses with `retire::Error::Already`, and a time of compromi
 `Auth` retires in the set of the site, and the CLIs of the site read that set (`local::Authority::with_retired`).
 
 1. Check the permit of the operator: `authz::check(evidence, &retire::action(), &resource, &policy, now)` gives the
-   `Checked` scope.
+   `Checked` scope. For a policy that reads records, use `authz::check_stored(store, …).await`.
 2. Call `retirements.retire(store, &checked, retirement, now, random, driver)`. Add your other gates, such as
-   `fresh.gate(&mut proposal)`, and commit the proposal with its plan. The commit reads the set and the policy version,
-   and its deadline is the deadline of the scope.
+   `fresh.gate(&mut proposal)`, and commit the proposal with its plan. The commit reads the set and the reads of the scope
+   (`checked.gate`), and its deadline is the deadline of the scope.
 
 A check on the explicit path reads the set in the same store call as its own records:
 `store.read_keys([&own_key, &retire::key(&authority)])` ([Storage contract](storage.md)). Then `retire::read(record,
