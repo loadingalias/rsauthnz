@@ -113,6 +113,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 use crate::account::{FRESH_MAX, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
+use crate::client;
 use crate::crypto::{self, Algorithm};
 use crate::custody::{self, Custody, Handle};
 use crate::evidence::{Evidence, Method};
@@ -2038,6 +2039,7 @@ impl Exchange {
             key: self.key.clone(),
             version: self.version.clone(),
             end: self.end,
+            client: client::Client::UNKNOWN,
         })
     }
 }
@@ -2268,9 +2270,25 @@ pub struct SignIn {
     key: Key,
     version: AuthorityVersion,
     end: Duration,
+    client: client::Client,
 }
 
 impl SignIn {
+    /// The sign-in with the client label `client` of its callback request, which the HTTP binding derives
+    /// ([`client::Client::from_user_agent`]). The session that it opens keeps it.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn with_client(mut self, client: client::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// The client label of the callback request.
+    pub(crate) const fn client(&self) -> client::Client {
+        self.client
+    }
+
     /// The federated evidence.
     #[must_use]
     pub const fn evidence(&self) -> &Federated {

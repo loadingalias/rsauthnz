@@ -79,7 +79,9 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
    of a lookup has no artifact.
 4. The browser gives the options to `PublicKeyCredential.parseCreationOptionsFromJSON()`, calls
    `navigator.credentials.create()`, and sends `credential.toJSON()` as the JSON body of a state change.
-5. Check the request with `site.json_change`, then read the body with `Response::parse`.
+5. Check the request with `site.json_change`, then read the body with `Response::parse`. Give it the client label of
+   the request: `response.with_client(Client::from_user_agent(user_agent))`, where `user_agent` is the bytes of the
+   `User-Agent` field, or nothing ([Names on the account page](accounts.md#names-on-the-account-page)).
 6. Call `rp.finish(&mut store, &response, now, &mut driver)`. It reads the pending record of the ceremony and checks
    the response. With no record, the ceremony ended or never started, and it refuses with `Error::Challenge`
    (`Recovery::Restart`). One range read tells whether the account has a passkey. It gives a `Registration`:
@@ -115,7 +117,8 @@ Before issuing options, wait until `now.earliest()` reaches that time. Each subs
 2. The browser gives the options to `PublicKeyCredential.parseRequestOptionsFromJSON()`, calls
    `navigator.credentials.get()`, and sends `credential.toJSON()` as the JSON body of a state change. The `signIn`
    function of the [browser adapter](browser-adapter.md) does this step.
-3. Check the request with `site.json_change`, then read the body with `Assertion::parse`. `assertion.id()` gives
+3. Check the request with `site.json_change`, then read the body with `Assertion::parse`, and give it the client label
+   of the request with `assertion.with_client(…)`, as in step 5 of the registration. `assertion.id()` gives
    the credential ID before the sign-in checks it. A host can use it to bound the waiting sign-ins of one credential
    ([the limits of the web example](web-example.md#limits)).
 4. Call `rp.sign_in_read(&mut store, assertion, now)`. It checks the tag and the lifetime of the challenge, and the

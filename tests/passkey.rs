@@ -1087,6 +1087,42 @@ fn each_counter_case_gives_its_stored_value_and_signal() {
     }
 }
 
+/// Contract (A234): a sign-in writes the day of its last use into the credential record only when the day changes, so a
+/// passkey costs at most one more write each day. [`START`] is 8 hours into its UTC day, which starts at 1,799,971,200;
+/// the next day starts 57,600 seconds after [`START`].
+#[test]
+fn a_sign_in_writes_the_day_of_its_last_use_only_when_the_day_changes() {
+    let mut site = Site::new();
+    let passkey = site.register(Algorithm::Es256, -7, 1, 0);
+    let used = |site: &mut Site| {
+        let record = site.credential(&passkey).expect("the credential record");
+        let Ok(Value::Array(items)) = cbor::decode(&record.data, Limits::default()) else {
+            panic!("a record form");
+        };
+        // The fourteenth item of the documented form of the credential record.
+        let Some(Value::Unsigned(used)) = items.get(13) else {
+            panic!("the day of the last use");
+        };
+        (record.version, *used)
+    };
+    let (registered, day) = used(&mut site);
+    assert_eq!(day, 1_799_971_200);
+
+    let json = Get::new(&passkey, RP_ID, ORIGIN, site.options(at(10)), HANDLE).json();
+    site.signed_in(&json, at(11));
+    assert_eq!(
+        used(&mut site),
+        (registered.clone(), day),
+        "a sign-in on the same day writes nothing"
+    );
+
+    let json = Get::new(&passkey, RP_ID, ORIGIN, site.options(at(57_610)), HANDLE).json();
+    site.signed_in(&json, at(57_611));
+    let (version, next) = used(&mut site);
+    assert!(version != registered, "the first sign-in of a day writes the record");
+    assert_eq!(next, 1_800_057_600);
+}
+
 #[test]
 fn two_concurrent_sign_ins_with_counters_5_and_4_store_5_and_signal_on_4() {
     let mut site = Site::new();

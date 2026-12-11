@@ -11,12 +11,12 @@
 //! | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 //! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
-//! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the sessions of the account |
+//! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the sessions of the account, each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
 //! | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys ([`Auth::backend_keys`]). Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
+//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use (`null` for a passkey of a record from before these fields), whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
@@ -81,7 +81,9 @@ use rsauthnz::agent;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::cbor::Value;
+use rsauthnz::client::Client;
 use rsauthnz::custody;
+use rsauthnz::evidence::Backup;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{Access, Issued, Page};
@@ -257,6 +259,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     async fn sign_up<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let response = response.with_client(client(request));
         self.auth.sign_up(&response).await.map_err(problem)?;
         Ok(done())
     }
@@ -268,7 +271,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// A sign-in, which replaces the session of the request.
     async fn sign_in<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
-        let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?.with_client(client(request));
         let replaces = self.session(request).await.ok().map(|(access, _)| access);
         let opened = self.auth.sign_in(assertion, replaces.as_ref()).await.map_err(problem)?;
         self.with_session(&opened.session)
@@ -361,6 +364,20 @@ impl<S: Store + Journal + Clone> Routes<S> {
                             let credential = passkey.credential();
                             item.member("id").base64url(credential.id())?;
                             item.member("name").str(credential.name())?;
+                            let provider = self.auth.relying_party().provider(credential.aaguid());
+                            match provider {
+                                Some(provider) => item.member("provider").str(provider)?,
+                                None => item.member("provider").null()?,
+                            }
+                            item.member("client").str(&credential.client().to_string())?;
+                            // A passkey of a record from before the names has no times until its next sign-in.
+                            for (member, time) in [("created", credential.created()), ("used", credential.used())] {
+                                match time.as_secs() {
+                                    0 => item.member(member).null()?,
+                                    secs => item.member(member).u64(secs)?,
+                                }
+                            }
+                            item.member("synced").bool(credential.backup() == Backup::BackedUp)?;
                             item.member("retired").bool(!retired.accepts(credential.algorithm()))
                         })?;
                     }
@@ -388,6 +405,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     async fn add_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let response = response.with_client(client(request));
         let (access, _) = self.session(request).await?;
         self.auth.add_passkey(&access, &response).await.map_err(problem)?;
         Ok(done())
@@ -466,6 +484,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     async fn activate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let response = response.with_client(client(request));
         self.auth.activate(&response).await.map_err(problem)?;
         Ok(done())
     }
@@ -487,6 +506,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// A recovery, which opens a new session.
     async fn recover<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let response = response.with_client(client(request));
         let opened = self.auth.recover(&response).await.map_err(problem)?;
         self.with_session(&opened.session)
     }
@@ -573,10 +593,21 @@ fn sessions(items: &mut json::Array<'_>, page: &Page, access: &Access) -> Result
         items.item().object(|item| {
             item.member("key").base64url(session.key().as_bytes())?;
             item.member("current").bool(session.key() == access.session().key())?;
-            item.member("started").u64(session.started().as_secs())
+            item.member("client").str(&session.client().to_string())?;
+            item.member("started").u64(session.started().as_secs())?;
+            item.member("used").u64(session.issued().as_secs())
         })?;
     }
     Ok(())
+}
+
+/// The client label of the `User-Agent` field of `request`: [`Client::UNKNOWN`] for no field, or a field that names no
+/// browser and no system of the set.
+fn client<B>(request: &Request<B>) -> Client {
+    request
+        .headers()
+        .get(http::header::USER_AGENT)
+        .map_or(Client::UNKNOWN, |field| Client::from_user_agent(field.as_bytes()))
 }
 
 /// The answer `{}` of a change.

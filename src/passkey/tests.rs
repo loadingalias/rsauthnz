@@ -80,3 +80,33 @@ fn the_published_assertions_verify_with_their_credential_keys() {
         );
     }
 }
+
+/// The account page shows each provider name, and a lookup gives the first entry of an AAGUID, so a name that fails the
+/// text check, or an AAGUID that two entries hold, shows the wrong text. A table of the application with such a name
+/// refuses.
+#[test]
+fn each_provider_has_one_aaguid_and_a_name_that_passes_the_text_check() {
+    for (at, provider) in super::PROVIDERS.iter().enumerate() {
+        assert!(crate::text::check(provider.name).is_ok(), "{}", provider.name);
+        let mut earlier = super::PROVIDERS.iter().take(at);
+        assert!(
+            earlier.all(|other| other.aaguid != provider.aaguid),
+            "{}",
+            provider.name
+        );
+    }
+    static SPOOFED: [super::Provider; 1] = [super::Provider {
+        aaguid: [1; 16],
+        name: "Apple\u{202e}Passwords",
+    }];
+    let rp = super::RelyingParty::new(
+        crate::id::Id::new("acme", "auth").expect("an identifier"),
+        "example.com",
+        "https://example.com",
+        "Example",
+        [0; 32],
+        crate::limits::Limits::default(),
+    )
+    .expect("a relying party");
+    assert_eq!(rp.with_providers(&SPOOFED).err(), Some(super::Error::Name));
+}

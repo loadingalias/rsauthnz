@@ -48,9 +48,9 @@ struct Site {
     seconds: Arc<AtomicU64>,
 }
 
-/// A browser: the session cookie that the site gave it.
+/// A browser: the session cookie and the assertion cookie that the site gave it, and its `User-Agent` field.
 #[derive(Default)]
-struct Browser(Option<String>, Option<String>);
+struct Browser(Option<String>, Option<String>, Option<&'static str>);
 
 impl Site {
     /// The site with the site secret in the custody of `dir`.
@@ -90,6 +90,9 @@ impl Site {
             .header("content-type", "application/json");
         if let Some(cookie) = &browser.0 {
             request = request.header("cookie", format!("__Host-session={cookie}"));
+        }
+        if let Some(agent) = browser.2 {
+            request = request.header("user-agent", agent);
         }
         let response = ready(self.routes.serve(request.body(body.to_vec()).expect("a request")));
         for header in response.headers().get_all("set-cookie") {
@@ -195,6 +198,87 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 
+/// The `User-Agent` of Safari 27.2 on macOS, from a real browser.
+const SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15";
+
+/// The `User-Agent` of Chrome on Android.
+const ANDROID: &str =
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36";
+
+/// The JSON object of the passkey of `page` whose provider member is `provider`, from its ID to its end.
+fn passkey<'p>(page: &'p str, provider: &str) -> &'p str {
+    page.split(r#"{"id":""#)
+        .find(|item| item.contains(&format!(r#""provider":{provider}"#)))
+        .and_then(|item| item.split_once('}'))
+        .map(|(item, _)| item)
+        .expect("a passkey of the provider")
+}
+
+/// Contract (A234): the account page names each passkey and each session apart with no name to type: a passkey by the
+/// provider of its AAGUID, or by the browser of its registration when the AAGUID names no provider, and a session by the
+/// browser of its sign-in. A removal of the passkey of one provider removes that passkey. The AAGUIDs and the names are
+/// those of the community list `passkeydeveloper/passkey-authenticator-aaguids`.
+#[test]
+fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_removes_that_one() {
+    let dir = std::env::temp_dir().join(format!("rsauthnz-http-names-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a directory");
+    let site = Site::new(&dir);
+    let (mut laptop, mut phone) = (Browser(None, None, Some(SAFARI)), Browser(None, None, Some(ANDROID)));
+    let register = |browser: &mut Browser, path: &str, passkey: &Passkey, aaguid: u128| {
+        let options = site.post(browser, &format!("{path}/options"), br#"{"name":"Alice"}"#);
+        let challenge = authenticator::challenge(options.as_bytes());
+        let mut registration = Registration::new(passkey, RP_ID, ORIGIN, challenge);
+        registration.aaguid = aaguid.to_be_bytes();
+        site.post(browser, &format!("{path}/finish"), &registration.json());
+    };
+    let apple = Passkey::new(Algorithm::Ed25519, -8, 1);
+    register(&mut laptop, "/sign-up", &apple, 0xfbfc3007_154e_4ecc_8c0b_6e020557d7bd);
+    let account = ready(
+        site.routes
+            .auth()
+            .relying_party()
+            .find(&mut site.routes.auth().store(), &Name::new("alice").expect("a name")),
+    );
+    let handle = account.expect("a read").expect("the account").handle().to_bytes();
+    site.sign_in(&mut laptop, &apple, handle);
+    site.sign_in(&mut phone, &apple, handle);
+    let google = Passkey::new(Algorithm::Ed25519, -8, 2);
+    register(
+        &mut phone,
+        "/passkeys/add",
+        &google,
+        0xea9b8d66_4d01_1d21_3ce4_b6b48cb575d4,
+    );
+    register(
+        &mut laptop,
+        "/passkeys/add",
+        &Passkey::new(Algorithm::Ed25519, -8, 3),
+        0,
+    );
+
+    let page = String::from_utf8(site.send(&mut laptop, "GET", "/account", b"").into_body()).expect("text");
+    assert!(passkey(&page, r#""Apple Passwords""#).contains(r#""client":"Safari on macOS""#));
+    assert!(passkey(&page, r#""Google Password Manager""#).contains(r#""client":"Chrome on Android""#));
+    assert!(passkey(&page, "null").contains(r#""client":"Safari on macOS""#));
+    assert!(page.contains(r#""current":true,"client":"Safari on macOS""#), "{page}");
+    assert!(
+        page.contains(r#""current":false,"client":"Chrome on Android""#),
+        "{page}"
+    );
+
+    let google = passkey(&page, r#""Google Password Manager""#);
+    let (id, _) = google.split_once('"').expect("an ID");
+    site.post(
+        &mut laptop,
+        "/passkeys/remove",
+        format!(r#"{{"id":"{id}"}}"#).as_bytes(),
+    );
+    let page = String::from_utf8(site.send(&mut laptop, "GET", "/account", b"").into_body()).expect("text");
+    assert!(!page.contains("Google Password Manager"), "{page}");
+    assert!(page.contains(r#""provider":"Apple Passwords""#), "{page}");
+    std::fs::remove_dir_all(&dir).expect("remove the directory");
+}
+
 /// The previous key serves a live assertion across midnight, and a key set of the last five minutes before midnight
 /// holds the next key. Refresh checks revocation and a replaced generation's grace.
 #[test]
@@ -287,7 +371,7 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     rotated
         .check(first.as_bytes(), now())
         .expect("the previous key serves the live assertion");
-    let mut replaced = Browser(browser.0.clone(), None);
+    let mut replaced = Browser(browser.0.clone(), None, None);
     site.post(&mut browser, "/sessions/renew", b"{}");
     let next = browser.1.as_ref().expect("an assertion at renewal");
     let renewed = rotated.check(next.as_bytes(), now()).unwrap();
@@ -303,7 +387,7 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     assert_eq!(grace.end, Duration::from_secs(midnight + 31));
     let exact_end = Reading::new(checked.end, Some(Duration::ZERO), ReadingSource::Caller);
     assert!(matches!(rotated.check(first.as_bytes(), exact_end), Err(Error::Ended)));
-    let mut revoked = Browser(browser.0.clone(), None);
+    let mut revoked = Browser(browser.0.clone(), None, None);
     site.post(&mut browser, "/sign-out", b"{}");
     let refused = site.send(&mut revoked, "POST", "/sessions/assertion", b"{}");
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);

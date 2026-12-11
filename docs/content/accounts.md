@@ -144,11 +144,42 @@ expired commit, verify the user again and finish again. The pending registration
 
 - **List:** `rp.passkeys(&mut store, &handle)` gives each `account::Passkey` of the account, from one range read of
   at most `CREDENTIALS_MAX` (32) records. Each one gives its `key()`, its `account()`, and its `credential()`: the
-  ID, the algorithm, the signature counter, the backup state, and the `name()`.
+  ID, the algorithm, the signature counter, the backup state, the `name()`, and the facts that name it on a page
+  ([Names on the account page](#names-on-the-account-page)).
 - **Rename:** `rp.rename(&access, &passkey, name, now, &mut random, &mut driver)` proposes the name `name` (1 to 256
   bytes) of a listed passkey of the account of `access`. It needs no fresh user verification. The commit reads the
   session and the credential record at their versions, so a sign-in that advanced the counter makes it conflict: list
   again. A passkey of another account refuses with `Error::Credential`.
+
+## Names on the account page
+
+The owner tells each passkey and each session apart with no name to type. A passkey shows, in this order, the name
+that the owner gave it, the name of its provider, or the client label and the day of its registration:
+
+| Value | Source |
+| --- | --- |
+| `rp.provider(credential.aaguid())` | The name of the provider of the AAGUID of the registration, such as `"Apple Passwords"` or `"Google Password Manager"`, or `None` for 16 zero bytes or an AAGUID that the table does not have |
+| `credential.client()` | The client label of the registration, such as `Chrome on macOS` (`rsauthnz::client::Client`, which `Display` writes) |
+| `credential.created()` | The time of the registration, in seconds since the Unix epoch |
+| `credential.used()` | The start of the UTC day of the last sign-in. A sign-in writes it only when the day changes, in the commit that exists |
+| `credential.backup()` | `Backup::BackedUp` for a passkey that its provider syncs, such as a passkey in Apple Passwords |
+
+A session shows `session.client()`, the client label of its sign-in, `session.started()`, and `session.issued()`, its
+last use within half the idle time. A session check still writes nothing.
+
+The table `rsauthnz::passkey::PROVIDERS` holds the common providers of the community list
+[passkey-authenticator-aaguids](https://github.com/passkeydeveloper/passkey-authenticator-aaguids). To replace it,
+give a table of `Provider { aaguid, name }` to `rp.with_providers(&TABLE)`, or to `Auth::builder(…).providers(&TABLE)`.
+Each name must pass the [text check](parser-limits.md#text-shown-to-a-person), or the call refuses with `passkey::Error::Name`.
+
+The HTTP binding derives the client label from the `User-Agent` field of each ceremony request:
+`Client::from_user_agent(bytes)` reads at most `client::USER_AGENT_BYTES_MAX` (1024) bytes. A label is one browser and
+one operating system of a closed set. A field that names none gives `Client::UNKNOWN`. A record keeps only the label,
+never the text of the field. On the explicit path, give the label to the ceremony input before its check:
+`passkey::Response::with_client`, `passkey::Assertion::with_client`, or `oidc::SignIn::with_client`.
+
+A passkey or a session of a record from before these fields has an unknown client, and a passkey has no times until
+its next sign-in. The page then names the passkey only "Passkey".
 
 ## Remove a passkey
 

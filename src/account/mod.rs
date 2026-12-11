@@ -464,7 +464,8 @@ impl RelyingParty {
         let epoch = self.epoch(store, &invitation.handle).await?;
         let enrollments = epoch.enrollments(store).await?;
         self.unregistered(store, &epoch).await?;
-        let credential = self.verify(response, challenge)?;
+        let mut credential = self.verify(response, challenge)?;
+        credential.made(now);
         let retired = self.retired(store).await?;
         let request = authz::Request {
             principal: &invitation.issuer,

@@ -235,6 +235,7 @@ pub struct Builder {
     origin: String,
     name: String,
     rp_id: Option<String>,
+    providers: &'static [passkey::Provider],
     assertion_audience: Id<crate::id::Audience>,
     assertion_lifetime: Duration,
     policy: Policy,
@@ -263,6 +264,16 @@ impl Builder {
     #[must_use]
     pub fn rp_id(mut self, id: &str) -> Self {
         self.rp_id = Some(id.into());
+        self
+    }
+
+    /// The providers that name a passkey on the account page by the AAGUID of its registration. The default is
+    /// [`passkey::PROVIDERS`]. The build refuses a name that fails the [text check](crate::text::check).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn providers(mut self, providers: &'static [passkey::Provider]) -> Self {
+        self.providers = providers;
         self
     }
 
@@ -542,7 +553,7 @@ impl Builder {
                 key(b"challenge"),
                 self.limits,
             );
-            rp.map(|rp| {
+            rp.and_then(|rp| rp.with_providers(self.providers)).map(|rp| {
                 (
                     rp,
                     key(b"check"),
@@ -944,6 +955,7 @@ impl Auth<()> {
             origin: origin.into(),
             name: name.into(),
             rp_id: None,
+            providers: passkey::PROVIDERS,
             assertion_audience: audience(),
             assertion_lifetime: session::assertion::LIFETIME_DEFAULT,
             policy: Policy::AAL2,

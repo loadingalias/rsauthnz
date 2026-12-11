@@ -217,6 +217,7 @@ impl RelyingParty {
             .open(
                 &mut proposal,
                 sign_in.evidence_of(&account),
+                sign_in.client(),
                 &epoch,
                 replaces,
                 random,

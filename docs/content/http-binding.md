@@ -29,12 +29,12 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
-| `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"started":…}]}`: the first page of the sessions of the account, `started` in seconds since the Unix epoch |
+| `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the first page of the sessions of the account, with the client label of each sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |
 | `POST /sessions/revoke` | `{"key":"…"}` | `{}`. Another session than the one of the request needs a fresh user verification |
 | `POST /sessions/assertion` | `{}` | `{}` and a new assertion cookie. It writes no record ([Check an application request without a store read](sessions.md#check-an-application-request-without-a-store-read)) |
 | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys. Needs `Builder::workloads` ([Check in a backend in another process](sessions.md#check-in-a-backend-in-another-process)) |
 | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-| `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"retired":…}]` with each ID in base64url and `retired` for a passkey of a retired algorithm, the `"sessions"` of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired ([Retire a broken algorithm](algorithm-retirement.md)) |
+| `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use (`null` for a passkey of a record from before these fields), whether its provider syncs it, and `retired` for a passkey of a retired algorithm ([Names on the account page](accounts.md#names-on-the-account-page)), the `"sessions"` of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired ([Retire a broken algorithm](algorithm-retirement.md)) |
 | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 | `POST /passkeys/rename` | `{"id":"…","name":"…"}` | `{}` |
@@ -104,6 +104,10 @@ In a route of the application, `routes.session(&request).await` gives the sessio
 of the refusal. `routes.auth()` gives the `Auth` for an operation of the explicit path: `auth.slot().await` takes a
 commit driver of its pool, and `slot.commit(proposal, plan, now)` commits on it. `routes::problem(error)` gives the
 `Problem` of an error of the `Auth`. [Run the web example](web-example.md) adds the status call of a CLI this way.
+
+The routes of sign-up, sign-in, an added passkey, an activation, and a recovery give their ceremony the client label of
+the `User-Agent` field of the request, so the account page names each passkey and session
+([Names on the account page](accounts.md#names-on-the-account-page)). The record keeps only the label.
 
 ## Before you start
 

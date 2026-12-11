@@ -18,6 +18,7 @@ pub mod bridge;
 pub mod cbor;
 mod clear;
 pub mod cli;
+pub mod client;
 pub mod cose;
 pub mod credential;
 pub mod crypto;

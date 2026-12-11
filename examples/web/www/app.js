@@ -20,6 +20,9 @@ const told = {
   forget: "This passkey was removed from the account. Sign in with another passkey.",
 };
 
+/** The day of `seconds` since the Unix epoch, in the language of the browser. */
+const day = (seconds) => new Date(seconds * 1000).toLocaleDateString();
+
 /** Runs `action`, and shows the recovery of a problem. `verify` asks for a new sign-in, which replaces the session. */
 async function run(action, formId) {
   show("");
@@ -62,7 +65,14 @@ async function load() {
     + "recovery code, but you cannot add a passkey.";
   $("passkeys").replaceChildren(...account.passkeys.map((passkey) => {
     const item = document.createElement("li");
-    item.textContent = (passkey.name || "(no name)") + (passkey.retired ? " (retired algorithm: no longer signs in)" : "");
+    // A name of the owner first, then the provider of the AAGUID, then the browser and the day of the registration. A
+    // passkey from before these fields has no times.
+    const made = passkey.created === null ? "Passkey" : `${passkey.client}, ${day(passkey.created)}`;
+    const name = passkey.name || passkey.provider || made;
+    const facts = [passkey.synced ? "synced" : "on this device only"];
+    if (passkey.created !== null) facts.push(`added ${day(passkey.created)}`);
+    if (passkey.used !== null) facts.push(`last used ${day(passkey.used)}`);
+    item.textContent = `${name} (${facts.join(", ")})` + (passkey.retired ? " (retired algorithm: no longer signs in)" : "");
     const rename = document.createElement("button");
     rename.textContent = "Rename";
     rename.onclick = () => run(async () => {
@@ -77,7 +87,8 @@ async function load() {
   }));
   $("sessions").replaceChildren(...account.sessions.map((session) => {
     const item = document.createElement("li");
-    item.textContent = session.current ? "This browser " : "Another browser ";
+    item.textContent = `${session.client}${session.current ? " (this browser)" : ""}, signed in `
+      + `${new Date(session.started * 1000).toLocaleString()}, last active ${new Date(session.used * 1000).toLocaleString()} `;
     const end = document.createElement("button");
     end.textContent = "End";
     end.onclick = () => run(() => revoke(session.key));

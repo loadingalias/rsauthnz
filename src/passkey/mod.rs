@@ -158,6 +158,7 @@ use crate::account::{Fresh, Name, generation::Epoch};
 use crate::authz;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
+use crate::client::Client;
 use crate::cose::{self, Key, TrustedKey};
 use crate::crypto::{self, Algorithm, Primitive};
 use crate::evidence::{Backup, Evidence, Method};
@@ -171,6 +172,10 @@ use crate::store::{self, Kind, Record, Store};
 use crate::text;
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, OperationId, Prepared, Proposal, Recover, Recovery};
+
+pub use self::providers::{PROVIDERS, Provider};
+
+mod providers;
 
 /// The time from the start of a registration to the end of its pending record: 300 seconds, the timeout of the
 /// options. WebAuthn Level 3 recommends 300 to 600 seconds when the ceremony requires user verification.
@@ -266,7 +271,12 @@ const EXTENSIONS: u8 = 0x80;
 /// The record forms.
 const PENDING_FORM: &str = "rsauthnz.passkey.registration.3";
 const SIGN_IN_FORM: &str = "rsauthnz.passkey.sign-in.1";
+/// The domain of the key of a credential record ([`crate::account::generation`]).
 pub(crate) const CREDENTIAL_FORM: &str = "rsauthnz.passkey.credential.2";
+/// The first item of the credential record form.
+const CREDENTIAL_RECORD_FORM: &str = "rsauthnz.passkey.credential.3";
+/// The seconds of one day: a sign-in writes the day of its last use only when the day changes.
+const DAY_SECS: u64 = 24 * 60 * 60;
 
 /// The audit actions.
 const START: &str = "passkey.start";
@@ -288,6 +298,8 @@ pub struct RelyingParty {
     /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges.
     pub(crate) key: SecretBytes<32>,
     pub(crate) limits: Limits,
+    /// The providers that name a passkey by its AAGUID ([`Self::with_providers`]).
+    providers: &'static [Provider],
 }
 
 impl RelyingParty {
@@ -332,7 +344,36 @@ impl RelyingParty {
             name: name.into(),
             key: SecretBytes::new(key),
             limits,
+            providers: PROVIDERS,
         })
+    }
+
+    /// The relying party that names the provider of a passkey from `providers` in place of [`PROVIDERS`], for example
+    /// with a provider of the application. The account page shows each name, so each one passes the
+    /// [text check](crate::text::check).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Name`] for a name that is empty, longer than [`NAME_BYTES_MAX`], or fails the text check.
+    pub fn with_providers(mut self, providers: &'static [Provider]) -> Result<Self, Error> {
+        providers.iter().try_for_each(|provider| name_valid(provider.name))?;
+        self.providers = providers;
+        Ok(self)
+    }
+
+    /// The name of the provider of a passkey whose registration gave `aaguid`, or `None` for an AAGUID of no provider
+    /// of the table, such as the 16 zero bytes that some providers give. The account page then names the passkey by the
+    /// client label and the creation time of its registration.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). A search of the table.
+    #[must_use]
+    pub fn provider(&self, aaguid: &[u8; 16]) -> Option<&'static str> {
+        self.providers
+            .iter()
+            .find(|provider| provider.aaguid == *aaguid)
+            .map(|provider| provider.name)
     }
 
     /// The relying party with the related origins `origins` ([WebAuthn Level 3, section 5.11]): other origins of the
@@ -599,7 +640,7 @@ impl RelyingParty {
         let (flags, backup, sign_count, rest) = Self::authenticator_data(&self.id_hash, data)?;
         (flags & USER_VERIFIED != 0).ok_or(Error::UserVerification)?;
         (flags & ATTESTED != 0).ok_or(Error::Malformed)?;
-        let (_aaguid, rest) = rest.split_first_chunk::<16>().ok_or(Error::Malformed)?;
+        let (aaguid, rest) = rest.split_first_chunk::<16>().ok_or(Error::Malformed)?;
         let (length, rest) = rest.split_first_chunk::<2>().ok_or(Error::Malformed)?;
         let (id, rest) = rest
             .split_at_checked(usize::from(u16::from_be_bytes(*length)))
@@ -626,6 +667,10 @@ impl RelyingParty {
             backup,
             transports: response.transports,
             name: Box::default(),
+            aaguid: *aaguid,
+            client: response.client,
+            created: Duration::ZERO,
+            used: Duration::ZERO,
         })
     }
 
@@ -692,7 +737,8 @@ impl RelyingParty {
             // An early answer for a name that another sign-up claimed first. The commit reads its absence too.
             self.free(store, name).await?;
         }
-        let credential = self.verify(response, &response.client_data.challenge)?;
+        let mut credential = self.verify(response, &response.client_data.challenge)?;
+        credential.made(now);
         let retired = self.retired(store).await?;
         (self.epoch(store, &handle).await? == epoch).ok_or(Error::Challenge)?;
         let enrollments = epoch.enrollments(store).await?;
@@ -941,7 +987,7 @@ impl RelyingParty {
             }));
         };
         let retired = retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
-        let checked = Checked::verify(&self.id_hash, assertion, &record, &retired, self.limits)?;
+        let checked = Checked::verify(&self.id_hash, assertion, &record, &retired, now, self.limits)?;
         let evidence = checked.evidence(&retired, now)?;
         Ok(Asserted {
             checked,
@@ -1176,9 +1222,22 @@ pub struct Response {
     transports: u8,
     /// The `rk` of the `credProps` extension, if the browser gave it.
     discoverable: Option<bool>,
+    /// The client label of the request ([`Self::with_client`]).
+    client: Client,
 }
 
 impl Response {
+    /// The response with the client label `client` of its request, which the HTTP binding derives
+    /// ([`Client::from_user_agent`]). The credential record of the passkey keeps it, and so does the session that a
+    /// recovery opens. A response with no label has [`Client::UNKNOWN`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
     /// The challenge of `clientDataJSON`.
     pub(crate) fn challenge(&self) -> &[u8] {
         &self.client_data.challenge
@@ -1215,6 +1274,7 @@ impl Response {
             attestation: base64url(fields.attestation.ok_or(Error::Malformed)?)?.into(),
             transports: fields.transports,
             discoverable: fields.discoverable,
+            client: Client::UNKNOWN,
         })
     }
 }
@@ -1239,9 +1299,22 @@ pub struct Assertion {
     authenticator_data: Box<[u8]>,
     signature: Box<[u8]>,
     user_handle: Option<Box<[u8]>>,
+    /// The client label of the request ([`Self::with_client`]).
+    client: Client,
 }
 
 impl Assertion {
+    /// The assertion with the client label `client` of its request, which the HTTP binding derives
+    /// ([`Client::from_user_agent`]). The session that the sign-in opens keeps it. An assertion with no label has
+    /// [`Client::UNKNOWN`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn with_client(mut self, client: Client) -> Self {
+        self.client = client;
+        self
+    }
+
     /// Reads the JSON text `json`. It reads `id`, `rawId`, `type`, `response.clientDataJSON`,
     /// `response.authenticatorData`, `response.signature`, and `response.userHandle`, and it skips each other member.
     ///
@@ -1272,6 +1345,7 @@ impl Assertion {
                 .map(base64url)
                 .transpose()?
                 .map(Vec::into_boxed_slice),
+            client: Client::UNKNOWN,
         })
     }
 
@@ -1462,6 +1536,14 @@ pub struct Credential {
     /// The name that the user gave the passkey, or the empty name of a new one
     /// ([`RelyingParty::rename`]).
     pub(crate) name: Box<str>,
+    /// The AAGUID of the authenticator at the registration, which names its provider ([`RelyingParty::provider`]).
+    aaguid: [u8; 16],
+    /// The client label of the registration.
+    client: Client,
+    /// The time of the registration, in whole seconds since the Unix epoch.
+    created: Duration,
+    /// The start of the day of the last sign-in, or of the registration, since the Unix epoch.
+    used: Duration,
 }
 
 impl Credential {
@@ -1496,8 +1578,43 @@ impl Credential {
         &self.name
     }
 
-    /// The record form: `["rsauthnz.passkey.credential.2", account, user handle, credential ID, COSE key, COSE
-    /// algorithm, signature counter, backup eligible, backup state, transports, name]`.
+    /// The AAGUID of the authenticator at the registration. Many providers give their own, and some give 16 zero
+    /// bytes. [`RelyingParty::provider`] names the provider of a known AAGUID.
+    #[must_use]
+    pub const fn aaguid(&self) -> &[u8; 16] {
+        &self.aaguid
+    }
+
+    /// The client label of the registration, [`Client::UNKNOWN`] when the request had none.
+    #[must_use]
+    pub const fn client(&self) -> Client {
+        self.client
+    }
+
+    /// The time of the registration, in whole seconds since the Unix epoch. Zero until the commit of the registration,
+    /// and for a passkey of a record from before the names of the account page.
+    #[must_use]
+    pub const fn created(&self) -> Duration {
+        self.created
+    }
+
+    /// The start of the day (UTC) of the last sign-in with the passkey, or of its registration, since the Unix epoch.
+    /// Zero for a passkey of a record from before the names of the account page, until its next sign-in.
+    #[must_use]
+    pub const fn used(&self) -> Duration {
+        self.used
+    }
+
+    /// The credential registered at `now`: its creation time and the day of its use.
+    pub(crate) fn made(&mut self, now: Reading) {
+        let secs = now.estimate().as_secs();
+        self.created = Duration::from_secs(secs);
+        self.used = Duration::from_secs(secs - secs % DAY_SECS);
+    }
+
+    /// The record form: `["rsauthnz.passkey.credential.3", account, user handle, credential ID, COSE key, COSE
+    /// algorithm, signature counter, backup eligible, backup state, transports, name, AAGUID, created, used, client]`,
+    /// with each time in seconds since the Unix epoch.
     pub(crate) fn record(&self, account: &Id<Human>, handle: &UserHandle) -> Box<[u8]> {
         let algorithm = self
             .algorithm
@@ -1505,7 +1622,7 @@ impl Credential {
             .cose
             .expect("each algorithm of the profile has a COSE identifier");
         encode(&Value::Array(vec![
-            Value::Text(CREDENTIAL_FORM),
+            Value::Text(CREDENTIAL_RECORD_FORM),
             account.to_cbor(),
             Value::Bytes(&handle.0),
             Value::Bytes(&self.id),
@@ -1516,6 +1633,10 @@ impl Credential {
             Value::Bool(self.backup == Backup::BackedUp),
             Value::Unsigned(u64::from(self.transports)),
             Value::Text(&self.name),
+            Value::Bytes(&self.aaguid),
+            Value::Unsigned(self.created.as_secs()),
+            Value::Unsigned(self.used.as_secs()),
+            Value::Unsigned(self.client.number()),
         ]))
     }
 }
@@ -1528,6 +1649,9 @@ impl fmt::Debug for Credential {
             .field("sign_count", &self.sign_count)
             .field("backup", &self.backup)
             .field("name", &self.name)
+            .field("client", &self.client)
+            .field("created", &self.created)
+            .field("used", &self.used)
             .finish_non_exhaustive()
     }
 }
@@ -1703,7 +1827,14 @@ impl SignInRecords {
     /// registration, and for each other difference from the forms of WebAuthn Level 3. [`Error::Record`] if the
     /// credential record has no valid form.
     pub fn verify(self) -> Result<SignIn, Error> {
-        let checked = Checked::verify(&self.id_hash, &self.assertion, &self.record, &self.retired, self.limits)?;
+        let checked = Checked::verify(
+            &self.id_hash,
+            &self.assertion,
+            &self.record,
+            &self.retired,
+            self.now,
+            self.limits,
+        )?;
         Ok(SignIn { records: self, checked })
     }
 }
@@ -1730,6 +1861,7 @@ impl Checked {
         assertion: &Assertion,
         record: &Record,
         retired: &Retired,
+        now: Reading,
         limits: Limits,
     ) -> Result<Self, Error> {
         // The key binds the user handle, so the record is of the account of the assertion.
@@ -1749,11 +1881,15 @@ impl Checked {
         let budget = &mut SignatureBudget::new(&limits);
         matches!(verifier.verify_der(&message, &assertion.signature, budget), Ok(true)).ok_or(Error::Signature)?;
         let advances = count > stored.sign_count;
+        let secs = now.estimate().as_secs();
+        let today = Duration::from_secs(secs - secs % DAY_SECS);
         // The record keeps the counter that advanced and the backup state of this assertion (WebAuthn Level 3, section
-        // 7.2, step 24). The counter never decreases.
-        let update = (advances || reported != stored.backup).then(|| Credential {
+        // 7.2, step 24), and the day of its last use. The counter never decreases. A sign-in on the day of the last use
+        // writes nothing for the day.
+        let update = (advances || reported != stored.backup || today > stored.used).then(|| Credential {
             sign_count: count.max(stored.sign_count),
             backup: reported,
+            used: today.max(stored.used),
             ..stored.credential()
         });
         Ok(Self {
@@ -1932,7 +2068,15 @@ impl SignIn {
             .map_err(Error::from)?;
         proposal.until(records.expires);
         let opening = sessions
-            .open(&mut proposal, evidence, &records.epoch, replaces, random, driver)
+            .open(
+                &mut proposal,
+                evidence,
+                assertion.client,
+                &records.epoch,
+                replaces,
+                random,
+                driver,
+            )
             .map_err(Error::Session)?;
         Ok((proposal, Plan::default(), opening))
     }
@@ -1956,6 +2100,10 @@ struct Form<'a> {
     backup: Backup,
     transports: u8,
     name: &'a str,
+    aaguid: [u8; 16],
+    created: Duration,
+    used: Duration,
+    client: Client,
 }
 
 impl<'a> Form<'a> {
@@ -1965,8 +2113,21 @@ impl<'a> Form<'a> {
         let Value::Array(items) = &form else {
             return Err(Error::Record);
         };
+        // A record of the earlier form, from before the names of the account page, has no AAGUID, no times, and no
+        // client label. A consumer of `main` can hold one, so it reads.
+        let (base, named) = match items.as_slice() {
+            [
+                Value::Text(CREDENTIAL_RECORD_FORM),
+                base @ ..,
+                Value::Bytes(aaguid),
+                Value::Unsigned(created),
+                Value::Unsigned(used),
+                Value::Unsigned(client),
+            ] => (base, Some((aaguid, *created, *used, *client))),
+            [Value::Text(CREDENTIAL_FORM), base @ ..] => (base, None),
+            _ => return Err(Error::Record),
+        };
         let [
-            Value::Text(CREDENTIAL_FORM),
             account,
             Value::Bytes(handle),
             Value::Bytes(id),
@@ -1977,9 +2138,16 @@ impl<'a> Form<'a> {
             Value::Bool(backup_state),
             Value::Unsigned(transports),
             Value::Text(name),
-        ] = items.as_slice()
+        ] = base
         else {
             return Err(Error::Record);
+        };
+        let (aaguid, created, used, client) = match named {
+            Some((aaguid, created, used, client)) => {
+                let aaguid = <[u8; 16]>::try_from(*aaguid).map_err(|_| Error::Record)?;
+                (aaguid, created, used, Client::from_number(client))
+            }
+            None => ([0; 16], 0, 0, Client::UNKNOWN),
         };
         name_length(name)?;
         Ok(Self {
@@ -1995,6 +2163,10 @@ impl<'a> Form<'a> {
             backup: backup(*backup_eligible, *backup_state).ok_or(Error::Record)?,
             transports: u8::try_from(*transports).map_err(|_| Error::Record)?,
             name,
+            aaguid,
+            created: Duration::from_secs(created),
+            used: Duration::from_secs(used),
+            client,
         })
     }
 
@@ -2008,6 +2180,10 @@ impl<'a> Form<'a> {
             backup: self.backup,
             transports: self.transports,
             name: self.name.into(),
+            aaguid: self.aaguid,
+            client: self.client,
+            created: self.created,
+            used: self.used,
         }
     }
 }

@@ -133,6 +133,8 @@ pub(crate) struct Registration<'a> {
     pub extensions: Option<Vec<u8>>,
     /// The `rk` of the `credProps` extension, or `None` for a browser that gives no `credProps`.
     pub discoverable: Option<bool>,
+    /// The AAGUID of the authenticator: 16 zero bytes, as some providers give, unless a test names a provider.
+    pub aaguid: [u8; 16],
 }
 
 impl<'a> Registration<'a> {
@@ -149,6 +151,7 @@ impl<'a> Registration<'a> {
             sign_count: 0,
             extensions: None,
             discoverable: Some(true),
+            aaguid: [0; 16],
         }
     }
 
@@ -169,7 +172,7 @@ impl<'a> Registration<'a> {
         let mut data = crypto_sha256(self.rp_id.as_bytes()).to_vec();
         data.push(self.flags);
         data.extend_from_slice(&self.sign_count.to_be_bytes());
-        data.extend_from_slice(&[0; 16]);
+        data.extend_from_slice(&self.aaguid);
         let length = u16::try_from(self.passkey.id.len()).expect("a credential ID of at most 65,535 bytes");
         data.extend_from_slice(&length.to_be_bytes());
         data.extend_from_slice(&self.passkey.id);

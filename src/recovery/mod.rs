@@ -411,7 +411,8 @@ impl RelyingParty {
         let record = record.ok_or(Error::Code)?;
         (record.version.coordinate() == version).ok_or(Error::Code)?;
         let (account, handle, _) = self.code_form(&record.data)?;
-        let credential = self.verify(response, challenge)?;
+        let mut credential = self.verify(response, challenge)?;
+        credential.made(now);
         let epoch = self.epoch(store, &handle).await?;
         let enrollment_guard = if methods == Methods::Keep {
             let enrollments = epoch.enrollments(store).await?;
@@ -463,7 +464,15 @@ impl RelyingParty {
             None,
         );
         let opening = sessions
-            .open(&mut proposal, evidence, &next, None, random, driver)
+            .open(
+                &mut proposal,
+                evidence,
+                credential.client(),
+                &next,
+                None,
+                random,
+                driver,
+            )
             .map_err(Error::Session)?;
         plan.anchors.push((credential_key, Role::SignIn(account.clone())));
         Ok(Attempt {

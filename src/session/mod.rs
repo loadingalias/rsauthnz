@@ -83,6 +83,7 @@ use crate::account::Fresh;
 use crate::account::generation::{self, Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
+use crate::client::Client;
 use crate::crypto::{self, Primitive};
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
@@ -108,6 +109,8 @@ const PAGE: NonZeroUsize = NonZeroUsize::new(PAGE_MAX).expect("the bound is not 
 
 /// The name of the record form, the domain of each digest, and the domain of the tags.
 const FORM: &str = "rsauthnz.session.2";
+/// The first item of the record form of a session family.
+const RECORD_FORM: &str = "rsauthnz.session.3";
 
 /// The audit actions.
 const RENEW: &str = "session.renew";
@@ -274,11 +277,12 @@ impl Sessions {
         let mut proposal = self.proposal(OperationId::random(random), &session.account, RENEW, &session.key, now)?;
         access.gate(&mut proposal)?;
         let end = add(earliest, self.policy.idle)?.min(session.expires);
+        let times = (session.started, earliest);
         let data = self.record(
             &session.evidence,
+            session.client,
             &session.epoch,
-            session.started,
-            earliest,
+            times,
             &tag,
             Some(&session.tag),
         )?;
@@ -435,10 +439,15 @@ impl Sessions {
 
     /// Adds a new family of the subject of `evidence` to `proposal`, the proposal of a sign-in, and ends the family of
     /// `replaces`. The family starts at the time of the audit of `proposal`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the proposal, the evidence, the client label, the epoch, the replaced session, the random source, and the driver are each one input of one sign-in"
+    )]
     pub(crate) fn open(
         &self,
         proposal: &mut Proposal,
         evidence: Evidence,
+        client: Client,
         epoch: &Epoch,
         replaces: Option<&Access>,
         random: &mut ChaCha20Rng,
@@ -457,7 +466,7 @@ impl Sessions {
         let key = self.key(&locator, &family);
         let (identifier, tag) = Identifier::draw(&locator, &family, epoch, &key, random);
         let end = add(started, self.policy.idle)?;
-        let data = self.record(&evidence, epoch, started, started, &tag, None)?;
+        let data = self.record(&evidence, client, epoch, (started, started), &tag, None)?;
         proposal.read(Dependency::Absent(key.clone()))?;
         let issued = self.issued(identifier, &key, &evidence, end, proposal.audit().time)?;
         let version = self.version(driver.allocate()?);
@@ -531,26 +540,27 @@ impl Sessions {
         ])
     }
 
-    /// The record form `["rsauthnz.session.2", evidence, epoch, started, issued, tag, previous tag or null]`, with each
-    /// time in nanoseconds since the Unix epoch.
+    /// The record form `["rsauthnz.session.3", evidence, epoch, started, issued, tag, previous tag or null, client]`,
+    /// with each time in nanoseconds since the Unix epoch. `times` is the start of the family and of the generation.
     fn record(
         &self,
         evidence: &Evidence,
+        client: Client,
         epoch: &Epoch,
-        started: Duration,
-        issued: Duration,
+        (started, issued): (Duration, Duration),
         tag: &[u8; 32],
         previous: Option<&[u8; 32]>,
     ) -> Result<Box<[u8]>, Error> {
         let nanos = |time: Duration| u64::try_from(time.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow));
         let form = Value::Array(vec![
-            Value::Text(FORM),
+            Value::Text(RECORD_FORM),
             evidence.to_cbor(),
             epoch.form(),
             Value::Unsigned(nanos(started)?),
             Value::Unsigned(nanos(issued)?),
             Value::Bytes(tag),
             previous.map_or(Value::Null, |tag| Value::Bytes(tag)),
+            Value::Unsigned(client.number()),
         ]);
         let data = cbor::encode(&form, self.limits).map_err(|_| Error::Record)?;
         Ok(data.into_boxed_slice())
@@ -563,15 +573,20 @@ impl Sessions {
         let Value::Array(items) = &form else {
             return Err(Error::Record);
         };
+        // A record of the earlier form has no client label. A consumer of `main` can hold one until its family ends.
+        let (base, client) = match items.as_slice() {
+            [Value::Text(RECORD_FORM), base @ .., Value::Unsigned(client)] => (base, Client::from_number(*client)),
+            [Value::Text(FORM), base @ ..] => (base, Client::UNKNOWN),
+            _ => return Err(Error::Record),
+        };
         let [
-            Value::Text(FORM),
             evidence,
             epoch,
             Value::Unsigned(started),
             Value::Unsigned(issued),
             Value::Bytes(tag),
             previous,
-        ] = items.as_slice()
+        ] = base
         else {
             return Err(Error::Record);
         };
@@ -592,6 +607,7 @@ impl Sessions {
             version: record.version.clone(),
             account: account.clone(),
             evidence,
+            client,
             started,
             issued,
             end: add(issued, self.policy.idle)?.min(expires),
@@ -764,6 +780,7 @@ pub struct Session {
     version: AuthorityVersion,
     account: Id<Human>,
     evidence: Evidence,
+    client: Client,
     started: Duration,
     issued: Duration,
     end: Duration,
@@ -797,13 +814,20 @@ impl Session {
         &self.version
     }
 
+    /// The client label of the sign-in, [`Client::UNKNOWN`] when its request had none.
+    #[must_use]
+    pub const fn client(&self) -> Client {
+        self.client
+    }
+
     /// The time of the sign-in, since the Unix epoch.
     #[must_use]
     pub const fn started(&self) -> Duration {
         self.started
     }
 
-    /// The time of the start of the current generation: the sign-in, or the last renewal.
+    /// The time of the start of the current generation: the sign-in, or the last renewal. A renewal is due after half of
+    /// the idle time, so it is the last use of the session within that time.
     #[must_use]
     pub const fn issued(&self) -> Duration {
         self.issued
