@@ -6,6 +6,8 @@
 
 use alloc::format;
 use core::assert_matches;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use std::process::Command;
 
 use rscrypto::ChaCha20Rng;
@@ -14,6 +16,14 @@ use super::{KeychainCustody, sys};
 use crate::crypto::Algorithm;
 use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId};
 use crate::limits::{Limits, SignatureBudget};
+
+/// The output of a custody operation: a native custody waits for nothing, so its future is ready at its first poll.
+fn ready<F: Future>(operation: F) -> F::Output {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a native custody waits for nothing"),
+    }
+}
 
 /// A custody with the service of one test, and the IDs of its keys. It deletes each key that remains when it drops.
 struct Scratch<const N: usize> {
@@ -35,7 +45,7 @@ impl<const N: usize> Scratch<N> {
 impl<const N: usize> Drop for Scratch<N> {
     fn drop(&mut self) {
         for id in self.ids {
-            self.custody.delete(id).unwrap_or_default();
+            ready(self.custody.delete(id)).unwrap_or_default();
         }
     }
 }
@@ -74,27 +84,30 @@ fn lifecycle(name: &str, algorithm: Algorithm) {
     let mut random = ChaCha20Rng::from_seed([1; 32]);
     let scratch = Scratch::<2>::new(name, &mut random);
     let (custody, [first_id, second_id]) = (&scratch.custody, scratch.ids);
-    let first = custody.enroll(first_id, algorithm, &mut random).unwrap();
+    let first = ready(custody.enroll(first_id, algorithm, &mut random)).unwrap();
     assert!(in_vault(custody, first_id));
-    assert_eq!(custody.enroll(first_id, algorithm, &mut random), Err(Error::Exists));
+    assert_eq!(
+        ready(custody.enroll(first_id, algorithm, &mut random)),
+        Err(Error::Exists)
+    );
     // The application stores the parts of a handle, and it makes the handle again after a restart.
     let stored = Handle::new(first_id, first.algorithm(), &first.public_key()).unwrap();
-    let second = custody.rotate(&stored, second_id, &mut random).unwrap();
+    let second = ready(custody.rotate(&stored, second_id, &mut random)).unwrap();
     assert_eq!(second.algorithm(), algorithm);
     for handle in [&stored, &second] {
-        let signature = custody.sign(handle, algorithm, b"message", &mut random).unwrap();
+        let signature = ready(custody.sign(handle, algorithm, b"message", &mut random)).unwrap();
         assert!(verifies(handle, b"message", &signature));
     }
 
-    custody.delete(first_id).unwrap();
+    ready(custody.delete(first_id)).unwrap();
     assert!(!in_vault(custody, first_id));
     assert_eq!(
-        custody.sign(&stored, algorithm, b"message", &mut random),
+        ready(custody.sign(&stored, algorithm, b"message", &mut random)),
         Err(Error::Unknown)
     );
-    assert_eq!(custody.delete(first_id), Err(Error::Unknown));
+    assert_eq!(ready(custody.delete(first_id)), Err(Error::Unknown));
     // The successor stays until its own delete.
-    let signature = custody.sign(&second, algorithm, b"message", &mut random).unwrap();
+    let signature = ready(custody.sign(&second, algorithm, b"message", &mut random)).unwrap();
     assert!(verifies(&second, b"message", &signature));
 }
 
@@ -103,20 +116,16 @@ fn a_keychain_item_that_does_not_match_the_handle_refuses() {
     let mut random = ChaCha20Rng::from_seed([2; 32]);
     let scratch = Scratch::<2>::new("mismatch", &mut random);
     let (custody, ids) = (&scratch.custody, scratch.ids);
-    let first = custody
-        .enroll(ids[0], Algorithm::MlDsa65EcdsaP256, &mut random)
-        .unwrap();
-    let second = custody
-        .enroll(ids[1], Algorithm::MlDsa65EcdsaP256, &mut random)
-        .unwrap();
+    let first = ready(custody.enroll(ids[0], Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
+    let second = ready(custody.enroll(ids[1], Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
     assert_eq!(
-        custody.sign(&first, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+        ready(custody.sign(&first, Algorithm::MlDsa65Ed25519, b"message", &mut random)),
         Err(Error::Algorithm)
     );
     // A stored handle with the ID of the first key and the public key of the second.
     let crossed = Handle::new(ids[0], Algorithm::MlDsa65EcdsaP256, &second.public_key()).unwrap();
     assert_eq!(
-        custody.sign(&crossed, Algorithm::MlDsa65EcdsaP256, b"message", &mut random),
+        ready(custody.sign(&crossed, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)),
         Err(Error::Mismatch)
     );
 }
@@ -135,11 +144,13 @@ fn a_key_is_made_once_and_a_repeat_opens_it() {
     let mut random = ChaCha20Rng::from_seed([11; 32]);
     let scratch = Scratch::<1>::new("issuer", &mut random);
     let [id] = scratch.ids;
-    let made = scratch.custody.key(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
-    let again = scratch
-        .custody
-        .key(id, Algorithm::MlDsa65Ed25519, &mut ChaCha20Rng::from_seed([12; 32]))
-        .unwrap();
+    let made = ready(scratch.custody.key(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+    let again = ready(
+        scratch
+            .custody
+            .key(id, Algorithm::MlDsa65Ed25519, &mut ChaCha20Rng::from_seed([12; 32])),
+    )
+    .unwrap();
     assert_eq!(again, made);
 }
 
@@ -148,12 +159,9 @@ fn a_secret_is_made_once_and_a_repeat_opens_it() {
     let mut random = ChaCha20Rng::from_seed([9; 32]);
     let scratch = Scratch::<1>::new("secret", &mut random);
     let [id] = scratch.ids;
-    let made = scratch.custody.secret(id, &mut random).unwrap().expose();
+    let made = ready(scratch.custody.secret(id, &mut random)).unwrap().expose();
     // A repeat, as after a lost response, opens the same secret.
-    let again = scratch
-        .custody
-        .secret(id, &mut ChaCha20Rng::from_seed([10; 32]))
-        .unwrap();
+    let again = ready(scratch.custody.secret(id, &mut ChaCha20Rng::from_seed([10; 32]))).unwrap();
     assert_eq!(again.expose(), made);
     // The item of the secret has its own account, so the drop of the scratch deletes it with this call.
     sys::delete(&scratch.custody.service, &format!("{id}.secret")).unwrap();
@@ -169,24 +177,23 @@ fn a_sealed_key_and_secret_open_in_the_keychain_of_their_recipient() {
         ids: source.ids,
     };
     let [key, secret, with] = source.ids;
-    let handle = source
-        .custody
-        .enroll(key, Algorithm::MlDsa65Ed25519, &mut random)
-        .unwrap();
-    let kept = source.custody.secret(secret, &mut random).unwrap();
-    let recipient = destination.custody.recipient(with, &mut random).unwrap();
+    let handle = ready(source.custody.enroll(key, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+    let kept = ready(source.custody.secret(secret, &mut random)).unwrap();
+    let recipient = ready(destination.custody.recipient(with, &mut random)).unwrap();
     for (id, item) in [(key, Item::Key(Algorithm::MlDsa65Ed25519)), (secret, Item::Secret)] {
-        let sealed = source.custody.seal(id, item, &recipient, &mut random).unwrap();
-        destination.custody.open(&sealed, with, &mut random).unwrap();
+        let sealed = ready(source.custody.seal(id, item, &recipient, &mut random)).unwrap();
+        ready(destination.custody.open(&sealed, with, &mut random)).unwrap();
         // A repeat after a lost response opens it again with no change.
-        destination.custody.open(&sealed, with, &mut random).unwrap();
+        ready(destination.custody.open(&sealed, with, &mut random)).unwrap();
     }
-    let signature = destination
-        .custody
-        .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-        .unwrap();
+    let signature = ready(
+        destination
+            .custody
+            .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+    )
+    .unwrap();
     assert!(verifies(&handle, b"message", &signature));
-    let moved = destination.custody.secret(secret, &mut random).unwrap();
+    let moved = ready(destination.custody.secret(secret, &mut random)).unwrap();
     assert_eq!(moved.as_bytes(), kept.as_bytes());
     // The items of the secrets have their own accounts, so the drop of the scratches deletes them with these calls.
     for (custody, id) in [

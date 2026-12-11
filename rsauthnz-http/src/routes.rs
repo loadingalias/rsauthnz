@@ -81,6 +81,7 @@ use rsauthnz::agent;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::cbor::Value;
+use rsauthnz::custody;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{Access, Issued, Page};
@@ -509,13 +510,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
 }
 
 /// The problem of a refusal of an [`Auth`], for a route of the application: [`Problem::Busy`] for an overload, an
-/// early sign-in, and a key set or a snapshot of workload trust that the server cannot use now, [`Problem::SignedOut`]
+/// early sign-in, a custody that cannot serve now, and a key set or a snapshot of workload trust that the server
+/// cannot use now, [`Problem::SignedOut`]
 /// with [`SESSION`] for a session that does not serve, and else the recovery of the error.
 pub fn problem<E>(error: auth::Error<E>) -> Problem {
     match error {
         auth::Error::Overload
         | auth::Error::Early(_)
         | auth::Error::Trust(_)
+        | auth::Error::Custody(custody::Error::Unavailable)
         | auth::Error::Agent(agent::Error::Trust(_)) => Problem::Busy,
         auth::Error::SignedOut => Problem::SignedOut(SESSION),
         error => Problem::from(error),

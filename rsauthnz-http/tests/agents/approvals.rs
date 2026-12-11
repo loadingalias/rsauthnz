@@ -58,7 +58,7 @@ fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> 
 const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
 
 /// The output of `future` if it completes at this poll.
-fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
+pub(super) fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
     match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,

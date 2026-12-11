@@ -191,7 +191,8 @@ impl Agent {
         (!directory.exists())
             .then_some(())
             .ok_or("the agent directory exists: give a new one")?;
-        let keys = Keys::open(directory, KEY_FILE, &mut random).map_err(|error| error.to_string())?;
+        let keys = Keys::open(directory, KEY_FILE, &mut random).await;
+        let keys = keys.map_err(|error| error.to_string())?;
         let key = base64url(&keys.handle.public_key())?;
         let body = object(&[("code", code), ("key", &key), ("name", "payment-agent")])?;
         let (status, answer) = client.post("/agents/pair", body).await?;
@@ -206,8 +207,9 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the files and of custody.
-    pub fn open(directory: &Path, client: Client, mut random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        let keys = Keys::open(directory, KEY_FILE, &mut random).map_err(|error| error.to_string())?;
+    pub async fn open(directory: &Path, client: Client, mut random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
+        let keys = Keys::open(directory, KEY_FILE, &mut random).await;
+        let keys = keys.map_err(|error| error.to_string())?;
         let agent = std::fs::read_to_string(directory.join(AGENT_FILE))?;
         Self::with(keys, &agent, client, random, clock)
     }
@@ -240,9 +242,10 @@ impl Agent {
     }
 
     /// The signature of `message` by the agent key in custody.
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
+    async fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
         let Keys { custody, handle } = &self.keys;
-        Ok(custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random)?)
+        let signature = custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random);
+        Ok(signature.await?)
     }
 
     /// The credential of the agent under its grant: the bank checks a proof by the current key.
@@ -256,7 +259,7 @@ impl Agent {
         let mut nonce = [0; 32];
         self.random.fill_bytes(&mut nonce);
         let draft = ProofDraft::new(&trusted, &statement, &audience, &nonce, (self.clock)())?;
-        let signature = self.sign(&draft.to_be_signed())?;
+        let signature = self.sign(&draft.to_be_signed()).await?;
         let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
         let (agent, audience) = (self.id.to_string(), audience.to_string());
         let (nonce, proof) = (base64url(&nonce)?, base64url(&proof)?);
@@ -290,7 +293,7 @@ impl Agent {
             SIGNATURE_LIFETIME,
             (self.clock)(),
         )?;
-        let signature = self.sign(draft.to_be_signed())?;
+        let signature = self.sign(draft.to_be_signed()).await?;
         let signed = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
         add_signature(request.headers_mut(), &signed);
         self.client.send(request).await

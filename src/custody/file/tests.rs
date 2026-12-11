@@ -6,6 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::mem::DropGuard;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +18,14 @@ use super::FileCustody;
 use crate::crypto::Algorithm;
 use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId};
 use crate::limits::{Limits, SignatureBudget};
+
+/// The output of a custody operation: a native custody waits for nothing, so its future is ready at its first poll.
+fn ready<F: Future>(operation: F) -> F::Output {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a native custody waits for nothing"),
+    }
+}
 
 /// A new directory for the test `name`. The guard removes it.
 fn scratch(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
@@ -40,27 +50,25 @@ fn delete_removes_the_key_file_and_each_handle_refuses() {
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([1; 32]);
     let id = KeyId::random(&mut random);
-    let handle = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+    let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
     // The application stores the parts of a handle, and it makes the handle again after a restart.
     let stored = Handle::new(id, handle.algorithm(), &handle.public_key()).unwrap();
-    let signature = custody
-        .sign(&stored, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-        .unwrap();
+    let signature = ready(custody.sign(&stored, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
     assert!(verifies(&handle, b"message", &signature));
 
-    custody.delete(id).unwrap();
+    ready(custody.delete(id)).unwrap();
     assert!(!key_file(&dir, id).exists());
     assert_eq!(
-        custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+        ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)),
         Err(Error::Unknown)
     );
     // The custody keeps no key between operations, so the delete also holds for another custody of the directory.
     let other = FileCustody::open(&*dir, Isolation::User).unwrap();
     assert_eq!(
-        other.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+        ready(other.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)),
         Err(Error::Unknown)
     );
-    assert_eq!(custody.delete(id), Err(Error::Unknown));
+    assert_eq!(ready(custody.delete(id)), Err(Error::Unknown));
 }
 
 #[test]
@@ -69,26 +77,20 @@ fn enroll_refuses_an_existing_id_and_rotate_keeps_the_predecessor() {
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([2; 32]);
     let first_id = KeyId::random(&mut random);
-    let first = custody
-        .enroll(first_id, Algorithm::MlDsa65EcdsaP256, &mut random)
-        .unwrap();
+    let first = ready(custody.enroll(first_id, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
     assert_eq!(
-        custody.enroll(first_id, Algorithm::MlDsa65EcdsaP256, &mut random),
+        ready(custody.enroll(first_id, Algorithm::MlDsa65EcdsaP256, &mut random)),
         Err(Error::Exists)
     );
 
-    let second = custody.rotate(&first, KeyId::random(&mut random), &mut random).unwrap();
+    let second = ready(custody.rotate(&first, KeyId::random(&mut random), &mut random)).unwrap();
     assert_eq!(second.algorithm(), Algorithm::MlDsa65EcdsaP256);
     for handle in [&first, &second] {
-        let signature = custody
-            .sign(handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)
-            .unwrap();
+        let signature = ready(custody.sign(handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)).unwrap();
         assert!(verifies(handle, b"message", &signature));
     }
-    custody.delete(first_id).unwrap();
-    let signature = custody
-        .sign(&second, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)
-        .unwrap();
+    ready(custody.delete(first_id)).unwrap();
+    let signature = ready(custody.sign(&second, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)).unwrap();
     assert!(verifies(&second, b"message", &signature));
 }
 
@@ -105,9 +107,9 @@ fn a_key_file_that_another_account_can_read_refuses() {
     let mut random = ChaCha20Rng::from_seed([3; 32]);
     let mut readable = |grant: fn(&Path)| {
         let id = KeyId::random(&mut random);
-        let handle = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+        let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
         grant(&key_file(&dir, id));
-        custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
+        ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random))
     };
     #[cfg(unix)]
     assert_eq!(
@@ -158,16 +160,16 @@ fn a_key_file_with_another_key_or_a_request_for_another_algorithm_refuses() {
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([4; 32]);
     let ids = [KeyId::random(&mut random), KeyId::random(&mut random)];
-    let first = custody.enroll(ids[0], Algorithm::MlDsa65Ed25519, &mut random).unwrap();
-    custody.enroll(ids[1], Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+    let first = ready(custody.enroll(ids[0], Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+    ready(custody.enroll(ids[1], Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
     assert_eq!(
-        custody.sign(&first, Algorithm::MlDsa65EcdsaP256, b"message", &mut random),
+        ready(custody.sign(&first, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)),
         Err(Error::Algorithm)
     );
     // The file of the second key replaces the file of the first key.
     fs::rename(key_file(&dir, ids[1]), key_file(&dir, ids[0])).unwrap();
     assert_eq!(
-        custody.sign(&first, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+        ready(custody.sign(&first, Algorithm::MlDsa65Ed25519, b"message", &mut random)),
         Err(Error::Mismatch)
     );
 }
@@ -178,13 +180,11 @@ fn handles_reports_and_errors_show_no_key_bytes() {
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([5; 32]);
     let id = KeyId::random(&mut random);
-    let handle = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+    let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
     let key = MlDsa65Ed25519SecretKey::from_pkcs8_der(&fs::read(key_file(&dir, id)).unwrap()).unwrap();
     let errors = [
-        custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random),
-        custody
-            .sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)
-            .map(|_| handle.clone()),
+        ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)),
+        ready(custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)).map(|_| handle.clone()),
     ];
     let mut shown = format!("{handle:?} {custody:?} {:?}", custody.report());
     for error in errors {
@@ -207,10 +207,8 @@ fn a_key_file_that_is_a_link_or_a_fifo_refuses_at_once() {
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([5; 32]);
     let id = KeyId::random(&mut random);
-    let handle = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
-    custody
-        .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-        .unwrap();
+    let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+    ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
     // A link to the key file of the user, with its mode and its key: the open follows no link.
     let (path, kept) = (key_file(&dir, id), dir.join("kept.key"));
     fs::rename(&path, &kept).unwrap();
@@ -220,7 +218,7 @@ fn a_key_file_that_is_a_link_or_a_fifo_refuses_at_once() {
             .expect("the host makes a link: an elevated administrator, or Developer Mode"),
     }
     assert_eq!(
-        custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+        ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)),
         Err(Error::Permissions)
     );
     // A FIFO at the path refuses, and the open does not wait for a writer.
@@ -231,7 +229,7 @@ fn a_key_file_that_is_a_link_or_a_fifo_refuses_at_once() {
         assert!(mkfifo.success());
         let (sent, received) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let signed = custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random);
+            let signed = ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random));
             sent.send(signed).unwrap_or_default();
         });
         assert_eq!(
@@ -267,10 +265,8 @@ fn a_key_file_whose_dacl_is_not_protected_refuses() {
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([6; 32]);
     let id = KeyId::random(&mut random);
-    let handle = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
-    custody
-        .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-        .unwrap();
+    let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+    ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
     let icacls = Command::new("icacls")
         .arg(key_file(&dir, id))
         .arg("/inheritance:e")
@@ -278,7 +274,7 @@ fn a_key_file_whose_dacl_is_not_protected_refuses() {
         .unwrap();
     assert!(icacls.success());
     assert_eq!(
-        custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random),
+        ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)),
         Err(Error::Permissions)
     );
 }
@@ -289,36 +285,34 @@ fn a_root_key_enrolls_signs_rotates_and_deletes_and_refuses_as_a_composite_handl
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([8; 32]);
     let id = KeyId::random(&mut random);
-    let root = custody.enroll(id, Algorithm::SlhDsaSha2_128s, &mut random).unwrap();
+    let root = ready(custody.enroll(id, Algorithm::SlhDsaSha2_128s, &mut random)).unwrap();
     // The key file holds the PKCS #8 form of RFC 9909, and the handle holds PK.seed and PK.root.
     assert_eq!(fs::metadata(key_file(&dir, id)).unwrap().len(), 84);
     let stored = Handle::new(id, Algorithm::SlhDsaSha2_128s, &root.public_key()).unwrap();
-    let signature = custody
-        .sign(&stored, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random)
-        .unwrap();
+    let signature = ready(custody.sign(&stored, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random)).unwrap();
     assert!(verifies(&root, b"issuer key", &signature));
     assert!(!verifies(&root, b"another key", &signature));
 
     // A request for another algorithm refuses before storage work, and so does a root handle whose ID names a
     // composite key.
     assert_eq!(
-        custody.sign(&root, Algorithm::MlDsa65Ed25519, b"issuer key", &mut random),
+        ready(custody.sign(&root, Algorithm::MlDsa65Ed25519, b"issuer key", &mut random)),
         Err(Error::Algorithm)
     );
     let other = KeyId::random(&mut random);
-    custody.enroll(other, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+    ready(custody.enroll(other, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
     let wrong = Handle::new(other, Algorithm::SlhDsaSha2_128s, &root.public_key()).unwrap();
     assert_eq!(
-        custody.sign(&wrong, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random),
+        ready(custody.sign(&wrong, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random)),
         Err(Error::Mismatch)
     );
 
-    let next = custody.rotate(&root, KeyId::random(&mut random), &mut random).unwrap();
+    let next = ready(custody.rotate(&root, KeyId::random(&mut random), &mut random)).unwrap();
     assert_eq!(next.algorithm(), Algorithm::SlhDsaSha2_128s);
     assert_ne!(next.public_key(), root.public_key());
-    custody.delete(id).unwrap();
+    ready(custody.delete(id)).unwrap();
     assert_eq!(
-        custody.sign(&root, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random),
+        ready(custody.sign(&root, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random)),
         Err(Error::Unknown)
     );
 }
@@ -333,8 +327,7 @@ fn a_secret_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
             let dir = &*dir;
             scope.spawn(move || {
                 let custody = FileCustody::open(dir, Isolation::User).unwrap();
-                custody
-                    .secret(id, &mut ChaCha20Rng::from_seed([seed; 32]))
+                ready(custody.secret(id, &mut ChaCha20Rng::from_seed([seed; 32])))
                     .unwrap()
                     .expose()
             })
@@ -344,7 +337,7 @@ fn a_secret_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
     assert_eq!(made[0], made[1]);
     // A repeat, as after a lost response, opens the same secret.
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
-    let again = custody.secret(id, &mut ChaCha20Rng::from_seed([4; 32])).unwrap();
+    let again = ready(custody.secret(id, &mut ChaCha20Rng::from_seed([4; 32]))).unwrap();
     assert_eq!(again.expose(), made[0]);
     // Only the file of the secret stays: no draft.
     let names: Vec<String> = fs::read_dir(&*dir)
@@ -356,7 +349,7 @@ fn a_secret_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
     // A file of another length is no secret of the custody.
     fs::write(dir.join(format!("{id}.secret")), [0; 31]).unwrap();
     assert_eq!(
-        custody.secret(id, &mut ChaCha20Rng::from_seed([5; 32])).err(),
+        ready(custody.secret(id, &mut ChaCha20Rng::from_seed([5; 32]))).err(),
         Some(Error::Mismatch)
     );
 }
@@ -373,21 +366,21 @@ fn a_key_is_made_once_and_each_repeat_and_each_racing_maker_opens_it() {
             scope.spawn(move || {
                 let custody = FileCustody::open(dir, Isolation::User).unwrap();
                 let mut random = ChaCha20Rng::from_seed([seed; 32]);
-                custody.key(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap()
+                ready(custody.key(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap()
             })
         });
         makers.map(|maker| maker.join().unwrap())
     });
     assert_eq!(made[0], made[1]);
     let custody = FileCustody::open(&*dir, Isolation::User).unwrap();
-    let again = custody.key(id, Algorithm::MlDsa65Ed25519, &mut ChaCha20Rng::from_seed([4; 32]));
+    let again = ready(custody.key(id, Algorithm::MlDsa65Ed25519, &mut ChaCha20Rng::from_seed([4; 32])));
     assert_eq!(again.unwrap(), made[0]);
     let names: Vec<String> = fs::read_dir(&*dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(names, [format!("{id}.key")]);
-    let other = custody.key(id, Algorithm::MlDsa65EcdsaP256, &mut ChaCha20Rng::from_seed([5; 32]));
+    let other = ready(custody.key(id, Algorithm::MlDsa65EcdsaP256, &mut ChaCha20Rng::from_seed([5; 32])));
     assert_eq!(other.err(), Some(Error::Mismatch));
 }
 
@@ -407,29 +400,25 @@ fn a_sealed_key_and_secret_open_only_in_the_custody_of_their_recipient() {
         KeyId::random(&mut random),
         KeyId::random(&mut random),
     );
-    let handle = source.enroll(key, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
-    let kept = source.secret(secret, &mut random).unwrap();
-    let recipient = destination.recipient(with, &mut random).unwrap();
+    let handle = ready(source.enroll(key, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+    let kept = ready(source.secret(secret, &mut random)).unwrap();
+    let recipient = ready(destination.recipient(with, &mut random)).unwrap();
     let sealed = [
-        source
-            .seal(key, Item::Key(Algorithm::MlDsa65Ed25519), &recipient, &mut random)
-            .unwrap(),
-        source.seal(secret, Item::Secret, &recipient, &mut random).unwrap(),
+        ready(source.seal(key, Item::Key(Algorithm::MlDsa65Ed25519), &recipient, &mut random)).unwrap(),
+        ready(source.seal(secret, Item::Secret, &recipient, &mut random)).unwrap(),
     ];
     // Another custody has its own secret under the recipient ID, so it opens neither.
-    other.recipient(with, &mut random).unwrap();
+    ready(other.recipient(with, &mut random)).unwrap();
     for sealed in &sealed {
-        assert_eq!(other.open(sealed, with, &mut random), Err(Error::Recipient));
-        destination.open(sealed, with, &mut random).unwrap();
+        assert_eq!(ready(other.open(sealed, with, &mut random)), Err(Error::Recipient));
+        ready(destination.open(sealed, with, &mut random)).unwrap();
         // A repeat after a lost response opens it again with no change.
-        destination.open(sealed, with, &mut random).unwrap();
+        ready(destination.open(sealed, with, &mut random)).unwrap();
     }
-    let signature = destination
-        .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-        .unwrap();
+    let signature = ready(destination.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
     assert!(verifies(&handle, b"message", &signature));
     assert_eq!(
-        destination.secret(secret, &mut random).unwrap().as_bytes(),
+        ready(destination.secret(secret, &mut random)).unwrap().as_bytes(),
         kept.as_bytes()
     );
 }
@@ -445,25 +434,21 @@ fn an_open_keeps_no_key_under_an_id_that_holds_another_one() {
         KeyId::random(&mut random),
         KeyId::random(&mut random),
     );
-    source.enroll(key, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
-    source.secret(secret, &mut random).unwrap();
+    ready(source.enroll(key, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
+    ready(source.secret(secret, &mut random)).unwrap();
     // The destination made its own key and secret under the same IDs, such as a start before the import.
-    let own = destination
-        .enroll(key, Algorithm::MlDsa65EcdsaP256, &mut random)
-        .unwrap();
-    let own_secret = destination.secret(secret, &mut random).unwrap();
-    let recipient = destination.recipient(with, &mut random).unwrap();
+    let own = ready(destination.enroll(key, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
+    let own_secret = ready(destination.secret(secret, &mut random)).unwrap();
+    let recipient = ready(destination.recipient(with, &mut random)).unwrap();
     let item = Item::Key(Algorithm::MlDsa65EcdsaP256);
-    let sealed = source.seal(key, item, &recipient, &mut random).unwrap();
-    assert_eq!(destination.open(&sealed, with, &mut random), Err(Error::Exists));
-    let sealed = source.seal(secret, Item::Secret, &recipient, &mut random).unwrap();
-    assert_eq!(destination.open(&sealed, with, &mut random), Err(Error::Exists));
-    let signature = destination
-        .sign(&own, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)
-        .unwrap();
+    let sealed = ready(source.seal(key, item, &recipient, &mut random)).unwrap();
+    assert_eq!(ready(destination.open(&sealed, with, &mut random)), Err(Error::Exists));
+    let sealed = ready(source.seal(secret, Item::Secret, &recipient, &mut random)).unwrap();
+    assert_eq!(ready(destination.open(&sealed, with, &mut random)), Err(Error::Exists));
+    let signature = ready(destination.sign(&own, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)).unwrap();
     assert!(verifies(&own, b"message", &signature));
     assert_eq!(
-        destination.secret(secret, &mut random).unwrap().as_bytes(),
+        ready(destination.secret(secret, &mut random)).unwrap().as_bytes(),
         own_secret.as_bytes()
     );
 }

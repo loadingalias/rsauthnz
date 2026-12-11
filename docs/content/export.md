@@ -49,7 +49,7 @@ let auth = ready(builder.build(Memory::new(Schedule::None), &source, at(1_800_00
 // 1. The destination gives the recipient of its custody. Carry its bytes to the source.
 let destination = custody(&destination_dir)?;
 let with = KeyId::from_bytes(*b"move recipient 1");
-let recipient = destination.recipient(with, &mut rsauthnz::random::system())?;
+let recipient = ready(destination.recipient(with, &mut rsauthnz::random::system()))?;
 
 // 2. The source closes its store and gives the stream. Carry the stream and the fingerprint to the destination.
 let mut export = ready(auth.export(&recipient, &source))?;
@@ -205,14 +205,15 @@ The store holds no secret, so the keys of the site move apart from the records, 
 its site secret at `auth::SITE_SECRET` (`Item::Secret`) in its custody, and its issuer key at `auth::ISSUER_KEY`
 (`Item::Key(Algorithm::MlDsa65EcdsaP256)`) in the custody of its issuer.
 
-1. Before the export, the operator of the destination calls `custody.recipient(id, random)` on the destination custody,
+1. Before the export, the operator of the destination calls `custody.recipient(id, random).await` on the destination
+   custody,
    with an ID that no key of the move has. Carry `recipient.as_bytes()` (1,216 bytes) to the source over a channel that
    an attacker cannot change, as you carry the fingerprint the other way. Read it with `Recipient::from_bytes`.
-2. After the last `exporter.give`, seal each key: `custody.seal(id, item, &recipient, random)`, and write the bytes of
+2. After the last `exporter.give`, seal each key: `custody.seal(id, item, &recipient, random).await`, and write the bytes of
    `exporter.sealed(&sealed)` to the stream. When the custody refuses with `custody::Error::Bound`, the key cannot leave
    its custody: write the bytes of `exporter.stays(id, item)`. Then run `exporter.finish`.
 3. After `importer.finish`, and before the activation, open each key of `checked.sealed()` in the destination custody:
-   `custody.open(&sealed, id, random)`, with the ID of the recipient. A repeat after a lost response opens it again with
+   `custody.open(&sealed, id, random).await`, with the ID of the recipient. A repeat after a lost response opens it again with
    no change. The secret of the recipient can stay: it opens only keys that the destination custody holds.
 
 `checked.report().sealed` names each key that the stream carries, and `checked.report().stayed` each key that stays

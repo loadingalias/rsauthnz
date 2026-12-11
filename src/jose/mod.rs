@@ -838,7 +838,7 @@ pub(crate) fn object(
 /// # Errors
 ///
 /// The errors of [`Custody::sign`].
-pub(crate) fn sign_with(
+pub(crate) async fn sign_with(
     custody: &dyn Custody,
     handle: &Handle,
     header: &str,
@@ -848,7 +848,9 @@ pub(crate) fn sign_with(
     let mut input = encode(header.as_bytes());
     input.push('.');
     input.push_str(&encode(payload));
-    let signature = custody.sign(handle, handle.algorithm(), input.as_bytes(), random)?;
+    let signature = custody
+        .sign(handle, handle.algorithm(), input.as_bytes(), random)
+        .await?;
     Ok(compact(&input, &signature))
 }
 

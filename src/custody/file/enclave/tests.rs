@@ -4,6 +4,8 @@
 use alloc::format;
 use core::assert_matches;
 use core::mem::DropGuard;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use std::fs;
 use std::path::PathBuf;
 
@@ -13,6 +15,14 @@ use super::EnclaveCustody;
 use crate::crypto::Algorithm;
 use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId};
 use crate::limits::{Limits, SignatureBudget};
+
+/// The output of a custody operation: a native custody waits for nothing, so its future is ready at its first poll.
+fn ready<F: Future>(operation: F) -> F::Output {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a native custody waits for nothing"),
+    }
+}
 
 /// A new directory of the test `name`, which the guard removes.
 fn scratch(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
@@ -35,29 +45,25 @@ fn an_enclave_key_signs_a_composite_and_cannot_leave_the_custody() {
     let mut random = ChaCha20Rng::from_seed([1; 32]);
     let custody = EnclaveCustody::open(&*dir, Isolation::User).unwrap();
     let id = KeyId::random(&mut random);
-    let handle = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
-    let signature = custody
-        .sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)
-        .unwrap();
+    let handle = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
+    let signature = ready(custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)).unwrap();
     assert!(verifies(&handle, b"message", &signature));
 
     let again = EnclaveCustody::open(&*dir, Isolation::User).unwrap();
-    let opened = again.key(id, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
+    let opened = ready(again.key(id, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
     assert_eq!(opened.public_key(), handle.public_key());
-    let signature = again
-        .sign(&opened, Algorithm::MlDsa65EcdsaP256, b"other", &mut random)
-        .unwrap();
+    let signature = ready(again.sign(&opened, Algorithm::MlDsa65EcdsaP256, b"other", &mut random)).unwrap();
     assert!(verifies(&handle, b"other", &signature));
 
-    let recipient = custody.recipient(KeyId::random(&mut random), &mut random).unwrap();
+    let recipient = ready(custody.recipient(KeyId::random(&mut random), &mut random)).unwrap();
     let item = Item::Key(Algorithm::MlDsa65EcdsaP256);
     assert_eq!(
-        custody.seal(id, item, &recipient, &mut random).err(),
+        ready(custody.seal(id, item, &recipient, &mut random)).err(),
         Some(Error::Bound)
     );
 
-    custody.delete(id).unwrap();
-    let refused = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random);
+    ready(custody.delete(id)).unwrap();
+    let refused = ready(custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random));
     assert_eq!(refused.err(), Some(Error::Unknown));
 }
 
@@ -69,12 +75,12 @@ fn a_changed_wrapped_key_refuses_with_the_code_of_the_enclave() {
     let mut random = ChaCha20Rng::from_seed([2; 32]);
     let custody = EnclaveCustody::open(&*dir, Isolation::User).unwrap();
     let id = KeyId::random(&mut random);
-    let handle = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
+    let handle = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
     let path = custody.path(id);
     let mut bytes = fs::read(&path).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
     fs::write(&path, bytes).unwrap();
-    let refused = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random);
+    let refused = ready(custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random));
     assert_matches!(refused, Err(Error::Vault(_)));
 }

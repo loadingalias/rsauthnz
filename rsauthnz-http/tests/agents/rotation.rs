@@ -213,7 +213,10 @@ fn an_emergency_rotation_refuses_each_unpinned_artifact_of_the_replaced_key_at_e
     assert_ne!(kid(&new), kid(&world.credential));
     assert_eq!(world.signed(&world.site, &new, 3), Ok(()));
     let custody = FileCustody::open(&world.site.dir, Isolation::User).expect("the custody");
-    assert_eq!(custody.delete(auth::ISSUER_KEY), Err(rsauthnz::custody::Error::Unknown));
+    assert_eq!(
+        ready(custody.delete(auth::ISSUER_KEY)),
+        Err(rsauthnz::custody::Error::Unknown)
+    );
 }
 
 /// Contract: a restore from a snapshot before an emergency rotation keeps the new key. A server that starts on the

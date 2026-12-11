@@ -4,6 +4,8 @@
 #![cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 
 use core::hint::black_box;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, FileCustody, Isolation, Item, KeyId};
@@ -14,6 +16,14 @@ use rscrypto::auth::{EcdsaP256SecretKey, MlDsa65EcdsaP256, MlDsa65Ed25519, SlhDs
 mod scan;
 
 use scan::{KEY, freed_with_key, os};
+
+/// The output of a custody operation: a native custody waits for nothing, so its future is ready at its first poll.
+fn ready<F: Future>(operation: F) -> F::Output {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a native custody waits for nothing"),
+    }
+}
 
 #[test]
 fn custody_frees_no_heap_block_that_holds_key_bytes() {
@@ -39,19 +49,15 @@ fn custody_frees_no_heap_block_that_holds_key_bytes() {
     assert_eq!(freed_with_key(|| drop(black_box(KEY.get().unwrap().to_vec()))), 1);
 
     let found = freed_with_key(|| {
-        let handle = custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+        let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
         assert_eq!(
             handle.public_key(),
             public.to_bytes(),
             "enroll made the key of the twin"
         );
-        custody
-            .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-            .unwrap();
-        custody
-            .rotate(&handle, KeyId::random(&mut random), &mut random)
-            .unwrap();
-        custody.delete(id).unwrap();
+        ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
+        ready(custody.rotate(&handle, KeyId::random(&mut random), &mut random)).unwrap();
+        ready(custody.delete(id)).unwrap();
     });
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, 0);
@@ -81,19 +87,15 @@ fn custody_frees_no_heap_block_that_holds_root_key_bytes() {
     assert_eq!(freed_with_key(|| drop(black_box(KEY.get().unwrap().to_vec()))), 1);
 
     let found = freed_with_key(|| {
-        let handle = custody.enroll(id, Algorithm::SlhDsaSha2_128s, &mut random).unwrap();
+        let handle = ready(custody.enroll(id, Algorithm::SlhDsaSha2_128s, &mut random)).unwrap();
         assert_eq!(
             handle.public_key(),
             public.as_bytes(),
             "enroll made the key of the twin"
         );
-        custody
-            .sign(&handle, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random)
-            .unwrap();
-        custody
-            .rotate(&handle, KeyId::random(&mut random), &mut random)
-            .unwrap();
-        custody.delete(id).unwrap();
+        ready(custody.sign(&handle, Algorithm::SlhDsaSha2_128s, b"issuer key", &mut random)).unwrap();
+        ready(custody.rotate(&handle, KeyId::random(&mut random), &mut random)).unwrap();
+        ready(custody.delete(id)).unwrap();
     });
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, 0);
@@ -128,20 +130,18 @@ fn a_sealed_and_opened_key_leaves_no_heap_block_that_holds_key_bytes() {
     assert_eq!(freed_with_key(|| drop(black_box(KEY.get().unwrap().to_vec()))), 1);
 
     let found = freed_with_key(|| {
-        let handle = source.enroll(id, Algorithm::MlDsa65Ed25519, &mut random).unwrap();
+        let handle = ready(source.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
         assert_eq!(
             handle.public_key(),
             public.to_bytes(),
             "enroll made the key of the twin"
         );
         let with = KeyId::random(&mut random);
-        let recipient = destination.recipient(with, &mut random).unwrap();
+        let recipient = ready(destination.recipient(with, &mut random)).unwrap();
         let item = Item::Key(Algorithm::MlDsa65Ed25519);
-        let sealed = source.seal(id, item, &recipient, &mut random).unwrap();
-        destination.open(&sealed, with, &mut random).unwrap();
-        destination
-            .sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)
-            .unwrap();
+        let sealed = ready(source.seal(id, item, &recipient, &mut random)).unwrap();
+        ready(destination.open(&sealed, with, &mut random)).unwrap();
+        ready(destination.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
     });
     std::fs::remove_dir_all(&source_dir).unwrap();
     std::fs::remove_dir_all(&destination_dir).unwrap();
@@ -169,12 +169,10 @@ fn custody_frees_no_heap_block_that_holds_client_key_bytes() {
     assert_eq!(freed_with_key(|| drop(black_box(KEY.get().unwrap().to_vec()))), 1);
 
     let found = freed_with_key(|| {
-        let handle = custody.enroll(id, Algorithm::Es256, &mut random).unwrap();
+        let handle = ready(custody.enroll(id, Algorithm::Es256, &mut random)).unwrap();
         assert_eq!(handle.public_key(), public, "enroll made the key of the twin");
-        custody
-            .sign(&handle, Algorithm::Es256, b"client assertion", &mut random)
-            .unwrap();
-        custody.delete(id).unwrap();
+        ready(custody.sign(&handle, Algorithm::Es256, b"client assertion", &mut random)).unwrap();
+        ready(custody.delete(id)).unwrap();
     });
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(found, 0);

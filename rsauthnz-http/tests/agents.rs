@@ -208,7 +208,7 @@ fn clock(seconds: &Arc<AtomicU64>) -> impl Fn() -> Reading + Clone + Send + Sync
 
 /// The builder of the site with the root generator of `seed`: the policy, the issuer key in `issuer`, and a bridge
 /// whose resource `MCP` is the site.
-fn builder(seed: u8, issuer: impl Custody + Send + Sync + 'static) -> auth::Builder {
+fn builder(seed: u8, issuer: impl Custody + 'static) -> auth::Builder {
     let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");
     let client = Client {
         id: CLIENT.into(),
@@ -231,6 +231,11 @@ fn builder(seed: u8, issuer: impl Custody + Send + Sync + 'static) -> auth::Buil
         .bridge(vec![client], vec![resource], vec![scope])
 }
 
+/// The directory of the custody of the site `name` of this process.
+fn directory(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()))
+}
+
 /// The site: an `Auth` with the policy, an issuer key, and a bridge whose resource `MCP` is the site.
 struct Site {
     routes: Routes<Memory>,
@@ -249,7 +254,7 @@ impl Site {
 
     /// The site, with the values of `more` in its builder.
     fn with(name: &str, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
-        let dir = std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()));
+        let dir = directory(name);
         std::fs::create_dir(&dir).expect("a directory");
         let seconds = Arc::new(AtomicU64::new(START));
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
@@ -268,13 +273,11 @@ impl Site {
         name: &str,
         issuer: impl FnOnce(&std::path::Path) -> C,
     ) -> Self {
-        let dir = std::env::temp_dir().join(format!("rsauthnz-http-{name}-{}", std::process::id()));
+        let dir = directory(name);
         std::fs::create_dir(&dir).expect("a directory");
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
         let with = KeyId::from_bytes([4; 16]);
-        let recipient = custody
-            .recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))
-            .expect("a recipient");
+        let recipient = ready(custody.recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))).expect("a recipient");
         let source = FileCustody::open(&self.dir, Isolation::User).expect("the custody of the site");
         let mut export = ready(self.routes.auth().export(&recipient, &source)).expect("the cut-over");
         let mut stream = Vec::new();
@@ -375,6 +378,12 @@ impl Site {
 
     /// The answer to the credential request of the agent `agent` with the key `key` and a nonce of the byte `nonce`.
     fn credential(&self, key: &AgentKey, agent: &str, nonce: u8) -> (StatusCode, String) {
+        let body = self.credential_body(key, agent, nonce);
+        self.machine("/agents/credential", "application/json", body.as_bytes())
+    }
+
+    /// The body of the credential request of [`Self::credential`].
+    fn credential_body(&self, key: &AgentKey, agent: &str, nonce: u8) -> String {
         let audience = auth::audience();
         let nonce = [nonce; 32];
         let statement = grant::statement(&auth::authority(), &id(agent), &audience, None);
@@ -383,12 +392,11 @@ impl Site {
         let proof = draft
             .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
             .expect("a proof");
-        let body = format!(
+        format!(
             r#"{{"agent":"{agent}","audience":"{audience}","nonce":"{}","proof":"{}"}}"#,
             base64url(&nonce),
             base64url(&proof)
-        );
-        self.machine("/agents/credential", "application/json", body.as_bytes())
+        )
     }
 
     /// The agent of `key`, which the owner of `browser` approves on the loopback route and grants the permission items
@@ -455,6 +463,14 @@ impl Site {
 
     /// The access token of the client `CLIENT` for the read of `test:doc-1`, which the owner of `browser` approves.
     fn bearer(&self, browser: &mut Browser) -> String {
+        let form = self.token_form(browser);
+        let (status, issued) = self.machine("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes());
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        member(&issued, "access_token").to_owned()
+    }
+
+    /// The form of the token request of [`Self::bearer`], with the code of the approval of the owner of `browser`.
+    fn token_form(&self, browser: &mut Browser) -> String {
         let query = format!(
             "?response_type=code&client_id={CLIENT}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
              &code_challenge_method=S256&resource={}&scope=doc.read",
@@ -466,15 +482,12 @@ impl Site {
             START + 3_600
         );
         let approved = self.post(browser, "/oauth/approve", approve.as_bytes());
-        let form = format!(
+        format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&client_id={CLIENT}&code_verifier={VERIFIER}&resource={}",
             parameter(member(&approved, "redirect"), "code"),
             encode(REDIRECT),
             encode(MCP)
-        );
-        let (status, issued) = self.machine("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes());
-        assert_eq!(status, StatusCode::OK, "{issued}");
-        member(&issued, "access_token").to_owned()
+        )
     }
 
     /// The binding and the credential of a CLI with the key `key`, which the signed-in owner of `browser` approves.
@@ -938,6 +951,9 @@ mod rotation;
 
 #[path = "agents/dpop.rs"]
 mod dpop;
+
+#[path = "agents/custody.rs"]
+mod custody;
 
 /// The URL of the metadata document of a client that the site does not configure.
 const DOCUMENT: &str = "https://agent.example/client.json";

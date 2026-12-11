@@ -31,7 +31,7 @@ and each commit consumes the login transaction of that sign-in.
 
 ## Sign in or sign up
 
-1. Start a login with `oidc_rp.start(issuer, intent, max_age, &custody, now, &mut random)`
+1. Start a login with `oidc_rp.start(issuer, intent, max_age, &custody, now, &mut random).await`
    ([Start a sign-in](provider-sign-in.md#start-a-sign-in)):
    - `Intent::SignIn(site)` for a "Sign in with" button.
    - `Intent::SignUp(site, user)` for a sign-up form. `user` is a `passkey::User`: the new account, a new
@@ -62,7 +62,8 @@ send the sign-in again: the transaction is one-use.
 ## Link an identity to a signed-in account
 
 1. On a page of the signed-in account, check its session (`access`) and start a login with
-   `oidc_rp.start(issuer, Intent::Link(&access), None, &custody, now, &mut random)`. The transaction holds the account.
+   `oidc_rp.start(issuer, Intent::Link(&access), None, &custody, now, &mut random).await`. The transaction holds the
+   account.
 2. Run the callback, the token request, and the finish. The finish gives `sign_in`.
 3. Get a fresh user verification of the account: `Fresh::check(&access, max_age, now)` after a passkey sign-in, or
    after a provider sign-in of a linked identity that asked for a `max_age` of at most `FRESH_MAX`, such as

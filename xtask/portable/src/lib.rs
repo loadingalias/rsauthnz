@@ -26,7 +26,7 @@ use rsauthnz::cli::{self, Call, Challenge};
 use rsauthnz::cose::{self, Key, PublicKey, Sign1, TrustedKey};
 use rsauthnz::credential::{self, Claims, Draft, ProofDraft, Serial, Subject as CredentialSubject};
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId};
+use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId, Operation};
 use rsauthnz::evidence::{Evidence, Method};
 use rsauthnz::id::{Action, AuthorityVersion, Id, Principal, Resource};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
@@ -344,13 +344,20 @@ impl HostCustody {
     /// A new composite key.
     fn new_key(&self, random: &mut ChaCha20Rng) -> Result<Handle, String> {
         let id = KeyId::random(random);
-        Custody::enroll(self, id, Algorithm::MlDsa65EcdsaP256, random).map_err(|error| format!("an enroll: {error}"))
+        ready(Custody::enroll(self, id, Algorithm::MlDsa65EcdsaP256, random))?
+            .map_err(|error| format!("an enroll: {error}"))
     }
 
     /// The signature of `message` by the key of `handle`.
     fn signature(&self, handle: &Handle, message: &[u8], random: &mut ChaCha20Rng) -> Result<Vec<u8>, String> {
-        Custody::sign(self, handle, Algorithm::MlDsa65EcdsaP256, message, random)
-            .map_err(|error| format!("a signature of custody: {error}"))
+        ready(Custody::sign(
+            self,
+            handle,
+            Algorithm::MlDsa65EcdsaP256,
+            message,
+            random,
+        ))?
+        .map_err(|error| format!("a signature of custody: {error}"))
     }
 }
 
@@ -365,84 +372,96 @@ impl Custody for HostCustody {
         }
     }
 
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(custody::Error::Algorithm)?;
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        keys.iter()
-            .all(|(handle, _)| handle.id() != id)
-            .ok_or(custody::Error::Exists)?;
-        let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
-            random.fill_bytes(out);
-            Ok(())
-        })
-        .map_err(|_| custody::Error::Crypto)?;
-        let handle = Handle::new(id, algorithm, &public.to_bytes())?;
-        keys.push((handle.clone(), secret));
-        Ok(handle)
-    }
-
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        self.with(from, |_| ())?;
-        Custody::enroll(self, id, from.algorithm(), random)
-    }
-
-    fn sign(
-        &self,
-        handle: &Handle,
-        algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, custody::Error> {
-        (algorithm == handle.algorithm()).ok_or(custody::Error::Algorithm)?;
-        let signature = self.with(handle, |secret| {
-            secret.sign_with(message, &[], |out| {
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(custody::Error::Algorithm)?;
+            let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            keys.iter()
+                .all(|(handle, _)| handle.id() != id)
+                .ok_or(custody::Error::Exists)?;
+            let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
                 random.fill_bytes(out);
                 Ok(())
             })
-        })?;
-        Ok(signature.map_err(|_| custody::Error::Crypto)?.as_bytes().to_vec())
+            .map_err(|_| custody::Error::Crypto)?;
+            let handle = Handle::new(id, algorithm, &public.to_bytes())?;
+            keys.push((handle.clone(), secret));
+            Ok(handle)
+        })
     }
 
-    fn delete(&self, id: KeyId) -> Result<(), custody::Error> {
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = keys
-            .iter()
-            .position(|(handle, _)| handle.id() == id)
-            .ok_or(custody::Error::Unknown)?;
-        keys.swap_remove(index);
-        Ok(())
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            self.with(from, |_| ())?;
+            Custody::enroll(self, id, from.algorithm(), random).await
+        })
     }
 
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        let held = self
-            .keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(handle, _)| handle.id() == id)
-            .map(|(handle, _)| handle.clone());
-        match held {
-            Some(handle) => (handle.algorithm() == algorithm)
-                .then_some(handle)
-                .ok_or(custody::Error::Mismatch),
-            None => Custody::enroll(self, id, algorithm, random),
-        }
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
+        algorithm: Algorithm,
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async move {
+            (algorithm == handle.algorithm()).ok_or(custody::Error::Algorithm)?;
+            let signature = self.with(handle, |secret| {
+                secret.sign_with(message, &[], |out| {
+                    random.fill_bytes(out);
+                    Ok(())
+                })
+            })?;
+            Ok(signature.map_err(|_| custody::Error::Crypto)?.as_bytes().to_vec())
+        })
     }
 
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
-        let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
-        if !secrets.iter().any(|(held, _)| *held == id) {
-            let Ok(secret) = SecretBytes::try_fill_with(|out| {
-                random.fill_bytes(out);
-                Ok::<_, !>(())
-            });
-            secrets.push((id, secret));
-        }
-        let (_, secret) = secrets
-            .iter()
-            .find(|(held, _)| *held == id)
-            .ok_or(custody::Error::Unknown)?;
-        Ok(SecretBytes::new(*secret.as_bytes()))
+    fn delete(&self, id: KeyId) -> Operation<'_, ()> {
+        Box::pin(async move {
+            let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = keys
+                .iter()
+                .position(|(handle, _)| handle.id() == id)
+                .ok_or(custody::Error::Unknown)?;
+            keys.swap_remove(index);
+            Ok(())
+        })
+    }
+
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            let held = self
+                .keys
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|(handle, _)| handle.id() == id)
+                .map(|(handle, _)| handle.clone());
+            match held {
+                Some(handle) => (handle.algorithm() == algorithm)
+                    .then_some(handle)
+                    .ok_or(custody::Error::Mismatch),
+                None => Custody::enroll(self, id, algorithm, random).await,
+            }
+        })
+    }
+
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+        Box::pin(async move {
+            let mut secrets = self.secrets.lock().unwrap_or_else(PoisonError::into_inner);
+            if !secrets.iter().any(|(held, _)| *held == id) {
+                let Ok(secret) = SecretBytes::try_fill_with(|out| {
+                    random.fill_bytes(out);
+                    Ok::<_, !>(())
+                });
+                secrets.push((id, secret));
+            }
+            let (_, secret) = secrets
+                .iter()
+                .find(|(held, _)| *held == id)
+                .ok_or(custody::Error::Unknown)?;
+            Ok(SecretBytes::new(*secret.as_bytes()))
+        })
     }
 }
 
@@ -825,7 +844,7 @@ impl Local {
             Limits::default(),
         )
         .map_err(|error| format!("the call: {error}"))?;
-        let proof = cli::prove(
+        let proof = ready(cli::prove(
             &self.custody,
             key,
             credential,
@@ -833,7 +852,7 @@ impl Local {
             &call,
             self.now,
             &mut self.random,
-        )
+        ))?
         .map_err(|error| format!("the proof: {error}"))?;
         Ok((call, proof))
     }

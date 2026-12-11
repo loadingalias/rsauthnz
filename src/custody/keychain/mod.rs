@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
 use super::macos as sys;
-use super::{Custody, Error, Handle, Isolation, Item, KeyId, Recipient, Report, Sealed};
+use super::{Custody, Error, Handle, Isolation, Item, KeyId, Operation, Recipient, Report, Sealed};
 use crate::clear::cleared;
 use crate::crypto::secret::SecretKey;
 use crate::crypto::{self, Algorithm};
@@ -37,6 +37,11 @@ use crate::crypto::{self, Algorithm};
 /// use rsauthnz::limits::{Limits, SignatureBudget};
 /// use rscrypto::ChaCha20Rng;
 ///
+/// # fn ready<T>(future: impl Future<Output = T>) -> T {
+/// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
+/// #     output
+/// # }
+/// # ready(async {
 /// // Name the keys of the application with a service, such as its bundle ID. Only for this example: the process ID
 /// // keeps the items of each run apart.
 /// let service = format!("com.example.rsauthnz-example.{}", std::process::id());
@@ -46,15 +51,17 @@ use crate::crypto::{self, Algorithm};
 /// let custody = KeychainCustody::open(service, Isolation::User)?;
 /// // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 /// let id = KeyId::random(&mut random);
-/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 /// // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 /// let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 ///
-/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 /// let mut budget = SignatureBudget::new(&Limits::default());
 /// assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 ///
-/// custody.delete(id)?;
+/// custody.delete(id).await?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
@@ -112,106 +119,126 @@ impl Custody for KeychainCustody {
         Self::REPORT
     }
 
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        let (data, public) = cleared(|| {
-            let (key, public) = SecretKey::generate(algorithm, random)?;
-            // The encoding goes straight into the data of the item, which CoreFoundation owns and clears.
-            Ok::<_, Error>((sys::Secret::new(key.len(), |out| key.write_pkcs8(out))?, public))
-        })?;
-        sys::add(&self.service, &account(id), data)?;
-        Ok(Handle { id, key: public })
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            let (data, public) = cleared(|| {
+                let (key, public) = SecretKey::generate(algorithm, random)?;
+                // The encoding goes straight into the data of the item, which CoreFoundation owns and clears.
+                Ok::<_, Error>((sys::Secret::new(key.len(), |out| key.write_pkcs8(out))?, public))
+            })?;
+            sys::add(&self.service, &account(id), data)?;
+            Ok(Handle { id, key: public })
+        })
     }
 
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        self.load(from)?;
-        self.enroll(id, from.algorithm(), random)
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            self.load(from)?;
+            self.enroll(id, from.algorithm(), random).await
+        })
     }
 
-    fn sign(
-        &self,
-        handle: &Handle,
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
         algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, Error> {
-        (algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
-        cleared(|| self.load(handle)?.sign(message, random))
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async move {
+            (algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
+            cleared(|| self.load(handle)?.sign(message, random))
+        })
     }
 
-    fn delete(&self, id: KeyId) -> Result<(), Error> {
-        sys::delete(&self.service, &account(id))
+    fn delete(&self, id: KeyId) -> Operation<'_, ()> {
+        Box::pin(async move { sys::delete(&self.service, &account(id)) })
     }
 
     /// Adds an item with a new key. The keychain adds one item of an account, so a caller that adds second reads the
     /// item of the first.
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        match self.enroll(id, algorithm, random) {
-            Err(Error::Exists) => {}
-            made => return made,
-        }
-        let len = algorithm.pkcs8_len().ok_or(Error::Algorithm)?;
-        let key = cleared(|| {
-            let item = sys::copy(&self.service, &account(id))?;
-            let der = item.bytes();
-            (der.len() == len).ok_or(Error::Mismatch)?;
-            SecretKey::from_pkcs8(algorithm, der)
-        })?;
-        Ok(Handle {
-            id,
-            key: key.verifier(),
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            match self.enroll(id, algorithm, random).await {
+                Err(Error::Exists) => {}
+                made => return made,
+            }
+            let len = algorithm.pkcs8_len().ok_or(Error::Algorithm)?;
+            let key = cleared(|| {
+                let item = sys::copy(&self.service, &account(id))?;
+                let der = item.bytes();
+                (der.len() == len).ok_or(Error::Mismatch)?;
+                SecretKey::from_pkcs8(algorithm, der)
+            })?;
+            Ok(Handle {
+                id,
+                key: key.verifier(),
+            })
         })
     }
 
     /// Adds an item with a new secret. The keychain adds one item of an account, so a caller that adds second reads the
     /// item of the first.
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
-        let account = item_account(id, Item::Secret);
-        cleared(|| {
-            let data = sys::Secret::new(32, |out| {
-                random.fill_bytes(out);
-                Ok(())
-            })?;
-            match sys::add(&self.service, &account, data) {
-                Ok(()) | Err(Error::Exists) => {}
-                Err(error) => return Err(error),
-            }
-            self.read_secret(&account)
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+        Box::pin(async move {
+            let account = item_account(id, Item::Secret);
+            cleared(|| {
+                let data = sys::Secret::new(32, |out| {
+                    random.fill_bytes(out);
+                    Ok(())
+                })?;
+                match sys::add(&self.service, &account, data) {
+                    Ok(()) | Err(Error::Exists) => {}
+                    Err(error) => return Err(error),
+                }
+                self.read_secret(&account)
+            })
         })
     }
 
-    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
-        cleared(|| {
-            Sealed::seal(
-                id,
-                item,
-                sys::copy(&self.service, &item_account(id, item))?.bytes(),
-                to,
-                random,
-            )
+    fn seal<'a>(
+        &'a self,
+        id: KeyId,
+        item: Item,
+        to: &'a Recipient,
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Sealed> {
+        Box::pin(async move {
+            cleared(|| {
+                Sealed::seal(
+                    id,
+                    item,
+                    sys::copy(&self.service, &item_account(id, item))?.bytes(),
+                    to,
+                    random,
+                )
+            })
         })
     }
 
     /// Adds an item with the opened key or secret. The keychain adds one item of an account, so the item holds the
     /// opened key only if it is new or a repeat added it.
-    fn open(&self, sealed: &Sealed, with: KeyId, _random: &mut ChaCha20Rng) -> Result<(), Error> {
-        cleared(|| {
-            let plain = sealed.open(&self.read_secret(&item_account(with, Item::Secret))?)?;
-            if let Item::Key(algorithm) = sealed.item() {
-                SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
-            }
-            let account = item_account(sealed.id(), sealed.item());
-            let data = sys::Secret::new(plain.len(), |out| {
-                out.copy_from_slice(plain.as_bytes());
-                Ok(())
-            })?;
-            match sys::add(&self.service, &account, data) {
-                // Digests, so the time of the compare tells nothing of the stored key.
-                Err(Error::Exists) => {
-                    let stored = crypto::sha256(sys::copy(&self.service, &account)?.bytes());
-                    (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
+    fn open<'a>(&'a self, sealed: &'a Sealed, with: KeyId, _random: &'a mut ChaCha20Rng) -> Operation<'a, ()> {
+        Box::pin(async move {
+            cleared(|| {
+                let plain = sealed.open(&self.read_secret(&item_account(with, Item::Secret))?)?;
+                if let Item::Key(algorithm) = sealed.item() {
+                    SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
                 }
-                added => added,
-            }
+                let account = item_account(sealed.id(), sealed.item());
+                let data = sys::Secret::new(plain.len(), |out| {
+                    out.copy_from_slice(plain.as_bytes());
+                    Ok(())
+                })?;
+                match sys::add(&self.service, &account, data) {
+                    // Digests, so the time of the compare tells nothing of the stored key.
+                    Err(Error::Exists) => {
+                        let stored = crypto::sha256(sys::copy(&self.service, &account)?.bytes());
+                        (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
+                    }
+                    added => added,
+                }
+            })
         })
     }
 }

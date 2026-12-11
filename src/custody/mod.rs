@@ -15,6 +15,9 @@
 //! [`Algorithm::Es256`] and [`Algorithm::Ed25519`]. Only the caller selects a classical key, for a service that
 //! verifies nothing else.
 //!
+//! Each operation gives a future ([`Operation`]), and the host runs it. A native custody is ready at its first poll. A
+//! custody of a key service or an HSM does its I/O in the future, with no blocked thread.
+//!
 //! Each random value comes from the seeded [`ChaCha20Rng`] of the caller: the key ID, each key, and the randomness
 //! of each signature. The signing is hedged: rscrypto takes fresh randomness from the generator for each signature.
 //!
@@ -38,6 +41,7 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::pin::Pin;
 use std::io;
 
 use rscrypto::{
@@ -56,12 +60,107 @@ use crate::clear::cleared;
 use crate::cose::{Key, PublicKey, TrustedKey};
 use crate::crypto::{Algorithm, Verifier};
 use crate::limits::{Limit, SignatureBudget};
+use crate::transition::{Recover, Recovery};
+
+/// The future of one custody operation. A custody that holds its keys in the process gives a future that is ready at
+/// its first poll. A custody that does I/O, such as a key service, waits in the future and blocks no thread.
+pub type Operation<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
 /// The operations of a custody. The trait is object safe, so a host can supply its custody as `&dyn Custody`.
 ///
-/// A lost response is an unknown outcome. Thus the caller draws each [`KeyId`] and records it before it enrolls the
-/// key. After a lost response, it deletes that ID and enrolls again. A custody never retries an operation.
-pub trait Custody {
+/// Each operation gives a future ([`Operation`]), and the crate runs no executor: the host runs the future, as it runs
+/// each future of a storage binding. A custody that only computes writes each operation as
+/// `Box::pin(async move { … })` with no `await`. A custody that is slow and synchronous, such as a TPM, moves its work
+/// to the blocking service of the host in its future.
+///
+/// A lost response is an unknown outcome, and so is a future that the caller drops before it is ready. Thus the caller
+/// draws each [`KeyId`] and records it before it enrolls the key. After a lost response, it deletes that ID and enrolls
+/// again. A custody never retries an operation. A custody that cannot serve now gives [`Error::Unavailable`].
+///
+/// This custody signs in a key service. `Service` is the client of the application for that service:
+///
+/// ```
+/// use core::future::Future;
+/// use core::pin::Pin;
+///
+/// use rsauthnz::crypto::Algorithm;
+/// use rsauthnz::custody::{Custody, Error, Handle, Isolation, KeyId, Operation, Report};
+/// use rscrypto::{ChaCha20Rng, SecretBytes};
+///
+/// /// The client of the application for its key service. A call waits for the network, and it gives `None` when the
+/// /// service does not answer in time.
+/// trait Service: Send + Sync {
+///     fn sign<'a>(&'a self, key: KeyId, message: &'a [u8]) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>>;
+/// }
+///
+/// struct ServiceCustody<S>(S);
+///
+/// impl<S: Service> Custody for ServiceCustody<S> {
+///     fn report(&self) -> Report {
+///         // State the guarantees of your own service.
+///         Report {
+///             owner: "the key service",
+///             plaintext: "none in this process",
+///             zeroization: "the key service",
+///             recovery: "the key service",
+///             isolation: Isolation::User,
+///         }
+///     }
+///
+///     fn sign<'a>(
+///         &'a self,
+///         handle: &'a Handle,
+///         algorithm: Algorithm,
+///         message: &'a [u8],
+///         _random: &'a mut ChaCha20Rng,
+///     ) -> Operation<'a, Vec<u8>> {
+///         Box::pin(async move {
+///             if algorithm != handle.algorithm() {
+///                 return Err(Error::Algorithm);
+///             }
+///             // The wait blocks no thread. A service that does not answer cannot serve now: the caller tries again.
+///             self.0.sign(handle.id(), message).await.ok_or(Error::Unavailable)
+///         })
+///     }
+///
+///     // Each other operation has the same form.
+/// #   fn enroll<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+/// #       Box::pin(async { Err(Error::Unavailable) })
+/// #   }
+/// #   fn rotate<'a>(&'a self, _: &'a Handle, _: KeyId, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+/// #       Box::pin(async { Err(Error::Unavailable) })
+/// #   }
+/// #   fn delete(&self, _: KeyId) -> Operation<'_, ()> {
+/// #       Box::pin(async { Err(Error::Unavailable) })
+/// #   }
+/// #   fn secret<'a>(&'a self, _: KeyId, _: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+/// #       Box::pin(async { Err(Error::Unavailable) })
+/// #   }
+/// #   fn key<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+/// #       Box::pin(async { Err(Error::Unavailable) })
+/// #   }
+/// }
+/// # /// A service that answers each call at once with `answer`.
+/// # struct Fixed(Option<Vec<u8>>);
+/// # impl Service for Fixed {
+/// #     fn sign<'a>(&'a self, _: KeyId, _: &'a [u8]) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+/// #         Box::pin(async { self.0.clone() })
+/// #     }
+/// # }
+/// # fn ready<T>(future: impl Future<Output = T>) -> T {
+/// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
+/// #     output
+/// # }
+/// # let handle = Handle::new(KeyId::from_bytes([1; 16]), Algorithm::Ed25519, &[2; 32])?;
+/// # let mut random = ChaCha20Rng::from_seed([3; 32]);
+/// # let served = ServiceCustody(Fixed(Some(vec![4; 64])));
+/// # assert_eq!(ready(served.sign(&handle, Algorithm::Ed25519, b"message", &mut random)), Ok(vec![4; 64]));
+/// # let down = ServiceCustody(Fixed(None));
+/// # assert_eq!(ready(down.sign(&handle, Algorithm::Ed25519, b"message", &mut random)), Err(Error::Unavailable));
+/// # assert_eq!(ready(down.sign(&handle, Algorithm::Es256, b"message", &mut random)), Err(Error::Algorithm));
+/// # Ok::<(), Error>(())
+/// ```
+pub trait Custody: Send + Sync {
     /// The guarantees of the custody.
     fn report(&self) -> Report;
 
@@ -75,7 +174,7 @@ pub trait Custody {
     /// [`Error::Algorithm`] if the custody holds no keys of `algorithm`. [`Error::Exists`] if a key has the ID
     /// already. [`Error::Storage`], [`Error::Vault`], and [`Error::Crypto`] if the storage, the OS vault, or rscrypto
     /// refuses.
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error>;
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle>;
 
     /// Makes the successor of the key of `from`: a key of the same algorithm with the ID `id`. The key of `from`
     /// stays until the caller deletes it, after the authority commits the successor.
@@ -86,7 +185,7 @@ pub trait Custody {
     ///
     /// [`Error::Unknown`], [`Error::Mismatch`], [`Error::Permissions`], [`Error::Storage`], and [`Error::Vault`] for
     /// the key of `from`, as [`Self::sign`] gives them. Then the errors of [`Self::enroll`].
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, Error>;
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle>;
 
     /// The signature of `message` by the key of `handle`, with the algorithm `algorithm`.
     ///
@@ -98,13 +197,13 @@ pub trait Custody {
     /// no key with the ID of `handle`. [`Error::Mismatch`] if the key with that ID does not match `handle`.
     /// [`Error::Permissions`] if another account can read the key. [`Error::Storage`], [`Error::Vault`], and
     /// [`Error::Crypto`] if the storage, the OS vault, or rscrypto refuses.
-    fn sign(
-        &self,
-        handle: &Handle,
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
         algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, Error>;
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>>;
 
     /// Deletes the key with the ID `id`. Then each handle of the key refuses.
     ///
@@ -114,7 +213,7 @@ pub trait Custody {
     ///
     /// [`Error::Unknown`] if the custody has no key with the ID. [`Error::Storage`] or [`Error::Vault`] if the storage
     /// or the OS vault refuses.
-    fn delete(&self, id: KeyId) -> Result<(), Error>;
+    fn delete(&self, id: KeyId) -> Operation<'_, ()>;
 
     /// The secret of 32 bytes with the ID `id`. The custody opens it, or it makes it from `random` when it has none.
     /// The secret is durable before it returns, and two callers that make it at one time get one secret. Thus a repeat
@@ -127,7 +226,7 @@ pub trait Custody {
     ///
     /// [`Error::Mismatch`] if the item of `id` is not a secret of 32 bytes. [`Error::Permissions`] if another account
     /// can read it. [`Error::Storage`] and [`Error::Vault`] if the storage or the OS vault refuses.
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error>;
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>>;
 
     /// The handle of the key with the ID `id`. The custody opens the key, or it makes a key of `algorithm` from
     /// `random` when it has none. The key is durable before it returns, and two callers that make it at one time get
@@ -141,7 +240,7 @@ pub trait Custody {
     /// [`Error::Algorithm`] if the custody makes no key of `algorithm`. [`Error::Mismatch`] if the item of `id` is not
     /// a key of `algorithm`. [`Error::Permissions`] if another account can read it. [`Error::Storage`] and
     /// [`Error::Vault`] if the storage or the OS vault refuses.
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error>;
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle>;
 
     /// The recipient of the keys of a move into the custody: the X-Wing public key of the secret `id`, which the custody
     /// opens or makes as [`Self::secret`] does. Give it to the source of the move over a channel that an attacker cannot
@@ -152,11 +251,13 @@ pub trait Custody {
     /// # Errors
     ///
     /// The errors of [`Self::secret`].
-    fn recipient(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<Recipient, Error> {
-        let secret = self.secret(id, random)?;
-        Ok(cleared(|| {
-            Recipient(Hpke::derive_keypair_in(secret.as_bytes(), Global).encapsulation_key())
-        }))
+    fn recipient<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Recipient> {
+        Box::pin(async move {
+            let secret = self.secret(id, random).await?;
+            Ok(cleared(|| {
+                Recipient(Hpke::derive_keypair_in(secret.as_bytes(), Global).encapsulation_key())
+            }))
+        })
     }
 
     /// The key or the secret `item` with the ID `id`, sealed to `to` for a move. The key stays in the custody too.
@@ -167,8 +268,14 @@ pub trait Custody {
     ///
     /// [`Error::Bound`] if the key cannot leave the custody: the default. Then the move names the key, and the
     /// destination makes a new one ([`crate::export`]). The errors of [`Self::sign`] for a key, and of [`Self::secret`] for a secret.
-    fn seal(&self, _id: KeyId, _item: Item, _to: &Recipient, _random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
-        Err(Error::Bound)
+    fn seal<'a>(
+        &'a self,
+        _id: KeyId,
+        _item: Item,
+        _to: &'a Recipient,
+        _random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Sealed> {
+        Box::pin(async { Err(Error::Bound) })
     }
 
     /// Opens `sealed` with the secret of the recipient `with` ([`Self::recipient`]), and keeps its key or secret under
@@ -181,8 +288,8 @@ pub trait Custody {
     /// [`Error::Bound`] if the custody takes no key: the default. [`Error::Recipient`] if `sealed` was sealed to another
     /// recipient, or changed. [`Error::Exists`] if another key or secret has its ID. [`Error::Unknown`] if the custody
     /// has no secret `with`. [`Error::Storage`] and [`Error::Vault`] if the storage or the OS vault refuses.
-    fn open(&self, _sealed: &Sealed, _with: KeyId, _random: &mut ChaCha20Rng) -> Result<(), Error> {
-        Err(Error::Bound)
+    fn open<'a>(&'a self, _sealed: &'a Sealed, _with: KeyId, _random: &'a mut ChaCha20Rng) -> Operation<'a, ()> {
+        Box::pin(async { Err(Error::Bound) })
     }
 }
 
@@ -193,45 +300,51 @@ impl<C: Custody + ?Sized> Custody for alloc::sync::Arc<C> {
         (**self).report()
     }
 
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
         (**self).enroll(id, algorithm, random)
     }
 
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
         (**self).rotate(from, id, random)
     }
 
-    fn sign(
-        &self,
-        handle: &Handle,
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
         algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, Error> {
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
         (**self).sign(handle, algorithm, message, random)
     }
 
-    fn delete(&self, id: KeyId) -> Result<(), Error> {
+    fn delete(&self, id: KeyId) -> Operation<'_, ()> {
         (**self).delete(id)
     }
 
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
         (**self).secret(id, random)
     }
 
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
         (**self).key(id, algorithm, random)
     }
 
-    fn recipient(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<Recipient, Error> {
+    fn recipient<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Recipient> {
         (**self).recipient(id, random)
     }
 
-    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
+    fn seal<'a>(
+        &'a self,
+        id: KeyId,
+        item: Item,
+        to: &'a Recipient,
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Sealed> {
         (**self).seal(id, item, to, random)
     }
 
-    fn open(&self, sealed: &Sealed, with: KeyId, random: &mut ChaCha20Rng) -> Result<(), Error> {
+    fn open<'a>(&'a self, sealed: &'a Sealed, with: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, ()> {
         (**self).open(sealed, with, random)
     }
 }
@@ -611,6 +724,9 @@ pub enum Error {
     Bound,
     /// The sealed key was sealed to another recipient, or it changed. Seal it again to the recipient of this custody.
     Recipient,
+    /// The custody cannot serve now, such as a key service that is busy or that the network does not reach. The
+    /// operation changed nothing that a new attempt does not find: try the request again later.
+    Unavailable,
 }
 
 impl fmt::Display for Error {
@@ -627,11 +743,23 @@ impl fmt::Display for Error {
             Self::Crypto => f.write_str("rscrypto refused the operation"),
             Self::Bound => f.write_str("the key cannot leave or enter the custody"),
             Self::Recipient => f.write_str("the key was sealed to another recipient, or it changed"),
+            Self::Unavailable => f.write_str("the custody cannot serve now"),
         }
     }
 }
 
 impl core::error::Error for Error {}
+
+impl Recover for Error {
+    /// [`Recovery::Restart`] for a custody that cannot serve now, and [`Recovery::Refuse`] for each other refusal: the
+    /// same request refuses again until the host changes the custody or the key.
+    fn recovery(&self) -> Recovery {
+        match self {
+            Self::Unavailable => Recovery::Restart,
+            _ => Recovery::Refuse,
+        }
+    }
+}
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {

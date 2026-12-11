@@ -93,7 +93,7 @@ application goes through `auth.admit_cli(credential, proof, &call)`.
 
 | Refusal | Answer |
 | --- | --- |
-| No free commit driver and no place in the queue, the share of one passkey is full, the replay share of an agent key or the replay store holds only live records, the commit budget is empty, the sign-in options wait for the replay floor, or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
+| No free commit driver and no place in the queue, the share of one passkey is full, the replay share of an agent key or the replay store holds only live records, the commit budget is empty, the sign-in options wait for the replay floor, the custody cannot serve now (`custody::Error::Unavailable`), or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
 | A cookie that serves no session: unknown, ended, or reused | `403`, `{"recovery":"refuse"}`, and the cookie ends |
 | No session cookie | `403`, `{"recovery":"refuse"}` |
 | A commit that conflicts, or whose lost reply the driver proves uncommitted | `409`, `{"recovery":"restart"}` |
@@ -335,7 +335,7 @@ itself. On `Err(problem)`, return `problem.response(&site)`.
 | `Refusal(refusal)` | `refusal.response()` |
 | `Recovery(recovery)` | `problem(recovery)` |
 | `Unauthorized { token }` | `401` with the challenge of RFC 9728, which names the resource metadata of the site, `invalid_token` when the request had a token, and the `DPoP` scheme with its algorithms: `routes.agent` gives it for a request with no valid credential, and for a `DPoP` request whose proof refuses or whose token binds another key |
-| `Busy` | `503` with `Retry-After: 1` and the body of `problem(Recovery::Restart)`: give it when the host has no room for the request. Nothing committed, so the client can send the request again ([the limits of the web example](web-example.md#limits)) |
+| `Busy` | `503` with `Retry-After: 1` and the body of `problem(Recovery::Restart)`: give it when the host has no room for the request, or when its custody cannot serve now. Nothing committed, so the client can send the request again ([the limits of the web example](web-example.md#limits)) |
 | `SignedOut(name)` | `problem(Recovery::Refuse)`, and the cookie `name` cleared: give it when the session cookie is not valid, or its session is unknown, ended, or reused ([Check each request](sessions.md#check-each-request)) |
 
 The example of the `Problem` documentation, which `cargo xtask test` runs, returns a stale verification as

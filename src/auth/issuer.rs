@@ -487,16 +487,16 @@ impl Issuer {
         loaded
     }
 
-    /// The signature of `message` by the key of `handle`.
-    pub(super) fn sign<E>(
+    /// The signature of `message` by the key of `handle`. The caller holds no driver of the pool: a custody that waits
+    /// must delay no other commit of the site.
+    pub(super) async fn sign<E>(
         &self,
         handle: &Handle,
         message: &[u8],
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Error<E>> {
-        self.custody
-            .sign(handle, handle.algorithm(), message, random)
-            .map_err(Error::Custody)
+        let signature = self.custody.sign(handle, handle.algorithm(), message, random);
+        signature.await.map_err(Error::Custody)
     }
 }
 
@@ -509,6 +509,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The verifiers of the last load, or [`Error::NoIssuer`].
     pub(super) fn verifiers(&self) -> Result<Arc<Loaded>, Error<<S as Store>::Error>> {
         Ok(self.issuer()?.loaded())
+    }
+
+    /// The signature of `message` by the issuer key of `signer`, with the generator of a new request. The caller holds
+    /// no driver of the pool: a custody that waits must delay no other commit of the site.
+    pub(super) async fn sign(&self, signer: &Handle, message: &[u8]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        let mut random = self.random()?;
+        self.issuer()?.sign(signer, message, &mut random).await
     }
 
     /// The verifiers of `keys` at `now`, from the parts of the last load.
@@ -614,24 +621,25 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let checked = authz::check(access.session().evidence(), &action(), &invite_resource(), policy, now);
         let checked = checked.map_err(Error::Authorization)?;
         let limits = self.inner.limits;
-        let mut slot = self.take(None, now).await?;
-        let (store, driver, random) = slot.parts();
         let retired_key = retire::key(&self.inner.rp.authority);
-        let [record, retired] = store
+        let [record, retired] = self
+            .store()
             .read_keys([&issuer.record, &retired_key])
             .await
             .map_err(Error::Store)?;
         let keys = Keys::read(record.as_ref(), limits).ok_or(Error::Issuer)?;
         let retired = retire::read(retired.as_ref(), limits).map_err(Error::Retire)?;
-        let new = issuer
-            .custody
-            .key(keys.next_id(), Algorithm::default(), random)
-            .map_err(Error::Custody)?;
+        // The custody makes the key before the request takes a driver: a custody that waits delays no other commit.
+        let mut making = self.random()?;
+        let new = issuer.custody.key(keys.next_id(), Algorithm::default(), &mut making);
+        let new = new.await.map_err(Error::Custody)?;
         let Rotated {
             keys: rotated,
             gone,
             retired: replaced,
         } = keys.rotate(rotation, &new, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (_, driver, random) = slot.parts();
         let audit = Audit {
             actor: checked.evidence().subject().clone(),
             action: action(),
@@ -654,12 +662,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 .map_err(Error::Retire)?;
         }
         slot.commit(proposal, plan, now).await?;
+        drop(slot);
         for id in gone.into_iter().chain(replaced_ids(rotation, &keys, now)) {
             // The rotation committed, so its result stands. The record decides which key signs, so a key that the
             // custody keeps after a refused delete signs nothing more.
-            let _kept = issuer.custody.delete(id);
+            let _kept = issuer.custody.delete(id).await;
         }
-        drop(slot);
         self.signing(now).await.map(|_| ())
     }
 }

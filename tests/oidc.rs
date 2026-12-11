@@ -143,9 +143,7 @@ fn custody() -> FileCustody {
 /// The client key `id` of `algorithm` in the file custody of the test process.
 fn client_key(id: &[u8; 16], algorithm: Algorithm) -> Handle {
     let mut random = ChaCha20Rng::from_seed([9; 32]);
-    custody()
-        .key(KeyId::from_bytes(*id), algorithm, &mut random)
-        .expect("a client key")
+    ready(custody().key(KeyId::from_bytes(*id), algorithm, &mut random)).expect("a client key")
 }
 
 /// The value of the parameter `name` of the form `form`, decoded, or `None`.
@@ -236,17 +234,15 @@ impl World {
     /// its binding and its authorization request.
     fn authorize(&mut self, issuer: &str, max_age: Option<Duration>, seconds: u64) -> (Binding, Authorization) {
         let site = Principal::Workload(Id::<Workload>::new("acme", "app").expect("an identifier"));
-        let (proposal, plan, login) = self
-            .rp
-            .start(
-                issuer,
-                Intent::SignIn(site),
-                max_age,
-                &self.custody,
-                at(seconds),
-                &mut self.random,
-            )
-            .expect("a start");
+        let start = self.rp.start(
+            issuer,
+            Intent::SignIn(site),
+            max_age,
+            &self.custody,
+            at(seconds),
+            &mut self.random,
+        );
+        let (proposal, plan, login) = ready(start).expect("a start");
         let outcome = self.commit(proposal, plan);
         login.release(&outcome).expect("an accepted start")
     }
@@ -261,9 +257,7 @@ impl World {
 
     /// The first token request of `exchange` at `seconds`.
     fn request(&mut self, exchange: &mut Exchange, seconds: u64) -> Request {
-        exchange
-            .request(&self.rp, None, &self.custody, at(seconds), &mut self.random)
-            .expect("a token request")
+        ready(exchange.request(&self.rp, None, &self.custody, at(seconds), &mut self.random)).expect("a token request")
     }
 
     fn callback(
@@ -814,7 +808,7 @@ fn discovery_for_another_issuer_installs_nothing_and_discovery_only_narrows_the_
     let refused = world
         .rp
         .start(A, Intent::SignIn(site), None, &world.custody, at(1), &mut world.random);
-    assert!(matches!(refused, Err(Error::Trust(trust::Error::Missing))));
+    assert!(matches!(ready(refused), Err(Error::Trust(trust::Error::Missing))));
     // The failed fetch waits for the retry time.
     assert!(matches!(world.due(30), Err(Refresh::Pending)));
 
@@ -1261,9 +1255,7 @@ fn a_use_dpop_nonce_refusal_gives_one_more_request_with_the_nonce() {
         .expect("a callback");
     let first = world.request(&mut exchange, 20);
     assert_eq!(
-        exchange
-            .request(&world.rp, None, &world.custody, at(20), &mut world.random)
-            .err(),
+        ready(exchange.request(&world.rp, None, &world.custody, at(20), &mut world.random)).err(),
         Some(Error::Requested)
     );
     let refusal =
@@ -1276,15 +1268,14 @@ fn a_use_dpop_nonce_refusal_gives_one_more_request_with_the_nonce() {
         exchange.finish(&world.rp, Ok(refused()), at(20)).err(),
         Some(Error::DpopNonce)
     );
-    let second = exchange
-        .request(
-            &world.rp,
-            Some("eyJ7S_zG.eyJH0-Z.HX4w-7v"),
-            &world.custody,
-            at(21),
-            &mut world.random,
-        )
-        .expect("one more request");
+    let second = ready(exchange.request(
+        &world.rp,
+        Some("eyJ7S_zG.eyJH0-Z.HX4w-7v"),
+        &world.custody,
+        at(21),
+        &mut world.random,
+    ))
+    .expect("one more request");
     let proof = second.dpop().expect("a proof");
     dpop_thumbprint(proof, 21);
     let payload = proof.split('.').nth(1).expect("claims");
@@ -1299,9 +1290,7 @@ fn a_use_dpop_nonce_refusal_gives_one_more_request_with_the_nonce() {
         Some(Error::DpopNonce)
     );
     assert_eq!(
-        exchange
-            .request(&world.rp, Some("another"), &world.custody, at(22), &mut world.random)
-            .err(),
+        ready(exchange.request(&world.rp, Some("another"), &world.custody, at(22), &mut world.random)).err(),
         Some(Error::Requested)
     );
 }

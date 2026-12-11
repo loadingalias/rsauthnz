@@ -51,7 +51,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// // 1. The destination gives the recipient of its custody. Carry its bytes to the source.
     /// let destination = custody(&destination_dir)?;
     /// let with = KeyId::from_bytes(*b"move recipient 1");
-    /// let recipient = destination.recipient(with, &mut rsauthnz::random::system())?;
+    /// let recipient = ready(destination.recipient(with, &mut rsauthnz::random::system()))?;
     ///
     /// // 2. The source closes its store and gives the stream. Carry the stream and the fingerprint to the destination.
     /// let mut export = ready(auth.export(&recipient, &source))?;
@@ -83,9 +83,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let signer = self.signing(now).await?.signer.clone();
         let mut random = self.random()?;
         let key = Item::Key(signer.algorithm());
+        let secret = Carried::new(custody, SITE_SECRET, Item::Secret, to, &mut random).await?;
         let keys = [
-            Carried::new(custody, SITE_SECRET, Item::Secret, to, &mut random)?,
-            Carried::new(&*issuer.custody, signer.id(), key, to, &mut random)?,
+            secret,
+            Carried::new(&*issuer.custody, signer.id(), key, to, &mut random).await?,
         ];
         let exporter =
             Exporter::new(self.authority().clone(), &self.inner.rp, &signer, self.limits()).map_err(Error::Export)?;
@@ -119,14 +120,14 @@ enum Carried {
 impl Carried {
     /// The key `id` of `item` in `custody`, sealed to `to`, or staying behind when the custody keeps it
     /// ([`custody::Error::Bound`]).
-    fn new<E>(
+    async fn new<E>(
         custody: &dyn Custody,
         id: KeyId,
         item: Item,
         to: &Recipient,
         random: &mut rscrypto::ChaCha20Rng,
     ) -> Result<Self, Error<E>> {
-        match custody.seal(id, item, to, random) {
+        match custody.seal(id, item, to, random).await {
             Ok(sealed) => Ok(Self::Sealed(sealed)),
             Err(custody::Error::Bound) => Ok(Self::Stays(id, item)),
             Err(error) => Err(Error::Custody(error)),
@@ -190,7 +191,8 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
             .expect("the export has a part to give")
             .finish(now)
             .map_err(Error::Export)?;
-        let signature = self.issuer.sign(&self.signer, unsigned.message(), random)?;
+        // The export holds the driver of the cut-over: the store is closed, so no commit of the site waits for it.
+        let signature = self.issuer.sign(&self.signer, unsigned.message(), random).await?;
         let (last, report) = unsigned.sign(&signature).map_err(Error::Export)?;
         part.extend(last);
         self.report = Some(report);
@@ -312,7 +314,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
                 (_, Some(IssuerCustody(issuer))) => &**issuer,
                 (_, None) => return Err(Error::NoIssuer),
             };
-            match custody.open(sealed, self.with, &mut random) {
+            match custody.open(sealed, self.with, &mut random).await {
                 // A custody that takes no key, such as a custody of the Secure Enclave, makes its own: as for a key
                 // that stays behind.
                 Err(custody::Error::Bound) => kept.push(sealed.id()),

@@ -81,8 +81,8 @@ use rscrypto::ChaCha20Rng;
 // provider takes ML-DSA-65. For a provider that takes only classical keys, name `Algorithm::Es256` here.
 let custody = FileCustody::open(&dir, Isolation::User)?;
 let mut random = ChaCha20Rng::from_seed([7; 32]);
-let client_key = custody.key(KeyId::from_bytes(*b"oidc-client-key1"), Algorithm::MlDsa65, &mut random)?;
-let dpop_key = custody.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::MlDsa65, &mut random)?;
+let client_key = custody.key(KeyId::from_bytes(*b"oidc-client-key1"), Algorithm::MlDsa65, &mut random).await?;
+let dpop_key = custody.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::MlDsa65, &mut random).await?;
 // Register this JWK set of the client key at the provider, or serve it at the `jwks_uri` of the client.
 let registration = jose::key_set(&[&client_key])?;
 assert!(registration.contains(r#""kty":"AKP""#));
@@ -231,7 +231,7 @@ most `retry` after the last fetch of the set.
 
 ## Start a sign-in
 
-1. Call `rp.start(issuer, intent, max_age, &custody, now, random)`. The custody signs the client assertion of the
+1. Call `rp.start(issuer, intent, max_age, &custody, now, random).await`. The custody signs the client assertion of the
    pushed request and the signed request, when they are on. The transaction holds the `Intent`, so its callback serves
    only that intent:
    - `Intent::SignIn(site)`: a sign-in to the account that links the provider identity.
@@ -283,7 +283,7 @@ callback again.
 
 ## Send the token request
 
-`exchange.request(&rp, None, &custody, now, random)` gives the token `Request`. The custody signs its client assertion
+`exchange.request(&rp, None, &custody, now, random).await` gives the token `Request`. The custody signs its client assertion
 and its DPoP proof. Send a `POST` to `request.url()`, with:
 
 - `Content-Type: application/x-www-form-urlencoded` and `Accept: application/json`.
@@ -307,7 +307,7 @@ A provider can ask for a DPoP nonce ([RFC 9449, section 8](https://www.rfc-edito
 answers `400` with the error `use_dpop_nonce` and a `DPoP-Nonce` field, and the finish gives `Error::DpopNonce`. This
 answer is a refusal, so it spent no code:
 
-1. Call `exchange.request(&rp, Some(nonce), &custody, now, random)` with the value of the `DPoP-Nonce` field. It gives
+1. Call `exchange.request(&rp, Some(nonce), &custody, now, random).await` with the value of the `DPoP-Nonce` field. It gives
    one more request, whose proof holds the nonce.
 2. Send it, and give the result to `exchange.finish` again. A second `Error::DpopNonce` gives no more requests: the
    human starts again.

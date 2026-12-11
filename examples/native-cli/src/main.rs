@@ -62,13 +62,13 @@ fn main() -> Result<(), Failure> {
     journey(dir, random)
 }
 
-/// The output of `future`. The futures of the memory binding are ready at their first poll.
+/// The output of `future`. The futures of the memory binding and of the file custody are ready at their first poll.
 fn ready<F: Future>(future: F) -> F::Output {
     match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,
     }
-    .expect("the memory binding does no I/O")
+    .expect("the memory binding and the file custody wait for no I/O")
 }
 
 /// Gives each effect of the driver to the memory binding, until the driver waits. The binding reads the system clock
@@ -139,7 +139,8 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
     println!("The store is the memory binding: a restart of this process loses each record.");
 
     // 1. The local owner opens the authority, with its issuer key in custody. Only the host builds the grant.
-    let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+    let id = KeyId::random(&mut random);
+    let issuer = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random))?;
     let grant = HostGrant {
         owner: Id::new("acme", "owner")?,
         origin: Id::new("acme", "build-app")?,
@@ -160,7 +161,8 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
 
     // 3. The CLI enrolls its key in custody before it submits the value. Thus a bootstrap that commits binds a key
     // that the CLI has, also if the CLI does not get the response.
-    let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+    let id = KeyId::random(&mut random);
+    let key = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random))?;
     let holder: [u8; 2017] = key.public_key().as_slice().try_into()?;
     println!("3. The CLI enrolled its key in custody. {}", custody.report().owner);
 
@@ -168,12 +170,12 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
     let value = Bootstrap::parse(&text)?;
     let serial = Serial(driver.allocate()?);
     let pending = ready(authority.bootstrap(&mut memory, &value, &holder, serial, now))?;
-    let signature = custody.sign(
+    let signature = ready(custody.sign(
         &issuer,
         Algorithm::MlDsa65EcdsaP256,
         &pending.to_be_signed(),
         &mut random,
-    )?;
+    ))?;
     let bootstrap = pending.finish(&signature, OperationId::new(b"bootstrap-1")?)?;
     let credential = artifact(commit(&mut memory, &mut driver, bootstrap)?)?;
     let bytes = credential.len();
@@ -202,7 +204,15 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
         }
     };
     let first = Call::new(challenge, OperationId::new(b"call-1")?, &Value::Text("status"), limits)?;
-    let proof = cli::prove(&custody, &key, &credential, origin, &first, now, &mut random)?;
+    let proof = ready(cli::prove(
+        &custody,
+        &key,
+        &credential,
+        origin,
+        &first,
+        now,
+        &mut random,
+    ))?;
     // The authority makes the call again from what it received. One commit admits it and consumes the challenge.
     let (proposal, admission) = ready(authority.admit(&mut memory, &credential, &proof, &first, now, &mut random))?;
     let outcome = commit(&mut memory, &mut driver, (proposal, Plan::default()))?;
@@ -222,15 +232,23 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
     // 8. The next call uses the challenge that the commit of call 1 wrote, with no new issue.
     let challenge = admitted.next();
     let second = Call::new(challenge, OperationId::new(b"call-2")?, &Value::Text("deploy"), limits)?;
-    let proof = cli::prove(&custody, &key, &credential, origin, &second, now, &mut random)?;
+    let proof = ready(cli::prove(
+        &custody,
+        &key,
+        &credential,
+        origin,
+        &second,
+        now,
+        &mut random,
+    ))?;
     let (proposal, admission) = ready(authority.admit(&mut memory, &credential, &proof, &second, now, &mut random))?;
     let outcome = commit(&mut memory, &mut driver, (proposal, Plan::default()))?;
     admission.release(&outcome).ok_or("call 2 was not admitted")?;
     println!("8. Call 2 (deploy) used the challenge that call 1 gave, and the authority admitted it.");
 
     // 9. Cleanup: delete each key from custody, then remove the empty directory.
-    custody.delete(key.id())?;
-    custody.delete(issuer.id())?;
+    ready(custody.delete(key.id()))?;
+    ready(custody.delete(issuer.id()))?;
     fs::remove_dir(dir)?;
     println!("9. The CLI and the authority deleted their keys, and the example removed its key directory.");
     Ok(())

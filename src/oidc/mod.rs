@@ -51,14 +51,19 @@
 //! use rsauthnz::trust::Freshness;
 //! use rscrypto::ChaCha20Rng;
 //!
+//! # fn ready<T>(future: impl Future<Output = T>) -> T {
+//! #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
+//! #     output
+//! # }
+//! # ready(async {
 //! # let dir = std::env::temp_dir().join(format!("rsauthnz-oidc-example-{}", std::process::id()));
 //! # std::fs::create_dir(&dir)?;
 //! // The client key and the DPoP key of the issuer. The custody opens each one, or makes it at the first run. This
 //! // provider takes ML-DSA-65. For a provider that takes only classical keys, name `Algorithm::Es256` here.
 //! let custody = FileCustody::open(&dir, Isolation::User)?;
 //! let mut random = ChaCha20Rng::from_seed([7; 32]);
-//! let client_key = custody.key(KeyId::from_bytes(*b"oidc-client-key1"), Algorithm::MlDsa65, &mut random)?;
-//! let dpop_key = custody.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::MlDsa65, &mut random)?;
+//! let client_key = custody.key(KeyId::from_bytes(*b"oidc-client-key1"), Algorithm::MlDsa65, &mut random).await?;
+//! let dpop_key = custody.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::MlDsa65, &mut random).await?;
 //! // Register this JWK set of the client key at the provider, or serve it at the `jwks_uri` of the client.
 //! let registration = jose::key_set(&[&client_key])?;
 //! assert!(registration.contains(r#""kty":"AKP""#));
@@ -89,6 +94,8 @@
 //! };
 //! assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configuration");
 //! # std::fs::remove_dir_all(&dir)?;
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! # })?;
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
@@ -1084,7 +1091,7 @@ impl RelyingParty {
     /// empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails the
     /// [text check](crate::text::check). [`Error::Custody`] if the custody refuses a signature. [`Error::Time`] if `now`
     /// has no bound or a time overflows, and [`Error::Transition`] for the proposal.
-    pub fn start(
+    pub async fn start(
         &self,
         issuer: &str,
         intent: Intent<'_>,
@@ -1169,7 +1176,10 @@ impl RelyingParty {
                 data: data.into_boxed_slice(),
             })
             .map_err(Error::Transition)?;
-        let authorization = issuer.authorization(endpoints, &binding, max_age, custody, now, random)?;
+        let parameters = issuer.parameters(&binding, max_age);
+        let authorization = issuer
+            .authorization(endpoints, parameters, custody, now, random)
+            .await?;
         Ok((
             proposal,
             Plan::default(),
@@ -1372,27 +1382,26 @@ impl Issuer {
         parameters
     }
 
-    /// The authorization request of `binding` at the endpoints `endpoints`: its address, or with [`Par::Pushed`] its
-    /// pushed request. With [`Jar::Signed`], the request is the client ID and a request object of its parameters.
-    fn authorization(
+    /// The authorization request of the parameters `parameters` ([`Self::parameters`]) at the endpoints `endpoints`: its
+    /// address, or with [`Par::Pushed`] its pushed request. With [`Jar::Signed`], the request is the client ID and a
+    /// request object of the parameters. It takes no binding: a secret must not wait with a signature of custody.
+    async fn authorization(
         &self,
         endpoints: &Endpoints,
-        binding: &Binding,
-        max_age: Option<Duration>,
+        parameters: Vec<(&'static str, Param)>,
         custody: &dyn Custody,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<Authorization, Error> {
-        let parameters = self.parameters(binding, max_age);
         let request = match self.client.jar {
             Jar::Off => parameters,
-            Jar::Signed => vec![
-                ("client_id", Param::Text(self.client_id.to_string())),
-                (
-                    "request",
-                    Param::Text(self.request_object(endpoints, &parameters, custody, now, random)?),
-                ),
-            ],
+            Jar::Signed => {
+                let object = self.request_object(endpoints, &parameters, custody, now, random);
+                vec![
+                    ("client_id", Param::Text(self.client_id.to_string())),
+                    ("request", Param::Text(object.await?)),
+                ]
+            }
         };
         let start = |url: &str| {
             let mut url = String::from(url);
@@ -1412,7 +1421,8 @@ impl Issuer {
         let Some(par) = &endpoints.par else {
             return Ok(Authorization::Redirect(form.into_string()));
         };
-        let authorization = self.authenticate(&mut form, endpoints, custody, now, random)?;
+        let assertion = self.assertion(endpoints, custody, now, random).await?;
+        let authorization = self.authenticate(&mut form, assertion.as_deref())?;
         // FAPI 2.0: the browser takes only the client ID and the `request_uri`.
         let mut url = start(&endpoints.authorization);
         url.pair("client_id", &self.client_id);
@@ -1429,7 +1439,7 @@ impl Issuer {
 
     /// The request object of `parameters` (RFC 9101): a JWT of the client key, for the issuer, that ends with the
     /// login transaction.
-    fn request_object(
+    async fn request_object(
         &self,
         endpoints: &Endpoints,
         parameters: &[(&str, Param)],
@@ -1462,20 +1472,21 @@ impl Issuer {
         .expect("the claims of the bounded configuration fit");
         let kid = jose::thumbprint(&required(key));
         let header = format!(r#"{{"alg":"{name}","kid":"{kid}","typ":"oauth-authz-req+jwt"}}"#);
-        jose::sign_with(custody, key, &header, claims.as_bytes(), random).map_err(Error::Custody)
+        jose::sign_with(custody, key, &header, claims.as_bytes(), random)
+            .await
+            .map_err(Error::Custody)
     }
 
-    /// Adds the client authentication of the issuer to `form`, and gives the `Authorization` field of
-    /// `client_secret_basic`. With `private_key_jwt`, the client assertion is a JWT of the client key for the issuer
-    /// identifier, which ends after [`ASSERTION_LIFETIME`]. Run it in [`cleared`]: `form` holds the secret.
-    fn authenticate(
+    /// The client assertion of `private_key_jwt`: a JWT of the client key for the issuer identifier, which ends after
+    /// [`ASSERTION_LIFETIME`], or `None` for a client with a secret. It reads no secret of the request, so the signature
+    /// of custody waits with no secret.
+    async fn assertion(
         &self,
-        form: &mut Form,
         endpoints: &Endpoints,
         custody: &dyn Custody,
         now: Reading,
         random: &mut ChaCha20Rng,
-    ) -> Result<Option<SecretVec>, Error> {
+    ) -> Result<Option<String>, Error> {
         match &self.client.auth {
             Auth::Key(key) => {
                 let name = endpoints.client.ok_or(Error::Config)?;
@@ -1494,13 +1505,24 @@ impl Issuer {
                 })
                 .expect("the claims of the bounded configuration fit");
                 let header = format!(r#"{{"alg":"{name}","kid":"{}"}}"#, jose::thumbprint(&required(key)));
-                let assertion =
-                    jose::sign_with(custody, key, &header, claims.as_bytes(), random).map_err(Error::Custody)?;
+                let assertion = jose::sign_with(custody, key, &header, claims.as_bytes(), random).await;
+                assertion.map(Some).map_err(Error::Custody)
+            }
+            Auth::Post(_) | Auth::Basic(_) => Ok(None),
+        }
+    }
+
+    /// Adds the client authentication of the issuer to `form`, and gives the `Authorization` field of
+    /// `client_secret_basic`. With `private_key_jwt`, it adds the client assertion `assertion` ([`Self::assertion`]).
+    /// Run it in [`cleared`]: `form` holds the secret.
+    fn authenticate(&self, form: &mut Form, assertion: Option<&str>) -> Result<Option<SecretVec>, Error> {
+        match &self.client.auth {
+            Auth::Key(_) => {
                 form.pair(
                     "client_assertion_type",
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 );
-                form.pair("client_assertion", &assertion);
+                form.pair("client_assertion", assertion.ok_or(Error::Config)?);
                 Ok(None)
             }
             Auth::Post(text) => {
@@ -1531,9 +1553,9 @@ impl Issuer {
     }
 
     /// The token request of the grant `grant` at the endpoints `endpoints`, with the client authentication, and with a
-    /// DPoP proof that holds `nonce` when the provider gave one. Run it in [`cleared`]: the body holds the code, the
-    /// PKCE verifier, and the client secret.
-    fn token_request(
+    /// DPoP proof that holds `nonce` when the provider gave one. Custody signs first. Then the body, which holds the
+    /// code, the PKCE verifier, and the client secret, is made in a [`cleared`] frame with no wait.
+    async fn token_request(
         &self,
         endpoints: &Endpoints,
         grant: &SecretVec,
@@ -1542,27 +1564,31 @@ impl Issuer {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<Request, Error> {
-        let mut form = Form::new(String::new());
-        form.raw(core::str::from_utf8(grant.as_bytes()).expect("the grant is a form"));
-        if !matches!(self.client.auth, Auth::Basic(_)) {
-            form.pair("client_id", &self.client_id);
-        }
-        let authorization = self.authenticate(&mut form, endpoints, custody, now, random)?;
+        let assertion = self.assertion(endpoints, custody, now, random).await?;
         let dpop = match (&self.client.dpop, endpoints.dpop) {
-            (Some(key), Some(name)) => Some(
-                dpop::sign(custody, key, name, &endpoints.token, nonce, now, random).map_err(|error| match error {
+            (Some(key), Some(name)) => {
+                let proof = dpop::sign(custody, key, name, &endpoints.token, nonce, now, random).await;
+                Some(proof.map_err(|error| match error {
                     dpop::Error::Custody(error) => Error::Custody(error),
                     _ => Error::Config,
-                })?,
-            ),
+                })?)
+            }
             (Some(_), None) => return Err(Error::Config),
             (None, _) => None,
         };
-        Ok(Request {
-            url: endpoints.token.clone(),
-            authorization,
-            dpop,
-            body: SecretVec::from_vec(form.into_string().into_bytes()),
+        cleared(|| {
+            let mut form = Form::new(String::new());
+            form.raw(core::str::from_utf8(grant.as_bytes()).expect("the grant is a form"));
+            if !matches!(self.client.auth, Auth::Basic(_)) {
+                form.pair("client_id", &self.client_id);
+            }
+            let authorization = self.authenticate(&mut form, assertion.as_deref())?;
+            Ok(Request {
+                url: endpoints.token.clone(),
+                authorization,
+                dpop,
+                body: SecretVec::from_vec(form.into_string().into_bytes()),
+            })
         })
     }
 }
@@ -1612,7 +1638,7 @@ enum Document {
 /// The secret of a login transaction: 32 random bytes in a cookie of the browser. `state`, `nonce`, and the PKCE
 /// verifier each are an HMAC-SHA256 tag of it, so the store keeps no secret, and only the browser that started the
 /// transaction can finish it. `Debug` does not show it, and its memory is cleared when it drops.
-pub struct Binding(SecretBytes<32>);
+pub struct Binding(Box<SecretBytes<32>>);
 
 impl Binding {
     /// The binding of `bytes`, such as the value of the cookie.
@@ -1624,7 +1650,8 @@ impl Binding {
             secret.copy_from_slice(&bytes);
             Ok::<_, !>(())
         });
-        Self(secret)
+        // In a box, so a move of the binding copies no secret: the start waits for custody with the binding.
+        Self(Box::new(secret))
     }
 
     /// The bytes of the binding, for the cookie.
@@ -1879,7 +1906,7 @@ impl Exchange {
     /// [`NONCE_BYTES_MAX`], or not of the characters of RFC 9449. [`Error::Custody`] if the custody refuses a signature.
     /// [`Error::Trust`] if the discovery document of the issuer is missing or stale, [`Error::Record`] if `rp` no
     /// longer has the issuer, and [`Error::Time`] if a time overflows.
-    pub fn request(
+    pub async fn request(
         &mut self,
         rp: &RelyingParty,
         nonce: Option<&str>,
@@ -1902,7 +1929,8 @@ impl Exchange {
         };
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let endpoints = issuer.endpoints(now)?;
-        let request = cleared(|| issuer.token_request(endpoints, &self.grant, nonce, custody, now, random))?;
+        let request = issuer.token_request(endpoints, &self.grant, nonce, custody, now, random);
+        let request = request.await?;
         self.sent = next;
         if issuer.client.key().is_some() {
             self.ran |= Protection::PrivateKeyJwt.bit();
@@ -2410,8 +2438,8 @@ impl Recover for Error {
             | Self::Discovered
             | Self::Trust(_)
             | Self::Unsupported(_)
-            | Self::Requested
-            | Self::Custody(_) => Recovery::Refuse,
+            | Self::Requested => Recovery::Refuse,
+            Self::Custody(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Malformed
             | Self::State

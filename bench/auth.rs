@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use criterion::{BatchSize, Criterion};
 use rsauthnz::auth::Auth;
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId, Report};
+use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId, Operation, Report};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::{ChaCha20Rng, SecretBytes};
@@ -69,34 +69,36 @@ impl Custody for Vault {
         }
     }
 
-    fn enroll(&self, _: KeyId, _: Algorithm, _: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        Err(custody::Error::Algorithm)
+    fn enroll<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
     }
 
-    fn rotate(&self, _: &Handle, _: KeyId, _: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        Err(custody::Error::Algorithm)
+    fn rotate<'a>(&'a self, _: &'a Handle, _: KeyId, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
     }
 
-    fn sign(&self, _: &Handle, _: Algorithm, _: &[u8], _: &mut ChaCha20Rng) -> Result<Vec<u8>, custody::Error> {
-        Err(custody::Error::Algorithm)
+    fn sign<'a>(&'a self, _: &'a Handle, _: Algorithm, _: &'a [u8], _: &'a mut ChaCha20Rng) -> Operation<'a, Vec<u8>> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
     }
 
-    fn delete(&self, _: KeyId) -> Result<(), custody::Error> {
-        Err(custody::Error::Unknown)
+    fn delete(&self, _: KeyId) -> Operation<'_, ()> {
+        Box::pin(async { Err(custody::Error::Unknown) })
     }
 
-    fn key(&self, _: KeyId, _: Algorithm, _: &mut ChaCha20Rng) -> Result<Handle, custody::Error> {
-        Err(custody::Error::Algorithm)
+    fn key<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
     }
 
-    fn secret(&self, _: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, custody::Error> {
-        let mut held = self.0.lock().expect("the vault");
-        let secret = held.get_or_insert_with(|| {
-            let mut secret = [0; 32];
-            random.fill_bytes(&mut secret);
-            secret
-        });
-        Ok(SecretBytes::new(*secret))
+    fn secret<'a>(&'a self, _: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+        Box::pin(async move {
+            let mut held = self.0.lock().expect("the vault");
+            let secret = held.get_or_insert_with(|| {
+                let mut secret = [0; 32];
+                random.fill_bytes(&mut secret);
+                secret
+            });
+            Ok(SecretBytes::new(*secret))
+        })
     }
 }
 

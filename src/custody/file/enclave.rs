@@ -15,7 +15,7 @@ use crate::clear::cleared;
 use crate::crypto::secret::SecretKey;
 use crate::crypto::{Algorithm, Verifier};
 use crate::custody::macos::EnclaveKey;
-use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId, Recipient, Report, Sealed};
+use crate::custody::{Custody, Error, Handle, Isolation, Item, KeyId, Operation, Recipient, Report, Sealed};
 
 /// The most bytes of the wrapped form of an enclave key. The Secure Enclave of macOS 27 gives 324.
 const WRAPPED_MAX: usize = 1_024;
@@ -40,6 +40,11 @@ const WRAPPED_MAX: usize = 1_024;
 /// use rsauthnz::limits::{Limits, SignatureBudget};
 /// use rscrypto::ChaCha20Rng;
 ///
+/// # fn ready<T>(future: impl Future<Output = T>) -> T {
+/// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
+/// #     output
+/// # }
+/// # ready(async {
 /// let dir = std::env::temp_dir().join(format!("rsauthnz-enclave-example-{}", std::process::id()));
 /// std::fs::create_dir(&dir)?;
 /// // Only for this example: take the seed from the entropy source of the host.
@@ -47,15 +52,17 @@ const WRAPPED_MAX: usize = 1_024;
 ///
 /// let custody = EnclaveCustody::open(&dir, Isolation::User)?;
 /// let id = KeyId::random(&mut random);
-/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 /// let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 ///
-/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 /// let mut budget = SignatureBudget::new(&Limits::default());
 /// assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 ///
-/// custody.delete(id)?;
+/// custody.delete(id).await?;
 /// std::fs::remove_dir(&dir)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
@@ -149,94 +156,110 @@ impl Custody for EnclaveCustody {
         Self::REPORT
     }
 
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
-        let key = Self::make(random, |parts, _| self.files.create(&self.path(id), parts))?;
-        Ok(Handle { id, key })
-    }
-
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        self.load(from)?;
-        self.enroll(id, from.algorithm(), random)
-    }
-
-    fn sign(
-        &self,
-        handle: &Handle,
-        algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, Error> {
-        let Verifier::MlDsa65EcdsaP256(public) = &handle.key else {
-            return Err(Error::Algorithm);
-        };
-        (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
-        cleared(|| {
-            let (key, enclave) = self.load(handle)?;
-            let SecretKey::MlDsa65(key) = key else {
-                return Err(Error::Mismatch);
-            };
-            // COSE and JOSE sign with the empty context, as the software custody does.
-            let pending = MlDsa65EcdsaP256PendingSignature::new(message, &[]).map_err(|_| Error::Crypto)?;
-            let ml_dsa = key.sign_with(pending.representative(), MlDsa65EcdsaP256::LABEL, |out| {
-                random.fill_bytes(out);
-                Ok(())
-            });
-            let ml_dsa = ml_dsa.map_err(|_| Error::Crypto)?;
-            let ecdsa = enclave.sign(pending.representative())?;
-            let ecdsa = EcdsaP256Signature::from_der(ecdsa.bytes()).map_err(|_| Error::Crypto)?;
-            let signature = pending.finish(public, &ml_dsa, &ecdsa).map_err(|_| Error::Mismatch)?;
-            Ok(signature.as_bytes().to_vec())
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
+            let key = Self::make(random, |parts, _| self.files.create(&self.path(id), parts))?;
+            Ok(Handle { id, key })
         })
     }
 
-    fn delete(&self, id: KeyId) -> Result<(), Error> {
-        std::fs::remove_file(self.path(id)).map_err(super::unknown)?;
-        super::os::sync_dir(&self.files.dir)
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            self.load(from)?;
+            self.enroll(id, from.algorithm(), random).await
+        })
     }
 
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
+        algorithm: Algorithm,
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async move {
+            let Verifier::MlDsa65EcdsaP256(public) = &handle.key else {
+                return Err(Error::Algorithm);
+            };
+            (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
+            cleared(|| {
+                let (key, enclave) = self.load(handle)?;
+                let SecretKey::MlDsa65(key) = key else {
+                    return Err(Error::Mismatch);
+                };
+                // COSE and JOSE sign with the empty context, as the software custody does.
+                let pending = MlDsa65EcdsaP256PendingSignature::new(message, &[]).map_err(|_| Error::Crypto)?;
+                let ml_dsa = key.sign_with(pending.representative(), MlDsa65EcdsaP256::LABEL, |out| {
+                    random.fill_bytes(out);
+                    Ok(())
+                });
+                let ml_dsa = ml_dsa.map_err(|_| Error::Crypto)?;
+                let ecdsa = enclave.sign(pending.representative())?;
+                let ecdsa = EcdsaP256Signature::from_der(ecdsa.bytes()).map_err(|_| Error::Crypto)?;
+                let signature = pending.finish(public, &ml_dsa, &ecdsa).map_err(|_| Error::Mismatch)?;
+                Ok(signature.as_bytes().to_vec())
+            })
+        })
+    }
+
+    fn delete(&self, id: KeyId) -> Operation<'_, ()> {
+        Box::pin(async move {
+            std::fs::remove_file(self.path(id)).map_err(super::unknown)?;
+            super::os::sync_dir(&self.files.dir)
+        })
+    }
+
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
         self.files.secret(id, random)
     }
 
     /// Opens the key file of `id`, or makes a key and links the key file to its file, as [`FileCustody`] makes a key.
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
-        match self.read(id) {
-            Err(Error::Unknown) => {}
-            opened => {
-                return opened.and_then(|(key, enclave)| {
-                    Ok(Handle {
-                        id,
-                        key: verifier(&key, &enclave)?,
-                    })
-                });
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
+            match self.read(id) {
+                Err(Error::Unknown) => {}
+                opened => {
+                    return opened.and_then(|(key, enclave)| {
+                        Ok(Handle {
+                            id,
+                            key: verifier(&key, &enclave)?,
+                        })
+                    });
+                }
             }
-        }
-        Self::make(random, |parts, random| {
-            self.files.link_new(&self.path(id), random, parts)
-        })?;
-        let (key, enclave) = self.read(id)?;
-        Ok(Handle {
-            id,
-            key: verifier(&key, &enclave)?,
+            Self::make(random, |parts, random| {
+                self.files.link_new(&self.path(id), random, parts)
+            })?;
+            let (key, enclave) = self.read(id)?;
+            Ok(Handle {
+                id,
+                key: verifier(&key, &enclave)?,
+            })
         })
     }
 
     /// Seals a secret as [`FileCustody`] does. A key refuses with [`Error::Bound`]: its P-256 half cannot leave the
     /// enclave.
-    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
+    fn seal<'a>(
+        &'a self,
+        id: KeyId,
+        item: Item,
+        to: &'a Recipient,
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Sealed> {
         match item {
             Item::Secret => self.files.seal(id, item, to, random),
-            Item::Key(_) => Err(Error::Bound),
+            Item::Key(_) => Box::pin(async { Err(Error::Bound) }),
         }
     }
 
     /// Opens a secret as [`FileCustody`] does. A key refuses with [`Error::Bound`]: the enclave takes no key.
-    fn open(&self, sealed: &Sealed, with: KeyId, random: &mut ChaCha20Rng) -> Result<(), Error> {
+    fn open<'a>(&'a self, sealed: &'a Sealed, with: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, ()> {
         match sealed.item() {
             Item::Secret => self.files.open(sealed, with, random),
-            Item::Key(_) => Err(Error::Bound),
+            Item::Key(_) => Box::pin(async { Err(Error::Bound) }),
         }
     }
 }

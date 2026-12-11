@@ -11,7 +11,8 @@
 //!   the rules of several application servers, so a pool adds no rule to the commit protocol. A request that finds no
 //!   free driver waits in a queue of [`Admission::waiting_max`] places, and at that limit it refuses with
 //!   [`Error::Overload`]. A sign-in and an approval also take a place of their passkey, at most
-//!   [`Admission::share_max`]. A store with one writer has a pool of one.
+//!   [`Admission::share_max`]. A store with one writer has a pool of one. A request holds no driver while the custody
+//!   of the issuer signs or makes a key, so a custody that waits, such as a key service, delays no other commit.
 //! - **Entropy.** `Auth` takes one root generator ([`Builder::random`], by default [`random::system`](crate::random::system)). It derives the
 //!   generator of each driver and of each request from it with [`ChaCha20Rng::child`], so one seed replays the whole
 //!   stack. In a copy of the process that a fork made, each draw refuses with [`Error::Fork`], so a child never repeats
@@ -307,7 +308,7 @@ impl Builder {
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn issuer(mut self, custody: impl Custody + Send + Sync + 'static) -> Self {
+    pub fn issuer(mut self, custody: impl Custody + 'static) -> Self {
         self.issuer = Some(IssuerCustody(Box::new(custody)));
         self
     }
@@ -505,7 +506,7 @@ impl Builder {
         let form = Value::Array(vec![Value::Text(FORM), authority.to_cbor(), Value::Text(rp_id)]);
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
-        let secret = custody.secret(SITE_SECRET, &mut setup).map_err(Error::Custody)?;
+        let secret = custody.secret(SITE_SECRET, &mut setup).await.map_err(Error::Custody)?;
         let (rp, check, pairing, refresh, assertion_seed) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
@@ -819,14 +820,13 @@ async fn site<S: Store + Journal>(
         let mut keys = None;
         if let Some(custody) = issuer {
             let read = issuer::Keys::read(named.as_ref(), limits).ok_or(Error::Issuer)?;
-            let mut key = |id| {
-                custody
-                    .key(id, crate::crypto::Algorithm::default(), random)
-                    .map_err(Error::Custody)
+            let mut key = async |id| {
+                let key = custody.key(id, crate::crypto::Algorithm::default(), random);
+                key.await.map_err(Error::Custody)
             };
             keys = Some(match read.signing(now) {
                 None => {
-                    let first = issuer::Keys::first(&key(ISSUER_KEY)?);
+                    let first = issuer::Keys::first(&key(ISSUER_KEY).await?);
                     first.write(
                         issuer_key.clone(),
                         &site_id(),
@@ -837,7 +837,7 @@ async fn site<S: Store + Journal>(
                     first
                 }
                 Some(_) if moved.issuer => {
-                    let moved = read.moved(&key(read.next_id())?, now)?;
+                    let moved = read.moved(&key(read.next_id()).await?, now)?;
                     moved.write(
                         issuer_key.clone(),
                         &site_id(),
@@ -849,7 +849,7 @@ async fn site<S: Store + Journal>(
                 }
                 Some(signing) => {
                     // The custody must hold the key that signs now: a server with another custody refuses.
-                    (key(signing.id())?.public_key() == signing.public_key()).ok_or(Error::Issuer)?;
+                    (key(signing.id()).await?.public_key() == signing.public_key()).ok_or(Error::Issuer)?;
                     read
                 }
             });
@@ -1464,7 +1464,7 @@ pub enum Error<E> {
     /// its cookie.
     SignedOut,
     /// The custody refused an operation on the site secret or the issuer key, such as the seal of a key that cannot
-    /// leave it.
+    /// leave it. With [`custody::Error::Unavailable`], the custody cannot serve now: send the request again later.
     Custody(custody::Error),
     /// An export or an import of a move refused ([`crate::export`]).
     Export(crate::export::Error),
@@ -1508,8 +1508,8 @@ pub enum Error<E> {
 }
 
 impl<E> Recover for Error<E> {
-    /// [`Recovery::Restart`] for an overload, an early sign-in, and a failed read, the recovery of the cause of each
-    /// refusal of an operation, and [`Recovery::Refuse`] for a value of the host.
+    /// [`Recovery::Restart`] for an overload, an early sign-in, a failed read, and a custody that cannot serve now, the
+    /// recovery of the cause of each refusal of an operation, and [`Recovery::Refuse`] for a value of the host.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Overload | Self::Early(_) | Self::Trust(_) | Self::Store(_) => Recovery::Restart,
@@ -1526,9 +1526,9 @@ impl<E> Recover for Error<E> {
             | Self::Workload
             | Self::Credential(_)
             | Self::SignedOut
-            | Self::Custody(_)
             | Self::Export(_)
             | Self::Profile(_) => Recovery::Refuse,
+            Self::Custody(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
             Self::Passkey(error) => error.recovery(),
             Self::Session(error) => error.recovery(),

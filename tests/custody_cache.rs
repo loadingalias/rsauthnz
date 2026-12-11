@@ -8,6 +8,8 @@
 
 use core::hint::black_box;
 use core::mem::DropGuard;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use std::thread;
 
 use rsauthnz::crypto::Algorithm;
@@ -26,6 +28,14 @@ const SEED: [u8; 32] = [8; 32];
 const IDS: [KeyId; 2] = [KeyId::from_bytes([1; 16]), KeyId::from_bytes([2; 16])];
 /// The most bytes that one copy through the OS reads: a multiple of `PART`.
 const CHUNK: usize = 1 << 16;
+
+/// The output of a custody operation: a native custody waits for nothing, so its future is ready at its first poll.
+fn ready<F: Future>(operation: F) -> F::Output {
+    match pin!(operation).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("a native custody waits for nothing"),
+    }
+}
 
 #[test]
 fn keychain_custody_leaves_no_key_bytes_in_the_process() {
@@ -73,15 +83,15 @@ fn keychain_custody_leaves_no_key_bytes_in_the_process() {
             // The guard deletes each key if a step fails, so the test leaves no item in the keychain.
             let custody = DropGuard::new(custody, |custody| {
                 for id in IDS {
-                    custody.delete(id).unwrap_or_default();
+                    ready(custody.delete(id)).unwrap_or_default();
                 }
             });
             let mut random = ChaCha20Rng::from_seed(SEED);
-            let handle = custody.enroll(IDS[0], algorithm, &mut random).unwrap();
-            custody.sign(&handle, algorithm, b"message", &mut random).unwrap();
-            custody.rotate(&handle, IDS[1], &mut random).unwrap();
+            let handle = ready(custody.enroll(IDS[0], algorithm, &mut random)).unwrap();
+            ready(custody.sign(&handle, algorithm, b"message", &mut random)).unwrap();
+            ready(custody.rotate(&handle, IDS[1], &mut random)).unwrap();
             for id in IDS {
-                custody.delete(id).unwrap();
+                ready(custody.delete(id)).unwrap();
             }
             handle.public_key()
         })

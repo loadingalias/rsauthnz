@@ -252,7 +252,8 @@ impl Enrollment {
         (!directory.exists())
             .then_some(())
             .ok_or("the agent directory exists: give a new one")?;
-        let keys = Keys::open(directory, KEY_FILE, random).map_err(|error| error.to_string())?;
+        let keys = Keys::open(directory, KEY_FILE, random).await;
+        let keys = keys.map_err(|error| error.to_string())?;
         let listener = TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let loopback = format!("http://127.0.0.1:{}{LOOPBACK_PATH}", listener.local_addr()?.port());
         let key = base64url(&keys.handle.public_key())?;
@@ -363,8 +364,9 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the files and of custody.
-    pub fn open(directory: &Path, client: Client, mut random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        let keys = Keys::open(directory, KEY_FILE, &mut random).map_err(|error| error.to_string())?;
+    pub async fn open(directory: &Path, client: Client, mut random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
+        let keys = Keys::open(directory, KEY_FILE, &mut random).await;
+        let keys = keys.map_err(|error| error.to_string())?;
         let agent = std::fs::read_to_string(directory.join(AGENT_FILE))?;
         Self::with(keys, &agent, client, random, clock)
     }
@@ -403,9 +405,10 @@ impl Agent {
     }
 
     /// The signature of `message` by the agent key in custody.
-    fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
+    async fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
         let Keys { custody, handle } = &self.keys;
-        Ok(custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random)?)
+        let signature = custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random);
+        Ok(signature.await?)
     }
 
     /// The credential of the agent under its grant, which the record gives for a proof by the current key. It lives at
@@ -420,7 +423,7 @@ impl Agent {
         let mut nonce = [0; 32];
         self.random.fill_bytes(&mut nonce);
         let draft = ProofDraft::new(&trusted, &statement, &audience, &nonce, (self.clock)())?;
-        let signature = self.sign(&draft.to_be_signed())?;
+        let signature = self.sign(&draft.to_be_signed()).await?;
         let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
         let (agent, audience) = (self.id.to_string(), audience.to_string());
         let (nonce, proof) = (base64url(&nonce)?, base64url(&proof)?);
@@ -473,7 +476,7 @@ impl Agent {
         self.random.fill_bytes(&mut nonce);
         let now = (self.clock)();
         let draft = signature_draft(&trusted, &credential, &request, &nonce, SIGNATURE_LIFETIME, now)?;
-        let signature = self.sign(draft.to_be_signed())?;
+        let signature = self.sign(draft.to_be_signed()).await?;
         let signed = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
         add_signature(request.headers_mut(), &signed);
         Ok(request)
@@ -578,7 +581,7 @@ impl Bedside<'_> {
             credential,
             &trusted,
         )?;
-        let signature = self.agent.sign(&input)?;
+        let signature = self.agent.sign(&input).await?;
         let len = u32::try_from(credential.len())?;
         let proof = [&len.to_be_bytes(), credential, &signature].concat();
         self.link.send(Frame::Proof, &proof).await?;

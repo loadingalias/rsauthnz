@@ -71,7 +71,7 @@ Each certificate that is not self-signed also has the `authorityKeyIdentifier` o
 2. Call `Draft::new(&fields, &issuer, &authority)`. `issuer` is the `PublicKey` of the issuer, and `authority` owns
    the issuance record.
 3. Sign `draft.to_be_signed()` with the issuer key. For a custody key, call
-   `custody.sign(&handle, handle.algorithm(), draft.to_be_signed(), &mut random)`. An ECDSA signature is the DER
+   `custody.sign(&handle, handle.algorithm(), draft.to_be_signed(), &mut random).await`. An ECDSA signature is the DER
    `Ecdsa-Sig-Value`.
 4. Make the proposal of your transition, and call `draft.record(&mut proposal)`. The record has the key
    `Kind::Credential` with the SHA-256 digest of `["rsauthnz.x509.record.1", issuer key, serial]`, and it ends after

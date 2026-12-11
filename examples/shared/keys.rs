@@ -25,7 +25,7 @@ impl Keys {
     /// # Errors
     ///
     /// Returns the file or custody error. An incomplete enrollment requires a new directory.
-    pub(crate) fn open(directory: &Path, record: &str, random: &mut ChaCha20Rng) -> Result<Self, Error> {
+    pub(crate) async fn open(directory: &Path, record: &str, random: &mut ChaCha20Rng) -> Result<Self, Error> {
         // On Windows, each key file of the custody has its own owner-only DACL.
         let made = cfg_select! {
             unix => std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(directory),
@@ -42,7 +42,7 @@ impl Keys {
         let handle = if created {
             let id = KeyId::random(random);
             let mut file = File::create_new(path)?;
-            let handle = custody.enroll(id, algorithm, random)?;
+            let handle = custody.enroll(id, algorithm, random).await?;
             file.write_all(&id.to_bytes())?;
             file.write_all(&handle.public_key())?;
             file.sync_all()?;

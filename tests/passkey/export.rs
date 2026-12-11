@@ -171,12 +171,10 @@ fn a_move_carries_each_sealed_key_and_names_each_key_that_stays() {
     };
     let ((source, _source_dir), (destination, _destination_dir)) = (custody("source"), custody("destination"));
     let mut random = ChaCha20Rng::from_seed([14; 32]);
-    let secret = source.secret(SITE_SECRET, &mut random).expect("the site secret");
-    let issuer = source
-        .key(ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, &mut random)
-        .expect("the issuer key");
+    let secret = ready(source.secret(SITE_SECRET, &mut random)).expect("the site secret");
+    let issuer = ready(source.key(ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, &mut random)).expect("the issuer key");
     let with = KeyId::from_bytes([15; 16]);
-    let recipient = destination.recipient(with, &mut random).expect("a recipient");
+    let recipient = ready(destination.recipient(with, &mut random)).expect("a recipient");
     let carried = [
         (SITE_SECRET, Item::Secret),
         (ISSUER_KEY, Item::Key(Algorithm::MlDsa65EcdsaP256)),
@@ -190,7 +188,7 @@ fn a_move_carries_each_sealed_key_and_names_each_key_that_stays() {
     let (stream, checked) = site.moved(30, 40, |exporter| {
         let mut items = Vec::new();
         for (id, item) in carried {
-            let sealed = source.seal(id, item, &recipient, &mut random).expect("a sealed key");
+            let sealed = ready(source.seal(id, item, &recipient, &mut random)).expect("a sealed key");
             last = exporter.sealed(&sealed).expect("the export takes the key");
             items.extend(&last);
         }
@@ -200,15 +198,11 @@ fn a_move_carries_each_sealed_key_and_names_each_key_that_stays() {
     assert_eq!(checked.report().sealed, carried);
     assert_eq!(checked.report().stayed, [enclave]);
     for sealed in checked.sealed() {
-        destination
-            .open(sealed, with, &mut random)
-            .expect("the destination opens the key");
+        ready(destination.open(sealed, with, &mut random)).expect("the destination opens the key");
     }
-    let opened = destination.secret(SITE_SECRET, &mut random).expect("the site secret");
+    let opened = ready(destination.secret(SITE_SECRET, &mut random)).expect("the site secret");
     assert_eq!(opened.as_bytes(), secret.as_bytes());
-    let opened = destination
-        .key(ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, &mut random)
-        .expect("the issuer key");
+    let opened = ready(destination.key(ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, &mut random)).expect("the issuer key");
     assert_eq!(opened.public_key(), issuer.public_key());
     let holds = |needle: &[u8]| stream.windows(needle.len()).any(|window| window == needle);
     // The positive control: the stream holds the records of alice, which hold her user handle.

@@ -379,9 +379,7 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     for (step, (source, dir)) in sources.iter().zip(&dirs[1..]).enumerate() {
         let destination = custody(dir);
         let with = KeyId::from_bytes([4; 16]);
-        let recipient = destination
-            .recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))
-            .expect("a recipient");
+        let recipient = ready(destination.recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))).expect("a recipient");
         let mut export = ready(site.routes.auth().export(&recipient, &**source)).expect("the cut-over");
         let mut stream = Vec::new();
         while let Some(part) = ready(export.next()).expect("a part of the stream") {

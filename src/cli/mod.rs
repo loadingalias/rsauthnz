@@ -47,10 +47,10 @@
 //!
 //! type Failure = Box<dyn core::error::Error>;
 //!
-//! /// The output of a future of the memory binding, which is ready at its first poll.
+//! /// The output of a future of the memory binding or of the file custody, which is ready at its first poll.
 //! fn ready<T>(future: impl Future<Output = T>) -> T {
 //!     let Poll::Ready(output) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
-//!         unreachable!("the memory binding does no I/O");
+//!         unreachable!("the memory binding and the file custody wait for no I/O");
 //!     };
 //!     output
 //! }
@@ -79,7 +79,8 @@
 //! let dir = std::env::temp_dir().join(format!("rsauthnz-cli-example-{}", std::process::id()));
 //! std::fs::create_dir(&dir)?;
 //! let custody = FileCustody::open(&dir, Isolation::User)?;
-//! let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+//! let id = KeyId::random(&mut random);
+//! let issuer = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random))?;
 //!
 //! let mut memory = Memory::new(Schedule::None);
 //! let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
@@ -94,11 +95,12 @@
 //! let value = Bootstrap::parse(&String::from_utf8(artifact(commit(&mut memory, &mut driver, issue)?)?)?)?;
 //!
 //! // 2. The CLI draws a key ID, records it with `alice`, and enrolls its key before it submits the value.
-//! let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+//! let id = KeyId::random(&mut random);
+//! let key = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random))?;
 //! let holder: [u8; 2017] = key.public_key().as_slice().try_into()?;
 //! let serial = Serial(driver.allocate()?);
 //! let pending = ready(authority.bootstrap(&mut memory, &value, &holder, serial, now))?;
-//! let signature = custody.sign(&issuer, Algorithm::MlDsa65EcdsaP256, &pending.to_be_signed(), &mut random)?;
+//! let signature = ready(custody.sign(&issuer, Algorithm::MlDsa65EcdsaP256, &pending.to_be_signed(), &mut random))?;
 //! let bootstrap = pending.finish(&signature, OperationId::new(b"b-1")?)?;
 //! let credential = artifact(commit(&mut memory, &mut driver, bootstrap)?)?;
 //!
@@ -111,7 +113,7 @@
 //! };
 //! for (operation, target) in [(&b"call-1"[..], "status"), (b"call-2", "deploy")] {
 //!     let call = Call::new(challenge, OperationId::new(operation)?, &Value::Text(target), Limits::default())?;
-//!     let proof = cli::prove(&custody, &key, &credential, &grant.origin, &call, now, &mut random)?;
+//!     let proof = ready(cli::prove(&custody, &key, &credential, &grant.origin, &call, now, &mut random))?;
 //!
 //!     // 4. The authority makes the call again from what it received, and admits it in one commit.
 //!     let (proposal, admission) = ready(authority.admit(&mut memory, &credential, &proof, &call, now, &mut random))?;
@@ -122,8 +124,8 @@
 //!     challenge = admitted.next();
 //! }
 //!
-//! custody.delete(key.id())?;
-//! custody.delete(issuer.id())?;
+//! ready(custody.delete(key.id()))?;
+//! ready(custody.delete(issuer.id()))?;
 //! std::fs::remove_dir(&dir)?;
 //! # Ok(())
 //! # }
@@ -278,7 +280,7 @@ impl fmt::Debug for Call {
 ///
 /// [`Error::Custody`] if custody refuses to sign. [`Error::Credential`] if `handle` is a trust-root key, if the proof
 /// can be longer than [`credential::MAX_BYTES`], or if the signature does not verify with the key of `handle`.
-pub fn prove(
+pub async fn prove(
     custody: &dyn Custody,
     handle: &Handle,
     credential: &[u8],
@@ -291,6 +293,7 @@ pub fn prove(
     let draft = ProofDraft::new(&key, credential, audience, &call.binding, now).map_err(Error::Credential)?;
     let signature = custody
         .sign(handle, handle.algorithm(), &draft.to_be_signed(), random)
+        .await
         .map_err(Error::Custody)?;
     // A composite signature costs two checks: the budget of the default limits.
     draft

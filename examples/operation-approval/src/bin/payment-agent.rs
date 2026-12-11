@@ -71,7 +71,7 @@ async fn main() -> Result<(), Error> {
             println!("Paired. Allow payments on the page of the bank, then run `pay`.");
         }
         Command::Pay(payment) => {
-            let mut agent = Agent::open(&directory, client, random, clock)?;
+            let mut agent = Agent::open(&directory, client, random, clock).await?;
             let (amount, id) = (payment.amount(), payment.id.text());
             println!("Payment {id}: {amount} EUR to {}.", payment.payee);
             let mut answer = agent.pay(&payment, None).await?;

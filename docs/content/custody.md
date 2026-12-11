@@ -12,6 +12,9 @@ A handle is not a permission. The authority of a key comes from the authority th
   these three parts, and `Handle::new` makes the handle again after a restart.
 - A **custody** (`Custody`) holds the secret keys. Its operations are `enroll`, `rotate`, `sign`, and `delete`.
   `Handle::verify` checks a signature with the public key of the handle.
+- Each operation of a custody gives a **future**, as each operation of a storage binding does. Add `.await` in the
+  `async` code of your host. A custody of this library is ready at its first poll. A custody that does I/O, such as a
+  custody of a key service, waits in its future and blocks no thread ([Supply a custody](#supply-a-custody)).
 - A custody also keeps **secrets** of 32 bytes. `secret(id, random)` opens the secret of an ID, or makes it. An
   [`Auth`](quickstart.md) keeps its site secret this way, at the ID `auth::SITE_SECRET`, and derives its keys from it.
 - A custody also opens or makes a **key** at a fixed ID: `key(id, algorithm, random)`. An `Auth` keeps its issuer key
@@ -78,7 +81,8 @@ and on mobile](portable-core.md)).
 4. Sign with the handle. Give the algorithm that the signed artifact names. A different algorithm refuses.
 5. Delete the key when you no longer use it. Then each handle of the key refuses.
 
-This example is also the example of the `FileCustody` documentation, and `cargo xtask test` runs it:
+This example is also the example of the `FileCustody` documentation, and `cargo xtask test` runs it. It is the body of
+an `async` function or block of your host:
 
 ```rust
 use rsauthnz::crypto::Algorithm;
@@ -94,17 +98,20 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let custody = FileCustody::open(&dir, Isolation::User)?;
 // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 let id = KeyId::random(&mut random);
-let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 
-let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 let mut budget = SignatureBudget::new(&Limits::default());
 assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 
-custody.delete(id)?;
+custody.delete(id).await?;
 std::fs::remove_dir(&dir)?;
 ```
+
+A program with no executor polls the future one time, because a custody of this library is ready at its first poll.
+The [native CLI example](native-cli-example.md) does this with its `ready` function.
 
 `Handle::public_key` gives the public key in the encoding of the LAMPS draft for a composite key: the `pub` of a
 composite `COSE_Key`. It gives the encoding of FIPS 204 for an `MlDsa65` key, the 32 bytes of an `Ed25519` key, and the
@@ -139,15 +146,15 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let custody = KeychainCustody::open(service, Isolation::User)?;
 // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 let id = KeyId::random(&mut random);
-let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 
-let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 let mut budget = SignatureBudget::new(&Limits::default());
 assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 
-custody.delete(id)?;
+custody.delete(id).await?;
 ```
 
 ### Keychain items
@@ -202,16 +209,15 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 
 let custody = EnclaveCustody::open(&dir, Isolation::User)?;
 let id = KeyId::random(&mut random);
-let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 
-let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 let mut budget = SignatureBudget::new(&Limits::default());
 assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 
-custody.delete(id)?;
+custody.delete(id).await?;
 std::fs::remove_dir(&dir)?;
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
 - The enclave makes the P-256 half, and gives only a **wrapped form** of it: the key that the enclave of this Mac
@@ -231,8 +237,9 @@ std::fs::remove_dir(&dir)?;
 
 ## Lost responses and rotation
 
-A lost response is an unknown outcome, and a custody never retries an operation. Thus the caller draws each key ID
-and records it before it enrolls the key. After a lost response or a crash, delete that ID and enroll again. A
+A lost response is an unknown outcome, and a custody never retries an operation. A future of an operation that the
+caller drops before it is ready is a lost response too. Thus the caller draws each key ID and records it before it
+enrolls the key. After a lost response or a crash, delete that ID and enroll again. A
 delete of an ID with no key refuses with `Error::Unknown`, so the recovery is the same in each case.
 
 `rotate` makes the successor of a key: a key of the same algorithm with a new ID. The predecessor stays until you
@@ -269,8 +276,9 @@ old key refuses, and the agent gets a new credential with its key. A CLI binding
 credential from before the time of compromise serves until its end. A verifier outside the site gets the retired set
 in its next trust snapshot.
 
-Each issuance reads the issuer record and signs with the key whose start is at or before the time now. A check reads no
-record. A server that meets an unknown `kid` reads the record again, at most once each second
+Each issuance reads the issuer record and signs with the key whose start is at or before the time now. An issuance
+holds no commit driver while the custody signs, so a custody that waits delays no other commit of the site. A check
+reads no record. A server that meets an unknown `kid` reads the record again, at most once each second
 (`issuer::RELOAD_INTERVAL`), and checks once more. A route that verifies HTTP message signatures itself calls
 `auth.reload_issuer()` after `cose::Error::KeyId`, and then verifies again.
 
@@ -382,6 +390,10 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `Handle::new(id, algorithm, public)` | `Verify` | The handle of a stored key | `Algorithm`, `Mismatch` |
 | `Handle::verify(message, signature, budget)` | `Verify` | Whether the signature is valid | `Limit::SignatureChecks` if the budget has less than the checks of the key: two for a composite key, and one for each other key |
 
+Each `Custody` operation gives a future (`custody::Operation`) of the result. A future that the caller drops before it
+is ready has an unknown outcome, as a lost response has. `key` and `secret` open the same item at the next call, so
+they need no recovery.
+
 [Admit rsauthnz work](admission.md) explains the cost classes. A root signature is about 2.5 million SHA-256
 compressions, because SLH-DSA signs with hashes only. A root signs rarely, so the cost is named and not optimized: a
 debug build takes several seconds for one signature.
@@ -403,6 +415,7 @@ debug build takes several seconds for one signature.
 | `Crypto` | rscrypto refused to make the key or the signature | Enroll a new key |
 | `Bound` | The key cannot leave or enter the custody, such as a key of a Secure Enclave | The key stays behind in a move, and the destination makes a new one ([Keys that stay behind](export.md#keys-that-stay-behind)) |
 | `Recipient` | The sealed key was sealed to another recipient, or it changed | Seal it again to the recipient of this custody |
+| `Unavailable` | The custody cannot serve now, such as a key service that is busy or that the network does not reach. No custody of this library gives it | Send the request again later. Its recovery is `Restart`, and a route of an [`Auth`](http-binding.md) answers `503` with `Retry-After: 1` |
 
 These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` header, and each code of the enclave in
 the `TKError.h` header of CryptoTokenKit.
@@ -439,12 +452,151 @@ refuses with `Error::Bound`, and its keys stay behind ([Keys that stay behind](e
 
 ## Supply a custody
 
-A host, such as a browser application, can supply its own custody. Implement the `Custody` trait, and give a
-`Report` that states your own guarantees. Its `secret` must make one secret for each ID, also for two callers at one
-time, and keep it durable before it returns. Make each handle with `Handle::new`. For keys that can move, implement
-`seal` with `Sealed::seal` and `open` with `Sealed::open`. Their defaults refuse with `Error::Bound`. The trait is object safe, so a
-consumer takes `&dyn Custody`. `HostCustody` in `xtask/portable/src/lib.rs` is a custody for a browser Worker, and
-[A custody of the host](portable-core.md#a-custody-of-the-host) gives its limits.
+A host can supply its own custody: a browser application, or a server that keeps its keys in a key service or an HSM.
+Implement the `Custody` trait, and give a `Report` that states your own guarantees.
+
+- Each operation gives a `custody::Operation`: a boxed future of the result that is `Send`. A custody is `Send` and
+  `Sync`. The trait is object safe, so a consumer takes `&dyn Custody`.
+- `secret` and `key` make one item for each ID, also for two callers at one time, and keep it durable before they
+  return. Make each handle with `Handle::new`.
+- Give `Error::Unavailable` when the custody cannot serve now. The caller then tries again.
+- For keys that can move, implement `seal` with `Sealed::seal` and `open` with `Sealed::open`. Their defaults refuse
+  with `Error::Bound`, and the keys stay behind in a move.
+
+### A custody that does I/O
+
+A custody of a key service waits for the network in its future. The wait blocks no thread, and an `Auth` holds no
+commit driver during it, so the site commits other requests while a signature waits. This example is also the example
+of the `Custody` documentation, and `cargo xtask test` runs it. `Service` is the client of your application for its
+key service:
+
+```rust
+use core::future::Future;
+use core::pin::Pin;
+
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Custody, Error, Handle, Isolation, KeyId, Operation, Report};
+use rscrypto::{ChaCha20Rng, SecretBytes};
+
+/// The client of the application for its key service. A call waits for the network, and it gives `None` when the
+/// service does not answer in time.
+trait Service: Send + Sync {
+    fn sign<'a>(&'a self, key: KeyId, message: &'a [u8]) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'a>>;
+}
+
+struct ServiceCustody<S>(S);
+
+impl<S: Service> Custody for ServiceCustody<S> {
+    fn report(&self) -> Report {
+        // State the guarantees of your own service.
+        Report {
+            owner: "the key service",
+            plaintext: "none in this process",
+            zeroization: "the key service",
+            recovery: "the key service",
+            isolation: Isolation::User,
+        }
+    }
+
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
+        algorithm: Algorithm,
+        message: &'a [u8],
+        _random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async move {
+            if algorithm != handle.algorithm() {
+                return Err(Error::Algorithm);
+            }
+            // The wait blocks no thread. A service that does not answer cannot serve now: the caller tries again.
+            self.0.sign(handle.id(), message).await.ok_or(Error::Unavailable)
+        })
+    }
+
+    // Each other operation has the same form.
+}
+```
+
+This library ships no custody of a key service. A composite key has two halves, so such a custody signs both halves
+and joins them, as `EnclaveCustody` does for its P-256 half.
+
+### A slow custody on the blocking threads of the host
+
+A custody of this library does its work in the first poll of its future, on the thread that polls it. That work is a
+file read or a call of the OS vault, and one signature. A host that must not keep an executor thread for that time
+gives the signature to the blocking service of its runtime. This custody does it on Tokio, with the feature `rt`. The
+blocking service of rsasync does the same job.
+
+```rust
+use std::sync::Arc;
+
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Custody, Error, FileCustody, Handle, KeyId, Operation, Report};
+use rscrypto::{ChaCha20Rng, SecretBytes};
+
+/// A custody whose signature runs on the blocking threads of Tokio.
+struct Offload(Arc<FileCustody>);
+
+impl Custody for Offload {
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
+        algorithm: Algorithm,
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        // The job runs on another thread, so it owns each input and a generator of its own.
+        let (custody, handle, message) = (Arc::clone(&self.0), handle.clone(), message.to_vec());
+        let mut seed = [0; 32];
+        random.fill_bytes(&mut seed);
+        let runtime = tokio::runtime::Handle::current();
+        Box::pin(async move {
+            let job = tokio::task::spawn_blocking(move || {
+                let mut random = ChaCha20Rng::from_seed(seed);
+                runtime.block_on(custody.sign(&handle, algorithm, &message, &mut random))
+            });
+            // A job that the runtime stopped gives no signature: the caller tries again.
+            job.await.map_err(|_| Error::Unavailable)?
+        })
+    }
+
+    // Each other operation is the one of the inner custody.
+    fn report(&self) -> Report {
+        self.0.report()
+    }
+
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        self.0.enroll(id, algorithm, random)
+    }
+
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        self.0.rotate(from, id, random)
+    }
+
+    fn delete(&self, id: KeyId) -> Operation<'_, ()> {
+        self.0.delete(id)
+    }
+
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+        self.0.secret(id, random)
+    }
+
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        self.0.key(id, algorithm, random)
+    }
+}
+```
+
+One run on macOS 27.2 on aarch64 compiled this custody with Tokio 1.54.1, and its signature verified. No test of the
+repository holds it.
+
+### A custody in a browser Worker
+
+`HostCustody` in `xtask/portable/src/lib.rs` is a custody for a browser Worker, and
+[A custody of the host](portable-core.md#a-custody-of-the-host) gives its limits. A future of a custody is `Send`, so a
+custody cannot wait for a `Promise` of the browser, such as a WebCrypto signature. A host with such keys makes each
+signature itself: each draft of this library gives its bytes with `to_be_signed()` and takes the signature back.
 
 ## Support
 

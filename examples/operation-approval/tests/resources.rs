@@ -389,7 +389,7 @@ async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit()
         let client = agent::Client::connect(host.address).await.expect("a connection");
         let random = ChaCha20Rng::from_seed([seed; 32]);
         let payer = Agent::open(&directory, client, random, Arc::clone(&host.clock));
-        payers.push(payer.expect("a process of the agent"));
+        payers.push(payer.await.expect("a process of the agent"));
     }
     // Each process takes its credential with one payment before the load.
     let mut random = ChaCha20Rng::from_seed([0; 32]);

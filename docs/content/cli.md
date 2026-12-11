@@ -32,7 +32,7 @@ and a proof for one request refuses for another.
 1. The local owner issues a bootstrap value for the administrator, and gives the CLI the value and the name of the
    administrator by a local path ([Open a local authority](local-authority.md)).
 2. The CLI draws a key ID with `KeyId::random`, records it with the name of the administrator, and enrolls its key
-   with `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random)`.
+   with `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random).await`.
 3. The CLI submits the value and its public key of 2,017 bytes. The authority calls `authority.bootstrap`, and the
    artifact of the accepted commit is the CLI credential.
 4. The CLI stores its credential with the handle of its key. Neither is a secret.
@@ -54,7 +54,8 @@ CLI authority `rsauthnz:cli`, whose owner and origin are
 `cliApprove(code, accountId)` of the [browser adapter](browser-adapter.md#the-short-path), and a route of the
 application admits a call with `auth.admit_cli(credential, proof, &call)` ([The route set](http-binding.md#the-route-set)).
 
-1. The CLI draws a key ID, and enrolls its key with `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random)`.
+1. The CLI draws a key ID, and enrolls its key with
+   `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random).await`.
 2. The CLI sends its public key of 2,017 bytes and a name, such as `alice-laptop`. The authority calls
    `authority.enroll(&holder, name, None, now, random)`, which gives the proposal, its plan, and an `agent::UserCode`. The
    name has 1 to `CLI_NAME_BYTES_MAX` (64) bytes and passes the [text check](parser-limits.md#text-shown-to-a-person), because the owner sees it
@@ -123,8 +124,9 @@ Either account recovery policy disconnects all earlier CLIs and ends their unfin
      accepted commit is the 32 bytes of the new challenge: `Challenge::from_bytes`.
 2. The CLI makes the call with `Call::new(challenge, operation, &request, limits)`. Draw a new operation identity for
    each call, and keep it until the call has an outcome.
-3. The CLI signs the proof in custody with `cli::prove(custody, &handle, &credential, &audience, &call, now, random)`.
-   The audience is the origin of the authority. The CLI sends the credential, the proof, the challenge, the
+3. The CLI signs the proof in custody with
+   `cli::prove(custody, &handle, &credential, &audience, &call, now, random).await`. The audience is the origin of the
+   authority. The CLI sends the credential, the proof, the challenge, the
    operation identity, and the request.
 4. The authority makes the same call from the values that it received, with `Call::new`. Then
    `authority.admit(store, &credential, &proof, &call, now, random)` gives the proposal and the admission.
@@ -168,10 +170,10 @@ use rscrypto::ChaCha20Rng;
 
 type Failure = Box<dyn core::error::Error>;
 
-/// The output of a future of the memory binding, which is ready at its first poll.
+/// The output of a future of the memory binding or of the file custody, which is ready at its first poll.
 fn ready<T>(future: impl Future<Output = T>) -> T {
     let Poll::Ready(output) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
-        unreachable!("the memory binding does no I/O");
+        unreachable!("the memory binding and the file custody wait for no I/O");
     };
     output
 }
@@ -200,7 +202,8 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let dir = std::env::temp_dir().join(format!("rsauthnz-cli-example-{}", std::process::id()));
 std::fs::create_dir(&dir)?;
 let custody = FileCustody::open(&dir, Isolation::User)?;
-let issuer = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let id = KeyId::random(&mut random);
+let issuer = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random))?;
 
 let mut memory = Memory::new(Schedule::None);
 let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
@@ -215,11 +218,12 @@ let issue = ready(authority.issue(&mut memory, &grant, alice.clone(), now, &mut 
 let value = Bootstrap::parse(&String::from_utf8(artifact(commit(&mut memory, &mut driver, issue)?)?)?)?;
 
 // 2. The CLI draws a key ID, records it with `alice`, and enrolls its key before it submits the value.
-let key = custody.enroll(KeyId::random(&mut random), Algorithm::MlDsa65EcdsaP256, &mut random)?;
+let id = KeyId::random(&mut random);
+let key = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random))?;
 let holder: [u8; 2017] = key.public_key().as_slice().try_into()?;
 let serial = Serial(driver.allocate()?);
 let pending = ready(authority.bootstrap(&mut memory, &value, &holder, serial, now))?;
-let signature = custody.sign(&issuer, Algorithm::MlDsa65EcdsaP256, &pending.to_be_signed(), &mut random)?;
+let signature = ready(custody.sign(&issuer, Algorithm::MlDsa65EcdsaP256, &pending.to_be_signed(), &mut random))?;
 let bootstrap = pending.finish(&signature, OperationId::new(b"b-1")?)?;
 let credential = artifact(commit(&mut memory, &mut driver, bootstrap)?)?;
 
@@ -232,7 +236,7 @@ let mut challenge = match ready(authority.challenge(&mut memory, &alice, now, &m
 };
 for (operation, target) in [(&b"call-1"[..], "status"), (b"call-2", "deploy")] {
     let call = Call::new(challenge, OperationId::new(operation)?, &Value::Text(target), Limits::default())?;
-    let proof = cli::prove(&custody, &key, &credential, &grant.origin, &call, now, &mut random)?;
+    let proof = ready(cli::prove(&custody, &key, &credential, &grant.origin, &call, now, &mut random))?;
 
     // 4. The authority makes the call again from what it received, and admits it in one commit.
     let (proposal, admission) = ready(authority.admit(&mut memory, &credential, &proof, &call, now, &mut random))?;
@@ -243,8 +247,8 @@ for (operation, target) in [(&b"call-1"[..], "status"), (b"call-2", "deploy")] {
     challenge = admitted.next();
 }
 
-custody.delete(key.id())?;
-custody.delete(issuer.id())?;
+ready(custody.delete(key.id()))?;
+ready(custody.delete(issuer.id()))?;
 std::fs::remove_dir(&dir)?;
 ```
 
@@ -305,7 +309,7 @@ zeroization, its recovery, and the isolation that the OS enforces.
 | `authority.challenge(store, &administrator, now, random, operation)` | Authority | `Offer::Open(challenge)` while the binding holds a valid challenge, with no commit. Else `Offer::New(proposal, plan)`: the receipt gives the 32 bytes of the new challenge |
 | `Challenge::from_bytes(bytes)`, `challenge.to_bytes()` | Both | The challenge, and its bytes |
 | `Call::new(challenge, operation, &request, limits)` | Both | `Call` |
-| `cli::prove(custody, &handle, &credential, &audience, &call, now, random)` | CLI | The bytes of the proof |
+| `cli::prove(custody, &handle, &credential, &audience, &call, now, random).await` | CLI | The bytes of the proof |
 | `authority.admit(store, &credential, &proof, &call, now, random)` | Authority | `(Proposal, Admission)` |
 | `admission.release(&outcome)` | Authority | `Some(Admitted)` for the accepted commit of the proposal, else `None` |
 | `admitted.subject()`, `admitted.holder()`, `admitted.evidence()`, `admitted.next()` | Authority | The human of the credential, its `local::Holder` (`Administrator` or `Account`), the evidence of the possession, and the challenge of the next call. Give an administrator call only to `Holder::Administrator` |

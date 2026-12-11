@@ -200,8 +200,9 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
     // A second process of the same agent, with the key and the identity in the directory of the agent.
     let client = Client::connect(site.address).await.expect("a connection");
     let random = ChaCha20Rng::from_seed([3; 32]);
-    let second = Agent::open(&site.agent_directory(), client, random, Arc::clone(&site.clock));
-    let mut second = second.expect("the agent");
+    let directory = site.agent_directory();
+    let second = Agent::open(&directory, client, random, Arc::clone(&site.clock));
+    let mut second = second.await.expect("the agent");
     let mut random = ChaCha20Rng::from_seed([9; 32]);
     // Each process takes its credential with a payment of 10.00 EUR, so 80.00 EUR of the week stay.
     for agent in [&mut first, &mut second] {

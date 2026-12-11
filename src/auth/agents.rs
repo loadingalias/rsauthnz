@@ -384,20 +384,24 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// for each refusal of the request. [`Error::Custody`] if the custody refuses the signature. [`Error::Outcome`]
     /// when the commit gives no credential. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn agent_credential(&self, body: &grant::Body) -> Result<Released, Error<<S as Store>::Error>> {
-        let (issuer, policy) = (self.issuer()?, self.authorization()?);
+        self.issuer()?;
+        let policy = self.authorization()?;
         let now = self.now();
         let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
-        let (store, driver, random) = slot.parts();
+        let (store, driver, _) = slot.parts();
         let request = body.request();
         let pending = self
             .inner
             .grants
             .credential(store, request, &loaded.signer, policy, now, driver);
         let pending = pending.await?;
-        let signature = issuer.sign(&loaded.signer, &pending.to_be_signed(), random)?;
+        // The signature holds no driver of the pool: a custody that waits delays no other commit of the site.
+        drop(slot);
+        let signature = self.sign(&loaded.signer, &pending.to_be_signed()).await?;
         let mut budget = SignatureBudget::new(&self.inner.limits);
         let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget)?;
+        let mut slot = self.take(None, now).await?;
         let receipt = slot.commit(proposal, plan, now).await?;
         awaiting
             .release(Outcome::Accepted(receipt))
@@ -726,7 +730,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// refusal of the request, with the code of the token endpoint. [`Error::Custody`] if the custody refuses the
     /// signature. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn token(&self, body: &[u8], proof: Option<&dpop::Proof>) -> Result<Token, Error<<S as Store>::Error>> {
-        let (bridge, issuer, policy) = (self.bridge()?, self.issuer()?, self.authorization()?);
+        let bridge = self.bridge()?;
+        self.issuer()?;
+        let policy = self.authorization()?;
         // The document comes before the driver: a fetch holds no place of the pool.
         let document = self.document(bridge, body).await?.map_err(Error::Bridge)?;
         let now = self.now();
@@ -748,9 +754,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .await?;
         match exchange {
             bridge::Exchange::Issue(pending) => {
-                let signature = issuer.sign(&loaded.signer, &pending.to_be_signed(), random)?;
+                // The signature holds no driver of the pool: a custody that waits delays no other commit of the site.
+                drop(slot);
+                let signature = self.sign(&loaded.signer, &pending.to_be_signed()).await?;
                 let mut budget = SignatureBudget::new(&self.inner.limits);
                 let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget).map_err(Error::Bridge)?;
+                let mut slot = self.take(None, now).await?;
                 let receipt = slot.commit(proposal, plan, now).await?;
                 awaiting
                     .release(Outcome::Accepted(receipt))

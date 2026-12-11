@@ -43,11 +43,13 @@ pub struct Backend<F> {
     state: Mutex<State>,
 }
 
-/// The key set, the latest time from which the next fetch can start, and the generator of custody.
+/// The key set, the latest time from which the next fetch can start, and the root of the generators of custody with
+/// the count of its key requests.
 struct State {
     keys: Option<Keys>,
     retry_at: Duration,
     random: ChaCha20Rng,
+    requests: u64,
 }
 
 impl<F, R> Backend<F>
@@ -83,6 +85,7 @@ where
             keys: None,
             retry_at: Duration::ZERO,
             random,
+            requests: 0,
         };
         Ok(Self {
             site,
@@ -104,8 +107,12 @@ where
     /// [`Problem::RefreshAssertion`] for no assertion or an ended one: the browser adapter refreshes it and sends the
     /// request once more. [`Problem::Busy`] before the first key set. A refusal for each other assertion.
     pub async fn check(&self, headers: &HeaderMap, now: Reading) -> Result<Checked, Problem> {
-        if let Some(body) = self.due(now) {
-            let keys = (self.fetch)(body).await.and_then(|body| Keys::from_bytes(&body).ok());
+        if let Some(mut random) = self.due(now) {
+            // The signature of custody and the fetch hold no lock.
+            let keys = match self.request(now, &mut random).await {
+                Ok(body) => (self.fetch)(body).await.and_then(|body| Keys::from_bytes(&body).ok()),
+                Err(_) => None,
+            };
             if let Some(keys) = keys {
                 self.lock().keys = Some(keys);
             }
@@ -115,8 +122,8 @@ where
         self.site.assertion(headers, keys, now)
     }
 
-    /// The body of a key request at `now` when the keys are due, and no fetch started in the last [`RETRY`].
-    fn due(&self, now: Reading) -> Option<Vec<u8>> {
+    /// The generator of a key request at `now` when the keys are due, and no fetch started in the last [`RETRY`].
+    fn due(&self, now: Reading) -> Option<ChaCha20Rng> {
         let latest = now.latest().ok()?;
         let mut state = self.lock();
         let refresh = state.keys.as_ref().is_none_or(|keys| latest >= keys.refresh_at());
@@ -124,16 +131,18 @@ where
             return None;
         }
         state.retry_at = latest.saturating_add(RETRY);
-        self.request(now, &mut state.random).ok()
+        state.requests = state.requests.wrapping_add(1);
+        Some(state.random.child(b"request\0", state.requests))
     }
 
     /// The CBOR body `[credential, proof]` of a key request at `now`. The proof binds the credential, the assertion
     /// audience, and the challenge of the key route, and its `iat` is `now`.
-    fn request(&self, now: Reading, random: &mut ChaCha20Rng) -> Result<Vec<u8>, Error> {
+    async fn request(&self, now: Reading, random: &mut ChaCha20Rng) -> Result<Vec<u8>, Error> {
         let draft = ProofDraft::new(&self.trusted, &self.credential, &self.audience, KEYS_CHALLENGE, now)?;
         let signature = self
             .custody
-            .sign(&self.handle, self.handle.algorithm(), &draft.to_be_signed(), random)?;
+            .sign(&self.handle, self.handle.algorithm(), &draft.to_be_signed(), random)
+            .await?;
         let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
         let body = Value::Array(vec![Value::Bytes(&self.credential), Value::Bytes(&proof)]);
         Ok(cbor::encode(&body, Limits::default())?)

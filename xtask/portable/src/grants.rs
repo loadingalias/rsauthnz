@@ -145,7 +145,7 @@ impl Authority {
         };
         let identity = ready(auth.agent_pair(&pairing))??;
         Ok(Self {
-            key: custody.key(auth::ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, random)?,
+            key: ready(custody.key(auth::ISSUER_KEY, Algorithm::MlDsa65EcdsaP256, random))??,
             root: custody.new_key(random)?,
             grants: Grants::new(auth.authority().clone(), Limits::default()),
             auth,

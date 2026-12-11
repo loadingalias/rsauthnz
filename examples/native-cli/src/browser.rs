@@ -88,8 +88,8 @@ pub(super) fn run(
                 account: Id::from_cbor(account)?,
                 serial: Serial(*serial),
             };
-            let keys = Keys::open(directory, "holder", &mut random)?;
             runtime.block_on(async {
+                let keys = Keys::open(directory, "holder", &mut random).await?;
                 let mut client = Client::connect(u16::try_from(*port)?).await?;
                 let credential = match read(directory, "credential") {
                     Ok(credential) => credential,
@@ -207,7 +207,7 @@ async fn enroll(directory: &Path, name: &str, port: u16, flow: Flow, random: &mu
         return Err("this directory already has an approval. Run native-cli status with this directory.".into());
     }
     let mut client = Client::connect(port).await?;
-    let keys = Keys::open(directory, "holder", random)?;
+    let keys = Keys::open(directory, "holder", random).await?;
     let public = keys.handle.public_key();
     // The listener starts before the request, so that the request names its address. The OS chooses the port.
     let listener = match flow {
@@ -462,7 +462,8 @@ async fn status(
         &call,
         clock(),
         random,
-    )?;
+    )
+    .await?;
     let response = client
         .post(
             "status",

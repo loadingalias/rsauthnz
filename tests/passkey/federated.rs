@@ -141,17 +141,15 @@ impl World {
     /// Commits a login with `issuer` for `intent` at `seconds`, which asks for an authentication no older than
     /// `max_age`.
     fn start(&mut self, issuer: &'static str, intent: Intent<'_>, max_age: Option<Duration>, seconds: u64) -> Started {
-        let (proposal, plan, login) = self
-            .oidc
-            .start(
-                issuer,
-                intent,
-                max_age,
-                &self.custody,
-                at(seconds),
-                &mut self.site.random,
-            )
-            .expect("a start");
+        let start = self.oidc.start(
+            issuer,
+            intent,
+            max_age,
+            &self.custody,
+            at(seconds),
+            &mut self.site.random,
+        );
+        let (proposal, plan, login) = ready(start).expect("a start");
         let outcome = self.site.node.commit(proposal, plan);
         let (binding, Authorization::Redirect(url)) = login.release(&outcome).expect("an accepted start") else {
             panic!("a request in the address");
@@ -182,7 +180,7 @@ impl World {
             oidc::Failure::Refused(error) => error,
             oidc::Failure::Store(error) => panic!("the read failed: {error:?}"),
         })?;
-        exchange.request(&self.oidc, None, &self.custody, at(seconds), &mut self.site.random)?;
+        ready(exchange.request(&self.oidc, None, &self.custody, at(seconds), &mut self.site.random))?;
         let time = at(seconds).estimate().as_secs();
         let claims = format!(
             r#"{{"iss":"{}","sub":"{subject}","aud":["client"],"iat":{time},"exp":{},"nonce":"{}","auth_time":{},"email":"{email}"}}"#,

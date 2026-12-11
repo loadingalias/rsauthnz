@@ -251,7 +251,7 @@ impl World {
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
         let mut random = ChaCha20Rng::from_seed([3; 32]);
         let key = custody.key(KeyId::from_bytes([3; 16]), Algorithm::MlDsa65EcdsaP256, &mut random);
-        let key = key.expect("the backend key");
+        let key = ready(key).expect("the backend key");
         let time = Arc::new(AtomicU64::new(start));
         let authority = WorkloadAuthority::new(&key.public_key(), site_reading(start));
         let fetch = {

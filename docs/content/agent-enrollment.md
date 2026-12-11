@@ -78,7 +78,7 @@ revocation, so no restore gives a revoked identity or an earlier key again.
 - For pairing, a pairing key: `agents.with_pairing(key)`, 32 bytes that the server derives from a secret of the site,
   apart from each other key. `Auth` derives it from its site secret with HKDF-SHA256. A new key ends each open offer.
 - An agent key in custody: a composite ML-DSA-65 + ECDSA P-256 key of 2,017 bytes, from
-  `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random)` ([Hold keys in custody](custody.md)).
+  `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random).await` ([Hold keys in custody](custody.md)).
 
 ## Enroll with the user code
 

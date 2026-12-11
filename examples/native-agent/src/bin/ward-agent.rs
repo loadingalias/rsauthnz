@@ -71,11 +71,11 @@ async fn main() -> Result<(), Error> {
             println!("Enrolled as {}. Grant it a ward on the page of the record.", agent.id());
         }
         ["chart", ward] => {
-            let (status, chart) = open(client)?.chart(ward).await?;
+            let (status, chart) = open(client).await?.chart(ward).await?;
             println!("{status}: {chart}");
         }
         ["vitals", root, ward, patient] => {
-            let mut agent = open(client)?;
+            let mut agent = open(client).await?;
             let bedside = SocketAddr::from((Ipv4Addr::LOCALHOST, BEDSIDE_PORT));
             let mut session = agent.bedside(bedside, "localhost", std::fs::read(root)?).await?;
             let mut proved = tokio::time::Instant::now();
@@ -99,7 +99,7 @@ async fn main() -> Result<(), Error> {
         ["dose", ward, patient, drug, mg] => {
             let id = DoseId::draw(&mut random);
             let dose = Dose::new(id, ward, patient, drug, mg).ok_or("a dose is like 4b-02 paracetamol 1000")?;
-            match open(client)?.dose(&dose).await? {
+            match open(client).await?.dose(&dose).await? {
                 Answer::Recorded => println!("Recorded dose {}.", id.text()),
                 Answer::Refused(status, refused) => println!("The record refused the dose ({status}): {refused}"),
                 Answer::Unknown => println!(
@@ -112,7 +112,7 @@ async fn main() -> Result<(), Error> {
         ["outcome", id, ward, patient, drug, mg] => {
             let id = DoseId::parse(id).ok_or("a dose identity has 22 base64url characters")?;
             let dose = Dose::new(id, ward, patient, drug, mg).ok_or("a dose is like 4b-02 paracetamol 1000")?;
-            match open(client)?.outcome(&dose).await? {
+            match open(client).await?.outcome(&dose).await? {
                 Outcome::Recorded => println!("The record has the dose."),
                 Outcome::Refused => println!("The record refused the dose: it never commits."),
                 Outcome::Unknown => println!("The outcome is still unknown. Ask the nurse before a new dose."),

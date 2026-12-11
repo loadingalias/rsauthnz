@@ -106,7 +106,7 @@ impl<'c> World<'c> {
     fn new(custody: &'c dyn Custody) -> Self {
         let mut random = ChaCha20Rng::from_seed([5; 32]);
         let id = KeyId::random(&mut random);
-        let issuer = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).unwrap();
+        let issuer = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)).unwrap();
         let mut world = Self::with(custody, issuer, random);
         world.keys.push(id);
         world
@@ -205,9 +205,7 @@ impl<'c> World<'c> {
     fn key(&mut self) -> Handle {
         let id = KeyId::random(&mut self.random);
         self.keys.push(id);
-        self.custody
-            .enroll(id, Algorithm::MlDsa65EcdsaP256, &mut self.random)
-            .unwrap()
+        ready(self.custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut self.random)).unwrap()
     }
 
     /// The value that the commit of an issue by the owner for `administrator` at `at` gives.
@@ -232,9 +230,10 @@ impl<'c> World<'c> {
 
     /// The signature of the issuer key in custody over `message`.
     fn sign(&mut self, message: &[u8]) -> Vec<u8> {
-        self.custody
-            .sign(&self.issuer, Algorithm::MlDsa65EcdsaP256, message, &mut self.random)
-            .unwrap()
+        let signature = self
+            .custody
+            .sign(&self.issuer, Algorithm::MlDsa65EcdsaP256, message, &mut self.random);
+        ready(signature).unwrap()
     }
 
     /// The proposal of the bootstrap at `at` of a value that the owner issued for `administrator` at `at`, with the CLI
@@ -316,7 +315,7 @@ impl<'c> World<'c> {
 
     /// The proof of `call` by the CLI key `key` in custody.
     fn prove(&mut self, key: &Handle, credential: &[u8], call: &Call) -> Vec<u8> {
-        cli::prove(
+        ready(cli::prove(
             self.custody,
             key,
             credential,
@@ -324,7 +323,7 @@ impl<'c> World<'c> {
             call,
             now(),
             &mut self.random,
-        )
+        ))
         .unwrap()
     }
 
@@ -350,7 +349,7 @@ impl<'c> World<'c> {
 impl Drop for World<'_> {
     fn drop(&mut self) {
         for id in &self.keys {
-            self.custody.delete(*id).unwrap_or_default();
+            ready(self.custody.delete(*id)).unwrap_or_default();
         }
     }
 }
@@ -873,7 +872,15 @@ fn a_root_key_refuses_as_an_issuer_key_and_as_a_cli_key() {
     let call = call(Challenge::from_bytes([1; 32]), "call-1", "status");
     let mut random = ChaCha20Rng::from_seed([6; 32]);
     assert_matches!(
-        cli::prove(&files.custody, &root, b"", &audience, &call, now(), &mut random),
+        ready(cli::prove(
+            &files.custody,
+            &root,
+            b"",
+            &audience,
+            &call,
+            now(),
+            &mut random
+        )),
         Err(cli::Error::Credential(credential::Error::Profile))
     );
 }
@@ -954,10 +961,10 @@ fn a_moved_authority_refuses_a_used_bootstrap_value_and_issues_each_serial_above
     let issuer = world.issuer.clone();
     let mut random = ChaCha20Rng::from_seed([8; 32]);
     let sign = |message: &[u8]| {
-        files
+        let signature = files
             .custody
-            .sign(&issuer, Algorithm::MlDsa65EcdsaP256, message, &mut random)
-            .unwrap()
+            .sign(&issuer, Algorithm::MlDsa65EcdsaP256, message, &mut random);
+        ready(signature).unwrap()
     };
     let source = moved::Source {
         memory: &mut world.memory,

@@ -186,7 +186,7 @@ fn thumbprint(jwk: &Jwk<'_>, algorithm: Algorithm) -> Result<[u8; 32], Error> {
 /// # Errors
 ///
 /// [`Error::Time`] for a reading with no bound, and [`Error::Custody`] if the custody refuses the signature.
-pub(crate) fn sign(
+pub(crate) async fn sign(
     custody: &dyn Custody,
     handle: &Handle,
     name: &str,
@@ -208,7 +208,9 @@ pub(crate) fn sign(
         nonce.map_or(Ok(()), |nonce| claims.member("nonce").str(nonce))
     })
     .map_err(|_| Error::Size)?;
-    super::sign_with(custody, handle, &header, claims.as_bytes(), random).map_err(Error::Custody)
+    super::sign_with(custody, handle, &header, claims.as_bytes(), random)
+        .await
+        .map_err(Error::Custody)
 }
 
 /// The claims of a proof that the check reads.

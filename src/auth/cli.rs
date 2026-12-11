@@ -165,10 +165,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
         let now = self.now();
         let loaded = self.signing(now).await?;
+        let mut store = self.store();
+        let draft = loaded.cli.finish(&mut store, code, device, redirect, account, now);
+        let draft = draft.await?;
+        // The signature comes before the driver: a custody that waits holds no place of the pool.
+        let signature = self.sign(&loaded.signer, &draft.to_be_signed()).await?;
         let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
-        let draft = loaded.cli.finish(store, code, device, redirect, account, now).await?;
-        let signature = self.issuer()?.sign(&loaded.signer, &draft.to_be_signed(), random)?;
+        let (_, _, random) = slot.parts();
         let (proposal, plan) = draft.finish(&signature, OperationId::random(random))?;
         let receipt = slot.commit(proposal, plan, now).await?;
         receipt
@@ -193,9 +196,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .cli
             .account_credential(&mut self.store(), id, holder, now)
             .await?;
-        let signature = self
-            .issuer()?
-            .sign(&loaded.signer, &draft.to_be_signed(), &mut self.random()?)?;
+        let signature = self.sign(&loaded.signer, &draft.to_be_signed()).await?;
         Ok(draft.finish(&signature)?)
     }
 

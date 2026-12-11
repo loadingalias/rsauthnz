@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use super::{Custody, Error, Handle, Isolation, Item, KeyId, Recipient, Report, Sealed};
+use super::{Custody, Error, Handle, Isolation, Item, KeyId, Operation, Recipient, Report, Sealed};
 use crate::clear::cleared;
 use crate::crypto::secret::SecretKey;
 use crate::crypto::{self, Algorithm};
@@ -43,6 +43,11 @@ use crate::crypto::{self, Algorithm};
 /// use rsauthnz::limits::{Limits, SignatureBudget};
 /// use rscrypto::ChaCha20Rng;
 ///
+/// # fn ready<T>(future: impl Future<Output = T>) -> T {
+/// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
+/// #     output
+/// # }
+/// # ready(async {
 /// let dir = std::env::temp_dir().join(format!("rsauthnz-custody-example-{}", std::process::id()));
 /// std::fs::create_dir(&dir)?;
 /// // Only for this example: take the seed from the entropy source of the host.
@@ -51,16 +56,18 @@ use crate::crypto::{self, Algorithm};
 /// let custody = FileCustody::open(&dir, Isolation::User)?;
 /// // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.
 /// let id = KeyId::random(&mut random);
-/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)?;
+/// let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 /// // Store the ID, the algorithm, and the public key. They make the handle again after a restart.
 /// let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
 ///
-/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random)?;
+/// let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 /// let mut budget = SignatureBudget::new(&Limits::default());
 /// assert_eq!(handle.verify(b"message", &signature, &mut budget), Ok(true));
 ///
-/// custody.delete(id)?;
+/// custody.delete(id).await?;
 /// std::fs::remove_dir(&dir)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// # })?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug)]
@@ -177,118 +184,140 @@ impl Custody for FileCustody {
         Self::REPORT
     }
 
-    fn enroll(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        let (der, public) = cleared(|| {
-            let (key, public) = SecretKey::generate(algorithm, random)?;
-            Ok::<_, Error>((key.to_pkcs8()?, public))
-        })?;
-        self.create(&self.path(id), &[&der])?;
-        Ok(Handle { id, key: public })
+    fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            let (der, public) = cleared(|| {
+                let (key, public) = SecretKey::generate(algorithm, random)?;
+                Ok::<_, Error>((key.to_pkcs8()?, public))
+            })?;
+            self.create(&self.path(id), &[&der])?;
+            Ok(Handle { id, key: public })
+        })
     }
 
-    fn rotate(&self, from: &Handle, id: KeyId, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        self.load(from)?;
-        self.enroll(id, from.algorithm(), random)
+    fn rotate<'a>(&'a self, from: &'a Handle, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            self.load(from)?;
+            self.enroll(id, from.algorithm(), random).await
+        })
     }
 
-    fn sign(
-        &self,
-        handle: &Handle,
+    fn sign<'a>(
+        &'a self,
+        handle: &'a Handle,
         algorithm: Algorithm,
-        message: &[u8],
-        random: &mut ChaCha20Rng,
-    ) -> Result<Vec<u8>, Error> {
-        (algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
-        cleared(|| self.load(handle)?.sign(message, random))
+        message: &'a [u8],
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async move {
+            (algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
+            cleared(|| self.load(handle)?.sign(message, random))
+        })
     }
 
-    fn delete(&self, id: KeyId) -> Result<(), Error> {
-        fs::remove_file(self.path(id)).map_err(unknown)?;
-        os::sync_dir(&self.dir)
+    fn delete(&self, id: KeyId) -> Operation<'_, ()> {
+        Box::pin(async move {
+            fs::remove_file(self.path(id)).map_err(unknown)?;
+            os::sync_dir(&self.dir)
+        })
     }
 
     /// Writes a new secret to a file of a random name, and then links the file of the secret to it. A link never
     /// replaces a file, so two processes that make the secret at one time keep the secret of the first link, and a
     /// reader never sees a part of a secret.
-    fn secret(&self, id: KeyId, random: &mut ChaCha20Rng) -> Result<SecretBytes<32>, Error> {
-        let path = self.secret_path(id);
-        match Self::open_secret(&path) {
-            Err(Error::Unknown) => {}
-            opened => return opened,
-        }
-        cleared(|| {
-            let secret = SecretBytes::<32>::try_fill_with(|out| {
-                random.fill_bytes(out);
-                Ok::<_, !>(())
-            });
-            let Ok(secret) = secret;
-            self.link_new(&path, random, &[secret.as_bytes()])
-        })?;
-        Self::open_secret(&path)
+    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+        Box::pin(async move {
+            let path = self.secret_path(id);
+            match Self::open_secret(&path) {
+                Err(Error::Unknown) => {}
+                opened => return opened,
+            }
+            cleared(|| {
+                let secret = SecretBytes::<32>::try_fill_with(|out| {
+                    random.fill_bytes(out);
+                    Ok::<_, !>(())
+                });
+                let Ok(secret) = secret;
+                self.link_new(&path, random, &[secret.as_bytes()])
+            })?;
+            Self::open_secret(&path)
+        })
     }
 
     /// Opens the key file of `id`, or writes a new key to a file of a random name and links the key file to it, as
     /// [`Custody::secret`] makes a secret.
-    fn key(&self, id: KeyId, algorithm: Algorithm, random: &mut ChaCha20Rng) -> Result<Handle, Error> {
-        match self.read_key(id, algorithm) {
-            Err(Error::Unknown) => {}
-            opened => {
-                return opened.map(|key| Handle {
-                    id,
-                    key: key.verifier(),
-                });
+    fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async move {
+            match self.read_key(id, algorithm) {
+                Err(Error::Unknown) => {}
+                opened => {
+                    return opened.map(|key| Handle {
+                        id,
+                        key: key.verifier(),
+                    });
+                }
             }
-        }
-        cleared(|| {
-            let (key, _) = SecretKey::generate(algorithm, random)?;
-            self.link_new(&self.path(id), random, &[&key.to_pkcs8()?])
-        })?;
-        let key = self.read_key(id, algorithm)?;
-        Ok(Handle {
-            id,
-            key: key.verifier(),
+            cleared(|| {
+                let (key, _) = SecretKey::generate(algorithm, random)?;
+                self.link_new(&self.path(id), random, &[&key.to_pkcs8()?])
+            })?;
+            let key = self.read_key(id, algorithm)?;
+            Ok(Handle {
+                id,
+                key: key.verifier(),
+            })
         })
     }
 
-    fn seal(&self, id: KeyId, item: Item, to: &Recipient, random: &mut ChaCha20Rng) -> Result<Sealed, Error> {
-        cleared(|| match item {
-            Item::Key(algorithm) => Sealed::seal(
-                id,
-                item,
-                self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes(),
-                to,
-                random,
-            ),
-            Item::Secret => Sealed::seal(
-                id,
-                item,
-                Self::open_secret(&self.secret_path(id))?.as_bytes(),
-                to,
-                random,
-            ),
+    fn seal<'a>(
+        &'a self,
+        id: KeyId,
+        item: Item,
+        to: &'a Recipient,
+        random: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Sealed> {
+        Box::pin(async move {
+            cleared(|| match item {
+                Item::Key(algorithm) => Sealed::seal(
+                    id,
+                    item,
+                    self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes(),
+                    to,
+                    random,
+                ),
+                Item::Secret => Sealed::seal(
+                    id,
+                    item,
+                    Self::open_secret(&self.secret_path(id))?.as_bytes(),
+                    to,
+                    random,
+                ),
+            })
         })
     }
 
     /// Links the file of the key or the secret to a file of a random name, as [`Custody::secret`] makes a secret. A link
     /// never replaces a file, so the file holds the opened key only if it is new or a repeat wrote it.
-    fn open(&self, sealed: &Sealed, with: KeyId, random: &mut ChaCha20Rng) -> Result<(), Error> {
-        cleared(|| {
-            let plain = sealed.open(&Self::open_secret(&self.secret_path(with))?)?;
-            let id = sealed.id();
-            let stored = match sealed.item() {
-                Item::Key(algorithm) => {
-                    SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
-                    self.link_new(&self.path(id), random, &[plain.as_bytes()])?;
-                    crypto::sha256(self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes())
-                }
-                Item::Secret => {
-                    let path = self.secret_path(id);
-                    self.link_new(&path, random, &[plain.as_bytes()])?;
-                    crypto::sha256(Self::open_secret(&path)?.as_bytes())
-                }
-            };
-            // Digests, so the time of the compare tells nothing of the stored key.
-            (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
+    fn open<'a>(&'a self, sealed: &'a Sealed, with: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, ()> {
+        Box::pin(async move {
+            cleared(|| {
+                let plain = sealed.open(&Self::open_secret(&self.secret_path(with))?)?;
+                let id = sealed.id();
+                let stored = match sealed.item() {
+                    Item::Key(algorithm) => {
+                        SecretKey::from_pkcs8(algorithm, plain.as_bytes())?;
+                        self.link_new(&self.path(id), random, &[plain.as_bytes()])?;
+                        crypto::sha256(self.read_key(id, algorithm)?.to_pkcs8()?.as_bytes())
+                    }
+                    Item::Secret => {
+                        let path = self.secret_path(id);
+                        self.link_new(&path, random, &[plain.as_bytes()])?;
+                        crypto::sha256(Self::open_secret(&path)?.as_bytes())
+                    }
+                };
+                // Digests, so the time of the compare tells nothing of the stored key.
+                (stored == crypto::sha256(plain.as_bytes())).ok_or(Error::Exists)
+            })
         })
     }
 }

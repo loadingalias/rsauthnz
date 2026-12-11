@@ -281,8 +281,9 @@ async fn a_lost_reply_of_a_dose_resolves_through_its_lookup_and_the_dose_commits
     // A second process of the same agent that waits one second for each answer.
     let client = site.client(Duration::from_secs(1)).await;
     let random_hasty = ChaCha20Rng::from_seed([9; 32]);
-    let hasty = Agent::open(&site.agent_directory(), client, random_hasty, Arc::clone(&site.clock));
-    let mut hasty = hasty.expect("the agent");
+    let directory = site.agent_directory();
+    let hasty = Agent::open(&directory, client, random_hasty, Arc::clone(&site.clock));
+    let mut hasty = hasty.await.expect("the agent");
     let (status, _) = hasty.chart(WARD_4B).await.expect("a credential and an answer");
     assert_eq!(status, StatusCode::OK);
     // The test holds the one commit driver, so the dose waits until the agent stops waiting.
