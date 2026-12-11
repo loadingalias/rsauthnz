@@ -19,14 +19,15 @@
 //!   a value of its parent.
 //! - **Time.** `Auth` reads the clock of the host at each operation. The build reads it once and refuses a clock with
 //!   no bound ([`Error::Clock`]).
-//! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`SITE_SECRET`], and makes it at the first
-//!   build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the pairing codes of agents,
+//! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`site_secret`] of the site, and makes it at
+//!   the first build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the pairing codes of agents,
 //!   the key of the refresh tokens of the bridge, the keys of the session assertions, and a check value from it, each
 //!   with its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so
 //!   a server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
 //!   the challenges of the others. No session and no recovery code needs the secret.
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps the issuer key, which signs the credentials
-//!   of CLIs and agents and the tokens of the bridge. The first build makes the key [`ISSUER_KEY`]. The issuer record
+//!   of CLIs and agents and the tokens of the bridge. The first build makes the key [`issuer_key`] of the site. Each
+//!   custody ID comes from the relying-party ID, so two sites on one custody never share a key. The issuer record
 //!   ([`Kind::Site`]) names each key, so a server whose custody does not hold the key that signs refuses at build
 //!   ([`Error::Issuer`]). One audited commit rotates the key, and no server stops ([`issuer`]).
 //! - **Moves.** A site moves to another store with [`Auth::export`] and [`Builder::import`]. A site key that cannot
@@ -109,13 +110,32 @@ use crate::store::{self, Journal, Kind, Profile, Store};
 use crate::time::Reading;
 use crate::transition::{self, Audit, Change, Dependency, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
 
-/// The ID of the site secret in the custody of an [`Auth`].
-pub const SITE_SECRET: KeyId = KeyId::from_bytes(*b"rsauthnz.site.1\0");
+/// The custody ID of the site secret of the [`Auth`] with the relying-party ID `rp_id`: the first 16 bytes of the
+/// SHA-256 digest of `rsauthnz.custody.site-secret.1`, one zero byte, and `rp_id`. Each site has its own ID, so two
+/// sites on one custody never share a secret. A move keeps the ID, because the destination has the same relying-party
+/// ID.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest.
+#[must_use]
+pub fn site_secret(rp_id: &str) -> KeyId {
+    let digest = crate::crypto::sha256_parts(&[b"rsauthnz.custody.site-secret.1\0", rp_id.as_bytes()]);
+    KeyId::from_bytes(*digest.first_chunk().expect("a digest has 32 bytes"))
+}
 
-/// The ID of the first issuer key in the custody of the issuer of an [`Auth`] ([`Builder::issuer`]): a key of the
-/// default composite, ML-DSA-65 + ECDSA P-256, which the first build makes ([`Custody::key`]). Each rotation makes a key
-/// with the next ID ([`issuer::Rotation`]).
-pub const ISSUER_KEY: KeyId = KeyId::from_bytes(*b"rsauthnz.issue.1");
+/// The custody ID of the first issuer key of the [`Auth`] with the relying-party ID `rp_id`, in the custody of its
+/// issuer ([`Builder::issuer`]): the first 15 bytes of the SHA-256 digest of `rsauthnz.custody.issuer-key.1`, one zero
+/// byte, and `rp_id`, then the byte 1. The key is of the default composite, ML-DSA-65 + ECDSA P-256, and the first
+/// build makes it ([`Custody::key`]). Each rotation makes a key with the next ID: the last byte one higher
+/// ([`issuer::Rotation`]). Each site has its own IDs, so two sites on one custody never share an issuer key.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest.
+#[must_use]
+pub fn issuer_key(rp_id: &str) -> KeyId {
+    let digest = crate::crypto::sha256_parts(&[b"rsauthnz.custody.issuer-key.1\0", rp_id.as_bytes()]);
+    let mut id = *digest.first_chunk::<16>().expect("a digest has 32 bytes");
+    id[15] = 1;
+    KeyId::from_bytes(id)
+}
 
 /// The time between two expiry passes.
 pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -300,7 +320,7 @@ impl Builder {
         self
     }
 
-    /// The custody of the issuer key. The build opens the key [`ISSUER_KEY`] there, or makes it at the first build, so
+    /// The custody of the issuer key. The build opens the key [`issuer_key`] of the site there, or makes it at the first build, so
     /// the application keeps no handle. The key signs the credentials of CLIs and agents and the tokens of the bearer
     /// bridge, and each binds its own purpose. The custody can be the one of the site secret, shared through an `Arc`,
     /// or another one, such as a custody of the OS vault. The build also opens the CLI authority `rsauthnz:cli`. With
@@ -506,7 +526,8 @@ impl Builder {
         let form = Value::Array(vec![Value::Text(FORM), authority.to_cbor(), Value::Text(rp_id)]);
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
-        let secret = custody.secret(SITE_SECRET, &mut setup).await.map_err(Error::Custody)?;
+        let secret = custody.secret(site_secret(rp_id), &mut setup).await;
+        let secret = secret.map_err(Error::Custody)?;
         let (rp, check, pairing, refresh, assertion_seed) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
@@ -557,7 +578,7 @@ impl Builder {
         let custody = self
             .issuer
             .as_ref()
-            .map(|IssuerCustody(custody)| &**custody as &dyn Custody);
+            .map(|IssuerCustody(custody)| (&**custody as &dyn Custody, issuer_key(rp_id)));
         let mut random = root.child(b"issuer\0\0", 0);
         let keys = site(
             first,
@@ -760,7 +781,7 @@ fn serving<E>(status: Status) -> Result<(), Error<E>> {
 
 /// Checks the keys of the site of `form` in the store: the check value `check` of the site secret, and the issuer
 /// record when the site has the issuer custody `issuer`. It writes each record that the store does not hold: the first
-/// issuer record names the key [`ISSUER_KEY`] that the custody opens or makes. After a move whose site key stayed behind
+/// issuer record names the first key of the site ([`issuer_key`]), which the custody opens or makes. After a move whose site key stayed behind
 /// in the custody of the source (`moved`), it writes the check value of the new secret, or it rotates the issuer key:
 /// the key that stayed behind verifies only pinned credentials. Gives the issuer record.
 #[expect(
@@ -771,7 +792,7 @@ async fn site<S: Store + Journal>(
     driven: &mut Driven<S>,
     form: &[u8],
     check: &[u8; 32],
-    issuer: Option<&dyn Custody>,
+    issuer: Option<(&dyn Custody, KeyId)>,
     moved: &Moved,
     limits: Limits,
     now: Reading,
@@ -818,7 +839,7 @@ async fn site<S: Store + Journal>(
             })?;
         }
         let mut keys = None;
-        if let Some(custody) = issuer {
+        if let Some((custody, first)) = issuer {
             let read = issuer::Keys::read(named.as_ref(), limits).ok_or(Error::Issuer)?;
             let mut key = async |id| {
                 let key = custody.key(id, crate::crypto::Algorithm::default(), random);
@@ -826,7 +847,7 @@ async fn site<S: Store + Journal>(
             };
             keys = Some(match read.signing(now) {
                 None => {
-                    let first = issuer::Keys::first(&key(ISSUER_KEY).await?);
+                    let first = issuer::Keys::first(&key(first).await?);
                     first.write(
                         issuer_key.clone(),
                         &site_id(),
@@ -837,7 +858,8 @@ async fn site<S: Store + Journal>(
                     first
                 }
                 Some(_) if moved.issuer => {
-                    let moved = read.moved(&key(read.next_id()).await?, now)?;
+                    let next = read.next_id().ok_or(Error::Issuer)?;
+                    let moved = read.moved(&key(next).await?, now)?;
                     moved.write(
                         issuer_key.clone(),
                         &site_id(),

@@ -214,7 +214,7 @@ fn an_emergency_rotation_refuses_each_unpinned_artifact_of_the_replaced_key_at_e
     assert_eq!(world.signed(&world.site, &new, 3), Ok(()));
     let custody = FileCustody::open(&world.site.dir, Isolation::User).expect("the custody");
     assert_eq!(
-        ready(custody.delete(auth::ISSUER_KEY)),
+        ready(custody.delete(auth::issuer_key(RP_ID))),
         Err(rsauthnz::custody::Error::Unknown)
     );
 }

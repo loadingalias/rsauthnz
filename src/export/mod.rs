@@ -21,8 +21,8 @@
 //! seals each one to the [`Recipient`](crate::custody::Recipient) of the destination custody, which the operator carries
 //! to the source, and [`Exporter::sealed`] adds it to the stream. A key that cannot leave its custody, such as a key of a
 //! Secure Enclave, stays behind ([`Exporter::stays`]), and the [`Report`] names it. An [`Auth`](crate::auth::Auth)
-//! keeps its site secret at [`SITE_SECRET`](crate::auth::SITE_SECRET) and its issuer key at
-//! [`ISSUER_KEY`](crate::auth::ISSUER_KEY).
+//! keeps its site secret at [`site_secret`](crate::auth::site_secret) and its first issuer key at
+//! [`issuer_key`](crate::auth::issuer_key).
 //!
 //! The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742)) of bounded items. The first item
 //! names the format, [`FORMAT`]. A reader of a later release keeps each released format.

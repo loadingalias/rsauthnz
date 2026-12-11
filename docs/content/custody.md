@@ -16,9 +16,12 @@ A handle is not a permission. The authority of a key comes from the authority th
   `async` code of your host. A custody of this library is ready at its first poll. A custody that does I/O, such as a
   custody of a key service, waits in its future and blocks no thread ([Supply a custody](#supply-a-custody)).
 - A custody also keeps **secrets** of 32 bytes. `secret(id, random)` opens the secret of an ID, or makes it. An
-  [`Auth`](quickstart.md) keeps its site secret this way, at the ID `auth::SITE_SECRET`, and derives its keys from it.
-- A custody also opens or makes a **key** at a fixed ID: `key(id, algorithm, random)`. An `Auth` keeps its issuer key
-  this way, at the ID `auth::ISSUER_KEY`, so the application keeps no handle.
+  [`Auth`](quickstart.md) keeps its site secret this way, at the ID `auth::site_secret(rp_id)`, and derives its keys
+  from it.
+- A custody also opens or makes a **key** at an ID that the caller knows: `key(id, algorithm, random)`. An `Auth` keeps
+  its issuer key this way, at the ID `auth::issuer_key(rp_id)`, so the application keeps no handle.
+- An `Auth` derives both IDs from its relying-party ID ([The keys of a site](#the-keys-of-a-site)). Thus two sites on
+  one custody never share a key.
 - An `Arc` of a custody is a custody too, so several owners can share one: for example, an `Auth` that reads its site
   secret from a custody and signs credentials with an issuer key of the same custody (`Builder::issuer`).
 - A **report** (`Report`) states the guarantees of a custody: the owner of the key, the lifetime of the plaintext
@@ -247,6 +250,26 @@ delete it. Delete it only after the authority commits the successor, so a lost c
 
 `secret` has no unknown outcome. It makes a secret only when the ID has none, and two callers that make one at the same
 time get the same secret. A repeat after a lost response opens that secret.
+
+## The keys of a site
+
+An [`Auth`](quickstart.md) keeps two items in custody, and it derives the ID of each one from its relying-party ID,
+such as `app.example`:
+
+| Item | Custody ID | Custody |
+| --- | --- | --- |
+| The site secret | `auth::site_secret(rp_id)`: the first 16 bytes of the SHA-256 digest of `rsauthnz.custody.site-secret.1`, one zero byte, and the relying-party ID | The custody of `Builder::build` |
+| The first issuer key | `auth::issuer_key(rp_id)`: the first 15 bytes of the SHA-256 digest of `rsauthnz.custody.issuer-key.1`, one zero byte, and the relying-party ID, then the byte 1 | The custody of `Builder::issuer` |
+| The issuer key of each rotation | The ID of the key before it, with its last byte one higher | The custody of `Builder::issuer` |
+
+- Two sites with different relying-party IDs can use one custody: one directory of `FileCustody`, or one service name
+  of `KeychainCustody`. Each site has its own secret and its own issuer keys.
+- Each server of one site uses the same custody, so each one opens the same items. A server whose custody has another
+  secret or another issuer key refuses at its build, with `Error::Secret` or `Error::Issuer`.
+- A [move](export.md) keeps each ID, because the destination has the same relying-party ID.
+- An operator finds the items of a site with the two functions, for example to make a backup of a key file. The
+  text form of a `KeyId` is 32 lowercase hexadecimal digits, and the file custody names the file of the item with it
+  ([Key files](#key-files)).
 
 ## Rotate the issuer key
 

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::issuer::Issuer;
-use super::{Auth, Builder, Error, IssuerCustody, SITE_SECRET, Slot, serving, system};
+use super::{Auth, Builder, Error, IssuerCustody, Slot, serving, site_secret, system};
 use crate::custody::{self, Custody, Handle, Item, KeyId, Recipient, Sealed};
 use crate::export::{self, Exporter, Importer, Report};
 use crate::store::driver::{self, Driver, Status};
@@ -83,7 +83,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let signer = self.signing(now).await?.signer.clone();
         let mut random = self.random()?;
         let key = Item::Key(signer.algorithm());
-        let secret = Carried::new(custody, SITE_SECRET, Item::Secret, to, &mut random).await?;
+        let secret = site_secret(self.inner.rp.id());
+        let secret = Carried::new(custody, secret, Item::Secret, to, &mut random).await?;
         let keys = [
             secret,
             Carried::new(&*issuer.custody, signer.id(), key, to, &mut random).await?,
@@ -233,12 +234,14 @@ impl Builder {
         S: Store + Journal + Clone + crate::store::Import,
     {
         let rp_id = self.rp_id.as_deref().or_else(|| super::host(&self.origin));
-        let importer = Importer::new(rp_id.unwrap_or_default(), pin, self.limits);
+        let rp_id = rp_id.unwrap_or_default();
+        let (importer, secret) = (Importer::new(rp_id, pin, self.limits), site_secret(rp_id));
         Import {
             builder: self,
             store,
             custody,
             with,
+            secret,
             importer,
             buffer: Vec::new(),
         }
@@ -251,6 +254,8 @@ pub struct Import<'a, S> {
     store: S,
     custody: &'a dyn Custody,
     with: KeyId,
+    /// The custody ID of the site secret of the site.
+    secret: KeyId,
     importer: Importer,
     buffer: Vec<u8>,
 }
@@ -310,7 +315,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         let mut kept = Vec::new();
         for sealed in checked.sealed() {
             let custody = match (sealed.id(), &self.builder.issuer) {
-                (SITE_SECRET, _) => self.custody,
+                (id, _) if id == self.secret => self.custody,
                 (_, Some(IssuerCustody(issuer))) => &**issuer,
                 (_, None) => return Err(Error::NoIssuer),
             };
@@ -322,7 +327,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
             }
         }
         for id in checked.report().stayed.iter().map(|(id, _)| *id).chain(kept) {
-            if id == SITE_SECRET {
+            if id == self.secret {
                 self.builder.moved.secret = true;
             } else {
                 self.builder.issuer.as_ref().ok_or(Error::NoIssuer)?;

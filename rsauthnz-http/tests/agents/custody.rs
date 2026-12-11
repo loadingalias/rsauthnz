@@ -183,3 +183,72 @@ fn a_custody_that_cannot_serve_now_answers_503_and_the_token_request_commits_not
     let body = String::from_utf8(issued.into_body()).expect("text");
     assert!(body.contains(r#""access_token":"#), "{body}");
 }
+
+/// Contract: two sites on one custody have their own site secret and their own issuer key, because each custody ID
+/// comes from the relying-party ID of its site (A724). A second server of one site opens the keys of that site.
+///
+/// Wrong implementation caught: an `Auth` with one fixed ID gives both sites one issuer key and one secret, and the
+/// custody then holds two items, not four.
+#[test]
+fn two_sites_on_one_custody_have_their_own_secret_and_issuer_key() {
+    let dir = directory("custody-two-sites");
+    std::fs::create_dir(&dir).expect("a directory");
+    let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
+    let seconds = Arc::new(AtomicU64::new(START));
+    let store = || Memory::new(Schedule::None).with_clock(Arc::new(clock(&seconds)));
+    let site = |origin: &str, store: Memory, seed: u8| {
+        let builder = Auth::builder(origin, "Example")
+            .random(ChaCha20Rng::from_seed([seed; 32]))
+            .issuer(Arc::clone(&custody));
+        ready(builder.build(store, &*custody, clock(&seconds))).expect("an auth")
+    };
+    let first_store = store();
+    let first = site("https://app.example", first_store.clone(), 1);
+    let other = site("https://other.example", store(), 2);
+    let signs = |auth: &Auth<Memory>| {
+        ready(auth.issuer_keys()).expect("the issuer keys")[0]
+            .public_key()
+            .to_vec()
+    };
+    // `assert!`, because a failure of `assert_ne!` prints both keys of 2,017 bytes.
+    assert!(signs(&first) != signs(&other), "each site has its own issuer key");
+    let items = || std::fs::read_dir(&dir).expect("the directory").count();
+    assert_eq!(items(), 4, "one secret and one issuer key for each site");
+
+    // The public IDs are the IDs of the builds: each open finds its item and makes none.
+    let mut random = ChaCha20Rng::from_seed([9; 32]);
+    let mut secret = |rp_id| {
+        let secret = ready(custody.secret(auth::site_secret(rp_id), &mut random)).expect("the site secret");
+        *secret.as_bytes()
+    };
+    assert!(secret(RP_ID) != secret("other.example"), "each site has its own secret");
+    let mut handle = |rp_id| {
+        let key = custody.key(auth::issuer_key(rp_id), Algorithm::MlDsa65EcdsaP256, &mut random);
+        ready(key).expect("the issuer key")
+    };
+    let (ours, theirs) = (handle(RP_ID), handle("other.example"));
+    assert!(
+        ours.public_key() == signs(&first),
+        "the first issuer key of the site has its public ID"
+    );
+    assert_eq!(items(), 4);
+    // A signature of the issuer key of one site does not verify with the issuer key of the other site.
+    let signature = custody.sign(&ours, Algorithm::MlDsa65EcdsaP256, b"a credential", &mut random);
+    let signature = ready(signature).expect("a signature");
+    let verifies = |key: &Handle| {
+        key.verify(
+            b"a credential",
+            &signature,
+            &mut SignatureBudget::new(&Limits::default()),
+        )
+    };
+    assert_eq!((verifies(&ours), verifies(&theirs)), (Ok(true), Ok(false)));
+
+    let peer = site("https://app.example", first_store, 3);
+    assert!(
+        signs(&peer) == signs(&first),
+        "a second server of the site opens its issuer key"
+    );
+    assert_eq!(items(), 4);
+    std::fs::remove_dir_all(&dir).expect("the directory of the test");
+}

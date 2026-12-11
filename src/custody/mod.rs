@@ -231,7 +231,7 @@ pub trait Custody: Send + Sync {
     /// The handle of the key with the ID `id`. The custody opens the key, or it makes a key of `algorithm` from
     /// `random` when it has none. The key is durable before it returns, and two callers that make it at one time get
     /// one key. Thus a repeat after a lost response opens the same key, and the operation has no unknown outcome. An
-    /// [`Auth`](crate::auth::Auth) keeps its issuer key this way ([`crate::auth::ISSUER_KEY`]).
+    /// [`Auth`](crate::auth::Auth) keeps its issuer key this way ([`crate::auth::issuer_key`]).
     ///
     /// Cost class: [`External`](crate::limits::Class::External).
     ///

@@ -21,7 +21,7 @@ cut-over and the activation of the commit driver ([Move a store](#move-a-store))
   cannot leave its custody, such as a key of a Secure Enclave, stays behind, and the destination makes a new one with
   no person ([Keys that stay behind](#keys-that-stay-behind)).
 - The key of the source authority signs the manifest. It is an ML-DSA-65 + ECDSA P-256 key in [custody](custody.md), such
-  as `auth::ISSUER_KEY`.
+  as the issuer key of an `Auth` ([The keys of a site](custody.md#the-keys-of-a-site)).
 - The clock of the destination has a bound, and its reading at the import is after the reading of the export.
 
 ## Move an `Auth` site
@@ -202,8 +202,9 @@ data, and 16 KiB more.
 ## Move the custody keys
 
 The store holds no secret, so the keys of the site move apart from the records, in the same stream. An `Auth` keeps
-its site secret at `auth::SITE_SECRET` (`Item::Secret`) in its custody, and its issuer key at `auth::ISSUER_KEY`
-(`Item::Key(Algorithm::MlDsa65EcdsaP256)`) in the custody of its issuer.
+its site secret at `auth::site_secret(rp_id)` (`Item::Secret`) in its custody, and its first issuer key at
+`auth::issuer_key(rp_id)` (`Item::Key(Algorithm::MlDsa65EcdsaP256)`) in the custody of its issuer. Both IDs come from the
+relying-party ID, so the destination has the same IDs ([The keys of a site](custody.md#the-keys-of-a-site)).
 
 1. Before the export, the operator of the destination calls `custody.recipient(id, random).await` on the destination
    custody,
@@ -231,8 +232,8 @@ build, with no person:
 
 | Key | What the destination does | What still works |
 | --- | --- | --- |
-| Site secret (`auth::SITE_SECRET`) | The custody makes a new secret, and the build writes its check value in place of the earlier one | Each passkey, session, and recovery code: none of them needs the site secret. An open ceremony refuses, as after each move |
-| Issuer key (`auth::ISSUER_KEY`) | The custody of the issuer makes a new key, and the build rotates to it. The store keeps the public key of the stream as the previous key, until one CLI lifetime (`local::CLI_LIFETIME`, 365 days) after the import | Each CLI and agent credential that the earlier key signed, until it ends. Each new credential has the new key |
+| Site secret (`auth::site_secret(rp_id)`) | The custody makes a new secret, and the build writes its check value in place of the earlier one | Each passkey, session, and recovery code: none of them needs the site secret. An open ceremony refuses, as after each move |
+| Issuer key (`auth::issuer_key(rp_id)`, or the key of the latest rotation) | The custody of the issuer makes a new key, and the build rotates to it. The store keeps the public key of the stream as the previous key, until one CLI lifetime (`local::CLI_LIFETIME`, 365 days) after the import | Each CLI and agent credential that the earlier key signed, until it ends. Each new credential has the new key |
 
 The previous issuer key verifies only a credential that a record of the store pins. A CLI binding holds its exact
 credential, and an agent proves the key of its identity record and acts only within its grant. So the holder of the

@@ -334,7 +334,7 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
 /// recovery code gives the options of a recovery.
 #[test]
 fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
-    use rsauthnz::auth::SITE_SECRET;
+    use rsauthnz::auth::site_secret;
     use rsauthnz::custody::{Custody, Item};
 
     let dir = |name: &str| {
@@ -385,7 +385,11 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
         while let Some(part) = ready(export.next()).expect("a part of the stream") {
             stream.extend(part);
         }
-        let stayed: &[_] = if step == 0 { &[] } else { &[(SITE_SECRET, Item::Secret)] };
+        let stayed: &[_] = if step == 0 {
+            &[]
+        } else {
+            &[(site_secret(RP_ID), Item::Secret)]
+        };
         assert_eq!(export.report().expect("the report").stayed, stayed);
         let pin = export.fingerprint();
         drop(export);

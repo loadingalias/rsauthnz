@@ -270,7 +270,8 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 2. Give your storage binding in place of `Memory` ([Write a storage binding](storage-binding.md)). Its conformance
    suite must pass.
 3. Keep the site secret in a custody of the host: the file custody on a protected volume, or the Keychain custody on
-   macOS. Each server of the site uses the same secret.
+   macOS. Each server of the site uses the same secret. Two sites can use one custody: each site keeps its keys at
+   IDs of its own relying-party ID ([The keys of a site](custody.md#the-keys-of-a-site)).
 4. Size the pool and the admission: `.drivers(n)` for a store that takes several writers, and `.admission(…)` for the
    queue, the share of one passkey, and a commit budget ([Admit rsauthnz work](admission.md)).
 5. Close open sign-up with `.sign_up(SignUp::InvitationOnly)` if only invitations make accounts.

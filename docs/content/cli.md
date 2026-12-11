@@ -47,7 +47,7 @@ The CLI of an account enrolls in the shape of OAuth device authorization ([RFC
 secret from the human.
 
 On a site of the short path, the route set serves each step below. Give the custody of the issuer key to the builder:
-`Auth::builder(…).issuer(custody)`. The build opens or makes the issuer key `auth::ISSUER_KEY` there, or the key of the
+`Auth::builder(…).issuer(custody)`. The build opens or makes the issuer key `auth::issuer_key(rp_id)` there, or the key of the
 latest rotation ([Rotate the issuer key](custody.md#rotate-the-issuer-key)), and opens the
 CLI authority `rsauthnz:cli`, whose owner and origin are
 `rsauthnz:site`, so a CLI proves each call for the audience `rsauthnz:site`. The page calls `cliRequest(code)` and

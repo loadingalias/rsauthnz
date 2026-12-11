@@ -236,13 +236,12 @@ impl Keys {
         self.signer(now)?.handle()
     }
 
-    /// The custody ID of the key of the next rotation: the ID of the newest key with its last byte one higher. The
-    /// record holds fewer than 256 keys, so no two keys of the record share an ID.
-    pub(super) fn next_id(&self) -> KeyId {
-        let newest = self.entries.last().map_or(super::ISSUER_KEY, |entry| entry.id);
-        let mut bytes = newest.to_bytes();
+    /// The custody ID of the key of the next rotation: the ID of the newest key with its last byte one higher, or `None`
+    /// for a record with no key. The record holds fewer than 256 keys, so no two keys of the record share an ID.
+    pub(super) fn next_id(&self) -> Option<KeyId> {
+        let mut bytes = self.entries.last()?.id.to_bytes();
         bytes[15] = bytes[15].wrapping_add(1);
-        KeyId::from_bytes(bytes)
+        Some(KeyId::from_bytes(bytes))
     }
 
     /// The record after `rotation` to the key `new` at `now`. A key leaves at the end of its trust, and an emergency
@@ -631,7 +630,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let retired = retire::read(retired.as_ref(), limits).map_err(Error::Retire)?;
         // The custody makes the key before the request takes a driver: a custody that waits delays no other commit.
         let mut making = self.random()?;
-        let new = issuer.custody.key(keys.next_id(), Algorithm::default(), &mut making);
+        let next = keys.next_id().ok_or(Error::Issuer)?;
+        let new = issuer.custody.key(next, Algorithm::default(), &mut making);
         let new = new.await.map_err(Error::Custody)?;
         let Rotated {
             keys: rotated,
