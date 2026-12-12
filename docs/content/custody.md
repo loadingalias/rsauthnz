@@ -46,13 +46,16 @@ randomness from the generator for each signature.
 
 ## Select a custody
 
-The feature `native-custody` gives three custodies:
+The feature `native-custody` gives four custodies:
 
 - `FileCustody`, the software custody, keeps each key in a key file under OS file permissions. It is available on
   Linux, macOS, and Windows.
 - `KeychainCustody`, the OS-vault custody, keeps each key in the login keychain of macOS. It is available on macOS.
 - `EnclaveCustody`, the hardware-bound hybrid custody, keeps the P-256 half of each `MlDsa65EcdsaP256` key in the
   Secure Enclave of the Mac, and the ML-DSA-65 half in a key file. It is available on macOS.
+- `CngCustody`, the OS-vault custody of Windows, keeps each key that CNG cannot hold under DPAPI-NG in a key file:
+  `MlDsa65Ed25519`, `SlhDsaSha2_128s`, and `Ed25519`. It is available on Windows
+  ([Use the CNG custody](#use-the-cng-custody)).
 
 Each custody gives the same operations and the same isolation. The keychain encrypts the keys at rest, and it adds no
 directory for you to protect. Only `EnclaveCustody` gives hardware non-exportability: the enclave signs with the P-256
@@ -238,6 +241,22 @@ std::fs::remove_dir(&dir)?;
 - A key file whose wrapped form another enclave made, or that changed, refuses with `Error::Vault(-3)`
   (`TKErrorCodeCorruptedData`). The custody never signs with a software P-256 key in its place.
 
+## Use the CNG custody
+
+`CngCustody` keeps the PKCS #8 encoding of each key under DPAPI-NG, protected to the OS user account that runs the
+process (the descriptor `LOCAL=user`). Windows protects the blob with a key of the user, so a copy of the key file
+opens for no other user and on no other host. CNG has no EdDSA and no SLH-DSA, so these keys sign in the process, as
+in the Keychain custody. Each other algorithm refuses with `Error::Algorithm`.
+
+1. Open the custody of a directory that you select: `CngCustody::open(&dir, Isolation::User)`. Each operation is the
+   operation of `FileCustody` ([Use the file custody](#use-the-file-custody)).
+2. Run the program in a logon that holds the credentials of its user: an interactive logon, a Windows service
+   account, or a scheduled task with a password. DPAPI-NG opens the key of the user only there. A session of OpenSSH
+   with a public key holds none, and each operation refuses with `Error::Vault(-2146893772)` (`NTE_ENCRYPTION_FAILURE`).
+
+The custody opens each blob into memory of the process and clears that memory before its free. A key moves to another
+custody with `Custody::seal` and `Custody::open`, as a key of the file custody does.
+
 ## Lost responses and rotation
 
 A lost response is an unknown outcome, and a custody never retries an operation. A future of an operation that the
@@ -324,6 +343,10 @@ After a lost response of the route, read `auth.issuer_keys()` before you rotate 
 | Windows | The user of the process is the owner. The DACL is protected and has one entry, which allows that user. The security descriptor applies when the file is created |
 | Durability | Enroll flushes the key file before the handle returns. On Linux and macOS, enroll and delete also flush the directory |
 
+A `CngCustody` key file has the name of its key ID and `.dpapi`. It holds the DPAPI-NG blob of the PKCS #8 encoding of
+the key, and its secret file, named by its ID and `.secret.dpapi`, holds the blob of the 32 bytes. Each has the
+permissions and the checks of a key file. A changed blob refuses with `Error::Vault`.
+
 An `EnclaveCustody` key file has the name of its key ID and `.enclave`. It holds the PKCS #8 encoding of the ML-DSA-65
 half, then the wrapped form of the P-256 half, and it has the permissions and the checks of a key file.
 
@@ -355,7 +378,8 @@ Exclude the directory of the key files from backups.
 `Custody::report` gives a `Report`. `FileCustody::REPORT` and `KeychainCustody::REPORT` have these values.
 `EnclaveCustody::REPORT` names the custody of each half: the P-256 half in the Secure Enclave, which never gives it,
 and the ML-DSA-65 half and each secret in a file, with the values of `FileCustody`. Its recovery is none: the P-256
-half never leaves the Mac, so a move leaves the key behind.
+half never leaves the Mac, so a move leaves the key behind. `CngCustody::REPORT` names DPAPI-NG (`LOCAL=user`) as the
+owner, the process boundary that Windows enforces, and the clear of each buffer of DPAPI-NG before its free.
 
 | Field | Type | Value of `FileCustody` | Value of `KeychainCustody` |
 | --- | --- | --- | --- |
@@ -366,7 +390,7 @@ half never leaves the Mac, so a move leaves the key behind.
 | `isolation` | `Isolation` | `User` | `User` |
 
 `Report::require` refuses with `Error::Isolation` if a caller requires more isolation than the report gives.
-`FileCustody::open`, `KeychainCustody::open`, and `EnclaveCustody::open` call it before they read the storage, so
+`FileCustody::open`, `KeychainCustody::open`, `EnclaveCustody::open`, and `CngCustody::open` call it before they read the storage, so
 `Isolation::Process` refuses there.
 
 A custody keeps a key in memory only during one operation, and each copy that it makes is in memory that is cleared
@@ -623,13 +647,13 @@ signature itself: each draft of this library gives its bytes with `to_be_signed(
 
 ## Support
 
-| Target | `FileCustody` | `KeychainCustody` | `EnclaveCustody` |
-| --- | --- | --- | --- |
-| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass on macOS 27.2.1, with the Secure Enclave of an Apple silicon Mac |
-| macOS x86_64 | No claim | No claim | No claim |
-| Linux x86_64 and aarch64, glibc and musl | The lints pass for the musl targets. The test runs are pending | Not available | Not available |
-| Windows x86_64 | The lints pass. The test run is pending | Not available | Not available |
-| iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available | Not available |
+| Target | `FileCustody` | `KeychainCustody` | `EnclaveCustody` | `CngCustody` |
+| --- | --- | --- | --- | --- |
+| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass on macOS 27.2.1, with the Secure Enclave of an Apple silicon Mac | Not available |
+| macOS x86_64 | No claim | No claim | No claim | Not available |
+| Linux x86_64 and aarch64, glibc and musl | The lints pass for the musl targets. The test runs are pending | Not available | Not available | Not available |
+| Windows x86_64 | The tests pass on Windows Server 2025 (10.0.26100) | Not available | Not available | The tests pass on Windows Server 2025 (10.0.26100), in a logon with a password: each key that CNG cannot hold, a readable key file, a changed blob, a move, and the residue case |
+| iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available | Not available | Not available |
 
 No custody of the library keeps a key from a hostile process of the same OS account, and none gives
 `Isolation::Process`. Such a process can read a key file. With an `EnclaveCustody` key file, it can make the enclave

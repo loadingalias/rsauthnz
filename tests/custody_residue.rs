@@ -63,6 +63,48 @@ fn custody_frees_no_heap_block_that_holds_key_bytes() {
     assert_eq!(found, 0);
 }
 
+/// The CNG custody of Windows opens each DPAPI-NG blob into a buffer of the allocator of the process, and clears it
+/// before its free. The wrong implementation that frees the buffer with no clear leaves the key in a freed block.
+#[cfg(windows)]
+#[test]
+fn cng_custody_frees_no_heap_block_that_holds_key_bytes() {
+    use rsauthnz::custody::CngCustody;
+
+    os::open();
+    let dir = std::env::temp_dir().join(format!("rsauthnz-cng-residue-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let custody = CngCustody::open(&dir, Isolation::User).unwrap();
+    let seed = [8; 32];
+    let mut random = ChaCha20Rng::from_seed(seed);
+    let id = KeyId::random(&mut random);
+    let mut twin = ChaCha20Rng::from_seed(seed);
+    assert_eq!(KeyId::random(&mut twin), id);
+    let (public, key) = MlDsa65Ed25519::generate_keypair(|out| {
+        twin.fill_bytes(out);
+        Ok(())
+    })
+    .unwrap();
+    KEY.set(key.expose_secret().as_bytes().to_vec()).unwrap();
+    drop(key);
+
+    // The positive control: a copy of the key in a `Vec` that drops with no zeroization.
+    assert_eq!(freed_with_key(|| drop(black_box(KEY.get().unwrap().to_vec()))), 1);
+
+    let found = freed_with_key(|| {
+        let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
+        assert_eq!(
+            handle.public_key(),
+            public.to_bytes(),
+            "enroll made the key of the twin"
+        );
+        ready(custody.sign(&handle, Algorithm::MlDsa65Ed25519, b"message", &mut random)).unwrap();
+        ready(custody.rotate(&handle, KeyId::random(&mut random), &mut random)).unwrap();
+        ready(custody.delete(id)).unwrap();
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found, 0);
+}
+
 #[test]
 fn custody_frees_no_heap_block_that_holds_root_key_bytes() {
     os::open();

@@ -49,6 +49,8 @@ use rscrypto::{
     XWingEncapsulationKey,
 };
 
+#[cfg(all(feature = "native-custody", windows))]
+pub use file::CngCustody;
 #[cfg(all(feature = "native-custody", target_os = "macos"))]
 pub use file::EnclaveCustody;
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
@@ -714,8 +716,9 @@ pub enum Error {
     Permissions,
     /// The storage refused the operation, with the kind of the OS error.
     Storage(io::ErrorKind),
-    /// The OS vault refused the operation, with its status code: an `OSStatus` of the macOS keychain, or the code of a
-    /// refusal of the Secure Enclave, such as `-3` (`TKErrorCodeCorruptedData`) for a wrapped key of another Mac.
+    /// The OS vault refused the operation, with its status code: an `OSStatus` of the macOS keychain, the code of a
+    /// refusal of the Secure Enclave, such as `-3` (`TKErrorCodeCorruptedData`) for a wrapped key of another Mac, or
+    /// the `SECURITY_STATUS` of DPAPI-NG on Windows, such as the refusal of a changed blob.
     Vault(i32),
     /// rscrypto refused to make the key or the signature.
     Crypto,

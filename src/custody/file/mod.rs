@@ -1,11 +1,17 @@
 //! The native software custody: one key file for each key, under OS file permissions.
 
+#[cfg(windows)]
+mod cng;
+#[cfg(windows)]
+mod dpapi;
 #[cfg(target_os = "macos")]
 mod enclave;
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod os;
 
+#[cfg(windows)]
+pub use cng::CngCustody;
 #[cfg(target_os = "macos")]
 pub use enclave::EnclaveCustody;
 
