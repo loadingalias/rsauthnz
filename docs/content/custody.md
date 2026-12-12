@@ -46,25 +46,32 @@ randomness from the generator for each signature.
 
 ## Select a custody
 
-The feature `native-custody` gives four custodies:
+The feature `native-custody` gives five custodies:
 
 - `FileCustody`, the software custody, keeps each key in a key file under OS file permissions. It is available on
   Linux, macOS, and Windows.
 - `KeychainCustody`, the OS-vault custody, keeps each key in the login keychain of macOS. It is available on macOS.
 - `EnclaveCustody`, the hardware-bound hybrid custody, keeps the P-256 half of each `MlDsa65EcdsaP256` key in the
   Secure Enclave of the Mac, and the ML-DSA-65 half in a key file. It is available on macOS.
-- `CngCustody`, the OS-vault custody of Windows, keeps each key that CNG cannot hold under DPAPI-NG in a key file:
-  `MlDsa65Ed25519`, `SlhDsaSha2_128s`, and `Ed25519`. It is available on Windows
-  ([Use the CNG custody](#use-the-cng-custody)).
+- `CngCustody`, the OS-vault custody of Windows, keeps each `MlDsa65EcdsaP256` key as two native keys of the Microsoft
+  Software Key Storage Provider, and each key that CNG cannot hold under DPAPI-NG in a key file: `MlDsa65Ed25519`,
+  `SlhDsaSha2_128s`, and `Ed25519`. It is available on Windows ([Use the CNG custody](#use-the-cng-custody)).
+- `TpmCustody`, the hardware-bound hybrid custody, keeps the P-256 half of each `MlDsa65EcdsaP256` key in the TPM 2.0
+  of the host, and the ML-DSA-65 half in a key file. It is available on Linux and Windows ([Use the TPM
+  custody](#use-the-tpm-custody)).
 
 Each custody gives the same operations and the same isolation. The keychain encrypts the keys at rest, and it adds no
-directory for you to protect. Only `EnclaveCustody` gives hardware non-exportability: the enclave signs with the P-256
-half and never gives it. The other custodies read the key into process memory to sign.
+directory for you to protect. Only `EnclaveCustody` and `TpmCustody` give hardware non-exportability: the Secure
+Enclave or the TPM signs with the P-256 half and never gives it. A native key of `CngCustody` never enters the process
+either, but software of Windows holds it. The other custodies read the key into process memory to sign.
 
 On a Mac with a Secure Enclave, use `EnclaveCustody` for the issuer key: it needs no keychain item, no code signature,
 and no dialog, and a copy of its files is of no use on another Mac. Use `KeychainCustody` for a key that must move
 with its records, and `FileCustody` if the program runs with no user session, or if its code signature changes with
 each build (see [Keychain dialogs](#keychain-dialogs)).
+
+On Linux or Windows with a TPM, use `TpmCustody` for the issuer key. On Windows, use `CngCustody` on a host with no
+TPM, and for a key of a profile that the TPM cannot hold.
 
 ## Use the file custody
 
@@ -243,19 +250,75 @@ std::fs::remove_dir(&dir)?;
 
 ## Use the CNG custody
 
-`CngCustody` keeps the PKCS #8 encoding of each key under DPAPI-NG, protected to the OS user account that runs the
-process (the descriptor `LOCAL=user`). Windows protects the blob with a key of the user, so a copy of the key file
-opens for no other user and on no other host. CNG has no EdDSA and no SLH-DSA, so these keys sign in the process, as
-in the Keychain custody. Each other algorithm refuses with `Error::Algorithm`.
+`CngCustody` keeps each key for the OS user account that runs the process, in one of two forms:
+
+- A `MlDsa65EcdsaP256` key is two **native keys** of the Microsoft Software Key Storage Provider: the ML-DSA-65 half and
+  the P-256 half. The provider makes them, signs with them in its key isolation process, and never gives a private
+  key. The custody joins the two halves, and rscrypto verifies the composite before the custody gives it.
+- A key that CNG cannot hold is under DPAPI-NG: `MlDsa65Ed25519`, `SlhDsaSha2_128s`, and `Ed25519`. CNG has no EdDSA
+  and no SLH-DSA. The custody keeps the PKCS #8 encoding under the descriptor `LOCAL=user`, and the key signs in the
+  process, as in the Keychain custody. Windows protects the blob with a key of the user, so a copy of the key file
+  opens for no other user and on no other host.
+
+Each other algorithm refuses with `Error::Algorithm`.
 
 1. Open the custody of a directory that you select: `CngCustody::open(&dir, Isolation::User)`. Each operation is the
    operation of `FileCustody` ([Use the file custody](#use-the-file-custody)).
 2. Run the program in a logon that holds the credentials of its user: an interactive logon, a Windows service
-   account, or a scheduled task with a password. DPAPI-NG opens the key of the user only there. A session of OpenSSH
-   with a public key holds none, and each operation refuses with `Error::Vault(-2146893772)` (`NTE_ENCRYPTION_FAILURE`).
+   account, or a scheduled task with a password. The provider and DPAPI-NG open the keys of the user only there. A
+   session of OpenSSH with a public key holds none. There, an enroll of a native key refuses with
+   `Error::Vault(-2146893808)` (`NTE_PERM`), and an enroll of each other key with `Error::Vault(-2146893772)`
+   (`NTE_ENCRYPTION_FAILURE`).
 
-The custody opens each blob into memory of the process and clears that memory before its free. A key moves to another
-custody with `Custody::seal` and `Custody::open`, as a key of the file custody does.
+The provider names the two keys of a native key `rsauthnz-<tag>-ml-dsa-65` and `rsauthnz-<tag>-p-256`. The tag is 16
+random bytes in hexadecimal, which the key file holds, so two custodies of one user never share a key. `certutil -csp
+"Microsoft Software Key Storage Provider" -key` lists them. A crash during an enroll can leave two keys with no key
+file. Delete such a key with `certutil -csp "Microsoft Software Key Storage Provider" -delkey <name>`.
+
+Where the host runs virtualization-based security (VBS), the provider can isolate each key from the rest of Windows.
+`CngCustody::open` makes one ephemeral key of each half to learn whether VBS isolates both. Then its report is
+`CngCustody::VBS_REPORT`, and the custody makes each new native key with VBS or refuses to make it. Otherwise its
+report is `CngCustody::REPORT`. A native key made before VBS ran keeps the protection of its make. On EC2, AWS gives
+VBS only on the instance types of [Credential Guard for Windows
+instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/credential-guard.html). A c8i.xlarge host with VBS set
+by policy did not run it, so the custody gave `CngCustody::REPORT` there.
+
+A native key cannot leave the provider: `seal` of it refuses with `Error::Bound`, and a move leaves it behind ([Keys
+that stay behind](export.md#keys-that-stay-behind)). The custody opens each DPAPI-NG blob into memory of the process
+and clears that memory before its free. Such a key moves to another custody with `Custody::seal` and `Custody::open`,
+as a key of the file custody does.
+
+## Use the TPM custody
+
+`TpmCustody` holds only the default profile, `MlDsa65EcdsaP256`. It needs the feature `native-custody`, Linux or
+Windows, and a TPM 2.0 that the OS gives to the process. Its operations are those of `EnclaveCustody` ([Use the enclave
+custody](#use-the-enclave-custody)):
+
+1. Give the process the TPM. On Linux, the user of the process can read and write `/dev/tpmrm0`: add it to the group
+   `tss`, which owns the device where the package `tpm-udev` is installed. The owner hierarchy of the TPM has the empty
+   authorization value, as on a host that no one provisioned. On Windows, run the program in a logon that holds the
+   credentials of its user, as for `CngCustody`. In a session of OpenSSH with a public key, an enroll refuses with
+   `Error::Vault(-2146893808)` (`NTE_PERM`).
+2. Open the custody of a directory that you select: `TpmCustody::open(&dir, Isolation::User)`.
+3. If the host gives no TPM, the open refuses with `Error::Hardware`. The custody makes no software key in its place.
+   Select another custody in your own code.
+
+- The TPM makes the P-256 half and never gives it. On Linux, the custody sends its own TPM 2.0 commands to the resource
+  manager of the kernel, `/dev/tpmrm0`, with no TSS library. The TPM gives a wrapped form of the key under its storage
+  key, which only this TPM opens, and the key file holds it. On Windows, the Microsoft Platform Crypto Provider keeps
+  the key for the OS user account that runs the process, named `rsauthnz-<tag>-p-256`, and the key file holds the tag.
+  So a copy of the key file signs nothing on another host.
+- The P-256 half has the attributes `fixedTPM` and `fixedParent`, so the TPM never duplicates it.
+- A signature has two halves over one composite message: the ML-DSA-65 half in process memory, and the P-256 half in
+  the TPM. TPMs have no ML-DSA. The custody verifies the composite before it gives it.
+- Each operation waits for the TPM on the thread that polls it. Run the operations of a server on the blocking threads
+  of the host ([A slow custody on the blocking threads of the
+  host](#a-slow-custody-on-the-blocking-threads-of-the-host)).
+- Each secret (`Custody::secret`) is a `FileCustody` secret in the same directory, so a move carries it sealed.
+- A key cannot leave the custody: `seal` of a key refuses with `Error::Bound`, and a move leaves the key behind.
+- The report names the kind of the TPM from the manufacturer ID that the TPM gives
+  ([The custody report](#the-custody-report)). No attestation proves that ID. A virtual TPM, such as NitroTPM of EC2,
+  gives the guarantee of its hypervisor.
 
 ## Lost responses and rotation
 
@@ -343,9 +406,14 @@ After a lost response of the route, read `auth.issuer_keys()` before you rotate 
 | Windows | The user of the process is the owner. The DACL is protected and has one entry, which allows that user. The security descriptor applies when the file is created |
 | Durability | Enroll flushes the key file before the handle returns. On Linux and macOS, enroll and delete also flush the directory |
 
-A `CngCustody` key file has the name of its key ID and `.dpapi`. It holds the DPAPI-NG blob of the PKCS #8 encoding of
-the key, and its secret file, named by its ID and `.secret.dpapi`, holds the blob of the 32 bytes. Each has the
-permissions and the checks of a key file. A changed blob refuses with `Error::Vault`.
+A `CngCustody` key file has the name of its key ID and `.cng`. For a native key, it holds the 16 bytes of the tag
+that names the two keys of the provider. For each other key, it holds the DPAPI-NG blob of the PKCS #8 encoding of the
+key. Its secret file, named by its ID and `.secret.cng`, holds the blob of the 32 bytes. Each has the permissions and
+the checks of a key file. A changed blob refuses with `Error::Vault`.
+
+A `TpmCustody` key file has the name of its key ID and `.tpm`. It holds the PKCS #8 encoding of the ML-DSA-65 half,
+then the P-256 half: on Linux, its wrapped form (the `TPM2B_PRIVATE` and the `TPM2B_PUBLIC` that the TPM gives), and
+on Windows, the 16 bytes of its tag in the provider. It has the permissions and the checks of a key file.
 
 An `EnclaveCustody` key file has the name of its key ID and `.enclave`. It holds the PKCS #8 encoding of the ML-DSA-65
 half, then the wrapped form of the P-256 half, and it has the permissions and the checks of a key file.
@@ -378,8 +446,19 @@ Exclude the directory of the key files from backups.
 `Custody::report` gives a `Report`. `FileCustody::REPORT` and `KeychainCustody::REPORT` have these values.
 `EnclaveCustody::REPORT` names the custody of each half: the P-256 half in the Secure Enclave, which never gives it,
 and the ML-DSA-65 half and each secret in a file, with the values of `FileCustody`. Its recovery is none: the P-256
-half never leaves the Mac, so a move leaves the key behind. `CngCustody::REPORT` names DPAPI-NG (`LOCAL=user`) as the
-owner, the process boundary that Windows enforces, and the clear of each buffer of DPAPI-NG before its free.
+half never leaves the Mac, so a move leaves the key behind. `CngCustody::REPORT` names the two keys of the provider
+for each native key, and DPAPI-NG (`LOCAL=user`) for each other key. It also names the process boundary that Windows
+enforces, and the clear of each buffer of DPAPI-NG before its free. `CngCustody::VBS_REPORT` adds that VBS isolates
+each native key.
+
+`TpmCustody` has three reports, which differ only in the owner of the P-256 half. The manufacturer ID of the TPM
+selects one:
+
+| Report | Manufacturer IDs | Owner of the P-256 half |
+| --- | --- | --- |
+| `TpmCustody::VIRTUAL_REPORT` | `AMZN` (NitroTPM of EC2), `GOOG`, `VMW` | A virtual TPM, which gives the guarantee of its hypervisor |
+| `TpmCustody::HARDWARE_REPORT` | `AMD`, `ATML`, `BRCM`, `IFX`, `INTC`, `NSM`, `NTC`, `NTZ`, `QCOM`, `ROCC`, `SMSC`, `SNS`, `STM`, `TXN`, `WEC` | The TPM chip or the firmware TPM of the host |
+| `TpmCustody::UNKNOWN_REPORT` | Each other ID, such as `MSFT`, which Pluton and the virtual TPM of Hyper-V share | A TPM that the custody cannot name as hardware or virtual |
 
 | Field | Type | Value of `FileCustody` | Value of `KeychainCustody` |
 | --- | --- | --- | --- |
@@ -390,8 +469,8 @@ owner, the process boundary that Windows enforces, and the clear of each buffer 
 | `isolation` | `Isolation` | `User` | `User` |
 
 `Report::require` refuses with `Error::Isolation` if a caller requires more isolation than the report gives.
-`FileCustody::open`, `KeychainCustody::open`, `EnclaveCustody::open`, and `CngCustody::open` call it before they read the storage, so
-`Isolation::Process` refuses there.
+`FileCustody::open`, `KeychainCustody::open`, `EnclaveCustody::open`, `CngCustody::open`, and `TpmCustody::open` call it
+before they read the storage, so `Isolation::Process` refuses there.
 
 A custody keeps a key in memory only during one operation, and each copy that it makes is in memory that is cleared
 when it drops. rscrypto builds the key in place in its allocation, and signing reads it there. An import reads the
@@ -425,6 +504,8 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `FileCustody::open(dir, required)` | `External` | The custody of the key files in `dir` | `Isolation`, `Storage` |
 | `KeychainCustody::open(service, required)` | `Parse` | The custody of the keychain items of `service`. It does no keychain work | `Isolation` |
 | `EnclaveCustody::open(dir, required)` | `External` | The custody of the enclave keys and the secrets in `dir` | `Isolation`, `Storage` |
+| `CngCustody::open(dir, required)` | `External` | The custody of the CNG keys and the secrets in `dir`. It makes one ephemeral key of each half to select its report | `Isolation`, `Storage` |
+| `TpmCustody::open(dir, required)` | `External` | The custody of the TPM keys and the secrets in `dir`. It reads the manufacturer ID of the TPM to select its report | `Isolation`, `Hardware`, `Storage` |
 | `Custody::enroll(id, algorithm, random)` | `External` | The handle of a new key. The key is durable first | `Algorithm`, `Exists`, `Storage`, `Vault`, `Crypto` |
 | `Custody::rotate(from, id, random)` | `External` | The handle of the successor of `from` | The refusals of `sign` for `from`, then those of `enroll` |
 | `Custody::sign(handle, algorithm, message, random)` | `External` | The signature of `message`: a composite signature, an SLH-DSA signature of 7,856 bytes for a root key, an ML-DSA-65 signature of 3,309 bytes, or the 64 bytes of an Ed25519 signature or of the `r \|\| s` of an ES256 signature, as JOSE needs | `Algorithm`, `Unknown`, `Mismatch`, `Permissions`, `Storage`, `Vault`, `Crypto` |
@@ -458,14 +539,15 @@ debug build takes several seconds for one signature.
 | `Mismatch` | The stored key does not match the handle: another public key, or a damaged key file or item | Delete the key, and enroll a new key |
 | `Permissions` | Another account can read or change the key file, or the custody cannot read its permissions | Delete the key, and enroll a new key |
 | `Storage(kind)` | The storage refused the operation. `kind` is the kind of the OS error | Correct the cause, such as the directory or the free space |
-| `Vault(code)` | The keychain or the Secure Enclave refused the operation. `code` is the `OSStatus` of macOS, or the code of the enclave | See the codes in the next table |
+| `Vault(code)` | The keychain, the Secure Enclave, a CNG provider, or DPAPI-NG refused the operation. `code` is the `OSStatus` of macOS, the code of the enclave, or the `SECURITY_STATUS` of Windows | See the codes in the next table |
 | `Crypto` | rscrypto refused to make the key or the signature | Enroll a new key |
 | `Bound` | The key cannot leave or enter the custody, such as a key of a Secure Enclave | The key stays behind in a move, and the destination makes a new one ([Keys that stay behind](export.md#keys-that-stay-behind)) |
 | `Recipient` | The sealed key was sealed to another recipient, or it changed | Seal it again to the recipient of this custody |
 | `Unavailable` | The custody cannot serve now, such as a key service that is busy or that the network does not reach. No custody of this library gives it | Send the request again later. Its recovery is `Restart`, and a route of an [`Auth`](http-binding.md) answers `503` with `Retry-After: 1` |
+| `Hardware` | The host does not give the custody the hardware that it needs, such as a TPM: the host has none, or the OS does not give it to the process, as with the TPM device disabled or with no access to `/dev/tpmrm0` | Use another custody. The custody makes no software key in its place |
 
 These are the frequent `Vault` codes. macOS names each code in its `SecBase.h` header, and each code of the enclave in
-the `TKError.h` header of CryptoTokenKit.
+the `TKError.h` header of CryptoTokenKit. Windows names each `SECURITY_STATUS` in its `winerror.h` header.
 
 | Code | Name | Cause | Recovery |
 | --- | --- | --- | --- |
@@ -474,6 +556,8 @@ the `TKError.h` header of CryptoTokenKit.
 | `-25293` | `errSecAuthFailed` | The authorization or the authentication failed, for example with a wrong keychain password | Do the operation again with the keychain password |
 | `-25291` | `errSecNotAvailable` | No keychain is available | Restore or make the login keychain of the user |
 | `-3` | `TKErrorCodeCorruptedData` | The enclave did not make the wrapped form of an `EnclaveCustody` key file: a file of another Mac, or a changed file | Delete the key, and enroll a new key |
+| `-2146893772` | `NTE_ENCRYPTION_FAILURE` | DPAPI-NG cannot open the key of the user: the logon holds no credentials of the user | Run the program in a logon with the credentials of the user ([Use the CNG custody](#use-the-cng-custody)) |
+| `-2146893808` | `NTE_PERM` | The software provider or the provider of the TPM cannot keep a key of the user: the logon holds no credentials of the user | Run the program in a logon with the credentials of the user |
 
 ## Move keys to another custody
 
@@ -647,15 +731,17 @@ signature itself: each draft of this library gives its bytes with `to_be_signed(
 
 ## Support
 
-| Target | `FileCustody` | `KeychainCustody` | `EnclaveCustody` | `CngCustody` |
-| --- | --- | --- | --- | --- |
-| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass on macOS 27.2.1, with the Secure Enclave of an Apple silicon Mac | Not available |
-| macOS x86_64 | No claim | No claim | No claim | Not available |
-| Linux x86_64 and aarch64, glibc and musl | The lints pass for the musl targets. The test runs are pending | Not available | Not available | Not available |
-| Windows x86_64 | The tests pass on Windows Server 2025 (10.0.26100) | Not available | Not available | The tests pass on Windows Server 2025 (10.0.26100), in a logon with a password: each key that CNG cannot hold, a readable key file, a changed blob, a move, and the residue case |
-| iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available | Not available | Not available |
+| Target | `FileCustody` | `KeychainCustody` | `EnclaveCustody` | `CngCustody` | `TpmCustody` |
+| --- | --- | --- | --- | --- | --- |
+| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass on macOS 27.2.1, with the Secure Enclave of an Apple silicon Mac | Not available | Not available |
+| macOS x86_64 | No claim | No claim | No claim | Not available | Not available |
+| Linux x86_64 and aarch64, glibc | The tests pass on Ubuntu 26.04 (kernel 7.0) | Not available | Not available | Not available | The tests pass on Ubuntu 26.04 (kernel 7.0) with NitroTPM of EC2, on c8i.xlarge (x86_64) and c8g.xlarge (aarch64), and the refusal with no access to the TPM |
+| Linux x86_64 and aarch64, musl | The tests pass on x86_64 in CI. On aarch64, the lints pass, and the test runs are pending | Not available | Not available | Not available | No claim |
+| Windows x86_64 | The tests pass on Windows Server 2025 (10.0.26100) | Not available | Not available | The tests pass on Windows Server 2025 (10.0.26100), in a logon with a password: the native keys of `MlDsa65EcdsaP256` with no VBS, each key that CNG cannot hold, a readable key file, a changed blob, a move, and the residue case. VBS isolation has no claim | The tests pass on Windows Server 2025 (10.0.26100) with NitroTPM of EC2 on c8i.xlarge, in a logon with a password, and the refusal with the TPM device disabled |
+| iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available | Not available | Not available | Not available |
 
 No custody of the library keeps a key from a hostile process of the same OS account, and none gives
-`Isolation::Process`. Such a process can read a key file. With an `EnclaveCustody` key file, it can make the enclave
-sign, but it cannot take the P-256 half off the Mac. It can also start your program and make it sign, or load
+`Isolation::Process`. Such a process can read a key file. With an `EnclaveCustody` or a `TpmCustody` key file, it can
+make the enclave or the TPM sign, but it cannot take the P-256 half off the host. It can sign with a native key of
+`CngCustody` too, but it cannot take that key out of the provider. It can also start your program and make it sign, or load
 its own code into your program, and then use the keychain item without a dialog.

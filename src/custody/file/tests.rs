@@ -452,3 +452,29 @@ fn an_open_keeps_no_key_under_an_id_that_holds_another_one() {
         own_secret.as_bytes()
     );
 }
+
+/// The output of the PowerShell script `script`, after a check that it ran.
+#[cfg(windows)]
+pub(super) fn powershell(script: &str) -> String {
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+/// The state of the key `name` of the provider `provider`, through the `CngKey` of .NET and not through the custody:
+/// `absent`, or its export policy and the result of an export of its private key in the blob `blob`, `kept` or
+/// `exported`.
+#[cfg(windows)]
+pub(super) fn provider_key(provider: &str, name: &str, blob: &str) -> String {
+    powershell(&format!(
+        "$p = [Security.Cryptography.CngProvider]::new('{provider}')
+        if (-not [Security.Cryptography.CngKey]::Exists('{name}', $p)) {{ 'absent'; exit }}
+        $k = [Security.Cryptography.CngKey]::Open('{name}', $p)
+        try {{ [void]$k.Export([Security.Cryptography.CngKeyBlobFormat]::new('{blob}')); $r = 'exported' }}
+        catch {{ $r = 'kept' }}
+        \"$($k.ExportPolicy) $r\""
+    ))
+}

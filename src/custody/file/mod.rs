@@ -6,14 +6,20 @@ mod cng;
 mod dpapi;
 #[cfg(target_os = "macos")]
 mod enclave;
+#[cfg(windows)]
+mod ncrypt;
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod os;
+#[cfg(any(target_os = "linux", windows))]
+mod tpm;
 
 #[cfg(windows)]
 pub use cng::CngCustody;
 #[cfg(target_os = "macos")]
 pub use enclave::EnclaveCustody;
+#[cfg(any(target_os = "linux", windows))]
+pub use tpm::TpmCustody;
 
 use alloc::vec::Vec;
 use std::fs;
@@ -345,6 +351,50 @@ fn unknown(error: std::io::Error) -> Error {
         ErrorKind::NotFound => Error::Unknown,
         kind => Error::Storage(kind),
     }
+}
+
+/// The verifier of the composite of the ML-DSA-65 public key `ml_dsa` and the P-256 public key in the SEC 1 form
+/// `ecdsa`.
+fn composite_verifier(ml_dsa: &rscrypto::auth::MlDsa65PublicKey, ecdsa: &[u8]) -> Result<crypto::Verifier, Error> {
+    use rscrypto::auth::{EcdsaP256PublicKey, MlDsa65EcdsaP256PublicKey};
+    let ecdsa = EcdsaP256PublicKey::from_sec1_bytes(ecdsa).map_err(|_| Error::Mismatch)?;
+    let public = MlDsa65EcdsaP256PublicKey::from_components(ml_dsa, &ecdsa);
+    Ok(crypto::Verifier::MlDsa65EcdsaP256(alloc::boxed::Box::new(public)))
+}
+
+/// The composite signature of `message` under the key of `public`, from the two halves that `halves` signs over `M'` of
+/// the pending signature. rscrypto verifies the composite before the custody gives it, so a half of another key
+/// refuses with [`Error::Mismatch`].
+fn composite(
+    public: &crypto::Verifier,
+    message: &[u8],
+    halves: impl FnOnce(
+        &rscrypto::expert::MlDsa65EcdsaP256PendingSignature,
+    ) -> Result<(rscrypto::auth::MlDsa65Signature, rscrypto::auth::EcdsaP256Signature), Error>,
+) -> Result<Vec<u8>, Error> {
+    let crypto::Verifier::MlDsa65EcdsaP256(public) = public else {
+        return Err(Error::Algorithm);
+    };
+    // COSE and JOSE sign with the empty context, as the software custody does.
+    let pending = rscrypto::expert::MlDsa65EcdsaP256PendingSignature::new(message, &[]).map_err(|_| Error::Crypto)?;
+    let (ml_dsa, ecdsa) = halves(&pending)?;
+    let signature = pending.finish(public, &ml_dsa, &ecdsa).map_err(|_| Error::Mismatch)?;
+    Ok(signature.as_bytes().to_vec())
+}
+
+/// The ML-DSA-65 half of the composite of `pending` in process memory: `key` signs `M'` with the context of the
+/// composite.
+fn ml_dsa_half(
+    key: &rscrypto::auth::MlDsa65SecretKey,
+    pending: &rscrypto::expert::MlDsa65EcdsaP256PendingSignature,
+    random: &mut ChaCha20Rng,
+) -> Result<rscrypto::auth::MlDsa65Signature, Error> {
+    let context = rscrypto::auth::MlDsa65EcdsaP256::LABEL;
+    key.sign_with(pending.representative(), context, |out| {
+        random.fill_bytes(out);
+        Ok(())
+    })
+    .map_err(|_| Error::Crypto)
 }
 
 #[cfg(test)]

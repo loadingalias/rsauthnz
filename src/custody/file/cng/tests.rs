@@ -1,5 +1,6 @@
-//! The contracts of the CNG custody: each key that CNG cannot hold under DPAPI-NG, the permissions of its key file, the
-//! isolation, a damaged blob, and a move into the custody.
+//! The contracts of the CNG custody: the native keys of ML-DSA-65 + ECDSA P-256, each key that CNG cannot hold under
+//! DPAPI-NG, the permissions of its key file, the isolation, the report of VBS, a damaged blob, and a move into the
+//! custody.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -12,6 +13,7 @@ use std::process::Command;
 
 use rscrypto::ChaCha20Rng;
 
+use super::super::tests::{powershell, provider_key};
 use super::{CngCustody, VAULTED};
 use crate::crypto::Algorithm;
 use crate::crypto::secret::SecretKey;
@@ -57,7 +59,7 @@ fn each_key_that_cng_cannot_hold_enrolls_signs_rotates_and_deletes_under_dpapi_n
         let der = key.to_pkcs8().unwrap();
 
         let handle = ready(custody.enroll(id, algorithm, &mut random)).unwrap();
-        let file = fs::read(dir.join(format!("{id}.dpapi"))).unwrap();
+        let file = fs::read(dir.join(format!("{id}.cng"))).unwrap();
         // The last 32 bytes of the encoding are bytes of the private key in each of these forms.
         assert!(
             !holds(&file, &der.as_bytes()[der.as_bytes().len() - 32..]),
@@ -87,7 +89,7 @@ fn a_key_file_that_another_account_can_read_refuses() {
     let id = KeyId::random(&mut random);
     let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
     let granted = Command::new("icacls")
-        .arg(dir.join(format!("{id}.dpapi")))
+        .arg(dir.join(format!("{id}.cng")))
         .args(["/grant", "*S-1-5-32-545:(R)"])
         .status()
         .unwrap();
@@ -98,9 +100,9 @@ fn a_key_file_that_another_account_can_read_refuses() {
     );
 }
 
-/// The custody gives only the isolation of the user, and it holds no key of an algorithm that CNG holds natively.
+/// The custody gives only the isolation of the user, and it holds no pure ML-DSA-65 key and no ES256 key.
 #[test]
-fn a_stronger_isolation_and_a_key_that_cng_holds_natively_refuse() {
+fn a_stronger_isolation_and_a_pure_ml_dsa_or_es256_key_refuse() {
     let dir = scratch("refusals");
     assert_eq!(
         CngCustody::open(&*dir, Isolation::Process).err(),
@@ -108,7 +110,7 @@ fn a_stronger_isolation_and_a_key_that_cng_holds_natively_refuse() {
     );
     let custody = CngCustody::open(&*dir, Isolation::User).unwrap();
     let mut random = ChaCha20Rng::from_seed([8; 32]);
-    for algorithm in [Algorithm::MlDsa65EcdsaP256, Algorithm::MlDsa65, Algorithm::Es256] {
+    for algorithm in [Algorithm::MlDsa65, Algorithm::Es256] {
         let id = KeyId::random(&mut random);
         assert_eq!(
             ready(custody.enroll(id, algorithm, &mut random)).err(),
@@ -125,7 +127,7 @@ fn a_changed_blob_refuses() {
     let mut random = ChaCha20Rng::from_seed([9; 32]);
     let id = KeyId::random(&mut random);
     let handle = ready(custody.enroll(id, Algorithm::MlDsa65Ed25519, &mut random)).unwrap();
-    let path = dir.join(format!("{id}.dpapi"));
+    let path = dir.join(format!("{id}.cng"));
     let mut blob: Vec<u8> = fs::read(&path).unwrap();
     let last = blob.last_mut().unwrap();
     *last ^= 1;
@@ -159,9 +161,80 @@ fn a_sealed_key_and_secret_open_in_the_cng_custody() {
     assert!(verifies(&handle, b"message", &signature));
     let moved = ready(destination.secret(secret, &mut random)).unwrap();
     assert_eq!(moved.as_bytes(), kept.as_bytes());
-    let file = fs::read(to.join(format!("{secret}.secret.dpapi"))).unwrap();
+    let file = fs::read(to.join(format!("{secret}.secret.cng"))).unwrap();
     assert!(
         !holds(&file, kept.as_bytes()),
         "the secret file holds the DPAPI-NG blob"
     );
+}
+
+/// The states of the two keys of the native key file `file` in the software provider, from its tag: the ML-DSA-65 half,
+/// then the P-256 half.
+fn native_halves(file: &[u8]) -> [String; 2] {
+    let tag: String = file.iter().map(|byte| format!("{byte:02x}")).collect();
+    let provider = "Microsoft Software Key Storage Provider";
+    [
+        provider_key(provider, &format!("rsauthnz-{tag}-ml-dsa-65"), "PQDSAPRIVATEBLOB"),
+        provider_key(provider, &format!("rsauthnz-{tag}-p-256"), "ECCPRIVATEBLOB"),
+    ]
+}
+
+/// Contract: a native key of ML-DSA-65 + ECDSA P-256 enrolls, signs a composite that its public key verifies, opens in
+/// another custody of the directory, rotates, and deletes. Its key file holds only its tag. The provider holds both
+/// halves, and their export policy and an export give no private key. The key cannot leave the custody. After its
+/// delete, the provider has neither half, and a signature refuses.
+#[test]
+fn a_native_key_signs_a_composite_and_no_private_key_leaves_the_provider() {
+    let dir = scratch("native");
+    let custody = CngCustody::open(&*dir, Isolation::User).unwrap();
+    let mut random = ChaCha20Rng::from_seed([11; 32]);
+    let id = KeyId::random(&mut random);
+    let algorithm = Algorithm::MlDsa65EcdsaP256;
+    let handle = ready(custody.enroll(id, algorithm, &mut random)).unwrap();
+    let signature = ready(custody.sign(&handle, algorithm, b"message", &mut random)).unwrap();
+    assert!(verifies(&handle, b"message", &signature));
+
+    let again = CngCustody::open(&*dir, Isolation::User).unwrap();
+    let opened = ready(again.key(id, algorithm, &mut random)).unwrap();
+    assert_eq!(opened.public_key(), handle.public_key());
+    let signature = ready(again.sign(&opened, algorithm, b"other", &mut random)).unwrap();
+    assert!(verifies(&handle, b"other", &signature));
+
+    let file = fs::read(dir.join(format!("{id}.cng"))).unwrap();
+    assert_eq!(file.len(), 16);
+    assert_eq!(native_halves(&file), ["None kept", "None kept"]);
+    let recipient = ready(custody.recipient(KeyId::random(&mut random), &mut random)).unwrap();
+    assert_eq!(
+        ready(custody.seal(id, Item::Key(algorithm), &recipient, &mut random)).err(),
+        Some(Error::Bound)
+    );
+
+    let rotated = ready(custody.rotate(&handle, KeyId::random(&mut random), &mut random)).unwrap();
+    let signature = ready(custody.sign(&rotated, algorithm, b"message", &mut random)).unwrap();
+    assert!(verifies(&rotated, b"message", &signature));
+    for key in [id, rotated.id()] {
+        ready(custody.delete(key)).unwrap();
+    }
+    assert_eq!(native_halves(&file), ["absent", "absent"]);
+    assert_eq!(
+        ready(custody.sign(&handle, algorithm, b"message", &mut random)),
+        Err(Error::Unknown)
+    );
+}
+
+/// Contract: the report states VBS only where VBS runs. The oracle is the VBS status of Windows (2: running).
+#[test]
+fn the_report_states_vbs_only_where_vbs_runs() {
+    let dir = scratch("vbs");
+    let custody = CngCustody::open(&*dir, Isolation::User).unwrap();
+    let status = powershell(
+        "(Get-CimInstance -Namespace root/Microsoft/Windows/DeviceGuard -ClassName Win32_DeviceGuard)\
+         .VirtualizationBasedSecurityStatus",
+    );
+    let expected = if status == "2" {
+        CngCustody::VBS_REPORT
+    } else {
+        CngCustody::REPORT
+    };
+    assert_eq!(custody.report(), expected, "VBS status {status}");
 }

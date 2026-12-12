@@ -55,6 +55,8 @@ pub use file::CngCustody;
 pub use file::EnclaveCustody;
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 pub use file::FileCustody;
+#[cfg(all(feature = "native-custody", any(target_os = "linux", windows)))]
+pub use file::TpmCustody;
 #[cfg(all(feature = "native-custody", target_os = "macos"))]
 pub use keychain::KeychainCustody;
 
@@ -730,6 +732,9 @@ pub enum Error {
     /// The custody cannot serve now, such as a key service that is busy or that the network does not reach. The
     /// operation changed nothing that a new attempt does not find: try the request again later.
     Unavailable,
+    /// The host does not give the custody the hardware that it needs, such as a TPM: the host has none, or the OS does
+    /// not give it to the process. The custody makes no software key in its place. Use another custody.
+    Hardware,
 }
 
 impl fmt::Display for Error {
@@ -747,6 +752,7 @@ impl fmt::Display for Error {
             Self::Bound => f.write_str("the key cannot leave or enter the custody"),
             Self::Recipient => f.write_str("the key was sealed to another recipient, or it changed"),
             Self::Unavailable => f.write_str("the custody cannot serve now"),
+            Self::Hardware => f.write_str("the host does not give the custody its hardware"),
         }
     }
 }

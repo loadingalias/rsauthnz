@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 use std::io::Read;
 use std::path::PathBuf;
 
-use rscrypto::auth::{EcdsaP256PublicKey, EcdsaP256Signature, MlDsa65EcdsaP256, MlDsa65EcdsaP256PublicKey};
-use rscrypto::expert::MlDsa65EcdsaP256PendingSignature;
+use rscrypto::auth::EcdsaP256Signature;
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
 use super::{FileCustody, checked};
@@ -146,9 +145,7 @@ fn verifier(key: &SecretKey, enclave: &EnclaveKey) -> Result<Verifier, Error> {
     let SecretKey::MlDsa65(key) = key else {
         return Err(Error::Mismatch);
     };
-    let ecdsa = EcdsaP256PublicKey::from_sec1_bytes(&enclave.public()?).map_err(|_| Error::Mismatch)?;
-    let public = MlDsa65EcdsaP256PublicKey::from_components(key.public_key(), &ecdsa);
-    Ok(Verifier::MlDsa65EcdsaP256(Box::new(public)))
+    super::composite_verifier(key.public_key(), &enclave.public()?)
 }
 
 impl Custody for EnclaveCustody {
@@ -179,26 +176,18 @@ impl Custody for EnclaveCustody {
         random: &'a mut ChaCha20Rng,
     ) -> Operation<'a, Vec<u8>> {
         Box::pin(async move {
-            let Verifier::MlDsa65EcdsaP256(public) = &handle.key else {
-                return Err(Error::Algorithm);
-            };
-            (algorithm == Algorithm::MlDsa65EcdsaP256).ok_or(Error::Algorithm)?;
+            (algorithm == Algorithm::MlDsa65EcdsaP256 && algorithm == handle.algorithm()).ok_or(Error::Algorithm)?;
             cleared(|| {
                 let (key, enclave) = self.load(handle)?;
                 let SecretKey::MlDsa65(key) = key else {
                     return Err(Error::Mismatch);
                 };
-                // COSE and JOSE sign with the empty context, as the software custody does.
-                let pending = MlDsa65EcdsaP256PendingSignature::new(message, &[]).map_err(|_| Error::Crypto)?;
-                let ml_dsa = key.sign_with(pending.representative(), MlDsa65EcdsaP256::LABEL, |out| {
-                    random.fill_bytes(out);
-                    Ok(())
-                });
-                let ml_dsa = ml_dsa.map_err(|_| Error::Crypto)?;
-                let ecdsa = enclave.sign(pending.representative())?;
-                let ecdsa = EcdsaP256Signature::from_der(ecdsa.bytes()).map_err(|_| Error::Crypto)?;
-                let signature = pending.finish(public, &ml_dsa, &ecdsa).map_err(|_| Error::Mismatch)?;
-                Ok(signature.as_bytes().to_vec())
+                super::composite(&handle.key, message, |pending| {
+                    let ml_dsa = super::ml_dsa_half(&key, pending, random)?;
+                    let ecdsa = enclave.sign(pending.representative())?;
+                    let ecdsa = EcdsaP256Signature::from_der(ecdsa.bytes()).map_err(|_| Error::Crypto)?;
+                    Ok((ml_dsa, ecdsa))
+                })
             })
         })
     }
