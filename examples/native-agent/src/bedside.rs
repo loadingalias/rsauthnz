@@ -10,6 +10,7 @@ use std::sync::Arc;
 use rsauthnz::credential;
 use rsauthnz::session_binding::{Challenge, Session};
 use rsauthnz_rsnetwork::Tls;
+use rsnetwork::diagnostic::Sinks;
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng as TlsRng, Entropy, Identity, KeyExchangeProfile, PrivateKeyDer, Resumption,
     ServerConfig, ServerOptions, Stream,
@@ -49,6 +50,7 @@ pub fn config(chain: Vec<Vec<u8>>, key: Vec<u8>, clock: &Clock) -> Result<Server
         budget: &budget,
         clock: link::time(clock),
         entropy: Entropy::Seeded(TlsRng::from_seed(seed)),
+        diagnostics: Sinks::default(),
     };
     Ok(ServerConfig::with_key_exchange(options, KeyExchangeProfile::Strict)?)
 }

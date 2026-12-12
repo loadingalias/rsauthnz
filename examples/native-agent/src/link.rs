@@ -23,6 +23,7 @@ use rsauthnz::session_binding::PROOF_BYTES_MAX;
 use rsnetwork::body::Part;
 use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
+use rsnetwork::diagnostic::Sinks;
 use rsnetwork::drive::{Blocked, Ecn, Endpoint, Received, TurnLimits};
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -370,6 +371,7 @@ pub fn client(root: Vec<u8>, clock: &Clock, seed: [u8; 32]) -> Result<ClientConf
         budget: &budget,
         clock: time(clock),
         entropy: Entropy::Seeded(ChaCha20Rng::from_seed(seed)),
+        diagnostics: Sinks::default(),
     };
     Ok(ClientConfig::with_key_exchange(options, KeyExchangeProfile::Strict)?)
 }

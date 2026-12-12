@@ -642,9 +642,10 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "rsasync"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#ff4e019e93c26a44084f5048434227894fdc042f"
 dependencies = [
  "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rssocket",
  "rstypes",
 ]
 
@@ -715,12 +716,18 @@ version = "0.13.0"
 source = "git+https://github.com/loadingalias/rscrypto?branch=main#a0a0d9c80fcd6e5993ba53da4dc145136cbde79c"
 
 [[package]]
-name = "rscrypto-rustls"
-version = "0.1.0"
+name = "rscrypto"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df3d7c21ef74255d0932a9dced053b1bf4c5fa53b2b8b3cfa9bcd405d34d1b13"
+checksum = "d64971473ba58aeb34de2cbeaf46bfeba23c3afadde50d825eca588ebd93da82"
+
+[[package]]
+name = "rscrypto-rustls"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebc41a8c6baf5c7232ae7bc9034aaad29ec7b13c9518d06fe07f2a4fe7128e4"
 dependencies = [
- "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto 0.14.0",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -730,18 +737,56 @@ dependencies = [
 [[package]]
 name = "rsnetwork"
 version = "0.1.0-alpha.1"
-source = "git+https://github.com/loadingalias/rsnetwork?branch=main#c7a87e5ff4ba46d26a189a45d8593ee4f8589106"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#a52e49aff1ccfa5f14a741efa8a108c9b149f5fd"
 dependencies = [
- "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto 0.14.0",
  "rscrypto-rustls",
+ "rssocket",
  "rstypes",
  "rustls",
 ]
 
 [[package]]
+name = "rsnetwork-rsasync"
+version = "0.1.0-alpha.1"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#a52e49aff1ccfa5f14a741efa8a108c9b149f5fd"
+dependencies = [
+ "rsasync",
+ "rsnetwork",
+]
+
+[[package]]
+name = "rsnetwork-tokio"
+version = "0.1.0-alpha.1"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#a52e49aff1ccfa5f14a741efa8a108c9b149f5fd"
+dependencies = [
+ "rsnetwork",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "rspostgres"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rsasync",
+ "rscodec",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rsnetwork",
+ "rsnetwork-rsasync",
+ "rsnetwork-tokio",
+ "tokio",
+]
+
+[[package]]
+name = "rssocket"
+version = "0.1.0-alpha.2"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#ff4e019e93c26a44084f5048434227894fdc042f"
+
+[[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#ff4e019e93c26a44084f5048434227894fdc042f"
 
 [[package]]
 name = "rustls"

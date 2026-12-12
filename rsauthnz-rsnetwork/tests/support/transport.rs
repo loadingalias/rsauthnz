@@ -12,6 +12,7 @@ use std::sync::Arc;
 use rsnetwork::body::{Outcome, Part};
 use rsnetwork::buffer::{Buffer as _, Lease, Pool};
 use rsnetwork::capacity::Budget;
+use rsnetwork::diagnostic::Sinks;
 use rsnetwork::drive::{Ecn, Endpoint, Received, TurnLimits};
 use rsnetwork::host::Io as _;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -57,6 +58,7 @@ impl Pair {
                 budget: &budget,
                 clock: Arc::new(Clock),
                 entropy: Entropy::Seeded(ChaCha20Rng::from_seed([seed; 32])),
+                diagnostics: Sinks::default(),
             },
             exchange,
         )
@@ -72,6 +74,7 @@ impl Pair {
             budget: &budget,
             clock: Arc::new(Clock),
             entropy: Entropy::Seeded(ChaCha20Rng::from_seed([!seed; 32])),
+            diagnostics: Sinks::default(),
         })
         .expect("server configuration");
         let limits = StreamLimits {

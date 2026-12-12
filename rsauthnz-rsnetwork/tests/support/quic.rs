@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use rsnetwork::buffer::Backing;
 use rsnetwork::capacity::Budget;
+use rsnetwork::diagnostic::Sinks;
 use rsnetwork::quic::packet::{Datagrams, Header};
 use rsnetwork::quic::{Connection, Limits, Path};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
@@ -62,6 +63,7 @@ impl QuicPair {
                 budget: &budget(),
                 clock: Arc::new(Clock),
                 entropy: Entropy::Seeded(ChaCha20Rng::from_seed([seed; 32])),
+                diagnostics: Sinks::default(),
             },
             KeyExchangeProfile::Strict,
         )
@@ -79,6 +81,7 @@ impl QuicPair {
                 budget: &budget(),
                 clock: Arc::new(Clock),
                 entropy: Entropy::Seeded(ChaCha20Rng::from_seed([!seed; 32])),
+                diagnostics: Sinks::default(),
             },
             KeyExchangeProfile::Strict,
         )

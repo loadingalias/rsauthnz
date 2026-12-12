@@ -23,6 +23,7 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `text` | `text::check` | No text panics: each run of the NFD form of a text that the check admits fits its fixed buffer |
 | `export` | `export::Importer::read`, `Importer::finish` | With drawn limits: no item past `Limits::bytes` and 16 KiB more reads. Each write that the import waits for lands. The import pins the key of the seed, so the seed reaches the check of its manifest |
 | `httpsig` | `httpsig::Profile::verify` | With drawn limits: a `Signature-Input` over `Limits::bytes` refuses with `Error::Field`, and no request verifies. The input gives the values of `Signature-Input`, `Signature`, `Content-Digest`, and `Agent-Credential`, and then the body, with a zero byte after each value |
+| `postgres` | `rspostgres::Engine::receive` | The first byte selects the start and the split of the rest: the messages of the startup, or the replies to queries after a valid SCRAM exchange. No input panics, and a result holds at most `Limits::rows_max` rows |
 
 A signature check charges its `SignatureBudget` before its work ([Bound the signature
 checks](verification.md#bound-the-signature-checks)). Thus a budget that still has each check shows that no signature
@@ -120,6 +121,7 @@ approval of the owner.
 | `text` | Text in NFC of several scripts, and "ᾂ" with 27 combining acute accents: a run of 30 non-starters in the NFKD form, which fills the fixed buffer |
 | `export` | One export stream of a site with one passkey and one session, two sealed custody keys, and a key that stays behind, and the default drawn limits. `rsauthnz_fuzz::EXPORT` is the fingerprint of the key that signed its manifest |
 | `httpsig` | One signed request of the profile with the credential of `credential` and the body `{}`, and the default drawn limits. Its signature is 64 zero bytes, so it does not verify |
+| `postgres` | The replies to a query with one row and a conflict after a valid SCRAM exchange, the SCRAM messages of a server, and a FATAL error of the startup |
 
 ## Campaign record
 
@@ -192,3 +194,16 @@ The longest inputs of `document` and `jose` pass `bridge::DOCUMENT_BYTES_MAX` (5
 `jose::TOKEN_BYTES_MAX` (16,384 bytes), so their refusals at the bound ran. No input of `discovery` reached
 `oidc::DISCOVERY_BYTES_MAX` (65,536 bytes). A test of the main workspace checks that bound:
 `a_discovery_document_at_its_bound_installs_and_one_byte_more_refuses`.
+
+The campaign of 2026-12-12 ran `postgres` for its budget on this Mac (macOS 27.2, aarch64), with AddressSanitizer, on
+the tree that adds `rspostgres` (rsnetwork `a52e49a`). Its named risk is a message of a server that panics the client,
+or that a result holds past its limits. It ran the command of [Run a target](#run-a-target) with `-len_control=0`,
+from the seeds. It found no crash, leak, assertion failure, or allocation of more than 16 MB:
+
+| Target | Runs | Coverage | Longest input of the corpus |
+| --- | --- | --- | --- |
+| `postgres` | 333,738 | 1,520 | 196 bytes |
+
+A message declares its length in its first 5 bytes, so the refusal of a message over its bound needs no long input.
+No input held 65 rows, so the row bound did not run here. The tests of `rspostgres` check both bounds against
+PostgreSQL 15 and 19.

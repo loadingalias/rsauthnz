@@ -80,7 +80,7 @@ name = "rsauthnz"
 version = "0.1.0-alpha.1"
 dependencies = [
  "rscodec",
- "rscrypto",
+ "rscrypto 0.13.0",
  "rstypes",
 ]
 
@@ -90,6 +90,9 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "rsauthnz",
+ "rscodec",
+ "rscrypto 0.13.0",
+ "rspostgres",
 ]
 
 [[package]]
@@ -104,12 +107,100 @@ version = "0.13.0"
 source = "git+https://github.com/loadingalias/rscrypto?branch=main#a0a0d9c80fcd6e5993ba53da4dc145136cbde79c"
 
 [[package]]
+name = "rscrypto"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d64971473ba58aeb34de2cbeaf46bfeba23c3afadde50d825eca588ebd93da82"
+
+[[package]]
+name = "rscrypto-rustls"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebc41a8c6baf5c7232ae7bc9034aaad29ec7b13c9518d06fe07f2a4fe7128e4"
+dependencies = [
+ "rscrypto 0.14.0",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "zeroize",
+]
+
+[[package]]
+name = "rsnetwork"
+version = "0.1.0-alpha.1"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#a52e49aff1ccfa5f14a741efa8a108c9b149f5fd"
+dependencies = [
+ "rscrypto 0.14.0",
+ "rscrypto-rustls",
+ "rstypes",
+ "rustls",
+]
+
+[[package]]
+name = "rspostgres"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rscodec",
+ "rscrypto 0.13.0",
+ "rsnetwork",
+]
+
+[[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#c90731a0556012ad9d4c95a19d51f07139c70fcd"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#ff4e019e93c26a44084f5048434227894fdc042f"
+
+[[package]]
+name = "rustls"
+version = "0.24.0-dev.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7378b5d914866a2f4314e852d1d54293aea3f5781f1191841821c63f7ef6af7"
+dependencies = [
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-pki-types"
+version = "1.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-webpki"
+version = "0.104.0-alpha.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4f05eb03bb89c8b88908947d1add6fbe564e58db7b686dbda59691aaec0e450"
+dependencies = [
+ "rustls-pki-types",
+ "untrusted",
+]
 
 [[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "zeroize"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
