@@ -15,8 +15,9 @@
 //! [`Algorithm::Es256`] and [`Algorithm::Ed25519`]. Only the caller selects a classical key, for a service that
 //! verifies nothing else.
 //!
-//! Each operation gives a future ([`Operation`]), and the host runs it. A native custody is ready at its first poll. A
-//! custody of a key service or an HSM does its I/O in the future, with no blocked thread.
+//! Each operation gives a future ([`Operation`]), and the host runs it. A native custody does its work at the first
+//! poll, also the commands of a TPM, on the thread that polls it. A custody of a key service or an HSM does its network
+//! I/O in the future, with no blocked thread.
 //!
 //! Each random value comes from the seeded [`ChaCha20Rng`] of the caller: the key ID, each key, and the randomness
 //! of each signature. The signing is hedged: rscrypto takes fresh randomness from the generator for each signature.
@@ -66,16 +67,18 @@ use crate::crypto::{Algorithm, Verifier};
 use crate::limits::{Limit, SignatureBudget};
 use crate::transition::{Recover, Recovery};
 
-/// The future of one custody operation. A custody that holds its keys in the process gives a future that is ready at
-/// its first poll. A custody that does I/O, such as a key service, waits in the future and blocks no thread.
+/// The future of one custody operation. A native custody gives a future that is ready at its first poll, after its
+/// work on the thread that polls it. A custody that does network I/O, such as a key service, waits in the future and
+/// blocks no thread.
 pub type Operation<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'a>>;
 
 /// The operations of a custody. The trait is object safe, so a host can supply its custody as `&dyn Custody`.
 ///
 /// Each operation gives a future ([`Operation`]), and the crate runs no executor: the host runs the future, as it runs
 /// each future of a storage binding. A custody that only computes writes each operation as
-/// `Box::pin(async move { … })` with no `await`. A custody that is slow and synchronous, such as a TPM, moves its work
-/// to the blocking service of the host in its future.
+/// `Box::pin(async move { … })` with no `await`. A native custody of this crate does its slow work, such as the commands
+/// of a TPM, at the first poll, so a host runs it on its blocking service. A custody that a host supplies can move its
+/// slow work to that service in its future.
 ///
 /// A lost response is an unknown outcome, and so is a future that the caller drops before it is ready. Thus the caller
 /// draws each [`KeyId`] and records it before it enrolls the key. After a lost response, it deletes that ID and enrolls

@@ -655,7 +655,7 @@ and joins them, as `EnclaveCustody` does for its P-256 half.
 ### A slow custody on the blocking threads of the host
 
 A custody of this library does its work in the first poll of its future, on the thread that polls it. That work is a
-file read or a call of the OS vault, and one signature. A host that must not keep an executor thread for that time
+file read, a call of the OS vault, or the commands of a TPM, and one signature. A host that must not keep an executor thread for that time
 gives the signature to the blocking service of its runtime. This custody does it on Tokio, with the feature `rt`. The
 blocking service of rsasync does the same job.
 
