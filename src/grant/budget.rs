@@ -198,9 +198,12 @@ pub(crate) async fn records<S: Store>(store: &mut S, keys: &[Key]) -> Result<Vec
 pub(crate) struct Charge {
     pub(crate) unit: Id<Unit>,
     pub(crate) cost: u64,
+    /// The key of the record of the window.
+    pub(crate) window: Key,
     reads: [Dependency; 2],
     write: Option<Change>,
-    end: Duration,
+    /// The end of the window.
+    pub(crate) end: Duration,
 }
 
 impl Charge {
@@ -239,6 +242,7 @@ impl Charge {
         Ok(Self {
             unit: unit.clone(),
             cost,
+            window: key.clone(),
             reads: [
                 read(key.clone(), record.as_ref()),
                 Dependency::Version(floor_key, floor.version),

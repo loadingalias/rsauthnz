@@ -29,6 +29,12 @@ threshold of a budget, which gate budgets in grants (A444) and the threshold of 
   limit, also with concurrent operations of one agent and a restore from an older snapshot. No
   commit charges a window that the binding's clock passed. A concrete failure: two concurrent
   operations each see room in one window, and both commit past its limit.
+- **Holds** (`GrantAccess.tla`, A726). An operation whose effect commits in a store of the
+  application takes a hold of its budget in place of a charge. In each window, the effects of the
+  holds and the charges never pass the limit, also with concurrent holds, voids, and a restore. Each
+  effect commits before the end of its window and before the grant deadline. A capture makes a
+  charge only of an operation that the application did not refuse. A concrete failure: a void
+  returns the amount of a hold whose operation still commits, and a second hold spends it.
 - **Threshold** (`Approval.tla`). An operation whose cost is over the threshold of its budget
   commits only with a consumed approval of that exact operation. A concrete failure: an agent
   states a low cost for an operation over the threshold, and the operation commits with no
@@ -102,7 +108,8 @@ behavior of the model, and a property of the model holds for the design.
 | `Approval` | `ApprovalOnce` | Consumption and the operation commit together, at most once: one assertion pays for at most one effect |
 | `Approval` | `RestoreRejects` | Restore rejects old pending approvals: no instance of an earlier store instance is pending or approved |
 | `Approval` | `OutcomeOnce` | A lost response permits an outcome lookup without a second effect: each identity has at most one effect, and an `ok` answer has one |
-| `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window |
+| `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window. A726: the same at each effect of a hold, when the application commits it |
+| `GrantAccess` | `CaptureHasEffect` | A726: no captured hold is of an operation that the application refused |
 | `Approval` | `ThresholdHolds` | A443: each commit of an operation over the threshold consumed an approval whose request binds that operation, and so its cost |
 | `Approval` | `DenialFinal` | A514: no approval approves an instance that its owner denied, so a denied instance pays for no effect |
 
@@ -128,7 +135,11 @@ them. In `GrantAccess.tla`, `charged` (the committed charges of each window) is 
 | `GrantAccess!Submit` | The agent request check, which reads its dependencies. With a budget, it reads the record of the window that holds the earliest time of its reading, and a cost over the rest refuses before any effect | A406, A444 |
 | `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline. With a budget: the binding's clock against the end of the window, the budget floor, the version or absence of the budget record, and the write of the new sum | A406, A444 |
 | `GrantAccess!Tick` | The binding's clock passes the end of a window, and the expiry pass removes the budget records of that window | A444 |
-| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, and the budget floor at the time of its reading plus twice its bound | A444 (restore: A007) |
+| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound | A444, A726 (restore: A007) |
+| `GrantAccess!Commit` of a hold | The hold: the checks and the sum of a charge, and the write of the hold record, with no effect | A726 |
+| `GrantAccess!AppCommit`, `AppRefuse` | The application commits the effect in its own store before the deadline of the hold, or commits a refusal | A726 (the application) |
+| `GrantAccess!HoldLate` | The deadline that the application set passes. `Tick` and `Deadline` also pass it: it is at most the end of the window and the grant deadline | A726 |
+| `GrantAccess!Capture`, `Void` | The settlement of the application: a capture after its commit, or a void with its refusal, which returns the amount, also after the deadline, while the window record lives | A726 |
 | `Approval!GrantChange` | A human-approved grant change (environment) | A405 |
 | `Approval!Request` | The approval request: a pending instance with a fresh nonce | A501 |
 | `Approval!Sign` | The human's passkey assertion with user verification over the instance's challenge | A502 |
@@ -188,6 +199,7 @@ them. In `GrantAccess.tla`, `charged` (the committed charges of each window) is 
 | `GrantAccess` budget | `MaxRev` | 2 (issuance and one change) | Count | Raise: `GrantAccess.BudgetRev3.cfg` |
 | `GrantAccess` budget | `Ress`, `MaxPerms` | 2 permissions, 1 in a revision | Count | Raise: `GrantAccess.BudgetPerms2.cfg` |
 | `GrantAccess` budget | `Agents`, `Auds`, `Acts`, `NPol`, `MaxOwn` | 1, 1, 1, 1, 0 | — | [Split by concern](#split-by-concern) |
+| `GrantAccess` holds | The bounds of the budget profile, with `Holds = TRUE` | As the budget row | Count | `GrantAccess.Holds.cfg`; no raise yet (A727 adds the raises with its own remote run) |
 
 `GrantAccess.tla` is small, so each of its bounds gets a raise by one, also the symbol bounds. A
 data-independence argument there has a gap: `OwnerChange` removes one pair from a set, and a
@@ -423,6 +435,15 @@ These readings of the design are recorded for the design owner.
    The model keeps one limit, because no commit reads an earlier one.
 8. The route states the cost from the operation that it executes. The digest of an approval binds
    that cost, so an approval of one cost does not pay for another.
+9. The deadline of a hold is at most the end of its window and the grant deadline (A726). Else an
+   effect commits after its window ended, or after the grant ended: `ClampWindow_bad` and
+   `ClampGrant_bad` fail.
+10. A capture or a void settles a hold also after its deadline, while its window record lives (the
+   user, 2026-12-12). The deadline fences only the commit of the application. So a settlement after
+   a crash captures the hold of an effect that committed before the deadline
+   (`LateCapture_reach`). A restore can return a hold record to an earlier state, and a void then
+   returns its amount again. The budget floor refuses each new charge of that window, so the
+   amount gives no room.
 
 ## Known-bad variants
 
@@ -446,6 +467,11 @@ Each variant changes one rule of the correct model and must violate its one prop
 | `GrantAccess.NoFloor_bad` | A restore records no budget floor | `BudgetHolds` |
 | `Approval.ClaimCost_bad` | The threshold compares the cost that the agent states, not the cost of the executed operation | `ThresholdHolds` |
 | `Approval.ApproveDenied_bad` | The approval does not read the state of its instance, so it approves a denied one | `DenialFinal` |
+| `GrantAccess.Allowance_bad` | The commit of a hold writes no sum, and only its capture counts it | `BudgetHolds` |
+| `GrantAccess.Void_bad` | A void returns the amount before the application refuses | `BudgetHolds` |
+| `GrantAccess.Capture_bad` | A capture before the application commits | `CaptureHasEffect` |
+| `GrantAccess.ClampWindow_bad` | A hold keeps the deadline that the application asked for, past the end of its window | `BudgetHolds` |
+| `GrantAccess.ClampGrant_bad` | A hold keeps the deadline that the application asked for, past the grant deadline | `WithinGrant` |
 
 The module `ApprovalSnapshotNumber.tla` replaces `Restore` with `SnapshotRestore`, and each of
 its profiles names that replacement. `ApprovalSnapshotNumber.cfg` checks the same variant at the
@@ -462,8 +488,19 @@ cannot repeat a number, so that profile shows that only the restore argument of
 | `Approval.ApprovedWork_reach` | An operation commits with the human's approval |
 | `Approval.Denied_reach` | The owner denies an instance (A514) |
 | `GrantAccess.LastUnit_reach` | A commit spends the last unit of a window |
+| `GrantAccess.LateCapture_reach` | A capture after the deadline of its hold settles it (A726) |
+| `GrantAccess.VoidRoom_reach` | A void returns the amount of a hold, and a second hold of the same window takes it (A726) |
 
 ## Evidence record
+
+A726 (2026-12-12): one run checked each of the 35 `GrantAccess` profiles one time on a remote host, with `cargo
+xtask model` and each profile file named. Each gave its required verdict: the 15 main profiles passed, the 14 `_bad`
+profiles violated their property, and the 6 `_reach` profiles reached their target. Each took at most 4.6 s.
+`GrantAccess.Holds.cfg` passed in 3.1 s. The source printed
+`sha256:24d668ebb8b84825e0b88faa791eae014490906c9671f3862cd0b95e11478d5a (53 files)`. The checkers were temurin-jre
+21.0.13.1+2 (Linux aarch64), tla2tools 1.8.0+308bdb6df1b3, and apalache 0.63.0 (not used), on EC2 c8g.4xlarge
+(16 vCPUs, 32 GiB), Ubuntu 26.04, through `dev-machine`. The host was deleted before the TLC logs were copied, so
+this run kept no state counts. `Approval.tla` did not change, and its profiles did not run.
 
 One run checked each of the 42 profiles one time, with `cargo xtask model grant-approval` on a remote host, on
 2026-12-08 (A514 and A447). Each profile had a cap of 3,600 seconds. A first run of `Approval.cfg` on the maintainer Mac,

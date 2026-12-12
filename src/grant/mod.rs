@@ -43,10 +43,12 @@ use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Propo
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
+pub use self::hold::{DEADLINE_DEFAULT, DEADLINE_MAX, Hold, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement};
 pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 
 pub(crate) mod budget;
 mod credential;
+pub mod hold;
 mod usage;
 
 /// The most records of one page of [`Grants::list`]: for each agent, its entry, its grant, and the last use of the grant.
@@ -988,6 +990,15 @@ pub enum Error {
     Credential(crate::credential::Error),
     /// The reading of the time has no bound. Use a reading with a bound.
     Time(TimeError),
+    /// The deadline of a hold is longer than [`DEADLINE_MAX`], or it leaves no time: the window of the budget or the
+    /// grant ends before the latest time of the reading.
+    HoldDeadline,
+    /// The store holds no hold of the operation: no hold was taken, or the window of its budget ended.
+    NoHold,
+    /// The hold was settled the other way: a capture after a void, or a void after a capture.
+    Settled,
+    /// The refusal of a void names no reference, or one longer than [`REFUSAL_BYTES_MAX`] bytes.
+    Refusal,
     /// The commit driver does not serve, or its counter has no next value.
     Driver(driver::Error),
     /// The proposal refuses. The error gives the recovery.
@@ -1041,6 +1052,10 @@ impl fmt::Display for Error {
             Self::Malformed => f.write_str("the body is not a credential request"),
             Self::Credential(error) => write!(f, "the credential format refused: {error}"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
+            Self::HoldDeadline => f.write_str("the deadline of the hold is past the most, or it leaves no time"),
+            Self::NoHold => f.write_str("the store holds no hold of the operation"),
+            Self::Settled => f.write_str("the hold was settled the other way"),
+            Self::Refusal => f.write_str("the refusal of the void names no reference, or one that is too long"),
             Self::Driver(error) => write!(f, "the commit driver refused: {error}"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),
         }

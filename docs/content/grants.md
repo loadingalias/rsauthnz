@@ -198,12 +198,63 @@ charged the window first: check and charge again as a new operation.
 For an effect outside the store, such as a call to a payment provider, commit the proposal with the charge alone
 first, then run the effect. A failed effect keeps its charge, so the budget is never less strict than the effects. A
 lost reply of that commit is an unknown outcome: look up the operation identity (`driver.lookup`), and never charge
-again ([Lost responses and restore](#lost-responses-and-restore)).
+again ([Lost responses and restore](#lost-responses-and-restore)). For an effect that commits in a store of the
+application, take a hold instead ([Hold a budget for an effect in your store](#hold-a-budget-for-an-effect-in-your-store)):
+a refused effect then gets its amount back.
 
 So in each window, the committed charges never pass the limit, also with concurrent operations on several servers.
 A budget limits what commits, not the rate of requests. One record for each permission and window serializes the
 commits of that permission. Near the start of a window, a reading with a large bound charges the window before it.
 When the clock of the binding passed the end of that window, the commit refuses, and the agent asks again.
+
+### Hold a budget for an effect in your store
+
+A hold is for an operation whose effect commits in a store of your application, such as the release of a package
+registry. The hold counts against the budget as a charge does. Your application then commits the effect, or a refusal,
+and settles the hold: a capture makes it a charge, and a void returns its amount. So a refused operation keeps no
+charge, and the budget stays as strict as the effects.
+
+1. Check the request of the agent and charge the cost, as in [Charge each operation](#charge-each-operation). Consume
+   the approval of an operation that needs one.
+2. Take the hold right before your commit: `auth.hold(&scope, operation, request, deadline).await?` gives a `Hold`.
+   The `operation` identity is yours, and one identity holds once. `deadline` is `DEADLINE_DEFAULT` (60 seconds), or
+   at most `DEADLINE_MAX` (300 seconds). The hold never ends after the window of the budget or the scope, and
+   `hold.deadline` is the time since the Unix epoch, in whole seconds.
+3. In one transaction of your store, commit the effect only before `hold.deadline`, by your own clock with its bound.
+   Keep the facts of the hold in your receipt: `operation`, `agent`, `owner`, `revision`, `policy`, `approver`,
+   `unit`, `amount`, and `deadline`. The record of the hold ends with the window of the budget.
+4. If the effect cannot commit, commit a refusal instead, so the operation can never commit.
+5. Settle the hold: `auth.capture(&operation).await?` after the effect, or
+   `auth.void(&operation, Refusal::new(reference)?).await?` after the refusal. `reference` names your refusal record,
+   in 1 to `REFUSAL_BYTES_MAX` (256) bytes. The audit of the void keeps it.
+
+```rust
+use rsauthnz::grant::{DEADLINE_DEFAULT, Refusal};
+
+auth.charge(&mut scope, &unit, cost).await?;
+let hold = auth.hold(&scope, operation.clone(), request, DEADLINE_DEFAULT).await?;
+// The application commits the release and its receipt before `hold.deadline`, or it commits a refusal.
+if release_committed(&hold) {
+    auth.capture(&operation).await?;
+} else {
+    auth.void(&operation, Refusal::new(b"refusal:release-7")?).await?;
+}
+```
+
+- **Only your application settles.** The audit of a capture or a void names your site, never an agent.
+- **A settlement can be late.** The deadline fences only your commit. A capture or a void after the deadline settles
+  the hold, while the window of its budget lives. So after a crash, capture the hold of each effect that committed,
+  and void the hold of each operation that you refused.
+- **A repeated call gives the first outcome.** A second `auth.hold`, `auth.capture`, or `auth.void` of one operation
+  gives the same hold. A capture after a void, or a void after a capture, refuses with `Error::Settled`.
+- **A lost reply is an unknown outcome.** `auth.hold_outcome(&operation).await?` gives the hold and its
+  `settlement` (`Open`, `Captured`, or `Voided`), or `None`.
+- **No one settles, so it stays counted.** An open hold counts until the window ends.
+
+On the explicit path, `scope.hold(operation, request, deadline, now)` gives the proposal and the hold, and
+`grant::hold::settle(store, &operation, settle, actor, now, limits)` gives the hold after the settlement and its
+proposal, or no proposal after an earlier settlement. `grant::hold::read(store, &operation, limits)` reads a hold. Take
+a hold through `Auth` in your process: no HTTP route of the binding takes a hold yet.
 
 ### Change a budget
 
@@ -343,6 +394,11 @@ reviews the agents on this page and revokes each one that they did not add.
 | `Budget::new(unit, limit, window)` | The budget of a permission ([Set a budget](#set-a-budget)) |
 | `scope.charge(store, &unit, cost, now)`, `auth.charge(&mut scope, &unit, cost)` | Puts the charge of the cost into the scope, after the check of the rest of the window |
 | `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner. A permission with a budget needs its charge, and an operation that needs an approval needs its consumption ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
+| `scope.hold(operation, request, deadline, now)`, `auth.hold(&scope, operation, request, deadline)` | The hold of the budget of an operation whose effect commits in your store: `(Proposal, Hold)`, or the committed `Hold` ([Hold a budget](#hold-a-budget-for-an-effect-in-your-store)) |
+| `auth.capture(&operation)`, `auth.void(&operation, refusal)` | The settlement of a hold by the application: the `Hold` after it |
+| `hold::settle(store, &operation, settle, actor, now, limits)` | `(Hold, Option<Proposal>)` of a capture or a void, with no proposal after an earlier one |
+| `auth.hold_outcome(&operation)`, `hold::read(store, &operation, limits)` | The `Hold` of an operation with its settlement, or `None` |
+| `Refusal::new(reference)` | The evidence of a void: the reference of the refusal of the application |
 | `scope.agent()`, `scope.owner()`, `scope.revision()`, `scope.audience()`, `scope.action()`, `scope.resource()`, `scope.approval()`, `scope.budget()`, `scope.cost()` | The fields of the scope: the agent, its owner, the revision of the grant, the audience of the credential, the action on the resource, the approval mark, the budget, and the charged cost |
 | `scope.needs_approval()` | Whether the operation needs an approval of the owner: the mark, or a charged cost over the threshold |
 | `grant::statement(&authority, &agent, &audience, lifetime)` | The bytes that the proof of a credential request binds |
@@ -358,7 +414,8 @@ reviews the agents on this page and revokes each one that they did not add.
 The cost class of each operation that reads the store is `Verify` ([Admit rsauthnz work](admission.md)). An issue
 makes two keyed lookups and one policy decision for each permission of the draft. A credential request makes two
 keyed lookups and checks one composite proof. A check reads two keys in one read, makes one SHA-256 digest, and makes
-one policy decision. Each `enforce` reads two keys in one read, and a charge reads two keys in one read. An issue with
+one policy decision. Each `enforce` reads two keys in one read, and a charge reads two keys in one read. A hold adds
+one read and one commit, a capture one read and one commit, and a void two reads and one commit. An issue with
 a new budget reads the replay floor too. `usage.note` is one lookup in memory, and a record of
 a last use is one keyed lookup. A revocation makes one keyed lookup, and a listing one range read of at most 64
 records and one store call for each four budgets on the page. Run the signature of custody in the `External` cost class.
@@ -379,6 +436,10 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Unit` | The unit of the cost is not the unit of the budget | Refuse |
 | `Error::Spent` | The cost is over the rest of the budget in its window. Nothing is charged | Refuse. The next window has the full limit, or the owner raises the limit |
 | `Error::Restored` | The window started at or before the replay floor of a restore, which can have lost charges of it | Refuse until the window ends |
+| `Error::HoldDeadline` | The deadline of a hold is over `DEADLINE_MAX`, or the window or the scope ends before the latest time of the reading | Ask for a shorter deadline, or hold in the next window |
+| `Error::NoHold` | The store holds no hold of the operation: none was taken, or the window of its budget ended | Refuse. A hold of an ended window has nothing left to settle |
+| `Error::Settled` | The hold was settled the other way: a capture after a void, or a void after a capture | Refuse. `auth.hold_outcome` gives the settlement |
+| `Error::Refusal` | The refusal of a void names no reference, or more than `REFUSAL_BYTES_MAX` bytes | Give the reference of the refusal that the application committed |
 | `Error::NotEnrolled` | The store holds no identity of the agent, or the agent has another owner | Refuse |
 | `Error::NoGrant` | The agent has no grant of the owner: none was given, it was revoked, or the agent was revoked | Refuse |
 | `Error::Retired(primitive)` | The authority retired each component of the key of the agent, of the issuer key, or of the proof ([Retire a broken algorithm](algorithm-retirement.md)) | The agent rotates its key under an accepted composite, or enrolls again |
@@ -412,6 +473,8 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 - The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
   with the consumption of a one-use approval ([Approve one operation of an agent](operation-approval.md)).
 - A permission has at most one budget, in one unit. A budget limits what commits, not the rate of requests.
+- A hold lasts at most `DEADLINE_MAX` (300 seconds), the longest lifetime of a session assertion. Take it right
+  before your commit: no operation renews a hold.
 - A host records last use at the start of a window. The page can thus show a use up to one granularity before the
   latest one, and a restore from an older snapshot can show an earlier one. Last use gives no authority.
 
@@ -433,4 +496,7 @@ in another unit, and an operation that states no cost. They also cover a commit 
 clock of the binding, a change of the limit and of the unit, a revocation, and an extension past the previous deadline
 with an expiry pass. They cover a restore from an older snapshot, a new budget at the replay floor of a restore, a
 lost reply of a charge, the audit of a charge alone, and a threshold. The conformance case `BudgetCharge` passes on
-the memory binding ([Conformance](conformance.md)).
+the memory binding ([Conformance](conformance.md)). The hold tests cover an open hold that counts, two holds of
+the last units, a void with no refusal and a void that returns its amount once, a capture and a void that race, a
+capture after the deadline, the deadline at its most and at the end of its window, and a repeated hold. Through `Auth`,
+they cover a repeated hold, capture, and void, and the lookup of a hold.

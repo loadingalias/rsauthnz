@@ -1063,6 +1063,8 @@ mod approval;
 mod bridge;
 #[path = "budgets.rs"]
 mod budgets;
+#[path = "holds.rs"]
+mod holds;
 #[path = "retire.rs"]
 mod retire;
 #[path = "signature.rs"]

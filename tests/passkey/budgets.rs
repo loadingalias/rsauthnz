@@ -73,7 +73,7 @@ impl Grantor {
 
     /// The current window of the budget of the payments, and the budget, on the active-access page of the human of
     /// `access` at `seconds`.
-    fn spent(&mut self, access: &Access, seconds: u64) -> (Spent, Budget) {
+    pub(super) fn spent(&mut self, access: &Access, seconds: u64) -> (Spent, Budget) {
         let grant = self.list(access, seconds).pop().expect("the grant");
         let budget = grant.permissions[0].budget.clone().expect("a budget");
         (grant.spent.into_iter().next().expect("the window"), budget)

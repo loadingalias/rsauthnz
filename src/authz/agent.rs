@@ -15,12 +15,13 @@ use crate::credential::Subject;
 use crate::crypto::{Algorithm, Authentication};
 use crate::evidence::{Artifact, Evidence};
 use crate::grant::budget::Charge;
+use crate::grant::hold::{self, Held, Hold, Settlement};
 use crate::grant::{self, Approval, Budget, Error, Failure, Grant, Grants, LastUse, Permission};
 use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::Limits;
 use crate::store::{Record, Store};
 use crate::time::Reading;
-use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
+use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal};
 
 /// Checks that the grant of the agent of `evidence` permits `action` on `resource` at the physical time `now`, and
 /// gives the checked scope. The evidence is the proof of possession of a credential of the agent
@@ -353,6 +354,67 @@ impl Granted {
             charge.apply(&mut proposal)?;
         }
         Ok(proposal)
+    }
+
+    /// The proposal of the hold of the budget of an operation whose effect commits in a store of the application
+    /// ([`grant::hold`]): the proposal of [`Self::propose`], with its checks and the charge of its window, and the write
+    /// of the record of the hold. An open hold counts against the budget as a charge does. The application commits the
+    /// effect in its own store only before the deadline of the hold, or it commits a refusal, and then it settles the
+    /// hold ([`hold::settle`]). The commit of the proposal reads the absence of the record of the hold, so the
+    /// operation identity holds once.
+    ///
+    /// The deadline is `deadline` after the earliest time of `now`, at most [`grant::DEADLINE_MAX`]: take the hold
+    /// right before the commit of the application, and [`grant::DEADLINE_DEFAULT`] is enough for one transaction. It
+    /// is never after the end of the window or of the scope, and it is in whole seconds. Each effect then commits in its
+    /// window and before the grant deadline. The record of the hold ends with the window.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::HoldDeadline`] for a deadline over [`grant::DEADLINE_MAX`], or one that is not after the latest time of
+    /// `now`. [`Error::Transition`] with [`transition::Error::Cost`] for a scope with no charge, as a permission with no
+    /// budget has, and the errors of [`Self::propose`]. [`Error::Time`] if `now` has no bound.
+    pub fn hold(
+        &self,
+        operation: OperationId,
+        request: Value<'_>,
+        deadline: Duration,
+        now: Reading,
+    ) -> Result<(Proposal, Hold), Error> {
+        (deadline <= grant::DEADLINE_MAX).ok_or(Error::HoldDeadline)?;
+        let charge = self.charge.as_ref().ok_or(Error::Transition(transition::Error::Cost))?;
+        let asked = now.earliest().map_err(Error::Time)?.saturating_add(deadline);
+        let deadline = Duration::from_secs(asked.min(charge.end).min(self.deadline).as_secs());
+        (deadline > now.latest().map_err(Error::Time)?).ok_or(Error::HoldDeadline)?;
+        let mut proposal = self
+            .propose(operation.clone(), request, now)
+            .map_err(Error::Transition)?;
+        let hold = Hold {
+            operation: operation.clone(),
+            agent: self.agent.clone(),
+            owner: self.owner.clone(),
+            revision: self.revision,
+            policy: self.policy.clone(),
+            // Only the owner approves an operation of the agent.
+            approver: self.consumption.as_ref().map(|_| self.owner.clone()),
+            unit: charge.unit.clone(),
+            amount: charge.cost,
+            deadline,
+            settlement: Settlement::Open,
+        };
+        let key = hold::key(&operation);
+        proposal
+            .read(Dependency::Absent(key.clone()))
+            .map_err(Error::Transition)?;
+        let write = Change::Write {
+            key,
+            version: hold::version(&self.grant.1, 1),
+            end: Some(charge.end),
+            data: Held::new(hold.clone(), charge.window.clone()).data(),
+        };
+        proposal.change(write).map_err(Error::Transition)?;
+        Ok((proposal, hold))
     }
 
     /// Whether the operation needs a one-use approval of the owner: the permission has the approval mark, or the cost

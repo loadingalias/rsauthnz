@@ -212,6 +212,11 @@ pub enum Kind {
     /// key starts with the prefix of the method generation of the account, as a passkey does, so a full recovery ends
     /// it. It is an anchor of the account, and it has no end.
     AccountLink = 39,
+    /// The hold of the budget of one operation whose effect commits in a store of the application
+    /// ([`crate::grant::hold`]): its facts, the record of the window that it counts in, and its settlement. Its key holds
+    /// a digest of the operation identity. It ends with its window, and it is not an anchor, so a restore can lose it or
+    /// give an earlier settlement: the replay floor then refuses each charge of its window.
+    Hold = 40,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -226,7 +231,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -266,6 +271,7 @@ impl Kind {
         Self::BridgeToken,
         Self::Budget,
         Self::AccountLink,
+        Self::Hold,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -308,7 +314,8 @@ impl Kind {
             | Self::Retired
             | Self::BridgeToken
             | Self::Budget
-            | Self::AccountLink => None,
+            | Self::AccountLink
+            | Self::Hold => None,
         }
     }
 
@@ -415,7 +422,8 @@ impl Kind {
             | Self::Name
             | Self::Account
             | Self::Site
-            | Self::Retired => None,
+            | Self::Retired
+            | Self::Hold => None,
         }
     }
 

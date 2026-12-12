@@ -68,6 +68,7 @@ mod agents;
 mod approvals;
 mod cli;
 mod documents;
+mod holds;
 mod hosted;
 pub mod issuer;
 mod manage;
