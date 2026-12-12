@@ -20,8 +20,11 @@ const told = {
   forget: "This passkey was removed from the account. Sign in with another passkey.",
 };
 
-/** The day of `seconds` since the Unix epoch, in the language of the browser. */
-const day = (seconds) => new Date(seconds * 1000).toLocaleDateString();
+/**
+ * The UTC day of `seconds` since the Unix epoch, in the language of the browser. The server keeps the day of the last
+ * use of a passkey as the start of its UTC day, so a local date could come before the day of the registration.
+ */
+const day = (seconds) => new Date(seconds * 1000).toLocaleDateString(undefined, { timeZone: "UTC" });
 
 /** Runs `action`, and shows the recovery of a problem. `verify` asks for a new sign-in, which replaces the session. */
 async function run(action, formId) {

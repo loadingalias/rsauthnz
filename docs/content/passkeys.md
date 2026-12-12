@@ -387,5 +387,6 @@ makes ML-DSA-65, EdDSA, and ES256 passkeys with rscrypto. The published EdDSA re
 profile refuses it. With only the UV bit set, it passes each other check. That is a derived case: the UV bit changes
 the authenticator data, so its attestation signature no longer verifies. rscodec's secret JSON reader reads each
 response and its `clientDataJSON`, and its differential fuzz harness against serde_json and simdjson passed at rscodec
-`51b7280`. On x86_64 without AVX2, BMI1, BMI2, and PCLMULQDQ, that reader has no timing claim. No real browser or
-authenticator has run a registration or a sign-in of rsauthnz yet.
+`51b7280`. On x86_64 without AVX2, BMI1, BMI2, and PCLMULQDQ, that reader has no timing claim. Chrome 159, Safari
+27.2, and Firefox 162 on macOS ran each registration and sign-in of the web example with Apple Passwords and the Chrome
+profile ([Support of the web example](web-example.md#support)).

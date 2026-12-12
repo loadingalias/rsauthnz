@@ -225,7 +225,9 @@ Keep the server running across browsers to use the same accounts. Remove your te
 | macOS aarch64, HTTP/1.1 and HTTP/2 | The tests pass |
 | Linux x86_64, glibc and musl (Ubuntu 26.04) | The tests passed before the move to `Auth`. Not run yet on `Auth` |
 | Windows x86_64 | Not run yet |
-| Chrome 158 on macOS aarch64, virtual passkey | Before the move to `Auth`: sign-up, passkey sign-in on the approval page, matching fingerprints, and native CLI approval passed. The loopback approval passed over HTTP and over HTTPS: the browser went to the listener of the CLI, which signed a status call. |
-| Safari 27.2 (22625.2.8.11.9), Apple Passwords with Touch ID on macOS 27.2.1 | Before the move to `Auth`: registration chose ES256 (`-7`) on HTTP and HTTPS with `-49` first. HTTP sign-in verified, but Safari omitted the `__Host-` cookie. A separate HTTPS check returned that cookie. The signed-in HTTPS account page still needs a run. |
+| Chrome 159.0.8154.59 on macOS 27.2.1 (aarch64), over HTTPS | Apple Passwords with Touch ID (synced) and the Chrome profile (on this Mac only), 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, an added passkey, the end of another session, an invitation, the native CLI approval and its signed `status`, and a recovery passed. The page named each passkey by its provider. A sign-in with a passkey that Safari removed answered `forget`, and Chrome sent the unknown-credential signal. Conditional creation refused. Chrome offered no Google Password Manager: no claim |
+| Safari 27.2 (22625.2.8.11.9) on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add (no second provider offered), passkey autofill, a rename of the account, a renewal, and a removal of a passkey by name passed. Conditional creation refused |
+| Firefox 162.0 on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, and the activation of an invitation passed. Firefox has no conditional creation and no Signals calls: the page uses **Add a passkey** |
+| Each browser above | Each registration offer listed ML-DSA-65 (`-49`) first, no browser refused it, and each provider chose ES256 (`-7`) |
 
 A host with persistent accounts needs its own storage binding.
