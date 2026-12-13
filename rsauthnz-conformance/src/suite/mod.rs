@@ -14,19 +14,28 @@
 //! The suite is asynchronous, so the executor of the binding runs it. The futures of the memory binding are ready at
 //! their first poll, so one poll runs the suite on it:
 //!
+//! A debug build of the suite takes about 1.1 MiB of stack (measured on aarch64), more than the 1 MiB of the main
+//! thread of a Windows program. Run it on a thread with 2 MiB, as a test thread has:
+//!
 //! ```
 //! use core::pin::pin;
 //! use core::task::{Context, Poll, Waker};
+//! use std::thread;
 //!
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rsauthnz_conformance::suite;
 //!
-//! let mut suite = pin!(suite::run(|| Memory::new(Schedule::None)));
-//! let Poll::Ready(report) = suite.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
-//!     unreachable!("the memory binding does no I/O");
-//! };
+//! let run = thread::Builder::new().stack_size(2 << 20).spawn(|| {
+//!     let mut suite = pin!(suite::run(|| Memory::new(Schedule::None)));
+//!     let Poll::Ready(report) = suite.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+//!         unreachable!("the memory binding does no I/O");
+//!     };
+//!     report
+//! })?;
+//! let report = run.join().expect("the suite ran to its end");
 //! assert!(report.failures.is_empty(), "{report}");
 //! assert!(report.skipped.is_empty(), "{report}");
+//! # Ok::<(), std::io::Error>(())
 //! ```
 
 mod bootstrap;
