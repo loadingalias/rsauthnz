@@ -2,6 +2,8 @@
 //! monotonically, and fresh only from its signed time of issue.
 
 use core::time::Duration;
+use std::thread;
+use std::time::Instant;
 
 use rsauthnz::agent::{self, KEY_BYTES};
 use rsauthnz::authz;
@@ -162,6 +164,75 @@ fn a_remote_verifier_refuses_a_credential_that_a_revocation_before_its_snapshot_
         Err(workload::Error::Revoked)
     );
     admits(&trust, &build, "build-api", at(6)).unwrap();
+}
+
+/// The declared times of the timed run: a snapshot ends 2 s after its issue, and a refresh is due after 1 s.
+const TIMED: Freshness = Freshness {
+    max_age: Duration::from_secs(2),
+    uncertainty: Duration::from_millis(50),
+    propagation: Duration::from_millis(2050),
+    retry: Duration::from_millis(500),
+};
+
+/// Contract: on the real clock, a revocation reaches each verifier within the declared propagation objective. Two
+/// verifiers refresh each time that their snapshot is due, at different phases. Each check that still admits the
+/// revoked credential reads a time before the revocation plus the objective, and each verifier refuses the credential.
+/// A slow host only shortens the window that the run sees, so the run measures with no false failure.
+#[test]
+fn a_revocation_reaches_each_verifier_within_its_propagation_objective_on_the_real_clock() {
+    let (mut host, root) = (Host::new(ceiling()), Custody::new(20));
+    let operator = host.operator.clone();
+    let deploy = host
+        .issue(issuance("i-2", &operator, &audience("deploy-api")), at(0))
+        .unwrap();
+    let start = Instant::now();
+    let now = || {
+        let elapsed = start.elapsed();
+        Reading::new(START + elapsed, Some(Duration::from_millis(50)), ReadingSource::Caller)
+    };
+    let profile = || Profile::new(domain(), handle(&root), TIMED, Limits::default()).unwrap();
+    let mut verifiers = [Trust::new(profile()), Trust::new(profile())];
+    let first = now();
+    install(&mut verifiers[0], &host.snapshot(&root, first), first).unwrap();
+    thread::sleep(Duration::from_millis(700));
+    let second = now();
+    install(&mut verifiers[1], &host.snapshot(&root, second), second).unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    let record = host.record(&deploy);
+    let revoked = now();
+    let outcome = host.revoke("rv-0", Target::Credential(deploy.serial(), &record), revoked);
+    assert!(matches!(outcome, Outcome::Accepted(_)));
+    let from = revoked.earliest().unwrap();
+    let mut reach = [None, None];
+    while reach.contains(&None) && start.elapsed() < Duration::from_secs(30) {
+        for (trust, reach) in verifiers.iter_mut().zip(&mut reach) {
+            let reading = now();
+            if let Ok(Refresh::Fetch(ticket)) = trust.refresh(reading) {
+                trust.install(ticket, &host.snapshot(&root, reading), reading).unwrap();
+            }
+            let latest = reading.latest().unwrap();
+            // A view that is stale refuses each credential, which is no admission.
+            if trust.view(reading).is_err() {
+                continue;
+            }
+            match admits(trust, &deploy, "deploy-api", reading) {
+                Ok(()) => assert!(
+                    latest <= from + TIMED.propagation,
+                    "an admission at {:?}",
+                    latest.checked_sub(from).unwrap()
+                ),
+                Err(workload::Error::Revoked) => *reach = reach.or(Some(latest.checked_sub(from).unwrap())),
+                Err(error) => panic!("the check refused for another cause: {error:?}"),
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    for reach in reach {
+        let reach = reach.expect("each verifier refuses the revoked credential");
+        assert!(reach <= TIMED.propagation, "{reach:?}");
+        println!("revocation reached a verifier in {} ms", reach.as_millis());
+    }
 }
 
 #[test]
