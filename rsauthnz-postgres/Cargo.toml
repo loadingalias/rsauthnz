@@ -1,0 +1,24 @@
+[package]
+name = "rsauthnz-postgres"
+version = "0.1.0-alpha.1"
+description = "The official PostgreSQL binding of the rsauthnz storage contract, on the owned client rspostgres."
+repository = "https://github.com/loadingalias/rsauthnz"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
+rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres" }
+# The transport of a pooled connection.
+rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
+rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres", features = ["tokio"] }
+rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["alloc", "chacha20-rng"] }
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"] }
+
+[lints]
+workspace = true

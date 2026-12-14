@@ -1,11 +1,12 @@
 # Storage contract
 
-rsauthnz stores nothing itself and ships no storage backend. The application chooses a store and implements a
-storage binding: the primitives of `rsauthnz::store::Store`, of `rsauthnz::store::Journal` when it supports
+rsauthnz stores nothing itself, and its core holds no storage backend. The application chooses a store: the official
+[PostgreSQL binding](postgresql.md), or a binding of its own: the primitives of `rsauthnz::store::Store`, of `rsauthnz::store::Journal` when it supports
 restore, and of `rsauthnz::store::Import` when it takes an [authority export](export.md). The commit driver of the core orders the primitives. A binding executes each primitive and decides no step
 of the protocol. [Propose a transition](transitions.md) gives the proposal that a commit takes.
 
-This release has the contract, its reference binding (the [memory binding](memory-binding.md)), and the commit driver
+This release has the contract, the [PostgreSQL binding](postgresql.md), its reference binding (the [memory
+binding](memory-binding.md)), and the commit driver
 `rsauthnz::store::driver`, which gives the binding each primitive call ([The commit driver](restore.md#the-commit-driver)).
 The [conformance suite](conformance.md) checks a binding against the contract. [Write a storage
 binding](storage-binding.md) gives the steps from the primitives to a binding that passes the suite.

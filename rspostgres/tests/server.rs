@@ -5,162 +5,25 @@
 
 use core::alloc::Layout;
 use core::assert_matches;
-use core::net::{Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64};
-use core::sync::atomic::{AtomicU32, Ordering};
-use core::time::Duration;
-use std::fs::{self, File};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::time::Instant;
+use core::num::NonZeroU32;
 
 use rsasync::driver::TcpOptions;
 use rsasync::runtime::{ReceiveBuffers, Runtime};
 use rscrypto::{ChaCha20Rng, SecretString};
-use rsnetwork::capacity::Budget;
-use rsnetwork::diagnostic::Sinks;
-use rsnetwork::host::Pools;
-use rsnetwork::tls::{self, CertificateDer, ClientOptions, DefaultTimeProvider, Entropy, Resumption};
+use rsnetwork::tls;
 use rspostgres::{Bound, ChannelBinding, Entry, Error, Isolation, Limits, Options, Param, Password, SqlState, Tls};
 
-const PASSWORD: &str = "the password of the test superuser";
-const CA: &[u8] = include_bytes!("tls/ca.der");
+mod cluster;
+
+use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
+
 const ED25519_CA: &[u8] = include_bytes!("tls/ed25519-ca.der");
 
-/// The longest wait for a cluster to accept connections.
-const PATIENCE: Duration = Duration::from_secs(60);
-
-/// The certificate of a cluster: ECDSA P-256 signed with ECDSA and SHA-256, Ed25519 signed with Ed25519, or no TLS.
-#[derive(Clone, Copy)]
-enum Certificate {
-    Ecdsa,
-    Ed25519,
-    None,
-}
-
-/// A running cluster, which stops and leaves no file at its drop.
-struct Cluster {
-    dir: PathBuf,
-    server: Child,
-    port: u16,
-}
-
-impl Cluster {
-    fn start(version: u32, certificate: Certificate) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let bin = PathBuf::from(format!("/opt/homebrew/opt/postgresql@{version}/bin"));
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("rspostgres-{}-{version}-{id}", std::process::id()));
-        let data = dir.join("data");
-        fs::create_dir_all(&dir).expect("the directory of the cluster");
-        let password = dir.join("password");
-        fs::write(&password, PASSWORD).expect("the password file");
-        let initdb = Command::new(bin.join("initdb"))
-            .arg("-D")
-            .arg(&data)
-            .args(["-U", "postgres", "--auth=scram-sha-256", "-E", "UTF8", "--no-sync"])
-            .arg(format!("--pwfile={}", password.display()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let made = initdb.as_ref().is_ok_and(std::process::ExitStatus::success);
-        assert!(made, "initdb of PostgreSQL {version} at {}: {initdb:?}", bin.display());
-        let (ssl, host, files) = match certificate {
-            Certificate::Ecdsa => ("on", "hostssl", Some(("server.pem", "server.key.pem"))),
-            Certificate::Ed25519 => ("on", "hostssl", Some(("ed25519-server.pem", "ed25519-server.key.pem"))),
-            Certificate::None => ("off", "host", None),
-        };
-        fs::write(
-            data.join("pg_hba.conf"),
-            format!("{host} all all 127.0.0.1/32 scram-sha-256\n"),
-        )
-        .expect("the pg_hba.conf of the cluster");
-        if let Some((certificate, key)) = files {
-            let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/tls");
-            fs::copy(fixtures.join(certificate), data.join("server.crt")).expect("the certificate of the server");
-            // PostgreSQL refuses a key that the group or others can read.
-            let key = fs::read(fixtures.join(key)).expect("the key fixture");
-            let file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(data.join("server.key"));
-            file.and_then(|mut file| file.write_all(&key))
-                .expect("the key of the server");
-        }
-        let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr());
-        let port = free.expect("a free loopback port").port();
-        let log = dir.join("log");
-        let server = Command::new(bin.join("postgres"))
-            .arg("-D")
-            .arg(&data)
-            .args(["-c", &format!("port={port}"), "-c", "listen_addresses=127.0.0.1"])
-            .args([
-                "-c",
-                &format!("unix_socket_directories={}", dir.display()),
-                "-c",
-                &format!("ssl={ssl}"),
-            ])
-            .args(["-c", "fsync=off"])
-            .stdout(Stdio::null())
-            .stderr(File::create(&log).expect("the log of the server"))
-            .spawn()
-            .expect("the server");
-        let cluster = Self { dir, server, port };
-        let start = Instant::now();
-        let read = || fs::read_to_string(&log).expect("the log of the server");
-        while !read().contains("ready to accept connections") {
-            assert!(
-                start.elapsed() < PATIENCE,
-                "PostgreSQL {version} did not start: {}",
-                read()
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        cluster
-    }
-
-    fn address(&self) -> SocketAddr {
-        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
-    }
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        // The fast shutdown, which ends each connection and removes the shared memory of the cluster.
-        let pid = self.server.id().to_string();
-        let stopped = Command::new("/bin/kill")
-            .args(["-INT", &pid])
-            .status()
-            .is_ok_and(|status| status.success());
-        if !stopped {
-            drop(self.server.kill());
-        }
-        drop(self.server.wait());
-        drop(fs::remove_dir_all(&self.dir));
-    }
-}
-
-/// The TLS of a client that trusts `ca`.
-fn tls(ca: &[u8]) -> Tls {
-    let budget = Budget::new(NonZeroU64::new(1 << 26).expect("not zero"));
-    let slot = Layout::array::<u8>(tls::RECORD_BYTES_MAX).expect("the layout of a record");
-    let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
-    let options = ClientOptions {
-        roots: &[CertificateDer::from(ca.to_vec())],
-        identity: None,
-        protocols: &[],
-        resumption: Resumption::Off,
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::Seeded(tls::ChaCha20Rng::from_seed([1; 32])),
-        diagnostics: Sinks::default(),
-    };
-    Tls::new(options, pools).expect("the TLS of the client")
-}
+/// The certificate and the key of a cluster signed with Ed25519.
+const ED25519: Option<(&[u8], &[u8])> = Some((
+    include_bytes!("tls/ed25519-server.pem"),
+    include_bytes!("tls/ed25519-server.key.pem"),
+));
 
 /// A client of the Tokio binding, as the superuser, with `password`.
 async fn connect(
@@ -218,7 +81,7 @@ where
 }
 
 fn write_skew(version: u32) {
-    let cluster = Cluster::start(version, Certificate::Ecdsa);
+    let cluster = Cluster::start(version, ECDSA);
     let tls = tls(CA);
     run(async {
         let mut setup = client(&cluster, &tls).await;
@@ -264,7 +127,7 @@ fn write_skew(version: u32) {
 }
 
 fn wrong_password(version: u32) {
-    let cluster = Cluster::start(version, Certificate::Ecdsa);
+    let cluster = Cluster::start(version, ECDSA);
     let tls = tls(CA);
     let wrong = "a password that the server does not know";
     let refused = run(connect(
@@ -281,7 +144,7 @@ fn wrong_password(version: u32) {
 }
 
 fn no_tls(version: u32) {
-    let cluster = Cluster::start(version, Certificate::None);
+    let cluster = Cluster::start(version, None);
     let tls = tls(CA);
     let refused = run(connect(
         &cluster,
@@ -295,7 +158,7 @@ fn no_tls(version: u32) {
 }
 
 fn message_bound(version: u32) {
-    let cluster = Cluster::start(version, Certificate::Ecdsa);
+    let cluster = Cluster::start(version, ECDSA);
     let tls = tls(CA);
     let limits = Limits {
         message_bytes_max: 4096,
@@ -319,7 +182,7 @@ fn message_bound(version: u32) {
 }
 
 fn row_bound(version: u32) {
-    let cluster = Cluster::start(version, Certificate::Ecdsa);
+    let cluster = Cluster::start(version, ECDSA);
     let tls = tls(CA);
     let limits = Limits {
         rows_max: 2,
@@ -344,7 +207,7 @@ fn row_bound(version: u32) {
 }
 
 fn no_endpoint_hash(version: u32) {
-    let cluster = Cluster::start(version, Certificate::Ed25519);
+    let cluster = Cluster::start(version, ED25519);
     let tls = tls(ED25519_CA);
     run(async {
         let required = connect(
@@ -371,7 +234,7 @@ fn no_endpoint_hash(version: u32) {
 }
 
 fn rsasync_binding(version: u32) {
-    let cluster = Cluster::start(version, Certificate::Ecdsa);
+    let cluster = Cluster::start(version, ECDSA);
     let address = cluster.address();
     let buffer = Layout::array::<u8>(17 * 1024).expect("the layout of a buffer");
     let buffers = || Some(ReceiveBuffers::new(NonZeroU32::new(64).expect("not zero"), buffer));
@@ -470,7 +333,7 @@ versions!(15 => postgresql_15, 19 => postgresql_19);
 /// Direct TLS needs PostgreSQL 17 or later.
 #[test]
 fn a_direct_tls_connection_with_the_alpn_of_postgresql_serves() {
-    let cluster = Cluster::start(19, Certificate::Ecdsa);
+    let cluster = Cluster::start(19, ECDSA);
     let tls = tls(CA);
     run(async {
         let direct = connect(
@@ -484,5 +347,50 @@ fn a_direct_tls_connection_with_the_alpn_of_postgresql_serves() {
         let mut client = direct.await.expect("a client with direct TLS");
         assert_eq!(single(&mut client, "SELECT 1::int8").await, Ok(1));
         client.close().await.expect("a clean close");
+    });
+}
+
+/// Contract: a pool never opens more connections than its bound. At the bound, a caller waits until a connection
+/// returns, and gets that connection. A connection that the server closed leaves the pool, so the next caller gets a
+/// new one and not a dead one.
+#[test]
+fn a_pool_waits_at_its_bound_and_drops_a_closed_connection() {
+    let cluster = Cluster::start(19, ECDSA);
+    let password = Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password");
+    let connect = rspostgres::tokio::Connector {
+        address: cluster.address(),
+        tls: tls(CA),
+        server: "server.test".into(),
+        user: "postgres".into(),
+        database: "postgres".into(),
+        password,
+        entry: Entry::Request,
+        channel_binding: ChannelBinding::Required,
+        limits: Limits::default(),
+        random: std::sync::Mutex::new(ChaCha20Rng::from_seed([3; 32])),
+    };
+    let pool = rspostgres::Pool::new(connect, core::num::NonZeroUsize::MIN);
+    run(async {
+        let pid = "SELECT pg_backend_pid()::int8";
+        let mut first = pool.get().await.expect("a connection");
+        let first_pid = single(&mut first, pid)
+            .await
+            .expect("the process of the first connection");
+        let mut waiting = core::pin::pin!(pool.get());
+        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        assert!(
+            waiting.as_mut().poll(&mut context).is_pending(),
+            "a second connection opened past the bound"
+        );
+        drop(first);
+        let mut second = waiting.await.expect("the returned connection");
+        assert_eq!(single(&mut second, pid).await, Ok(first_pid));
+        let ended = second
+            .execute("SELECT pg_terminate_backend(pg_backend_pid())", &[])
+            .await;
+        assert!(ended.is_err() && second.closed(), "{ended:?}");
+        drop(second);
+        let mut third = pool.get().await.expect("a new connection");
+        assert_ne!(single(&mut third, pid).await, Ok(first_pid));
     });
 }

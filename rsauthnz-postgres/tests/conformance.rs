@@ -1,0 +1,413 @@
+//! The PostgreSQL binding keeps the storage contract: the conformance suite passes on PostgreSQL 15, the oldest
+//! supported release, and 19, the newest, and an authority export moves between it and the memory binding. Each test
+//! starts a cluster of its own. The binding declares no crash injection, so the suite skips its 4 crash cases, and the
+//! kills of the durability evidence take their place.
+#![cfg(target_os = "macos")]
+
+use core::net::SocketAddr;
+use core::num::NonZeroUsize;
+use core::ops::{Bound, RangeBounds};
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+
+use rsauthnz::store::journal::{Append, Mark};
+use rsauthnz::store::{
+    Capacity, Commit, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed, Instance, Journal, JournalWrite,
+    Kind, Raise, Record, Sequence, Store,
+};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::{Key, Proposal};
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rsauthnz_conformance::suite::{self, Case, Fault, Subject};
+use rsauthnz_postgres::{Error, Postgres, Settings, migrate};
+use rscrypto::{ChaCha20Rng, SecretString};
+use rspostgres::tokio::{Client, Connector};
+use rspostgres::{ChannelBinding, Limits, Param, Password, Pool};
+
+#[path = "../../rspostgres/tests/cluster/mod.rs"]
+mod cluster;
+
+use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
+
+/// The pool of the connections to `database` of the test cluster at `address`.
+fn pool(address: SocketAddr, database: &str) -> Arc<Pool<Connector>> {
+    let password = Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password");
+    let connect = Connector {
+        address,
+        tls: tls(CA),
+        server: "server.test".into(),
+        user: "postgres".into(),
+        database: database.into(),
+        password,
+        entry: rspostgres::Entry::Request,
+        channel_binding: ChannelBinding::Required,
+        limits: Limits::default(),
+        random: Mutex::new(ChaCha20Rng::from_seed([1; 32])),
+    };
+    Pool::new(connect, NonZeroUsize::new(8).expect("not zero"))
+}
+
+fn run<F: Future>(test: F) -> F::Output {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    runtime.expect("a runtime").block_on(test)
+}
+
+/// Runs `work` on a new connection to `database`, on a thread of its own: a control of the suite is not async.
+fn sql<T: Send>(address: SocketAddr, database: &str, work: impl AsyncFnOnce(&mut Client) -> T + Send) -> T {
+    let work = || {
+        run(async {
+            let pool = pool(address, database);
+            let mut connection = pool.get().await.expect("a connection");
+            work(&mut connection).await
+        })
+    };
+    thread::scope(|scope| scope.spawn(work).join().expect("the control ran"))
+}
+
+/// The state of one binding that its handles share: the clock of the suite, and the restarts.
+struct Control {
+    address: SocketAddr,
+    store: String,
+    clock: Mutex<Reading>,
+    restarts: AtomicU64,
+}
+
+/// A handle of the binding under test, with the controls of the suite. A restart stops each handle until it starts.
+#[derive(Clone)]
+struct Pg {
+    binding: Postgres<Connector>,
+    control: Arc<Control>,
+    restarts: u64,
+}
+
+/// The parameter of a `bytea` that can be NULL.
+fn bytes(bytes: &Option<Vec<u8>>) -> Param<'_> {
+    bytes
+        .as_deref()
+        .map_or(Param::Null(rspostgres::Type::BYTEA), Param::Bytes)
+}
+
+/// A row of `rsauthnz_record`: key, version, end, data, shard, and share.
+type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Vec<u8>, Option<i64>, Option<Vec<u8>>);
+
+impl Pg {
+    fn new(store: &Arc<Pool<Connector>>, journal: &Arc<Pool<Connector>>, name: String, address: SocketAddr) -> Self {
+        let control = Arc::new(Control {
+            address,
+            store: name.clone(),
+            clock: Mutex::new(Reading::new(Duration::ZERO, None, ReadingSource::Caller)),
+            restarts: AtomicU64::new(0),
+        });
+        let settings = Settings {
+            store: name,
+            clock_bound: Duration::from_millis(100),
+            journal: format!("the database journal at {address}"),
+            failure_domain: "the scratch cluster of the test".into(),
+            retention: Duration::from_secs(86_400),
+            // Small, so that the suite fills a shard and a share.
+            signatures: Capacity {
+                records_max: 256,
+                share_max: 32,
+                shards: NonZeroUsize::new(4).expect("not zero"),
+            },
+        };
+        let clock = Arc::clone(&control);
+        let binding = Postgres::new(Arc::clone(store), Arc::clone(journal), settings)
+            .with_clock(move || *clock.clock.lock().unwrap_or_else(PoisonError::into_inner));
+        Self {
+            binding,
+            control,
+            restarts: 0,
+        }
+    }
+
+    fn serving(&self) -> Result<(), Error> {
+        (self.restarts == self.control.restarts.load(Ordering::SeqCst)).ok_or(Error::Stopped)
+    }
+
+    fn join(&mut self) {
+        self.restarts = self.control.restarts.load(Ordering::SeqCst);
+    }
+}
+
+impl Subject for Pg {
+    type Snapshot = Vec<Row>;
+
+    /// The binding declares no crash injection, so the suite never injects a fault.
+    fn inject(&self, _: Fault) {}
+
+    /// The loss of the process. Each commit that returned is durable in PostgreSQL.
+    fn restart(&self) {
+        self.control.restarts.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self) -> Vec<Row> {
+        let store = self.control.store.clone();
+        sql(self.control.address, "postgres", async move |client| {
+            let rows = client
+                .query(
+                    "SELECT key, version, \"end\", data, shard, share FROM rsauthnz_record WHERE store = $1",
+                    &[Param::Text(&store)],
+                )
+                .await
+                .expect("the rows of the store");
+            rows.iter()
+                .map(|row| {
+                    let bytes = |column| row.get::<&[u8]>(column).map(<[u8]>::to_vec);
+                    let maybe = |column| row.get::<Option<&[u8]>>(column).map(|bytes| bytes.map(<[u8]>::to_vec));
+                    (bytes(0), bytes(1), maybe(2), bytes(3), row.get(4), maybe(5))
+                })
+                .map(|(key, version, end, data, shard, share)| {
+                    let row = (key?, version?, end?, data?, shard?, share?);
+                    Ok::<Row, rspostgres::Error>(row)
+                })
+                .collect::<Result<_, _>>()
+                .expect("rows of the schema")
+        })
+    }
+
+    /// The next instance at the journal first, then the snapshot and that instance in one transaction of the store.
+    fn restore(&self, snapshot: &Vec<Row>) {
+        let store = self.control.store.as_str();
+        let next = sql(self.control.address, "journal", async move |client| {
+            let rows = client
+                .query(
+                    "UPDATE rsauthnz_journal_head SET instance = instance + 1 WHERE store = $1 RETURNING instance",
+                    &[Param::Text(store)],
+                )
+                .await
+                .expect("the next instance");
+            rows.get(0).expect("a started store").get::<i64>(0).expect("an int8")
+        });
+        sql(self.control.address, "postgres", async move |client| {
+            let mut t = client
+                .transaction(rspostgres::Isolation::Serializable)
+                .await
+                .expect("a transaction");
+            t.execute("DELETE FROM rsauthnz_record WHERE store = $1", &[Param::Text(store)])
+                .await
+                .expect("the removal of the store");
+            for (key, version, end, data, shard, share) in snapshot {
+                let params = [
+                    Param::Text(store),
+                    Param::Bytes(key),
+                    Param::Bytes(version),
+                    bytes(end),
+                    Param::Bytes(data),
+                    shard.map_or(Param::Null(rspostgres::Type::INT8), Param::I64),
+                    bytes(share),
+                ];
+                let insert = t.execute(
+                    "INSERT INTO rsauthnz_record VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                    &params,
+                );
+                insert.await.expect("a row of the snapshot");
+            }
+            let instance = next.cast_unsigned().to_be_bytes();
+            t.execute(
+                "INSERT INTO rsauthnz_record (store, key, version, data) VALUES ($1, '', '', $2) \
+                 ON CONFLICT (store, key) DO UPDATE SET data = excluded.data",
+                &[Param::Text(store), Param::Bytes(&instance)],
+            )
+            .await
+            .expect("the instance");
+            t.commit().await.expect("the restore");
+        });
+    }
+
+    fn lose(&self, sequences: impl RangeBounds<Sequence>) {
+        let bound = |bound: Bound<&Sequence>, unbounded: i64| match bound {
+            Bound::Included(sequence) => sequence.0.cast_signed(),
+            Bound::Excluded(sequence) => sequence.0.cast_signed() + if unbounded == 0 { 1 } else { -1 },
+            Bound::Unbounded => unbounded,
+        };
+        let (low, high) = (
+            bound(sequences.start_bound(), 0),
+            bound(sequences.end_bound(), i64::MAX),
+        );
+        let store = self.control.store.as_str();
+        sql(self.control.address, "journal", async move |client| {
+            client
+                .execute(
+                    "DELETE FROM rsauthnz_journal WHERE store = $1 AND sequence BETWEEN $2 AND $3",
+                    &[Param::Text(store), Param::I64(low), Param::I64(high)],
+                )
+                .await
+                .expect("the loss of the entries");
+        });
+    }
+
+    fn set_clock(&self, now: Reading) {
+        *self.control.clock.lock().unwrap_or_else(PoisonError::into_inner) = now;
+    }
+}
+
+impl Store for Pg {
+    type Error = Error;
+
+    fn declaration(&self) -> Declaration {
+        self.binding.declaration()
+    }
+
+    async fn start(&mut self) -> Result<Instance, Error> {
+        self.join();
+        self.binding.start().await
+    }
+
+    async fn instance(&mut self) -> Result<Instance, Error> {
+        self.join();
+        self.binding.instance().await
+    }
+
+    async fn read(&mut self, key: &Key) -> Result<Option<Record>, Error> {
+        self.serving()?;
+        Store::read(&mut self.binding, key).await
+    }
+
+    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], Error> {
+        self.serving()?;
+        self.binding.read_keys(keys).await
+    }
+
+    async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, Error> {
+        self.serving()?;
+        self.binding.commit(proposal, instance).await
+    }
+
+    async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, Error> {
+        self.serving()?;
+        self.binding.insert_replay(insert).await
+    }
+
+    async fn raise_clock(&mut self, latest: Duration) -> Result<Raise, Error> {
+        self.binding.raise_clock(latest).await
+    }
+
+    async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
+        self.serving()?;
+        self.binding.candidates(kind, before, limit).await
+    }
+
+    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
+        self.serving()?;
+        self.binding.remove(keys, before, instance).await
+    }
+
+    async fn range(
+        &mut self,
+        prefix: &Key,
+        after: Option<&Key>,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<(Key, Record)>, Error> {
+        self.serving()?;
+        self.binding.range(prefix, after, limit).await
+    }
+}
+
+impl Journal for Pg {
+    type Error = Error;
+
+    async fn append(&mut self, append: &Append, instance: Instance) -> Result<JournalWrite, Error> {
+        self.serving()?;
+        self.binding.append(append, instance).await
+    }
+
+    async fn sync(&mut self, instance: Instance) -> Result<JournalWrite, Error> {
+        self.serving()?;
+        self.binding.sync(instance).await
+    }
+
+    async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, Error> {
+        self.serving()?;
+        Journal::read(&mut self.binding, after, limit).await
+    }
+}
+
+impl Import for Pg {
+    async fn install(&mut self, records: &[(Key, Record)]) -> Result<Installed, Error> {
+        self.binding.install(records).await
+    }
+
+    async fn install_journal(&mut self, after: Mark, entries: &[Entry]) -> Result<Installed, Error> {
+        self.binding.install_journal(after, entries).await
+    }
+}
+
+/// The cluster of PostgreSQL `version` with its two databases and the schema, and a maker of bindings of new stores.
+fn with_bindings<T: Send>(version: u32, test: impl AsyncFnOnce(&mut dyn FnMut() -> Pg) -> T + Send) -> T {
+    let cluster = Cluster::start(version, ECDSA);
+    let address = cluster.address();
+    sql(address, "postgres", async |client| {
+        client
+            .execute("CREATE DATABASE journal", &[])
+            .await
+            .expect("the journal database");
+    });
+    // The suite takes more stack than a test thread has in a debug build.
+    let test = move || {
+        run(async {
+            let (store, journal) = (pool(address, "postgres"), pool(address, "journal"));
+            migrate(&store, &journal).await.expect("the schema");
+            migrate(&store, &journal)
+                .await
+                .expect("the schema again, with no change");
+            let mut made = 0_u32;
+            let mut make = || {
+                made += 1;
+                Pg::new(&store, &journal, format!("store-{made}"), address)
+            };
+            test(&mut make).await
+        })
+    };
+    let result = thread::scope(|scope| {
+        let thread = thread::Builder::new().stack_size(16 << 20).spawn_scoped(scope, test);
+        thread.expect("a thread").join().expect("the test ran to its end")
+    });
+    drop(cluster);
+    result
+}
+
+/// Contract: the binding passes each case of the conformance suite that its declaration selects, and the suite skips
+/// only the 4 cases of crash injection.
+fn conformance(version: u32) {
+    let report = with_bindings(version, async |make| suite::run(make).await);
+    assert!(report.failures.is_empty(), "{report}");
+    let crashes = [
+        Case::LostResponse,
+        Case::FailedSync,
+        Case::CrashPoints,
+        Case::RestoreCompletions,
+    ];
+    assert_eq!(report.skipped.len(), crashes.len(), "{report}");
+    assert!(crashes.iter().all(|case| report.skipped.contains(case)), "{report}");
+}
+
+/// Contract: an authority export moves from the binding to the memory binding, and back, with each case of the move.
+fn moves(version: u32) {
+    let (out, back) = with_bindings(version, async |make| {
+        let out = suite::moves(&mut *make, || Memory::new(Schedule::None)).await;
+        let back = suite::moves(|| Memory::new(Schedule::None), make).await;
+        (out, back)
+    });
+    for report in [out, back] {
+        assert!(report.failures.is_empty(), "{report}");
+        assert!(report.skipped.is_empty(), "{report}");
+    }
+}
+
+#[test]
+fn postgresql_15_passes_the_conformance_suite() {
+    conformance(15);
+}
+
+#[test]
+fn postgresql_19_passes_the_conformance_suite() {
+    conformance(19);
+}
+
+#[test]
+fn postgresql_19_moves_an_authority_export_to_and_from_the_memory_binding() {
+    moves(19);
+}

@@ -689,6 +689,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsauthnz-postgres"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rsauthnz",
+ "rsauthnz-conformance",
+ "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rsnetwork",
+ "rspostgres",
+ "tokio",
+]
+
+[[package]]
 name = "rsauthnz-rsnetwork"
 version = "0.1.0-alpha.1"
 dependencies = [

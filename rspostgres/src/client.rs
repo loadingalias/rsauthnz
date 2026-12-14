@@ -22,6 +22,8 @@ pub struct Client<B: Transport<Connection = tls::Stream>> {
     unsent: Option<Lease>,
     /// A [`Transaction`] dropped before its end: the next call rolls it back first.
     abandoned: bool,
+    /// The stream failed or ended, so each later call fails.
+    broken: bool,
 }
 
 impl<B: Transport<Connection = tls::Stream>> Client<B> {
@@ -45,6 +47,7 @@ impl<B: Transport<Connection = tls::Stream>> Client<B> {
             engine,
             unsent: None,
             abandoned: false,
+            broken: false,
         };
         client.exchange().await?;
         Ok(client)
@@ -89,6 +92,13 @@ impl<B: Transport<Connection = tls::Stream>> Client<B> {
         })
     }
 
+    /// Whether the connection is closed: its stream failed or ended, or the protocol closed it. Each later call fails,
+    /// so a [`Pool`](crate::Pool) drops it.
+    #[must_use]
+    pub fn closed(&self) -> bool {
+        self.broken || self.engine.closed()
+    }
+
     /// Sends the Terminate message, and closes the TLS stream.
     ///
     /// # Errors
@@ -121,9 +131,13 @@ impl<B: Transport<Connection = tls::Stream>> Client<B> {
             if let Some(outcome) = self.engine.outcome() {
                 return outcome;
             }
-            match self.stream.next().await.map_err(Error::Transport)? {
+            let part = self.stream.next().await.map_err(Error::Transport);
+            match part.inspect_err(|_| self.broken = true)? {
                 Part::Data(view) => self.engine.receive(view.bytes())?,
-                Part::End(_) => return Err(Error::Closed),
+                Part::End(_) => {
+                    self.broken = true;
+                    return Err(Error::Closed);
+                }
             }
         }
     }
@@ -134,7 +148,8 @@ impl<B: Transport<Connection = tls::Stream>> Client<B> {
             self.unsent = self.engine.transmit().map(Lease::from);
         }
         if let Some(lease) = &self.unsent {
-            self.stream.write(lease).await.map_err(Error::Transport)?;
+            let written = self.stream.write(lease).await.map_err(Error::Transport);
+            written.inspect_err(|_| self.broken = true)?;
             self.unsent = None;
         }
         Ok(())

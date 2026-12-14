@@ -59,11 +59,14 @@
 //! }
 //! ```
 
+use core::net::SocketAddr;
+use std::sync::{Mutex, PoisonError};
+
 use rscrypto::ChaCha20Rng;
 use tokio::net::TcpStream;
 
 use crate::start::SSL_REQUEST;
-use crate::{Entry, Error, Options, Tls};
+use crate::{ChannelBinding, Connect, Entry, Error, Limits, Options, Password, Tls};
 
 /// A client on the Tokio binding.
 pub type Client = crate::Client<rsnetwork_tokio::Socket<rsnetwork::tls::Stream>>;
@@ -88,6 +91,57 @@ pub async fn start(
     let stream =
         rsnetwork_tokio::tls::Stream::new(core, tcp, tls.pools.clone()).map_err(|error| Error::Io(error.kind()))?;
     crate::Client::start(stream, options, random).await
+}
+
+/// The maker of the connections of a [`Pool`](crate::Pool) on Tokio: the address and the TLS of the server, and the
+/// options of each connection. Each connection takes a new generator for SCRAM from `random`.
+#[derive(Debug)]
+pub struct Connector {
+    /// The address of the server.
+    pub address: SocketAddr,
+    /// The TLS of the clients.
+    pub tls: Tls,
+    /// The name that the certificate of the server must hold: a DNS name or an IP address.
+    pub server: String,
+    /// The role.
+    pub user: String,
+    /// The database.
+    pub database: String,
+    /// The password of the role.
+    pub password: Password,
+    /// How the client starts TLS.
+    pub entry: Entry,
+    /// Whether SCRAM must bind to the TLS connection.
+    pub channel_binding: ChannelBinding,
+    /// The bounds of each connection.
+    pub limits: Limits,
+    /// The root of the generator of each connection.
+    pub random: Mutex<ChaCha20Rng>,
+}
+
+impl Connect for Connector {
+    type Transport = rsnetwork_tokio::Socket<rsnetwork::tls::Stream>;
+
+    async fn connect(&self) -> Result<Client, Error> {
+        let mut seed = [0; 32];
+        self.random
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fill_bytes(&mut seed);
+        let options = Options {
+            server: &self.server,
+            entry: self.entry,
+            user: &self.user,
+            database: &self.database,
+            password: &self.password,
+            channel_binding: self.channel_binding,
+            limits: self.limits,
+        };
+        let tcp = TcpStream::connect(self.address)
+            .await
+            .map_err(|error| Error::Io(error.kind()))?;
+        start(tcp, &self.tls, &options, &mut ChaCha20Rng::from_seed(seed)).await
+    }
 }
 
 /// Sends the SSLRequest, and reads its answer.

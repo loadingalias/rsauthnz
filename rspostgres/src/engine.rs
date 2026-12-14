@@ -130,6 +130,12 @@ impl Engine {
         self.exchange.is_some() || matches!(self.state, State::Authenticating(_) | State::Starting)
     }
 
+    /// Whether the engine is closed: each later call refuses.
+    #[must_use]
+    pub fn closed(&self) -> bool {
+        matches!(self.state, State::Closed)
+    }
+
     /// The transaction state at the end of the last exchange.
     #[must_use]
     pub const fn status(&self) -> Status {

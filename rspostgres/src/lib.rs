@@ -16,6 +16,7 @@
 //!   exchange to the certificate of the TLS connection (`SCRAM-SHA-256-PLUS`), so a party that relays the exchange
 //!   to the server cannot authenticate. A password is ASCII ([`Password`]).
 //! - **Bounds.** [`Limits`] bound each message, the rows and bytes of each result, and the work of SCRAM.
+//! - **Pool.** [`Pool`] bounds the connections to one database, which each store of a server shares.
 //! - **Errors.** Each refusal is a typed [`Error`]. A serialization failure or a deadlock is [`Error::Conflict`]. No
 //!   error and no `Debug` output holds a byte of the password.
 //!
@@ -25,6 +26,7 @@ mod client;
 mod engine;
 mod error;
 mod message;
+mod pool;
 #[cfg(all(
     feature = "rsasync",
     any(target_os = "linux", target_os = "macos"),
@@ -48,6 +50,7 @@ mod value;
 pub use client::{Client, Transaction};
 pub use engine::{Engine, Response, Status};
 pub use error::{Bound, Error, SqlState};
+pub use pool::{Connect, Pool, Pooled};
 pub use scram::{PASSWORD_BYTES_MAX, Password};
 #[cfg(any(
     feature = "tokio",
