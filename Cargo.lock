@@ -99,7 +99,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]
@@ -110,7 +110,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]
@@ -496,7 +496,7 @@ dependencies = [
  "rsauthnz-http",
  "rsauthnz-rsnetwork",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "rsnetwork",
  "tokio",
  "tower",
@@ -513,7 +513,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "tokio",
  "tower",
  "web",
@@ -553,7 +553,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "tokio",
  "tower",
 ]
@@ -644,7 +644,7 @@ name = "rsasync"
 version = "0.1.0-alpha.2"
 source = "git+https://github.com/loadingalias/rsasync?branch=main#ff4e019e93c26a44084f5048434227894fdc042f"
 dependencies = [
- "rscrypto 0.13.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto 0.13.0",
  "rssocket",
  "rstypes",
 ]
@@ -655,7 +655,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "rstypes",
 ]
 
@@ -664,7 +664,7 @@ name = "rsauthnz-conformance"
 version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]
@@ -675,7 +675,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]
@@ -685,7 +685,7 @@ dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]
@@ -694,7 +694,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "rsnetwork",
  "rspostgres",
  "tokio",
@@ -706,7 +706,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "rsnetwork",
 ]
 
@@ -721,11 +721,6 @@ name = "rscrypto"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e104be3abddebfbeb6b789e869de2cfa8c9129ded62b076f3b9bfc7f0e8314bd"
-
-[[package]]
-name = "rscrypto"
-version = "0.13.0"
-source = "git+https://github.com/loadingalias/rscrypto?branch=main#a0a0d9c80fcd6e5993ba53da4dc145136cbde79c"
 
 [[package]]
 name = "rscrypto"
@@ -783,7 +778,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsasync",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "rsnetwork",
  "rsnetwork-rsasync",
  "rsnetwork-tokio",
@@ -927,7 +922,7 @@ version = "0.0.0"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]
@@ -1101,7 +1096,7 @@ dependencies = [
  "rsauthnz-conformance",
  "rsauthnz-http",
  "rscodec",
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
  "tokio",
  "tower",
 ]
@@ -1156,7 +1151,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
- "rscrypto 0.13.0 (git+https://github.com/loadingalias/rscrypto?branch=main)",
+ "rscrypto 0.14.0",
 ]
 
 [[package]]

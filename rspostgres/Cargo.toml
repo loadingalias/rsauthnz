@@ -14,7 +14,7 @@ rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main"
 # SCRAM-SHA-256: PBKDF2, HMAC, and SHA-256, and SHA-384 and SHA-512 for the certificate hash of channel binding. The
 # seeded generator gives the nonce. Its `alloc` gives `SecretString`, and its `std` gives the run-time CPU detection
 # of x86_64.
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
 # The base64 of the SCRAM messages. Its `std` detects DIT on aarch64, so the encoding of the proof runs in a `with_dit`
 # scope.
 rscodec = { version = "0.1.0", default-features = false, features = ["base64", "std"] }

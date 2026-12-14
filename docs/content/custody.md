@@ -81,6 +81,8 @@ feature `native-custody`:
 ```toml
 [dependencies]
 rsauthnz = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["native-custody"] }
+# The generator of the examples. Take the rscrypto release that rsauthnz takes, or the types do not match.
+rscrypto = { version = "=0.14.0", default-features = false, features = ["chacha20-rng"] }
 ```
 
 The feature has an effect on Linux, macOS, and Windows only. A build for another target, such as WebAssembly, iOS,

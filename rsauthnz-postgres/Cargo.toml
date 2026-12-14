@@ -17,7 +17,7 @@ rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main"
 [dev-dependencies]
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
 rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres", features = ["tokio"] }
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["alloc", "chacha20-rng"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["alloc", "chacha20-rng"] }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"] }
 
 [lints]

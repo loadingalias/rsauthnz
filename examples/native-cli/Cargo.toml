@@ -27,7 +27,7 @@ rsauthnz = { version = "=0.1.0-alpha.1", path = "../.." }
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conformance" }
 # The seeded random generator that custody and the authority take.
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "sha2"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["chacha20-rng", "sha2"] }
 
 [dev-dependencies]
 # The HTTP journey runs the web example with its test authenticator.
@@ -36,7 +36,7 @@ axum = { version = "=0.8.9", default-features = false, features = ["http2", "tok
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros"] }
 rscodec = { version = "0.1.0", default-features = false, features = ["json", "std"] }
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa"] }
 
 [lints]
 workspace = true

@@ -14,7 +14,7 @@ rsauthnz-conformance = { path = "../../rsauthnz-conformance" }
 # The vector and WebAuthn formats. The core already enables each leaf.
 rscodec = { version = "0.1.0", default-features = false, features = ["base64", "hex", "json", "std"] }
 # The generator of the host seed, and the composite keys that sign in place of custody.
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 
 [lints]
 workspace = true

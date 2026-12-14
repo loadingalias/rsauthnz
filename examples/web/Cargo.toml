@@ -23,7 +23,7 @@ rscodec = { version = "0.1.0", default-features = false, features = ["base64", "
 # runtime of the family.
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
 # The seeded random generator that the ceremonies take.
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["chacha20-rng"] }
 # The runtime of the server: a worker for each core. `signal` gives the Ctrl-C of the shutdown, and adds
 # `signal-hook-registry` and `errno` (approved 2026-11-24).
 tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt", "rt-multi-thread", "signal", "time"] }
@@ -32,7 +32,7 @@ tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt"
 # The HTTP/2 client of the check of the protocol, from the closure of axum.
 h2 = "=0.4.20"
 # The test authenticator signs with these keys.
-rscrypto = { git = "https://github.com/loadingalias/rscrypto", branch = "main", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+rscrypto = { version = "=0.14.0", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
 # The macro of the tests, and the channel that stops a server of a test, from the closure of axum.
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt", "sync"] }
 # `oneshot` drives the router in process, from the closure of axum.
