@@ -191,9 +191,12 @@ fn a_custody_that_cannot_serve_now_answers_503_and_the_token_request_commits_not
 /// custody then holds two items, not four.
 #[test]
 fn two_sites_on_one_custody_have_their_own_secret_and_issuer_key() {
-    let dir = directory("custody-two-sites");
-    std::fs::create_dir(&dir).expect("a directory");
-    let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
+    // The guard removes the keys of the test also when it fails.
+    let dir = core::mem::DropGuard::new(directory("custody-two-sites"), |dir| {
+        let _removed = std::fs::remove_dir_all(dir);
+    });
+    std::fs::create_dir(&*dir).expect("a directory");
+    let custody = Arc::new(FileCustody::open(&*dir, Isolation::User).expect("a custody"));
     let seconds = Arc::new(AtomicU64::new(START));
     let store = || Memory::new(Schedule::None).with_clock(Arc::new(clock(&seconds)));
     let site = |origin: &str, store: Memory, seed: u8| {
@@ -212,7 +215,7 @@ fn two_sites_on_one_custody_have_their_own_secret_and_issuer_key() {
     };
     // `assert!`, because a failure of `assert_ne!` prints both keys of 2,017 bytes.
     assert!(signs(&first) != signs(&other), "each site has its own issuer key");
-    let items = || std::fs::read_dir(&dir).expect("the directory").count();
+    let items = || std::fs::read_dir(&*dir).expect("the directory").count();
     assert_eq!(items(), 4, "one secret and one issuer key for each site");
 
     // The public IDs are the IDs of the builds: each open finds its item and makes none.
@@ -250,5 +253,4 @@ fn two_sites_on_one_custody_have_their_own_secret_and_issuer_key() {
         "a second server of the site opens its issuer key"
     );
     assert_eq!(items(), 4);
-    std::fs::remove_dir_all(&dir).expect("the directory of the test");
 }
