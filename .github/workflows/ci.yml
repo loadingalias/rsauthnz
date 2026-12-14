@@ -83,6 +83,22 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
 
+      # PostgreSQL 15 and 19 for the tests of rspostgres and rsauthnz-postgres, from
+      # the PostgreSQL apt repository. The script of postgresql-common adds that
+      # repository with the key that the package ships. Each test starts a
+      # cluster of its own, so the packages make no default cluster.
+      - name: PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo mkdir -p /etc/postgresql-common/createcluster.d
+          echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ci.conf > /dev/null
+          sudo -E apt-get update -qq
+          sudo -E apt-get install -y -qq --no-install-recommends postgresql-common
+          sudo -E /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo -E apt-get install -y -qq --no-install-recommends postgresql-15 postgresql-19
+
       # rustup as `machine install` installs it, the toolchain of
       # rust-toolchain.toml, and cargo-nextest at the version of
       # .config/nextest.toml from its crates.io source with --locked.
