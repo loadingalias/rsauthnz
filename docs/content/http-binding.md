@@ -282,7 +282,8 @@ After a refusal, clear the cookie with `clear_cookie` and treat the request as s
 an `HttpOnly` cookie. `set_session` refuses with `Error::Dit` when the build cannot encode with data-independent
 timing, as on an AArch64 target where rscodec cannot detect DIT.
 
-No browser run of rsauthnz checks a `__Host-` cookie on `http://localhost` yet. A browser that does not treat
+On `http://localhost`, headless Chrome 159 kept the `__Host-` cookies, and Safari 27.2 omitted the session cookie after
+a passkey sign-in ([Use HTTPS on localhost](web-example.md#use-https-on-localhost)). A browser that does not treat
 `http://localhost` as a secure origin does not keep the cookie.
 
 ## Responses

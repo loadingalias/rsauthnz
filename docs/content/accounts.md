@@ -161,7 +161,7 @@ that the owner gave it, the name of its provider, or the client label and the da
 | `rp.provider(credential.aaguid())` | The name of the provider of the AAGUID of the registration, such as `"Apple Passwords"` or `"Google Password Manager"`, or `None` for 16 zero bytes or an AAGUID that the table does not have |
 | `credential.client()` | The client label of the registration, such as `Chrome on macOS` (`rsauthnz::client::Client`, which `Display` writes) |
 | `credential.created()` | The time of the registration, in seconds since the Unix epoch |
-| `credential.used()` | The start of the UTC day of the last sign-in. A sign-in writes it only when the day changes, in the commit that exists |
+| `credential.used()` | The start of the UTC day of the registration or of the last sign-in. A sign-in writes it only when the day changes, in the commit that exists |
 | `credential.backup()` | `Backup::BackedUp` for a passkey that its provider syncs, such as a passkey in Apple Passwords |
 
 A session shows `session.client()`, the client label of its sign-in, `session.started()`, and `session.issued()`, its

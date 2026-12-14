@@ -18,11 +18,21 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
         .build(Memory::new(Schedule::None), &custody, move || clock.read())
         .await?;
     let routes = Routes::new(auth)?;
+    // A route of the application: the name of the account of the session. A clone of `routes` serves the same `Auth`.
+    let me = routes.clone();
     let app = Router::new()
         .route("/", get(Html(include_str!("../index.html"))))
+        .route(
+            "/me",
+            get(async move |request: Request<Body>| match me.session(&request).await {
+                Ok((_, account)) => Ok(account.name().as_str().to_owned()),
+                Err(problem) => Err(problem.response(me.site()).map(Body::from)),
+            }),
+        )
         .fallback(async move |parts: Parts, body: Bytes| {
             routes.serve(Request::from_parts(parts, body)).await.map(Body::from)
         });
-    axum::serve(tokio::net::TcpListener::bind("localhost:8080").await?, app).await?;
+    let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 8080)).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }

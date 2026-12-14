@@ -249,13 +249,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// # Errors
     ///
     /// The [`Problem`] of the refusal.
-    pub async fn session<B>(&self, request: &Request<B>) -> Result<(Access, Account), Problem> {
+    pub fn session<B>(
+        &self,
+        request: &Request<B>,
+    ) -> impl Future<Output = Result<(Access, Account), Problem>> + use<'_, S, B> {
+        // The cookie is read first, so the future holds no part of the request. A handler can then await it with a
+        // body that is not `Sync`, such as the body of axum, and stay `Send`.
         let identifier = match SESSION.session(request.headers()) {
-            Ok(Some(identifier)) => identifier,
-            Ok(None) => return Err(Problem::Recovery(Recovery::Refuse)),
-            Err(_) => return Err(Problem::SignedOut(SESSION)),
+            Ok(Some(identifier)) => Ok(identifier),
+            Ok(None) => Err(Problem::Recovery(Recovery::Refuse)),
+            Err(_) => Err(Problem::SignedOut(SESSION)),
         };
-        self.auth.session(&identifier).await.map_err(problem)
+        async move { self.auth.session(&identifier?).await.map_err(problem) }
     }
 
     async fn sign_up_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
@@ -289,8 +294,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         self.auth.sign_out(&access).await.map_err(problem)?;
         let mut response = done();
-        self.site.clear_cookie(response.headers_mut(), SESSION);
-        self.site.write_assertion(response.headers_mut(), None, self.auth.now());
+        self.site.clear_session(response.headers_mut(), SESSION);
         Ok(response)
     }
 
@@ -320,8 +324,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.auth.revoke(&access, &bytes).await.map_err(problem)?;
         let mut response = done();
         if access.session().key().as_bytes() == bytes {
-            self.site.clear_cookie(response.headers_mut(), SESSION);
-            self.site.write_assertion(response.headers_mut(), None, self.auth.now());
+            self.site.clear_session(response.headers_mut(), SESSION);
         }
         Ok(response)
     }

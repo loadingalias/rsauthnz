@@ -194,9 +194,13 @@ impl Refusal {
 /// let failed = Problem::from(session::Failure::Store("the store is down"));
 /// assert_eq!(failed.response(&site).status(), 409);
 ///
-/// // A session that does not serve clears its cookie.
+/// // A session that does not serve clears its cookie and the assertion cookie of the session.
 /// let response = Problem::SignedOut(SESSION).response(&site);
-/// assert_eq!(response.headers()["set-cookie"], "__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax");
+/// let cleared: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
+/// assert_eq!(cleared, [
+///     "__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+///     "__Host-assertion=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
+/// ]);
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,9 +227,9 @@ pub enum Problem {
 
 impl Problem {
     /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`Problem::SignedOut`] the
-    /// response of [`Recovery::Refuse`] that clears the cookie ([`Site::clear_cookie`]). [`Problem::Busy`] gives `503`
-    /// with `Retry-After: 1` and the body of [`Recovery::Restart`]. [`Problem::Unauthorized`] gives `401` with the
-    /// challenge of the site.
+    /// response of [`Recovery::Refuse`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
+    /// [`Problem::Busy`] gives `503` with `Retry-After: 1` and the body of [`Recovery::Restart`]. [`Problem::Unauthorized`]
+    /// gives `401` with the challenge of the site.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
         match self {
@@ -233,7 +237,7 @@ impl Problem {
             Self::Recovery(recovery) => problem(recovery),
             Self::SignedOut(name) => {
                 let mut response = problem(Recovery::Refuse);
-                site.clear_cookie(response.headers_mut(), name);
+                site.clear_session(response.headers_mut(), name);
                 response
             }
             Self::RefreshAssertion => {

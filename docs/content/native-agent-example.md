@@ -65,7 +65,8 @@ The record takes `bedside.der` and `bedside.key.der`. The agent takes `ca.der`.
 
 Run each `cargo` command from the root of the repository. Give the paths of the certificate files.
 
-1. Start the TLS listener of the pages in a terminal. It sends each request on port `8445` to the record:
+1. Start the TLS listener of the pages in a terminal, from the directory of `localhost.pem`. It sends each request on
+   port `8445` to the record:
 
    ```sh
    socat 'OPENSSL-LISTEN:8445,bind=127.0.0.1,reuseaddr,fork,max-children=16,cert=localhost.pem,key=localhost.key,verify=0' 'TCP4:127.0.0.1:8095'

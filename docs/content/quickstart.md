@@ -31,12 +31,16 @@ audit record in one commit, and sets the session cookie only after that commit. 
    ```
 
 3. Open `http://localhost:8080`. Enter a name, such as `alice`, and select **Sign up**. Make the passkey in the
-   provider.
+   provider. The page still shows `Signed out`: a sign-up opens no session.
 4. Select **Sign in with a passkey**, and pick the passkey. The page shows `Signed in as alice`.
 5. Select **Sign out**. The page shows `Signed out`.
 
 The store is in memory, so a restart of the server loses each account. The site secret stays in `secrets`. Delete the
 directory when you finish.
+
+After a restart, a sign-in with an earlier passkey refuses, and the page shows `rsauthnz: refuse (403)`. The provider
+keeps the passkey, because the server cannot prove that it never had it. Delete the passkey in the provider, and sign
+up again.
 
 For two to three seconds after the server starts, a sign-in waits: the store accepts no sign-in challenge from before
 its start. The browser adapter asks again after each `Retry-After`, so the person sees only a short wait.
@@ -63,12 +67,22 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
         .build(Memory::new(Schedule::None), &custody, move || clock.read())
         .await?;
     let routes = Routes::new(auth)?;
+    // A route of the application: the name of the account of the session. A clone of `routes` serves the same `Auth`.
+    let me = routes.clone();
     let app = Router::new()
         .route("/", get(Html(include_str!("../index.html"))))
+        .route(
+            "/me",
+            get(async move |request: Request<Body>| match me.session(&request).await {
+                Ok((_, account)) => Ok(account.name().as_str().to_owned()),
+                Err(problem) => Err(problem.response(me.site()).map(Body::from)),
+            }),
+        )
         .fallback(async move |parts: Parts, body: Bytes| {
             routes.serve(Request::from_parts(parts, body)).await.map(Body::from)
         });
-    axum::serve(tokio::net::TcpListener::bind("localhost:8080").await?, app).await?;
+    let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 8080)).await?;
+    axum::serve(listener, app).await?;
     Ok(())
 }
 ```
@@ -82,6 +96,10 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
   ([Write a storage binding](storage-binding.md)).
 - `Routes::serve` takes a request whose body the framework read. The `Bytes` extractor of axum reads it within the body
   limit of axum. The route set refuses a body over 16 KiB.
+- `/me` is a route of the application. `Routes::session` gives the session and its account. Else its `Problem` gives
+  the response, such as `403` with `{"recovery":"refuse"}` for a request with no session. The response for an ended
+  session also clears its cookies. The future of `session` holds no part of the request, so an axum handler can await
+  it with `Request<Body>`.
 
 ## The page
 
@@ -116,6 +134,27 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
 The route set serves the browser adapter at `/rsauthnz.js`. Each call of the adapter throws a `Problem` with the
 recovery of a refusal ([Use the browser adapter](browser-adapter.md)).
 
+## Use it in your own project
+
+rsauthnz has no crates.io release yet, so a project takes it from a checkout of the repository.
+
+1. Copy `rust-toolchain.toml` and `Cargo.lock` of the checkout into the project. The toolchain file selects the
+   nightly that rsauthnz needs. The lock holds the tested commits of rsasync and the other Git dependencies: without
+   it, Cargo takes their current `main`.
+2. Give the project the dependencies of the quickstart. Replace `<checkout>` with the path of the repository:
+
+   ```toml
+   [dependencies]
+   axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+   rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
+   rsauthnz = { path = "<checkout>", features = ["native-custody"] }
+   rsauthnz-conformance = { path = "<checkout>/rsauthnz-conformance" }
+   rsauthnz-http = { path = "<checkout>/rsauthnz-http" }
+   tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
+   ```
+
+3. Copy `src/main.rs` and `index.html` of `examples/quickstart`, and run `cargo run` in the project.
+
 ## Manage the sessions
 
 The same route set serves the sessions of the account. In the page:
@@ -134,8 +173,8 @@ A sign-in always ends the session of the browser and gives a new identifier. The
 user verification: a sign-in with user verification at most 5 minutes old. After that, `revoke` throws a `Problem` with
 the recovery `verify`, and the person signs in again.
 
-In a route of your server, `routes.session(&request).await?` gives the session and its account, or a `Problem` whose
-response clears the cookie ([The route set](http-binding.md#the-route-set)).
+In a route of your server, `routes.session(&request).await` gives the session and its account, as `/me` of
+[The server](#the-server) shows ([The route set](http-binding.md#the-route-set)).
 
 ## Manage the account
 
@@ -257,7 +296,7 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | Lost replies | A commit whose reply is lost is recovered by the driver. The server never signs in a second time by itself. A request that stops during its commit, as when the client disconnects, gets no cookie, and the store never gets its commit again |
 | Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the key of the pairing codes, the key of the refresh tokens of the bridge, and the keys of the session assertions. The store keeps a check value, so a server with another secret refuses to start. No session and no recovery code needs the secret |
 | Issuer key | An ML-DSA-65 + ECDSA P-256 key in the custody of the issuer (`.issuer(custody)`). It signs the credentials of CLIs and agents and the tokens of the bridge. The store keeps its fingerprint, so a server with another issuer key refuses to start |
-| Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier |
+| Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier. The browser holds two cookies: `__Host-session`, the identifier, and `__Host-assertion`, a signed assertion of the session, for 60 seconds by default ([Check an application request without a store read](sessions.md#check-an-application-request-without-a-store-read)) |
 | Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
 | Entropy | One root generator from the operating system. A copy of the process that a fork made refuses each draw |
 | Expiry | At most once each second, a request that takes a driver first removes ended records |

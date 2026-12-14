@@ -6,9 +6,19 @@ on the same `Auth`. A person signs up with a passkey, signs in, names, adds, and
 sessions, invites a new account, and recovers the account with a code. A person can also approve a native CLI. The page calls the server through the [browser
 adapter](browser-adapter.md).
 
+The code of the example is in `examples/web/`: `src/lib.rs` holds `router` and `App`, and `www/` holds the pages. To
+start a server of your own, start from the code of the [quickstart](quickstart.md#the-server).
+
 The server keeps accounts, sessions, and CLI bindings in memory. A server restart ends them.
 The CLI issuer key stays in file custody. The default key directory is `.rsauthnz-web-example` in your home directory.
-To select another key directory, give its path after `--`. Use a new directory outside the checkout.
+To select another key directory, give its path after `--`. Use a new directory outside the checkout. The server makes
+it:
+
+```sh
+cargo run --locked -p web -- "$HOME/rsauthnz-web-keys"
+```
+
+With HTTPS, `--https` comes first: `cargo run --locked -p web -- --https "$HOME/rsauthnz-web-keys"`.
 
 ## Run the example
 
@@ -39,27 +49,65 @@ challenge from before its start. The browser module asks again by itself. Other 
 If you cancel sign-up in the passkey provider, you can use the same name again.
 The first completed registration claims the name. Sign in with that passkey to open your first session.
 
+The name field of **Sign in** only lets the provider offer its passkeys as autofill. **Sign in with a passkey** does not
+read it: the passkey that you select gives the account.
+
+A signed-out page reads `GET /account`, which answers `403`. The browser console shows this request as an error. It is
+the normal signed-out answer.
+
 ## Use HTTPS on localhost
 
-Use a certificate for `localhost` that your browser trusts. The following commands use `socat` with OpenSSL support for local TLS.
+Safari 27.2 omits the session cookie on HTTP, so it needs HTTPS. Headless Chrome 159 kept the cookie on HTTP. Firefox
+ran only over HTTPS. The steps are for macOS. You need:
 
-1. Keep `localhost.pem` and its private key `localhost.key` outside the checkout. Start the listener from their directory.
+- OpenSSL 3 or later. Check with `openssl version`. The `openssl` of macOS is LibreSSL 3.3, which signs with SHA-1,
+  and browsers refuse that certificate. Homebrew installs OpenSSL with `brew install openssl`. The commands below ran
+  with OpenSSL 4.1.1.
+- `socat` with OpenSSL support, for local TLS. Homebrew installs it with `brew install socat`.
+
+1. Make a root and a certificate for `localhost` in a new directory outside the checkout:
+
+   ```sh
+   mkdir "$HOME/rsauthnz-tls" && cd "$HOME/rsauthnz-tls"
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout root.key -out root.pem -days 30 \
+     -subj /CN=rsauthnz-localhost-root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+   openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout localhost.key -out localhost.csr -subj /CN=localhost
+   printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' > localhost.ext
+   openssl x509 -req -in localhost.csr -CA root.pem -CAkey root.key -out localhost.pem -days 30 -extfile localhost.ext
+   ```
+
+2. Trust the root for TLS in your login keychain. macOS asks for your password:
+
+   ```sh
+   security add-trusted-cert -r trustRoot -p ssl -k "$HOME/Library/Keychains/login.keychain-db" root.pem
+   ```
+
+3. Start the listener from the same directory.
 
    ```sh
    socat 'OPENSSL-LISTEN:8443,bind=127.0.0.1,reuseaddr,fork,max-children=16,cert=localhost.pem,key=localhost.key,verify=0' 'TCP4:127.0.0.1:8081'
    ```
 
-2. In another terminal, start the example from the repository root.
+4. In another terminal, start the example from the repository root.
 
    ```sh
    cargo run --locked -p web -- --https
    ```
 
-3. Open `https://localhost:8443`. When enrolling the native CLI, use port `8081`. Its approval link opens the HTTPS page,
+5. Open `https://localhost:8443`. When enrolling the native CLI, use port `8081`. Its approval link opens the HTTPS page,
    with its code. After the approval, the HTTPS page sends the browser to the loopback address of the CLI.
 
 The browser verifies the server certificate. The listener accepts connections on loopback and does not require a client certificate.
-Stop both processes when you finish. If you created temporary trust for this run, remove it and the test key.
+
+When you finish, stop both processes. Then remove the trust, the root from the keychain, and the keys. macOS asks for
+your password again:
+
+```sh
+cd "$HOME/rsauthnz-tls"
+security remove-trusted-cert root.pem
+security delete-certificate -c rsauthnz-localhost-root "$HOME/Library/Keychains/login.keychain-db"
+cd && rm -r "$HOME/rsauthnz-tls"
+```
 
 ## Approve a CLI
 
@@ -103,7 +151,14 @@ file custody keeps the site secret and the issuer key of the CLI (`.issuer(custo
 
 A sensitive change, such as a removal, a new code, a new account name, or the end of another session, needs a fresh
 user verification: a sign-in with user verification at most 5 minutes old. After it, the server answers `403` with
-`{"recovery":"verify"}`, and the page asks for a new sign-in.
+`{"recovery":"verify"}`, and the page shows **Sign in with a passkey**. That sign-in replaces the session, and then the
+page makes the change again.
+
+Each passkey has a name: the name that you gave it, else its provider, else the browser and the day of its
+registration. When two passkeys have the same name, the page adds the time of each registration, in UTC. **Remove**
+asks for confirmation. A removal ends no session: the sessions that the passkey opened stay open until you end them
+under **Sessions**. The **last active** time of a session is its last use within half the idle time, so a request does
+not change it each time.
 
 At each load of the account, also after each sign-in, the page calls `signalRenamed` and `signalAccepted` with the
 data of `/account`. Thus a provider on another device learns a rename or a removal at the next sign-in there. After
@@ -113,6 +168,10 @@ provider keeps its own label of a passkey.
 A sign-in with a removed passkey, such as from a provider that no call reached, gets `410` with
 `{"recovery":"forget"}`. `signIn` of the browser module then calls `signalDeleted` for it, and the page asks for a
 sign-in with another passkey.
+
+A recovery ends each earlier passkey with no removal mark ([Recover](recovery.md#recover)). A sign-in with such a
+passkey gets `403` with `{"recovery":"refuse"}`, and the page asks for another passkey or a recovery. The provider
+keeps the passkey: remove it in the provider.
 
 ## Limits
 
@@ -199,8 +258,9 @@ The limit tests use a store that does not answer until the test releases it. The
 credential, the commit budget, and the expiry pass. One test stops the server with a request in flight: the request
 gets its response, and then the server stops.
 
-Four more runs put a load on the example and measure it. [Check a host at its limits](host-limits.md) gives their
-commands, their bounds, and the observed results.
+Four more runs put a load on the example and measure it. They are ignored tests, so the command above skips them and
+its summary names 4 skipped. [Check a host at its limits](host-limits.md) gives their commands, their bounds, and the
+observed results.
 
 ## Check a browser and passkey provider
 
@@ -225,6 +285,7 @@ Keep the server running across browsers to use the same accounts. Remove your te
 | macOS aarch64, HTTP/1.1 and HTTP/2 | The tests pass |
 | Linux x86_64, glibc and musl (Ubuntu 26.04) | The tests passed before the move to `Auth`. Not run yet on `Auth` |
 | Windows x86_64 | Not run yet |
+| Chrome, Edge, and Firefox on Windows, with Windows Hello | Postponed: not run, so no claim |
 | Chrome 159.0.8154.59 on macOS 27.2.1 (aarch64), over HTTPS | Apple Passwords with Touch ID (synced) and the Chrome profile (on this Mac only), 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, an added passkey, the end of another session, an invitation, the native CLI approval and its signed `status`, and a recovery passed. The page named each passkey by its provider. A sign-in with a passkey that Safari removed answered `forget`, and Chrome sent the unknown-credential signal. Conditional creation refused. Chrome offered no Google Password Manager: no claim |
 | Safari 27.2 (22625.2.8.11.9) on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add (no second provider offered), passkey autofill, a rename of the account, a renewal, and a removal of a passkey by name passed. Conditional creation refused |
 | Firefox 162.0 on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, and the activation of an invitation passed. Firefox has no conditional creation and no Signals calls: the page uses **Add a passkey** |

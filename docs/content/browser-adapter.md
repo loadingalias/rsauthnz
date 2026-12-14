@@ -112,7 +112,8 @@ sign-out. It sends a same-origin `POST` with the JSON `body`, and gives the JSON
 ## Handle a problem
 
 Each refusal of the server, and each request that gets no response, throws a `Problem`. Its `recovery` names the
-action of the page, and its `status` is the HTTP status, or 0 when no response arrived:
+action of the page, and its `status` is the HTTP status, or 0 when no response arrived. Its `message` is
+`rsauthnz: <recovery> (<status>)`, such as `rsauthnz: refuse (403)`: a text for a log, not for a person:
 
 | `recovery` | Cause | The page |
 | --- | --- | --- |

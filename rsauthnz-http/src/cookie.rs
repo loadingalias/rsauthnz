@@ -148,6 +148,13 @@ impl Site {
         })
     }
 
+    /// Adds the `set-cookie` fields that end the session cookie `name` and the assertion cookie of its session.
+    pub(crate) fn clear_session(&self, headers: &mut HeaderMap, name: CookieName) {
+        self.clear_cookie(headers, name);
+        self.write_scoped(headers, ASSERTION, "", 0, self.assertion_domain.as_deref());
+        headers.insert("rsauthnz-assertion-max-age", HeaderValue::from(0_u64));
+    }
+
     pub(crate) fn write_assertion(
         &self,
         headers: &mut HeaderMap,
