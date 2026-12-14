@@ -8,7 +8,7 @@ threshold of a budget, which gate budgets in grants (A444) and the threshold of 
 
 | Module | Concern |
 | --- | --- |
-| `GrantAccess.tla` | Owner authority, policy changes, agent revocation, grant issuance, change, and revocation, the deadline, and the request check and commit. The budget of each permission: the charge in the commit, the windows of the binding's clock, and a restore with its budget floor |
+| `GrantAccess.tla` | Owner authority, policy changes, agent revocation, grant issuance, change, and revocation, the deadline, and the request check and commit. The budget of each permission: the charge in the commit, the windows of the binding's clock, and a restore with its budget floor. The holds of a budget, and the acknowledgement of a change that waits for the open holds |
 | `Approval.tla` | Approval instances, the passkey approval, atomic consumption with the operation commit, cancellation, lost responses and requests, restore, and the threshold of a budget |
 | `ApprovalSnapshotNumber.tla` | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot ([Bounds](#bounds), restores) |
 
@@ -35,6 +35,11 @@ threshold of a budget, which gate budgets in grants (A444) and the threshold of 
   effect commits before the end of its window and before the grant deadline. A capture makes a
   charge only of an operation that the application did not refuse. A concrete failure: a void
   returns the amount of a hold whose operation still commits, and a second hold spends it.
+- **Acknowledgement** (`GrantAccess.tla`, A727). After rsauthnz acknowledges a revocation, a grant
+  change, or a relevant policy change, no hold that the change covers opens, and the application
+  commits the effect of none. The acknowledgement waits until each such hold settled or passed its
+  deadline. A concrete failure: the human sees a revocation acknowledged, and the application then
+  commits the effect of a hold that the revoked grant took.
 - **Threshold** (`Approval.tla`). An operation whose cost is over the threshold of its budget
   commits only with a consumed approval of that exact operation. A concrete failure: an agent
   states a low cost for an operation over the threshold, and the operation commits with no
@@ -82,6 +87,16 @@ behavior of the model, and a property of the model holds for the design.
 - A budget only adds a check to a commit. `Tick` and `Restore` change no variable that an access
   guard or an access property reads. So each access property holds with budgets when it holds
   with no budget, and the profiles with `Budget = FALSE` check it at every access bound.
+- An acknowledgement (A727) changes only `ackRev` and `ackPol`. No guard of another action reads an
+  acknowledgement variable (`ended`, `ackRev`, `ackPol`, and `fence`) or the fields `rev` and `pol`
+  of an operation. Only `AckHolds` and the witness `NotAckLate` read them. So each other property
+  holds with acknowledgements when it holds with none. `GrantAccess.HoldsOps3.cfg` replaces `Acks`
+  with `NoAcks`, and it checks each other property with three operations. It also checks
+  `NoAcksState`: each acknowledgement variable keeps its first value, so the profile fails when the
+  checker does not apply the replacement. Its known-bad variant
+  `GrantAccess.HoldsOps3Void_bad.cfg` still fails. With `Holds = FALSE`, `Acks` is `FALSE`, so each
+  profile with no hold keeps its states: each main profile with no hold has the state count of the
+  record of 2026-12-08.
 - The threshold only refuses commits. A commit over the threshold with no approval refuses with
   view `no`, and `CancelOp` makes the same state. In the correct model, `claim` is always `FALSE`
   and `held.threshold` is always `TRUE`. So each state of a profile with `Over = {d2}` is a state
@@ -110,6 +125,7 @@ behavior of the model, and a property of the model holds for the design.
 | `Approval` | `OutcomeOnce` | A lost response permits an outcome lookup without a second effect: each identity has at most one effect, and an `ok` answer has one |
 | `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window. A726: the same at each effect of a hold, when the application commits it |
 | `GrantAccess` | `CaptureHasEffect` | A726: no captured hold is of an operation that the application refused |
+| `GrantAccess` | `AckHolds` | A727: after rsauthnz acknowledges the end of a grant revision or a policy change, no hold whose check read that revision or an earlier policy version opens, and the application commits the effect of none |
 | `Approval` | `ThresholdHolds` | A443: each commit of an operation over the threshold consumed an approval whose request binds that operation, and so its cost |
 | `Approval` | `DenialFinal` | A514: no approval approves an instance that its owner denied, so a denied instance pays for no effect |
 
@@ -135,11 +151,13 @@ them. In `GrantAccess.tla`, `charged` (the committed charges of each window) is 
 | `GrantAccess!Submit` | The agent request check, which reads its dependencies. With a budget, it reads the record of the window that holds the earliest time of its reading, and a cost over the rest refuses before any effect | A406, A444 |
 | `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline. With a budget: the binding's clock against the end of the window, the budget floor, the version or absence of the budget record, and the write of the new sum | A406, A444 |
 | `GrantAccess!Tick` | The binding's clock passes the end of a window, and the expiry pass removes the budget records of that window | A444 |
-| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound | A444, A726 (restore: A007) |
+| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound. Each hold that was taken and live joins `fence`: the restore can have lost its record | A444, A726, A727 (restore: A007) |
 | `GrantAccess!Commit` of a hold | The hold: the checks and the sum of a charge, and the write of the hold record, with no effect | A726 |
 | `GrantAccess!AppCommit`, `AppRefuse` | The application commits the effect in its own store before the deadline of the hold, or commits a refusal | A726 (the application) |
 | `GrantAccess!HoldLate` | The deadline that the application set passes. `Tick` and `Deadline` also pass it: it is at most the end of the window and the grant deadline | A726 |
 | `GrantAccess!Capture`, `Void` | The settlement of the application: a capture after its commit, or a void with its refusal, which returns the amount, also after the deadline, while the window record lives | A726 |
+| `GrantAccess!AckEnd` | The acknowledgement of a revocation of a grant or of its agent, of the one stop, or of a grant change: the reply `Done`. It comes after each hold of an ended revision settled or passed its deadline. Until then, the reply is `Pending` with each open hold | A727 |
+| `GrantAccess!AckPolicy` | The acknowledgement of a relevant policy change, after each hold whose check read an earlier policy version settled or passed its deadline | A727 |
 | `Approval!GrantChange` | A human-approved grant change (environment) | A405 |
 | `Approval!Request` | The approval request: a pending instance with a fresh nonce | A501 |
 | `Approval!Sign` | The human's passkey assertion with user verification over the instance's challenge | A502 |
@@ -199,11 +217,37 @@ them. In `GrantAccess.tla`, `charged` (the committed charges of each window) is 
 | `GrantAccess` budget | `MaxRev` | 2 (issuance and one change) | Count | Raise: `GrantAccess.BudgetRev3.cfg` |
 | `GrantAccess` budget | `Ress`, `MaxPerms` | 2 permissions, 1 in a revision | Count | Raise: `GrantAccess.BudgetPerms2.cfg` |
 | `GrantAccess` budget | `Agents`, `Auds`, `Acts`, `NPol`, `MaxOwn` | 1, 1, 1, 1, 0 | — | [Split by concern](#split-by-concern) |
-| `GrantAccess` holds | The bounds of the budget profile, with `Holds = TRUE` | As the budget row | Count | `GrantAccess.Holds.cfg`; no raise yet (A727 adds the raises with its own remote run) |
+| `GrantAccess` holds | The bounds of the budget profile, with `Holds = TRUE` and `NPol` = 2 (one relevant change, A727) | As the budget row | Count | `GrantAccess.Holds.cfg`. Raises: `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, and `GrantAccess.HoldsRestore2.cfg` |
+| `GrantAccess` holds | `Ops` | 2 | Count | `AckHolds`: proved in writing (2026-12-13, not reviewed yet): projection of operations, below. Each other property: raise `GrantAccess.HoldsOps3.cfg`, with no acknowledgement ([Split by concern](#split-by-concern)) |
 
 `GrantAccess.tla` is small, so each of its bounds gets a raise by one, also the symbol bounds. A
 data-independence argument there has a gap: `OwnerChange` removes one pair from a set, and a
 renaming that merges two pairs does not keep that step.
+
+**Three operations with holds.** With acknowledgements, the hold profile with three operations has
+no result within the one-hour cap. On EC2 c8g.4xlarge, a run of 10 minutes found 107,615,141
+distinct states, and its queue still grew. Two parts replace that raise (the user, 2026-12-13).
+`GrantAccess.HoldsOps3.cfg` checks each property other than `AckHolds` with three operations and
+no acknowledgement ([Split by concern](#split-by-concern)). The projection below gives the bound
+of `Ops` for `AckHolds`.
+
+**Projection of operations for `AckHolds` (`GrantAccess`).** A violation involves one operation
+`o`: its hold opens, or the application commits its effect, after an acknowledgement that covers
+it. Take the behavior up to the first such step, and remove every step of every other operation.
+
+1. No guard of another step reads an operation: the steps of the owner, the policy, an agent, the
+   grant, the clock, and a restore. Each such step stays with its choices. A restore keeps its
+   choice for the hold record of `o`, and it takes each sum that is at most the present sum.
+2. Before its commit, `o` adds nothing to a budget record, so each record that it reads is now 0.
+   Its cost fitted in the limit with a sum that was not smaller, so its request check and its
+   commit still pass. Each other guard of a step of `o` reads only `o`, the hold record of `o`,
+   and variables that no step of an operation changes.
+3. The guard of an acknowledgement requires a condition of each operation and of each member of
+   `fence`. With fewer operations, it requires less. `o` joins `fence` at the same restores.
+
+So the result is a behavior with one operation. It has the same acknowledgements and the same
+record of `o`, and its last step violates `AckHolds`. One operation is therefore enough, and each
+profile with acknowledgements has two.
 
 **Nonces.** An instance slot is free again only after a restore. So each slot takes at most one
 request in each store instance, and a behavior has at most `|Insts| * (MaxRestore + 1)` requests.
@@ -444,6 +488,13 @@ These readings of the design are recorded for the design owner.
    (`LateCapture_reach`). A restore can return a hold record to an earlier state, and a void then
    returns its amount again. The budget floor refuses each new charge of that window, so the
    amount gives no room.
+11. An acknowledgement waits only for the commit of the application, which the deadline of a hold
+   fences (A727). A hold that is open after its deadline does not delay the acknowledgement, and a
+   late capture still settles it (`AckLate_reach`). A restore can lose the record of an open hold,
+   so rsauthnz cannot name that hold. After a restore, each acknowledgement also waits until each
+   hold that the restore can have lost passed its deadline. `RestoreWait_bad` has no such wait, and
+   it fails. [AUTH Budgets] states this wait as 300 s after the replay floor (the user,
+   2026-12-13).
 
 ## Known-bad variants
 
@@ -472,6 +523,10 @@ Each variant changes one rule of the correct model and must violate its one prop
 | `GrantAccess.Capture_bad` | A capture before the application commits | `CaptureHasEffect` |
 | `GrantAccess.ClampWindow_bad` | A hold keeps the deadline that the application asked for, past the end of its window | `BudgetHolds` |
 | `GrantAccess.ClampGrant_bad` | A hold keeps the deadline that the application asked for, past the grant deadline | `WithinGrant` |
+| `GrantAccess.Ack_bad` | The acknowledgement of the end of a grant revision ignores the open holds | `AckHolds` |
+| `GrantAccess.Policy_bad` | The acknowledgement of a policy change ignores the open holds | `AckHolds` |
+| `GrantAccess.RestoreWait_bad` | After a restore, an acknowledgement does not wait for the holds that the restore can have lost | `AckHolds` |
+| `GrantAccess.HoldsOps3Void_bad` | The change of `Void_bad`, with three operations and no acknowledgement: the known-bad variant under the replacement of `GrantAccess.HoldsOps3.cfg` | `BudgetHolds` |
 
 The module `ApprovalSnapshotNumber.tla` replaces `Restore` with `SnapshotRestore`, and each of
 its profiles names that replacement. `ApprovalSnapshotNumber.cfg` checks the same variant at the
@@ -490,17 +545,76 @@ cannot repeat a number, so that profile shows that only the restore argument of
 | `GrantAccess.LastUnit_reach` | A commit spends the last unit of a window |
 | `GrantAccess.LateCapture_reach` | A capture after the deadline of its hold settles it (A726) |
 | `GrantAccess.VoidRoom_reach` | A void returns the amount of a hold, and a second hold of the same window takes it (A726) |
+| `GrantAccess.AckLate_reach` | rsauthnz acknowledges a revocation while a hold that it covers is open after its deadline, so a late capture can still settle it (A727) |
 
 ## Evidence record
 
-A726 (2026-12-12): one run checked each of the 35 `GrantAccess` profiles one time on a remote host, with `cargo
-xtask model` and each profile file named. Each gave its required verdict: the 15 main profiles passed, the 14 `_bad`
-profiles violated their property, and the 6 `_reach` profiles reached their target. Each took at most 4.6 s.
-`GrantAccess.Holds.cfg` passed in 3.1 s. The source printed
-`sha256:24d668ebb8b84825e0b88faa791eae014490906c9671f3862cd0b95e11478d5a (53 files)`. The checkers were temurin-jre
-21.0.13.1+2 (Linux aarch64), tla2tools 1.8.0+308bdb6df1b3, and apalache 0.63.0 (not used), on EC2 c8g.4xlarge
-(16 vCPUs, 32 GiB), Ubuntu 26.04, through `dev-machine`. The host was deleted before the TLC logs were copied, so
-this run kept no state counts. `Approval.tla` did not change, and its profiles did not run.
+A727 (2026-12-13): one run checked each of the 45 `GrantAccess` profiles one time on a remote host, with `cargo
+xtask model` and each profile file named. Each gave its required verdict: the 22 main profiles passed, the 17 `_bad`
+profiles violated their property, and the 6 `_reach` profiles reached their target. Each profile printed
+`sha256:3887706ec39a83e7907fcd2e251b13a58330fe39495158c7c7009e0bac30999f (62 files)`. The checkers were temurin-jre
+21.0.13.1+2 (Linux aarch64), tla2tools 1.8.0+3ebc60cede06, and apalache 0.63.0 (not used), on EC2 c8g.4xlarge
+(16 vCPUs, 32 GiB), Ubuntu 26.04, through `dev-machine`. TLC ran with one worker for each core. `Approval.tla` did
+not change, and its profiles did not run.
+
+Each of the 17 main profiles with no hold has the distinct states and the depth of the record of 2026-12-08. A
+`_bad` or `_reach` profile stops at its violation, so its count changes with the order of the workers. The time is
+the time of the checker process.
+
+An earlier run of the same day checked the 43 profiles before the `Acks` replacement, with tla2tools
+1.8.0+308bdb6df1b3. Each of its 21 main profiles had the distinct states and the depth of this run.
+
+This run replaces the record of A726 (2026-12-12), whose files printed
+`sha256:24d668ebb8b84825e0b88faa791eae014490906c9671f3862cd0b95e11478d5a (53 files)`. That record kept no state
+counts, and its count of 35 `GrantAccess` profiles does not agree with the 36 profiles of its files.
+
+| Profile | Result | Distinct states | Depth | Time |
+| --- | --- | --- | --- | --- |
+| `GrantAccess.AckLate_reach.cfg` | target reached | 16,083 | 9 | 1 s |
+| `GrantAccess.Ack_bad.cfg` | `AckHolds` violated | 15,912 | 9 | 1 s |
+| `GrantAccess.Acts3.cfg` | ok | 59,672 | 12 | 2 s |
+| `GrantAccess.Agents3.cfg` | ok | 76,426 | 13 | 2 s |
+| `GrantAccess.Allowance_bad.cfg` | `BudgetHolds` violated | 12,472 | 9 | 1 s |
+| `GrantAccess.Auds3.cfg` | ok | 85,486 | 12 | 3 s |
+| `GrantAccess.Budget.cfg` | ok | 19,403 | 12 | 1 s |
+| `GrantAccess.BudgetLimit3.cfg` | ok | 40,259 | 12 | 1 s |
+| `GrantAccess.BudgetOps3.cfg` | ok | 118,591 | 14 | 2 s |
+| `GrantAccess.BudgetPerms2.cfg` | ok | 38,134 | 12 | 1 s |
+| `GrantAccess.BudgetRestore2.cfg` | ok | 33,445 | 13 | 1 s |
+| `GrantAccess.BudgetRev3.cfg` | ok | 35,799 | 13 | 1 s |
+| `GrantAccess.BudgetWin3.cfg` | ok | 52,271 | 13 | 1 s |
+| `GrantAccess.Capture_bad.cfg` | `CaptureHasEffect` violated | 9,298 | 9 | 1 s |
+| `GrantAccess.CheckRead_bad.cfg` | `BudgetHolds` violated | 2,906 | 8 | 1 s |
+| `GrantAccess.ClampGrant_bad.cfg` | `WithinGrant` violated | 7,418 | 9 | 1 s |
+| `GrantAccess.ClampWindow_bad.cfg` | `BudgetHolds` violated | 7,400 | 8 | 1 s |
+| `GrantAccess.Holds.cfg` | ok | 19,698,040 | 20 | 1 min 17 s |
+| `GrantAccess.HoldsLimit3.cfg` | ok | 53,810,305 | 20 | 3 min 41 s |
+| `GrantAccess.HoldsOps3.cfg` | ok | 14,529,309 | 21 | 2 min 8 s |
+| `GrantAccess.HoldsOps3Void_bad.cfg` | `BudgetHolds` violated | 109,797 | 9 | 2 s |
+| `GrantAccess.HoldsRestore2.cfg` | ok | 39,743,324 | 21 | 4 min 29 s |
+| `GrantAccess.HoldsWin3.cfg` | ok | 47,641,448 | 21 | 3 min 59 s |
+| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 2,864 | 9 | 1 s |
+| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 1,674 | 8 | 1 s |
+| `GrantAccess.LastUnit_reach.cfg` | target reached | 1,118 | 8 | 1 s |
+| `GrantAccess.LateCapture_reach.cfg` | target reached | 25,463 | 9 | 1 s |
+| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 690 | 8 | 1 s |
+| `GrantAccess.NoFloor_bad.cfg` | `BudgetHolds` violated | 5,172 | 9 | 1 s |
+| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 2,038 | 8 | 1 s |
+| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 1,195 | 7 | 1 s |
+| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 1,380 | 8 | 1 s |
+| `GrantAccess.Ops3.cfg` | ok | 203,212 | 14 | 5 s |
+| `GrantAccess.Own2.cfg` | ok | 105,570 | 13 | 2 s |
+| `GrantAccess.Perms2.cfg` | ok | 177,708 | 12 | 3 s |
+| `GrantAccess.Pol3.cfg` | ok | 96,222 | 13 | 2 s |
+| `GrantAccess.Policy_bad.cfg` | `AckHolds` violated | 42,819 | 9 | 1 s |
+| `GrantAccess.Ress3.cfg` | ok | 59,672 | 12 | 2 s |
+| `GrantAccess.RestoreWait_bad.cfg` | `AckHolds` violated | 40,970 | 9 | 1 s |
+| `GrantAccess.Rev3.cfg` | ok | 107,752 | 13 | 2 s |
+| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,522 | 8 | 1 s |
+| `GrantAccess.StopUnread_bad.cfg` | `RevokedNoAccess` violated | 2,198 | 9 | 1 s |
+| `GrantAccess.VoidRoom_reach.cfg` | target reached | 68,103 | 10 | 1 s |
+| `GrantAccess.Void_bad.cfg` | `BudgetHolds` violated | 65,490 | 9 | 1 s |
+| `GrantAccess.cfg` | ok | 50,952 | 12 | 1 s |
 
 One run checked each of the 42 profiles one time, with `cargo xtask model grant-approval` on a remote host, on
 2026-12-08 (A514 and A447). Each profile had a cap of 3,600 seconds. A first run of `Approval.cfg` on the maintainer Mac,
