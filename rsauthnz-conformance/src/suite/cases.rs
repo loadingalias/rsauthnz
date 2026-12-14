@@ -691,6 +691,96 @@ pub(super) async fn budget_charge<S: Subject>(mut binding: S) -> Checked {
     expires(&mut binding, &late, &ended, instance, "after the end of its window").await
 }
 
+pub(super) async fn hold<S: Subject>(mut binding: S) -> Checked {
+    let instance = start(&mut binding).await?;
+    // The key of a grant: 16 bytes of its owner, then 16 bytes of its agent. The index entry of an open hold: the kind
+    // `OpenHold`, the key of its grant, and 32 bytes of its hold. It ends at the deadline of the hold.
+    let grant = |owner: u8, agent: u8| [[owner; 16], [agent; 16]].concat();
+    let prefix = |bytes: &[u8]| Kind::OpenHold.key(bytes).expect("a key of at most 65 bytes");
+    let entry = |grant: &[u8], hold: u8| prefix(&[grant, &[hold; 32]].concat());
+    let deadline = Duration::from_secs(1_030);
+    // A hold: the charge of its window at `from`, or its absence, and the record of the hold and its entry, each new.
+    let hold = |name: &str, window: &Key, from: Option<u64>, entry: &Key| {
+        let build = match from {
+            Some(from) => Build::new(name).replaces(window, from, from + 1),
+            None => Build::new(name).writes(window, 1),
+        };
+        let build = build.writes(&key(Kind::Hold, name), 1);
+        build.writes_until(entry, 1, Some(deadline)).done()
+    };
+    let (ours, other, stranger) = (grant(1, 1), grant(1, 2), grant(2, 1));
+    let window = key(Kind::Budget, "h-w");
+    let (first, second) = (entry(&ours, 1), entry(&ours, 2));
+    let race = [hold("h-1", &window, None, &first), hold("h-2", &window, None, &second)];
+    let mut peer = binding.clone();
+    let (a, b) = both(binding.commit(&race[0], instance), peer.commit(&race[1], instance)).await;
+    let commits = [a.map_err(failed("commit"))?, b.map_err(failed("commit"))?];
+    ensure(
+        commits.iter().filter(|commit| **commit == Commit::Accepted).count() == 1
+            && commits.contains(&Commit::Conflict),
+        "two holds of the last units of one window did not give one commit and one conflict",
+    )?;
+    let (held, name) = if commits[0] == Commit::Accepted {
+        (first, "h-1")
+    } else {
+        (second, "h-2")
+    };
+    let more = [
+        hold("h-3", &window, Some(1), &entry(&other, 3)),
+        hold("h-4", &key(Kind::Budget, "h-x"), None, &entry(&stranger, 4)),
+    ];
+    for proposal in &more {
+        ensure(
+            committed(&mut binding, proposal, instance).await? == Commit::Accepted,
+            "a hold whose dependencies hold refused",
+        )?;
+    }
+    let all = NonZeroUsize::MAX;
+    ensure(
+        ranged(&mut binding, &prefix(&ours), None, all).await? == [held.clone()],
+        "the range of the entries of a grant did not give only its open hold",
+    )?;
+    ensure(
+        ranged(&mut binding, &prefix(&ours[..16]), None, all).await?.len() == 2,
+        "the range of the entries of an owner did not give the open holds of its two grants",
+    )?;
+    ensure(
+        ranged(&mut binding, &prefix(&[]), None, all).await?.len() == 3,
+        "the range of the entries of the site did not give each open hold",
+    )?;
+    let settle = Build::new("h-5")
+        .replaces(&key(Kind::Hold, name), 1, 2)
+        .ends(&held, 1)
+        .done();
+    ensure(
+        committed(&mut binding, &settle, instance).await? == Commit::Accepted,
+        "a settlement whose dependencies hold refused",
+    )?;
+    ensure(
+        ranged(&mut binding, &prefix(&ours), None, all).await?.is_empty(),
+        "a settled hold stayed in the range of its grant",
+    )?;
+    let after = deadline.saturating_add(Duration::from_secs(1));
+    let ended = binding.candidates(Kind::OpenHold, after, all).await;
+    let ended = ended.map_err(failed("candidates"))?;
+    ensure(
+        ended.len() == 2,
+        "a read of candidates did not give each entry after its deadline",
+    )?;
+    let removed = binding
+        .remove(&ended, after, instance)
+        .await
+        .map_err(failed("remove"))?;
+    ensure(
+        removed == Expiry::Removed(2),
+        "expiry did not remove each entry after its deadline",
+    )?;
+    ensure(
+        ranged(&mut binding, &prefix(&[]), None, all).await?.is_empty(),
+        "an entry stayed in the range of the site after its expiry",
+    )
+}
+
 pub(super) async fn absence_race<S: Subject>(mut binding: S) -> Checked {
     let instance = start(&mut binding).await?;
     let grant = key(Kind::Grant, "g-1");
