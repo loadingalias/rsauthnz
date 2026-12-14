@@ -1191,7 +1191,11 @@ actions Proof GroupRestore ProofStepRestoreJobs
         let result = fixture
             .checkers
             .run_native(&profile, &out, core::time::Duration::from_millis(500));
-        assert!(matches!(&result, Err(error) if error.message.contains("exceeded its cap")));
+        assert!(
+            matches!(&result, Err(error) if error.message.contains("exceeded its cap")),
+            "{:?}",
+            result.map_err(|error| error.message)
+        );
         fixture.assert_reaped();
     }
 

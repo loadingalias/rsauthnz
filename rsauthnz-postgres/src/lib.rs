@@ -346,17 +346,24 @@ async fn read_rows(q: &mut impl Query, store: &str, keys: &[&[u8]], with_instanc
 
 /// Whether `dependency` holds for the records of `found`.
 fn holds(found: &HashMap<Box<[u8]>, Record>, dependency: &Dependency) -> bool {
-    let at = |key: &Key, version: &AuthorityVersion| {
-        found
-            .get(key.as_bytes())
-            .is_some_and(|record| record.version == *version)
-    };
+    let record = found.get(read_key(dependency).as_bytes());
     match dependency {
-        Dependency::Policy(version) => at(&store::policy_key(version.owner()), version),
-        Dependency::Version(key, version) => at(key, version),
-        Dependency::Absent(key) => !found.contains_key(key.as_bytes()),
+        Dependency::Policy(version) | Dependency::Version(_, version) => {
+            record.is_some_and(|record| record.version == *version)
+        }
+        Dependency::Absent(_) => record.is_none(),
     }
 }
+
+/// The key that `change` writes or ends.
+const fn changed(change: &Change) -> &Key {
+    match change {
+        Change::Write { key, .. } | Change::End(key) => key,
+    }
+}
+
+/// A record that a step writes: its key, its version, its end, and its data.
+type Write<'a> = (&'a Key, &'a AuthorityVersion, Option<Duration>, &'a [u8]);
 
 /// The key that `dependency` reads.
 fn read_key(dependency: &Dependency) -> Key {
@@ -439,12 +446,12 @@ impl<C: Connect> Postgres<C> {
             if found.contains_key(key.as_bytes()) || added.contains(&key) {
                 continue;
             }
-            let shard = int(shard as u64)?;
+            let group = int(shard as u64)?;
             let counts = q
                 .rows(
                     "SELECT count(*) FILTER (WHERE shard = $2), count(*) FILTER (WHERE share = $3) FROM \
                      rsauthnz_record WHERE store = $1 AND (shard = $2 OR share = $3)",
-                    &[Param::Text(store), Param::I64(shard), Param::Bytes(share)],
+                    &[Param::Text(store), Param::I64(group), Param::Bytes(share)],
                 )
                 .await?;
             let row = counts.get(0).ok_or(Error::Form)?;
@@ -454,12 +461,7 @@ impl<C: Connect> Postgres<C> {
                 let removed = removed.iter().filter(|other| same(other)).count();
                 Ok(base.saturating_add(added).saturating_sub(removed))
             };
-            let in_shard = |other: &Key| {
-                capacity
-                    .shard(other)
-                    .is_some_and(|other| int(other as u64) == Ok(shard))
-            };
-            let records = count(row.get(0)?, &in_shard)?;
+            let records = count(row.get(0)?, &|other| capacity.shard(other) == Some(shard))?;
             let held = count(row.get(1)?, &|other| store::share(other) == Some(share))?;
             if let Some(at) = store::reclaim(&capacity, records, held) {
                 let Some(before) = before else {
@@ -467,7 +469,7 @@ impl<C: Connect> Postgres<C> {
                 };
                 let (column, group) = match at {
                     Reclaim::Share => ("share", Param::Bytes(share)),
-                    Reclaim::Shard => ("shard", Param::I64(shard)),
+                    Reclaim::Shard => ("shard", Param::I64(group)),
                 };
                 let sql = format!(
                     "SELECT key FROM rsauthnz_record WHERE store = $1 AND {column} = $2 AND \"end\" < $3 \
@@ -504,15 +506,15 @@ impl<C: Connect> Postgres<C> {
     }
 
     /// Deletes the records of `removed` and writes the records of `written` in one statement.
-    async fn write(&self, q: &mut impl Query, removed: &[&[u8]], written: &[(&Key, &Record)]) -> Result<(), Error> {
+    async fn write(&self, q: &mut impl Query, removed: &[&[u8]], written: &[Write<'_>]) -> Result<(), Error> {
         let capacity = self.settings.signatures;
         let forms: Vec<Form> = written
             .iter()
-            .map(|(key, record)| {
+            .map(|(key, version_of, end, _)| {
                 let shard = capacity.shard(key).filter(|_| store::share(key).is_some());
                 Ok((
-                    version(&record.version),
-                    record.end.map(time),
+                    version(version_of),
+                    end.map(time),
                     shard.map(|shard| int(shard as u64)).transpose()?,
                 ))
             })
@@ -527,13 +529,13 @@ impl<C: Connect> Postgres<C> {
             );
         }
         let mut rows = Vec::with_capacity(written.len());
-        for ((key, record), (version, end, shard)) in written.iter().zip(&forms) {
+        for ((key, _, _, data), (version, end, shard)) in written.iter().zip(&forms) {
             rows.push(format!("($1, {})", list(params.len() + 1, 6)));
             params.extend([
                 Param::Bytes(key.as_bytes()),
                 Param::Bytes(version),
                 end.as_ref().map_or(Param::Null(Type::BYTEA), |end| Param::Bytes(end)),
-                Param::Bytes(&record.data),
+                Param::Bytes(data),
                 shard.map_or(Param::Null(Type::INT8), Param::I64),
                 store::share(key).map_or(Param::Null(Type::BYTEA), Param::Bytes),
             ]);
@@ -599,40 +601,26 @@ impl<C: Connect> Postgres<C> {
             }
             before = now.earliest().ok();
         }
-        let kept: Vec<&Key> = changes
-            .iter()
-            .map(|change| match change {
-                Change::Write { key, .. } | Change::End(key) => key,
-            })
-            .collect();
+        let kept: Vec<&Key> = changes.iter().map(changed).collect();
         let Some(reclaimed) = self.reclaims(t, &signatures, &found, &kept, before).await? else {
             return Ok(Commit::Full);
         };
         let mut removed: Vec<&[u8]> = reclaimed.iter().map(Key::as_bytes).collect();
-        let mut written: Vec<(&Key, &Record)> = records.iter().map(|(key, record)| (key, record)).collect();
-        let forms: Vec<(&Key, Record)> = changes
+        let mut written: Vec<Write<'_>> = records
             .iter()
-            .filter_map(|change| match change {
+            .map(|(key, record)| (key, &record.version, record.end, &*record.data))
+            .collect();
+        for change in changes {
+            match change {
                 Change::Write {
                     key,
                     version,
                     end,
                     data,
-                } => Some((
-                    key,
-                    Record {
-                        version: version.clone(),
-                        end: *end,
-                        data: data.clone(),
-                    },
-                )),
-                Change::End(key) => {
-                    removed.push(key.as_bytes());
-                    None
-                }
-            })
-            .collect();
-        written.extend(forms.iter().map(|(key, record)| (*key, record)));
+                } => written.push((key, version, *end, data)),
+                Change::End(key) => removed.push(key.as_bytes()),
+            }
+        }
         self.write(t, &removed, &written).await?;
         Ok(Commit::Accepted)
     }
@@ -658,8 +646,13 @@ impl<C: Connect> Postgres<C> {
         if store::expired(Some(insert.deadline()), now) {
             return Ok(Inserted::Expired);
         }
-        let removed: Vec<&[u8]> = reclaimed.iter().map(Key::as_bytes).collect();
-        self.write(t, &removed, &[(insert.key(), &insert.record())]).await?;
+        let (removed, record): (Vec<&[u8]>, Record) = (reclaimed.iter().map(Key::as_bytes).collect(), insert.record());
+        self.write(
+            t,
+            &removed,
+            &[(insert.key(), &record.version, record.end, &record.data)],
+        )
+        .await?;
         Ok(Inserted::Accepted)
     }
 
@@ -820,9 +813,7 @@ impl<C: Connect> Store for Postgres<C> {
                 [store::audit_record(proposal), store::outcome_record(proposal)]
                     .map(|(key, record)| (key, Record { end, ..record })),
             );
-            let changes = proposal.changes().iter().map(|change| match change {
-                Change::Write { key, .. } | Change::End(key) => key,
-            });
+            let changes = proposal.changes().iter().map(changed);
             let groups: Vec<[Vec<u8>; 2]> = changes
                 .clone()
                 .filter_map(|key| groups(&self.settings.signatures, key))
@@ -1032,7 +1023,10 @@ impl<C: Connect> Import for Postgres<C> {
                     if !read_rows(t, &this.settings.store, &keys, false).await?.1.is_empty() {
                         return Ok(Installed::Occupied);
                     }
-                    let written: Vec<(&Key, &Record)> = batch.iter().map(|(key, record)| (key, record)).collect();
+                    let written: Vec<Write<'_>> = batch
+                        .iter()
+                        .map(|(key, record)| (key, &record.version, record.end, &*record.data))
+                        .collect();
                     this.write(t, &[], &written).await?;
                 }
                 Ok(Installed::Accepted)
