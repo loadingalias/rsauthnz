@@ -270,8 +270,25 @@ memory store, each reply is `Pending`, also with no named hold.
 
 On the explicit path, `scope.hold(operation, request, deadline, now)` gives the proposal and the hold, and
 `grant::hold::settle(store, &operation, settle, actor, now, limits)` gives the hold after the settlement and its
-proposal, or no proposal after an earlier settlement. `grant::hold::read(store, &operation, limits)` reads a hold. Take
-a hold through `Auth` in your process: no HTTP route of the binding takes a hold yet.
+proposal, or no proposal after an earlier settlement. `grant::hold::read(store, &operation, limits)` reads a hold.
+
+#### Hold from a backend in another process
+
+A backend that does not run `Auth`, such as the backend of an application on a managed service, calls `POST /holds`
+of the [HTTP binding](http-binding.md). It forwards the signed request of the agent as it received it: the method,
+the target, each header, and the body. The route verifies the signature of the agent and takes its replay record, as
+the route of the application does. So a backend cannot spend the budget of an agent with no request of that agent, and
+a request whose signed parts changed refuses.
+
+1. Configure `Builder::assertions` and `Builder::workloads`, as for the keys of session assertions. The backend has a
+   workload credential for the assertion audience.
+2. Encode the call as CBOR: `["hold", method, target, headers, body, action, resource, operation, unit, cost,
+   deadline]`, with each header as `[name, value]` and `deadline` in seconds. The other calls are `["capture",
+   operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
+3. Sign a proof of possession with the key of the credential over `rsauthnz::auth::call_challenge(&call)`. The proof
+   serves only that call.
+4. Send `[credential, proof, call]` as `application/cbor`. The answer is the hold as JSON, or `null` for a lookup of no
+   hold.
 
 ### Change a budget
 

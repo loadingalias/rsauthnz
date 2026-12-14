@@ -116,16 +116,48 @@ pub(super) struct Workloads {
     pub(super) audience: Id<Audience>,
 }
 
+/// The challenge of the proof of a backend for the call `call` ([`Auth::backend`]): the SHA-256 digest of
+/// `"rsauthnz.backend.call.1"` and `call`, so a proof serves only that call.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn call_challenge(call: &[u8]) -> [u8; 32] {
+    crate::crypto::sha256_parts(&[b"rsauthnz.backend.call.1", call])
+}
+
 impl<S: Store + Journal + Clone> Auth<S> {
-    /// The assertion keys of the `Auth` for a backend in another process. The backend gives its workload credential
+    /// The assertion keys of the `Auth` for a backend in another process, after [`Auth::backend`] with
+    /// [`assertion::KEYS_CHALLENGE`].
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of [`Auth::backend`], and at most two HKDF
+    /// derivations. No store read.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Auth::backend`].
+    pub async fn backend_keys(
+        &self,
+        credential: &[u8],
+        proof: &[u8],
+    ) -> Result<assertion::Keys, Error<<S as Store>::Error>> {
+        self.backend(credential, proof, assertion::KEYS_CHALLENGE).await?;
+        let assertions = self.inner.sessions.assertions.as_ref();
+        let assertions = assertions.expect("the short path configures its assertion issuer");
+        assertions
+            .keys(self.now())
+            .map_err(|error| Error::Session(session::Error::Time(error)))
+    }
+
+    /// Checks a call of a backend of the application in another process. The backend gives its workload credential
     /// `credential` for the assertion audience ([`Builder::assertions`](super::Builder::assertions)) from the workload
     /// authority ([`Builder::workloads`](super::Builder::workloads)). It also gives a proof `proof` by the `cnf` key of
-    /// the credential over [`assertion::KEYS_CHALLENGE`], whose `iat` is in the window of a DPoP proof. A fresh snapshot
-    /// of the authority must admit the credential, so a revocation ends the delivery at the next snapshot. The request
-    /// that finds the snapshot due fetches it first. Each check runs before the derivation of a key.
+    /// the credential over `challenge`, whose `iat` is in the window of a DPoP proof: bind `challenge` to the call, such
+    /// as the digest of its body, so a proof serves no other call. A fresh snapshot of the authority must admit the
+    /// credential, so a revocation ends the access of the backend at the next snapshot. The request that finds the
+    /// snapshot due fetches it first.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The signature checks of the credential and of the proof,
-    /// and at most two HKDF derivations. No store read.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The signature checks of the credential and of the proof.
+    /// No store read.
     ///
     /// # Errors
     ///
@@ -133,11 +165,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// that has no assertion audience, and for a credential that the snapshot does not admit. [`Error::Trust`] while no
     /// fresh snapshot serves. [`Error::Credential`] for each refusal of the credential or the proof, such as a
     /// credential of another audience or a [`Stale`](crate::credential::Error::Stale) proof.
-    pub async fn backend_keys(
+    pub async fn backend(
         &self,
         credential: &[u8],
         proof: &[u8],
-    ) -> Result<assertion::Keys, Error<<S as Store>::Error>> {
+        challenge: &[u8],
+    ) -> Result<(), Error<<S as Store>::Error>> {
         let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
         let refreshed = workloads.trust.refresh(|| self.now()).await;
         let now = self.now();
@@ -155,16 +188,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let verified = verified.map_err(Error::Credential)?;
         view.admits(&verified).map_err(|_| Error::Workload)?;
         verified
-            .fresh_possession(
-                proof,
-                assertion::KEYS_CHALLENGE,
-                now,
-                &mut SignatureBudget::new(&limits),
-            )
+            .fresh_possession(proof, challenge, now, &mut SignatureBudget::new(&limits))
             .map_err(Error::Credential)?;
-        assertions
-            .keys(now)
-            .map_err(|error| Error::Session(session::Error::Time(error)))
+        Ok(())
     }
 
     /// The verified workload of the bootstrap `bootstrap` of the agent key `key`: a token of the platform of its

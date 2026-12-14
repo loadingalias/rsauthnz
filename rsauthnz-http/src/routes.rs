@@ -15,6 +15,7 @@
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
 //! | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys ([`Auth::backend_keys`]). Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
+//! | `POST /holds` | CBOR `[credential, proof, call]` of a backend | The hold, or `null`: the hold, the capture, the void, or the lookup of the hold of a budget for an operation of an agent ([`Auth::hold`]). The backend forwards the signed request of the agent as it received it, and its proof covers `call` ([`call_challenge`](rsauthnz::auth::call_challenge)). At most [`HOLD_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
 //! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use (`null` for a passkey of a record from before these fields), whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
@@ -96,6 +97,9 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 mod agents;
 mod approvals;
 mod cli;
+mod holds;
+
+pub use self::holds::HOLD_BYTES_MAX;
 
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 pub use approvals::APPROVAL_PAGE;
@@ -178,6 +182,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/sessions/revoke" => self.revoke(&request).await,
             "/sessions/assertion" => self.refresh_assertion(&request).await,
             "/sessions/keys" => self.backend_keys(&request).await,
+            "/holds" => self.holds(&request).await,
             "/sessions/renew" => self.renew(&request).await,
             "/account" if get => self.account_page(&request).await,
             "/passkeys/add/options" => self.add_passkey_options(&request).await,

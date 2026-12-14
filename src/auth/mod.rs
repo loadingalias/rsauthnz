@@ -70,6 +70,7 @@ mod cli;
 mod documents;
 mod holds;
 mod hosted;
+pub use self::hosted::call_challenge;
 pub mod issuer;
 mod manage;
 mod moves;

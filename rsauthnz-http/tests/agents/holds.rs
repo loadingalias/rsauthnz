@@ -1,7 +1,8 @@
 //! The holds of a budget through `Auth`, for an application whose effect commits in its own store: the hold, the
 //! capture or the void of the application, and the lookup after a lost reply.
 
-use rsauthnz::cbor::Value;
+use rsauthnz::cbor::{self, Value};
+use rsauthnz::credential::ProofDraft;
 use rsauthnz::grant::{self, Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Refusal, Settlement};
 use rsauthnz::id::{Agent, Unit};
 use rsauthnz::transition::OperationId;
@@ -167,4 +168,154 @@ fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
     assert_eq!(ready(changed.policy_pending()), pending);
     ready(changed.capture(&open.operation)).expect("a capture");
     assert_eq!(ready(changed.policy_pending()), Ok(Ack::Done));
+}
+
+#[path = "../../../examples/backend/tests/authority/mod.rs"]
+mod authority;
+
+/// The body of `POST /holds` for `call`: the workload credential `credential`, the proof of `holder` over the challenge
+/// of `proved` at `now`, and the encoded `call`. A test gives a `proved` that differs from `call` to reuse a proof.
+fn backend_call(
+    credential: &[u8],
+    holder: &authority::Signer,
+    proved: &Value<'_>,
+    call: &Value<'_>,
+    now: Reading,
+) -> Vec<u8> {
+    let encode = |value: &Value<'_>| cbor::encode(value, Limits::default()).expect("a CBOR form");
+    let (proved, call) = (encode(proved), encode(call));
+    let audience = Id::new("acme", "app").expect("an audience");
+    let challenge = rsauthnz::auth::call_challenge(&proved);
+    let draft = ProofDraft::new(
+        &authority::trusted(&holder.public),
+        credential,
+        &audience,
+        &challenge,
+        now,
+    );
+    let draft = draft.expect("a proof draft");
+    let signature = holder.sign(&draft.to_be_signed());
+    let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()));
+    encode(&Value::Array(vec![
+        Value::Bytes(credential),
+        Value::Bytes(&proof.expect("a proof")),
+        Value::Bytes(&call),
+    ]))
+}
+
+/// The call `["hold", …]` that forwards the signed request `request` of the agent, for a hold of `cost` cents of EUR.
+fn hold_call<'a>(request: &'a Request<Vec<u8>>, target: &'a str, operation: &'a [u8], cost: u64) -> Value<'a> {
+    let headers = request
+        .headers()
+        .iter()
+        .map(|(name, value)| Value::Array(vec![Value::Text(name.as_str()), Value::Bytes(value.as_bytes())]))
+        .collect();
+    Value::Array(vec![
+        Value::Text("hold"),
+        Value::Text(request.method().as_str()),
+        Value::Text(target),
+        Value::Array(headers),
+        Value::Bytes(request.body()),
+        Value::Text("test:doc.read"),
+        Value::Text("test:doc-1"),
+        Value::Bytes(operation),
+        Value::Text("iso4217:EUR"),
+        Value::Unsigned(cost),
+        Value::Unsigned(DEADLINE_DEFAULT.as_secs()),
+    ])
+}
+
+/// Contract: a backend of the application in another process, such as the backend of a managed service, holds,
+/// captures, and looks up a hold through `POST /holds`. It forwards the signed request of the agent as it received it,
+/// so it cannot spend the budget of an agent with no request of that agent: a forwarded request whose covered parts
+/// changed refuses, and a repeated one refuses at its replay record. Only the workload credential of the backend
+/// settles, and its proof serves only the call that it covers.
+#[test]
+fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the_agent() {
+    let start = Reading::new(
+        Duration::from_secs(START),
+        Some(Duration::from_secs(1)),
+        ReadingSource::Caller,
+    );
+    let holder = authority::Signer::new(9);
+    let audience = Id::new("acme", "app").expect("an audience");
+    let mut workloads = authority::WorkloadAuthority::new(&holder.public, vec![audience.clone()], start);
+    let credential = workloads.credential("backend", audience.clone(), &holder.public, start);
+    let site = Site::with("hold-routes", |build| {
+        workloads.configure(build.assertions(audience, Duration::from_secs(60)), move || start)
+    });
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, _) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
+    let (_, agent_credential) = site.granted(&mut alice, &key, budget);
+    site.advance(60);
+    let now = || {
+        Reading::new(
+            Duration::from_secs(site.seconds.load(Ordering::SeqCst)),
+            Some(Duration::from_secs(1)),
+            ReadingSource::Caller,
+        )
+    };
+    let target = "https://app.example/docs/doc-1/publish";
+    let signed = |nonce: u8| {
+        let request = Request::post(target).body(b"release 1".to_vec()).expect("a request");
+        site.signed(&key, &agent_credential, request, nonce)
+    };
+    let post = |body: Vec<u8>| site.machine("/holds", "application/cbor", &body);
+
+    let request = signed(1);
+    let call = hold_call(&request, target, b"release-1", 60);
+    let (status, held) = post(backend_call(&credential, &holder, &call, &call, now()));
+    assert_eq!(status, StatusCode::OK, "{held}");
+    assert!(
+        held.contains(r#""amount":60"#) && held.contains(r#""settlement":"open""#),
+        "{held}"
+    );
+    // The same signed request again, for another operation: its replay record refuses it.
+    let again = hold_call(&request, target, b"release-2", 10);
+    let (status, _) = post(backend_call(&credential, &holder, &again, &again, now()));
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a repeated signed request of the agent took a second hold"
+    );
+    // A covered part of a new signed request changed on its way: the body.
+    let mut altered = signed(2);
+    *altered.body_mut() = b"release 2".to_vec();
+    let altered = hold_call(&altered, target, b"release-3", 10);
+    let (status, _) = post(backend_call(&credential, &holder, &altered, &altered, now()));
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "a forwarded request whose body changed took a hold"
+    );
+
+    let capture = Value::Array(vec![Value::Text("capture"), Value::Bytes(b"release-1")]);
+    // The proof of the lookup serves no capture, and the credential of the agent settles nothing.
+    let lookup = Value::Array(vec![Value::Text("lookup"), Value::Bytes(b"release-1")]);
+    let (status, _) = post(backend_call(&credential, &holder, &lookup, &capture, now()));
+    assert_ne!(status, StatusCode::OK, "a proof of another call captured a hold");
+    let (status, _) = post(backend_call(&agent_credential, &holder, &capture, &capture, now()));
+    assert_ne!(status, StatusCode::OK, "the credential of an agent captured a hold");
+    let (status, captured) = post(backend_call(&credential, &holder, &capture, &capture, now()));
+    assert_eq!(status, StatusCode::OK, "{captured}");
+    assert!(captured.contains(r#""settlement":"captured""#), "{captured}");
+    let (status, found) = post(backend_call(&credential, &holder, &lookup, &lookup, now()));
+    assert_eq!((status, found), (StatusCode::OK, captured));
+    // A void with the refusal of the application.
+    let request = signed(3);
+    let call = hold_call(&request, target, b"release-4", 10);
+    let (status, held) = post(backend_call(&credential, &holder, &call, &call, now()));
+    assert_eq!(status, StatusCode::OK, "{held}");
+    let void = Value::Array(vec![
+        Value::Text("void"),
+        Value::Bytes(b"release-4"),
+        Value::Bytes(b"refusal:release-4"),
+    ]);
+    let (status, voided) = post(backend_call(&credential, &holder, &void, &void, now()));
+    assert!(
+        status == StatusCode::OK && voided.contains(r#""settlement":"voided""#),
+        "{voided}"
+    );
 }
