@@ -1,7 +1,11 @@
-//! The client against the PostgreSQL servers of Homebrew on this Mac: 15, the oldest supported release, and 19, the
-//! newest. Each test starts a cluster of its own in a temporary directory, on a free loopback port, and stops it at
-//! its end. A missing server fails the test.
-#![cfg(all(target_os = "macos", feature = "tokio", feature = "rsasync"))]
+//! The client against the PostgreSQL servers 15, the oldest supported release, and 19, the newest: of Homebrew on
+//! macOS, and of the PostgreSQL apt repository on Linux. Each test starts a cluster of its own in a temporary
+//! directory, on a free loopback port, and stops it at its end. A missing server fails the test.
+#![cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    feature = "tokio",
+    feature = "rsasync"
+))]
 
 use core::alloc::Layout;
 use core::assert_matches;

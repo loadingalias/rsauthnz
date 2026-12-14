@@ -1,5 +1,6 @@
-//! A PostgreSQL cluster of Homebrew on this Mac for one test, in a temporary directory and on a free loopback port,
-//! and the TLS of a client that trusts it. The tests of `rspostgres` and of `rsauthnz-postgres` share it.
+//! A PostgreSQL cluster for one test, in a temporary directory and on a free loopback port, and the TLS of a client
+//! that trusts it. The binaries come from Homebrew on macOS, and from the packages of the PostgreSQL apt repository on
+//! Linux. The tests of `rspostgres` and of `rsauthnz-postgres` share it.
 
 use core::alloc::Layout;
 use core::net::{Ipv4Addr, SocketAddr};
@@ -44,7 +45,11 @@ impl Cluster {
     /// for `None`.
     pub(crate) fn start(version: u32, certificate: Option<(&[u8], &[u8])>) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let bin = PathBuf::from(format!("/opt/homebrew/opt/postgresql@{version}/bin"));
+        let bin = PathBuf::from(if cfg!(target_os = "macos") {
+            format!("/opt/homebrew/opt/postgresql@{version}/bin")
+        } else {
+            format!("/usr/lib/postgresql/{version}/bin")
+        });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("rspostgres-{}-{version}-{id}", std::process::id()));
         let data = dir.join("data");

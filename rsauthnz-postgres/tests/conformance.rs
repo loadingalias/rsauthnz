@@ -2,7 +2,7 @@
 //! supported release, and 19, the newest, and an authority export moves between it and the memory binding. Each test
 //! starts a cluster of its own. The binding declares no crash injection, so the suite skips its 4 crash cases, and the
 //! kills of the durability evidence take their place.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
