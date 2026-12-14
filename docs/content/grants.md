@@ -251,6 +251,23 @@ if release_committed(&hold) {
   `settlement` (`Open`, `Captured`, or `Voided`), or `None`.
 - **No one settles, so it stays counted.** An open hold counts until the window ends.
 
+#### A revocation waits for each open hold
+
+A revocation commits at once, and the next check of the agent refuses. An open hold of the grant can still commit its
+effect in your store until its deadline. So `revoke_grant`, `revoke_agent`, and `stop_agents` give an `Ack`:
+
+- `Ack::Done`: no covered effect can commit any more.
+- `Ack::Pending { holds, until }`: show the owner each hold with its `deadline`. After `until`, no covered effect
+  commits. A reply names at most `PENDING_MAX` (64) holds.
+
+`auth.pending(&access, Some(&agent)).await?` gives the reply again, such as after a capture or a grant change, and
+`auth.pending(&access, None)` after a stop. `auth.policy_pending().await?` names each open hold that checked an
+earlier version of your policy. The HTTP routes answer `202` with the holds while the reply is `Pending`
+(`GET /grants/pending?agent=…`).
+
+A restore can lose the record of an open hold. Thus for 300 seconds after a replay floor, such as the start of a
+memory store, each reply is `Pending`, also with no named hold.
+
 On the explicit path, `scope.hold(operation, request, deadline, now)` gives the proposal and the hold, and
 `grant::hold::settle(store, &operation, settle, actor, now, limits)` gives the hold after the settlement and its
 proposal, or no proposal after an earlier settlement. `grant::hold::read(store, &operation, limits)` reads a hold. Take

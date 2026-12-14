@@ -46,11 +46,12 @@
 //! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","workload","name","fingerprint","route","loopback","approved","created","ends","account","accountId"}` |
 //! | `POST /agents/approve` | `{"code":…,"accountId":…}` | `{"redirect":…}` to the loopback listener of the agent, or `{}`. Needs a fresh user verification |
 //! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
-//! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end |
-//! | `POST /agents/stop` | `{}` | `{}`: each agent of the account and each of their grants end in one commit. `403` with `{"recovery":"refuse"}` when the account has no agent |
+//! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end. `202` with the answer of `GET /grants/pending` while an open hold of a grant can still commit its effect |
+//! | `POST /agents/stop` | `{}` | `{}`: each agent of the account and each of their grants end in one commit, or `202` as `POST /agents/revoke`. `403` with `{"recovery":"refuse"}` when the account has no agent |
 //! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
 //! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}` | The grant after the commit. Needs a fresh user verification |
-//! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends |
+//! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends, or `202` as `POST /agents/revoke` |
+//! | `GET /grants/pending?agent=…` | | `{}` when no effect that the end or the change of the grant of the agent covers can commit, or `202` with `{"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]}`: at most 64 open holds, each operation in base64url, and each time in seconds since the Unix epoch. After `until`, no covered effect commits. With no query, of the stop of each agent of the account |
 //! | `POST /oauth/authorization` | `{"query":…}` | The OAuth request of the consent page: `{"client","resource","requested"}`, or `{"redirect":…}` |
 //! | `POST /oauth/approve` | `{"query":…,"deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Needs a fresh user verification |
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
@@ -213,6 +214,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/agents" if get => self.list_agents(&request).await,
             "/grants" => self.grant(&request).await,
             "/grants/revoke" => self.revoke_grant(&request).await,
+            "/grants/pending" if get => self.pending(&request).await,
             "/oauth/authorization" => self.authorization(&request).await,
             "/oauth/approve" => self.approve_client(&request).await,
             "/oauth/deny" => self.deny_client(&request).await,

@@ -18,7 +18,7 @@ use crate::authz::{self, Granted};
 use crate::bridge::{self, Authorization, Bridge, Token};
 use crate::credential::Released;
 use crate::evidence::Evidence;
-use crate::grant::{self, Draft, Grant, Page, Permission};
+use crate::grant::{self, Ack, Draft, Grant, Page, Permission};
 use crate::httpsig;
 use crate::id::{Action, Agent, Id, Resource, Unit};
 use crate::jose::dpop;
@@ -265,15 +265,16 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The end of the agent `agent` by its owner, the account of `access`. Its key refuses at once, and each of its
-    /// grants with it.
+    /// grants with it. It gives the acknowledgement of the end ([`Auth::pending`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the identity and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the identity, one commit, and the reads of
+    /// [`Auth::pending`].
     ///
     /// # Errors
     ///
-    /// [`Error::Agent`] for an agent that the account does not own. The errors of [`Auth::slot`] and
-    /// [`Slot::commit`](super::Slot::commit).
-    pub async fn revoke_agent(&self, access: &Access, agent: &Id<Agent>) -> Result<(), Error<<S as Store>::Error>> {
+    /// [`Error::Agent`] for an agent that the account does not own. The errors of [`Auth::slot`],
+    /// [`Slot::commit`](super::Slot::commit), and [`Auth::pending`].
+    pub async fn revoke_agent(&self, access: &Access, agent: &Id<Agent>) -> Result<Ack, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
@@ -284,25 +285,29 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .revoke(store, access, agent, now, random)
             .await?;
         slot.commit(proposal, plan, now).await?;
-        Ok(())
+        drop(slot);
+        self.pending(access, Some(agent)).await
     }
 
     /// The one stop of the owner, the account of `access`: each agent of the owner and each of its grants end in one
-    /// commit ([`Agents::stop`](crate::agent::Agents::stop)). The owner enrolls and grants again after it.
+    /// commit ([`Agents::stop`](crate::agent::Agents::stop)). The owner enrolls and grants again after it. It gives the
+    /// acknowledgement of the stop ([`Auth::pending`] with `None`).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and one commit, for any number of agents.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and one commit, for any number of agents,
+    /// and the reads of [`Auth::pending`].
     ///
     /// # Errors
     ///
     /// [`Error::Agent`] with [`agent::Error::NotEnrolled`](crate::agent::Error::NotEnrolled) if the owner has no agent
-    /// to stop. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
-    pub async fn stop_agents(&self, access: &Access) -> Result<(), Error<<S as Store>::Error>> {
+    /// to stop. The errors of [`Auth::slot`], [`Slot::commit`](super::Slot::commit), and [`Auth::pending`].
+    pub async fn stop_agents(&self, access: &Access) -> Result<Ack, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
         let (proposal, plan) = self.inner.grants.agents.stop(store, access, now, random).await?;
         slot.commit(proposal, plan, now).await?;
-        Ok(())
+        drop(slot);
+        self.pending(access, None).await
     }
 
     /// The grant of `draft` to the agent `agent` by its owner, the account of `access`, with a fresh user verification,
@@ -354,21 +359,23 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The end of the grant of the agent `agent` by its owner, the account of `access`. The next check of the agent
-    /// refuses.
+    /// refuses. It gives the acknowledgement of the end ([`Auth::pending`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the grant and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the grant, one commit, and the reads of
+    /// [`Auth::pending`].
     ///
     /// # Errors
     ///
-    /// [`Error::Grant`] for an agent with no grant of the owner. The errors of [`Auth::slot`] and
-    /// [`Slot::commit`](super::Slot::commit).
-    pub async fn revoke_grant(&self, access: &Access, agent: &Id<Agent>) -> Result<(), Error<<S as Store>::Error>> {
+    /// [`Error::Grant`] for an agent with no grant of the owner. The errors of [`Auth::slot`],
+    /// [`Slot::commit`](super::Slot::commit), and [`Auth::pending`].
+    pub async fn revoke_grant(&self, access: &Access, agent: &Id<Agent>) -> Result<Ack, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
         let (proposal, plan) = self.inner.grants.revoke(store, access, agent, now, random).await?;
         slot.commit(proposal, plan, now).await?;
-        Ok(())
+        drop(slot);
+        self.pending(access, Some(agent)).await
     }
 
     /// The credential of the agent of `body` under its grant, after its commit. The agent proves its current key, so

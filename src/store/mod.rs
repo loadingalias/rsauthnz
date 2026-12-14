@@ -217,6 +217,11 @@ pub enum Kind {
     /// a digest of the operation identity. It ends with its window, and it is not an anchor, so a restore can lose it or
     /// give an earlier settlement: the replay floor then refuses each charge of its window.
     Hold = 40,
+    /// The entry of one open hold under the grant of its agent ([`crate::grant::hold`]): the operation, the revision
+    /// of the grant, and the deadline. Its key holds the 32 bytes of the key of the grant and the 32 bytes of the key
+    /// of the hold, so one range gives the open holds of an agent, of an owner, or of the site. It ends at the
+    /// deadline of the hold, and the settlement of the hold ends it before. It is not an anchor.
+    OpenHold = 41,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -231,7 +236,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -272,6 +277,7 @@ impl Kind {
         Self::Budget,
         Self::AccountLink,
         Self::Hold,
+        Self::OpenHold,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -315,7 +321,8 @@ impl Kind {
             | Self::BridgeToken
             | Self::Budget
             | Self::AccountLink
-            | Self::Hold => None,
+            | Self::Hold
+            | Self::OpenHold => None,
         }
     }
 
@@ -383,7 +390,9 @@ impl Kind {
     ///   ([`Kind::Session`]).
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
     ///   ([`Kind::Turn`]), and the issuers and workloads of a trust snapshot ([`Kind::Issuer`], [`Kind::Workload`]).
-    ///   These reads are rare, so a binding can also serve them from each place in turn.
+    ///   These reads are rare, so a binding can also serve them from each place in turn. The open holds of the site
+    ///   ([`Kind::OpenHold`]) at a policy lookup: each entry ends within [`DEADLINE_MAX`](crate::grant::DEADLINE_MAX),
+    ///   so the kind is small, and a revocation reads the longer prefix of an owner (17 bytes) or a grant (33 bytes).
     ///
     /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
     /// the intents of one operation. An authority export ([`crate::export::Exporter`]) reads each kind whole, with
@@ -393,7 +402,7 @@ impl Kind {
         match self {
             Self::Credential | Self::AccountLink | Self::AccountState | Self::Administrator => Some(33),
             Self::Grant | Self::Session => Some(17),
-            Self::Intent | Self::Turn | Self::Issuer | Self::Workload => Some(1),
+            Self::Intent | Self::Turn | Self::Issuer | Self::Workload | Self::OpenHold => Some(1),
             Self::ProviderLink
             | Self::Registration
             | Self::SignIn

@@ -2,8 +2,8 @@
 //! capture or the void of the application, and the lookup after a lost reply.
 
 use rsauthnz::cbor::Value;
-use rsauthnz::grant::{self, DEADLINE_DEFAULT, Refusal, Settlement};
-use rsauthnz::id::Unit;
+use rsauthnz::grant::{self, Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Refusal, Settlement};
+use rsauthnz::id::{Agent, Unit};
 use rsauthnz::transition::OperationId;
 
 use super::*;
@@ -69,4 +69,54 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
         ready(auth.charge(&mut over, &eur, 41)),
         Err(rsauthnz::auth::Error::Grant(grant::Error::Spent))
     );
+}
+
+/// Contract (`Ack_bad` of the publication model of Station): the revocation of a grant with an open hold replies
+/// `Pending` with that hold and its deadline, so the human does not see the revocation as complete while the
+/// application can still commit the effect. After the capture, and after the deadline of an unsettled hold, the lookup
+/// replies `Done`. A new memory store loses its records at each start, so its acknowledgements wait 300 s after the
+/// replay floor of the start.
+#[test]
+fn a_revocation_waits_for_each_open_hold_of_the_grant() {
+    let site = Site::new("hold-acks");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, _) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
+    let (agent, credential) = site.granted(&mut alice, &key, budget);
+    let agent = id::<Agent>(&agent);
+    let auth = site.routes.auth();
+    let access = access(&site, &alice);
+    // The floor of the start: no hold, and a covered effect can still commit for 300 s.
+    assert!(matches!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Pending { holds, .. }) if holds.is_empty()));
+    site.advance(DEADLINE_MAX.as_secs());
+    assert_eq!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Done));
+
+    let (action, resource, eur) = (
+        id::<Action>("test:doc.read"),
+        id::<Resource>("test:doc-1"),
+        id::<Unit>("iso4217:EUR"),
+    );
+    let hold = |nonce: u8, name: &[u8]| {
+        let request = Request::post("https://app.example/docs/doc-1/publish")
+            .body(Vec::new())
+            .expect("a request");
+        let request = site.signed(&key, &credential, request, nonce);
+        let mut scope = ready(site.routes.agent(&request, &action, &resource)).expect("a scope");
+        ready(auth.charge(&mut scope, &eur, 10)).expect("a charge");
+        let operation = OperationId::new(name).expect("an operation identity");
+        ready(auth.hold(&scope, operation, Value::Null, DEADLINE_DEFAULT)).expect("a hold")
+    };
+    let (captured, open) = (hold(1, b"release-1"), hold(2, b"release-2"));
+    ready(auth.capture(&captured.operation)).expect("a capture");
+
+    let pending = Ok(Ack::Pending {
+        holds: vec![open.clone()],
+        until: open.deadline,
+    });
+    assert_eq!(ready(auth.revoke_grant(&access, &agent)), pending);
+    assert_eq!(ready(auth.pending(&access, Some(&agent))), pending);
+    // The late capture of the application settles the hold, and the revocation is complete.
+    ready(auth.capture(&open.operation)).expect("a capture");
+    assert_eq!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Done));
 }

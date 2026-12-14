@@ -11,17 +11,24 @@
 //! its record lives, which is as long as the window of its budget: a settlement after a crash captures the hold of an
 //! effect that committed before the deadline. The record of a hold ([`Kind::Hold`]) holds the facts that a receipt of
 //! the application keeps ([`Hold`]).
+//!
+//! A revocation, a grant change, or a policy change commits at once, and its acknowledgement ([`Ack`]) waits for each
+//! open hold that it covers: that hold settles or passes its deadline. Each open hold has an index entry under the key
+//! of its grant ([`Kind::OpenHold`]), so one range read finds the holds of a grant, of an owner, or of the site.
 
 use alloc::boxed::Box;
 use alloc::vec;
 use core::time::Duration;
+
+use alloc::vec::Vec;
 
 use super::{Error, Failure, budget};
 use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::Limits;
-use crate::store::{Kind, Record, Store};
+use crate::store::driver::record;
+use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
 
@@ -31,6 +38,11 @@ pub const DEADLINE_DEFAULT: Duration = Duration::from_secs(60);
 /// The longest deadline of a hold: the longest lifetime of a session assertion, so a revocation that waits for the
 /// holds that it affects waits at most this long.
 pub const DEADLINE_MAX: Duration = Duration::from_secs(300);
+
+/// The most holds that one [`Ack::Pending`] names: one range page.
+pub const PENDING_MAX: usize = 64;
+
+const PENDING: core::num::NonZeroUsize = core::num::NonZeroUsize::new(PENDING_MAX).expect("a page holds a hold");
 
 /// The most bytes of the reference of a [`Refusal`].
 pub const REFUSAL_BYTES_MAX: usize = 256;
@@ -122,12 +134,14 @@ pub struct Hold {
     pub settlement: Settlement,
 }
 
-/// The record of a hold, and where its window record is.
+/// The record of a hold, and where its window record and its grant are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) hold: Hold,
     /// The key of the record of the window of the budget that the hold counts in.
     window: Key,
+    /// The key of the grant that the hold checked, which is the prefix of its index entry.
+    grant: Key,
 }
 
 /// The key of the record of the hold of `operation`: [`Kind::Hold`] with the SHA-256 digest of
@@ -141,18 +155,47 @@ pub(crate) fn key(operation: &OperationId) -> Key {
 }
 
 impl Held {
-    pub(crate) const fn new(hold: Hold, window: Key) -> Self {
-        Self { hold, window }
+    pub(crate) const fn new(hold: Hold, window: Key, grant: Key) -> Self {
+        Self { hold, window, grant }
     }
 
-    /// The record form: `["rsauthnz.hold.1", settlement, window, agent, owner, revision, policy owner, policy
-    /// coordinate, approver or null, unit, amount, deadline]`.
-    pub(crate) fn data(&self) -> Box<[u8]> {
+    /// The key of the index entry of the hold: [`Kind::OpenHold`] with the key of the grant and the key of the hold,
+    /// each without its kind.
+    fn entry(&self) -> Key {
+        let id = [&self.grant.as_bytes()[1..], &key(&self.hold.operation).as_bytes()[1..]].concat();
+        Kind::OpenHold.key(&id).expect("a key of 65 bytes is valid")
+    }
+
+    /// Adds the record of the open hold and its index entry to `proposal`: each is new, and the entry ends at the
+    /// deadline. The record ends at `end`, the end of the window.
+    pub(crate) fn open(&self, proposal: &mut Proposal, version: AuthorityVersion, end: Duration) -> Result<(), Error> {
+        let data = self.data();
+        for (key, end) in [(key(&self.hold.operation), end), (self.entry(), self.hold.deadline)] {
+            proposal
+                .read(Dependency::Absent(key.clone()))
+                .map_err(Error::Transition)?;
+            let (version, data) = (version.clone(), data.clone());
+            let write = Change::Write {
+                key,
+                version,
+                end: Some(end),
+                data,
+            };
+            proposal.change(write).map_err(Error::Transition)?;
+        }
+        Ok(())
+    }
+
+    /// The record form: `["rsauthnz.hold.1", operation, settlement, window, grant, agent, owner, revision, policy
+    /// owner, policy coordinate, approver or null, unit, amount, deadline]`.
+    fn data(&self) -> Box<[u8]> {
         let hold = &self.hold;
         let form = Value::Array(vec![
             Value::Text(FORM),
+            Value::Bytes(hold.operation.as_bytes()),
             Value::Unsigned(hold.settlement.number()),
             Value::Bytes(self.window.as_bytes()),
+            Value::Bytes(self.grant.as_bytes()),
             hold.agent.to_cbor(),
             hold.owner.to_cbor(),
             Value::Unsigned(hold.revision),
@@ -168,16 +211,18 @@ impl Held {
             .into_boxed_slice()
     }
 
-    /// The hold of `operation` in `record`.
-    fn read(operation: &OperationId, record: &Record, limits: Limits) -> Result<Self, Error> {
+    /// The hold in `record`: the record of a hold, or its index entry.
+    fn read(record: &Record, limits: Limits) -> Result<Self, Error> {
         let value = cbor::decode(&record.data, limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = value else {
             return Err(Error::Record);
         };
         let [
             Value::Text(FORM),
+            Value::Bytes(operation),
             Value::Unsigned(settlement),
             Value::Bytes(window),
+            Value::Bytes(grant),
             agent,
             owner,
             Value::Unsigned(revision),
@@ -196,7 +241,7 @@ impl Held {
             approver => Some(id(approver)?),
         };
         let hold = Hold {
-            operation: operation.clone(),
+            operation: OperationId::new(operation).map_err(|_| Error::Record)?,
             agent: id(agent)?,
             owner: id(owner)?,
             revision: *revision,
@@ -210,6 +255,7 @@ impl Held {
         Ok(Self {
             hold,
             window: Key::new(window).map_err(|_| Error::Record)?,
+            grant: Key::new(grant).map_err(|_| Error::Record)?,
         })
     }
 }
@@ -239,7 +285,7 @@ pub async fn read<S: Store>(
 ) -> Result<Option<Hold>, Failure<S::Error>> {
     let [record] = store.read_keys([&key(operation)]).await.map_err(Failure::Store)?;
     match record {
-        Some(record) => Ok(Some(Held::read(operation, &record, limits)?.hold)),
+        Some(record) => Ok(Some(Held::read(&record, limits)?.hold)),
         None => Ok(None),
     }
 }
@@ -255,8 +301,9 @@ pub enum Settle {
 
 /// The settlement of the hold of `operation` by `actor`, the application: a capture, or a void with its refusal.
 ///
-/// The proposal reads the record of the hold at its version, writes its settlement, and ends at the end of the record,
-/// so a settlement after the end of the window refuses. A void also reads the record of the window at its version, or
+/// The proposal reads the record of the hold at its version, writes its settlement, ends its index entry, and ends at
+/// the end of the record, so a settlement after the end of the window refuses. A void also reads the record of the
+/// window at its version, or
 /// its absence, and writes the sum less the amount, so a void and a charge of the window conflict. The audit names
 /// `actor`, and its request is `[operation, reference]`, with the reference of the refusal of a void: the operation
 /// links it to the audit of the hold, which names the agent and the owner.
@@ -265,7 +312,7 @@ pub enum Settle {
 /// that committed before, it gives the hold as it is and no proposal, so nothing commits again. A settlement of the
 /// other kind refuses.
 ///
-/// Cost class: [`Verify`](crate::limits::Class::Verify). One read, and one more for a void.
+/// Cost class: [`Verify`](crate::limits::Class::Verify). Two reads.
 ///
 /// # Errors
 ///
@@ -283,7 +330,7 @@ pub async fn settle<S: Store>(
     let key = key(operation);
     let [record] = store.read_keys([&key]).await.map_err(Failure::Store)?;
     let record = record.ok_or(Error::NoHold)?;
-    let held = Held::read(operation, &record, limits)?;
+    let held = Held::read(&record, limits)?;
     let (settlement, action) = match &settle {
         Settle::Capture => (Settlement::Captured, "hold.capture"),
         Settle::Void(_) => (Settlement::Voided, "hold.void"),
@@ -312,7 +359,7 @@ pub async fn settle<S: Store>(
     let writes = writes(&record)?;
     let mut hold = held.hold.clone();
     hold.settlement = settlement;
-    let settled = Held::new(hold.clone(), held.window.clone());
+    let settled = Held::new(hold.clone(), held.window.clone(), held.grant.clone());
     proposal
         .change(Change::Write {
             key,
@@ -321,8 +368,19 @@ pub async fn settle<S: Store>(
             data: settled.data(),
         })
         .map_err(Error::Transition)?;
+    let entry_key = held.entry();
+    let [entry, window] = store
+        .read_keys([&entry_key, &held.window])
+        .await
+        .map_err(Failure::Store)?;
+    // A restore or the deadline can have ended the entry.
+    if let Some(entry) = entry {
+        proposal
+            .read(Dependency::Version(entry_key.clone(), entry.version))
+            .map_err(Error::Transition)?;
+        proposal.change(Change::End(entry_key)).map_err(Error::Transition)?;
+    }
     if let Settle::Void(_) = settle {
-        let [window] = store.read_keys([&held.window]).await.map_err(Failure::Store)?;
         proposal
             .read(budget::read(held.window.clone(), window.as_ref()))
             .map_err(Error::Transition)?;
@@ -355,4 +413,70 @@ fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
     ]);
     let form = cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value");
     OperationId::new(&crypto::sha256(&form)).expect("an identity of 32 bytes is valid")
+}
+
+/// The acknowledgement of a revocation, a grant change, or a policy change that open holds can follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ack {
+    /// No covered effect can commit any more.
+    Done,
+    /// Covered effects can still commit until `until`, as the time since the Unix epoch: each hold of `holds` can
+    /// still settle, and a restore can have lost the record of other holds. Show `holds`, with their deadlines, and
+    /// look up again, or treat the change as acknowledged after `until`.
+    Pending {
+        /// At most [`PENDING_MAX`] open holds that the change covers.
+        holds: Vec<Hold>,
+        /// The latest deadline of the covered holds, or [`DEADLINE_MAX`] after the end of the replay floor, or after
+        /// `now` when a full page can leave other holds unnamed.
+        until: Duration,
+    },
+}
+
+/// The prefix of the index entries of the open holds of the grant key, or of the owner locator, `id`: a key of a
+/// grant, or its first 17 bytes, without its kind. With no bytes, of the site.
+pub(crate) fn prefix(id: &[u8]) -> Key {
+    store::prefix(Kind::OpenHold, id)
+}
+
+/// The acknowledgement at `now` of a change that covers each open hold of `prefix` that `covers` selects.
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PENDING_MAX`] entries, and the
+/// read of the replay floor.
+///
+/// # Errors
+///
+/// [`Error::Record`] for a record with no valid form, [`Error::Time`] if `now` has no bound, and [`Failure::Store`] if
+/// a read fails.
+pub(crate) async fn ack<S: Store>(
+    store: &mut S,
+    prefix: &Key,
+    covers: impl Fn(&Hold) -> bool,
+    now: Reading,
+    limits: Limits,
+) -> Result<Ack, Failure<S::Error>> {
+    let (earliest, latest) = (now.earliest().map_err(Error::Time)?, now.latest().map_err(Error::Time)?);
+    let entries = store.range(prefix, None, PENDING).await.map_err(Failure::Store)?;
+    let mut holds = Vec::new();
+    for (_, entry) in &entries {
+        let hold = Held::read(entry, limits)?.hold;
+        if hold.deadline > earliest && covers(&hold) {
+            holds.push(hold);
+        }
+    }
+    let [floor] = store.read_keys([&store::floor_key()]).await.map_err(Failure::Store)?;
+    // A floor with no known bound admits no value, so it waits as a full page does.
+    let floor = floor.map(|floor| record::floor_end(&floor.data).unwrap_or(latest));
+    let full = (entries.len() == PENDING_MAX).then_some(latest);
+    let until = holds
+        .iter()
+        .map(|hold| hold.deadline)
+        .chain(
+            [floor, full]
+                .into_iter()
+                .flatten()
+                .map(|time| time.saturating_add(DEADLINE_MAX)),
+        )
+        .max()
+        .filter(|until| *until > earliest);
+    Ok(until.map_or(Ack::Done, |until| Ack::Pending { holds, until }))
 }

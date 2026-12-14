@@ -59,10 +59,10 @@ With the route set, each journey is one call:
 | `agentApprove(code, accountId)` | `/agents/approve` | The approval by the reviewed account: `{ redirect }` to the listener of the agent, or `{}`. Needs a fresh user verification |
 | `agentDecline(code)` | `/agents/decline` | The request of the user code ends |
 | `pairingCode()` | `/agents/offer` | A new pairing code, which the person copies into their own agent. Show it once. Needs a fresh user verification |
-| `revokeAgent(agent)` | `/agents/revoke` | The agent and each of its grants end |
+| `revokeAgent(agent)` | `/agents/revoke` | The agent and each of its grants end. While an open hold can still commit its effect, it gives `{ until, holds }`: show each hold with its `deadline` |
 | `agents()` | `GET /agents` | The agents of the account: `{ agent, name, route, created, grant }`, with `grant` `{ permissions, deadline, issued, lastUse }`, or `null` for an agent with no access. Each time is in Unix seconds |
 | `grant(agent, permissions, deadline)` | `/grants` | The grant of `permissions` (`[{ resource, action, approval }]`) until the `Date` `deadline`. Needs a fresh user verification |
-| `revokeGrant(agent)` | `/grants/revoke` | The grant ends, and the next request of the agent refuses |
+| `revokeGrant(agent)` | `/grants/revoke` | The grant ends, and the next request of the agent refuses. It gives `{ until, holds }` as `revokeAgent` |
 | `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`, with `client` `{ id, name, described }`. Show the host `described` beside the name of a client of a metadata document. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |
 | `approveClient(permissions, deadline, query)` | `/oauth/approve` | The approval with the permissions that the person chose, then the browser goes to the client. Needs a fresh user verification |
 | `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |

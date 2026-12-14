@@ -10,7 +10,7 @@ use rsauthnz::agent::{Enrollment, Finish, Pairing, Rotation, Route, UserCode};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
-use rsauthnz::grant::{self, Approval, Budget, Draft, Permission, Spent, Window};
+use rsauthnz::grant::{self, Ack, Approval, Budget, Draft, Permission, Spent, Window};
 use rsauthnz::id::{Action, Id, Kind, Resource};
 use rsauthnz::jose::dpop::{self, Proof};
 use rsauthnz::limits::SignatureBudget;
@@ -255,16 +255,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
         let agent = id(&agent)?;
         let (access, _) = self.session(request).await?;
-        self.auth.revoke_agent(&access, &agent).await.map_err(problem)?;
-        Ok(done())
+        acked(self.auth.revoke_agent(&access, &agent).await.map_err(problem)?)
     }
 
     /// The one stop of the account: each of its agents and each of their grants end in one commit.
     pub(super) async fn stop_agents<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
         self.site.json_change(request, BODY_BYTES_MAX)?;
         let (access, _) = self.session(request).await?;
-        self.auth.stop_agents(&access).await.map_err(problem)?;
-        Ok(done())
+        acked(self.auth.stop_agents(&access).await.map_err(problem)?)
     }
 
     /// The agents of the account, each with its grant, the last use of the grant, and the current window of each budget,
@@ -333,8 +331,20 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
         let agent = id(&agent)?;
         let (access, _) = self.session(request).await?;
-        self.auth.revoke_grant(&access, &agent).await.map_err(problem)?;
-        Ok(done())
+        acked(self.auth.revoke_grant(&access, &agent).await.map_err(problem)?)
+    }
+
+    /// The acknowledgement of the end or the change of the grant of the agent of the query `?agent=…`, or of the stop of
+    /// each agent of the account with no query.
+    pub(super) async fn pending<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let query = request.uri().query().unwrap_or_default();
+        let agent = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("agent="))
+            .map(id)
+            .transpose()?;
+        let (access, _) = self.session(request).await?;
+        acked(self.auth.pending(&access, agent.as_ref()).await.map_err(problem)?)
     }
 
     /// The OAuth request of the query of the consent page, for the review: the client, the resource, and the requested
@@ -653,4 +663,30 @@ fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
         deadline: Duration::from_secs(deadline.ok_or_else(refuse)?),
         permissions,
     })
+}
+
+/// The answer of a change that open holds can follow ([`Ack`]): `{}` when it is done, or `202` with
+/// `{"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]}`, each time in seconds since the Unix epoch and each
+/// operation in base64url.
+fn acked(ack: Ack) -> Result<Response<Vec<u8>>, Problem> {
+    let Ack::Pending { holds, until } = ack else {
+        return Ok(done());
+    };
+    let mut response = reply(|place| {
+        place.object(|out| {
+            out.member("until").u64(until.as_secs())?;
+            out.member("holds").array(|items| {
+                for hold in &holds {
+                    items.item().object(|item| {
+                        item.member("operation").base64url(hold.operation.as_bytes())?;
+                        item.member("agent").str(&hold.agent.to_string())?;
+                        item.member("deadline").u64(hold.deadline.as_secs())
+                    })?;
+                }
+                Ok(())
+            })
+        })
+    })?;
+    *response.status_mut() = http::StatusCode::ACCEPTED;
+    Ok(response)
 }

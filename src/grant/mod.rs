@@ -43,7 +43,9 @@ use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Propo
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
-pub use self::hold::{DEADLINE_DEFAULT, DEADLINE_MAX, Hold, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement};
+pub use self::hold::{
+    Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PENDING_MAX, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement,
+};
 pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 
 pub(crate) mod budget;
@@ -544,6 +546,43 @@ impl Grants {
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
         Ok((proposal, Plan::default()))
+    }
+
+    /// The acknowledgement at `now` of the end or the change of the grant of `agent` of `owner`, or of the end of each
+    /// grant of `owner` with `None`: each open hold of the grant that the change ended, which is each one with no live
+    /// grant, and each one of an earlier revision of a live grant ([`hold::Ack`]).
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of the grant, and the reads of
+    /// [`hold::Ack`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a record with no valid form, [`Error::Time`] if `now` has no bound, and [`Failure::Store`]
+    /// if a read fails.
+    pub async fn ack<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        agent: Option<&Id<Agent>>,
+        now: Reading,
+    ) -> Result<hold::Ack, Failure<S::Error>> {
+        let Some(agent) = agent else {
+            return hold::ack(
+                store,
+                &hold::prefix(&locator(&self.authority, owner)),
+                |_| true,
+                now,
+                self.limits,
+            )
+            .await;
+        };
+        let key = key(&self.authority, owner, agent);
+        let live = read(store, &key)
+            .await?
+            .and_then(|record| Grant::parse(&record, self.limits));
+        let live = live.map_or(u64::MAX, |grant| grant.revision);
+        let covers = |hold: &Hold| hold.revision < live;
+        hold::ack(store, &hold::prefix(&key.as_bytes()[1..]), covers, now, self.limits).await
     }
 
     /// Lists the agents of the owner, the signed-in human of `access`: each agent with its entry, and with its grant

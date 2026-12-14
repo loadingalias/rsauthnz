@@ -333,6 +333,17 @@ impl Site {
         text
     }
 
+    /// The answer of a revocation or a stop: `200`, or `202` within 300 s of the start of the memory store, which can
+    /// have lost an open hold.
+    fn revoke(&self, browser: &mut Browser, path: &str, body: &[u8]) -> String {
+        let (status, text) = self.send(browser, "POST", path, body);
+        assert!(
+            matches!(status, StatusCode::OK | StatusCode::ACCEPTED),
+            "{path} gives {text}"
+        );
+        text
+    }
+
     /// The response of the client that is no browser to a `POST` of `body` with the media type `media` to `path`.
     fn machine(&self, path: &str, media: &str, body: &[u8]) -> (StatusCode, String) {
         self.machine_with(path, media, body, &[])
@@ -610,7 +621,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     let (status, list) = site.send(&mut browser, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);
     assert!(list.contains(agent) && list.contains(r#""lastUse":"#), "{list}");
-    site.post(
+    site.revoke(
         &mut browser,
         "/grants/revoke",
         format!(r#"{{"agent":"{agent}"}}"#).as_bytes(),

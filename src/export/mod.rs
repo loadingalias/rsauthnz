@@ -235,7 +235,8 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::Budget
         | Kind::AccountLink
         // An open hold counts against its budget after a move, and the application settles it there.
-        | Kind::Hold => Form::Record,
+        | Kind::Hold
+        | Kind::OpenHold => Form::Record,
     }
 }
 

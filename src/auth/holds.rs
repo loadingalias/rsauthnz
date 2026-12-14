@@ -5,8 +5,9 @@ use core::time::Duration;
 use super::{Auth, Error, site_id};
 use crate::authz::Granted;
 use crate::cbor::Value;
-use crate::grant::hold::{self, Hold, Refusal, Settle};
-use crate::id::Principal;
+use crate::grant::hold::{self, Ack, Hold, Refusal, Settle};
+use crate::id::{Agent, Id, Principal};
+use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
 use crate::transition::OperationId;
@@ -87,6 +88,42 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Grant`] for a record with no valid form, and [`Error::Store`] if the read fails.
     pub async fn hold_outcome(&self, operation: &OperationId) -> Result<Option<Hold>, Error<<S as Store>::Error>> {
         Ok(hold::read(&mut self.store(), operation, self.limits()).await?)
+    }
+
+    /// The acknowledgement of the end or the change of the grant of `agent` by its owner, the account of `access`, or of
+    /// the stop of each agent of the owner with `None` ([`Ack`]): [`Ack::Done`], or each open hold that the change
+    /// covers and the time until which a covered effect can still commit. A revocation and a stop give it at once, and
+    /// this lookup gives it again, such as after a grant change.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of the grant, one range read of at most
+    /// [`PENDING_MAX`](crate::grant::PENDING_MAX) entries, and the read of the replay floor.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grant`] for a record with no valid form, and [`Error::Store`] if a read fails.
+    pub async fn pending(&self, access: &Access, agent: Option<&Id<Agent>>) -> Result<Ack, Error<<S as Store>::Error>> {
+        let owner = access.session().account();
+        Ok(self
+            .inner
+            .grants
+            .ack(&mut self.store(), owner, agent, self.now())
+            .await?)
+    }
+
+    /// The acknowledgement of the current version of the authorization policy: each open hold of the site that checked
+    /// an earlier version ([`Ack`]). After a policy change, show it to the administrator who made it.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most
+    /// [`PENDING_MAX`](crate::grant::PENDING_MAX) entries, and the read of the replay floor.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, [`Error::Grant`] for a record with no valid form, and
+    /// [`Error::Store`] if a read fails.
+    pub async fn policy_pending(&self) -> Result<Ack, Error<<S as Store>::Error>> {
+        let policy = self.authorization()?.version().clone();
+        let covers = |hold: &Hold| hold.policy != policy;
+        Ok(hold::ack(&mut self.store(), &hold::prefix(&[]), covers, self.now(), self.limits()).await?)
     }
 
     async fn settle(&self, operation: &OperationId, settle: Settle) -> Result<Hold, Error<<S as Store>::Error>> {

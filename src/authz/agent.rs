@@ -21,7 +21,7 @@ use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal,
 use crate::limits::Limits;
 use crate::store::{Record, Store};
 use crate::time::Reading;
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 
 /// Checks that the grant of the agent of `evidence` permits `action` on `resource` at the physical time `now`, and
 /// gives the checked scope. The evidence is the proof of possession of a credential of the agent
@@ -361,7 +361,7 @@ impl Granted {
     /// of the record of the hold. An open hold counts against the budget as a charge does. The application commits the
     /// effect in its own store only before the deadline of the hold, or it commits a refusal, and then it settles the
     /// hold ([`hold::settle`]). The commit of the proposal reads the absence of the record of the hold, so the
-    /// operation identity holds once.
+    /// operation identity holds once, and it writes the index entry of the open hold ([`hold::Ack`]).
     ///
     /// The deadline is `deadline` after the earliest time of `now`, at most [`grant::DEADLINE_MAX`]: take the hold
     /// right before the commit of the application, and [`grant::DEADLINE_DEFAULT`] is enough for one transaction. It
@@ -391,7 +391,7 @@ impl Granted {
             .propose(operation.clone(), request, now)
             .map_err(Error::Transition)?;
         let hold = Hold {
-            operation: operation.clone(),
+            operation,
             agent: self.agent.clone(),
             owner: self.owner.clone(),
             revision: self.revision,
@@ -403,17 +403,11 @@ impl Granted {
             deadline,
             settlement: Settlement::Open,
         };
-        let key = hold::key(&operation);
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
-        let write = Change::Write {
-            key,
-            version: hold::version(&self.grant.1, 1),
-            end: Some(charge.end),
-            data: Held::new(hold.clone(), charge.window.clone()).data(),
-        };
-        proposal.change(write).map_err(Error::Transition)?;
+        Held::new(hold.clone(), charge.window.clone(), self.grant.0.clone()).open(
+            &mut proposal,
+            hold::version(&self.grant.1, 1),
+            charge.end,
+        )?;
         Ok((proposal, hold))
     }
 

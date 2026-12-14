@@ -151,10 +151,15 @@ impl Nurse {
         self.browser.accepted(router, "/grants", grant.as_bytes()).await;
     }
 
-    /// Revokes the grant of `agent`.
+    /// Revokes the grant of `agent`. Within 300 s of the start of a memory store, the answer is `202`: the store can
+    /// have lost an open hold.
     pub(crate) async fn revoke(&mut self, router: &Router, agent: &str) {
         let body = format!(r#"{{"agent":"{agent}"}}"#);
-        self.browser.accepted(router, "/grants/revoke", body.as_bytes()).await;
+        let (status, text) = self
+            .browser
+            .send(router, "POST", "/grants/revoke", body.as_bytes())
+            .await;
+        assert!(matches!(status, StatusCode::OK | StatusCode::ACCEPTED), "{text}");
     }
 
     /// Approves the authorization request of the consent page address `url` for chart reads of `ward` until
