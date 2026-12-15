@@ -84,7 +84,7 @@ operation. A status read never closes an operation, so only recovery gives a fre
 | `Committed(receipt)` | The operation committed. The driver wrote its owed creation entry first. The receipt has no artifact | Answer from the stored state |
 | `Fresh` | The operation never committed, and it never commits: recovery wrote a closure at its outcome key, and voided its entries | Start the request again with a fresh identity |
 | `Refused(error)` | The identity holds the outcome of another request | Refuse the request |
-| `Unknown` | A restore or an activation changed the instance after the handle, or the retention of the outcome record (`outcome_retention`) after the handle time can have ended | Keep the operation in doubt |
+| `Unknown` | A restore or an activation changed the instance after the handle, or the retention of the outcome record (`retention.outcome`) after the handle time can have ended | Keep the operation in doubt |
 
 A closed operation never commits: each later copy of its commit finds the closure in the atomic commit check and
 gives `Outcome::Refused(transition::Error::Closed)`, whose recovery is `Restart`. A lookup of a closed operation gives

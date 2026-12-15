@@ -30,8 +30,8 @@ use rsauthnz::id::AuthorityVersion;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Import, Insert, Inserted,
-    Installed, Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Store,
-    audit_record, intent_records, outcome_of, outcome_record, policy_key,
+    Installed, Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Retention, Sequence, Store,
+    intent_records, outcome_of, outcome_record, policy_key, retained,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -202,14 +202,14 @@ impl Files {
     /// A binding with its store log in the directory `store`. With [`Restore::Journal`], the journal is in the
     /// directory `location`: put it outside the failure domain of the snapshots of the store, for example on another
     /// disk. With [`Restore::Unsupported`], the binding has no journal. The binding keeps each audit and outcome
-    /// record for `outcome_retention` after the audit time of its proposal.
+    /// record for its `retention` after the audit time of its proposal.
     #[must_use]
-    pub fn new(store: PathBuf, restore: Restore, outcome_retention: Duration) -> Self {
+    pub fn new(store: PathBuf, restore: Restore, retention: Retention) -> Self {
         let declaration = Declaration {
             // Each primitive holds the one lock for its checks and its writes, so the commits run one at a time.
             isolation: Isolation::Serializable,
             crash_loss: CrashLoss::Unsynced,
-            outcome_retention,
+            retention,
             crash_injection: CrashInjection::Supported,
             restore,
             key_bytes_max: Key::BYTES_MAX,
@@ -353,7 +353,7 @@ impl Open {
         &mut self,
         proposal: &Proposal,
         instance: Instance,
-        retention: Duration,
+        retention: Retention,
         fault: Option<Fault>,
         now: Reading,
     ) -> Result<Commit, Error> {
@@ -425,15 +425,9 @@ impl Open {
     }
 }
 
-/// The writes of the commit of `proposal`: each change, the audit record, each intent record, and the outcome record.
-/// The audit and outcome records end at the audit time plus `retention` (guide step 5).
-fn writes(proposal: &Proposal, retention: Duration) -> Result<Vec<(Key, Option<Record>)>, Error> {
-    let end = proposal
-        .audit()
-        .time
-        .estimate()
-        .checked_add(retention)
-        .unwrap_or(Duration::MAX);
+/// The writes of the commit of `proposal`: each change, each intent record, and the audit and outcome records with
+/// their ends from `retention` (guide step 5).
+fn writes(proposal: &Proposal, retention: Retention) -> Result<Vec<(Key, Option<Record>)>, Error> {
     let mut writes: Vec<_> = proposal
         .changes()
         .iter()
@@ -455,11 +449,13 @@ fn writes(proposal: &Proposal, retention: Duration) -> Result<Vec<(Key, Option<R
         })
         .collect();
     let intents = intent_records(proposal).map_err(|_| Error::Form)?;
-    writes.extend(intents.into_iter().map(|(key, record)| (key, Some(record))));
-    for (key, mut record) in [audit_record(proposal), outcome_record(proposal)] {
-        record.end = Some(end);
-        writes.push((key, Some(record)));
-    }
+    let retained = retained(proposal, retention);
+    writes.extend(
+        intents
+            .into_iter()
+            .chain(retained)
+            .map(|(key, record)| (key, Some(record))),
+    );
     Ok(writes)
 }
 
@@ -731,7 +727,7 @@ impl Store for Files {
     }
 
     async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, Error> {
-        let retention = self.declaration.outcome_retention;
+        let retention = self.declaration.retention;
         let mut inner = self.lock()?;
         let fault = inner
             .fault

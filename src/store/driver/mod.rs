@@ -744,7 +744,7 @@ impl Driver {
                 journal: matches!(declaration.restore, Restore::Journal { .. }),
                 loses: declaration.crash_loss == super::CrashLoss::Everything,
                 limits,
-                retention: declaration.outcome_retention,
+                retention: declaration.retention.outcome,
                 status: Status::Down,
                 instance: Instance(0),
                 record: record::State::default(),

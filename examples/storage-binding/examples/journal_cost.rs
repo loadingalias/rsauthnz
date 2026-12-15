@@ -25,7 +25,7 @@ use rsauthnz::id::{AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::driver::{Answer, Driver, Effect, Plan, Status};
 use rsauthnz::store::journal::{Anchor, Role};
-use rsauthnz::store::{Kind, Profile, Restore, Store};
+use rsauthnz::store::{Kind, Profile, Restore, Retention, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use storage_binding::Files;
@@ -203,7 +203,14 @@ struct Mode {
 impl Mode {
     /// A started binding with its store in `store` and `restore`.
     fn new(store: &Path, restore: Restore) -> Self {
-        let mut binding = Files::new(store.into(), restore, Duration::from_secs(86_400));
+        let mut binding = Files::new(
+            store.into(),
+            restore,
+            Retention {
+                audit: Duration::from_secs(86_400),
+                outcome: Duration::from_secs(86_400),
+            },
+        );
         let profile = Profile::new(binding.declaration()).expect("the file binding declares a serializable commit");
         let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([3; 32]))
             .expect("the record bound of the binding is enough");

@@ -15,7 +15,7 @@ use std::thread;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     Capacity, Commit, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed, Instance, Journal, JournalWrite,
-    Kind, Raise, Record, Sequence, Store,
+    Kind, Raise, Record, Retention, Sequence, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Key, Proposal};
@@ -105,7 +105,11 @@ impl Pg {
             clock_bound: Duration::from_millis(100),
             journal: format!("the database journal at {address}"),
             failure_domain: "the scratch cluster of the test".into(),
-            retention: Duration::from_secs(86_400),
+            // Two values, so the `Retention` case checks each record against its own.
+            retention: Retention {
+                audit: Duration::from_secs(2 * 86_400),
+                outcome: Duration::from_secs(86_400),
+            },
             // Small, so that the suite fills a shard and a share.
             signatures: Capacity {
                 records_max: 256,

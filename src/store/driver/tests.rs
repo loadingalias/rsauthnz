@@ -18,7 +18,7 @@ use crate::limits::{Limit, Limits};
 use crate::store::journal::{self, Anchor, Body, Mark, Role};
 use crate::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Expiry, Instance, Isolation, JournalWrite,
-    Kind, Profile, Record, Restore, Sequence, audit_record, intent_records, outcome_of, outcome_record,
+    Kind, Profile, Record, Restore, Retention, Sequence, audit_record, intent_records, outcome_of, outcome_record,
 };
 use crate::time::{Reading, ReadingSource};
 use crate::transition::{
@@ -76,7 +76,10 @@ fn declaration(journal: bool) -> Declaration {
     Declaration {
         isolation: Isolation::Serializable,
         crash_loss: CrashLoss::Unsynced,
-        outcome_retention: Duration::from_secs(86_400),
+        retention: Retention {
+            audit: Duration::from_secs(86_400),
+            outcome: Duration::from_secs(86_400),
+        },
         crash_injection: CrashInjection::Supported,
         restore: if journal {
             Restore::Journal {

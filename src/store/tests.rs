@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use super::{
     CLOCK_LEASE, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Error, Expiry, ExpiryError, Insert,
-    Inserted, Instance, Isolation, Kind, Profile, Progress, Record, Restore, Store, audit_record, expire,
+    Inserted, Instance, Isolation, Kind, Profile, Progress, Record, Restore, Retention, Store, audit_record, expire,
     intent_records, outcome_record,
 };
 use crate::cbor::{self, Value};
@@ -38,7 +38,10 @@ fn declaration() -> Declaration {
     Declaration {
         isolation: Isolation::Serializable,
         crash_loss: CrashLoss::Unsynced,
-        outcome_retention: Duration::from_secs(86_400),
+        retention: Retention {
+            audit: Duration::from_secs(86_400),
+            outcome: Duration::from_secs(86_400),
+        },
         crash_injection: CrashInjection::Unsupported,
         restore: Restore::Unsupported,
         key_bytes_max: Key::BYTES_MAX,

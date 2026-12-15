@@ -23,7 +23,7 @@ use axum::body::Body;
 use gate::Gated;
 use http::{Request, StatusCode};
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::store::{Kind, Store};
+use rsauthnz::store::{Kind, Retention, Store};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use support::{Browser, Site};
 use tower::ServiceExt as _;
@@ -203,7 +203,11 @@ async fn audits(memory: &Memory) -> usize {
 /// pass, which removes the record. One pass removes at most 256 records of a kind, and the next pass continues.
 #[tokio::test]
 async fn an_expiry_pass_removes_ended_records_in_bounded_steps() {
-    let memory = Memory::new(Schedule::None).with_retention(Duration::from_secs(600));
+    let ten = Duration::from_secs(600);
+    let memory = Memory::new(Schedule::None).with_retention(Retention {
+        audit: ten,
+        outcome: ten,
+    });
     let (site, _app) = Site::on(ORIGIN, START, memory.clone(), memory.clone());
     site.advance(10);
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);

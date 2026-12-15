@@ -1262,27 +1262,26 @@ pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
         matches!(run.lookup(&operation).await?, Lookup::Unknown),
         "a status read reported a decision before the first write",
     )?;
-    let end = proposal
-        .audit()
-        .time
-        .estimate()
-        .saturating_add(run.binding.declaration().outcome_retention);
-    let latest = end.saturating_add(PRECISION_MAX);
+    let retention = run.binding.declaration().retention;
+    let time = proposal.audit().time.estimate();
+    let ends = [retention.audit, retention.outcome].map(|keep| time.saturating_add(keep));
     let (audit_key, audit) = audit_record(&proposal);
     let outcome_key = outcome_record(&proposal).0;
     run.commit(proposal, Plan::default(), "the credential after a status read")
         .await?;
-    for (key, what) in [(&audit_key, "audit"), (&outcome_key, "outcome")] {
+    for ((kind, key), end) in [(Kind::Audit, &audit_key), (Kind::Outcome, &outcome_key)]
+        .into_iter()
+        .zip(ends)
+    {
         let stored = Store::read(&mut run.binding, key).await.map_err(failed("read"))?;
+        let latest = end.saturating_add(PRECISION_MAX);
         ensure(
             stored.is_some_and(|record| record.end.is_some_and(|stored| end <= stored && stored <= latest)),
             &format!(
-                "the {what} record does not end at the estimate of the audit time plus the outcome retention, rounded \
-                 up by at most {PRECISION_MAX:?}"
+                "the {kind:?} record does not end at the estimate of the audit time plus its retention, rounded up by \
+                 at most {PRECISION_MAX:?}"
             ),
         )?;
-    }
-    for kind in [Kind::Audit, Kind::Outcome] {
         expired(&mut run.binding, kind, end, instance).await?;
     }
     let stored = Store::read(&mut run.binding, &audit_key)
@@ -1296,7 +1295,10 @@ pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
         matches!(run.lookup(&operation).await?, Lookup::Committed(receipt) if receipt.operation() == &operation.id),
         "a lookup lost the committed receipt at its retention end",
     )?;
-    if let Some(after) = latest.checked_add(Duration::from_nanos(1)) {
+    if let Some(after) = ends[1]
+        .saturating_add(PRECISION_MAX)
+        .checked_add(Duration::from_nanos(1))
+    {
         expired(&mut run.binding, Kind::Outcome, after, instance).await?;
         ensure(
             !run.holds(&outcome_key).await? && run.holds(&credential).await?,

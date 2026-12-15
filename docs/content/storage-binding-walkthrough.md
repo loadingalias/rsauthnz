@@ -59,13 +59,13 @@ durable.
 
 ### 1. Declare the guarantees
 
-`Files::new(store, restore, outcome_retention)` makes the `Declaration`:
+`Files::new(store, restore, retention)` makes the `Declaration`:
 
 | Field | Value | Reason |
 | --- | --- | --- |
 | `isolation` | `Isolation::Serializable` | Each primitive holds one lock for its checks and its writes, so the commits run one at a time |
 | `crash_loss` | `CrashLoss::Unsynced` | Each commit syncs its frame before it returns, and a start drops each write after the last sync |
-| `outcome_retention` | The argument | The caller selects it |
+| `retention` | The argument | The caller selects the retention of audit records and of outcome records |
 | `crash_injection` | `CrashInjection::Supported` | The binding implements `Subject::inject` |
 | `restore` | The argument | `Restore::Journal` names the journal directory in `location`. `Restore::Unsupported` gives a binding without a journal |
 | `clock` | `Clock::Step` | Each commit and replay insert reads the system clock under the one lock |

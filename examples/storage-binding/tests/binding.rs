@@ -18,15 +18,19 @@ use rsauthnz::cbor::Value;
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Body, Floor, Mark};
-use rsauthnz::store::{Commit, Journal, JournalWrite, Kind, Restore, Sequence, Store};
+use rsauthnz::store::{Commit, Journal, JournalWrite, Kind, Restore, Retention, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::{self, Case, Report, Subject as _};
 use storage_binding::{Error, Files, INSTANCE_FILE, JOURNAL_FILE, STORE_FILE};
 
-/// The outcome retention of each binding of the tests.
-const RETENTION: Duration = Duration::from_secs(86_400);
+/// The retention of each binding of the tests. The two values differ, so the `Retention` case checks each record
+/// against its own.
+const RETENTION: Retention = Retention {
+    audit: Duration::from_secs(2 * 86_400),
+    outcome: Duration::from_secs(86_400),
+};
 
 /// The output of `future`. The futures of the file binding are ready at their first poll.
 fn ready<F: Future>(future: F) -> F::Output {

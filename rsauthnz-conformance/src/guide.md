@@ -49,7 +49,7 @@ declaration that cannot keep the contract, and the driver takes only a [`Profile
 | --- | --- |
 | `isolation` | [`Isolation::Serializable`] for a serializable transaction. [`Isolation::AtomicConditional`] for one atomic write that checks each dependency, absences included. Never claim either one for snapshot isolation |
 | `crash_loss` | [`CrashLoss::Unsynced`] when a crash loses only the writes whose commit or sync did not return. [`CrashLoss::Everything`] when the store is in the memory of the process |
-| `outcome_retention` | The least time after the audit time of its proposal for which the binding keeps an outcome record ([step 5](#5-keep-audit-and-outcome-records-for-their-retention)) |
+| `retention` | The least time after the audit time of its proposal for which the binding keeps an audit record and an outcome record ([step 5](#5-keep-audit-and-outcome-records-for-their-retention)) |
 | `crash_injection` | [`CrashInjection::Supported`] when the binding implements [`Subject::inject`] ([step 11](#11-implement-the-test-controls)) |
 | `restore` | [`Restore::Journal`] with the location and the failure domain of the journal, or [`Restore::Unsupported`] |
 | `clock` | [`Clock::Step`] when the commit and the replay insert read a clock with its bound in their atomic step. [`Clock::Record`] for a store that reads no clock in a conditional write, such as DynamoDB or etcd: the binding keeps a clock record ([step 4](#4-commit-a-proposal)) |
@@ -286,10 +286,10 @@ The insert can already be durable. A later read of the key cannot identify which
 
 ## 5. Keep audit and outcome records for their retention
 
-The records of [`audit_record`] and [`outcome_record`] have no end. When you write them, set their end to the
-estimate of the audit time of the proposal ([`Audit::time`], [`Reading::estimate`]) plus
-[`Declaration::outcome_retention`]. When the sum is past the largest `Duration`, set the end to `Duration::MAX`. A
-store that keeps coarser times rounds the end up to its precision, by at most one second. The audit time is a
+Write the audit and the outcome record of a commit with [`retained`]. It sets the end of each one to the estimate of
+the audit time of the proposal ([`Audit::time`], [`Reading::estimate`]) plus its part of
+[`Declaration::retention`], or to `Duration::MAX` past it. A store that keeps coarser times rounds the end up to its
+precision, by at most one second. The audit time is a
 [`Reading`] of the clock of the application, so [`store::expire`] compares like times, and the suite can check the
 end (selected on 2026-11-18).
 
@@ -299,7 +299,8 @@ time from the decision to the commit (selected on 2026-11-18). Declare a retenti
 [`Store::outcome`] is a provided method. It reads the outcome record with [`Store::read`], so you implement nothing
 for it. A lookup after the retention gives an unknown outcome.
 
-[`Declaration::outcome_retention`]: rsauthnz::store::Declaration::outcome_retention
+[`Declaration::retention`]: rsauthnz::store::Declaration::retention
+[`retained`]: rsauthnz::store::retained
 [`Audit::time`]: rsauthnz::transition::Audit::time
 [`Reading`]: rsauthnz::time::Reading
 [`Reading::estimate`]: rsauthnz::time::Reading::estimate

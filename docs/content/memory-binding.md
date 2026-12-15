@@ -154,7 +154,7 @@ one conflict.
 | --- | --- |
 | `isolation` | `Isolation::Serializable` |
 | `crash_loss` | `CrashLoss::Everything`: the store is in the memory of the process |
-| `outcome_retention` | `Duration::MAX`, or the value of `with_retention`. Each audit and outcome record ends at the estimate of its audit time plus the retention. The sum saturates at `Duration::MAX`, so with the default no expiry removes a record. With a finite retention, an expiry pass after the end removes it |
+| `retention` | `Duration::MAX` for both records, or the value of `with_retention`. Each audit and outcome record ends at the estimate of its audit time plus its retention. The sum saturates at `Duration::MAX`, so with the default no expiry removes a record. With a finite retention, an expiry pass after the end removes it |
 | `crash_injection` | `CrashInjection::Supported` |
 | `restore` | `Restore::Journal`, in the memory of the process, in a simulated domain apart from the store and its snapshots |
 | `clock` | `Clock::Step`, or `Clock::Record` after `with_clock_record` |

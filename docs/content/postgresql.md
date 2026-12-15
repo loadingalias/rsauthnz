@@ -31,7 +31,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use rscrypto::ChaCha20Rng;
-use rsauthnz::store::Capacity;
+use rsauthnz::store::{Capacity, Retention};
 use rsauthnz_postgres::{Error, Postgres, Settings, migrate};
 use rspostgres::tokio::Connector;
 use rspostgres::{ChannelBinding, Entry, Limits, Password, Pool, Tls};
@@ -66,7 +66,11 @@ async fn binding(
         clock_bound: Duration::from_millis(50),
         journal: "journal.example.com/auth_journal".into(),
         failure_domain: "another cluster with its own backups".into(),
-        retention: Duration::from_secs(30 * 86_400),
+        // A year of audit, and a day to resolve a lost response.
+        retention: Retention {
+            audit: Duration::from_secs(365 * 86_400),
+            outcome: Duration::from_secs(86_400),
+        },
         signatures: Capacity {
             records_max: 1 << 20,
             share_max: 4_096,

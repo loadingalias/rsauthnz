@@ -22,7 +22,7 @@
 //! use std::sync::{Arc, Mutex};
 //!
 //! use rscrypto::ChaCha20Rng;
-//! use rsauthnz::store::Capacity;
+//! use rsauthnz::store::{Capacity, Retention};
 //! use rsauthnz_postgres::{Error, Postgres, Settings, migrate};
 //! use rspostgres::tokio::Connector;
 //! use rspostgres::{ChannelBinding, Entry, Limits, Password, Pool, Tls};
@@ -57,7 +57,11 @@
 //!         clock_bound: Duration::from_millis(50),
 //!         journal: "journal.example.com/auth_journal".into(),
 //!         failure_domain: "another cluster with its own backups".into(),
-//!         retention: Duration::from_secs(30 * 86_400),
+//!         // A year of audit, and a day to resolve a lost response.
+//!         retention: Retention {
+//!             audit: Duration::from_secs(365 * 86_400),
+//!             outcome: Duration::from_secs(86_400),
+//!         },
 //!         signatures: Capacity {
 //!             records_max: 1 << 20,
 //!             share_max: 4_096,
@@ -80,7 +84,8 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Link, Mark};
 use rsauthnz::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Import, Insert, Inserted,
-    Installed, Instance, Isolation, Journal, JournalWrite, Kind, Raise, Reclaim, Record, Restore, Sequence, Store,
+    Installed, Instance, Isolation, Journal, JournalWrite, Kind, Raise, Reclaim, Record, Restore, Retention, Sequence,
+    Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -130,7 +135,7 @@ pub struct Settings {
     /// Why the journal database is outside the failure domain of the snapshots of the store database.
     pub failure_domain: String,
     /// How long the store keeps the audit record and the outcome record of each commit.
-    pub retention: Duration,
+    pub retention: Retention,
     /// The capacity of the replay records of HTTP message signatures.
     pub signatures: Capacity,
 }
@@ -732,7 +737,7 @@ impl<C: Connect> Store for Postgres<C> {
         Declaration {
             isolation: Isolation::Serializable,
             crash_loss: CrashLoss::Unsynced,
-            outcome_retention: settings.retention,
+            retention: settings.retention,
             crash_injection: CrashInjection::Unsupported,
             restore: Restore::Journal {
                 location: settings.journal.as_str().into(),
@@ -808,11 +813,7 @@ impl<C: Connect> Store for Postgres<C> {
         self.serving()?;
         let result = async {
             let mut records = store::intent_records(proposal).map_err(|_| Error::Form)?;
-            let end = Some(proposal.audit().time.estimate().saturating_add(self.settings.retention));
-            records.extend(
-                [store::audit_record(proposal), store::outcome_record(proposal)]
-                    .map(|(key, record)| (key, Record { end, ..record })),
-            );
+            records.extend(store::retained(proposal, self.settings.retention));
             let changes = proposal.changes().iter().map(changed);
             let groups: Vec<[Vec<u8>; 2]> = changes
                 .clone()

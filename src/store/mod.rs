@@ -956,6 +956,16 @@ pub trait Import: Store + Journal {
     ) -> impl Future<Output = Result<Installed, <Self as Store>::Error>>;
 }
 
+/// The least time after the audit time of its proposal for which a binding keeps each record of a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// The time of an audit record: the security history of the store.
+    pub audit: Duration,
+    /// The time of an outcome record, for the lookup of a lost response. After it, a lookup gives
+    /// [`driver::Lookup::Unknown`].
+    pub outcome: Duration,
+}
+
 /// The declaration of a storage binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declaration {
@@ -963,9 +973,8 @@ pub struct Declaration {
     pub isolation: Isolation,
     /// What a crash can lose.
     pub crash_loss: CrashLoss,
-    /// The least time after the audit time of its proposal for which the binding keeps an audit and an outcome record.
-    /// Once expiry removes the outcome record, a lookup gives [`driver::Lookup::Unknown`].
-    pub outcome_retention: Duration,
+    /// How long the binding keeps the audit and the outcome record of a commit ([`retained`]).
+    pub retention: Retention,
     /// Whether the binding can inject a crash at each commit point for the conformance suite.
     pub crash_injection: CrashInjection,
     /// Restore support.
@@ -1250,7 +1259,7 @@ fn written_once(owner: &str) -> AuthorityVersion {
 
 /// The outcome record of `proposal`, which its commit writes. Its key is [`Kind::Outcome`] with the operation identity,
 /// and its record form is the request binding of [`Proposal::operation`]: 32 bytes. [`Store::outcome`] reads it. The
-/// record has no end: the binding sets the end from its retention.
+/// record has no end: [`retained`] sets it.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -1293,7 +1302,7 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 /// - `keys` is the key of each change of the proposal, in order.
 /// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
 ///
-/// The record has no end: the binding sets the end from its retention.
+/// The record has no end: [`retained`] sets it.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -1344,6 +1353,28 @@ pub fn audit_record(proposal: &Proposal) -> (Key, Record) {
             data: data.into_boxed_slice(),
         },
     )
+}
+
+/// The audit record and the outcome record of `proposal`, which its commit writes, each with its end from `retention`:
+/// the estimate of the audit time plus its retention, or `Duration::MAX` past it.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn retained(proposal: &Proposal, retention: Retention) -> [(Key, Record); 2] {
+    let time = proposal.audit().time.estimate();
+    let ended = |(key, record): (Key, Record), keep: Duration| {
+        (
+            key,
+            Record {
+                end: Some(time.saturating_add(keep)),
+                ..record
+            },
+        )
+    };
+    [
+        ended(audit_record(proposal), retention.audit),
+        ended(outcome_record(proposal), retention.outcome),
+    ]
 }
 
 /// The intent records of `proposal`, which its commit writes: the key of each intent is its operation identity and its

@@ -30,7 +30,7 @@ use rsauthnz::authz::{self, Permit, Requirements};
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::id::AuthorityVersion;
 use rsauthnz::session;
-use rsauthnz::store::{Journal, Store};
+use rsauthnz::store::{Journal, Retention, Store};
 use rsauthnz::time::Reading;
 use rsauthnz_http::{Refusal, Routes};
 use rscrypto::ChaCha20Rng;
@@ -54,7 +54,10 @@ pub const COMMIT_INTERVAL: Duration = Duration::from_millis(50);
 pub const COMMIT_BURST: u32 = 100;
 
 /// The time that the store of the binaries keeps an audit record and an outcome record.
-pub const RETENTION: Duration = Duration::from_secs(60 * 60);
+pub const RETENTION: Retention = Retention {
+    audit: Duration::from_secs(60 * 60),
+    outcome: Duration::from_secs(60 * 60),
+};
 
 /// The times of a session: a family lives 8 hours, a generation 30 minutes, and a replaced identifier serves 30 seconds
 /// after its renewal.

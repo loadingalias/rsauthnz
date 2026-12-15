@@ -21,7 +21,7 @@ refused binding.
 | --- | --- | --- |
 | `isolation` | `Isolation::Serializable`, `Isolation::AtomicConditional` (one atomic step that checks the complete dependency set, absences included), or `Isolation::Weaker` (snapshot isolation or weaker) | `Error::Isolation` for `Weaker`: it permits write skew on an absence |
 | `crash_loss` | `CrashLoss::Unsynced`: a crash loses only the writes whose commit or sync did not return. `CrashLoss::Everything`: the store is in the memory of the process | — |
-| `outcome_retention` | The minimum time after the proposal's audit time that the binding keeps its audit and outcome records. A lookup after removal gives `Lookup::Unknown` | — |
+| `retention` | `Retention { audit, outcome }`: the minimum time after the proposal's audit time that the binding keeps its audit record and its outcome record. A lookup after the removal of the outcome record gives `Lookup::Unknown` | — |
 | `crash_injection` | `CrashInjection::Supported` when the binding injects a crash at each commit point, or `Unsupported` | — |
 | `restore` | `Restore::Unsupported`, or `Restore::Journal { location, failure_domain }` for a binding that implements `Journal`. The failure domain of the journal is outside that of the snapshots that it protects. [Restore journal](restore.md) gives what the journal keeps | — |
 | `clock` | `Clock::Step` when the commit and the replay insert read a clock with its bound in their atomic step, such as `clock_timestamp()` in a SQL transaction. `Clock::Record` when the store reads no clock in a conditional write, as DynamoDB and etcd do. See [A store with no clock in its write](#a-store-with-no-clock-in-its-write) | — |
@@ -239,9 +239,9 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `cost` is `[unit, cost]` of an operation that charges a budget (`proposal.cost()`), with the canonical CBOR form of
   the unit. It is null for each other operation.
 
-The two records have no end. The binding sets the end of each one to the estimate of `audit.time` plus
-`outcome_retention`, or to `Duration::MAX` when the sum is past it. A store that keeps coarser times rounds the end
-up, by at most one second.
+The two records have no end. The binding writes both with `store::retained`, which sets the end of each one to the
+estimate of `audit.time` plus its retention, or to `Duration::MAX` when the sum is past it. A store that keeps coarser
+times rounds the end up, by at most one second.
 
 ## Effect intents
 

@@ -85,7 +85,7 @@ use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     self, Capacity, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed,
-    Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Sequence, Size, Store,
+    Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Retention, Sequence, Size, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, OperationId, Proposal};
@@ -276,9 +276,12 @@ impl Ends {
     }
 }
 
-/// The outcome retention of a new binding. Each audit and outcome record ends at the estimate of the audit time of its
-/// proposal plus the retention, which saturates at `Duration::MAX`. [`Memory::with_retention`] sets another one.
-const RETENTION: Duration = Duration::MAX;
+/// The retention of a new binding: it keeps each audit and outcome record with no end. [`Memory::with_retention`] sets
+/// another one.
+const RETENTION: Retention = Retention {
+    audit: Duration::MAX,
+    outcome: Duration::MAX,
+};
 
 /// The commit bound of a new binding: no bound. [`Memory::with_commit`] sets another one.
 const COMMIT: Size = Size {
@@ -428,14 +431,13 @@ struct Request {
 }
 
 impl Request {
-    /// The request of `proposal`, whose audit and outcome records end after `retention`.
-    fn new(proposal: &Proposal, retention: Duration) -> Self {
+    /// The request of `proposal`, whose audit and outcome records end after their `retention`.
+    fn new(proposal: &Proposal, retention: Retention) -> Self {
         let mut records = store::intent_records(proposal)
             .expect("an intent record has a key of at most 73 bytes and an encodable CBOR form");
-        let outcome = store::outcome_record(proposal);
-        let key = outcome.0.clone();
-        let end = Some(proposal.audit().time.estimate().saturating_add(retention));
-        records.extend([store::audit_record(proposal), outcome].map(|(key, record)| (key, Record { end, ..record })));
+        let retained = store::retained(proposal, retention);
+        let key = retained[1].0.clone();
+        records.extend(retained);
         Self {
             id: proposal.operation().id.clone(),
             outcome: key,
@@ -494,8 +496,8 @@ struct Binding {
     /// The clock record of a binding with [`store::Clock::Record`] ([`Memory::with_clock_record`]), which each commit with a
     /// deadline reads in place of `clock`. A start, a restart, and a restore keep it, as the instance number.
     record: Option<Duration>,
-    /// The outcome retention of the declaration.
-    retention: Duration,
+    /// The retention of the declaration.
+    retention: Retention,
     /// The capacity of the replay records of signatures of the declaration.
     capacity: Capacity,
     /// The commit bound of the declaration.
@@ -753,11 +755,11 @@ impl Memory {
         }
     }
 
-    /// The binding with the outcome retention `retention`: each audit and outcome record of a later commit ends that
-    /// long after the audit time of its proposal, and an expiry pass after that end removes it. A new binding keeps
-    /// each one with no end. Set the retention before the first commit, so that the declaration holds for each record.
+    /// The binding with `retention`: each audit and outcome record of a later commit ends its retention after the audit
+    /// time of its proposal, and an expiry pass after that end removes it. A new binding keeps each one with no end.
+    /// Set the retention before the first commit, so that the declaration holds for each record.
     #[must_use]
-    pub fn with_retention(self, retention: Duration) -> Self {
+    pub fn with_retention(self, retention: Retention) -> Self {
         self.lock().retention = retention;
         self
     }
@@ -912,7 +914,7 @@ impl Store for Memory {
         Declaration {
             isolation: Isolation::Serializable,
             crash_loss: CrashLoss::Everything,
-            outcome_retention: binding.retention,
+            retention: binding.retention,
             crash_injection: CrashInjection::Supported,
             clock: if binding.record.is_some() {
                 store::Clock::Record

@@ -228,7 +228,8 @@ pub enum Case {
     Servers,
     /// Two writers can extend one predecessor only once. An old instance cannot append or confirm a sync.
     JournalFence,
-    /// Audit and outcome records last through the audit time plus [`Declaration::outcome_retention`], rounded up by at most one second.
+    /// Audit and outcome records last through the audit time plus their [`Declaration::retention`], rounded up by at most
+    /// one second.
     /// A status read before the commit leaves it open. After expiry, the credential still exists and its outcome is unknown.
     Retention,
     /// A commit whose response is lost landed: after the next start, its outcome record and its audit are readable.
