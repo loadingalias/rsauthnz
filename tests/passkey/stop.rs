@@ -13,7 +13,7 @@ use super::{API, Error, Grantor, permission, time};
 
 impl Grantor {
     /// The proposal of the one stop of the owner of `access` at `seconds`.
-    fn stop(&mut self, access: &Access, seconds: u64) -> Result<(Proposal, Plan), AgentError> {
+    pub(super) fn stop(&mut self, access: &Access, seconds: u64) -> Result<(Proposal, Plan), AgentError> {
         let world = &mut self.world;
         let stop = world
             .agents

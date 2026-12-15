@@ -395,6 +395,23 @@ an agent that they did not add, and revokes it.
 A recovery of the owner account ends the sessions of the account and keeps each grant. After a recovery, the owner
 reviews the agents on this page and revokes each one that they did not add.
 
+## Who had access at a time
+
+Each audit record of a grant issue, change, or revocation, of a policy change, and of a one stop holds the changed
+records
+([Audit and outcome records](storage.md#audit-and-outcome-records)). So a replay of the audit stream answers which grants were live at a past time.
+
+1. Read the grant and policy records of one store state whose agents serve, and the time of that state. Give them to
+   `History::new(authority, start, base)`. A history from the start of the store needs no base.
+2. Give each later audit record to `history.apply(&record)`, in the order of the stream.
+3. If the stream reports a gap, such as a cursor older than the audit retention, call `history.gap()`.
+4. Call `history.grants(at)`. It gives each grant that was live at `at`: written, before its deadline, under the
+   current policy version of its owner, and with no one stop of the owner since its write.
+
+`grants(at)` gives `None` when the history does not know: before its start, after a gap, or when no policy record of
+an owner is in the history. A missing record never counts as no change. A compiled `Policy` records only its version,
+so the replay knows the grants under it, not the authority of the owner.
+
 ## Lost responses and restore
 
 - **A lost response of an issue, a change, or a revocation.** The server looks up the operation. Never submit the

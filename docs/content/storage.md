@@ -226,7 +226,7 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 `store::outcome_of(&id, &record)` gives its `transition::Operation`. A record in another form gives `None`.
 
 `store::audit_record(&proposal)` gives the key and the record of the audit. The record form is the CBOR array
-`["rsauthnz.store.audit.3", actor, owner, action, time, keys, cost]`:
+`["rsauthnz.store.audit.4", actor, owner, action, time, keys, cost, state]`:
 
 - `actor` and `action` are the canonical CBOR forms of `audit.actor` and `audit.action`.
 - `owner` is the canonical CBOR form of the human owner of an agent actor (`proposal.owner()`). It is null for a
@@ -238,6 +238,10 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `keys` is the key of each change of the proposal, in order.
 - `cost` is `[unit, cost]` of an operation that charges a budget (`proposal.cost()`), with the canonical CBOR form of
   the unit. It is null for each other operation.
+- `state` is the changed authority, in order: `[key, version, data]` for each write of a grant or policy record,
+  `[key, version, null]` for each write of an agent record, whose data can name a person, and `[key, null, null]` for
+  each end of one. `store::audit_state(&record, limits)` reads the audit time and
+  this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
 
 The two records have no end. The binding writes both with `store::retained`, which sets the end of each one to the
 estimate of `audit.time` plus its retention, or to `Duration::MAX` when the sum is past it. A store that keeps coarser

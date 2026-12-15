@@ -1610,15 +1610,9 @@ impl Agents {
         grant::enter(proposal, &self.authority, identity, route)
     }
 
-    /// The key of the anchor record of the agents of `owner`: [`Kind::Agent`] with the SHA-256 digest of the canonical
-    /// CBOR form `["rsauthnz.agent.anchor.1", authority, owner]`.
+    /// The key of the anchor record of the agents of `owner` ([`anchor_key`]).
     pub(crate) fn anchor_key(&self, owner: &Id<Human>) -> Key {
-        let digest = crypto::sha256(&encode(&[
-            Value::Text(ANCHOR_FORM),
-            self.authority.to_cbor(),
-            owner.to_cbor(),
-        ]));
-        Kind::Agent.key(&digest).expect("a key of 33 bytes is valid")
+        anchor_key(&self.authority, owner)
     }
 
     /// The anchor record of the agents of `owner` for a new identity: its current version, or a new version from
@@ -1881,3 +1875,14 @@ impl core::error::Error for Error {}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;
+
+/// The key of the anchor record of the agents of `owner` under `authority`: [`Kind::Agent`] with the SHA-256 digest of
+/// the canonical CBOR form `["rsauthnz.agent.anchor.1", authority, owner]`. A one stop of the owner writes it.
+pub(crate) fn anchor_key(authority: &Id<Authority>, owner: &Id<Human>) -> Key {
+    let digest = crypto::sha256(&encode(&[
+        Value::Text(ANCHOR_FORM),
+        authority.to_cbor(),
+        owner.to_cbor(),
+    ]));
+    Kind::Agent.key(&digest).expect("a key of 33 bytes is valid")
+}

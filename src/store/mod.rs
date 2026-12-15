@@ -93,7 +93,7 @@ impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
 impl<R: core::error::Error, S: core::error::Error> core::error::Error for Failure<R, S> {}
 
 /// The first item of the CBOR form of an audit record. Its number changes with the form.
-const AUDIT_FORM: &str = "rsauthnz.store.audit.3";
+const AUDIT_FORM: &str = "rsauthnz.store.audit.4";
 
 /// The kind of a record in the store. The first byte of the key of a record names its kind ([`Kind::key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1289,8 +1289,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 }
 
 /// The audit record of `proposal`, which its commit writes. Its key is [`Kind::Audit`] with the operation identity,
-/// so [`Store::read`] finds the audit of a commit. Its record form is the CBOR array `["rsauthnz.store.audit.3",
-/// actor, owner, action, time, keys, cost]`:
+/// so [`Store::read`] finds the audit of a commit. Its record form is the CBOR array `["rsauthnz.store.audit.4",
+/// actor, owner, action, time, keys, cost, state]`:
 ///
 /// - `actor` and `action` are the canonical forms of [`Audit::actor`](transition::Audit::actor) and
 ///   [`Audit::action`](transition::Audit::action).
@@ -1301,6 +1301,10 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 ///   another source.
 /// - `keys` is the key of each change of the proposal, in order.
 /// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
+/// - `state` is the changed authority of the proposal, in order: `[key, version, data]` for each write of a
+///   [`Kind::Grant`] or [`Kind::Policy`] record, `[key, version, null]` for each write of a [`Kind::Agent`] record, whose
+///   data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of
+///   the audit stream gives the authority at each time ([`crate::grant::History`]).
 ///
 /// The record has no end: [`retained`] sets it.
 ///
@@ -1340,6 +1344,24 @@ pub fn audit_record(proposal: &Proposal) -> (Key, Record) {
         proposal.cost().map_or(Value::Null, |(unit, cost)| {
             Value::Array(vec![unit.to_cbor(), Value::Unsigned(cost)])
         }),
+        Value::Array(
+            proposal
+                .changes()
+                .iter()
+                .filter_map(|change| {
+                    let kind = Kind::of(change.key())?;
+                    let (version, data) = match change {
+                        Change::Write { version, data, .. } if kind != Kind::Agent => {
+                            (version.to_cbor(), Value::Bytes(data))
+                        }
+                        Change::Write { version, .. } => (version.to_cbor(), Value::Null),
+                        Change::End(_) => (Value::Null, Value::Null),
+                    };
+                    matches!(kind, Kind::Grant | Kind::Policy | Kind::Agent)
+                        .then(|| Value::Array(vec![Value::Bytes(change.key().as_bytes()), version, data]))
+                })
+                .collect(),
+        ),
     ]);
     let key = Kind::Audit
         .key(proposal.operation().id.as_bytes())
@@ -1375,6 +1397,61 @@ pub fn retained(proposal: &Proposal, retention: Retention) -> [(Key, Record); 2]
         ended(audit_record(proposal), retention.audit),
         ended(outcome_record(proposal), retention.outcome),
     ]
+}
+
+/// A change of authority in an audit record: the record that the commit wrote at the key, with no data for a
+/// [`Kind::Agent`] record, or `None` for its end.
+pub type Changed = (Key, Option<Record>);
+
+/// The audit time of an audit record of [`audit_record`] and its changed authority. `None` for a record of another
+/// form.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn audit_state(record: &Record, limits: Limits) -> Option<(Duration, Vec<Changed>)> {
+    let Ok(Value::Array(items)) = cbor::decode(&record.data, limits) else {
+        return None;
+    };
+    let [
+        Value::Text(AUDIT_FORM),
+        _,
+        _,
+        _,
+        Value::Array(time),
+        _,
+        _,
+        Value::Array(state),
+    ] = items.as_slice()
+    else {
+        return None;
+    };
+    let [Value::Array(estimate), ..] = time.as_slice() else {
+        return None;
+    };
+    let [Value::Unsigned(secs), Value::Unsigned(nanos)] = estimate.as_slice() else {
+        return None;
+    };
+    let time = Duration::new(*secs, u32::try_from(*nanos).ok()?);
+    let changes = state.iter().map(|change| {
+        let Value::Array(change) = change else { return None };
+        match change.as_slice() {
+            [Value::Bytes(key), Value::Null, Value::Null] => Some((Key::new(key).ok()?, None)),
+            [Value::Bytes(key), version, data] => Some((
+                Key::new(key).ok()?,
+                Some(Record {
+                    version: AuthorityVersion::from_cbor(version).ok()?,
+                    end: None,
+                    data: match data {
+                        Value::Bytes(data) => (*data).into(),
+                        Value::Null => Box::default(),
+                        _ => return None,
+                    },
+                }),
+            )),
+            _ => None,
+        }
+    });
+    Some((time, changes.collect::<Option<_>>()?))
 }
 
 /// The intent records of `proposal`, which its commit writes: the key of each intent is its operation identity and its

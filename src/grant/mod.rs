@@ -43,6 +43,7 @@ use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Propo
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
+pub use self::history::History;
 pub use self::hold::{
     Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PENDING_MAX, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement,
 };
@@ -50,6 +51,7 @@ pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 
 pub(crate) mod budget;
 mod credential;
+mod history;
 pub mod hold;
 mod usage;
 

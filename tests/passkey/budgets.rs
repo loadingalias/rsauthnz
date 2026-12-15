@@ -279,7 +279,7 @@ fn a_charge_alone_commits_before_the_effect_and_its_audit_keeps_the_cost() {
     };
     let unit = eur();
     assert_eq!(
-        items.last(),
+        items.get(6),
         Some(&Value::Array(vec![unit.to_cbor(), Value::Unsigned(40)]))
     );
 }

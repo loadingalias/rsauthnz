@@ -15,7 +15,8 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{
-    self, Approval, Draft, Error, Failure, Grant, Grants, LIFETIME_MAX, Listed, PERIOD_MIN, Page, Permission, Usage,
+    self, Approval, Draft, Error, Failure, Grant, Grants, History, LIFETIME_MAX, Listed, PERIOD_MIN, Page, Permission,
+    Usage,
 };
 use rsauthnz::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource, Workload};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
@@ -787,7 +788,7 @@ fn the_audit_of_an_operation_of_an_agent_names_the_agent_and_its_owner() {
     assert_eq!(
         items[..4],
         [
-            Value::Text("rsauthnz.store.audit.3"),
+            Value::Text("rsauthnz.store.audit.4"),
             agent.to_cbor(),
             alice().to_cbor(),
             read.to_cbor()
@@ -1073,3 +1074,77 @@ mod signature;
 mod stop;
 #[path = "stored.rs"]
 mod stored;
+
+/// Contract (A734): a replay of the audit stream gives the live grants at each time, through an issue, a change, a
+/// revocation, and the one stop of the owner, and a grant ends at its deadline. Before the start of the history, and after a gap of the stream, the
+/// answer is unknown.
+#[test]
+fn a_replay_of_the_audit_stream_gives_the_live_grants_at_each_time() {
+    let mut grantor = Grantor::new();
+    let memory = &mut grantor.world.site.node.memory;
+    let policy = rsauthnz::store::policy_key(grantor.policy.version.owner());
+    let base = ready(rsauthnz::store::Store::read(memory, &policy))
+        .unwrap()
+        .expect("the policy record");
+    let start = History::new(authority(), time(29), [(policy, base)]);
+    let (access, fresh) = grantor.world.session();
+    let read = [permission("repo-x", "repo.read")];
+    let audit = |proposal: &Proposal| Kind::Audit.key(proposal.operation().id.as_bytes()).expect("a key");
+    let mut audits = Vec::new();
+    for seconds in [30, 34] {
+        let (proposal, plan, _) = grantor.propose(&fresh, &read, time(3600), seconds).expect("a grant");
+        audits.push(audit(&proposal));
+        assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    }
+    let (proposal, plan) = grantor.revocation(&access, 40).expect("a revocation");
+    audits.push(audit(&proposal));
+    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    let (proposal, plan, _) = grantor.propose(&fresh, &read, time(3600), 42).expect("a grant");
+    audits.push(audit(&proposal));
+    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    let (proposal, plan) = grantor.stop(&access, 44).expect("a stop");
+    audits.push(audit(&proposal));
+    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    let memory = &mut grantor.world.site.node.memory;
+    let audits: Vec<_> = audits
+        .iter()
+        .map(|key| {
+            ready(rsauthnz::store::Store::read(memory, key))
+                .unwrap()
+                .expect("an audit record")
+        })
+        .collect();
+    let revisions = |history: &History, seconds| {
+        history
+            .grants(time(seconds))
+            .map(|grants| grants.iter().map(|grant| grant.revision).collect::<Vec<_>>())
+    };
+
+    let mut history = start.clone();
+    for audit in &audits {
+        history.apply(audit).expect("an audit record");
+    }
+    assert_eq!(revisions(&history, 28), None, "before the start");
+    assert_eq!(revisions(&history, 29), Some(vec![]));
+    let (Some(first), Some(changed)) = (revisions(&history, 31), revisions(&history, 35)) else {
+        panic!("the grant at 31 and at 35");
+    };
+    assert!(
+        first.len() == 1 && changed.len() == 1 && first != changed,
+        "{first:?} {changed:?}"
+    );
+    assert_eq!(revisions(&history, 41), Some(vec![]), "after the revocation");
+    assert_eq!(revisions(&history, 43).map(|again| again.len()), Some(1));
+    assert_eq!(revisions(&history, 45), Some(vec![]), "after the one stop");
+
+    // With no revocation in the stream, the grant ends at its deadline. After a gap, no time is known.
+    let mut partial = start;
+    for audit in &audits[..2] {
+        partial.apply(audit).expect("an audit record");
+    }
+    assert_eq!(revisions(&partial, 41), Some(changed.clone()));
+    assert_eq!(revisions(&partial, 3600), Some(vec![]), "at the deadline");
+    partial.gap();
+    assert_eq!(revisions(&partial, 34), Some(changed));
+    assert_eq!(revisions(&partial, 35), None, "after the gap");
+}
