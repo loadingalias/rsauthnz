@@ -1,0 +1,41 @@
+# Problem types
+
+Each refusal of the HTTP binding is a problem response of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457), with
+the content type `application/problem+json`. Its `recovery` member names the action of the client
+([Handle a problem](browser-adapter.md#handle-a-problem)). Most refusals have no `type` member: they mean no more than
+their status and their recovery.
+
+A refusal with a cause beyond its recovery also has a `type`: this page with the name of the cause as its fragment,
+such as `https://github.com/loadingalias/rsauthnz/blob/main/docs/content/problems.md#name-taken`. Compare it as text,
+and never fetch it. In Rust, `Recover::cause` gives the cause (`rsauthnz::transition::Cause`), and
+`rsauthnz_http::TYPES` is the base of each type. In the browser, `Problem.type` gives it.
+
+A type concerns only the authority of the caller or its own journey, so no type tells a caller whether another
+account exists. A type never changes after the first release.
+
+## approval-required
+
+The scope needs a one-use approval of its owner, and holds none. The recovery is `refuse`. The agent requests an
+approval of the operation, and sends the request again after the owner approves it
+([Approve one operation](operation-approval.md)).
+
+## approval-denied
+
+The owner denied an approval of the agent. After the denial itself, the recovery is `refuse`: the agent stops the
+operation. During the cool-down after a denial, the recovery is `restart`: the agent can ask again after it ends.
+
+## budget-spent
+
+The cost of the operation is over the rest of its budget in the current window, so nothing was charged. The recovery
+is `refuse`. The agent waits for the next window, or the owner raises the limit ([Set a budget](grants.md#set-a-budget)).
+
+## grant-ended
+
+The grant of the agent, or its credential, ended: it passed its deadline, or the owner revoked it. The recovery is
+`refuse`. The agent gets a new credential, or asks its owner for a new grant
+([Get an agent credential](grants.md#get-an-agent-credential)).
+
+## name-taken
+
+Another account holds the name. The recovery is `refuse`. The person chooses another name. A sign-up shows which names
+are taken by nature, so the type tells no more than the journey.

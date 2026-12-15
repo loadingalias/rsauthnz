@@ -81,7 +81,7 @@ use crate::retire;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, READ_KEYS_MAX, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
 /// The longest lifetime of a pending instance: 5 minutes.
 pub const LIFETIME_MAX: Duration = Duration::from_secs(5 * 60);
@@ -1361,6 +1361,16 @@ impl Recover for Error {
             | Self::Form
             | Self::Record
             | Self::Time(_) => Recovery::Refuse,
+        }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        match self {
+            Self::Denied | Self::CoolDown(_) => Some(Cause::ApprovalDenied),
+            Self::Transition(error) => error.cause(),
+            Self::Passkey(error) => error.cause(),
+            Self::Grant(error) => error.cause(),
+            _ => None,
         }
     }
 }

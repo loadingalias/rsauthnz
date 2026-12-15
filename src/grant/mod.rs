@@ -39,7 +39,7 @@ use crate::store::driver::record;
 use crate::store::driver::{self, Driver, Plan};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
@@ -1056,6 +1056,15 @@ impl Recover for Error {
             Self::Driver(error) => error.recovery(),
             Self::Floor => Recovery::Restart,
             _ => Recovery::Refuse,
+        }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        match self {
+            Self::Spent => Some(Cause::BudgetSpent),
+            Self::Expired | Self::NoGrant => Some(Cause::GrantEnded),
+            Self::Transition(error) => error.cause(),
+            _ => None,
         }
     }
 }

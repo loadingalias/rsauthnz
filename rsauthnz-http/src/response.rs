@@ -4,7 +4,7 @@ use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFT
 use http::{Response, StatusCode};
 use rsauthnz::agent::POLL_INTERVAL;
 use rsauthnz::passkey::RelyingParty;
-use rsauthnz::transition::{Recover, Recovery};
+use rsauthnz::transition::{Cause, Recover, Recovery};
 
 use crate::{CookieName, Error, Refusal, Site};
 
@@ -121,6 +121,11 @@ pub fn redirect(path: &str) -> Result<Response<Vec<u8>>, Refusal> {
     Ok(response)
 }
 
+/// The base of each problem type: the name of a [`Cause`] follows it. The URI resolves to the documentation of the
+/// type, and a client compares it as text and never dereferences it ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)).
+/// A refusal with no cause sends no type, which means `about:blank`: no more than its status and its recovery.
+pub const TYPES: &str = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/problems.md#";
+
 /// The problem response of `recovery`, such as the recovery of a transition outcome
 /// ([`Outcome::recovery`](rsauthnz::transition::Outcome::recovery)):
 ///
@@ -209,6 +214,9 @@ pub enum Problem {
     Refusal(Refusal),
     /// An operation refused, with the recovery of the client.
     Recovery(Recovery),
+    /// An operation refused with a cause beyond its recovery: the response of the recovery, whose body also names the
+    /// problem type of the cause ([`TYPES`]).
+    Caused(Recovery, Cause),
     /// The session cookie of this name serves no session: its value is not valid, or its session is unknown, ended, or
     /// reused. The client is signed out, and only the server can clear an `HttpOnly` cookie.
     SignedOut(CookieName),
@@ -235,6 +243,12 @@ impl Problem {
         match self {
             Self::Refusal(refusal) => refusal.response(),
             Self::Recovery(recovery) => problem(recovery),
+            Self::Caused(recovery, cause) => {
+                let mut response = problem(recovery);
+                let rest = response.body()[1..].to_vec();
+                *response.body_mut() = [format!(r#"{{"type":"{TYPES}{}","#, cause.name()).into_bytes(), rest].concat();
+                response
+            }
             Self::SignedOut(name) => {
                 let mut response = problem(Recovery::Refuse);
                 site.clear_session(response.headers_mut(), name);
@@ -264,7 +278,10 @@ impl From<Refusal> for Problem {
 
 impl<E: Recover> From<E> for Problem {
     fn from(error: E) -> Self {
-        Self::Recovery(error.recovery())
+        match error.cause() {
+            Some(cause) => Self::Caused(error.recovery(), cause),
+            None => Self::Recovery(error.recovery()),
+        }
     }
 }
 

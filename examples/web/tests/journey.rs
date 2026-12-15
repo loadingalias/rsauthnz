@@ -69,6 +69,12 @@ async fn an_unfinished_sign_up_leaves_the_name_available_and_only_one_finish_cla
     let account = site.account(&mut second).await;
     assert!(account.body.contains(&base64url(&accepted.id)));
     assert!(!account.body.contains(&base64url(&late.id)));
+
+    // A new sign-up of the claimed name names its cause, so the page can ask for another name.
+    let taken = site.send(&mut first, "POST", ceremony.0, name).await;
+    assert_eq!(taken.status, StatusCode::FORBIDDEN);
+    let typed = format!(r#"{{"type":"{}name-taken","recovery":"refuse"}}"#, rsauthnz_http::TYPES);
+    assert_eq!(taken.body, typed);
 }
 
 #[tokio::test]
@@ -375,12 +381,14 @@ async fn a_new_account_name_needs_a_fresh_verification_and_the_next_options_give
     let body = br#"{"name":"ally","displayName":"Ally"}"#;
     assert_eq!(rename(&mut browser, body).await, refused("verify"));
 
-    // With a fresh verification, a name of another account and a display name over its bound refuse.
+    // With a fresh verification, a name of another account refuses with its cause, and a display name over its bound
+    // refuses.
     site.sign_in(&mut browser, &passkey, handle).await;
+    let taken = format!(r#"{{"type":"{}name-taken","recovery":"refuse"}}"#, rsauthnz_http::TYPES);
+    let other = rename(&mut browser, br#"{"name":"bob","displayName":"Ally"}"#).await;
+    assert_eq!(other, (StatusCode::FORBIDDEN, taken));
     let long = format!(r#"{{"name":"ally","displayName":"{}"}}"#, "x".repeat(257));
-    for wrong in [br#"{"name":"bob","displayName":"Ally"}"#.as_slice(), long.as_bytes()] {
-        assert_eq!(rename(&mut browser, wrong).await, refused("refuse"));
-    }
+    assert_eq!(rename(&mut browser, long.as_bytes()).await, refused("refuse"));
     assert_eq!(rename(&mut browser, body).await, renamed("ally", "Ally"));
 
     // The account page gives the new names to `signalRenamed`, and the recovery options of the new name give them to

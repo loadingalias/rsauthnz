@@ -9,7 +9,7 @@ use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::RelyingParty;
 use rsauthnz::session::Identifier;
-use rsauthnz::transition::Recovery;
+use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz_http::{
     CookieName, Error, Problem, RELATED_ORIGINS, Refusal, SameSite, Site, browser_module, json, machine_json, problem,
     redirect, related_origins,
@@ -513,4 +513,15 @@ fn an_error_response_holds_only_its_recovery() {
         assert_eq!(response.headers().get("retry-after").is_some(), status == 503);
     }
     assert_eq!(Problem::Busy.response(&site).headers()["retry-after"], "1");
+}
+
+/// Contract (A732): each problem type resolves to its heading on the problems page, and each heading of the page names a
+/// type. A client reads the page from the type URI, so a type with no heading leaves it with no documentation.
+#[test]
+fn each_problem_type_has_its_heading_on_the_problems_page() {
+    let page = include_str!("../../docs/content/problems.md");
+    let headings: Vec<&str> = page.lines().filter_map(|line| line.strip_prefix("## ")).collect();
+    let names: Vec<&str> = Cause::ALL.iter().map(|cause| cause.name()).collect();
+    assert_eq!(headings, names);
+    assert!(rsauthnz_http::TYPES.ends_with("/docs/content/problems.md#"));
 }

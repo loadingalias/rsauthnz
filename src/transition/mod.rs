@@ -869,12 +869,62 @@ pub enum Error {
     Cost,
 }
 
+/// The meaning of a refusal beyond its [`Recovery`], for a caller that acts on it, such as an agent. A binding sends it
+/// as the problem type of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457). A refusal with no cause means no more
+/// than its recovery. A cause concerns only the authority of the caller or its own journey, so it tells no caller
+/// whether another account exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Cause {
+    /// The scope needs a one-use approval of the owner: request one ([`crate::approval`]).
+    ApprovalRequired,
+    /// The owner denied an approval of the agent: stop the operation, or ask again after the cool-down.
+    ApprovalDenied,
+    /// The cost is over the rest of the budget in its window: wait for the next window, or ask the owner.
+    BudgetSpent,
+    /// The grant or the credential of the agent ended: ask the owner for a new grant, or get a new credential.
+    GrantEnded,
+    /// Another account holds the name: choose another one.
+    NameTaken,
+}
+
+impl Cause {
+    /// Each cause.
+    pub const ALL: [Self; 5] = [
+        Self::ApprovalRequired,
+        Self::ApprovalDenied,
+        Self::BudgetSpent,
+        Self::GrantEnded,
+        Self::NameTaken,
+    ];
+
+    /// The name of the cause, which never changes after the first release.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "approval-required",
+            Self::ApprovalDenied => "approval-denied",
+            Self::BudgetSpent => "budget-spent",
+            Self::GrantEnded => "grant-ended",
+            Self::NameTaken => "name-taken",
+        }
+    }
+}
+
 /// The recovery of a refusal: the action of its caller. Each error that a request can reach implements it, so a
 /// binding maps each one to its response in one place, such as `rsauthnz_http::Problem`.
 pub trait Recover {
     /// The recovery of the caller after this refusal.
     #[must_use]
     fn recovery(&self) -> Recovery;
+
+    /// The cause of this refusal beyond its recovery, or `None`. An error that wraps another one gives its cause.
+    #[must_use]
+    fn cause(&self) -> Option<Cause> {
+        None
+    }
 }
 
 impl Recover for Error {
@@ -897,6 +947,10 @@ impl Recover for Error {
             | Self::Approval
             | Self::Cost => Recovery::Refuse,
         }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        matches!(self, Self::Approval).then_some(Cause::ApprovalRequired)
     }
 }
 

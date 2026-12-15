@@ -173,7 +173,7 @@ use crate::evidence::Evidence;
 use crate::id::{Action, AuthorityVersion, Id, Principal, Resource};
 use crate::store::Store;
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Dependency, Proposal, Recover, Recovery};
+use crate::transition::{self, Cause, Dependency, Proposal, Recover, Recovery};
 
 /// The failure of a check that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Refusal, E>;
@@ -510,6 +510,10 @@ impl Recover for Refusal {
     /// [`Recovery::Refuse`]: each refusal refuses again until the evidence, the policy, or its records change.
     fn recovery(&self) -> Recovery {
         Recovery::Refuse
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        matches!(self, Self::Expired).then_some(Cause::GrantEnded)
     }
 }
 

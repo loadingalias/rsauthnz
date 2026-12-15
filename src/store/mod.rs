@@ -50,7 +50,7 @@ use crate::crypto;
 use crate::id::{Authority, AuthorityVersion, Id};
 use crate::limits::Limits;
 use crate::time::{Reading, ReadingSource, TimeError};
-use crate::transition::{self, Change, Key, Operation, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Cause, Change, Key, Operation, OperationId, Proposal, Recover, Recovery};
 
 pub mod driver;
 pub mod journal;
@@ -71,6 +71,13 @@ impl<R: Recover, S> Recover for Failure<R, S> {
         match self {
             Self::Refused(error) => error.recovery(),
             Self::Store(_) => Recovery::Restart,
+        }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        match self {
+            Self::Refused(error) => error.cause(),
+            Self::Store(_) => None,
         }
     }
 }

@@ -3,13 +3,15 @@
 
 /** A refusal, or an outcome that the browser cannot know. `recovery` is the action of the page: "restart" (start
  * again), "check" (load the current state, and never send the request again), "verify" (sign in again, then start the
- * change again), or "refuse" (stop). `status` is the HTTP status, or 0 with no response. */
+ * change again), or "refuse" (stop). `status` is the HTTP status, or 0 with no response. `type` is the problem type of
+ * a refusal with a cause, such as a URI that ends in `#name-taken`, or undefined. */
 export class Problem extends Error {
-  constructor(recovery, status) {
+  constructor(recovery, status, type) {
     super(`rsauthnz: ${recovery} (${status})`);
     this.name = "Problem";
     this.recovery = recovery;
     this.status = status;
+    this.type = type;
   }
 }
 
@@ -295,5 +297,5 @@ async function answer(response) {
   }
   const problem = await response.json().catch(() => ({}));
   const known = ["restart", "check", "verify", "forget"].includes(problem.recovery);
-  throw new Problem(known ? problem.recovery : "refuse", response.status);
+  throw new Problem(known ? problem.recovery : "refuse", response.status, problem.type);
 }

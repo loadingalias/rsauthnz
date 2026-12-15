@@ -171,7 +171,7 @@ use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
 use crate::text;
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, OperationId, Prepared, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Change, Dependency, OperationId, Prepared, Proposal, Recover, Recovery};
 
 pub use self::providers::{PROVIDERS, Provider};
 
@@ -2433,6 +2433,14 @@ impl Recover for Error {
             Self::Transition(error) => error.recovery(),
             Self::Session(error) => error.recovery(),
             _ => Recovery::Refuse,
+        }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        match self {
+            Self::Taken => Some(Cause::NameTaken),
+            Self::Transition(error) => error.cause(),
+            _ => None,
         }
     }
 }

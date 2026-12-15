@@ -86,7 +86,8 @@ use http::header::{AsHeaderName, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, O
 
 pub use cookie::CookieName;
 pub use response::{
-    Problem, RELATED_ORIGINS, approval_component, browser_module, json, problem, redirect, related_origins, waiting,
+    Problem, RELATED_ORIGINS, TYPES, approval_component, browser_module, json, problem, redirect, related_origins,
+    waiting,
 };
 pub use routes::Routes;
 pub use signature::{add_signature, signature_draft, verify_signature};

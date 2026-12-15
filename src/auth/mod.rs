@@ -110,7 +110,9 @@ use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Poli
 use crate::store::driver::{self, Driver, Plan, Status};
 use crate::store::{self, Journal, Kind, Profile, Store};
 use crate::time::Reading;
-use crate::transition::{self, Audit, Change, Dependency, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
+use crate::transition::{
+    self, Audit, Cause, Change, Dependency, OperationId, Outcome, Proposal, Receipt, Recover, Recovery,
+};
 
 /// The custody ID of the site secret of the [`Auth`] with the relying-party ID `rp_id`: the first 16 bytes of the
 /// SHA-256 digest of `rsauthnz.custody.site-secret.1`, one zero byte, and `rp_id`. Each site has its own ID, so two
@@ -1580,6 +1582,17 @@ impl<E> Recover for Error<E> {
             Self::Native(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Outcome(recovery) => *recovery,
+        }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        match self {
+            Self::Passkey(error) => error.cause(),
+            Self::Grant(error) => error.cause(),
+            Self::Approval(error) => error.cause(),
+            Self::Authorization(error) => error.cause(),
+            Self::Transition(error) => error.cause(),
+            _ => None,
         }
     }
 }

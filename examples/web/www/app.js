@@ -50,6 +50,7 @@ async function run(action, formId) {
     }
   } catch (error) {
     if (error instanceof Problem && error.status === 503) show("The server is busy. Try again in a moment.");
+    else if (error instanceof Problem && error.type?.endsWith("#name-taken")) show("Another account has this name. Choose another name.");
     else if (error instanceof Problem && error.recovery === "refuse" && formId === "sign-up") {
       show("Sign-up could not finish. If you already saved a passkey, select Sign in with a passkey.");
     } else if (error instanceof Problem && error.recovery === "refuse" && formId === "sign-in") {

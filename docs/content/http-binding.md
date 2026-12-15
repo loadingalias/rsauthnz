@@ -341,6 +341,7 @@ itself. On `Err(problem)`, return `problem.response(&site)`.
 | --- | --- |
 | `Refusal(refusal)` | `refusal.response()` |
 | `Recovery(recovery)` | `problem(recovery)` |
+| `Caused(recovery, cause)` | `problem(recovery)`, whose body also has the `type` of the cause, such as `{"type":"…/problems.md#name-taken","recovery":"refuse"}`: `?` gives it from an error whose `Recover::cause` is not `None` ([Problem types](problems.md)) |
 | `Unauthorized { token }` | `401` with the challenge of RFC 9728, which names the resource metadata of the site, `invalid_token` when the request had a token, and the `DPoP` scheme with its algorithms: `routes.agent` gives it for a request with no valid credential, and for a `DPoP` request whose proof refuses or whose token binds another key |
 | `Busy` | `503` with `Retry-After: 1` and the body of `problem(Recovery::Restart)`: give it when the host has no room for the request, or when its custody cannot serve now. Nothing committed, so the client can send the request again ([the limits of the web example](web-example.md#limits)) |
 | `SignedOut(name)` | `problem(Recovery::Refuse)`, and the cookie `name` cleared: give it when the session cookie is not valid, or its session is unknown, ended, or reused ([Check each request](sessions.md#check-each-request)) |
