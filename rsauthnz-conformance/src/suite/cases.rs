@@ -5,6 +5,7 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use rsauthnz::limits::Limits;
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::journal::{self, Append, Body, End, Floor, History, Mark};
 use rsauthnz::store::{
     Clock, Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, Raise, commit_size, intent_records,
@@ -1872,13 +1873,13 @@ pub(super) async fn restore_journal<S: Subject>(binding: S) -> Checked {
     )
 }
 
-/// The commit `name` of a new session with the next value of the session counter, and that value.
-async fn release<S: Subject>(run: &mut Run<S>, name: &str) -> Result<u64, String> {
+/// The commit `name` of a new session with the next stamp of the driver, and that stamp.
+async fn release<S: Subject>(run: &mut Run<S>, name: &str) -> Result<Stamp, String> {
     let value = run
         .driver
         .allocate()
-        .map_err(|error| format!("the driver gave no counter value: {error}"))?;
-    let proposal = Build::new(name).writes(&key(Kind::Session, name), value).done();
+        .map_err(|error| format!("the driver gave no stamp: {error}"))?;
+    let proposal = Build::new(name).writes(&key(Kind::Session, name), value.clock).done();
     run.commit(proposal, Plan::default(), "a session").await?;
     Ok(value)
 }
@@ -1893,8 +1894,11 @@ pub(super) async fn restore_floors<S: Subject>(binding: S) -> Checked {
     run.restore(&newer).await?;
     released.push(release(&mut run, "f-3").await?);
     ensure(
-        released.array_windows().all(|[earlier, later]| earlier < later),
-        "a restore released a counter value that an earlier commit released",
+        released
+            .iter()
+            .enumerate()
+            .all(|(at, stamp)| !released[..at].contains(stamp)),
+        "a restore released a stamp that an earlier commit released",
     )
 }
 

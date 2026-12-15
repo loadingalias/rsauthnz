@@ -14,8 +14,8 @@ gives the explicit path, on the same mechanisms.
 - An agent identity has at most one **grant** ([Enroll an agent](agent-enrollment.md)). The grant names the agent, its
   owner, the **audiences** (the services that accept the agent), the **permissions** (an action on a resource, both
   identifiers of the application), a **deadline**, and the policy version of its issue.
-- Each issue and each change writes a new **revision**. The counter of the commit driver numbers it, so a restore never
-  gives one revision number twice.
+- Each issue and each change writes a new **revision**: a stamp of the commit driver, so no restore and no other
+  server gives one revision twice.
 - A grant keeps only the requested permissions that the owner holds at the issue. Thus it never exceeds what the owner
   approved or what the owner holds.
 - **Effective access** is the grant intersected with the current authority of the owner. Each check of a use resolves
@@ -63,7 +63,7 @@ gives the explicit path, on the same mechanisms.
 3. Call `grants.issue(store, &fresh, &agent, &draft, &policy, now, random, &mut driver)`. It gives
    `(proposal, plan, grant)`. Commit the proposal with its plan.
 4. After the accepted commit, show the `Grant`. Its `permissions` are the ones that the grant keeps, and its
-   `revision` is the number of the revision.
+   `revision` is the stamp of the revision.
 
 The commit reads the session of the verification, the agent identity, the policy version, and the current grant or its
 absence. So a sign-out, a revocation of the agent, a policy change, or a second change between the issue and its
@@ -288,7 +288,8 @@ a request whose signed parts changed refuses.
 3. Sign a proof of possession with the key of the credential over `rsauthnz::auth::call_challenge(&call)`. The proof
    serves only that call.
 4. Send `[credential, proof, call]` as `application/cbor`. The answer is the hold as JSON, or `null` for a lookup of no
-   hold.
+   hold. Its `revision` is the text of the stamp of the grant revision: the clock, a dot, and the identity, such as
+   `"42.7"`.
 
 ### Change a budget
 

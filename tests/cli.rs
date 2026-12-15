@@ -24,6 +24,7 @@ use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Error, Failure, HostGrant, Offer, Unlink};
 use rsauthnz::passkey::RelyingParty;
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{self, Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -907,7 +908,13 @@ fn a_reading_with_no_bound_refuses_each_operation_before_its_first_read() {
         operation,
     ));
     assert_eq!(issued.err(), Some(time));
-    let pending = ready(auth.bootstrap(&mut world.memory, &value, &holder(&key), Serial(9), unbounded));
+    let pending = ready(auth.bootstrap(
+        &mut world.memory,
+        &value,
+        &holder(&key),
+        Serial(Stamp { clock: 9, identity: 1 }),
+        unbounded,
+    ));
     assert_eq!(pending.err(), Some(time));
     let reissue = ready(auth.credential(&mut world.memory, &carol, &holder(&key), unbounded));
     assert_eq!(reissue.err(), Some(time), "an administrator with no binding");

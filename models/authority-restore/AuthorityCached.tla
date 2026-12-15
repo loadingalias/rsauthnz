@@ -92,15 +92,14 @@ CachedNextIssueNone == CachedStartGroup(StartIssueNone)
 AnchorStateMaps == [Anchors -> {"absent", "live", "ended"}]
 OperationPhaseMaps == [Ops -> {"idle", "acked", "refused"} \cup InFlight \cup Crashed]
 OperationPlanMaps == [Ops -> Plans]
-OperationNumberMaps == [Ops -> Nat]
 OwnerLockMaps == [Owners -> Ops \cup {"none"}]
 OperationAnchorMaps == [Ops -> SUBSET Anchors]
 
-\* Expand only the six aliases to recover Authority's complete type predicates.
+\* Expand only the five aliases to recover Authority's complete type predicates.
 CachedSnapOK(s) ==
   /\ s.anc \in AnchorStateMaps
   /\ s.bvals \subseteq Vals /\ s.bused \subseteq Vals /\ s.bended \subseteq Vals
-  /\ s.cur \in Nat /\ s.dead \in Nat /\ s.revoked \in BOOLEAN /\ s.ctr \in Nat
+  /\ s.cur \in Nat /\ s.dead \in Nat /\ s.revoked \in BOOLEAN
   /\ s.out \subseteq Ops /\ s.left \in OperationAnchorMaps /\ s.lwm \in Seqs
 
 CachedTypeOK ==
@@ -108,14 +107,14 @@ CachedTypeOK ==
   /\ restored \in BOOLEAN
   /\ anc \in AnchorStateMaps
   /\ bvals \subseteq Vals /\ bused \subseteq Vals /\ bended \subseteq Vals
-  /\ cur \in Nat /\ dead \in Nat /\ revoked \in BOOLEAN /\ ctr \in Nat
+  /\ cur \in Nat /\ dead \in Nat /\ revoked \in BOOLEAN /\ clk \in Nat /\ node \in Nat
   /\ out \subseteq Ops /\ pend \subseteq Ops
   /\ pc \in OperationPhaseMaps
   /\ plan \in OperationPlanMaps
-  /\ art \in OperationNumberMaps
+  /\ art \in [Ops -> Nat \X Nat]
   /\ lock \in OwnerLockMaps
   /\ jEnd \in [Ops -> Seqs] /\ jCre \in [Ops -> Seqs] /\ jVoid \in [Ops -> Seqs]
-  /\ jhead \in Nat /\ jfloor \in Nat
+  /\ jhead \in Nat
   /\ DOMAIN snaps = SnapIds /\ nSnaps \in 0..NSnaps
   /\ \A i \in SnapIds : SnapOK(snaps[i])
   /\ committed \subseteq Ops

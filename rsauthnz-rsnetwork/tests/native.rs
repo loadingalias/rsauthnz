@@ -17,6 +17,7 @@ use rsauthnz::crypto::Authentication;
 use rsauthnz::id::{Id, Purpose};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::session_binding::{Challenge, Connection, Error, KeyExchange, PeerAuthentication, to_be_signed};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_rsnetwork::{Quic, Tls};
 use rscrypto::auth::MlDsa65EcdsaP256SecretKey;
@@ -62,10 +63,13 @@ impl Agent {
             Subject::Agent {
                 agent: Id::new("example", &format!("agent-{holder}")).expect("agent"),
                 owner: Id::new("example", "alice").expect("owner"),
-                revision: 1,
+                revision: Stamp { clock: 1, identity: 1 },
             },
             rsauthnz::grant::purpose(),
-            Serial(serial),
+            Serial(Stamp {
+                clock: serial,
+                identity: 1,
+            }),
             Duration::from_secs(VALID + 300),
         );
         let bytes = fixture::issued(&claims, &public, at(VALID));

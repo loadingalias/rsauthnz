@@ -848,7 +848,7 @@ async fn site<S: Store + Journal>(
             proposal.read(dependency)?;
             proposal.change(Change::Write {
                 key: check_key.clone(),
-                version: AuthorityVersion::new(site_id(), &serial.to_be_bytes()).expect("a valid coordinate"),
+                version: AuthorityVersion::new(site_id(), &serial.to_bytes()).expect("a valid coordinate"),
                 end: None,
                 data: Box::from(check.as_slice()),
             })?;

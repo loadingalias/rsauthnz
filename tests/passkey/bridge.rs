@@ -15,6 +15,7 @@ use rsauthnz::jose::dpop::Proof;
 use rsauthnz::jose::{self, Kind as JwtKind};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::driver::Plan;
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
 
@@ -620,7 +621,7 @@ fn a_bearer_token_for_an_enrolled_agent_refuses() {
         Subject::Agent {
             agent: enrolled,
             owner: alice(),
-            revision: 1,
+            revision: Stamp { clock: 1, identity: 1 },
         },
         bridge::purpose(),
         Serial(mcp.grantor.world.site.node.driver.allocate().expect("a serial")),

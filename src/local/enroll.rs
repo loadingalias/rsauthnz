@@ -44,7 +44,7 @@ use crate::crypto;
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::limits::SignatureBudget;
 use crate::session::Access;
-use crate::store::driver::Plan;
+use crate::store::driver::{Plan, Stamp};
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
 use crate::text;
@@ -169,7 +169,7 @@ impl Finish<'_> {
         proposal
             .change(Change::Write {
                 key: key.clone(),
-                version: authority.version(&self.serial.0.to_be_bytes()),
+                version: authority.version(&self.serial.0.to_bytes()),
                 end: Some(Duration::from_secs(self.expires)),
                 data,
             })
@@ -197,7 +197,7 @@ impl Finish<'_> {
         proposal
             .change(Change::Write {
                 key: key.clone(),
-                version: authority.version(&self.serial.0.to_be_bytes()),
+                version: authority.version(&self.serial.0.to_bytes()),
                 end: Some(device.expires),
                 data: encode(&[Value::Text(&device.name), Value::Bytes(&device.fingerprint)]).into_boxed_slice(),
             })
@@ -213,7 +213,7 @@ impl Finish<'_> {
             .revision
             .write(
                 &self.account,
-                authority.version(&self.serial.0.to_be_bytes()),
+                authority.version(&self.serial.0.to_bytes()),
                 Box::default(),
                 &mut proposal,
                 &mut plan,
@@ -254,7 +254,7 @@ impl Pending {
         let approved = self.approved.as_ref().map_or(Value::Null, |approval| {
             Value::Array(vec![
                 approval.account.to_cbor(),
-                Value::Unsigned(approval.serial.0),
+                approval.serial.0.to_cbor(),
                 approval.epoch.form(),
                 approval
                     .redirect
@@ -311,7 +311,7 @@ struct Capacity {
 }
 
 fn device_key(prefix: &Key, serial: Serial) -> Key {
-    Key::new(&[prefix.as_bytes(), &serial.0.to_be_bytes()].concat()).expect("a device key has 41 bytes")
+    Key::new(&[prefix.as_bytes(), &serial.0.to_bytes()].concat()).expect("a device key has at most 49 bytes")
 }
 
 /// A CLI binding holds its account revision, expiry, holder digest, and credential
@@ -761,7 +761,7 @@ impl Authority {
         let approved = match approved {
             Value::Null => None,
             Value::Array(items) => {
-                let [account, Value::Unsigned(serial), epoch, redirect] = items.as_slice() else {
+                let [account, serial, epoch, redirect] = items.as_slice() else {
                     return None;
                 };
                 let redirect = match redirect {
@@ -771,7 +771,7 @@ impl Authority {
                 };
                 Some(Approval {
                     account: Id::from_cbor(account).ok()?,
-                    serial: Serial(*serial),
+                    serial: Serial(Stamp::from_cbor(serial)?),
                     epoch: Epoch::parse(epoch)?,
                     redirect,
                 })
@@ -802,10 +802,10 @@ impl Authority {
     }
 
     /// The key of the CLI binding of `account` whose credential has the serial `serial`: the prefix of the account,
-    /// then the 8 bytes of the serial.
+    /// then the bytes of the serial.
     pub(super) fn account_binding(&self, account: &Id<Human>, serial: Serial) -> Key {
-        Key::new(&[self.account_prefix(account).as_bytes(), &serial.0.to_be_bytes()].concat())
-            .expect("a key of 41 bytes is valid")
+        Key::new(&[self.account_prefix(account).as_bytes(), &serial.0.to_bytes()].concat())
+            .expect("a key of at most 49 bytes is valid")
     }
 
     fn devices_prefix(&self, account: &Id<Human>, epoch: &Epoch) -> Key {
@@ -898,12 +898,8 @@ impl Authority {
             if expires <= latest {
                 continue;
             }
-            let serial = Serial(u64::from_be_bytes(
-                key.as_bytes()
-                    .get(33..)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or(Error::Record)?,
-            ));
+            let serial = key.as_bytes().get(33..).and_then(Stamp::from_bytes);
+            let serial = Serial(serial.ok_or(Error::Record)?);
             let form = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
             let Value::Array(fields) = form else {
                 return Err(Error::Record.into());

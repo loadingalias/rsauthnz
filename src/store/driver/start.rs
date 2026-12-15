@@ -9,15 +9,12 @@ use core::time::Duration;
 use super::help::{Reserving, Settling};
 use super::record::{self, RestoreMark};
 use super::{
-    AlphaSource, Committing, Core, Counter, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing,
-    Scanning, Settled, Status, Writing, release, written,
+    AlphaSource, Committing, Core, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing, Scanning,
+    Settled, Status, Writing, release, written,
 };
 use crate::store::journal::{self, Body, History, Mark, Reads};
 use crate::store::{Commit, Expiry, Instance, Kind, Sequence, ended_key};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
-
-/// The blocks of the counter that a start reserves: one in use and one spare.
-const BLOCKS: u64 = 2;
 
 /// The most pages of candidates in a row whose removal removes no record, while a restore ends the pending records of a
 /// kind. Such a page holds only records that a removal already removed, so the index of the binding lags. Past this
@@ -102,7 +99,7 @@ enum StartPhase {
     Open(Committing),
     /// The work of the operations that a crash of this driver cut.
     Settle(Box<Settling>),
-    /// The blocks of the counter.
+    /// The identity of this start.
     Reserve(Box<Reserving>),
     Done,
 }
@@ -395,12 +392,8 @@ impl Start {
                     core.record.restore = RestoreMark::Settled;
                     StartPhase::Settle(Box::new(Settling::new(mem::take(&mut core.abandoned))))
                 }
-                StartPhase::Settle(_) => {
-                    // The blocks of an earlier instance or of a crashed driver can be in use by no one, but a new
-                    // reservation is above each of them.
-                    core.counter = Counter::EMPTY;
-                    StartPhase::Reserve(Box::new(Reserving::new(BLOCKS)))
-                }
+                // Each start takes a new identity, so no stamp of an earlier start or instance repeats.
+                StartPhase::Settle(_) => StartPhase::Reserve(Box::new(Reserving::new())),
                 StartPhase::Reserve(_) => {
                     core.status = Status::Serving;
                     return Ok(Some(None));

@@ -1630,12 +1630,25 @@ impl Agents {
         owner: &Id<Human>,
         driver: &mut Driver,
     ) -> Result<Anchor, Failure<S::Error>> {
-        Ok(match read(store, &self.anchor_key(owner)).await? {
+        let key = self.anchor_key(owner);
+        let [held, dead] = store
+            .read_keys([&key, &crate::store::ended_key(&key)])
+            .await
+            .map_err(Failure::Store)?;
+        Ok(match held {
             Some(record) => Anchor::Current(record.version),
             None => {
-                let count = driver.allocate().map_err(Error::Driver)?;
-                let owner = encode(&[Value::Text(ANCHOR_FORM), owner.to_cbor()]);
-                Anchor::New(self.version(count, &crypto::sha256(&owner)))
+                // The anchor after a one stop is above the dead version of the stopped one.
+                if let Some(dead) = &dead {
+                    driver.observe(&dead.version);
+                }
+                let stamp = driver.allocate().map_err(Error::Driver)?;
+                let owner = crypto::sha256(&encode(&[Value::Text(ANCHOR_FORM), owner.to_cbor()]));
+                let coordinate = [&*stamp.to_bytes(), owner.as_slice()].concat();
+                Anchor::New(
+                    AuthorityVersion::new(self.authority.clone(), &coordinate)
+                        .expect("a coordinate of 48 bytes is valid"),
+                )
             }
         })
     }

@@ -34,6 +34,7 @@
 //! # use rsauthnz::cbor::Value;
 //! use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 //! use rsauthnz::credential::{Claims, Draft, Profile, ProofDraft, Serial, Subject};
+//! use rsauthnz::store::driver::Stamp;
 //! use rsauthnz::crypto::Algorithm;
 //! use rsauthnz::evidence::Method;
 //! # use rsauthnz::id::Principal;
@@ -102,7 +103,7 @@
 //!     Id::new("acme", "build-api")?,
 //!     Subject::Workload(Id::new("acme", "runner-7")?),
 //!     Id::new("acme", "workload")?,
-//!     Serial(1),
+//!     Serial(Stamp { clock: 1, identity: 1 }),
 //!     Duration::from_secs(1_800_003_600),
 //! );
 //! let draft = Draft::credential(&issuer_key, &claims, Some(PublicKey::MlDsa65EcdsaP256(&holder_public)), now)?;
@@ -144,6 +145,7 @@ use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Princip
 use crate::jose::dpop;
 use crate::limits::{Limits, SignatureBudget};
 use crate::store::Kind;
+use crate::store::driver::Stamp;
 use crate::time::Reading;
 use crate::transition::{self, Change, Dependency, Key, Prepared, Proposal};
 
@@ -181,7 +183,7 @@ const PURPOSE: u64 = 65_538;
 const PROOF_CREDENTIAL: u64 = 65_539;
 /// The challenge of the verifier that a proof binds (-65541).
 const PROOF_CHALLENGE: u64 = 65_540;
-/// The revision of the grant of an agent (-65542): an unsigned integer.
+/// The revision of the grant of an agent (-65542): its stamp ([`Stamp::to_cbor`]).
 const GRANT: u64 = 65_541;
 
 /// The claims of a credential or a receipt. Issuance writes them, and verification gives them back.
@@ -248,7 +250,7 @@ pub enum Subject {
         owner: Id<Human>,
         /// The revision of the grant ([`crate::grant::Grant::revision`]). A check of a request of the agent refuses
         /// another revision ([`crate::authz::check_agent`]).
-        revision: u64,
+        revision: Stamp,
     },
 }
 
@@ -273,22 +275,22 @@ impl Subject {
     }
 }
 
-/// The serial of an artifact. `cti` holds it as 8 bytes, with the most significant byte first. Take it from a counter
-/// of the store ([`Driver::allocate`](crate::store::driver::Driver::allocate)), so that a restore never gives one
-/// serial twice.
+/// The serial of an artifact: a stamp of the commit driver
+/// ([`Driver::allocate`](crate::store::driver::Driver::allocate)), so that no restore and no other driver gives one
+/// serial twice. `cti` holds the bytes of the stamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Serial(pub u64);
+pub struct Serial(pub Stamp);
 
-/// The key of the issuance record of the artifact with the serial `serial`: [`Kind::Credential`] with the 8 bytes of
-/// the serial, the most significant byte first. The transition that issues an artifact writes it
-/// ([`Draft::record`]), so one serial gives at most one artifact.
+/// The key of the issuance record of the artifact with the serial `serial`: [`Kind::Credential`] with the bytes of the
+/// serial. The transition that issues an artifact writes it ([`Draft::record`]), so one serial gives at most one
+/// artifact.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn record_key(serial: Serial) -> Key {
     Kind::Credential
-        .key(&serial.0.to_be_bytes())
-        .expect("a key of 9 bytes is valid")
+        .key(&serial.0.to_bytes())
+        .expect("a key of at most 17 bytes is valid")
 }
 
 /// The issuance record of an artifact: the record that the transition that issues it writes.
@@ -318,7 +320,7 @@ impl Issuance {
         .expect("the form has no map and no simple value");
         Self {
             key: record_key(claims.serial),
-            version: AuthorityVersion::new(claims.issuer.clone(), &claims.serial.0.to_be_bytes())
+            version: AuthorityVersion::new(claims.issuer.clone(), &claims.serial.0.to_bytes())
                 .expect("an 8-byte coordinate is valid"),
             end: Duration::from_secs(expires),
             data: data.into_boxed_slice(),
@@ -804,7 +806,7 @@ impl Profile {
         else {
             return Err(Error::Claims);
         };
-        let serial = Serial(u64::from_be_bytes((*serial).try_into().map_err(|_| Error::Claims)?));
+        let serial = Serial(Stamp::from_bytes(serial).ok_or(Error::Claims)?);
         let (mut subject, mut owner, mut grant, mut purpose) = (None, None, None, None);
         // The decoder refused equal keys, so each claim has one value.
         for (key, value) in other {
@@ -832,9 +834,11 @@ impl Profile {
         let subject = match (principal, owner, grant) {
             (Principal::Human(human), None, None) => Subject::Human(human),
             (Principal::Workload(workload), None, None) => Subject::Workload(workload),
-            (Principal::Agent(agent), Some(owner), Some(&Value::Unsigned(revision))) => {
-                Subject::Agent { agent, owner, revision }
-            }
+            (Principal::Agent(agent), Some(owner), Some(revision)) => Subject::Agent {
+                agent,
+                owner,
+                revision: Stamp::from_cbor(revision).ok_or(Error::Claims)?,
+            },
             _ => return Err(Error::Claims),
         };
         let (holder, confirmation, thumbprint) = match cnf {
@@ -1181,7 +1185,7 @@ fn payload(
 ) -> Vec<u8> {
     let issuer = claims.issuer.to_string();
     let audience = claims.audience.to_string();
-    let serial = claims.serial.0.to_be_bytes();
+    let serial = claims.serial.0.to_bytes();
     let mut entries = vec![
         (Value::Unsigned(1), Value::Text(&issuer)),
         (Value::Unsigned(3), Value::Text(&audience)),
@@ -1194,7 +1198,7 @@ fn payload(
     entries.extend(not_before.map(|nbf| (Value::Unsigned(5), Value::Unsigned(nbf))));
     if let Subject::Agent { owner, revision, .. } = &claims.subject {
         entries.push((Value::Negative(OWNER), owner.to_cbor()));
-        entries.push((Value::Negative(GRANT), Value::Unsigned(*revision)));
+        entries.push((Value::Negative(GRANT), revision.to_cbor()));
     }
     // The `COSE_Key` member (1) holds the key with its `alg`, and the `jkt` member the thumbprint of a DPoP key.
     entries.extend(holder.map(|holder| {

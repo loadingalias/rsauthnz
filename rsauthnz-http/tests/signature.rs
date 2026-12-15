@@ -12,6 +12,7 @@ use rsauthnz::credential::{self, Claims, Serial, Subject};
 use rsauthnz::httpsig::{Error, LIFETIME_DEFAULT, Profile};
 use rsauthnz::id::Id;
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_http::{add_signature, signature_draft, verify_signature};
 
@@ -31,7 +32,7 @@ fn a_signed_request_verifies_over_each_http_version_and_after_a_proxy_changes_it
         Id::new("acme", "api").unwrap(),
         Subject::Workload(Id::new("acme", "runner-7").unwrap()),
         Id::new("acme", "workload").unwrap(),
-        Serial(1),
+        Serial(Stamp { clock: 1, identity: 1 }),
         Duration::from_secs(1_800_000_900),
     );
     let (holder, agent) = keypair(2);

@@ -176,7 +176,7 @@ use crate::custody::Handle;
 use crate::evidence::Evidence;
 use crate::id::{Audience, Authority as AuthorityKind, AuthorityVersion, Human, Id, Principal, Purpose};
 use crate::limits::{Limits, SignatureBudget};
-use crate::store::driver::Plan;
+use crate::store::driver::{Plan, Stamp};
 use crate::store::journal::{Anchor, Role};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
@@ -859,7 +859,7 @@ impl Authority {
                 (Holder::Account, account, record)
             }
         };
-        (record.version == self.version(&claims.serial.0.to_be_bytes())).ok_or(Error::NotEnrolled)?;
+        (record.version == self.version(&claims.serial.0.to_bytes())).ok_or(Error::NotEnrolled)?;
         // The binding keeps the credential without its signature: another credential with the same serial refuses.
         let (protected, payload, epoch) = match holder {
             Holder::Administrator => {
@@ -996,11 +996,11 @@ impl Authority {
     }
 
     /// The key of the binding of `administrator` whose CLI credential has the serial `serial`: the prefix of the
-    /// administrator, then the 8 bytes of the serial. A bootstrap that replaces an ended binding writes a new key, so a
+    /// administrator, then the bytes of the serial. A bootstrap that replaces an ended binding writes a new key, so a
     /// restore can complete it.
     fn binding(&self, administrator: &Id<Human>, serial: Serial) -> Key {
-        Key::new(&[self.named(administrator).as_bytes(), &serial.0.to_be_bytes()].concat())
-            .expect("a key of 73 bytes is valid")
+        Key::new(&[self.named(administrator).as_bytes(), &serial.0.to_bytes()].concat())
+            .expect("a key of at most 81 bytes is valid")
     }
 
     /// Each administrator binding of the authority in key order: one range read of the prefix of the authority. A
@@ -1045,12 +1045,7 @@ impl Authority {
     /// serial.
     fn held(&self, key: &Key, record: &Record) -> Result<Binding, Error> {
         let held = self.decode(record)?;
-        let serial = record
-            .version
-            .coordinate()
-            .try_into()
-            .map(|serial| Serial(u64::from_be_bytes(serial)))
-            .map_err(|_| Error::Record)?;
+        let serial = Serial(Stamp::from_bytes(record.version.coordinate()).ok_or(Error::Record)?);
         (*key == self.binding(&held.issue.administrator, serial)).ok_or(Error::Record)?;
         Ok(held)
     }
@@ -1332,7 +1327,7 @@ impl Pending<'_> {
         proposal
             .change(Change::Write {
                 key: key.clone(),
-                version: authority.version(&self.serial.0.to_be_bytes()),
+                version: authority.version(&self.serial.0.to_bytes()),
                 end: Some(Duration::from_secs(self.expires)),
                 data,
             })

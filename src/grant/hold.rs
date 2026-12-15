@@ -27,7 +27,7 @@ use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::Limits;
-use crate::store::driver::record;
+use crate::store::driver::{Stamp, record};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
@@ -118,7 +118,7 @@ pub struct Hold {
     /// The human owner of the agent.
     pub owner: Id<Human>,
     /// The revision of the grant that the hold checked.
-    pub revision: u64,
+    pub revision: Stamp,
     /// The version of the policy of the owner that the grant binds.
     pub policy: AuthorityVersion,
     /// The human who approved the exact operation, or `None` for an operation with no approval.
@@ -198,7 +198,7 @@ impl Held {
             Value::Bytes(self.grant.as_bytes()),
             hold.agent.to_cbor(),
             hold.owner.to_cbor(),
-            Value::Unsigned(hold.revision),
+            hold.revision.to_cbor(),
             hold.policy.owner().to_cbor(),
             Value::Bytes(hold.policy.coordinate()),
             hold.approver.as_ref().map_or(Value::Null, Id::to_cbor),
@@ -225,7 +225,7 @@ impl Held {
             Value::Bytes(grant),
             agent,
             owner,
-            Value::Unsigned(revision),
+            revision,
             policy_owner,
             Value::Bytes(coordinate),
             approver,
@@ -244,7 +244,7 @@ impl Held {
             operation: OperationId::new(operation).map_err(|_| Error::Record)?,
             agent: id(agent)?,
             owner: id(owner)?,
-            revision: *revision,
+            revision: Stamp::from_cbor(revision).ok_or(Error::Record)?,
             policy: AuthorityVersion::new(id(policy_owner)?, coordinate).map_err(|_| Error::Record)?,
             approver,
             unit: id(unit)?,

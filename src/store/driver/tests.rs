@@ -9,7 +9,7 @@ use rscrypto::ChaCha20Rng;
 
 use super::start::Begin;
 use super::{
-    AlphaSource, Answer, Driver, Effect, Error, Lookup, Output, Plan, Status, Ticket, commit_bytes_min,
+    AlphaSource, Answer, Driver, Effect, Error, Lookup, Output, Plan, Stamp, Status, Ticket, commit_bytes_min,
     commit_items_min, record_bytes_min,
 };
 use crate::cbor::{self, Value};
@@ -709,7 +709,7 @@ fn after(seconds: u64) -> Reading {
 }
 
 /// A second server joins the open instance with no write of an instance, so the first server keeps committing. Each
-/// driver gives values only from its own blocks, which the journal reserved, so no value repeats across the servers.
+/// driver gives stamps of its own identity, which the journal reserved, so no stamp repeats across the servers.
 #[test]
 fn a_second_driver_joins_with_no_fence_and_its_values_are_disjoint() {
     let mut harness = Harness::serving(true);
@@ -719,10 +719,9 @@ fn a_second_driver_joins_with_no_fence_and_its_values_are_disjoint() {
     assert!(!events.contains(&Event::Start), "a join installs no instance");
     assert_eq!(second.status(), Status::Serving);
 
-    let block = 2 * super::FLOOR_BLOCK.get();
-    let ours: BTreeSet<u64> = (0..block).map(|_| harness.driver.allocate().unwrap()).collect();
-    let theirs: BTreeSet<u64> = (0..block).map(|_| second.allocate().unwrap()).collect();
-    assert_eq!(ours.len() + theirs.len(), 2 * usize::try_from(block).unwrap());
+    let ours: BTreeSet<Stamp> = (0..64).map(|_| harness.driver.allocate().unwrap()).collect();
+    let theirs: BTreeSet<Stamp> = (0..64).map(|_| second.allocate().unwrap()).collect();
+    assert_eq!(ours.len() + theirs.len(), 128);
     assert!(ours.is_disjoint(&theirs));
 
     let first = harness.submit(proposal("s-1", &[], &[&key(Kind::Session, "s-1")]), Plan::default());
@@ -822,9 +821,9 @@ fn recovery_closes_a_missing_operation_and_the_original_never_commits() {
 }
 
 /// The proposal `name` that creates the grant `g-1` at the counter value `value`.
-fn grant(name: &str, value: u64) -> Proposal {
+fn grant(name: &str, value: Stamp) -> Proposal {
     let key = key(Kind::Grant, "g-1");
-    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_be_bytes()).unwrap();
+    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_bytes()).unwrap();
     let mut proposal = proposal(name, &[], &[]);
     proposal.read(Dependency::Absent(key.clone())).unwrap();
     proposal
@@ -839,9 +838,9 @@ fn grant(name: &str, value: u64) -> Proposal {
 }
 
 /// The end of the grant `g-1` at the counter value `value`.
-fn revocation(name: &str, value: u64) -> Proposal {
+fn revocation(name: &str, value: Stamp) -> Proposal {
     let key = key(Kind::Grant, "g-1");
-    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_be_bytes()).unwrap();
+    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_bytes()).unwrap();
     let mut proposal = proposal(name, &[], &[]);
     proposal.read(Dependency::Version(key.clone(), version)).unwrap();
     proposal.change(Change::End(key)).unwrap();
@@ -856,7 +855,7 @@ fn a_new_record_of_a_repeated_key_takes_a_version_above_its_dead_version() {
     let mut second = peer(2);
     second.start(now());
     drive(&mut second, &mut harness.double);
-    // A peer writes the grant at a value of its later block, and ends it.
+    // A peer writes the grant at a stamp of its later identity, and ends it.
     let dead = second.allocate().unwrap();
     for proposal in [grant("p-1", dead), revocation("p-2", dead)] {
         let ticket = second.submit(proposal, Plan::default()).unwrap();
@@ -1521,7 +1520,7 @@ fn the_last_sign_in_method_cannot_be_unlinked() {
 fn an_advance_moves_the_mark_past_the_reflected_entries() {
     let mut harness = Harness::serving(true);
     let a1p = key(Kind::Credential, "a1p");
-    assert_eq!(harness.driver.allocate(), Ok(1));
+    let first = harness.driver.allocate().unwrap();
     harness.submit(proposal("s-1", &[], &[&key(Kind::Session, "s-1")]), Plan::default());
     harness.submit(proposal("u-1", &[&a1p], &[]), plan(&passkeys(), &[]));
     harness.driver.advance(now());
@@ -1531,8 +1530,8 @@ fn an_advance_moves_the_mark_past_the_reflected_entries() {
     harness.driver.start(now());
     harness.run(|_| None);
     assert!(!harness.has(&Event::Read(a1p)));
-    // Each start reserves a block in use and a spare block above each earlier reservation.
-    assert_eq!(harness.driver.allocate(), Ok(2 * super::FLOOR_BLOCK.get() + 1));
+    // Each start reserves an identity above each earlier reservation.
+    assert!(harness.driver.allocate().unwrap().identity > first.identity);
 }
 
 /// How a test changes the store between two starts.

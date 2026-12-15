@@ -9,7 +9,7 @@ recovery commit and generation checks after restore.
 
 The [replica commit model](../../models/replica-commit/README.md) checks the design for several application servers on one store.
 It covers peer restarts, competing passkey removals, and an acknowledged revocation after restore.
-Its [shared recovery checks](../../models/replica-commit/README.md#shared-recovery) cover abandoned commits, delayed journal writes, snapshot marks, and counter reservations.
+Its [shared recovery checks](../../models/replica-commit/README.md#shared-recovery) cover abandoned commits, delayed journal writes, snapshot marks, and the stamps of several drivers.
 Its [repeated-key check](../../models/replica-commit/README.md#a-key-that-names-a-record-again) covers a key that names a record again after its end.
 Its [copy fence](../../models/replica-commit/README.md#copies-of-the-instance-number) covers a store that keeps the instance number in several copies.
 The Rust driver keeps these rules for several servers on one store ([Run several servers on one store](servers.md)).
@@ -30,7 +30,7 @@ A status read leaves the operation open. [Lost-reply model and results](../../mo
 
 The authority models check that after crashes, restarts, and restores from an older snapshot,
 nothing that a committed change ended is valid again: no revoked passkey, no consumed one-use value,
-and no reused counter value. They check that a restore adds no anchor whose commit did not complete,
+and no reused stamp. They check that a restore adds no anchor whose commit did not complete,
 and that each account and the authority keep their anchors. A recovery value cannot justify the
 removal of the last sign-in method. They also check recovery progress, the refusal of requests
 from an earlier store instance, and the replay window. The models check the design, not the Rust code. Change the model when you change one of these rules.
@@ -43,7 +43,7 @@ from an earlier store instance, and the replay window. The models check the desi
 | `Fencing.tla` | TLC | The instance check refuses delayed old requests: two requests and one restart, then the raised bounds of three requests and two restarts |
 | `Replay.tla` | Apalache | An inductive proof of the replay window, for each clock error in its bound |
 
-Status (2026-11-17): 117 of the 118 authority profiles pass at the current model files. In the
+Status (2026-12-15): 116 of the 117 authority profiles pass at the current model files. In the
 process raise, one clause pair, `NextSnapshot` preserves `RestoreAdminInvPost`, has no result within
 the one-hour cap and is a named limit. The model README's
 [evidence record](../../models/authority-restore/README.md#evidence-record) gives each result, and

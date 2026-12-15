@@ -15,6 +15,7 @@ use rsauthnz::crypto::{Algorithm, Authentication};
 use rsauthnz::evidence::Method;
 use rsauthnz::id::{Id, Kind, Principal};
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{self, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -234,7 +235,7 @@ fn claims(audience: &str) -> Claims {
         id(audience),
         Subject::Workload(id("runner-7")),
         id("workload"),
-        Serial(1),
+        Serial(Stamp { clock: 1, identity: 1 }),
         Duration::from_secs(1_800_003_600),
     )
 }
@@ -281,10 +282,10 @@ fn an_issued_credential_round_trips_and_one_changed_claim_byte_refuses() {
             Subject::Agent {
                 agent: id("agent-4"),
                 owner: id("u-17"),
-                revision: 3,
+                revision: Stamp { clock: 3, identity: 1 },
             },
             id("agent"),
-            Serial(9),
+            Serial(Stamp { clock: 9, identity: 1 }),
             Duration::from_secs(1_800_003_600),
         );
         claims.not_before = Some(Duration::from_secs(1_799_999_000));
@@ -377,7 +378,7 @@ fn a_proof_by_the_cnf_key_gives_possession_evidence_and_each_other_proof_refuses
     );
     // The proof for another credential of the same holder refuses.
     let mut renewed = claims;
-    renewed.serial = Serial(2);
+    renewed.serial = Serial(Stamp { clock: 2, identity: 1 });
     let renewed = issue(&issuer, &renewed, Some(&holder));
     assert_eq!(
         verified
@@ -400,8 +401,8 @@ fn a_default_credential_is_within_the_declared_bound_and_a_longer_draft_refuses_
     let holder = Custody::new(Algorithm::default(), 2);
     let credential = issue(&issuer, &claims("build-api"), Some(&holder));
     // The sums of the parts that the credential format page gives: 8,192 bytes or fewer.
-    assert_eq!(credential.len(), 5_556);
-    assert_eq!(prove(&holder, &credential, &[5; 32]).len(), 3_494);
+    assert_eq!(credential.len(), 5_565);
+    assert_eq!(prove(&holder, &credential, &[5; 32]).len(), 3_493);
 
     // Three identifiers of 2,048 bytes make the artifact longer than 8,192 bytes, so the draft refuses and custody
     // signs nothing.
@@ -410,7 +411,10 @@ fn a_default_credential_is_within_the_declared_bound_and_a_longer_draft_refuses_
     claims.subject = Subject::Agent {
         agent: id(&long),
         owner: id(&long),
-        revision: u64::MAX,
+        revision: Stamp {
+            clock: u64::MAX,
+            identity: u64::MAX,
+        },
     };
     claims.purpose = id(&long);
     assert_eq!(

@@ -30,8 +30,8 @@ recovery code and the recovery. This page gives the explicit path, on the same m
   add a passkey to an account.
 - The record is an **authority anchor** of the account: a restore keeps it ([Restore](restore.md)). It is no sign-in
   method, so the account keeps a passkey also when it has a code ([Remove a passkey](accounts.md#remove-a-passkey)).
-- The **recovery challenge** is 112 bytes: 32 random bytes, the time of its creation, the digest in the key of the
-  record, the version of the record, and an HMAC-SHA256 tag of the four under the key of the relying party. It serves
+- The **recovery challenge** is 120 bytes: 32 random bytes, the time of its creation, the digest in the key of the
+  record, the 16 bytes of the stamp of the version of the record, and an HMAC-SHA256 tag of the four under the key of the relying party. It serves
   for `REGISTRATION_LIFETIME` (300 seconds). A recovery or a new code changes the record, so each earlier challenge
   refuses.
 

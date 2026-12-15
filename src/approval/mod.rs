@@ -78,7 +78,7 @@ use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id,
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, RelyingParty};
 use crate::retire;
-use crate::store::driver::{Driver, Plan};
+use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::{Kind, READ_KEYS_MAX, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Cause, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
@@ -203,7 +203,7 @@ pub struct Request {
     /// The human owner of the agent, who approves.
     pub owner: Id<Human>,
     /// The revision of the grant.
-    pub revision: u64,
+    pub revision: Stamp,
     /// The audience of the credential of the agent: the verifier that executes the operation.
     pub audience: Id<Audience>,
     /// The action of the operation.
@@ -233,7 +233,7 @@ impl Request {
             self.authority.to_cbor(),
             self.agent.to_cbor(),
             self.owner.to_cbor(),
-            Value::Unsigned(self.revision),
+            self.revision.to_cbor(),
             self.audience.to_cbor(),
             self.action.to_cbor(),
             self.resource.to_cbor(),
@@ -267,7 +267,7 @@ impl Request {
             authority,
             agent,
             owner,
-            Value::Unsigned(revision),
+            revision,
             audience,
             action,
             resource,
@@ -281,7 +281,7 @@ impl Request {
             authority: id(authority)?,
             agent: id(agent)?,
             owner: id(owner)?,
-            revision: *revision,
+            revision: Stamp::from_cbor(revision).ok_or(Error::Form)?,
             audience: id(audience)?,
             action: id(action)?,
             resource: id(resource)?,

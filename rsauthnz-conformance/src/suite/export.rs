@@ -8,7 +8,7 @@ use rsauthnz::cbor::{self, Value};
 use rsauthnz::export::{self, Checked, Error, Exporter, Form, Importer, Report as Counts, form, install};
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::RelyingParty;
-use rsauthnz::store::driver::{self, Lookup, Status, execute};
+use rsauthnz::store::driver::{self, Lookup, Stamp, Status, execute};
 use rsauthnz::store::{Import, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::Key;
@@ -257,8 +257,8 @@ struct Exported<S> {
     /// The stream, one item each.
     items: Vec<Vec<u8>>,
     counts: Counts,
-    /// A value that the counter of the source gave before the cut-over.
-    issued: u64,
+    /// A stamp that the driver of the source gave before the cut-over.
+    issued: Stamp,
 }
 
 /// The source of `binding` with the records of the seed, a revoked session, and a replaced grant, closed by a cut-over
@@ -432,8 +432,8 @@ async fn round_trip<S: Subject, D: Subject + Import>(mut exported: Exported<S>, 
         .allocate()
         .map_err(|error| format!("the counter of the destination refused: {error}"))?;
     ensure(
-        next > exported.issued,
-        "the destination gives a value of the counter of the source",
+        next.identity > exported.issued.identity,
+        "the destination gives stamps under an identity of the source",
     )?;
     let operation = seed().0.operation().clone();
     ensure(

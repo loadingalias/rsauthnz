@@ -264,8 +264,8 @@ custody breaks no credential of the site.
 
 The export holds each record of each kind of `export::Form::Record`, with its key, version, end, and form, and the
 journal after the low-water mark. `export::form(kind)` gives the form of each kind. The activation then applies the
-journal as a restore does: the counters continue above their floors, so a new credential serial is above each serial
-of the source.
+journal as a restore does: each new start takes an identity above each floor of the source, so no new serial or
+version repeats one of the source.
 
 | What the user had | After the move |
 | --- | --- |

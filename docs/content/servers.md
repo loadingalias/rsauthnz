@@ -53,11 +53,12 @@ instance fences the other servers: their next commit gives `Outcome::Unknown`, a
   turn of a change that did not commit gets help after `TURN_PATIENCE` (30 seconds) after the latest audit time of
   the change: the helper retires the turn, so the commit of the change refuses, and voids the change. A slow change
   that a helper retires refuses, which is safe.
-- **Counter values.** Each driver gives values only from its own blocks, which the journal reserves before any use.
-  `driver.allocate()` gives a value for a new record. `driver.allocate_after(&previous)` gives a value above the
-  version `previous` for the next version of a record, because a peer can have written that version from a later
-  block. `Error::Exhausted` (recovery `Restart`) means that no reserved value is left: the driver reserves a block in
-  the background, so retry the request.
+- **Stamps.** Each driver gives values as stamps (`Stamp`): its own clock and the identity that the journal reserved
+  at its start. No two starts share an identity, so no two stamps are equal, also after a restore. A stamp needs no
+  I/O and never refuses. `driver.allocate()` gives a stamp for a new record or a serial.
+  `driver.allocate_after(&previous)` gives a stamp above the version `previous` for the next version of a record, also
+  when a peer or another driver of the pool wrote that version last. `driver.observe(&version)` raises the clock above
+  a version that a proposal read, such as the dead version of a key before a new record of it.
 - **A record that a key names again.** A grant, an agent identity, or an anchor such as a passkey can name a record
   again after its end. The commit that ends such a key also writes its dead version to a small record of the key
   (`Kind::Ended`). A new record of the key reads that record, and its commit compares it, so it needs a version above
@@ -106,22 +107,21 @@ For an application:
 
 1. Give `Driver::new` a random generator: `Driver::new(profile, limits, &mut random)`.
 2. Call `driver.allocate()` with no kind. Give `driver.allocate_after(&previous)` the current version of a record
-   that a commit writes again.
+   that a commit writes again. Write each stamp in a form with `Stamp::to_bytes` or `Stamp::to_cbor`.
 3. Expect a start to join: it writes no instance, and it reconciles only an activation.
-4. Map `transition::Error::Closed` and `driver::Error::Exhausted` to their recovery, `Restart`.
+4. Map `transition::Error::Closed` to its recovery, `Restart`.
 5. Replace a fresh attempt after a missing receipt with `driver.recover(handle, now)`.
 
 ## Cost of each shared operation
 
 | Operation | Primary store | Journal |
 | --- | --- | --- |
-| A start that joins | One instance read, the reads of the floor and the mark record, and one read of each anchor with no end that the journal created after the mark. Then a move of the mark | The entries after the mark, then one read, one append, and one sync for two blocks of the counter |
+| A start that joins | One instance read, the reads of the floor and the mark record, and one read of each anchor with no end that the journal created after the mark. Then a move of the mark | The entries after the mark, then one read, one append, and one sync for the identity of the start |
 | A commit with no journal entry, such as a sign-in | One commit, as with one driver | None |
 | A commit with an end entry, such as a revocation or a renewal | One commit, as with one driver | The appends and one sync, as with one driver. After a conflict: a read of the new entries, a sync when the read gives none, and a read of the turn or the outcome record before the next append |
 | A new record of a key that can repeat | One read of its dead-version record, and one commit that compares it | None |
 | An end of a grant, an agent identity, or an anchor | One more write, of the dead-version record, in the same commit | As with one driver |
 | An anchor change | The reservation of the turns, the commit, and one commit that releases the turns and the journal intent | One read of the new entries, then the entries as with one driver |
-| A counter block | None, or one write of the mark record for a binding with no journal | One read, one append, and one sync for each 1,024 values of a driver, in the background |
 | A lookup | One read of the outcome record, and one range read of the intents of the operation after a receipt | One read of the new entries after a receipt |
 | A recovery | At most one read, one range read, and one commit | At most one append and one sync |
 | A move of the mark | One range read of the turn records, then the reads and the write as with one driver | The entries after the head |

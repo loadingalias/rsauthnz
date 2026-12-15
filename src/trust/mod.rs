@@ -46,7 +46,7 @@ use crate::id::{Agent, Authority, Human, Id, Workload};
 use crate::jose;
 use crate::limits::{Limit, Limits, SignatureBudget};
 use crate::retire::{self, Retired};
-use crate::store::driver::PAGE;
+use crate::store::driver::{PAGE, Stamp};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::workload::{self, Admitted, Issuer, Registration};
@@ -749,7 +749,7 @@ fn member(value: &Value<'_>) -> Result<(Id<Workload>, Member), Error> {
         workload,
         issuer,
         Value::Bytes(thumbprint),
-        Value::Unsigned(generation),
+        generation,
         Value::Array(revoked),
     ] = items.as_slice()
     else {
@@ -760,9 +760,10 @@ fn member(value: &Value<'_>) -> Result<(Id<Workload>, Member), Error> {
         .iter()
         .map(|entry| match entry {
             Value::Array(pair) => match pair.as_slice() {
-                [Value::Unsigned(serial), Value::Unsigned(expires)] => {
-                    Ok((Serial(*serial), Duration::from_secs(*expires)))
-                }
+                [serial, Value::Unsigned(expires)] => Ok((
+                    Serial(Stamp::from_cbor(serial).ok_or(Error::Form)?),
+                    Duration::from_secs(*expires),
+                )),
                 _ => Err(Error::Form),
             },
             _ => Err(Error::Form),
@@ -771,7 +772,7 @@ fn member(value: &Value<'_>) -> Result<(Id<Workload>, Member), Error> {
     let member = Member {
         issuer: Id::from_cbor(issuer).map_err(|_| Error::Form)?,
         thumbprint: (*thumbprint).try_into().map_err(|_| Error::Form)?,
-        generation: Serial(*generation),
+        generation: Serial(Stamp::from_cbor(generation).ok_or(Error::Form)?),
         revoked,
     };
     Ok((Id::from_cbor(workload).map_err(|_| Error::Form)?, member))
@@ -907,15 +908,13 @@ impl Draft {
             .map(|(workload, issuer, thumbprint, generation, revoked)| {
                 let revoked = revoked
                     .iter()
-                    .map(|(serial, expires)| {
-                        Value::Array(vec![Value::Unsigned(serial.0), Value::Unsigned(expires.as_secs())])
-                    })
+                    .map(|(serial, expires)| Value::Array(vec![serial.0.to_cbor(), Value::Unsigned(expires.as_secs())]))
                     .collect();
                 Value::Array(vec![
                     workload.to_cbor(),
                     issuer.to_cbor(),
                     Value::Bytes(thumbprint),
-                    Value::Unsigned(generation.0),
+                    generation.0.to_cbor(),
                     Value::Array(revoked),
                 ])
             })

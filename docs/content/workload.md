@@ -491,7 +491,7 @@ Each form is canonical CBOR ([Parser limits](parser-limits.md)). The first item 
 | --- | --- | --- |
 | Issuer | `Kind::Issuer`, then the SHA-256 digest of the CBOR form of the authority | `["rsauthnz.workload.issuer.2", authority, key, previous, audiences, lifetime_max, not_after]`. `previous` is `null`, or `[key, until]` during a rotation |
 | Registration | `Kind::Workload`, then the SHA-256 digest of the CBOR form of the workload | `["rsauthnz.workload.registration.3", workload, key, generation, revoked]`. `revoked` is an array of `[serial, expires]`, sorted by serial |
-| Credential | `Kind::Credential`, then the 8 bytes of the serial, the most significant byte first | The issuance record of [Issue a credential](credential-format.md#issue-a-credential): `["rsauthnz.credential.record.1", issuer, subject, audience, purpose, expires]` |
+| Credential | `Kind::Credential`, then the bytes of the serial (`Stamp::to_bytes`) | The issuance record of [Issue a credential](credential-format.md#issue-a-credential): `["rsauthnz.credential.record.1", issuer, subject, audience, purpose, expires]` |
 
 Each identifier has its CBOR form of [Vocabulary](vocabulary.md#cbor-forms). A key is the byte string of an encoded
 `COSE_Key` with its `alg`. The times are whole seconds since the Unix epoch, and the lifetime is whole seconds.

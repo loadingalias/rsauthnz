@@ -20,6 +20,7 @@ use rsauthnz::credential::Serial;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::local::enroll::{CliId, ENROLLMENT_LIFETIME};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::transition::OperationId;
 use rscodec::base64::Profile::Url;
 use rscrypto::{ChaCha20Rng, Sha256};
@@ -81,12 +82,12 @@ pub(super) fn run(
             let Value::Array(fields) = decode(&saved)? else {
                 return Err("invalid CLI binding".into());
             };
-            let [Value::Unsigned(port), account, Value::Unsigned(serial)] = fields.as_slice() else {
+            let [Value::Unsigned(port), account, serial] = fields.as_slice() else {
                 return Err("invalid CLI binding".into());
             };
             let id = CliId {
                 account: Id::from_cbor(account)?,
-                serial: Serial(*serial),
+                serial: Serial(Stamp::from_cbor(serial).ok_or("invalid serial")?),
             };
             runtime.block_on(async {
                 let keys = Keys::open(directory, "holder", &mut random).await?;
@@ -264,7 +265,7 @@ async fn enroll(directory: &Path, name: &str, port: u16, flow: Flow, random: &mu
         &Value::Array(vec![
             Value::Unsigned(u64::from(port)),
             id.account.to_cbor(),
-            Value::Unsigned(id.serial.0),
+            id.serial.0.to_cbor(),
         ]),
         Limits::default(),
     )?;
@@ -401,13 +402,13 @@ async fn approval(
             Value::Null if final_poll => return Err("the approval code expired. Start enrollment again.".into()),
             Value::Null => sleep_until((Instant::now() + POLL_INTERVAL).min(deadline)).await,
             Value::Array(fields) => {
-                let [account, Value::Unsigned(serial), Value::Text(name)] = fields.as_slice() else {
+                let [account, serial, Value::Text(name)] = fields.as_slice() else {
                     return Err("invalid approval".into());
                 };
                 return Ok((
                     CliId {
                         account: Id::from_cbor(account)?,
-                        serial: Serial(*serial),
+                        serial: Serial(Stamp::from_cbor(serial).ok_or("invalid serial")?),
                     },
                     (*name).to_owned(),
                 ));
@@ -418,7 +419,7 @@ async fn approval(
 }
 
 fn binding<'a>(id: &'a CliId, public: &'a [u8]) -> Vec<Value<'a>> {
-    vec![id.account.to_cbor(), Value::Unsigned(id.serial.0), Value::Bytes(public)]
+    vec![id.account.to_cbor(), id.serial.0.to_cbor(), Value::Bytes(public)]
 }
 
 async fn recover(client: &mut Client, directory: &Path, id: &CliId, keys: &Keys) -> Result<Vec<u8>, Failure> {

@@ -12,6 +12,7 @@ use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::id::Id;
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::local::{self, Admitted, Authority, Bootstrap, Failure, HostGrant, Issue, Offer, Status, Unlink};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{self, OperationId};
 use rscrypto::ChaCha20Rng;
@@ -186,7 +187,13 @@ async fn refusal<S: Subject>(
     at: Reading,
 ) -> Result<Option<local::Error>, String> {
     match auth
-        .bootstrap(&mut run.binding, value, &client.public, Serial(0), at)
+        .bootstrap(
+            &mut run.binding,
+            value,
+            &client.public,
+            Serial(Stamp { clock: 0, identity: 0 }),
+            at,
+        )
         .await
     {
         Err(Failure::Refused(error)) => Ok(Some(error)),

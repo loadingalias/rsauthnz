@@ -88,7 +88,7 @@ use crate::crypto::{self, Primitive};
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
-use crate::store::driver::{self, Driver, Plan};
+use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover, Recovery};
@@ -633,9 +633,9 @@ impl Sessions {
         Kind::Session.key(&bytes).expect("a session key has 33 bytes")
     }
 
-    /// The version of a write: the authority and `value`, a new value of the session counter of the driver.
-    fn version(&self, value: u64) -> AuthorityVersion {
-        AuthorityVersion::new(self.authority.clone(), &value.to_be_bytes()).expect("an 8-byte coordinate is valid")
+    /// The version of a write: the authority and `stamp`, a new stamp of the driver.
+    fn version(&self, stamp: Stamp) -> AuthorityVersion {
+        AuthorityVersion::new(self.authority.clone(), &stamp.to_bytes()).expect("a 16-byte coordinate is valid")
     }
 }
 

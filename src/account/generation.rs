@@ -8,7 +8,7 @@ use crate::crypto;
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::passkey::{CREDENTIAL_FORM, Error, Failure, RelyingParty, UserHandle};
 use crate::recovery::Methods;
-use crate::store::driver::{Driver, Plan};
+use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
 use crate::transition::{self, Change, Dependency, Key, Proposal};
@@ -106,8 +106,12 @@ pub(crate) struct Epoch {
     pub(crate) scope: [u8; 32],
     pub(crate) number: u64,
     version: Option<AuthorityVersion>,
-    methods: u64,
+    /// The stamp of the recovery that ended the other sign-in methods, or [`NO_METHODS`] before the first one.
+    methods: Stamp,
 }
+
+/// The methods of an epoch before its first recovery that ends the other sign-in methods.
+const NO_METHODS: Stamp = Stamp { clock: 0, identity: 0 };
 
 impl Epoch {
     pub(crate) fn key(&self) -> Key {
@@ -130,23 +134,18 @@ impl Epoch {
             Value::Bytes(&self.scope),
             Value::Unsigned(self.number),
             self.version.as_ref().map_or(Value::Null, AuthorityVersion::to_cbor),
-            Value::Unsigned(self.methods),
+            self.methods.to_cbor(),
         ])
     }
 
     pub(crate) fn parse(value: &Value<'_>) -> Option<Self> {
         let Value::Array(fields) = value else { return None };
-        let [
-            Value::Bytes(scope),
-            Value::Unsigned(number),
-            version,
-            Value::Unsigned(methods),
-        ] = fields.as_slice()
-        else {
+        let [Value::Bytes(scope), Value::Unsigned(number), version, methods] = fields.as_slice() else {
             return None;
         };
+        let methods = Stamp::from_cbor(methods)?;
         let version = match version {
-            Value::Null if *number == 0 && *methods == 0 => None,
+            Value::Null if *number == 0 && methods == NO_METHODS => None,
             version if *number != 0 => Some(AuthorityVersion::from_cbor(version).ok()?),
             _ => return None,
         };
@@ -154,16 +153,16 @@ impl Epoch {
             scope: (*scope).try_into().ok()?,
             number: *number,
             version,
-            methods: *methods,
+            methods,
         })
     }
 
     /// The digest of the method generation: the scope until the first recovery that ends the other sign-in methods.
     fn methods_digest(&self) -> [u8; 32] {
-        if self.methods == 0 {
+        if self.methods == NO_METHODS {
             self.scope
         } else {
-            crypto::sha256_parts(&[b"rsauthnz.passkey.methods.1", &self.scope, &self.methods.to_be_bytes()])
+            crypto::sha256_parts(&[b"rsauthnz.passkey.methods.1", &self.scope, &self.methods.to_bytes()])
         }
     }
 
@@ -218,7 +217,7 @@ impl Epoch {
                 Methods::End => serial,
             },
         };
-        revision.write(account, version, next.methods.to_be_bytes().into(), proposal, plan)?;
+        revision.write(account, version, (*next.methods.to_bytes()).into(), proposal, plan)?;
         Ok(next)
     }
 }
@@ -239,11 +238,11 @@ impl RelyingParty {
                 scope,
                 number: 0,
                 version: None,
-                methods: 0,
+                methods: NO_METHODS,
             });
         };
         let number = number(&key).filter(|number| *number != 0).ok_or(Error::Record)?;
-        let methods = u64::from_be_bytes(record.data.as_ref().try_into().map_err(|_| Error::Record)?);
+        let methods = Stamp::from_bytes(&record.data).ok_or(Error::Record)?;
         Ok(Epoch {
             scope,
             number,

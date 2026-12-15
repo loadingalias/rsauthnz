@@ -15,9 +15,10 @@ now, or it completes one of two claims of one name, and not the one that committ
 ## Model boundary
 
 The store keeps one record for each name key: its owner and its version. Each operation takes its version from one
-counter, in the order of the operations. The authority-restore model checks that no restore gives a counter value
-twice, and the [repeated-key model](../replica-commit/README.md#a-key-that-names-a-record-again) checks that a new
-version is above each dead version. A crash stops each commit in flight (`Fencing.tla`).
+counter, in the order of the operations. That keeps the order that the stamps of the drivers keep for one key: each
+new version is above the version that it replaces and above the dead version of its key. The authority-restore model
+checks that no restore gives a stamp twice, and the [repeated-key model](../replica-commit/README.md#a-key-that-names-a-record-again)
+checks that a new version is above each dead version. A crash stops each commit in flight (`Fencing.tla`).
 
 | Action | Atomic event |
 | --- | --- |

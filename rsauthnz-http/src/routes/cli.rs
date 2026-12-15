@@ -10,6 +10,7 @@ use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::local::enroll::CliId;
 use rsauthnz::session::Access;
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 
@@ -78,7 +79,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             None => output(&Value::Null),
             Some((id, account)) => output(&Value::Array(vec![
                 id.account.to_cbor(),
-                Value::Unsigned(id.serial.0),
+                id.serial.0.to_cbor(),
                 Value::Text(account.name().as_str()),
             ])),
         }
@@ -104,10 +105,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
-        let [account, Value::Unsigned(serial), Value::Bytes(holder)] = input(request)? else {
+        let [account, serial, Value::Bytes(holder)] = input(request)? else {
             return Err(refuse());
         };
-        let (id, holder) = (identity(&account, serial)?, holder.try_into().map_err(|_| refuse())?);
+        let (id, holder) = (identity(&account, &serial)?, holder.try_into().map_err(|_| refuse())?);
         let credential = self.auth.cli_credential(&id, holder).await.map_err(problem)?;
         output(&Value::Bytes(&credential))
     }
@@ -117,10 +118,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
-        let [account, Value::Unsigned(serial), Value::Bytes(holder)] = input(request)? else {
+        let [account, serial, Value::Bytes(holder)] = input(request)? else {
             return Err(refuse());
         };
-        let (id, holder) = (identity(&account, serial)?, holder.try_into().map_err(|_| refuse())?);
+        let (id, holder) = (identity(&account, &serial)?, holder.try_into().map_err(|_| refuse())?);
         let challenge = self.auth.cli_challenge(&id, holder).await.map_err(problem)?;
         output(&Value::Bytes(&challenge))
     }
@@ -166,9 +167,9 @@ fn redirect(value: &Value<'_>) -> Result<Option<RedirectCode>, Problem> {
     }
 }
 
-fn identity(account: &Value<'_>, serial: u64) -> Result<CliId, Problem> {
+fn identity(account: &Value<'_>, serial: &Value<'_>) -> Result<CliId, Problem> {
     Ok(CliId {
         account: Id::<Human>::from_cbor(account).map_err(|_| refuse())?,
-        serial: Serial(serial),
+        serial: Serial(Stamp::from_cbor(serial).ok_or_else(refuse)?),
     })
 }

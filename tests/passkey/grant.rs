@@ -23,6 +23,7 @@ use rsauthnz::limits::{Limit, Limits, SignatureBudget};
 use rsauthnz::session::Access;
 use rsauthnz::store::Kind;
 use rsauthnz::store::driver::Plan;
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::transition::{self, Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
 use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey};
@@ -202,7 +203,7 @@ struct Shown<'a> {
 struct Forged<'a> {
     issuer: &'a str,
     owner: Id<Human>,
-    revision: u64,
+    revision: Stamp,
 }
 
 /// Alice, her agent enrolled at 23 with the key of seed 2, the grants of its authority, and the policy at version 1,

@@ -9,7 +9,7 @@ use super::help::Helping;
 use super::turn::{self, Phase as TurnPhase, Turn};
 use super::{
     Abandoned, Answer, Committing, Core, Deciding, Effect, Error, Gathering, Guard, JOURNAL_ENTRIES_MAX, Output,
-    Pending, Plan, Refreshing, Settled, TURN_ROUNDS, Writing, earliest, latest, outcome_key, release, value,
+    Pending, Plan, Refreshing, Settled, TURN_ROUNDS, Writing, clock, earliest, latest, outcome_key, release,
 };
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Anchor, Body, Entries, Mark};
@@ -438,7 +438,7 @@ impl Submitted {
             }
             match dead.as_ref() {
                 Some(dead) if version.compare(dead) != Ok(core::cmp::Ordering::Greater) => {
-                    obsolete = Some(value(dead).unwrap_or(0).max(obsolete.unwrap_or(0)));
+                    obsolete = Some(clock(dead).max(obsolete.unwrap_or(0)));
                 }
                 _ => reads.push(match record {
                     Some(record) => Dependency::Version(marker, record.version.clone()),
@@ -447,8 +447,8 @@ impl Submitted {
             }
         }
         if let Some(dead) = obsolete {
-            // A peer gave the key a later version before its end: a new allocation goes above it.
-            core.counter.skip(dead);
+            // A peer gave the key a later version before its end: the next stamp goes above it.
+            core.stamp.clock = core.stamp.clock.max(dead);
             self.answer = Some(Outcome::Conflict);
             return self.releasing(core);
         }

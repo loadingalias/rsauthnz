@@ -97,7 +97,7 @@ use crate::id::{Human, Id, Principal};
 use crate::passkey::{self, CREDENTIALS_MAX, Credential, Error, Failure, RelyingParty, Response, User, UserHandle};
 use crate::retire;
 use crate::session::{Opening, Sessions};
-use crate::store::driver::{Driver, Plan};
+use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::journal::{Anchor, Role};
 use crate::store::{Kind, Store};
 use crate::time::Reading;
@@ -360,8 +360,14 @@ impl RelyingParty {
         let record = passkey::read(store, &key).await?.ok_or(Error::Code)?;
         let (account, _, stored) = self.code_form(&record.data)?;
         (crypto::digest_eq(&digest, &stored) && account == *user.account).ok_or(Error::Code)?;
-        let version = <&[u8; 8]>::try_from(record.version.coordinate()).map_err(|_| Error::Record)?;
-        let bound = [&key.as_bytes()[1..], version].concat();
+        let version = Stamp::from_bytes(record.version.coordinate()).ok_or(Error::Record)?;
+        // The challenge binds both halves of the stamp, so a record of an earlier form binds identity 0.
+        let bound = [
+            &key.as_bytes()[1..],
+            &version.clock.to_be_bytes(),
+            &version.identity.to_be_bytes(),
+        ]
+        .concat();
         let challenge = self.bound_challenge(CHALLENGE_FORM, &bound, now, random)?;
         Ok(self.options(user, &challenge, &[], &self.retired(store).await?)?)
     }
@@ -402,14 +408,19 @@ impl RelyingParty {
         driver: &mut Driver,
     ) -> Result<Attempt, Failure<S::Error>> {
         let challenge = response.challenge();
-        let (bound, expires) = self.bound_end(CHALLENGE_FORM, challenge, 40, now)?;
+        let (bound, expires) = self.bound_end(CHALLENGE_FORM, challenge, 48, now)?;
         let (id, version) = bound.split_at(32);
+        let (clock, identity) = version.split_at(8);
+        let version = Stamp {
+            clock: u64::from_be_bytes(clock.try_into().map_err(|_| Error::Code)?),
+            identity: u64::from_be_bytes(identity.try_into().map_err(|_| Error::Code)?),
+        };
         let key = Kind::Recovery.key(id).expect("a key of 33 bytes is valid");
         let retired_key = retire::key(&self.authority);
         let [record, retired] = store.read_keys([&key, &retired_key]).await.map_err(Failure::Store)?;
         let retired = retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         let record = record.ok_or(Error::Code)?;
-        (record.version.coordinate() == version).ok_or(Error::Code)?;
+        (Stamp::from_bytes(record.version.coordinate()) == Some(version)).ok_or(Error::Code)?;
         let (account, handle, _) = self.code_form(&record.data)?;
         let mut credential = self.verify(response, challenge)?;
         credential.made(now);

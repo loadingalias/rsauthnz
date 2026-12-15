@@ -31,7 +31,7 @@ use crate::passkey::{self, Error, Failure, RelyingParty, User, UserHandle};
 use crate::session::Access;
 use crate::store::driver::{Driver, Plan};
 use crate::store::journal::{Anchor, Role};
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
 use crate::transition::{Change, Dependency, Key, OperationId, Proposal};
 
@@ -172,10 +172,20 @@ impl RelyingParty {
         Ok(Some(self.account_form(account, record)?))
     }
 
-    /// Refuses `name` when another account holds it, before a ceremony starts.
-    pub(crate) async fn free<S: Store>(&self, store: &mut S, name: &Name) -> Result<(), Failure<S::Error>> {
-        let taken = passkey::read(store, &self.name_key(name)).await?.is_some();
-        Ok((!taken).ok_or(Error::Taken)?)
+    /// Refuses `name` when another account holds it, and gives the dead version of its key, in one read. A claim
+    /// observes the dead version before its stamp ([`Driver::observe`]), so its commit never refuses its version.
+    pub(crate) async fn free<S: Store>(
+        &self,
+        store: &mut S,
+        name: &Name,
+    ) -> Result<Option<AuthorityVersion>, Failure<S::Error>> {
+        let key = self.name_key(name);
+        let [held, dead] = store
+            .read_keys([&key, &store::ended_key(&key)])
+            .await
+            .map_err(Failure::Store)?;
+        held.is_none().ok_or(Error::Taken)?;
+        Ok(dead.map(|record| record.version))
     }
 
     /// Adds the claim of the name of `user` by its account to `proposal`, at `version`: the absence of the name record
@@ -238,7 +248,9 @@ impl RelyingParty {
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         passkey::name_valid(display_name)?;
-        self.free(store, name).await?;
+        if let Some(dead) = self.free(store, name).await? {
+            driver.observe(&dead);
+        }
         let account = fresh.account();
         let record = passkey::read(store, &self.account_key(account))
             .await?

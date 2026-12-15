@@ -36,7 +36,7 @@ use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id,
 use crate::limits::{Limit, Limits};
 use crate::session::Access;
 use crate::store::driver::record;
-use crate::store::driver::{self, Driver, Plan};
+use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Cause, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
@@ -166,7 +166,7 @@ pub struct Grant {
     /// The time of the issue of the revision, as the time since the Unix epoch.
     pub issued: Duration,
     /// The revision number. Each issue and change takes a new one from the counter of the commit driver.
-    pub revision: u64,
+    pub revision: Stamp,
     /// The version of the grant record.
     pub version: AuthorityVersion,
     /// The start of the window of the last use of this revision that a host recorded ([`Grants::record`]), as the time
@@ -306,7 +306,7 @@ impl Grant {
             deadline: Duration::from_secs(*deadline),
             policy: AuthorityVersion::from_cbor(policy).ok()?,
             issued: Duration::from_secs(*issued),
-            revision: u64::from_be_bytes(*version.coordinate().first_chunk::<8>()?),
+            revision: Stamp::from_bytes(version.coordinate())?,
             version: version.clone(),
             last_use: None,
             spent: Vec::new(),
@@ -409,7 +409,14 @@ impl Grants {
         let (mut permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
         let principal = Principal::Human(owner.clone());
         let key = key(&self.authority, owner, agent);
-        let record = read(store, &key).await?;
+        // A grant that a peer ended has a dead version, which the next stamp observes, so the issue never refuses it.
+        let [record, dead] = store
+            .read_keys([&key, &store::ended_key(&key)])
+            .await
+            .map_err(Failure::Store)?;
+        if let Some(dead) = &dead {
+            driver.observe(&dead.version);
+        }
         let previous = match &record {
             Some(record) => Some(
                 Grant::parse(record, self.limits)
@@ -582,8 +589,8 @@ impl Grants {
         let live = read(store, &key)
             .await?
             .and_then(|record| Grant::parse(&record, self.limits));
-        let live = live.map_or(u64::MAX, |grant| grant.revision);
-        let covers = |hold: &Hold| hold.revision < live;
+        let live = live.map(|grant| grant.revision);
+        let covers = |hold: &Hold| live.is_none_or(|live| hold.revision < live);
         hold::ack(store, &hold::prefix(&key.as_bytes()[1..]), covers, now, self.limits).await
     }
 
@@ -751,7 +758,7 @@ impl Grants {
         deadline: Duration,
         policy: &(impl Policy + ?Sized),
         now: Reading,
-        revision: u64,
+        revision: Stamp,
     ) -> Grant {
         Grant {
             agent: agent.clone(),
@@ -762,8 +769,8 @@ impl Grants {
             policy: policy.version().clone(),
             issued: Duration::from_secs(now.estimate().as_secs()),
             revision,
-            version: AuthorityVersion::new(self.authority.clone(), &revision.to_be_bytes())
-                .expect("an 8-byte coordinate is valid"),
+            version: AuthorityVersion::new(self.authority.clone(), &revision.to_bytes())
+                .expect("a coordinate of at most 16 bytes is valid"),
             last_use: None,
             spent: Vec::new(),
         }

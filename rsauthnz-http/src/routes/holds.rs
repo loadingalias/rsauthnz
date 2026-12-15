@@ -96,12 +96,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
 }
 
 /// The JSON object of `hold`: each fact that the receipt of the application keeps. The operation and the coordinate of
-/// the policy version are in base64url, and the deadline is in seconds since the Unix epoch.
+/// the policy version are in base64url, the revision is the text of its stamp, and the deadline is in seconds since the
+/// Unix epoch.
 fn written(out: &mut rscodec::json::Object<'_>, hold: &Hold) -> Result<(), rscodec::json::Error> {
     out.member("operation").base64url(hold.operation.as_bytes())?;
     out.member("agent").str(&hold.agent.to_string())?;
     out.member("owner").str(&hold.owner.to_string())?;
-    out.member("revision").u64(hold.revision)?;
+    out.member("revision").str(&hold.revision.to_string())?;
     out.member("policy").base64url(hold.policy.coordinate())?;
     match &hold.approver {
         Some(approver) => out.member("approver").str(&approver.to_string())?,

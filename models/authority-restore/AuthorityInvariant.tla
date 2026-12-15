@@ -95,7 +95,7 @@ JournalInv ==
   /\ \A o \in Ops :
        /\ pc[o] = "idle" <=> plan[o].kind = ""
        /\ pc[o] = "idle" =>
-            /\ jEnd[o] = 0 /\ jCre[o] = 0 /\ jVoid[o] = 0 /\ art[o] = 0
+            /\ jEnd[o] = 0 /\ jCre[o] = 0 /\ jVoid[o] = 0 /\ art[o] = NoArt
             /\ o \notin committed /\ o \notin out
        /\ jEnd[o] > 0 => plan[o].kill /= ""
        /\ jCre[o] > 0 => plan[o].make /= "" /\ o \in committed
@@ -175,13 +175,16 @@ BootInv ==
        \A v, w \in s.bvals :
          v \notin s.bused /\ v \notin s.bended /\ w \notin s.bused /\ w \notin s.bended => v = w
 
-\* NoCounterReuse: each artifact value is above the initial value, at or
-\* below the counter and the durable floor, and unique.
+\* NoCounterReuse: each artifact value is a stamp of an identity at or below the
+\* identity of the driver. A stamp of that identity is at or below the clock of
+\* the driver. Each stamp is unique.
 CounterInv ==
-  /\ ctr >= 1
-  /\ \A i \in ActiveSnaps : LET s == snaps[i] IN s.ctr >= 1
-  /\ \A o \in Ops : art[o] = 0 \/ (2 <= art[o] /\ art[o] <= ctr /\ art[o] <= jfloor)
-  /\ \A o, q \in Ops : o /= q /\ art[o] > 0 /\ art[q] > 0 => art[o] /= art[q]
+  /\ clk >= 0 /\ node >= 1
+  /\ \A o \in Ops :
+       \/ art[o] = NoArt
+       \/ /\ art[o][1] >= 1 /\ 1 <= art[o][2] /\ art[o][2] <= node
+          /\ art[o][2] = node => art[o][1] <= clk
+  /\ \A o, q \in Ops : o /= q /\ art[o] /= NoArt /\ art[q] /= NoArt => art[o] /= art[q]
 
 \* The anchor properties. A restore from a snapshot s makes each anchor what
 \* the snapshot holds, with each entry after its low-water mark that no void
@@ -455,20 +458,20 @@ BootIds == 1..(1 + Cardinality(Ops))
 \* @type: (Bool) => Bool;
 IndStartWith(assumptions) ==
   /\ \E fa, fb, fc \in [Anchors -> AncStates], la, lb, lc \in [Ops -> SUBSET Anchors],
-        oa, ob, oc \in SUBSET Ops, ia, ib, ic \in [{"cur", "dead", "ctr", "lwm"} -> Int],
+        oa, ob, oc \in SUBSET Ops, ia, ib, ic \in [{"cur", "dead", "lwm"} -> Int],
         ra, rb, rc \in BOOLEAN,
         va, ua, ea, vb, ub, eb, vc, uc, ec \in SUBSET BootIds :
        LET \* @type: $snapshot;
            SA == [anc |-> fa, bvals |-> va, bused |-> ua, bended |-> ea,
-                  cur |-> ia["cur"], dead |-> ia["dead"], revoked |-> ra, ctr |-> ia["ctr"],
+                  cur |-> ia["cur"], dead |-> ia["dead"], revoked |-> ra,
                   out |-> oa, left |-> la, lwm |-> ia["lwm"]]
            \* @type: $snapshot;
            SB == [anc |-> fb, bvals |-> vb, bused |-> ub, bended |-> eb,
-                  cur |-> ib["cur"], dead |-> ib["dead"], revoked |-> rb, ctr |-> ib["ctr"],
+                  cur |-> ib["cur"], dead |-> ib["dead"], revoked |-> rb,
                   out |-> ob, left |-> lb, lwm |-> ib["lwm"]]
            \* @type: $snapshot;
            SC == [anc |-> fc, bvals |-> vc, bused |-> uc, bended |-> ec,
-                  cur |-> ic["cur"], dead |-> ic["dead"], revoked |-> rc, ctr |-> ic["ctr"],
+                  cur |-> ic["cur"], dead |-> ic["dead"], revoked |-> rc,
                   out |-> oc, left |-> lc, lwm |-> ic["lwm"]]
        IN snaps = [i \in SnapIds |-> CASE i = 1 -> SA [] i = 2 -> SB [] OTHER -> SC]
   /\ nSnaps \in 0..NSnaps
@@ -477,7 +480,7 @@ IndStartWith(assumptions) ==
         pd \in [Ops -> SUBSET SignIns] :
        plan = [o \in Ops |-> [kind |-> pk[o], own |-> po[o], kill |-> pi[o], keep |-> pe[o],
                               make |-> pm[o], val |-> pv[o], retire |-> pd[o]]]
-  /\ \E g \in [Ops -> Int] : art = g
+  /\ \E g, h \in [Ops -> Int] : art = [o \in Ops |-> <<g[o], h[o]>>]
   /\ \E g \in [Ops -> Int] : jEnd = g
   /\ \E g \in [Ops -> Int] : jCre = g
   /\ \E g \in [Ops -> Int] : jVoid = g
@@ -486,9 +489,9 @@ IndStartWith(assumptions) ==
   /\ bended \in SUBSET BootIds
   /\ \E v \in Int : cur = v
   /\ \E v \in Int : dead = v
-  /\ \E v \in Int : ctr = v
+  /\ \E v \in Int : clk = v
   /\ \E v \in Int : jhead = v
-  /\ \E v \in Int : jfloor = v
+  /\ \E v \in Int : node = v
   /\ \E v \in Int : bnext = v
   /\ phase \in {"up", "down", "rec"}
   /\ restored \in BOOLEAN
@@ -534,7 +537,7 @@ NoDoubtSnapshot ==
 NoPending == ~\E o \in pend : First(o) /\ AgainOK(o)
 \* Two released artifacts.
 NoTwoReleased ==
-  ~\E o, q \in Ops : o /= q /\ pc[o] = "acked" /\ pc[q] = "acked" /\ art[o] > 0 /\ art[q] > 0
+  ~\E o, q \in Ops : o /= q /\ pc[o] = "acked" /\ pc[q] = "acked" /\ art[o] /= NoArt /\ art[q] /= NoArt
 \* An owner re-bootstrap that can commit and end the valid value.
 NoIssueReady ==
   ~\E o \in Ops :

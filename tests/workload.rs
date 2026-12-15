@@ -22,6 +22,7 @@ use rsauthnz::evidence::Evidence;
 use rsauthnz::id::{Audience, Authority, AuthorityVersion, Human, Id, Principal, Workload};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::retire;
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Lookup, PAGE, Plan};
 use rsauthnz::store::{self, Journal, Kind, Profile, Record, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -293,7 +294,10 @@ impl Host {
             console.clone(),
             Subject::Human(self::operator()),
             purpose.clone(),
-            Serial(u64::MAX),
+            Serial(Stamp {
+                clock: u64::MAX,
+                identity: u64::MAX,
+            }),
             START + minutes(60),
         );
         let draft = Draft::credential(&issuer.trusted(), &claims, Some(operator.public()), at(0)).unwrap();
@@ -819,7 +823,13 @@ fn a_revoked_credential_refuses_at_a_verifier_that_reads_the_current_registratio
     let registration = host.registration().unwrap();
     let other = host.record(&after);
     for target in [
-        Target::Credential(Serial(after.serial().0 + 1_000), &other),
+        Target::Credential(
+            Serial(Stamp {
+                clock: after.serial().0.clock + 1_000,
+                ..after.serial().0
+            }),
+            &other,
+        ),
         Target::Credential(build.serial(), &record),
     ] {
         let revocation = Revocation {
@@ -1154,7 +1164,10 @@ fn a_verifier_admits_only_a_credential_of_the_issuer_with_the_registered_key() {
             build.clone(),
             Subject::Workload(runner_id()),
             workload::purpose(),
-            Serial(first.serial().0 + ahead),
+            Serial(Stamp {
+                clock: first.serial().0.clock + ahead,
+                ..first.serial().0
+            }),
             START + minutes(60),
         )
     };

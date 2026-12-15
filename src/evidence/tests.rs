@@ -6,6 +6,7 @@ use crate::credential::{Claims, Serial, Subject};
 use crate::crypto::Algorithm;
 use crate::id::{Agent, Human, Id, Principal, Workload};
 use crate::limits::Limits;
+use crate::store::driver::Stamp;
 use crate::time::{Reading, ReadingSource};
 
 fn human() -> Principal {
@@ -53,7 +54,7 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
         Id::new("acme", "api").unwrap(),
         subject,
         Id::new("acme", "agent").unwrap(),
-        Serial(9),
+        Serial(Stamp { clock: 9, identity: 1 }),
         Duration::from_secs(1_800_003_600),
     );
     claims.not_before = Some(Duration::from_secs(1_799_999_000));
@@ -145,7 +146,7 @@ fn evidence_reads_back_from_its_cbor_form() {
             Subject::Agent {
                 agent: Id::new("acme", "u-17").unwrap(),
                 owner: Id::new("acme", "alice").unwrap(),
-                revision: 7,
+                revision: Stamp { clock: 7, identity: 1 },
             },
         ),
         possession(

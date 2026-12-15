@@ -20,18 +20,18 @@ OwnMarkInit ==
   /\ cur = 1
   /\ dead = 0
   /\ revoked = FALSE
-  /\ ctr = 1
+  /\ clk = 0
+  /\ node = 1
   /\ out = {}
   /\ pend = {}
   /\ pc = [o \in Ops |-> IF o = "o1" THEN "journaled" ELSE "idle"]
   /\ plan = [o \in Ops |-> IF o = "o1" THEN Plan("unlink", "a2", "a2c", "a2p", "", 0) ELSE NoPlan]
-  /\ art = [o \in Ops |-> 0]
+  /\ art = [o \in Ops |-> NoArt]
   /\ lock = [a \in Owners |-> "none"]
   /\ jEnd = [o \in Ops |-> IF o = "o1" THEN 1 ELSE 0]
   /\ jCre = [o \in Ops |-> 0]
   /\ jVoid = [o \in Ops |-> 0]
   /\ jhead = 1
-  /\ jfloor = 1
   /\ committed = {}
   /\ left = [o \in Ops |-> {}]
   /\ promised = InitLive

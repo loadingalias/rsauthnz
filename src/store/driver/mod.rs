@@ -31,8 +31,8 @@
 //!   stopped.
 //! - Each append compares the instance and the head of the journal. After a conflict, the driver reads the new entries
 //!   and appends again.
-//! - Each driver allocates values from its own block of the counter ([`Driver::allocate`]), which the journal reserves
-//!   before any use.
+//! - Each driver gives values as [`Stamp`]s: its own clock and the identity that the journal reserved at its start
+//!   ([`Driver::allocate`]). No two starts share an identity, so no two values are equal, and a value needs no I/O.
 //!
 //! An error of a primitive ([`Output::Failed`]) is a crash: the driver stops, gives an unknown outcome to the
 //! operation in progress, and serves again only after a start. That start settles the work of the operation that the
@@ -60,7 +60,7 @@ mod turn;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
@@ -77,7 +77,7 @@ use crate::transition::{
 };
 use advance::Advance;
 use commit::Submitted;
-use help::{Looking, Recovering, Reserving};
+use help::{Looking, Recovering};
 use start::{Begin, Start};
 
 pub use run::execute;
@@ -91,10 +91,6 @@ pub const ADVANCE_AT: usize = JOURNAL_ENTRIES_MAX / 4;
 
 /// The most operations that wait for the driver. A request past it refuses with [`Error::Full`].
 pub const QUEUE_MAX: usize = 1_024;
-
-/// The values of the counter in one block. A driver holds one block in use and one spare block. The journal reserves
-/// each block before the driver gives a value of it.
-pub const FLOOR_BLOCK: NonZeroU64 = NonZeroU64::new(1_024).expect("the block is not zero");
 
 /// The most entries, intents, or records of one read or expiry call.
 pub const PAGE: NonZeroUsize = NonZeroUsize::new(256).expect("the page is not zero");
@@ -110,8 +106,8 @@ const WRITE_ATTEMPTS: u32 = 64;
 /// The most reservations of the owner turns of one anchor change, each after a peer released or retired a turn.
 const TURN_ROUNDS: u32 = 4;
 
-/// The kind that the floor entries of the one counter of the driver name. An earlier journal can have a floor for each
-/// kind, and the counter starts above the highest of them.
+/// The kind that the floor entries of the identities of the driver name. An earlier journal can have a floor for each
+/// kind, and an identity is above the highest of them.
 const COUNTER: Kind = Kind::Credential;
 
 /// The least record bound ([`Declaration::record_bytes_max`](super::Declaration::record_bytes_max)) of a binding for
@@ -367,8 +363,6 @@ pub enum Error {
     Down,
     /// A counter is past its largest value.
     Overflow,
-    /// No reserved value of the counter is left. The driver reserves another block: retry the request.
-    Exhausted,
     /// A destination refused the instance or journal predecessor. Reconcile before serving more work.
     Superseded,
     /// The binding returned an unexpected output or refused an internal commit.
@@ -400,13 +394,13 @@ pub enum Error {
 impl Recover for Error {
     /// The recovery of a call that commits nothing when it refuses, such as [`Driver::submit`]. A refused lookup of an
     /// operation in doubt is an [`InDoubt`], with its own recovery. The recovery of the proposal after
-    /// [`Error::Transition`]. [`Recovery::Restart`] after [`Error::Full`], [`Error::Exhausted`], [`Error::Down`], and
+    /// [`Error::Transition`]. [`Recovery::Restart`] after [`Error::Full`], [`Error::Down`], and
     /// [`Error::Closed`]: nothing committed, and the driver or the destination of an export serves the operation later. [`Recovery::Refuse`] after each other error: the
     /// record bound, a counter, the binding, or the state of the store refuses the request until the operator acts.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
-            Self::Full | Self::Exhausted | Self::Down | Self::Clock | Self::Closed => Recovery::Restart,
+            Self::Full | Self::Down | Self::Clock | Self::Closed => Recovery::Restart,
             Self::Unsupported
             | Self::Journal(_)
             | Self::Long
@@ -459,7 +453,6 @@ impl fmt::Display for Error {
             Self::RecordBytes => f.write_str("a record of the proposal is larger than the record bound of the binding"),
             Self::Down => f.write_str("the driver serves no operation yet"),
             Self::Overflow => f.write_str("a counter is past its largest value"),
-            Self::Exhausted => f.write_str("no reserved value of the counter is left, so retry the request"),
             Self::Superseded => f.write_str("the storage instance or journal head changed"),
             Self::Binding => f.write_str("the binding gave an output that the driver did not ask for"),
             Self::Record => f.write_str("a storage record has an invalid form or version"),
@@ -483,56 +476,77 @@ impl From<journal::Error> for Error {
     }
 }
 
-/// The reserved values of the counter of a driver: the block in use and the spare block.
-#[derive(Clone, Copy, Debug)]
-struct Counter {
-    /// The next value of the block in use. The block is used up when it is past `last`.
-    next: u64,
-    /// The last value of the block in use.
-    last: u64,
-    /// The first and the last value of the spare block.
-    spare: Option<(u64, u64)>,
+/// A value that a driver gives, such as the version of a record or a serial: the clock of the driver and the identity
+/// that the journal reserved at its start. Stamps order by clock, then by identity, as their bytes do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stamp {
+    /// The clock: above each clock of the values that the driver gave or replaced.
+    pub clock: u64,
+    /// The identity of the start of the driver. No two starts share one.
+    pub identity: u64,
 }
 
-impl Counter {
-    /// No reserved value.
-    const EMPTY: Self = Self {
-        next: 1,
-        last: 0,
-        spare: None,
-    };
+impl Stamp {
+    /// The bytes of the stamp: the clock, then the identity, each with the most significant byte first. A value of a
+    /// counter of an earlier form is a stamp with identity 0, and its bytes are the 8 bytes of its clock, so each
+    /// earlier key, version, and artifact stays valid.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn to_bytes(self) -> StampBytes {
+        let mut bytes = [0; 16];
+        let (clock, identity) = bytes.split_at_mut(8);
+        clock.copy_from_slice(&self.clock.to_be_bytes());
+        identity.copy_from_slice(&self.identity.to_be_bytes());
+        StampBytes(bytes, if self.identity == 0 { 8 } else { 16 })
+    }
 
-    /// The next reserved value above `after`. Each value at or below `after` is obsolete, so it discards it.
-    fn take(&mut self, after: u64) -> Option<u64> {
-        let least = after.checked_add(1)?;
-        loop {
-            let value = self.next.max(least);
-            if value <= self.last {
-                self.next = value.checked_add(1)?;
-                return Some(value);
-            }
-            let (first, last) = self.spare.take()?;
-            self.next = first;
-            self.last = last;
+    /// Reads the bytes of a stamp ([`Stamp::to_bytes`]), or `None` for another form.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (clock, identity) = match bytes.split_first_chunk::<8>()? {
+            (clock, []) => (clock, 0),
+            (clock, identity) => (clock, u64::from_be_bytes(identity.try_into().ok()?)),
+        };
+        let stamp = Self {
+            clock: u64::from_be_bytes(*clock),
+            identity,
+        };
+        (bytes.len() == 8 || identity != 0).then_some(stamp)
+    }
+
+    /// The CBOR form of the stamp: the array `[clock, identity]`. A value of a counter of an earlier form is a stamp
+    /// with identity 0, and its form is the unsigned integer of its clock, so each earlier record encodes as it did.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn to_cbor(self) -> cbor::Value<'static> {
+        match self.identity {
+            0 => cbor::Value::Unsigned(self.clock),
+            identity => cbor::Value::Array(vec![cbor::Value::Unsigned(self.clock), cbor::Value::Unsigned(identity)]),
         }
     }
 
-    /// Discards each value at or below `after`, and keeps the next value for the next call of [`Self::take`].
-    fn skip(&mut self, after: u64) {
-        match self.take(after) {
-            Some(value) => self.next = value,
-            // Each reserved value is obsolete, so the next reservation gives the block in use.
-            None => self.next = self.last.saturating_add(1),
-        }
-    }
-
-    /// Adds the reserved block from `first` to `last`.
-    fn add(&mut self, first: u64, last: u64) {
-        if self.next > self.last {
-            self.next = first;
-            self.last = last;
-        } else {
-            self.spare = Some((first, last));
+    /// Reads the CBOR form of a stamp ([`Stamp::to_cbor`]), or `None` for another form.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn from_cbor(value: &cbor::Value<'_>) -> Option<Self> {
+        match value {
+            cbor::Value::Unsigned(clock) => Some(Self {
+                clock: *clock,
+                identity: 0,
+            }),
+            cbor::Value::Array(items) => match items.as_slice() {
+                [cbor::Value::Unsigned(clock), cbor::Value::Unsigned(identity @ 1..)] => Some(Self {
+                    clock: *clock,
+                    identity: *identity,
+                }),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -562,9 +576,8 @@ struct Core {
     record: record::State,
     /// The journal after the mark of the store state, as far as the driver read it.
     history: History,
-    counter: Counter,
-    /// A reservation of the counter waits or runs.
-    reserving: bool,
+    /// The last stamp of the driver. Its identity is the one that the journal reserved at the start, or 0 before it.
+    stamp: Stamp,
     /// The latest time reading, which the driver's own commits record.
     now: Reading,
     /// The random identity of the driver, which its own operation identities hold.
@@ -623,8 +636,8 @@ impl Core {
         Ok(committing)
     }
 
-    /// The highest value that a reservation of the counter covers: the highest floor of the journal and of the mark
-    /// record, of each kind but [`Kind::Mark`].
+    /// The highest identity or counter value that the journal and the mark record reserved: their highest floor of each
+    /// kind but [`Kind::Mark`].
     fn floor(&mut self) -> Result<u64, Error> {
         let journaled = self
             .history
@@ -675,9 +688,36 @@ fn outcome_key(operation: &OperationId) -> Key {
         .expect("an operation identity of at most 64 bytes makes a valid key")
 }
 
-/// The counter value of a version of a counter: its coordinate of eight bytes, or `None` for another coordinate.
-fn value(version: &AuthorityVersion) -> Option<u64> {
-    Some(u64::from_be_bytes(version.coordinate().try_into().ok()?))
+/// The text of a stamp, as a JWT `jti` or a JSON member holds it: its clock, then a dot and its identity, or the clock
+/// alone for a value of an earlier form.
+impl fmt::Display for Stamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.identity {
+            0 => write!(f, "{}", self.clock),
+            identity => write!(f, "{}.{identity}", self.clock),
+        }
+    }
+}
+
+/// The bytes of a stamp ([`Stamp::to_bytes`]).
+#[derive(Clone, Copy, Debug)]
+pub struct StampBytes([u8; 16], usize);
+
+impl core::ops::Deref for StampBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.get(..self.1).unwrap_or(&self.0)
+    }
+}
+
+/// The clock of a version: the first eight bytes of its coordinate, as a stamp and a counter of an earlier form begin,
+/// or 0 for a shorter coordinate.
+fn clock(version: &AuthorityVersion) -> u64 {
+    version
+        .coordinate()
+        .first_chunk()
+        .map_or(0, |clock| u64::from_be_bytes(*clock))
 }
 
 /// One operation of the driver.
@@ -695,7 +735,6 @@ enum Work {
     Lookup(Box<Looking>),
     Recover(Box<Recovering>),
     Advance(Box<Advance>),
-    Reserve(Box<Reserving>),
     /// A raise of the clock record to the time, or `None` after the binding confirmed it.
     Raise(Option<Duration>),
 }
@@ -749,8 +788,7 @@ impl Driver {
                 instance: Instance(0),
                 record: record::State::default(),
                 history: History::new(Mark::EMPTY),
-                counter: Counter::EMPTY,
-                reserving: false,
+                stamp: Stamp { clock: 0, identity: 0 },
                 now: Reading::new(Duration::ZERO, None, crate::time::ReadingSource::Caller),
                 nonce,
                 commits: 0,
@@ -914,9 +952,8 @@ impl Driver {
                 }
                 false
             }
-            Work::Start(_) | Work::Advance(_) | Work::Reserve(_) | Work::Raise(_) => false,
+            Work::Start(_) | Work::Advance(_) | Work::Raise(_) => false,
         });
-        self.core.reserving = false;
     }
 
     /// Moves the mark of the store at `now` past each journal entry that the store state reflects. The driver also
@@ -949,51 +986,46 @@ impl Driver {
         }
     }
 
-    /// A new value of the counter, such as the version of a new record. The journal reserved it before this call, so
-    /// it is above each value of each earlier instance of the store, and no other driver gives it. For the next
-    /// version of a record, use [`Driver::allocate_after`].
+    /// A new stamp, such as the version of a new record or a serial. It carries the identity of this start of the
+    /// driver, which no other start has, so no restore and no other driver gives it again. For the next version of a
+    /// record, use [`Driver::allocate_after`].
     ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). No I/O.
     ///
     /// # Errors
     ///
-    /// [`Error::Down`] while the driver does not serve, [`Error::Exhausted`] when no reserved value is left, and
-    /// [`Error::Overflow`] after the largest value.
-    pub fn allocate(&mut self) -> Result<u64, Error> {
+    /// [`Error::Down`] while the driver does not serve, and [`Error::Overflow`] after the largest clock.
+    pub fn allocate(&mut self) -> Result<Stamp, Error> {
         self.above(0)
     }
 
-    /// A new value of the counter for the next version of a record at `previous`: above the counter value of
-    /// `previous`, its coordinate of eight bytes. Another driver can have written `previous` from a later block, so the
-    /// driver discards each value at or below it. A coordinate of another length gives no bound.
+    /// A new stamp for the next version of a record at `previous`: its clock is above the clock of `previous` and of
+    /// each earlier stamp of the driver. So a driver writes the next version of a record that another driver wrote last
+    /// with no wait and no refusal.
     ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). No I/O.
     ///
     /// # Errors
     ///
     /// As for [`Driver::allocate`].
-    pub fn allocate_after(&mut self, previous: &AuthorityVersion) -> Result<u64, Error> {
-        self.above(value(previous).unwrap_or(0))
+    pub fn allocate_after(&mut self, previous: &AuthorityVersion) -> Result<Stamp, Error> {
+        self.above(clock(previous))
     }
 
-    fn above(&mut self, previous: u64) -> Result<u64, Error> {
+    /// Raises the clock of the driver above the clock of `version`, which a proposal read, so each later stamp is above
+    /// it. Observe the dead version of a key ([`ended_key`](super::ended_key)) before the stamp of a new record of it.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). No I/O.
+    pub fn observe(&mut self, version: &AuthorityVersion) {
+        let stamp = &mut self.core.stamp;
+        stamp.clock = stamp.clock.max(clock(version));
+    }
+
+    fn above(&mut self, previous: u64) -> Result<Stamp, Error> {
         (self.core.status == Status::Serving).ok_or(Error::Down)?;
-        (previous < u64::MAX).ok_or(Error::Overflow)?;
-        let value = self.core.counter.take(previous);
-        self.schedule();
-        value.ok_or(Error::Exhausted)
-    }
-
-    /// Queues a reservation of the counter when the driver has no spare block.
-    fn schedule(&mut self) {
-        if self.core.status == Status::Serving && self.core.counter.spare.is_none() && !self.core.reserving {
-            self.core.reserving = true;
-            self.queue.push_front(Job {
-                ticket: None,
-                cancelled: false,
-                work: Work::Reserve(Box::new(Reserving::new(1))),
-            });
-        }
+        let stamp = &mut self.core.stamp;
+        stamp.clock = stamp.clock.max(previous).checked_add(1).ok_or(Error::Overflow)?;
+        Ok(*stamp)
     }
 
     /// The recovery handle of `proposal` ([`Handle`]), before its submission. Keep it until the answer of the commit.
@@ -1175,10 +1207,6 @@ impl Driver {
                 }
                 Work::Lookup(_) => Some(Answer::Lookup(Lookup::Unknown)),
                 Work::Recover(_) => Some(Answer::Recovered(Recovered::Unknown)),
-                Work::Reserve(_) => {
-                    self.core.reserving = false;
-                    None
-                }
                 Work::Start(_) | Work::Advance(_) | Work::Raise(_) => None,
             };
             if let (Some(ticket), false, Some(answer)) = (job.ticket, job.cancelled, answer) {
@@ -1229,9 +1257,6 @@ impl Driver {
                 Ok(Some(answer)) => {
                     let ended = self.job.take().map(|job| {
                         let start = matches!(job.work, Work::Start(_));
-                        if matches!(job.work, Work::Reserve(_)) {
-                            self.core.reserving = false;
-                        }
                         (job.ticket, job.cancelled, start)
                     });
                     if let Some((Some(ticket), false, _)) = ended
@@ -1257,7 +1282,6 @@ impl Driver {
                             work: Work::Advance(Box::new(Advance::Begin)),
                         });
                     }
-                    self.schedule();
                 }
                 Err(error) => self.crash(Status::Refused(error)),
             }
@@ -1276,7 +1300,6 @@ impl Work {
             Self::Lookup(lookup) => lookup.effect(core),
             Self::Recover(recover) => recover.effect(core),
             Self::Advance(advance) => advance.effect(core),
-            Self::Reserve(reserve) => reserve.effect(core),
             Self::Raise(latest) => latest.map(Effect::RaiseClock),
         }
     }
@@ -1288,7 +1311,6 @@ impl Work {
             Self::Lookup(lookup) => lookup.give(core, output),
             Self::Recover(recover) => recover.give(core, output),
             Self::Advance(advance) => advance.give(core, output),
-            Self::Reserve(reserve) => reserve.give(core, output),
             Self::Raise(latest) => {
                 let (Output::Raised(raise), Some(raised)) = (output, latest.take()) else {
                     return Err(Error::Binding);
@@ -1309,7 +1331,6 @@ impl Work {
             Self::Lookup(lookup) => lookup.settle(core),
             Self::Recover(recover) => recover.settle(core),
             Self::Advance(advance) => advance.settle(core),
-            Self::Reserve(reserve) => reserve.settle(core).map(|done| done.then_some(None)),
             Self::Raise(latest) => Ok(latest.is_none().then_some(None)),
         }
     }
@@ -1318,14 +1339,14 @@ impl Work {
 // ---------------------------------------------------------------------------------------------------------------
 // The parts of an operation: each one gives effects until it is done.
 
-/// A journal entry that a [`Writing`] appends: a body, the void of its operation, or the reservation of this many
-/// blocks of the counter. The driver computes a void and a reservation at the head of each attempt.
+/// A journal entry that a [`Writing`] appends: a body, the void of its operation, or the reservation of an identity of
+/// the driver. The driver computes a void and a reservation at the head of each attempt.
 #[derive(Debug)]
 enum Pending {
     Body(Body),
     /// The void of the first end entry of the operation that no void cancels, or its terminal void when it has none.
     Void,
-    Reserve(u64),
+    Reserve,
 }
 
 /// The read of the new journal entries after a conflicting append.
@@ -1363,7 +1384,7 @@ struct Writing {
     /// The guard of an end entry.
     guard: Option<Guard>,
     attempts: u32,
-    /// The floor of the accepted reservation of the counter.
+    /// The floor of the accepted reservation: the identity of the driver.
     reserved: Option<u64>,
     /// A helper fenced the change of the end entry, so the writing stopped before that entry.
     fenced: bool,
@@ -1429,7 +1450,7 @@ impl Writing {
             Pending::Body(Body::Void(target)) => {
                 target.0 != 0 && exists(&|body| matches!(body, Body::Void(void) if void == target))
             }
-            Pending::Body(Body::End(_) | Body::Floor(_)) | Pending::Void | Pending::Reserve(_) => false,
+            Pending::Body(Body::End(_) | Body::Floor(_)) | Pending::Void | Pending::Reserve => false,
         };
         if once {
             // The journal holds each step of an operation once: a peer appended this one first.
@@ -1439,13 +1460,10 @@ impl Writing {
         let body = match pending {
             Pending::Body(body) => body.clone(),
             Pending::Void => Body::Void(unvoided(&core.history, operation).unwrap_or(Sequence(0))),
-            Pending::Reserve(blocks) => {
-                let span = FLOOR_BLOCK.get().checked_mul(*blocks).ok_or(Error::Overflow)?;
-                Body::Floor(journal::Floor {
-                    kind: COUNTER,
-                    value: core.floor()?.checked_add(span).ok_or(Error::Overflow)?,
-                })
-            }
+            Pending::Reserve => Body::Floor(journal::Floor {
+                kind: COUNTER,
+                value: core.floor()?.checked_add(1).ok_or(Error::Overflow)?,
+            }),
         };
         self.next = Some(core.history.head().next(operation, &body, core.limits)?);
         Ok(())
@@ -1507,7 +1525,7 @@ impl Writing {
                 let append = self.next.take().ok_or(Error::Binding)?;
                 core.history
                     .extend(core::slice::from_ref(append.entry()), core.limits)?;
-                if let Some((_, Pending::Reserve(_))) = self.current.take()
+                if let Some((_, Pending::Reserve)) = self.current.take()
                     && let Some(journal::Entry {
                         body: Body::Floor(floor),
                         ..

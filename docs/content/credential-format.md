@@ -87,12 +87,12 @@ The claims map holds these claims, and no others:
 | 4 | `exp` | `expires` | Whole seconds since the Unix epoch. The artifact is not valid at this time and after it |
 | 5 | `nbf` | `not_before` | Whole seconds since the Unix epoch. Only when `not_before` is set |
 | 6 | `iat` | (`Verified::issued()`) | The whole seconds of the reading at issuance |
-| 7 | `cti` | `serial` | The `Serial`: 8 bytes, with the most significant byte first |
+| 7 | `cti` | `serial` | The `Serial`: the 16 bytes of its stamp (`Stamp::to_bytes`). A serial of an earlier release has 8 bytes |
 | 8 | `cnf` | (the key of `Verified::possession`) | A `COSE_Key` member (1) with its `alg`: an `AKP` key (`kty` 7) with `pub` for ML-DSA-65 and the composites, an `OKP` key (`kty` 1) with `crv` 6 and `x` for Ed25519, or an `EC2` key (`kty` 2) with `crv` 1, `x`, and `y` for ES256. Only in a credential. Or for a token that a DPoP key binds (`Draft::bound`), the `jkt` member (323): the 32-byte JWK SHA-256 thumbprint of that key |
 | -65537 | Subject | `subject` | The CBOR form of a `Principal`: `[kind, namespace, value]` |
 | -65538 | Owner | `subject` | The CBOR form of the `Id<Human>` that owns an agent. Only when the subject is an agent |
 | -65539 | Purpose | `purpose` | The CBOR form of an `Id<Purpose>` |
-| -65542 | Grant revision | `subject` | The revision of the grant of the owner to the agent (`Grant::revision`), an unsigned integer. Only when the subject is an agent |
+| -65542 | Grant revision | `subject` | The revision of the grant of the owner to the agent (`Grant::revision`): its stamp, the array `[clock, identity]` (`Stamp::to_cbor`). Only when the subject is an agent |
 
 The subject, owner, purpose, and grant revision keys are in the private-use range of RFC 8392: less than -65536.
 [Vocabulary](vocabulary.md) gives the CBOR forms and the text form of an identifier. Take each serial from a
@@ -103,27 +103,27 @@ counter of the store (`store::driver::Driver::allocate`), so that a restore neve
 An encoded artifact or proof has at most `credential::MAX_BYTES`: 8,192 bytes. A draft that can be longer refuses
 with `Error::Size` before custody signs it. Verification refuses a longer input before it decodes it.
 
-The example credential below is 5,556 bytes. The default profile signs it, and its `cnf` key is a default key:
+The example credential below is 5,565 bytes. The default profile signs it, and its `cnf` key is a default key:
 
 | Part | Bytes |
 | --- | --- |
 | The tag, the array head, and the empty unprotected bucket | 3 |
 | The protected bucket, with its head: `alg` and the `kid` of 32 bytes | 41 |
-| The claims, with their head | 2,130 |
+| The claims, with their head | 2,138 |
 | Of the claims: the `cnf` claim | 2,030 |
 | Of the `cnf` claim: the public key of the holder | 2,017 |
-| The signature, with its head | 3,382 |
-| Total | 5,556 |
+| The signature, with its head | 3,383 |
+| Total | 5,565 |
 
-The composite signature and the composite key of the holder make up 5,396 bytes of the total. The DER ECDSA half of
-a signature has at most 72 bytes, 2 more than in the example, so another signature can make a credential up to
-2 bytes longer. A credential of `MlDsa65Ed25519` is 39 bytes shorter: its key has 1,984 bytes, and its signature has
+The composite signature and the composite key of the holder make up 5,397 bytes of the total. The DER ECDSA half of
+a signature has at most 72 bytes, 1 more than in the example, so another signature can make a credential up to
+1 byte longer. A credential of `MlDsa65Ed25519` is 40 bytes shorter: its key has 1,984 bytes, and its signature has
 3,373 bytes. A credential of `MlDsa65`, `Ed25519`, or `Es256` is shorter than the example, because its key and its
 signature are shorter. Longer identifiers make the claims longer. An agent credential also has the owner claim and
-the grant revision claim, which has at most 14 bytes: 5 for its key and at most 9 for its value. The example is
-2,636 bytes below the limit.
+the grant revision claim, which has at most 24 bytes: 5 for its key and at most 19 for its stamp. The example is
+2,627 bytes below the limit.
 
-A proof of possession of the example credential, with a challenge of 32 bytes, is 3,494 bytes. The holder sends one
+A proof of possession of the example credential, with a challenge of 32 bytes, is 3,493 bytes. The holder sends one
 proof for each check of possession.
 
 ## Issue a credential

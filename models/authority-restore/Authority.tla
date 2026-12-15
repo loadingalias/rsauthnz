@@ -19,8 +19,9 @@
 (* - A refusal voids the entries of its operation before it returns.       *)
 (* - Reconciliation voids an entry only when its fact does not hold in the *)
 (*   store.                                                                *)
-(* - The allocation floor is durable before the commit that allocates a    *)
-(*   value above it.                                                       *)
+(* The rule that was selected on 2026-12-14 (A731): each value is a stamp, *)
+(* a clock and the identity of the start of the driver. Each start takes a *)
+(* new identity from the journal, so no restore repeats a stamp.           *)
 (* The rule that was selected on 2026-11-08: the local owner issues a new  *)
 (* one-use bootstrap value (StartIssue). Its commit ends each earlier      *)
 (* bootstrap value that is not consumed, with a journaled end entry. The   *)
@@ -56,7 +57,7 @@ CONSTANTS
   Raise
 
 (* @typeAlias: plan = { kind: Str, own: Str, kill: Str, retire: Set(Str), keep: Str, make: Str, val: Int }; *)
-(* @typeAlias: snapshot = { anc: Str -> Str, bvals: Set(Int), bused: Set(Int), bended: Set(Int), cur: Int, dead: Int, revoked: Bool, ctr: Int, out: Set(Str), left: Str -> Set(Str), lwm: Int }; *)
+(* @typeAlias: snapshot = { anc: Str -> Str, bvals: Set(Int), bused: Set(Int), bended: Set(Int), cur: Int, dead: Int, revoked: Bool, out: Set(Str), left: Str -> Set(Str), lwm: Int }; *)
 Aliases == TRUE
 
 \* The bound that this run raises by one.
@@ -103,7 +104,8 @@ InitLive ==
 \* searches. The proofs have no counter or re-bootstrap bound.
 NSnaps == IF Raised("snaps") THEN 3 ELSE 2
 SnapIds == 1..NSnaps
-CtrMax == 5
+ClockMax == 4
+NodeMax == 4
 MaxIssues == 1
 
 \* The points where an operation can stop, and the point after a crash.
@@ -143,9 +145,12 @@ VARIABLES
   dead,
   \* @type: Bool;
   revoked,
-  \* The allocation counter: the highest value that the store allocated.
+  \* The clock of the driver: the clock of its last stamp. A start sets it to 0.
   \* @type: Int;
-  ctr,
+  clk,
+  \* The identity of the start of the driver, which each stamp carries.
+  \* @type: Int;
+  node,
   \* The outcome records.
   \* @type: Set(Str);
   out,
@@ -158,13 +163,13 @@ VARIABLES
   pc,
   \* @type: Str -> $plan;
   plan,
-  \* @type: Str -> Int;
+  \* @type: Str -> <<Int, Int>>;
   art,
   \* The turn of each owner: the operation that holds it, or "none".
   \* @type: Str -> Str;
   lock,
   \* The journal: the sequence of each operation's end, creation, and void
-  \* entry (0 for none), the last sequence, and the allocation floor.
+  \* entry (0 for none), and the last sequence.
   \* @type: Str -> Int;
   jEnd,
   \* @type: Str -> Int;
@@ -173,8 +178,6 @@ VARIABLES
   jVoid,
   \* @type: Int;
   jhead,
-  \* @type: Int;
-  jfloor,
   \* Fixed snapshot slots and the number of retained snapshots.
   \* Slots after nSnaps are not retained and no restore reads them.
   \* @type: Int -> $snapshot;
@@ -197,8 +200,9 @@ VARIABLES
   \* @type: Int;
   bnext
 
-store == <<phase, restored, anc, bvals, bused, bended, cur, dead, revoked, ctr, out, left, pend>>
-journal == <<jEnd, jCre, jVoid, jhead, jfloor>>
+\* The store, with the clock and the identity of the driver that serves it.
+store == <<phase, restored, anc, bvals, bused, bended, cur, dead, revoked, clk, node, out, left, pend>>
+journal == <<jEnd, jCre, jVoid, jhead>>
 hist == <<committed, promised, bnext>>
 snapshots == <<snaps, nSnaps>>
 ActiveSnaps == {i \in SnapIds : i <= nSnaps}
@@ -279,7 +283,7 @@ AgainOK(o) ==
 First(o) == \A q \in pend : SameValue(q, o) => jEnd[o] <= jEnd[q]
 
 Now == [anc |-> anc, bvals |-> bvals, bused |-> bused, bended |-> bended, cur |-> cur,
-        dead |-> dead, revoked |-> revoked, ctr |-> ctr, out |-> out, left |-> left, lwm |-> 0]
+        dead |-> dead, revoked |-> revoked, out |-> out, left |-> left, lwm |-> 0]
 
 \* The fact of an operation's end entry holds in t.
 \* @type: (Str, $snapshot) => Bool;
@@ -307,12 +311,21 @@ LowWater ==
 
 Unlock(o) == [a \in Owners |-> IF lock[a] = o THEN "none" ELSE lock[a]]
 
-\* The floor is durable before a commit allocates a value above it. The
-\* floor write and the commit are one step: a crash between them leaves only
-\* a higher floor. Known-bad "floorAtRelease": the floor waits for the
-\* release (Ack, Resolve).
+\* No artifact value.
+\* @type: <<Int, Int>>;
+NoArt == <<0, 0>>
+\* The next clock of the driver for plan p: above its own clock, and for a
+\* renewal above the generation that it replaces.
 \* @type: ($plan) => Int;
-FloorAt(p) == IF Issues(p) /\ Bad /= "floorAtRelease" THEN Max(jfloor, ctr + 1) ELSE jfloor
+Tick(p) == Max(clk, IF p.kind = "renew" THEN cur ELSE 0) + 1
+\* The identity of a new start. The journal gives each start an identity above
+\* each earlier one. Only an identity that an artifact holds can repeat a
+\* value, so the model takes the least identity above each of those. Known-bad
+\* "keepIdentity": a start keeps the identity of the driver.
+NodeOf(o) == IF o \in Ops THEN art[o][2] ELSE 0
+FreshNode ==
+  IF Bad = "keepIdentity" THEN node
+  ELSE 1 + Max(NodeOf("o1"), Max(NodeOf("o2"), Max(NodeOf("o3"), NodeOf("o4"))))
 
 \* The anchors after a commit of plan p.
 \* @type: ($plan) => Str -> Str;
@@ -406,7 +419,7 @@ JournalEnd(o) ==
   /\ jhead' = jhead + (IF Bad = "createBeforeCommit" /\ plan[o].make /= "" THEN 2 ELSE 1)
   /\ lock' = IF plan[o].make = "" \/ Turn = "entry" THEN Unlock(o) ELSE lock
   /\ pc' = [pc EXCEPT ![o] = "journaled"]
-  /\ UNCHANGED <<store, plan, art, jVoid, jfloor, snapshots, hist>>
+  /\ UNCHANGED <<store, plan, art, jVoid, snapshots, hist>>
 
 Committable(o) ==
   /\ phase = "up"
@@ -427,15 +440,14 @@ Commit(o) ==
   /\ bnext' = IF p.kind = "issue" THEN bnext + 1 ELSE bnext
   /\ dead' = IF p.kind = "renew" THEN p.val ELSE dead
   /\ revoked' = (revoked \/ p.kind = "revoke")
-  /\ cur' = IF p.kind = "renew" THEN ctr + 1 ELSE cur
-  /\ ctr' = IF Issues(p) THEN ctr + 1 ELSE ctr
-  /\ art' = IF Issues(p) THEN [art EXCEPT ![o] = ctr + 1] ELSE art
+  /\ cur' = IF p.kind = "renew" THEN Tick(p) ELSE cur
+  /\ clk' = IF Issues(p) THEN Tick(p) ELSE clk
+  /\ art' = IF Issues(p) THEN [art EXCEPT ![o] = <<Tick(p), node>>] ELSE art
   /\ out' = out \cup {o}
   /\ committed' = committed \cup {o}
   /\ left' = [left EXCEPT ![o] = {x \in Anc(p.own) : anc'[x] = "live"}]
   /\ pc' = [pc EXCEPT ![o] = "committed"]
-  /\ jfloor' = FloorAt(p)
-  /\ UNCHANGED <<phase, restored, pend, plan, lock, jEnd, jCre, jVoid, jhead, snapshots, promised>>
+  /\ UNCHANGED <<phase, restored, node, pend, plan, lock, jEnd, jCre, jVoid, jhead, snapshots, promised>>
 
 \* A dependency changed: the commit refuses and changes no store state. The
 \* binding voids each entry of the operation before the refusal returns. A
@@ -450,7 +462,7 @@ Conflict(o) ==
      THEN UNCHANGED <<jVoid, jhead>>
      ELSE /\ jVoid' = [jVoid EXCEPT ![o] = jhead + 1]
           /\ jhead' = jhead + 1
-  /\ UNCHANGED <<store, plan, art, jEnd, jCre, jfloor, snapshots, hist>>
+  /\ UNCHANGED <<store, plan, art, jEnd, jCre, snapshots, hist>>
 
 \* The creation entry, after the commit and before the acknowledgement. It
 \* ends the turn. With "afterCommit" (option c), the same entry records the
@@ -465,9 +477,9 @@ JournalCreate(o) ==
   /\ jhead' = jhead + 1
   /\ lock' = Unlock(o)
   /\ pc' = [pc EXCEPT ![o] = "created"]
-  /\ UNCHANGED <<store, plan, art, jVoid, jfloor, snapshots, hist>>
+  /\ UNCHANGED <<store, plan, art, jVoid, snapshots, hist>>
 
-\* The response, after the floor covers the artifact's value.
+\* The response.
 \* Another operation of o's owner committed an anchor creation, and its
 \* creation entry is still to come. An acknowledgement of o waits for that
 \* entry, so each anchor in the state that an acknowledged commit saw has its
@@ -487,7 +499,6 @@ Ack(o) ==
   /\ \/ pc[o] = "created"
      \/ pc[o] = "committed" /\ (plan[o].make = "" \/ jCre[o] > 0)
   /\ ~CreationPending(o)
-  /\ jfloor' = Max(jfloor, art[o])
   /\ lock' = Unlock(o)
   /\ pc' = [pc EXCEPT ![o] = "acked"]
   /\ promised' = promised \cup left[o]
@@ -503,7 +514,6 @@ Resolve(o) ==
   /\ o \in out
   /\ plan[o].make = "" \/ jCre[o] > 0
   /\ ~CreationPending(o)
-  /\ jfloor' = Max(jfloor, art[o])
   /\ pc' = [pc EXCEPT ![o] = "acked"]
   /\ promised' = promised \cup left[o]
   /\ UNCHANGED <<store, plan, art, lock, jEnd, jCre, jVoid, jhead, snapshots, committed, bnext>>
@@ -518,14 +528,13 @@ Redrive(o) ==
   /\ o \in pend /\ First(o) /\ AgainOK(o)
   /\ anc' = AncAfter(p)
   /\ bused' = IF p.kind = "boot" THEN bused \cup {p.val} ELSE bused
-  /\ ctr' = ctr + 1
-  /\ art' = [art EXCEPT ![o] = ctr + 1]
+  /\ clk' = Tick(p)
+  /\ art' = [art EXCEPT ![o] = <<Tick(p), node>>]
   /\ out' = out \cup {o}
   /\ pend' = {q \in pend : ~SameValue(q, o)}
   /\ committed' = committed \cup {o}
   /\ left' = [left EXCEPT ![o] = {x \in Anc(p.own) : anc'[x] = "live"}]
-  /\ jfloor' = FloorAt(p)
-  /\ UNCHANGED <<phase, restored, bvals, bended, cur, dead, revoked, pc, plan, lock, jEnd, jCre,
+  /\ UNCHANGED <<phase, restored, bvals, bended, cur, dead, revoked, node, pc, plan, lock, jEnd, jCre,
                  jVoid, jhead, snapshots, promised, bnext>>
 
 \* The dependencies do not hold: the value stays consumed.
@@ -533,7 +542,7 @@ RedriveFail(o) ==
   /\ phase = "rec"
   /\ o \in pend /\ First(o) /\ ~AgainOK(o)
   /\ pend' = pend \ {o}
-  /\ UNCHANGED <<phase, restored, anc, bvals, bused, bended, cur, dead, revoked, ctr, out, left, pc,
+  /\ UNCHANGED <<phase, restored, anc, bvals, bused, bended, cur, dead, revoked, clk, node, out, left, pc,
                  plan, art, lock, journal, snapshots, hist>>
 
 -----------------------------------------------------------------------------
@@ -544,7 +553,7 @@ Crash ==
   /\ phase' = "down"
   /\ pc' = [o \in Ops |-> IF pc[o] \in InFlight THEN CrashOf(pc[o]) ELSE pc[o]]
   /\ lock' = [a \in Owners |-> "none"]
-  /\ UNCHANGED <<restored, anc, bvals, bused, bended, cur, dead, revoked, ctr, out, left, pend, plan,
+  /\ UNCHANGED <<restored, anc, bvals, bused, bended, cur, dead, revoked, clk, node, out, left, pend, plan,
                  art, journal, snapshots, hist>>
 
 \* A start reconciles before it serves. Known-bad "voidOnMissing": a normal
@@ -553,7 +562,8 @@ Restart ==
   /\ phase = "down"
   /\ phase' = "rec"
   /\ restored' = IF Bad = "voidOnMissing" THEN FALSE ELSE restored
-  /\ UNCHANGED <<anc, bvals, bused, bended, cur, dead, revoked, ctr, out, left, pend, pc, plan, art,
+  /\ clk' = 0 /\ node' = FreshNode
+  /\ UNCHANGED <<anc, bvals, bused, bended, cur, dead, revoked, out, left, pend, pc, plan, art,
                  lock, journal, snapshots, hist>>
 
 NeedsCreate(o) == o \in out /\ plan[o].make /= "" /\ jCre[o] = 0
@@ -574,14 +584,14 @@ ReconcileCreate(o) ==
   /\ NeedsCreate(o)
   /\ jCre' = [jCre EXCEPT ![o] = jhead + 1]
   /\ jhead' = jhead + 1
-  /\ UNCHANGED <<store, pc, plan, art, lock, jEnd, jVoid, jfloor, snapshots, hist>>
+  /\ UNCHANGED <<store, pc, plan, art, lock, jEnd, jVoid, snapshots, hist>>
 
 ReconcileVoid(o) ==
   /\ phase = "rec"
   /\ NeedsVoid(o)
   /\ jVoid' = [jVoid EXCEPT ![o] = jhead + 1]
   /\ jhead' = jhead + 1
-  /\ UNCHANGED <<store, pc, plan, art, lock, jEnd, jCre, jfloor, snapshots, hist>>
+  /\ UNCHANGED <<store, pc, plan, art, lock, jEnd, jCre, snapshots, hist>>
 
 \* The store serves when reconciliation is complete and no in-doubt
 \* consumption remains.
@@ -591,7 +601,7 @@ Serve ==
   /\ \A o \in Ops : ~NeedsCreate(o) /\ ~NeedsVoid(o)
   /\ pend = {} \/ Bad = "noAgain"
   /\ phase' = "up"
-  /\ UNCHANGED <<restored, anc, bvals, bused, bended, cur, dead, revoked, ctr, out, left, pend, pc,
+  /\ UNCHANGED <<restored, anc, bvals, bused, bended, cur, dead, revoked, clk, node, out, left, pend, pc,
                  plan, art, lock, journal, snapshots, hist>>
 
 \* A snapshot with its low-water mark. A serving store has no in-doubt
@@ -617,7 +627,7 @@ Applies(seq, o, s) ==
 
 \* Restore from a retained snapshot of a store that is down: apply each entry
 \* after the low-water mark that no void cancels, keep an ended anchor ended,
-\* raise the floor, and find the in-doubt consumptions. A bootstrap value
+\* start with a new identity, and find the in-doubt consumptions. A bootstrap value
 \* that was issued after the snapshot is lost: the store holds the
 \* snapshot's values. Reconciliation follows. Known-bad "pairApplies"
 \* (option a) creates the anchors of the in-doubt consumptions at once;
@@ -647,7 +657,7 @@ Restore(s) ==
                 IF "o4" \in Ops THEN deadOf("o4") ELSE 0))))
   /\ revoked' = (s.revoked \/ \E o \in ends : plan[o].kind = "revoke")
   /\ cur' = s.cur
-  /\ ctr' = IF Bad \in {"noFloor", "noJournal"} THEN s.ctr ELSE Max(s.ctr, jfloor)
+  /\ clk' = 0 /\ node' = FreshNode
   /\ out' = s.out
   /\ left' = s.left
   /\ pend' = IF Bad = "pairApplies" THEN {} ELSE doubt
@@ -666,18 +676,18 @@ Init ==
   /\ cur = 1
   /\ dead = 0
   /\ revoked = FALSE
-  /\ ctr = 1
+  /\ clk = 0
+  /\ node = 1
   /\ out = {}
   /\ pend = {}
   /\ pc = [o \in Ops |-> "idle"]
   /\ plan = [o \in Ops |-> NoPlan]
-  /\ art = [o \in Ops |-> 0]
+  /\ art = [o \in Ops |-> NoArt]
   /\ lock = [a \in Owners |-> "none"]
   /\ jEnd = [o \in Ops |-> 0]
   /\ jCre = [o \in Ops |-> 0]
   /\ jVoid = [o \in Ops |-> 0]
   /\ jhead = 0
-  /\ jfloor = 1
   /\ committed = {}
   /\ left = [o \in Ops |-> {}]
   /\ promised = InitLive
@@ -755,7 +765,7 @@ Plans == [kind : Kinds, own : Owners \cup {""}, kill : Items, retire : SUBSET Si
 SnapOK(s) ==
   /\ s.anc \in [Anchors -> {"absent", "live", "ended"}]
   /\ s.bvals \subseteq Vals /\ s.bused \subseteq Vals /\ s.bended \subseteq Vals
-  /\ s.cur \in Nat /\ s.dead \in Nat /\ s.revoked \in BOOLEAN /\ s.ctr \in Nat
+  /\ s.cur \in Nat /\ s.dead \in Nat /\ s.revoked \in BOOLEAN
   /\ s.out \subseteq Ops /\ s.left \in [Ops -> SUBSET Anchors] /\ s.lwm \in Seqs
 
 TypeOK ==
@@ -763,14 +773,14 @@ TypeOK ==
   /\ restored \in BOOLEAN
   /\ anc \in [Anchors -> {"absent", "live", "ended"}]
   /\ bvals \subseteq Vals /\ bused \subseteq Vals /\ bended \subseteq Vals
-  /\ cur \in Nat /\ dead \in Nat /\ revoked \in BOOLEAN /\ ctr \in Nat
+  /\ cur \in Nat /\ dead \in Nat /\ revoked \in BOOLEAN /\ clk \in Nat /\ node \in Nat
   /\ out \subseteq Ops /\ pend \subseteq Ops
   /\ pc \in [Ops -> {"idle", "acked", "refused"} \cup InFlight \cup Crashed]
   /\ plan \in [Ops -> Plans]
-  /\ art \in [Ops -> Nat]
+  /\ art \in [Ops -> Nat \X Nat]
   /\ lock \in [Owners -> Ops \cup {"none"}]
   /\ jEnd \in [Ops -> Seqs] /\ jCre \in [Ops -> Seqs] /\ jVoid \in [Ops -> Seqs]
-  /\ jhead \in Nat /\ jfloor \in Nat
+  /\ jhead \in Nat
   /\ DOMAIN snaps = SnapIds /\ nSnaps \in 0..NSnaps
   /\ \A i \in SnapIds : SnapOK(snaps[i])
   /\ committed \subseteq Ops
@@ -801,11 +811,11 @@ NothingEndedValid ==
 \* At most one bootstrap value is valid.
 OneBootValid == \A v, w \in ValidBoot : v = w
 
-\* No counter value is released twice, and none is the initial value.
+\* No stamp is released twice, and none has the identity 0 of the initial values.
 NoCounterReuse ==
   \A o \in Ops :
-    pc[o] = "acked" /\ art[o] > 0 =>
-      /\ art[o] /= 1
+    pc[o] = "acked" /\ art[o] /= NoArt =>
+      /\ art[o][2] /= 0
       /\ \A q \in Ops \ {o} : pc[q] = "acked" => art[q] /= art[o]
 
 \* A committed operation is never reported as absent.
@@ -928,17 +938,16 @@ IssueOnly == (\A o \in Ops : plan[o].kind \in {"", "issue"}) /\ nSnaps = 0
 \* Search bounds. Each is a state constraint, so a search is complete only
 \* for the bounded space. A completion that a crash stops before its
 \* creation entry runs again after the next restore and allocates a new
-\* value each time, so the counter needs a bound. The owner re-bootstrap is
+\* value each time, so the identities need a bound. The owner re-bootstrap is
 \* an owner event with no bound in the design, so its number needs one: at
 \* most one in each run (two in its raise).
 IssueBound == Cardinality({o \in Ops : plan[o].kind = "issue"}) <= MaxIssues
-\* The declared bound: counter values up to 5 (6 in its raise), which allows
-\* one value again after three operations allocate theirs, and the
-\* re-bootstrap bound.
-Declared == ctr <= CtrMax /\ IssueBound
-\* The local bound: two operations, counter values up to 4, and at most one
-\* re-bootstrap.
-TwoOps == Cardinality({o \in Ops : pc[o] /= "idle"}) <= 2 /\ ctr <= 4 /\ IssueBound
+\* The declared bound: clocks and identities up to 4, which allows one value
+\* again after three operations take theirs, and the re-bootstrap bound.
+Declared == clk <= ClockMax /\ node <= NodeMax /\ IssueBound
+\* The local bound: two operations, clocks and identities up to 3, and at most
+\* one re-bootstrap.
+TwoOps == Cardinality({o \in Ops : pc[o] /= "idle"}) <= 2 /\ clk <= 3 /\ node <= 3 /\ IssueBound
 \* The recovery canary must consume a recovery value, not a bootstrap.
 RecoveryOnly == TwoOps /\ \A o \in Ops : plan[o].kind \in {"", "recover"}
 RecoveryWithoutRetirement == RecoveryOnly /\ \A o \in Ops : plan[o].retire = {}

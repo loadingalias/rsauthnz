@@ -29,7 +29,7 @@ The shared recovery checks below cover the writes that establish that crash boun
 The [commit driver](../../src/store/driver/mod.rs) implements these rules for several drivers on one store.
 A join reads the installed generation and writes none. Only an activation takes a fresh generation.
 The driver keeps the closed-step rule of the journal itself: an end entry reads its owner turn again before each append after a conflict.
-`RepeatedKey` checks a key that can name a record again after its end, with versions from the blocks of several servers ([below](#a-key-that-names-a-record-again)).
+`RepeatedKey` checks a key that can name a record again after its end, with versions from the stamps of several servers ([below](#a-key-that-names-a-record-again)).
 
 ## Removing different sign-in methods
 
@@ -61,7 +61,7 @@ A peer can finish the operation from durable state. A caller that lost the reply
 | Capture a snapshot | `Snapshot` captures the primary and a verified prefix of the journal. Every operation in that prefix has settled, including operations of other owners. |
 | Restore a snapshot | `Install` loads the snapshot after both destinations have fenced old work. `Replay` applies entries after the mark. `Redrive` completes an eligible consumption under its original identity. |
 | Replace a recovery worker | `RecoveryFence.Start` takes a fresh generation at the primary. The worker fences the journal before installing the snapshot. Each later write checks its destination's generation and phase. |
-| Reserve revisions | `CounterBlocks.Reserve` compares and advances the independent journal floor. `Replace` checks the predecessor and the candidate revision at the primary. |
+| Give versions | `Stamps.Start` compares and advances the independent journal floor: each start of a driver takes a new identity. `Prepare` takes a clock above the clock of the driver and of the version that it read. `Replace` checks the predecessor at the primary. |
 
 Each successful append extends one predecessor and records one immutable operation step.
 A lost reply changes no durable fact. A peer can identify the step at the journal before it continues.
@@ -115,9 +115,17 @@ The length identifies a head in this append-only history. The binding compares t
 In the missing-fence trace, a server sends an end entry at head 0 in generation 0.
 The journal opens generation 1 at head 0. A head-only check accepts the delayed entry. The generation check refuses it.
 
-`CounterBlocks` checks one counter kind. It starts with two servers, two blocks of two values, and one restore.
-Separate profiles raise each bound by one. A restore can select any earlier committed revision or the initial revision.
-The set of previously assigned blocks and the set of previously issued values serve only as observers.
+`Stamps` checks the versions of one record from several drivers (A731, 2026-12-14). A version is a stamp: a clock and the
+identity of the start of the driver, ordered by clock and then by identity. It starts with two servers, three starts, clocks
+up to 3, and one restore. Separate profiles raise each bound by one. A crash or a restore stops each driver, so no clock
+survives a start, and a restore can select any committed version or the initial one. The set of committed versions serves
+only as an observer. `NoRefusal` is the promise of A731: a driver never refuses a version because another driver wrote
+the record last. `Switch_reach` reaches that case. `KeepIdentity_bad` (a start keeps its identity) violates `FreshValue`,
+`NoMerge_bad` (a version takes the clock of its driver only) violates `NoRefusal`, and `Overlap_bad` and
+`Predecessor_bad` violate `Disjoint` and `CurrentPredecessor`. The code keeps the clock of a driver across a start in one
+process (`Driver::start`), and a new process starts at 0. The model sets it to 0 at each start, the least value, which
+gives a repeat the most chances; the identity of each start rules out each repeat. `Start` is the floor entry of the
+reservation (`help::Reserving`), and `Prepare` is `Driver::allocate_after`.
 
 Progress for reserved turns and recovery assumes that crashes stop and a healthy helper eventually executes each continuously enabled local step.
 Callers decide whether to submit or look up an operation. Delayed packets can remain in transit forever.
@@ -127,24 +135,24 @@ These finite searches use no state constraint. The authority induction has its o
 
 Some keys name a record again after its end: the grant of one agent by one owner, an agent identity, or a passkey with the same credential identifier.
 Journal replay ends each version of a key at or below its dead version, in any order of the entries.
-So a live record must stay above each dead version of its key (`Kept`). With one driver, one counter gave that order. Blocks of several drivers do not.
+So a live record must stay above each dead version of its key (`Kept`). A stamp of another driver can be below a dead version, so a create observes it.
 
 | Action | Atomic event |
 | --- | --- |
-| `Reserve` | The journal gives one server the next block. `CounterBlocks` checks this comparison |
-| `Check` | A create reads the absence of the record, takes its least unused value, and reads a dead version |
-| `Commit` | One write compares the absence, the value against the dead version that the check read, and in the design the dead-version record at that version. A refusal discards each value at or below it |
-| `Replace` | A replacement takes a value above the current version. The journal records the death of the replaced version |
+| `Check` | A create reads the absence of the record and the dead-version record, and takes a stamp above the dead version |
+| `Commit` | One write compares the absence, the value against the dead version that the check read, and the dead-version record at that version. A refusal raises the clock of the server to the record |
+| `Replace` | A replacement takes a stamp above the current version. The journal records the death of the replaced version |
 | `End` | The end records the death of the current version. In the same commit, the design writes the dead-version record |
 
 The design reads the dead version from the primary store and compares it in the commit.
 `Journal_bad` reads it from the journal at the check and compares nothing at the commit.
 Its trace: two servers check a create, the first one commits at version 3 and the key ends, then the second commits at version 1.
-A replay would end the record of the second server. `Unchecked_bad` reads nothing.
+A replay would end the record of the second server. `Unchecked_bad` reads nothing. `NoMerge_bad` takes the next clock of the
+server only, and a create below the dead version refuses (`NoRefusal`).
 
-On 2026-11-28 TLC 1.8.0 at `bc1b506bdcad` with JRE 21.0.13.1+2 checked the six profiles on macOS 27.2 arm64.
-The base search with two servers, two values per block, and three blocks exhausted 969 distinct states. With three servers and four blocks it exhausted 53,696.
-Both faulty designs violated `Kept`. The two witnesses reached a create after an end and a refusal of a value at or below the dead version.
+On 2026-12-15 TLC 1.8.0 at `3ebc60cede06` with JRE 21.0.13.1+2 checked the six profiles on an EC2 r8g.4xlarge
+(Linux aarch64), in the run of every profile of this directory below. Each search completed, `Journal_bad` and
+`Unchecked_bad` violated `Kept`, `NoMerge_bad` violated `NoRefusal`, and the witness reached a create after an end.
 
 ## Copies of the instance number
 
@@ -185,9 +193,9 @@ Run `cargo xtask model replica-commit`.
 | `OwnerTurn` base and `Raised` | The account keeps a sign-in method in the primary and after journal replay. A refusal stays true. Each reserved operation reaches a decision. |
 | `Last_reach`, `Takeover_reach` | One request refuses to remove the last method. A retired write arrives during a peer's turn. The peer commits its removal. |
 | `Local_bad`, `Late_bad`, `Hold_bad` | A process-local turn can end every method. A stale write can contradict a refusal. Holding a finished turn can prevent a decision. |
-| `RepeatedKey` base and `Servers3` | No live record of a key is at or below a dead version of the key. |
-| `Recreate_reach`, `Refusal_reach` | A create after an end commits. A value at or below the dead version refuses. |
-| `RepeatedKey.Journal_bad`, `Unchecked_bad` | A check of the journal before the commit, and no check, each violate `Kept`. |
+| `RepeatedKey` base and `Servers3` | No live record of a key is at or below a dead version of the key, and no create refuses its version (`NoRefusal`). |
+| `Recreate_reach` | A create after an end commits. |
+| `RepeatedKey.Journal_bad`, `Unchecked_bad`, `NoMerge_bad` | A check of the journal before the commit, and no check, each violate `Kept`. A stamp that does not observe the dead version violates `NoRefusal`. |
 | `CopyFence` base and `Copies3` | No commit of an earlier instance lands after a start returned, and no two starts take one number. |
 | `CopyFence.InFlight_reach` | A commit of an earlier instance lands while a later start raises the copies. |
 | `CopyFence.Early_bad`, `Read_bad` | A start that returns before it raised each copy violates `NoStaleCommit`. A number from a read and a later write violates `OneOwner`. |
@@ -201,13 +209,15 @@ The owner-turn checks added eight inputs. The digest of all nineteen was `7f80db
 ### Shared recovery evidence
 
 On 2026-11-27 SANY parsed the three shared recovery modules. TLC completed their 43 profiles on the same Mac and checker versions.
+On 2026-12-15 TLC ran each of the 71 profiles of this directory again with the checkers of `cargo xtask model` on an EC2
+r8g.4xlarge (Linux aarch64). Each gave its required verdict. That run replaced `CounterBlocks` with `Stamps` (A731).
 Each full search exhausted its queue. Each witness reached its target. Each faulty design violated its named property.
 
 | Module | Complete searches in distinct states | Witnesses | Faulty designs |
 | --- | --- | ---: | ---: |
 | `SharedTurns` | Base 17,925. Three operations 2,132,843. Two restores 32,836. | 5 | 8 |
 | `RecoveryFence` | Base 70,654. Three generation changes 152,530. Two delayed packets 442,311. | 5 | 9 |
-| `CounterBlocks` | Base 1,134. Three servers 7,315. Three blocks 12,790. Three values per block 2,844. Two restores 1,794. | 1 | 4 |
+| `Stamps` | Base, three servers, four starts, clocks up to 4, and two restores: each search completed (2026-12-15). | 1 | 4 |
 
 At ten minutes the three-operation search had found 1,260,056 states, with 344,542 queued.
 The search and all four temporal checks finished in 28 minutes and 33 seconds.

@@ -45,7 +45,7 @@
 //! # use rsauthnz::evidence::Evidence;
 //! use rsauthnz::id::{AuthorityVersion, Id, Principal};
 //! use rsauthnz::limits::{Limits, SignatureBudget};
-//! use rsauthnz::store::driver::{Answer, Driver, Plan};
+//! use rsauthnz::store::driver::{Answer, Driver, Plan, Stamp};
 //! use rsauthnz::store::{self, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal};
@@ -116,7 +116,8 @@
 //! #     let expires = now.estimate() + Duration::from_secs(3_600);
 //! #     let human = Id::new("acme", "operator-1")?;
 //! #     let subject = Subject::Human(human.clone());
-//! #     let claims = Claims::new(Id::new("acme", "issuer")?, console.clone(), subject, purpose.clone(), Serial(0), expires);
+//! #     let serial = Serial(Stamp { clock: 1, identity: 1 });
+//! #     let claims = Claims::new(Id::new("acme", "issuer")?, console.clone(), subject, purpose.clone(), serial, expires);
 //! #     let draft = Draft::credential(issuer_key, &claims, Some(PublicKey::MlDsa65EcdsaP256(&public)), now)?;
 //! #     let signature = issuer_secret.sign_deterministic(&draft.to_be_signed(), &[])?;
 //! #     let audit = Audit { actor: Principal::Human(human), action: Id::new("acme", "operator.sign-in")?, time: now };
@@ -260,7 +261,7 @@ use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Id, Principal, Purpose, Resource, Workload};
 use crate::limits::{Limits, SignatureBudget};
 use crate::retire::{self, Retired};
-use crate::store::driver::{self, Driver, Plan};
+use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{Kind, Record};
 use crate::time::Reading;
 use crate::transition::{self, Audit, Change, Dependency, OperationId, Proposal};
@@ -766,7 +767,7 @@ impl Registration {
             Value::Text(REGISTRATION_FORM),
             workload,
             Value::Bytes(key),
-            Value::Unsigned(generation),
+            generation,
             Value::Array(revoked),
         ] = items.as_slice()
         else {
@@ -777,16 +778,18 @@ impl Registration {
             .iter()
             .map(|entry| match entry {
                 Value::Array(pair) => match pair.as_slice() {
-                    [Value::Unsigned(serial), Value::Unsigned(expires)] => {
-                        Ok((Serial(*serial), Duration::from_secs(*expires)))
-                    }
+                    [serial, Value::Unsigned(expires)] => Ok((
+                        Serial(Stamp::from_cbor(serial).ok_or(Error::Record)?),
+                        Duration::from_secs(*expires),
+                    )),
                     _ => Err(Error::Record),
                 },
                 _ => Err(Error::Record),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let workload = Id::from_cbor(workload).map_err(|_| Error::Record)?;
-        Ok((workload, key, Serial(*generation), revoked))
+        let generation = Serial(Stamp::from_cbor(generation).ok_or(Error::Record)?);
+        Ok((workload, key, generation, revoked))
     }
 
     /// The record form: the canonical CBOR array `["rsauthnz.workload.registration.3", workload, key, generation,
@@ -795,13 +798,13 @@ impl Registration {
         let revoked = self
             .revoked
             .iter()
-            .map(|(serial, expires)| Value::Array(vec![Value::Unsigned(serial.0), Value::Unsigned(expires.as_secs())]))
+            .map(|(serial, expires)| Value::Array(vec![serial.0.to_cbor(), Value::Unsigned(expires.as_secs())]))
             .collect();
         let form = Value::Array(vec![
             Value::Text(REGISTRATION_FORM),
             self.workload.to_cbor(),
             Value::Bytes(&self.key.encoded),
-            Value::Unsigned(self.generation.0),
+            self.generation.0.to_cbor(),
             Value::Array(revoked),
         ]);
         cbor::encode(&form, Limits::FORM)
@@ -813,7 +816,7 @@ impl Registration {
     /// `value` is a new value of the [`Kind::Credential`] counter. It adds the dependency on the version of `record`.
     /// It adds the write at the version of the owner of `record` and `value`. The write drops each revoked credential
     /// that is below the generation, or past its end at each time that `now` permits.
-    fn rewrite(&mut self, proposal: &mut Proposal, record: &Record, value: u64, now: Reading) -> Result<(), Error> {
+    fn rewrite(&mut self, proposal: &mut Proposal, record: &Record, value: Stamp, now: Reading) -> Result<(), Error> {
         let earliest = now.earliest().map_err(|error| Error::Refusal(Refusal::Time(error)))?;
         let generation = self.generation;
         self.revoked
@@ -1204,7 +1207,7 @@ impl Pending {
             policy,
             now,
         )?;
-        let serial = Serial(driver.allocate()?);
+        let serial = Serial(driver.allocate_after(&registration_record.version)?);
         let claims = Claims::new(
             issuer.authority.clone(),
             audience.clone(),
@@ -1343,7 +1346,7 @@ impl Revocation<'_> {
             registration.version.owner().to_cbor(),
             workload.to_cbor(),
             match self.target {
-                Target::Credential(serial, _) => Value::Unsigned(serial.0),
+                Target::Credential(serial, _) => serial.0.to_cbor(),
                 Target::All => Value::Null,
             },
         ]);
@@ -1503,15 +1506,14 @@ impl IssuerRotation<'_> {
     }
 }
 
-/// The version of `owner` with the 8 bytes of `value`, the most significant byte first.
-fn version(owner: Id<Authority>, value: u64) -> AuthorityVersion {
-    AuthorityVersion::new(owner, &value.to_be_bytes()).expect("an 8-byte coordinate is valid")
+/// The version of `owner` with the bytes of the stamp `value`.
+fn version(owner: Id<Authority>, value: Stamp) -> AuthorityVersion {
+    AuthorityVersion::new(owner, &value.to_bytes()).expect("a coordinate of at most 16 bytes is valid")
 }
 
 /// The version of a write by rsauthnz of a record that a proposal read at `read`. It is the owner of `read` and
-/// `value`, a new value of a counter of the driver. A new value is above each earlier value, also after a restore.
-/// Thus the version is later than each version that rsauthnz wrote.
-fn later(read: &AuthorityVersion, value: u64) -> Result<AuthorityVersion, Error> {
+/// `value`, a stamp of the driver above `read`. Thus the version is later than each version that rsauthnz wrote.
+fn later(read: &AuthorityVersion, value: Stamp) -> Result<AuthorityVersion, Error> {
     let later = version(read.owner().clone(), value);
     // A version that rsauthnz did not write can be later. The journal fact of the write would then not hold.
     (read.compare(&later) == Ok(Ordering::Less)).ok_or(Error::Record)?;

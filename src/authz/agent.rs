@@ -19,6 +19,7 @@ use crate::grant::hold::{self, Held, Hold, Settlement};
 use crate::grant::{self, Approval, Budget, Error, Failure, Grant, Grants, LastUse, Permission};
 use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::Limits;
+use crate::store::driver::Stamp;
 use crate::store::{Record, Store};
 use crate::time::Reading;
 use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
@@ -182,7 +183,7 @@ impl Grant {
 pub struct Granted {
     agent: Id<Agent>,
     owner: Id<Human>,
-    revision: u64,
+    revision: Stamp,
     /// The audience of the credential of the request.
     audience: Id<Audience>,
     action: Id<Action>,
@@ -468,7 +469,7 @@ impl Granted {
 
     /// The revision of the grant.
     #[must_use]
-    pub const fn revision(&self) -> u64 {
+    pub const fn revision(&self) -> Stamp {
         self.revision
     }
 

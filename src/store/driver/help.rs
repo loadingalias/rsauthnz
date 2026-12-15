@@ -9,9 +9,9 @@ use core::time::Duration;
 
 use super::turn::{self, Phase as TurnPhase, Turn};
 use super::{
-    Abandoned, Answer, COUNTER, Committing, Core, Deciding, Effect, Error, FLOOR_BLOCK, Gathering, Handle, Lookup,
-    Output, Owed, Pending, Recovered, Refreshing, Scanning, Settled, TURN_PATIENCE, TURN_ROUNDS, WRITE_ATTEMPTS,
-    Writing, outcome_key, owed, record, release, written,
+    Abandoned, Answer, COUNTER, Committing, Core, Deciding, Effect, Error, Gathering, Handle, Lookup, Output, Owed,
+    Pending, Recovered, Refreshing, Scanning, Settled, TURN_PATIENCE, TURN_ROUNDS, WRITE_ATTEMPTS, Writing,
+    outcome_key, owed, record, release, written,
 };
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Body, Mark};
@@ -589,21 +589,20 @@ impl Recovering {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The reservation of the counter.
+// The reservation of the identity.
 
-/// Reserves blocks of the counter: one floor entry above the highest floor of the journal, or one write of the mark
-/// record for a binding with no journal. Each conflict reads the floors of the peers, so the blocks of two drivers are
-/// disjoint.
+/// Reserves the identity of a start of the driver: one floor entry above the highest floor of the journal, or one
+/// write of the mark record for a binding with no journal. Each conflict reads the floors of the peers, so no two
+/// starts share an identity.
 #[derive(Debug)]
 pub(super) struct Reserving {
-    blocks: u64,
     phase: ReservePhase,
 }
 
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "each holder boxes its one reservation (`Work::Reserve`, `StartPhase::Reserve`), so the phase takes its largest size once; a box of a variant adds an allocation to each phase change"
+    reason = "the start boxes its one reservation (`StartPhase::Reserve`), so the phase takes its largest size once; a box of a variant adds an allocation to each phase change"
 )]
 enum ReservePhase {
     Begin,
@@ -614,9 +613,8 @@ enum ReservePhase {
 }
 
 impl Reserving {
-    pub(super) const fn new(blocks: u64) -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            blocks,
             phase: ReservePhase::Begin,
         }
     }
@@ -639,7 +637,7 @@ impl Reserving {
         }
     }
 
-    /// Settles the reservation: `true` when the blocks are reserved.
+    /// Settles the reservation: `true` when the driver holds its identity.
     pub(super) fn settle(&mut self, core: &mut Core) -> Result<bool, Error> {
         loop {
             if let ReservePhase::Mark(write) = &mut self.phase
@@ -652,41 +650,22 @@ impl Reserving {
             }
             self.phase = match mem::replace(&mut self.phase, ReservePhase::Done) {
                 ReservePhase::Begin if core.journal => ReservePhase::Refresh(Refreshing::default()),
-                ReservePhase::Begin => ReservePhase::Mark(MarkWrite::new(MarkChange::Reserve(self.blocks))),
+                ReservePhase::Begin => ReservePhase::Mark(MarkWrite::new(MarkChange::Reserve)),
                 ReservePhase::Refresh(_) => {
                     let id = core.operation();
-                    ReservePhase::Append(Writing::new(core, [(id, Pending::Reserve(self.blocks))])?)
+                    ReservePhase::Append(Writing::new(core, [(id, Pending::Reserve)])?)
                 }
                 ReservePhase::Append(writing) => {
-                    self.add(core, writing.reserved.ok_or(Error::Binding)?)?;
+                    core.stamp.identity = writing.reserved.ok_or(Error::Binding)?;
                     ReservePhase::Done
                 }
                 ReservePhase::Mark(write) => {
-                    self.add(core, write.reserved.ok_or(Error::Binding)?)?;
+                    core.stamp.identity = write.reserved.ok_or(Error::Binding)?;
                     ReservePhase::Done
                 }
                 ReservePhase::Done => return Ok(true),
             };
         }
-    }
-
-    /// Adds the blocks below the reserved floor `floor` to the counter.
-    fn add(&self, core: &mut Core, floor: u64) -> Result<(), Error> {
-        let block = FLOOR_BLOCK.get();
-        let span = block.checked_mul(self.blocks).ok_or(Error::Overflow)?;
-        let first = floor
-            .checked_sub(span)
-            .ok_or(Error::Record)?
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-        for index in 0..self.blocks {
-            let start = first
-                .checked_add(index.checked_mul(block).ok_or(Error::Overflow)?)
-                .ok_or(Error::Overflow)?;
-            core.counter
-                .add(start, start.checked_add(block - 1).ok_or(Error::Overflow)?);
-        }
-        Ok(())
     }
 }
 
@@ -698,8 +677,8 @@ impl Reserving {
 pub(super) enum MarkChange {
     /// Move the mark forward to this mark.
     Advance(Mark),
-    /// Reserve this many blocks of the counter, for a binding with no journal.
-    Reserve(u64),
+    /// Reserve the identity of a start, for a binding with no journal.
+    Reserve,
 }
 
 /// Writes a change of the mark record at its version. A conflict reads the record that a peer wrote and applies the
@@ -798,9 +777,8 @@ impl MarkWrite {
                 }
                 core.record.mark = mark;
             }
-            MarkChange::Reserve(blocks) => {
-                let span = FLOOR_BLOCK.get().checked_mul(blocks).ok_or(Error::Overflow)?;
-                let floor = core.floor()?.checked_add(span).ok_or(Error::Overflow)?;
+            MarkChange::Reserve => {
+                let floor = core.floor()?.checked_add(1).ok_or(Error::Overflow)?;
                 core.record.floors.insert(COUNTER, floor);
                 self.reserved = Some(floor);
             }

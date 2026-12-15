@@ -195,7 +195,9 @@ impl RelyingParty {
                     display_name,
                 },
             ) => {
-                self.free(store, name).await?;
+                if let Some(dead) = self.free(store, name).await? {
+                    driver.observe(&dead);
+                }
                 let epoch = self.epoch(store, handle).await?;
                 let mut proposal = self.proposal(operation, account, SIGN_UP, &request, federated.time)?;
                 proposal.read(epoch.dependency()).map_err(Error::from)?;

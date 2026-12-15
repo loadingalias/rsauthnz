@@ -345,7 +345,7 @@ impl Keys {
         proposal.read(dependency)?;
         proposal.change(Change::Write {
             key: key.clone(),
-            version: AuthorityVersion::new(authority.clone(), &serial.to_be_bytes()).expect("a valid coordinate"),
+            version: AuthorityVersion::new(authority.clone(), &serial.to_bytes()).expect("a valid coordinate"),
             end: None,
             data: self.form(),
         })?;

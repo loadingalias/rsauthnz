@@ -32,7 +32,7 @@ Each entry has its sequence, the identity of the operation that wrote it, and a 
 | `End(End)` | Before the commit | Each fact that the commit makes true. A consumption that pays for an anchor also records its transition (`Consumption`): the request binding, the consumed value, the dependency keys, and the anchors that it creates |
 | `Creation(anchors)` | After the commit, before the acknowledgement | Each anchor that the commit created: its key, its role and owner, and the record that the commit wrote |
 | `Void(sequence)` | Before a refusal returns, or at reconciliation | The end or creation entry with that sequence did not commit. No rule reads it |
-| `Floor(Floor)` | Before the commit of a value above the earlier floor | The highest value of the counter of a record kind that a commit can allocate |
+| `Floor(Floor)` | At each start of a driver, before its first stamp | The highest identity that a start of a driver reserved. Each start takes the next one, so no stamp repeats |
 
 A fact (`journal::Fact`) states that each version of a record at or below a version is dead. An end of a record
 gives a fact at the version that the proposal read. A write gives a fact only for a version that it replaces, such as
@@ -268,8 +268,8 @@ instance, so the driver stops with `Error::Superseded`.
 A queued submission receives `Outcome::Unknown` when a new start or restore retires its queue.
 Submissions made after that request wait for the new activation. Status reads can cross activation.
 
-The driver runs one operation at a time, a start first. A value of the counter (`driver.allocate()`,
-`driver.allocate_after(&previous)`) comes from a block that the journal reserved before the call, so a commit writes
+The driver runs one operation at a time, a start first. A stamp (`driver.allocate()`,
+`driver.allocate_after(&previous)`) carries the identity that the journal reserved at the start, so a commit writes
 no floor entry. A commit goes through these effects:
 
 1. For an anchor change: one commit that writes the held turn of each owner (`Kind::Turn`). A turn of a peer gives

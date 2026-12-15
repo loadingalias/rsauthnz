@@ -17,6 +17,7 @@ use crate::cbor::Value;
 use crate::credential::{Claims, Serial, Subject};
 use crate::crypto::{Algorithm, Authentication, Primitive};
 use crate::id::{Id, IdError, Principal};
+use crate::store::driver::Stamp;
 use crate::time::{Reading, ReadingSource};
 
 /// The name of the stored form of evidence. Each change of the form gets a new name. After the first release, the
@@ -328,7 +329,7 @@ impl Evidence {
                     issuer,
                 } = artifact;
                 let (owner, revision) = match &claims.subject {
-                    Subject::Agent { owner, revision, .. } => (owner.to_cbor(), Value::Unsigned(*revision)),
+                    Subject::Agent { owner, revision, .. } => (owner.to_cbor(), revision.to_cbor()),
                     Subject::Human(_) | Subject::Workload(_) => (Value::Null, Value::Null),
                 };
                 Value::Array(vec![
@@ -338,7 +339,7 @@ impl Evidence {
                     owner,
                     revision,
                     claims.purpose.to_cbor(),
-                    Value::Unsigned(claims.serial.0),
+                    claims.serial.0.to_cbor(),
                     claims.not_before.map_or(Value::Null, duration_to_cbor),
                     duration_to_cbor(claims.expires),
                     confirmation
@@ -451,7 +452,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         owner,
         revision,
         purpose,
-        Value::Unsigned(serial),
+        serial,
         not_before,
         expires,
         confirmation,
@@ -466,10 +467,10 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
     let subject = match (Principal::from_cbor(subject).ok()?, owner, revision) {
         (Principal::Human(human), Value::Null, Value::Null) => Subject::Human(human),
         (Principal::Workload(workload), Value::Null, Value::Null) => Subject::Workload(workload),
-        (Principal::Agent(agent), owner, Value::Unsigned(revision)) => Subject::Agent {
+        (Principal::Agent(agent), owner, revision) => Subject::Agent {
             agent,
             owner: Id::from_cbor(owner).ok()?,
-            revision: *revision,
+            revision: Stamp::from_cbor(revision)?,
         },
         _ => return None,
     };
@@ -478,7 +479,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         Id::from_cbor(audience).ok()?,
         subject,
         Id::from_cbor(purpose).ok()?,
-        Serial(*serial),
+        Serial(Stamp::from_cbor(serial)?),
         duration_from_cbor(expires)?,
     );
     claims.not_before = match not_before {

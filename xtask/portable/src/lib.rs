@@ -31,6 +31,7 @@ use rsauthnz::evidence::{Evidence, Method};
 use rsauthnz::id::{Action, AuthorityVersion, Id, Principal, Resource};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
 use rsauthnz::local::{self, Admitted, Authority, Bootstrap, Failure, HostGrant, Offer, Status};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::journal::Append;
 use rsauthnz::store::{
@@ -546,7 +547,7 @@ fn credential_journey(random: &mut ChaCha20Rng, now: Reading) -> Result<Journey,
         id("build-api")?,
         CredentialSubject::Workload(id("runner-7")?),
         id("workload")?,
-        Serial(1),
+        Serial(Stamp { clock: 1, identity: 1 }),
         now.estimate() + Duration::from_secs(3_600),
     );
     let draft = Draft::credential(&issuer_key, &claims, Some(composite(&holder_public)?), now)

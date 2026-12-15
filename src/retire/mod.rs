@@ -267,7 +267,7 @@ impl Retired {
         };
         let serial = serial.map_err(Error::Driver)?;
         let version =
-            AuthorityVersion::new(authority.clone(), &serial.to_be_bytes()).expect("a coordinate of 8 bytes is valid");
+            AuthorityVersion::new(authority.clone(), &serial.to_bytes()).expect("a coordinate of 16 bytes is valid");
         proposal
             .change(Change::Write {
                 key: key.clone(),

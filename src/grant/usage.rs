@@ -13,7 +13,7 @@ use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{Agent, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
-use crate::store::driver::Plan;
+use crate::store::driver::{Plan, Stamp};
 use crate::store::{Record, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
@@ -36,7 +36,7 @@ const USE: &str = "grant.use";
 pub struct LastUse {
     pub(crate) agent: Id<Agent>,
     pub(crate) owner: Id<Human>,
-    pub(crate) revision: u64,
+    pub(crate) revision: Stamp,
     /// The key and the version of the grant record that the check of the use read.
     pub(crate) grant: (Key, AuthorityVersion),
     /// The grant deadline, which ends the record.
@@ -55,7 +55,7 @@ pub struct Usage {
     /// The number of the current window: the time in whole seconds divided by the granularity.
     window: u64,
     /// The key of each grant that the host noted in the window, without its kind byte, with its revision.
-    noted: BTreeSet<([u8; 32], u64)>,
+    noted: BTreeSet<([u8; 32], Stamp)>,
 }
 
 impl Usage {
@@ -117,15 +117,15 @@ pub(super) fn use_key(grant: &Key) -> Key {
 }
 
 /// The grant revision and the start of the window of the record `record` of a last use, or `None` for another form.
-pub(super) fn parse_use(record: &Record, limits: Limits) -> Option<(u64, Duration)> {
+pub(super) fn parse_use(record: &Record, limits: Limits) -> Option<(Stamp, Duration)> {
     let value = cbor::decode(&record.data, limits).ok()?;
     let Value::Array(items) = &value else {
         return None;
     };
-    let [Value::Text(FORM), Value::Unsigned(revision), Value::Unsigned(window)] = items.as_slice() else {
+    let [Value::Text(FORM), revision, Value::Unsigned(window)] = items.as_slice() else {
         return None;
     };
-    Some((*revision, Duration::from_secs(*window)))
+    Some((Stamp::from_cbor(revision)?, Duration::from_secs(*window)))
 }
 
 impl Grants {
@@ -152,9 +152,9 @@ impl Grants {
         let (grant, at) = &last_use.grant;
         let key = use_key(grant);
         let window = last_use.window.as_secs();
-        let coordinate = [window.to_be_bytes(), last_use.revision.to_be_bytes()].concat();
-        let version =
-            AuthorityVersion::new(self.authority.clone(), &coordinate).expect("a 16-byte coordinate is valid");
+        let coordinate = [window.to_be_bytes().as_slice(), &last_use.revision.to_bytes()].concat();
+        let version = AuthorityVersion::new(self.authority.clone(), &coordinate)
+            .expect("a coordinate of at most 24 bytes is valid");
         let current = read(store, &key).await?;
         let read = match &current {
             None => Dependency::Absent(key.clone()),
@@ -166,7 +166,7 @@ impl Grants {
         };
         let request = Value::Array(vec![
             Value::Bytes(grant.as_bytes()),
-            Value::Unsigned(last_use.revision),
+            last_use.revision.to_cbor(),
             Value::Unsigned(window),
         ]);
         let form = encode(&[Value::Text(FORM), request.clone()]);
@@ -182,11 +182,7 @@ impl Grants {
             .into_iter()
             .try_for_each(|read| proposal.read(read))
             .map_err(Error::Transition)?;
-        let data = encode(&[
-            Value::Text(FORM),
-            Value::Unsigned(last_use.revision),
-            Value::Unsigned(window),
-        ]);
+        let data = encode(&[Value::Text(FORM), last_use.revision.to_cbor(), Value::Unsigned(window)]);
         proposal
             .change(Change::Write {
                 key,

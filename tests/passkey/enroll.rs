@@ -249,7 +249,7 @@ impl World {
                 OperationId::new(
                     &[
                         b"challenge".as_slice(),
-                        &cli.serial.0.to_be_bytes(),
+                        &cli.serial.0.to_bytes(),
                         &seconds.to_be_bytes(),
                     ]
                     .concat(),
@@ -265,15 +265,8 @@ impl World {
         };
         let call = Call::new(
             challenge,
-            OperationId::new(
-                &[
-                    b"status".as_slice(),
-                    &cli.serial.0.to_be_bytes(),
-                    &seconds.to_be_bytes(),
-                ]
-                .concat(),
-            )
-            .expect("an operation"),
+            OperationId::new(&[b"status".as_slice(), &cli.serial.0.to_bytes(), &seconds.to_be_bytes()].concat())
+                .expect("an operation"),
             &Value::Text("status"),
             Limits::default(),
         )

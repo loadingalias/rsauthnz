@@ -1,11 +1,11 @@
 # authority-restore: design model of tasks A000 and A016
 
-Status (2026-11-17): 117 of the 118 profiles pass at the current files.
+Status (2026-12-15, A731): 116 of the 117 profiles pass at the current files.
 `AuthorityIndProcess.Step.apalache`, the step of the process raise, reached its 3600-second cap
-with one of its 447 clause pairs unfinished. So the raise by one of operations, snapshots, and
+with one of its 75 jobs unfinished, as before A731. So the raise by one of operations, snapshots, and
 bootstrap identities is a named limit ([Limits](#limits)).
 
-The [Evidence record](#evidence-record) gives the result of each of the 118 profiles at the
+The [Evidence record](#evidence-record) gives the result of each of the 117 profiles at the
 current digest. The proof work found one gap of the model and one weak property, and both are
 closed ([Decisions](#decisions)). A lookup promised the anchor set of the operation's latest
 commit, not of the outcome record that it found. `AnchorKept` excused an anchor that an operation
@@ -18,7 +18,7 @@ It checks the separate destination fences that establish the crash boundary used
 
 - **Authority and restore** (`Authority.tla`). After any sequence of crashes, restarts, and
   restores, nothing that a committed transition ended is valid again. At most one bootstrap value
-  is valid, and the local owner can issue a new one after the first is consumed. No counter value
+  is valid, and the local owner can issue a new one after the first is consumed. No stamp
   is issued twice. A missing outcome after restore is unknown. Restore adds no anchor whose commit did not
   complete. A refusal that a client received stays true. Each one-use value is spent at most once
   in the store's history. While the store serves, each account and the authority keep the anchors
@@ -57,8 +57,8 @@ failure means.
 The first part of a profile's name names its module (`cargo xtask model --help`). A `_bad`
 profile is a known-bad variant and a `_reach` profile is a reachability witness: each checks one
 property and passes only on a violation of it. "TwoOps" is the local bound: two operations of
-three, counter values up to 4, and at most one owner re-bootstrap. "Declared" is three operations,
-counter values up to 5, and at most one owner re-bootstrap. The constant `Origin` is "new" (the
+three, clocks and identities up to 3, and at most one owner re-bootstrap. "Declared" is three operations,
+clocks and identities up to 4, and at most one owner re-bootstrap. The constant `Origin` is "new" (the
 first bootstrap value is not consumed) or "bootstrapped" (it is consumed, and administrator `adm1`
 is live), so that a re-bootstrap and its consequences fit in the operation bound. The constant
 `Raise` is "none" for the declared domains, "anchors" and "process" for the two raised proofs, and
@@ -133,7 +133,7 @@ Six plain constant aliases cache function-space expressions in `TypeOK` and `Sna
 The cached predicates equal the original predicates after alias expansion.
 
 `AuthorityCached.CountRecovery_bad.cfg` uses all replacements and must still violate `AccountKeepsAnchorP`.
-The wrapper's three profiles replace the earlier full searches and this existing fault qualification. The inventory remains 118 profiles.
+The wrapper's three profiles replace the earlier full searches and this existing fault qualification. The inventory is 117 profiles: A731 replaced `NoFloor_bad` and `FloorAtRelease_bad` with `KeepIdentity_bad`.
 
 The twenty-three parts of `Next` are one action each (`Authority.tla`): the eight kinds of
 `Start`, `JournalEnd`, `Commit`, `Conflict`, `JournalCreate`, `Ack`, `Resolve`,
@@ -162,17 +162,17 @@ it (after "Case:").
 | --- | --- | --- | --- | --- |
 | `Start(o)`: `StartEnroll`, `StartUnlink`, `StartRecover`, `StartBoot`, `StartRenew`, `StartRevoke`, `StartIssue` | The core checks the request and proposes a transition of one kind. A bootstrap takes a valid bootstrap value and binds a new administrator. `StartIssue` is the owner re-bootstrap ([AUTH Authority Transitions], selected on 2026-11-08): it plans to end the valid bootstrap value, if any. An unlink of an administrator binding keeps another administrator that the journal records as live ([AUTH Authority Transitions]). An anchor change takes its owner's turn. An unlink keeps an anchor that the journal records as live ("counts the journaled anchors that the change does not end"). A recovery binds its new anchor in the commit that consumes its value | Check and turn, one step | Before a journal write (`cChecked`) | `Proposal::new` binds the operation identity to the actor, the action, and the request. `Proposal::read` lists each read as a dependency (`Dependency`). `Proposal::change` admits a change only with a read that allows it. The check of each kind comes with its transition. `journal::keeps_anchor` is the last-anchor check (`Journaled`, `Protected`): it counts the anchors that the store holds or that a creation entry made, that no unvoided fact ends, and the sign-in methods that the same consuming commit creates. Driver: `Driver::submit` queues the operation. When it runs, it holds the turn of every owner, because the driver runs one operation at a time, and `CommitPhase::Check` runs `journal::keeps_anchor`. Local authority (A105): `local::Authority::issue` proposes `StartIssue`. It reads the record of the authority (`Kind::Local`), whose log names the one value that can be valid, and that value at its version or its absence (`DepOK`). It ends that value and writes a value with a new random identity (`bnext`). `local::Authority::bootstrap` and `Pending::finish` propose `StartBoot`: the value at its version and the absence of the administrator binding, whose key ends with the serial of its credential, so each bootstrap binds an absent slot. The plan names it as an `Administrator` anchor. `local::Authority::unlink` proposes an unlink of an administrator binding, with each binding in `Plan::held`: one range read of the bindings of the authority (`Store::range`). It also reads, at its version, a binding that stays and whose CLI credential is valid (`keep`), so a concurrent unlink of that binding conflicts on a binding with no journal too. An administrator binding ends with its CLI credential, and expiry removes it outside the model: the driver keeps no rule for it, a start skips an anchor with an end (`Restored`), and the unlink counts no binding whose credential ended. Case: `RestoreAnchors` (an unlink keeps the enrolled anchor), `Bootstrap` (two concurrent unlinks of the last two administrators), `Rebootstrap` |
 | `JournalEnd(o)` | Write rule: the end entry is durable before its commit. A consumption entry records its transition. The model releases an unlink turn early, as the abstraction below explains | One journal append | Between a journal write and its commit (`cJournaled`) | `Journal::append`, then `Journal::sync`. `journal::entries` gives the end entry (`Body::End`, `PreWrite`): a fact for each end and each replaced version, and for a consumption (`Consumes`) its transition. `Mark::next` gives its stored form, with the link of the entry before it. Driver: `CommitPhase::Entries` appends the floor entries and the end entry (`Effect::Append`), then one `Effect::Sync`. Case: `CrashPoints` (`cChecked`, `cJournaled`), `RestoreJournal` |
-| `Commit(o)` | Serializable conditional commit of every dependency, the state change, and the outcome record ([AUTH Authority Transitions]). The record keeps the anchors of the owner that the commit leaves live (`left`): what the commit promises when it is acknowledged. An owner re-bootstrap depends on the valid bootstrap values that it checked; its commit adds a value with a new identity and ends the value that it checked. The outcome record and the audit stand for the authority's report of each issue and each consumption. Allocation floors: the floor is durable before a commit allocates a value above it | One step, because the storage contract makes the commit atomic; the floor write and the commit are one step, because the state between them differs only by a higher floor | Between a commit and its creation entry, or before the acknowledgement (`cCommitted`) | The commit checks `Proposal::dependencies` and writes `Proposal::changes`, `Proposal::audit`, `Proposal::intents`, and the outcome record `Operation`. `Proposal::accept` gives the `Receipt`. `Store::commit` checks the instance number, each dependency, and the absence of an outcome record, and writes them together (`Commit::Accepted`). `Floor::reserve` gives the floor entry that is durable before the commit of a value above the durable floor, one for each block (`FloorAt`). Driver: `CommitPhase::Commit` gives `Effect::Commit` with the instance number of the latest start, after the floor entry of each value above the durable floor. A binding with no journal commits its floors in the mark record first. The report of the local authority is the issue log of `Kind::Local`, which the commit of each issue writes, and the administrator bindings of one range read (`local::Authority::report`). Each binding holds the issue of its value, so a restore that keeps a binding keeps its issue in the report. Case: `Commit`, `DependencyConflict`, `ConcurrentConsumption`, `AbsenceRace`, `RestoreFloors`, `Bootstrap` |
+| `Commit(o)` | Serializable conditional commit of every dependency, the state change, and the outcome record ([AUTH Authority Transitions]). The record keeps the anchors of the owner that the commit leaves live (`left`): what the commit promises when it is acknowledged. An owner re-bootstrap depends on the valid bootstrap values that it checked; its commit adds a value with a new identity and ends the value that it checked. The outcome record and the audit stand for the authority's report of each issue and each consumption. Stamps (A731): each value is a stamp, the clock of the driver above the version that it replaces and the identity of its start | One step, because the storage contract makes the commit atomic | Between a commit and its creation entry, or before the acknowledgement (`cCommitted`) | The commit checks `Proposal::dependencies` and writes `Proposal::changes`, `Proposal::audit`, `Proposal::intents`, and the outcome record `Operation`. `Proposal::accept` gives the `Receipt`. `Store::commit` checks the instance number, each dependency, and the absence of an outcome record, and writes them together (`Commit::Accepted`). `Driver::allocate` and `Driver::allocate_after` give the stamp (`Tick`), with no I/O. Driver: `CommitPhase::Commit` gives `Effect::Commit` with the instance number of the latest start. The report of the local authority is the issue log of `Kind::Local`, which the commit of each issue writes, and the administrator bindings of one range read (`local::Authority::report`). Each binding holds the issue of its value, so a restore that keeps a binding keeps its issue in the report. Case: `Commit`, `DependencyConflict`, `ConcurrentConsumption`, `AbsenceRace`, `RestoreFloors`, `Bootstrap` |
 | `Conflict(o)` | A changed dependency refuses the commit. Write rule: the refusal voids each entry of its operation before it returns | One step: a crash before the void is the crash at `journaled` | — | `Outcome::Conflict`, with the recovery `Recovery::Restart`. `Store::commit` gives `Commit::Conflict` and writes nothing. `Entry::void` gives the void (`Body::Void`) of the end entry. Driver: `CommitPhase::Void` appends the void of the end entry and syncs before the answer, also for `Commit::Recorded` of another request. Case: `DependencyConflict`, `RefusalVoid` |
 | `JournalCreate(o)` | The creation entry, after its commit and before its acknowledgement. It ends the turn | One journal append | Before an acknowledgement (`cCreated`) | `Journal::append`, then `Journal::sync`. `Entries::creation` gives the anchors of the creation entry (`Body::Creation`). Driver: `CommitPhase::Creation` appends the creation entry and syncs. `CommitPhase::Release` then ends the `Effect::Journal` intent of an anchor commit with no consumption. Case: `CrashPoints` (`cCommitted`, `cCreated`), `RestoreAnchors` |
-| `Ack(o)` | The response, after the floor covers the artifact's value. Acknowledgement order (selected on 2026-11-08): an anchor change of an owner is acknowledged only after each other commit of that owner that created an anchor has its creation entry (`CreationPending`), so a restore keeps each anchor in the state that the acknowledged commit saw. The acknowledgement adds the anchor set of its outcome record to the promises (`promised`) | One step | — | `Outcome::Accepted`: `Receipt::artifact` releases the prepared artifact. `State::acknowledges` is the acknowledgement order (`CreationPending`). Driver: `Driver::take` gives the answer only after the creation entry is durable. One operation runs at a time, so no other anchor commit of the owner lacks its creation entry. Case: `CrashPoints` (`cCommitted`) |
+| `Ack(o)` | The response. Acknowledgement order (selected on 2026-11-08): an anchor change of an owner is acknowledged only after each other commit of that owner that created an anchor has its creation entry (`CreationPending`), so a restore keeps each anchor in the state that the acknowledged commit saw. The acknowledgement adds the anchor set of its outcome record to the promises (`promised`) | One step | — | `Outcome::Accepted`: `Receipt::artifact` releases the prepared artifact. `State::acknowledges` is the acknowledgement order (`CreationPending`). Driver: `Driver::take` gives the answer only after the creation entry is durable. One operation runs at a time, so no other anchor commit of the owner lacks its creation entry. Case: `CrashPoints` (`cCommitted`) |
 | `Resolve(o)` | A client whose response was lost looks up its operation identity and receives the committed outcome ([AUTH Authority Transitions]: "Resolve it through the accepted receipt/current-state contract"). A lookup that reports a commit is an acknowledgement too, so it has the same `CreationPending` guard (selected on 2026-11-08). It promises the anchor set of the outcome record that it finds: after a restore, the record of the snapshot (2026-11-09) | One step | — | `Outcome::recovery` gives `Recovery::Lookup` for `Outcome::Unknown`. `Operation::answer` gives the receipt of the same request, with no artifact, and refuses another request (`Error::Reuse`). `Store::outcome` reads the outcome record. `Commit::Recorded` gives it to a second submission. `State::acknowledges` also holds a lookup that reports a commit. Driver: `Driver::lookup` reads the outcome record after each earlier operation and after the reconciliation of the start, and gives `Lookup::Unknown` for a missing record after a restore. Case: `LostResponse`, `CrashPoints`, `RestoreJournal` |
 | `Crash` | A crash stops each operation in flight at its point; the store and the journal keep their durable state | One step | — | Driver: `Output::Failed` stops the driver (`Status::Down`). The operation in progress gets `Outcome::Unknown`, unless its creation entry or its void was durable. Case: `CrashPoints`, `LostResponse`, `FailedSync` |
 | `Restart`, `Serve` | A start reconciles before it serves; the store serves only with no missing creation entry, no entry to void, and no in-doubt consumption | One step each | — | `Store::start` writes the next `Instance`. `Profile::new` refuses a binding without an atomic conditional commit. `History::extend` reads the journal after the mark and checks its chain, from the link of the mark. The store serves when `journal::reconcile` gives nothing and `Activation::completions` is done. Driver: `Driver::start` gives `Effect::Start`, reads the mark record (`Kind::Mark`), the journal after its mark, the journal intents, and the keys, refuses a store state that a restore made (`Error::Restored`, which the model does not have), then reconciles. `StartPhase::Close` writes the mark record and the floor entry of its write, and sets `Status::Serving`. Case: `Restart`, `CrashPoints` |
 | `ReconcileCreate(o)`, `ReconcileVoid(o)` | Reconciliation writes the missing creation entry of each anchor whose commit has an outcome record, and a void for each end entry whose fact does not hold in the store | One journal append each | A crash during reconciliation | `journal::reconcile`: `Reconciliation::creations` (`NeedsCreate`), and `Reconciliation::voids` for each end entry whose fact does not hold (`NeedsVoid`, never for a missing outcome). Driver: `StartPhase::Reconcile` appends the creation entries and the voids of `journal::reconcile`, with the journal intents as candidates. `StartPhase::Release` then ends those intents. Case: `CrashPoints`, `StartAfterRestore` |
 | `Redrive(o)`, `RedriveFail(o)` | Restore completes each in-doubt consumption: the first in journal order for each value commits again under its operation identity when its dependencies hold; otherwise the value stays consumed. A bootstrap value must be one that the restored store holds and that no re-bootstrap entry ended | One step each, because the commit is atomic | A crash during reconciliation | `journal::restore` gives `Activation::completions`: in journal order (`First`), each candidate whose `AgainOK` holds. A candidate whose `AgainOK` fails is left out (`RedriveFail`), and a completion removes the other candidates of its value. Driver: `StartPhase::Complete` commits `Proposal::again` for each completion that the mark record owes and that has no outcome record. A conflict leaves the value consumed. Case: `RestoreCompletions`, `Rebootstrap` |
 | `Snapshot` | A snapshot with its low-water mark: the highest journal sequence at or below which every entry is reflected. It holds the outcome records with their anchor sets | One step | — | `journal::low_water` (`LowWater`, `Unreflected`) across all owners. A floor entry is reflected only when a later floor of its counter covers it, so a restore reads the newest floor of each counter. Driver: the mark record is store state, so each snapshot holds its mark. `Driver::advance`, also after each start and after `ADVANCE_AT` entries, moves it, and writes the floor of each counter again when a floor entry holds the mark. Case: `RestoreJournal`, `RestoreFloors`, `StartAfterRestore` |
-| `Restore(s)` | Restore from any retained snapshot of a store that is down: apply each entry after the low-water mark that no void cancels, keep an ended anchor ended, raise the floor, and mark each in-doubt consumption; reconciliation follows. The store holds the snapshot's bootstrap values and outcome records, so a value issued after the snapshot is lost; consumption and re-bootstrap entries apply as facts | One step before reconciliation | — | `journal::restore`: `Activation::facts` (`endedX`), `Activation::anchors` (`madeX`), `Activation::floors` (`jfloor`), `Activation::ends` (the kinds that pay for no anchor), and the candidates (`doubt`, `known`, `taken`). `journal::replay` gives the state of the entries in any order (`Applies`). `History::extend` refuses a journal that does not reach back to the mark, or that is of another history, which the model does not have. Driver: `Driver::restore` decides from the reads of the snapshot state, writes the mark record with the completions owed and `restored` before any change (`StartPhase::Record`), then commits the facts, the anchors, and the replay floor (`StartPhase::Apply`), ends the pending records (`StartPhase::Ends`), completes, and reconciles. A start after a crash during a restore applies it again from the mark record. Case: `RestoreJournal`, `RestoreRefusal`, `RestoreAnchors`, `RestoreCompletions`, `RestoreEnds` |
+| `Restore(s)` | Restore from any retained snapshot of a store that is down: apply each entry after the low-water mark that no void cancels, keep an ended anchor ended, start with a new identity, and mark each in-doubt consumption; reconciliation follows. The store holds the snapshot's bootstrap values and outcome records, so a value issued after the snapshot is lost; consumption and re-bootstrap entries apply as facts | One step before reconciliation | — | `journal::restore`: `Activation::facts` (`endedX`), `Activation::anchors` (`madeX`), `Activation::floors` (the identities that earlier starts reserved), `Activation::ends` (the kinds that pay for no anchor), and the candidates (`doubt`, `known`, `taken`). `journal::replay` gives the state of the entries in any order (`Applies`). `History::extend` refuses a journal that does not reach back to the mark, or that is of another history, which the model does not have. Driver: `Driver::restore` decides from the reads of the snapshot state, writes the mark record with the completions owed and `restored` before any change (`StartPhase::Record`), then commits the facts, the anchors, and the replay floor (`StartPhase::Apply`), ends the pending records (`StartPhase::Ends`), completes, and reconciles. A start after a crash during a restore applies it again from the mark record. Case: `RestoreJournal`, `RestoreRefusal`, `RestoreAnchors`, `RestoreCompletions`, `RestoreEnds` |
 
 The design retains an unlink's owner lock until its commit or refusal.
 The model maps that retained lock to `"none"` after the durable end entry.
@@ -334,10 +334,9 @@ still fails under it ([FP Design Models]):
 | --- | --- | --- |
 | Operations start in identity order (`Rank`); the identities are interchangeable | A race that needs a later identity to start first | `RefusalNoVoid_bad`, `RaceNoVoid_bad`, and `Unserialized_bad` need two or three concurrent operations |
 | Passkeys and provider links share `SignIns`; recovery values have separate `Recoveries` slots | A recovery value that incorrectly counts as a sign-in method | `CountRecovery_bad` removes the only sign-in method while a recovery value remains |
-| One counter for every counter | Two counters with one floor | Each counter has its own floor with one rule; `NoFloor_bad` and `FloorAtRelease_bad` fail |
+| One driver, whose start takes the least identity above each identity that an artifact holds (`FreshNode`) | Several drivers, and an identity that no artifact holds | `replica-commit` `Stamps` checks several drivers and the journal comparison of identities; `KeepIdentity_bad` fails |
 | Session generations and grant revisions as one versioned value, whose entry is the death of the replaced value | A renewal that journals the new value | `NoJournal_bad` fails on any end entry; a renewal that journals the new value is A009's wrong-implementation case |
-| The floor write and the commit are one step | A value released before its floor is durable | `FloorAtRelease_bad` fails |
-| A lost response leaves the store state, and the client resolves it by lookup (`Resolve`) | A release through the lookup path. The first model had no lookup, and this hid F4 | `FloorAtRelease_bad` fails only through `Resolve` |
+| A lost response leaves the store state, and the client resolves it by lookup (`Resolve`) | A release through the lookup path. The first model had no lookup, and this hid F4 | The F4 trace released a value through `Resolve` |
 | The model keeps every journal entry; retention reaches each retained snapshot's low-water mark | A gap in the journal | `NoJournal_bad` fails; the refusal for a gapped journal is a conformance case |
 | One replay signature stands for each identity, and a restart loses every record | Interaction between records, and a kept record | Records of different identities share only the capacity bound (A409); `FloorNoSkew_bad` fails |
 | A bootstrap binds the first absent administrator slot | A failure that depends on which slot a bootstrap takes | The slots are interchangeable; `NoAgainAdmin_bad` fails, and `AdminReplaced_reach` reaches a new binding in the second slot |
@@ -348,7 +347,7 @@ still fails under it ([FP Design Models]):
 | Property | Module | Conformance case | Suite case |
 | --- | --- | --- | --- |
 | `NothingEndedValid` | Authority | Restore with no resurrected revocation, grant revision, or one-use material; no restore makes an ended bootstrap value valid again; restore without its journal (broken binding) | `RestoreJournal`, `StartAfterRestore`, `Rebootstrap` |
-| `NoCounterReuse` | Authority | Restore raises each allocation floor above every released value; a restore from a snapshot of an abandoned history releases no counter value twice | `RestoreFloors` |
+| `NoCounterReuse` | Authority | Each start takes a new identity from the journal, so no restore, also from a snapshot of an abandoned history, releases a stamp twice | `RestoreFloors` |
 | `MissingOutcomeUnknown` | Authority | Restore returns unknown for a missing outcome; lost outcome records (broken binding) | `RestoreJournal`, `LostResponse` |
 | `NoUncommittedAnchor` | Authority | No anchor from an uncommitted creation | `RestoreAnchors` |
 | `AnchorKept` | Authority | Restore keeps each anchor created after the snapshot; a commit that returned its refusal leaves no entry that applies at restore; a lookup after a restore reports the anchor set of the outcome record that it finds | `RestoreAnchors`, `RefusalVoid`, `CrashPoints` |
@@ -390,7 +389,8 @@ selected on 2026-11-08. The design text is in
 - **F3, a refused unlink applied at restore: a refusal voids its entries before it returns.** It
   is the abort record of presumed-commit logging. It costs one write, on the refusal path only.
 - **F4, a counter value released twice across two restores: the floor is durable before the
-  commit,** not only before the release. Block reservation keeps it at one write for each block.
+  commit,** not only before the release. Superseded by stamps (A731, 2026-12-14): a value carries the identity
+  of its start, which the journal reserves at the start, so no value needs a floor before its commit.
 - **Reconciliation: void by fact.** Reconciliation voids an end entry only when its fact does
   not hold in the store. It needs no outcome lookup, no activation mark, and no restored flag,
   and outcome-record retention does not affect it.
@@ -515,7 +515,6 @@ is from the 2026-11-10 run at `sha256:89a81c7a…`.
 | --- | --- | --- | --- | --- |
 | `Authority.AfterCommit_bad.cfg` | Option (c): the consumption entry comes after the commit | `NothingEndedValid` | new, TwoOps | `NothingEndedValid` violated (12), as required, 5,649 (7), 1.55 s |
 | `Authority.CreateBeforeCommit_bad.cfg` | A creation entry before its commit | `NoUncommittedAnchor` | new, TwoOps | `NoUncommittedAnchor` violated (12), as required, 1,931 (6), 1.22 s |
-| `Authority.FloorAtRelease_bad.cfg` | F4: the floor is durable at the release, not at the commit | `NoCounterReuse` | new, TwoOps | `NoCounterReuse` violated (12), as required, 461,992 (18), 20.27 s |
 | `Authority.IgnoreVoids_bad.cfg` | Restore applies voided entries | `AnchorKept` | new, TwoOps | `AnchorKept` violated (12), as required, 17,920 (9), 2.00 s |
 | `Authority.IssueNoEnd_bad.cfg` | An owner re-bootstrap that does not end the earlier value (2026-11-08) | `OneBootValid` | new, TwoOps | `OneBootValid` violated (12), as required, 444 (5), 0.71 s |
 | `Authority.IssueNoJournal_bad.cfg` | An owner re-bootstrap whose end of the earlier value has no journal entry (2026-11-08) | `NothingEndedValid` | new, TwoOps | `NothingEndedValid` violated (12), as required, 5,783 (8), 1.37 s |
@@ -527,7 +526,7 @@ is from the 2026-11-10 run at `sha256:89a81c7a…`.
 | `AuthorityRecovery.NoServe_bad.cfg` | `Serve` is disabled while enabled recovery work stays weakly fair | `Recovers` | no client work | Pre-slot result: required temporal violation, 2.82 s |
 | `Fencing.NoInstance_bad.cfg` | The conditional commit does not read the store instance | `NoStaleCommit` | two requests, one restart | Current: required violation, 1.12 s |
 | `Authority.NoAgainAdmin_bad.cfg` | F1: restore leaves an in-doubt bootstrap unresolved (the design before 2026-11-07) | `AdminKeptP` | new, TwoOps | `AdminKeptP` violated (12), as required, 11,112 (9), 1.64 s |
-| `Authority.NoFloor_bad.cfg` | Restore does not raise the allocation floor | `NoCounterReuse` | new, TwoOps | `NoCounterReuse` violated (12), as required, 223,428 (14), 7.38 s |
+| `Authority.KeepIdentity_bad.cfg` | A start keeps the identity of the driver, and its clock starts again | `NoCounterReuse` | new, TwoOps | `NoCounterReuse` violated (12), as required, 41.03 s (2026-12-15) |
 | `Authority.NoJournal_bad.cfg` | Restore without its journal | `NothingEndedValid` | new, TwoOps | `NothingEndedValid` violated (12), as required, 4,338 (7), 1.36 s |
 | `Authority.OwnMark_bad.cfg` | `ownMark`: the low-water mark counts the entries of `a1` and the authority only (2026-11-09) | `NothingEndedValid` | new, TwoOps | Current: required violation (12), 1.83 s |
 | `Authority.PairApplies_bad.cfg` | Option (a): restore applies the pair and creates the anchor at once | `NoUncommittedAnchor` | new, TwoOps | `NoUncommittedAnchor` violated (12), as required, 3,327 (7), 1.48 s |
@@ -557,7 +556,6 @@ typed account recovery. Current checks must produce their required violation ind
 
 - `Authority.AfterCommit_bad.cfg`: `Start(o1)` bootstrap of value 1 binds adm1, `Snapshot`, `Commit(o1)`, `Crash`, `Restore`. Then a consumption commits with no entry before its commit and crashes before its only entry; the restore from the snapshot before it makes the consumed value valid again.
 - `Authority.CreateBeforeCommit_bad.cfg`: `Start(o1)` enroll makes a2q, `JournalEnd(o1)`, `Snapshot`, `Crash`, `Restore`. Then an enrollment writes its creation entry before its commit; a crash before the commit and a restore make the anchor live with no commit.
-- `Authority.FloorAtRelease_bad.cfg`: `Start(o1)` enroll makes a2q, `Snapshot`, `Commit(o1)`, `JournalCreate(o1)`, `Snapshot`, `Crash`, `Restore`, `Serve`, `Start(o2)` renew, `JournalEnd(o2)`, `Commit(o2)`, `Ack(o2)`, `Crash`, `Restore`, `Serve`, `Resolve(o1)`. Then a commit after the first snapshot allocates value 2 with no floor write; a restore from the older snapshot lets another operation release value 2; a restore from the newer snapshot brings back the first commit, whose client then receives value 2 by lookup.
 - `Authority.IgnoreVoids_bad.cfg`: `Start(o1)` unlink a1q keeps a1p, `JournalEnd(o1)`, `Snapshot`, `Crash`, `Restart`, `ReconcileVoid(o1)`, `Crash`, `Restore`. Then a normal start voids the entry of an unlink that did not commit; a restore applies the voided entry and ends an anchor that the store kept.
 - `Authority.IssueNoEnd_bad.cfg`: `Start(o1)` owner re-bootstrap, `Commit(o1)`. Then the re-bootstrap commits while the first value is valid and ends nothing, so two bootstrap values are valid.
 - `Authority.IssueNoJournal_bad.cfg`: `Start(o1)` owner re-bootstrap ends value 1, `Snapshot`, `Commit(o1)`, `Crash`, `Restore`. Then the re-bootstrap ends the first value with no journal entry; the restore from the snapshot before it makes the first value valid again.
@@ -565,7 +563,8 @@ typed account recovery. Current checks must produce their required violation ind
 - `Authority.NoAgainAccount_bad.cfg`: the old trace consumed the last sign-in method `a2p`.
   That trace is replaced by the typed-recovery canary described above.
 - `Authority.NoAgainAdmin_bad.cfg`: `Start(o1)` bootstrap of value 1 binds adm1, `JournalEnd(o1)`, `Snapshot`, `Crash`, `Restore`, `Serve`. Then the bootstrap's consumption entry applies at the restore, its commit does not, and the serving authority has a consumed bootstrap value and no administrator.
-- `Authority.NoFloor_bad.cfg`: `Start(o1)` enroll makes a2q, `Snapshot`, `Commit(o1)`, `JournalCreate(o1)`, `Ack(o1)`, `Crash`, `Restore`, `Serve`, `Start(o2)` renew, `JournalEnd(o2)`, `Commit(o2)`, `Ack(o2)`. Then a commit releases value 2; a restore from an older snapshot keeps the counter at 1, and another operation releases value 2 again.
+- `Authority.KeepIdentity_bad.cfg`: a start keeps the identity of the driver and sets its clock to 0, so a stamp that
+  an acknowledged operation released can be released again.
 - `Authority.NoJournal_bad.cfg`: `Start(o1)` unlink a1r keeps a1p, `JournalEnd(o1)`, `Snapshot`, `Commit(o1)`, `Crash`, `Restore`. Then a commit after the snapshot ends a value or an anchor; a restore without the journal makes it valid again.
 - `Authority.OwnMark_bad.cfg`: `Start(o1)` recover a2p makes a2q, `JournalEnd(o1)`, `Snapshot`, `Commit(o1)`, `Crash`, `Restore`. Then the snapshot's mark counts no entry of `a2`, so it is at or above the recovery's end entry; the restore skips the entry, and the used recovery value `a2p` works again.
 - `Authority.PairApplies_bad.cfg`: `Start(o1)` recover a2p makes a2q, `JournalEnd(o1)`, `Snapshot`, `Crash`, `Restore`. Then a consumption that crashed before its commit gets its new anchor at the restore with no commit.
@@ -635,7 +634,7 @@ journal and the history; since 2026-11-09 also the order of entries: each has it
 number, and an operation's entries come in the order of its steps), `EndInv` (committed ends hold in the store and in each later
 snapshot), `OutcomeInv` (outcome records are commits), `DoubtInv` (the in-doubt state),
 `AnchorInv` (created anchors against each snapshot's low-water mark), `BootInv` (at most one
-valid bootstrap value), and `CounterInv` (artifact values against the counter and the floor).
+valid bootstrap value), and `CounterInv` (artifact stamps against the clock and the identity of the driver).
 Nine parts are for the anchor properties (2026-11-09):
 
 | Part | What it states | Why the anchor properties need it |
@@ -1135,7 +1134,7 @@ a third account, which is live as `a2p` is.
 | Operations | 3 | 4 (`o4` idle) | `AuthorityIndProcess` |
 | Snapshots | 2 | 3 | `AuthorityIndProcess` |
 | Bootstrap-value identities | 4 (initial value plus three issue commits) | 5 (initial value plus four issue commits) | `AuthorityIndProcess` |
-| Counter values and journal sequences | Unbounded integers | Unbounded integers | Both proofs |
+| Clocks, identities, and journal sequences | Unbounded integers | Unbounded integers | Both proofs |
 | Owner re-bootstraps | No bound in the proof's `Next` | No bound | Both proofs |
 
 Each grouped raise covers each single raise in its group: a state of a model that raises one
@@ -1164,43 +1163,31 @@ them took more than the budget of one hour on 16 vCPUs, and none was a proof.
 
 ### Evidence of the current files
 
-117 of the 118 profiles have accepted evidence for the current files. The step of the process
-raise is incomplete ([Limits](#limits)).
+116 of the 117 profiles have accepted evidence for the current files (A731, 2026-12-15). The step of the
+process raise is incomplete, as before the change ([Limits](#limits)).
 For this directory, the model command prints
-`sha256:09a2c67063ca3fc271aa597bca45a166633ffd2c31647552c9f7e61afee6d04d (134 files)`.
+`sha256:cb0f5fb1e71ac41dd436f7ce7c8f2b288b4cfa88912317a4433c36de9813fd5c (133 files)`.
 
-Each result checks the closure of its profile: the profile file, its module and each module that
-the module extends, and `induction.matrix`. A Step aggregate also reads `preservation.matrix`.
-The results ran at earlier digests of this directory, the last at
-`sha256:97f96687c6eb…` (133 files, before `preservation.matrix`). The closure of each profile is
-byte-identical to the current files. Reviews of each retained source copy on 2026-11-16 and of each
-regenerated Step job on 2026-11-17 confirm this.
+A731 changed `Authority.tla`, `AuthorityCached.tla`, `AuthorityInvariant.tla`, and `AuthorityIndOwnMark.tla`, so each
+profile that reads them ran again. `Fencing.tla` and `Replay.tla` did not change, so their 13 earlier results apply
+under the budget rule of [FP Design Models]: a retained closure proves that a profile's files did not change.
 
-So each result applies to the current files under the budget rule of [FP Design Models] (selected on
-2026-11-17). A change of a model's files needs a run of each profile whose checked files changed.
-A retained closure proves that a profile's files did not change.
+- Checkers: temurin-jre 21.0.13.1+2, tla2tools 1.8.0+3ebc60cede06, and apalache 0.63.0, on Linux aarch64. Each run
+  record names the SHA-256 of each checker tree and of the runner.
+- Command: `cargo xtask model`, under a cap of 3600 seconds; each Step ran 16 jobs at a time.
+- Hosts: ephemeral EC2 r8g.4xlarge (16 vCPUs, 128 GiB), and m8g.4xlarge (16 vCPUs, 64 GiB) for the last three
+  witnesses of the process raise and the two recovery profiles. Each host was deleted after its run.
 
-- Checkers: temurin-jre 21.0.13+9 (Linux aarch64, and macOS aarch64 for the local profiles),
-  tla2tools 1.8.0+d8fb231de4e4 (TLC2 Version 2026.11.06.222357, rev d8fb231), and apalache 0.62.4.
-  Each run record names the SHA-256 of each checker tree and of the runner.
-- Command: `python3 xtask/model-run.py authority-restore/<profile>`, the supervisor of that time,
-  under a cap of 3600 seconds, or 600 seconds for six known-bad Apalache variants. The Step profiles
-  ran 16 jobs at a time. The current `cargo xtask model` replaces that supervisor. On 2026-11-17, it
-  generated each native job file, job row, and child closure of the three Steps byte for byte as
-  those runs used them. Each other profile closure is also unchanged.
-- Retention: each result has a native archive and an independent lead review in the retained A016
-  evidence. Its `profile-inventory.json` names the archive and the review of each profile.
-
-| Profiles | Count | Host | Result |
-| --- | --- | --- | --- |
-| `Authority.*.cfg`, `AuthorityRecovery.cfg`, `AuthorityRecovery.NoServe_bad.cfg`, `AuthorityCached.CountRecovery_bad.cfg` | 41 | Apple M1 Pro, macOS aarch64 | Each known-bad variant reports a violation of its one property, each witness reaches its target, and each other search completes with an empty queue |
-| `AuthorityCached.cfg`, `AuthorityCached.Bootstrapped.cfg` | 2 | EC2 c8g.4xlarge (16 vCPUs, 32 GiB) | Complete searches with empty queues: 199,512,487 distinct states in 2162.140 seconds, and 61,475,683 in 611.016 seconds |
-| `Init`, `Safety`, `RecoveryRank`, and `RecoveryReady` of `AuthorityInd`, `AuthorityIndAnchors`, and `AuthorityIndProcess` | 12 | EC2 Graviton, Linux aarch64 | `NoError` |
-| The 46 `_reach` witnesses of the three proof modules, and `AuthorityIndOwnMark.SnapshotOwnMark_bad.apalache` | 47 | EC2 Graviton, Linux aarch64 | Each witness reaches its target, and `ownMark` violates `SnapshotEnds` |
-| `AuthorityIndAnchors.Step.apalache` | 1 | EC2 r8g.4xlarge (16 vCPUs, 128 GiB) | All 67 jobs report `NoError` for 391 action/component pairs and 447 clause pairs, in 2813.315 seconds |
-| `AuthorityInd.Step.apalache` | 1 | EC2 r8g.4xlarge | All 67 jobs report `NoError` for 391 action/component pairs and 447 clause pairs, in 648.837 seconds |
-| `AuthorityIndProcess.Step.apalache` | 1 | EC2 r8g.4xlarge | Incomplete at the 3600-second cap, so not a pass: 74 of 75 jobs report `NoError`, and `StepSnapshotRestorableAdmin` had no answer after 58.8 minutes |
-| `Fencing*.cfg` and `Replay*.apalache` | 13 | A000 evidence of 2026-11-12, Linux aarch64 | The required verdict of each profile |
+| Profiles | Count | Result |
+| --- | --- | --- |
+| `Authority.*.cfg`, `AuthorityRecovery.cfg`, `AuthorityRecovery.NoServe_bad.cfg`, `AuthorityCached.CountRecovery_bad.cfg` | 40 | Each known-bad variant reports a violation of its one property, each witness reaches its target, and each other search completes |
+| `AuthorityCached.cfg`, `AuthorityCached.Bootstrapped.cfg` | 2 | Complete searches, in 2668.63 and 667.55 seconds |
+| `Init`, `Safety`, `RecoveryRank`, and `RecoveryReady` of `AuthorityInd`, `AuthorityIndAnchors`, and `AuthorityIndProcess` | 12 | `NoError` |
+| The 46 `_reach` witnesses of the three proof modules, and `AuthorityIndOwnMark.SnapshotOwnMark_bad.apalache` | 47 | Each witness reaches its target, and `ownMark` violates `SnapshotEnds` |
+| `AuthorityInd.Step.apalache` | 1 | All 67 jobs report `NoError`, in 635.02 seconds |
+| `AuthorityIndAnchors.Step.apalache` | 1 | All 67 jobs report `NoError`, in 2379.42 seconds |
+| `AuthorityIndProcess.Step.apalache` | 1 | Incomplete at the 3600-second cap, so not a pass: 74 of 75 jobs report `NoError`, and the cap stopped `StepSnapshotRestorableAdmin` |
+| `Fencing*.cfg` and `Replay*.apalache` | 13 | The A000 evidence of 2026-11-12: the required verdict of each profile |
 
 The tables of [Known-bad variants](#known-bad-variants) and [Reachability](#reachability) keep the
 first recorded size of each search. They show its scale, not the current result.
@@ -1209,6 +1196,9 @@ first recorded size of each search. They show its scale, not the current result.
 
 Each record below is superseded. Its archives and reviews stay in the retained evidence of the
 task, and the task entries give each run.
+
+- 2026-11-17, `sha256:09a2c67063ca…` (134 files): the counter and its allocation floor, before A731. 117 of 118
+  profiles passed, and the step of the process raise was incomplete at the same job.
 
 - 2026-11-15, `sha256:a1240ae5…`: the guarded end-fact cache. The anchor raise completed 64 of 67
   groups before its cap. The clause targets and the snapshot frame replaced it.

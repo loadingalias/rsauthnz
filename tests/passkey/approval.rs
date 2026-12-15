@@ -327,7 +327,7 @@ fn the_receipt_and_the_descriptor_give_the_challenge_and_the_canonical_form_agai
         authority.to_cbor(),
         grantor.agent.started.agent.to_cbor(),
         owner.to_cbor(),
-        Value::Unsigned(scope.revision()),
+        scope.revision().to_cbor(),
         audience.to_cbor(),
         action.to_cbor(),
         resource.to_cbor(),

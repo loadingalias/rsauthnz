@@ -464,6 +464,9 @@ impl RelyingParty {
         let epoch = self.epoch(store, &invitation.handle).await?;
         let enrollments = epoch.enrollments(store).await?;
         self.unregistered(store, &epoch).await?;
+        if let Some(dead) = self.free(store, &invitation.name).await? {
+            driver.observe(&dead);
+        }
         let mut credential = self.verify(response, challenge)?;
         credential.made(now);
         let retired = self.retired(store).await?;

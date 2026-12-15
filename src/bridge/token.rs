@@ -46,7 +46,7 @@ use crate::grant::{self, Grant};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
-use crate::store::driver::{Driver, Plan};
+use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::{Insert, Kind, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
@@ -857,7 +857,7 @@ impl Bridge {
                     owner: holder.owner.clone(),
                     revision: grant.revision,
                     audience: resource.audience.clone(),
-                    serial: serial.0,
+                    serial,
                     issued,
                     expires,
                     jkt: bound.copied(),
@@ -1141,7 +1141,7 @@ impl Bridge {
                 revision: reference.revision,
             },
             purpose(),
-            Serial(reference.serial),
+            reference.serial,
             reference.expires,
         );
         let named = named(&grant.permissions, resource.format);
@@ -1258,9 +1258,9 @@ struct Reference {
     client: Box<str>,
     agent: Id<Agent>,
     owner: Id<Human>,
-    revision: u64,
+    revision: Stamp,
     audience: Id<Audience>,
-    serial: u64,
+    serial: Serial,
     issued: Duration,
     expires: Duration,
     jkt: Option<[u8; 32]>,
@@ -1274,9 +1274,9 @@ impl Reference {
             Value::Text(&self.client),
             self.agent.to_cbor(),
             self.owner.to_cbor(),
-            Value::Unsigned(self.revision),
+            self.revision.to_cbor(),
             self.audience.to_cbor(),
-            Value::Unsigned(self.serial),
+            self.serial.0.to_cbor(),
             Value::Unsigned(self.issued.as_secs()),
             Value::Unsigned(self.expires.as_secs()),
             Value::Bytes(self.jkt.as_ref().map_or(&[][..], |jkt| &jkt[..])),
@@ -1295,9 +1295,9 @@ impl Reference {
             Value::Text(client),
             agent,
             owner,
-            Value::Unsigned(revision),
+            revision,
             audience,
-            Value::Unsigned(serial),
+            serial,
             Value::Unsigned(issued),
             Value::Unsigned(expires),
             Value::Bytes(jkt),
@@ -1313,9 +1313,9 @@ impl Reference {
             client: (*client).into(),
             agent: Id::from_cbor(agent).ok()?,
             owner: Id::from_cbor(owner).ok()?,
-            revision: *revision,
+            revision: Stamp::from_cbor(revision)?,
             audience: Id::from_cbor(audience).ok()?,
-            serial: *serial,
+            serial: Serial(Stamp::from_cbor(serial)?),
             issued: Duration::from_secs(*issued),
             expires: Duration::from_secs(*expires),
             jkt,
@@ -1337,9 +1337,9 @@ impl Reference {
         let digest = crypto::sha256(&self.form());
         AuthorityVersion::new(
             authority.clone(),
-            &[self.serial.to_be_bytes().as_slice(), &digest].concat(),
+            &[&*self.serial.0.to_bytes(), digest.as_slice()].concat(),
         )
-        .expect("a coordinate of 40 bytes is valid")
+        .expect("a coordinate of at most 48 bytes is valid")
     }
 }
 

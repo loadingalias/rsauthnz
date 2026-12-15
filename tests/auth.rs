@@ -486,6 +486,48 @@ fn two_servers_with_one_custody_finish_each_others_challenges_and_another_secret
     assert_eq!(other.err(), Some(Error::Secret));
 }
 
+/// Contract: a sign-in on one server that advances the signature counter of a passkey that another server wrote last
+/// commits at once, and writes a version above the one that it replaces. Its server started first, so each of its
+/// earlier stamps is below the stamps of the other server.
+#[test]
+fn a_sign_in_on_one_server_advances_a_passkey_that_the_other_server_wrote_last() {
+    let clock = Clock::new();
+    let store = memory(&clock);
+    let vault = Vault::default();
+    let first = build(store.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 1).expect("the first server");
+    let second = build(store, &vault, &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("the second server");
+    clock.advance(10);
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let options = ready(second.sign_up_options(&Name::new("alice").expect("a name"))).expect("options");
+    let json = Registration::new(&passkey, RP_ID, ORIGIN, authenticator::challenge(&options)).json();
+    ready(second.sign_up(&Response::parse(&json).expect("a response"))).expect("the sign-up on the second server");
+    let version = || {
+        let name = Name::new("alice").expect("a name");
+        let rp = first.relying_party();
+        let account = ready(rp.find(&mut first.store(), &name))
+            .expect("a read")
+            .expect("the account");
+        let passkeys = ready(rp.passkeys(&mut first.store(), &account.handle())).expect("the passkeys");
+        let record = ready(Store::read(&mut first.store(), passkeys[0].key()))
+            .expect("a read")
+            .expect("the passkey");
+        record.version
+    };
+    let written = version();
+
+    let options = first.sign_in_options().expect("sign-in options");
+    let mut get = Get::new(
+        &passkey,
+        RP_ID,
+        ORIGIN,
+        authenticator::challenge(&options),
+        user_id_of(&first, "alice"),
+    );
+    get.sign_count = 1;
+    ready(first.sign_in(Assertion::parse(&get.json()).expect("an assertion"), None)).expect("a sign-in at once");
+    assert_eq!(version().compare(&written), Ok(core::cmp::Ordering::Greater));
+}
+
 /// The user handle of the account `name` of `auth`.
 fn user_id_of<S: Store + Journal + Clone>(auth: &Auth<S>, name: &str) -> [u8; 32] {
     let name = Name::new(name).expect("a name");

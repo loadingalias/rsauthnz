@@ -166,7 +166,7 @@ use crate::id::{Action, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::retire::{self, Retired};
 use crate::session::{self, Access, Opening, Sessions};
-use crate::store::driver::{self, Driver, Plan, record};
+use crate::store::driver::{self, Driver, Plan, Stamp, record};
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
 use crate::text;
@@ -193,8 +193,8 @@ const SIGN_IN_CHALLENGE_BYTES: usize = 72;
 const ACTIVATION_CHALLENGE_BYTES: usize = 104;
 
 /// The bytes of a recovery challenge ([`RelyingParty::bound_challenge`]): 32 random bytes, the time of its creation,
-/// the digest in the key of the record of its recovery code, the version of the record, and the tag.
-const RECOVERY_CHALLENGE_BYTES: usize = 112;
+/// the digest in the key of the record of its recovery code, the stamp of the version of the record, and the tag.
+const RECOVERY_CHALLENGE_BYTES: usize = 120;
 
 /// The longest challenge of a ceremony, which bounds the challenge of a `clientDataJSON`. A longer one refuses.
 const CHALLENGE_BYTES_MAX: usize = RECOVERY_CHALLENGE_BYTES;
@@ -491,8 +491,8 @@ impl RelyingParty {
         proposal.read(Dependency::Absent(key.clone())).map_err(Error::from)?;
         proposal.read(epoch.dependency()).map_err(Error::from)?;
         decision.apply(&mut proposal, account, &epoch, !records.is_empty())?;
-        if sign_up {
-            self.free(store, user.name).await?;
+        if sign_up && let Some(dead) = self.free(store, user.name).await? {
+            driver.observe(&dead);
         }
         let version = self.version(driver.allocate().map_err(Error::from)?);
         // A sign-up keeps the names until its finish claims the name, which can run on another server.
@@ -735,7 +735,9 @@ impl RelyingParty {
         let (account, handle, epoch, names) = pending_form(&pending.data, self.limits)?;
         if let Some((name, _)) = &names {
             // An early answer for a name that another sign-up claimed first. The commit reads its absence too.
-            self.free(store, name).await?;
+            if let Some(dead) = self.free(store, name).await? {
+                driver.observe(&dead);
+            }
         }
         let mut credential = self.verify(response, &response.client_data.challenge)?;
         credential.made(now);
@@ -1090,9 +1092,9 @@ impl RelyingParty {
         self.owner().proposal_by(operation, actor, action, request, now)
     }
 
-    /// The version of a write: the authority and `value`, a new value of a counter of the driver.
-    pub(crate) fn version(&self, value: u64) -> AuthorityVersion {
-        self.owner().version(value)
+    /// The version of a write: the authority and `stamp`, a new stamp of the driver.
+    pub(crate) fn version(&self, stamp: Stamp) -> AuthorityVersion {
+        self.owner().version(stamp)
     }
 
     fn owner(&self) -> Owner<'_> {
@@ -1776,9 +1778,9 @@ impl Owner<'_> {
         Ok(Proposal::new(operation, audit, &request, self.limits)?)
     }
 
-    /// The version of a write: the authority and `value`, a new value of a counter of the driver.
-    fn version(self, value: u64) -> AuthorityVersion {
-        AuthorityVersion::new(self.authority.clone(), &value.to_be_bytes()).expect("an 8-byte coordinate is valid")
+    /// The version of a write: the authority and `stamp`, a new stamp of the driver.
+    fn version(self, stamp: Stamp) -> AuthorityVersion {
+        AuthorityVersion::new(self.authority.clone(), &stamp.to_bytes()).expect("a 16-byte coordinate is valid")
     }
 }
 
