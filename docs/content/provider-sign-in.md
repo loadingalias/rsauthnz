@@ -11,7 +11,7 @@ transaction ([Link provider identities to accounts](account-linking.md)).
 ## The short path
 
 Use [Sign in with a provider](quickstart.md#sign-in-with-a-provider) to add a provider to an existing site.
-`Auth` handles discovery, pushed authorization requests, one DPoP nonce challenge and the account commit.
+`Auth` handles discovery or [federation trust](#use-federation-trust), pushed authorization requests, one DPoP nonce challenge and the account commit.
 If the ID token names an unknown key, `Auth` can refresh the keys once and check the same response again.
 
 1. Register a different HTTPS address on the site for each issuer. Use `/provider/callback/{name}`.
@@ -29,7 +29,7 @@ Send no cookies. Follow no redirect. Never repeat a request automatically.
 
 | Request | Host action |
 | --- | --- |
-| `ProviderRequest::Get(url)` | Get the discovery document or key set at `url`. |
+| `ProviderRequest::Get(url)` | Get the discovery document, federation statement or key set at `url`. |
 | `ProviderRequest::Post(request)` | Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
 
 Return `ProviderReply::new(status, body, nonce)` for a complete response, including a provider refusal.
@@ -52,7 +52,7 @@ Never send the code again.
 
 Use `signOut()` for local sign-out. Offer `providerSignOut()` as a separate action.
 It ends this session and asks the provider to end its session.
-Both logout features work without provider API consent. Discovery enables each feature that the issuer advertises.
+Both logout features work without provider API consent. Discovery or federation enables each feature in the resolved metadata.
 Front-channel logout has no route.
 
 ### Send the person to the provider
@@ -206,13 +206,13 @@ secret in the cookie. So a response in another browser refuses, which stops a lo
 
 - A commit driver on a storage binding ([Storage contract](storage.md)).
 - A custody for the client keys ([Hold keys in custody](custody.md)).
-- For each provider: its issuer identifier, a client ID that the provider registered for the JWK set of your client
-  key, and the algorithms that you accept for its ID tokens. Each value comes from your configuration, never from a
-  request. A provider with no `private_key_jwt` takes a client secret in its place.
+- Configure the issuer identifier, client ID and accepted ID token algorithms for each provider.
+  Register the client key with the provider or use [automatic registration](#use-federation-trust).
+  Only a provider with manual registration can use a client secret.
 - A redirect URI for each issuer, which no other issuer of the relying party has.
 - For a provider with OpenID Connect Discovery, such as Google, Microsoft Entra, Okta, or Keycloak: HTTPS fetches with
-  your own client, deadline, and egress policy. For a provider with no discovery: its authorization and token
-  endpoints and its JWK set.
+  your own client, deadline, and egress policy. Federation uses the same HTTPS function.
+  For static metadata, supply the endpoints and JWK set.
 
 ## Configure the issuers
 
@@ -222,6 +222,7 @@ keys:
 - `Metadata::Discovery(freshness)`: the recommended source. Your host fetches the discovery document of the configured
   issuer, then the JWK set at its `jwks_uri` ([Keep the metadata and the keys fresh](#keep-the-metadata-and-the-keys-fresh)).
   A rotation of the keys of the provider needs no change of your configuration.
+- `Metadata::Federation(federation)` uses [federation trust](#use-federation-trust) with automatic registration.
 - `Metadata::Static { authorization_endpoint, token_endpoint, pushed_authorization_request_endpoint,
   end_session_endpoint, backchannel_logout_supported, iss_parameter, key_set }`: values of your configuration. The keys change only with the configuration, so use it only for a provider
   whose keys you pin.
@@ -287,7 +288,7 @@ assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configurati
 | `redirect_uri` | `https://`, with no fragment. Each issuer has its own |
 | `response_mode` | `ResponseMode::Query`, or `ResponseMode::FormPost` for a `POST` of the response |
 | `algorithms` | The algorithms that you accept for the ID tokens and the signed responses: 1 to `ALGORITHMS_MAX` (4). Discovery can only narrow the list: a token of an algorithm that the list or the discovery document lacks refuses, also when the key set holds its key |
-| `metadata` | `Metadata::Discovery(freshness)`, or `Metadata::Static` with the fields below |
+| `metadata` | `Metadata::Discovery(freshness)`, [`Metadata::Federation(federation)`](#use-federation-trust) or `Metadata::Static` with the fields below |
 | `authorization_endpoint`, `token_endpoint` (static) | `https://`, with an optional query and no fragment |
 | `pushed_authorization_request_endpoint` (static) | `Some` address of the same form for `Par::Pushed`, else `Issuer::new` refuses with `Error::Unsupported(Protection::Par)`. `None` for `Par::Off` |
 | `end_session_endpoint` (static) | Set `Some(url)` for [provider sign-out](#sign-out-with-a-provider) or `None` without it. Use an HTTPS origin with a lowercase domain and no default port. Omit logout form fields from the query. |
@@ -298,6 +299,71 @@ assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configurati
 `freshness` follows the rules of [Choose the times](trust-snapshots.md#choose-the-times): `Issuer::new` refuses other
 times with `Error::Trust(trust::Error::Freshness)`. `RelyingParty::new` refuses two issuers with one issuer identifier
 or one redirect URI. A relying party has at most `ISSUERS_MAX` (32) issuers.
+
+## Use federation trust
+
+Use [OpenID Federation 1.0](https://openid.net/specs/openid-federation-1_0-final.html#section-12.1)
+when your site and provider belong to a federation that supports automatic registration.
+The provider learns the client from its signed Entity Configuration. There is no separate registration request.
+
+1. Publish the site's signed Entity Configuration at `{client_id}/.well-known/openid-federation`. Remove a final slash before adding the suffix.
+   Use the exact HTTPS entity ID for `client_id`. Use DNS names and omit queries and fragments from entity IDs.
+   Include the callback and the public client keys from `jose::key_set` in `metadata.openid_relying_party`.
+   Keep the site's federation signing key separate. The site signs and publishes this document.
+2. Select `ClientAuth::PrivateKeyJwt` with the matching client key. Keep `Par::Pushed` or enable `Jar::Signed`.
+   The client proves control of the key at the first request. A client secret cannot do this.
+3. Obtain the anchor IDs and public federation JWK sets through a trusted channel.
+   Configure one or more anchors and list each permitted intermediate. The total limit is eight authorities.
+   Each signing key needs a distinct, nonempty `kid`.
+4. Set `Federation::algorithms` to the statement signature algorithms you accept.
+   Keep the ID token algorithms in `Config::algorithms`. Each list accepts one to four distinct algorithms.
+
+This example continues [the issuer configuration](#configure-the-issuers). Supply the pinned public JWK set as `anchor_jwks: &[u8]`.
+The first fetch changes to the provider's Entity Configuration.
+
+```rust
+use rsauthnz::oidc::{Federation, TrustAnchor};
+
+let anchors = [TrustAnchor { id: "https://root.example", key_set: anchor_jwks }];
+let config = Config {
+    client_id: "https://app.example",
+    metadata: Metadata::Federation(Federation {
+        freshness,
+        anchors: &anchors,
+        intermediates: &["https://middle.example"],
+        algorithms: &[Algorithm::Ed25519],
+    }),
+    ..config
+};
+let issuer = Issuer::new(&config, Limits::default())?;
+let rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
+let Refresh::Fetch(fetch) = rp.refresh("https://accounts.example", now)? else {
+    panic!("a fetch is due");
+};
+assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-federation");
+```
+
+`Auth` drives the fetches. With the low-level engine, [drive refresh](#keep-the-metadata-and-the-keys-fresh) after each reply.
+The engine follows signed `authority_hints` only to configured IDs. It tries shorter paths first and uses configuration order for ties.
+Each path can contain two intermediates. The engine checks each delegation from the pinned anchor before using the next fetch endpoint.
+The host must apply its egress policy to every URL, including signed endpoints.
+
+One search allows `FEDERATION_FETCHES_MAX` (16) GETs for compact statements of at most 16 KiB each.
+Failed paths share the same budget. The engine fetches each statement at most once per search.
+One more GET retrieves the provider keys at the resolved `jwks_uri`. Federation signing keys never verify ID tokens by themselves.
+
+The engine checks path length, DNS name constraints and permission for the `openid_provider` role.
+It merges policy from the anchor down. Only the immediate superior can override the provider's fields before policy applies.
+The [standard operators](https://openid.net/specs/openid-federation-1_0-final.html#section-6.1.3.1)
+are `value`, `add`, `default`, `one_of`, `subset_of`, `superset_of` and `essential`.
+They apply to the provider endpoints, issuer, registration types, logout flags and [client protection fields](#choose-the-client-protections).
+The resolved provider must advertise `automatic` in `client_registration_types_supported` and meet the configured protections.
+This profile refuses unsupported provider policy fields, critical extensions, embedded trust chains, trust marks and provider keys outside `jwks_uri`.
+
+The snapshot ends at the earliest `exp` or `iat + max_age` of the statements, including intermediate configurations.
+Choose `max_age` for the issue schedule of the federation. A new fetch cannot renew an old signature.
+The same relying party rejects older statements and different payloads with the same issue time for each installed issuer and subject pair.
+Refresh starts halfway through the remaining lifetime. A failed refresh leaves the previous snapshot usable only until its deadline.
 
 ## Choose the client protections
 
@@ -323,16 +389,15 @@ let security = Security {
 
 The engine never falls back by itself:
 
-- With discovery, a document that lacks the metadata of a protection that is on installs nothing, and refuses with
-  `Error::Unsupported(protection)`. The issuer then has no metadata, so its starts refuse until you turn the protection
-  off.
+- Discovery and federation refuse metadata that lacks a required protection with `Error::Unsupported(protection)`.
+  Check the provider configuration and federation policy. A refused update leaves the previous metadata valid only until its deadline.
 - A protection that is off never runs, also when the provider advertises it.
 - A protection that the provider advertises and then fails refuses the sign-in with `Error::Protection(protection)`:
   a refused pushed request, a token that DPoP does not bind, or a plain response while JARM is on.
 
-The discovery document must give these members for each protection that is on:
+Discovery and federation require these fields for each enabled protection.
 
-| Protection | Members of the discovery document |
+| Protection | Required metadata |
 | --- | --- |
 | PAR | `pushed_authorization_request_endpoint` |
 | `private_key_jwt` | `private_key_jwt` in `token_endpoint_auth_methods_supported`, and the algorithm of the client key in `token_endpoint_auth_signing_alg_values_supported` |
@@ -344,8 +409,8 @@ The discovery document must give these members for each protection that is on:
 
 The client key and the DPoP key are keys in custody of `Algorithm::MlDsa65`
 ([RFC 9964](https://www.rfc-editor.org/info/rfc9964)), `Algorithm::Es256`, or `Algorithm::Ed25519`. Your configuration
-names the key, and so its algorithm. Discovery only confirms or refuses that algorithm: it never selects another key.
-A provider that takes ES256 and not ML-DSA-65 refuses an ML-DSA-65 key with `Error::Unsupported`.
+names the key and its algorithm. Metadata can confirm or refuse that algorithm. It cannot select a different key.
+A provider that accepts only ES256 refuses an ML-DSA-65 key with `Error::Unsupported`.
 
 - Use ML-DSA-65 where the provider takes it. It is a post-quantum signature.
 - Use ES256 or Ed25519 only for a provider that takes no post-quantum key. FAPI 2.0 lets a JWT use only PS256, ES256,
@@ -368,15 +433,15 @@ An issuer of `Metadata::Discovery` has two fetched documents: its discovery docu
 `max_age` after the start of its fetch, as a [key set](trust-snapshots.md#refresh-the-key-set-of-an-outside-issuer)
 does. A start, a callback, and a finish refuse with `Error::Trust(trust::Error::Missing)` or
 `Error::Trust(trust::Error::Stale)` while a document is missing or ended.
-Each issuer with discovery protects its documents with an internal read-write lock.
+Each issuer with discovery or federation protects its documents with an internal read-write lock.
 The relying party releases the lock before a fetch or a call to custody.
 
 1. Call `rp.refresh(issuer, now)` before each start, or on a timer. It gives `Refresh::Fetch(fetch)` when a document is
    due: with none installed, and after half of its maximum age. The discovery document comes first.
 2. Fetch `fetch.url()` with a `GET`. Give the result to `rp.install(fetch, fetched, now)`: `Ok(Fetched { status, body })`
    only for the complete body, or the typed failure, as for the [token request](#send-the-token-request).
-3. On `Refresh::Pending`, a fetch is in flight, or the last one failed less than `retry` ago. On `Refresh::Fresh`, each
-   document is fresh. Fetch nothing.
+3. After a successful install, call `refresh` again for the next document. Stop at two GETs for discovery or 17 for federation.
+4. Stop on `Refresh::Fresh` or `Refresh::Pending`. A pending request can indicate an active fetch or a retry delay.
 
 A discovery document installs only when its `issuer` is the configured issuer, its `authorization_endpoint`,
 `token_endpoint`, and `jwks_uri` are `https://` addresses, its `id_token_signing_alg_values_supported` names an
@@ -384,7 +449,8 @@ algorithm of your list, and it gives the metadata of each protection that is on
 ([Choose the client protections](#choose-the-client-protections)). Its
 `authorization_response_iss_parameter_supported` sets the `iss` check. A refusal, a status
 other than `200`, and a failed fetch keep the installed document and wait `retry` before the next fetch. The key set
-comes only from the `jwks_uri` of the installed document: a token that names a key URL (`jku`, `x5u`) refuses.
+comes only from the `jwks_uri` of the installed document. A change of address invalidates the old keys and any pending reply for them.
+A token that names a key URL (`jku`, `x5u`) refuses.
 
 When the provider rotates its keys, the first ID token of the new key gives `Error::UnknownKey` at the finish:
 
@@ -544,10 +610,12 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::ResponseMode` | The response came in another response mode than the mode of its issuer |
 | `Error::Mixup` | The `iss` is missing while the issuer advertises it, or names another issuer |
 | `Error::Provider` | The provider answered with an error, such as `access_denied` |
-| `Error::Fetch` | The fetch of the token response, a discovery document, or a key set failed |
+| `Error::Fetch` | The host could not fetch a token response, discovery document, federation statement or key set. |
 | `Error::Document` | A fetched discovery document or key set has another status than `200`, or the discovery document is not a JSON object within `DISCOVERY_BYTES_MAX` (64 KiB), lacks an endpoint, has an address that is not `https://`, or names no algorithm of your list. The installed document stays |
-| `Error::Discovered` | The discovery document names another issuer than the configured one. The installed document stays |
-| `Error::Trust` | The discovery document or the key set is missing, stale, or refused: the `trust::Error` gives the cause, such as `Missing`, `Stale`, `KeySet`, or `Ticket` |
+| `Error::Discovered` | The metadata names another issuer. The installed document stays. |
+| `Error::Federation` | No valid path supplied usable metadata. Check the anchors, delegations, policy, issue times and automatic registration. |
+| `Error::FederationLimit` | A statement or search exceeded a [federation bound](#use-federation-trust). Check the document size and permitted paths. |
+| `Error::Trust` | The metadata or key set is unavailable. Inspect `trust::Error` for `Missing`, `Stale`, `KeySet` or `Ticket`. |
 | `Error::UnknownKey` | No key of the fetched key set verifies the ID token. Refresh the key set with `rp.unknown_key` and finish again |
 | `Error::Token` | Check the status, JSON limits (32 KiB), token type and DPoP nonce (1 to 512 bytes). A code exchange needs an ID token. A provider API grant also needs an access token and a positive lifetime. |
 | `Error::IdToken` | The ID token refuses: the `jose::Error` gives the cause, such as `Algorithm`, `Signature`, `Issuer`, `Audience`, or `Expired` |
@@ -575,9 +643,13 @@ A provider refresh can consume the old token before the reply. Never repeat that
 - A discovery document has at most `DISCOVERY_BYTES_MAX` (64 KiB), and a key set the bounds of
   `jose::Profile::with_key_set`. Each issuer has at most one fetch of each document in flight, and at most one key set
   fetch for unknown keys in each `retry`.
-- The engine does not implement OpenID Federation trust chains, mutual TLS, native flows or device flows.
+- The engine does not implement mutual TLS, native flows or device flows.
 
 ## Support
+
+The [federation tests](../../tests/oidc/federation.rs) on macOS aarch64 use controlled Ed25519 statements and client keys.
+They check automatic registration with pushed requests and signed request objects, delegation, metadata policy, fetch limits, expiry and rollback.
+Independent federation interoperability and certification remain unverified.
 
 On macOS aarch64, the route tests use two in-test providers and the memory binding.
 The API tests check consent, bearer and DPoP headers, token rotation, lost replies, unlink, full recovery and moves with and without the site secret.

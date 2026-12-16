@@ -1,0 +1,1 @@
+{"iss":"https://root.example","sub":"https://root.example","iat":1800000000,"exp":1800001200,"jwks":{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"k1","alg":"Ed25519","x":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w"}]},"metadata":{"federation_entity":{"federation_fetch_endpoint":"https://root.example/fetch"}}}

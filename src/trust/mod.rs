@@ -490,18 +490,26 @@ impl KeySet {
         Ok(self.keys.view(now)?)
     }
 
+    /// A new key set address ends the old keys and fetch. Keep the clock floor and ticket sequence.
+    pub(crate) fn invalidate(&mut self) {
+        self.keys.installed = None;
+        let schedule = &mut self.keys.schedule;
+        schedule.fetch = None;
+        schedule.failed = None;
+        schedule.started = None;
+    }
+
     /// The profile of the first algorithm, with no key, which fixes the kind, the issuer, and the audience.
     pub(crate) fn profile(&self) -> &jose::Profile {
         self.profiles.first().expect("a key set has a profile")
     }
 }
 
-/// A value that the host fetches with no signature, such as a JWK set or a discovery document. Its age starts at the
-/// start of its fetch, and its refresh is the one of a snapshot.
+/// A fetched value. A signed deadline can shorten the maximum age from the start of the fetch.
 #[derive(Debug)]
 pub(crate) struct Refreshed<T> {
-    /// The installed value, and the start of its fetch.
-    installed: Option<(Duration, T)>,
+    /// The start of the fetch, the exclusive end and the value.
+    installed: Option<(Duration, Duration, T)>,
     schedule: Schedule,
 }
 
@@ -514,12 +522,12 @@ impl<T> Refreshed<T> {
         })
     }
 
-    /// Whether to fetch at `now`: with no value, and after half of the maximum age of the installed one.
+    /// A refresh is due at half of the installed lifetime.
     pub(crate) fn refresh(&mut self, now: Reading) -> Result<Refresh, Error> {
         let due = self
             .installed
             .as_ref()
-            .and_then(|(start, _)| start.checked_add(self.schedule.freshness.max_age / 2));
+            .map(|(start, end, _)| *start + end.abs_diff(*start) / 2);
         self.schedule.refresh(due, now)
     }
 
@@ -536,21 +544,38 @@ impl<T> Refreshed<T> {
         now: Reading,
         read: impl FnOnce() -> Result<T, E>,
     ) -> Result<(), E> {
+        self.install_until(ticket, now, Duration::MAX, read)
+    }
+
+    /// Check a reply before continuing a fetch that needs several documents.
+    pub(crate) fn pending(&self, ticket: Ticket, now: Reading) -> Result<Duration, Error> {
+        let (current, start) = self.schedule.fetch.ok_or(Error::Ticket)?;
+        (current == ticket).ok_or(Error::Ticket)?;
+        let time = self.schedule.time(now)?;
+        (time < self.schedule.end(start)?).ok_or(Error::Stale)?;
+        Ok(time)
+    }
+
+    pub(crate) fn install_until<E: From<Error>>(
+        &mut self,
+        ticket: Ticket,
+        now: Reading,
+        deadline: Duration,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(), E> {
         let start = self.schedule.take(ticket)?;
-        let installed = self.accept(start, now, read);
+        let installed = (|| {
+            let end = deadline.min(self.schedule.end(start)?);
+            (self.schedule.time(now)? < end).ok_or(Error::Stale)?;
+            self.installed = Some((start, end, read()?));
+            Ok(())
+        })();
         self.schedule.settle(start, installed)
     }
 
-    fn accept<E: From<Error>>(
-        &mut self,
-        start: Duration,
-        now: Reading,
-        read: impl FnOnce() -> Result<T, E>,
-    ) -> Result<(), E> {
-        let now = self.schedule.time(now)?;
-        (now < self.schedule.end(start)?).ok_or(Error::Stale)?;
-        self.installed = Some((start, read()?));
-        Ok(())
+    /// Only for invalidating dependencies, even when the old value expired.
+    pub(crate) fn previous(&self) -> Option<&T> {
+        self.installed.as_ref().map(|(_, _, value)| value)
     }
 
     /// Ends the fetch `ticket`, which failed.
@@ -561,8 +586,8 @@ impl<T> Refreshed<T> {
     /// The installed value at `now`, while it is fresh.
     pub(crate) fn view(&self, now: Reading) -> Result<&T, Error> {
         let now = self.schedule.time(now)?;
-        let (start, value) = self.installed.as_ref().ok_or(Error::Missing)?;
-        (now < self.schedule.end(*start)?).ok_or(Error::Stale)?;
+        let (_, end, value) = self.installed.as_ref().ok_or(Error::Missing)?;
+        (now < *end).ok_or(Error::Stale)?;
         Ok(value)
     }
 }

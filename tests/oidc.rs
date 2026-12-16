@@ -6,6 +6,9 @@
 
 #![cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 
+#[path = "oidc/federation.rs"]
+mod federation;
+
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -949,6 +952,32 @@ fn a_discovery_document_at_its_bound_installs_and_one_byte_more_refuses() {
     );
     let fetch = world.due(60).expect("a fetch after the retry time");
     assert_eq!(world.give(fetch, Ok(&padded(DISCOVERY_BYTES_MAX)), 60), Ok(()));
+}
+
+#[test]
+fn changing_jwks_uri_discards_old_keys_and_their_outstanding_fetch() {
+    let mut world = World::with(vec![discovered(&[Algorithm::Ed25519])]);
+    world.discover(&[1], 0);
+    let Refresh::Fetch(old) = world.rp.unknown_key(A, at(1799)).expect("refresh") else {
+        panic!("a fetch for the old address");
+    };
+    let metadata = world.due(1800).expect("metadata");
+    let changed = discovery(A, r#""EdDSA""#).replace(JWKS_A, "https://new.example/keys");
+    world.give(metadata, Ok(&changed), 1800).expect("valid metadata");
+    let login = world.start(A, None, 1801);
+    let jwt = signed(&key(1), r#"{"alg":"EdDSA","kid":"k1"}"#, &claims(&login, 1802));
+    assert_eq!(
+        world.finish_with(&login, &jwt, 1802),
+        Err(Error::Trust(trust::Error::Missing))
+    );
+    let new = world.due(1802).expect("replacement keys");
+    assert_eq!(new.url(), "https://new.example/keys");
+    assert_eq!(
+        world.give(old, Ok(&set(&[1])), 1802),
+        Err(Error::Trust(trust::Error::Ticket))
+    );
+    world.give(new, Ok(&set(&[2])), 1802).expect("new keys");
+    assert_eq!(world.finish_with(&login, &jwt, 1802), Err(Error::UnknownKey));
 }
 
 /// Contract: only a complete `200` body installs. A truncated, oversized, or invalid document leaves the installed

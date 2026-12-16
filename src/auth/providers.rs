@@ -25,7 +25,7 @@ use crate::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposa
 /// One HTTPS request to an identity provider. Use no cookies, redirects or automatic retries.
 #[derive(Debug)]
 pub enum ProviderRequest<'a> {
-    /// Get the discovery document or the key set at this address.
+    /// Get the discovery document, federation statement or key set at this address.
     Get(&'a str),
     /// Send this pushed authorization or token request, with each field of [`oidc::Request`].
     Post(&'a oidc::Request),
@@ -88,7 +88,7 @@ impl Builder {
     /// Set the limits first. Give each issuer its own redirect URI. `send` enforces the egress policy, the byte
     /// limits and a deadline. It sends no cookies and follows no redirects. Only a complete answer gives a reply.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Checks each static key set once.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Checks the static keys or configured anchor keys of each issuer.
     ///
     /// # Errors
     ///
@@ -191,12 +191,13 @@ impl Providers {
     }
 
     async fn refresh(&self, issuer: &str, clock: &(dyn Fn() -> Reading + Send + Sync)) -> Result<(), oidc::Error> {
-        // One discovery document and one key set. A pending fetch gives no right to use an expired value.
-        const DOCUMENTS: usize = 2;
-        for _ in 0..DOCUMENTS {
-            let Refresh::Fetch(fetch) = self.rp.refresh(issuer, clock())? else {
+        // One metadata resolution and one key set. Each step consumes one host fetch.
+        let mut previous = None;
+        for _ in 0..=oidc::FEDERATION_FETCHES_MAX {
+            let Refresh::Fetch(fetch) = self.rp.refresh_after(issuer, clock(), previous)? else {
                 break;
             };
+            previous = Some(fetch.document);
             self.install(fetch, clock).await?;
         }
         Ok(())
@@ -279,7 +280,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
 
     /// Start a provider login with a fresh verification. The browser gets the binding only after the commit.
     ///
-    /// Cost class: [`External`](crate::limits::Class::External). At most two document fetches and one pushed request.
+    /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh) and at most one pushed request.
     ///
     /// # Errors
     ///
@@ -433,7 +434,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// End this session and release the form for a browser POST to its provider.
     /// Register the return address `/provider/logged-out` at the site origin.
     ///
-    /// Cost class: [`External`](crate::limits::Class::External). At most two document fetches, one read and one commit.
+    /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh), one read and one commit.
     ///
     /// # Errors
     ///
@@ -467,7 +468,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Verify the form POST on the registered route of `issuer`. Revoke matching sessions in bounded commits.
     /// The final commit consumes the token even when no sessions remain.
     ///
-    /// Cost class: [`External`](crate::limits::Class::External). At most two documents, one key refresh and
+    /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh), one possible key refresh and
     /// 16 pages. Each page reads at most 21 index entries and ends at most 20 families.
     ///
     /// # Errors
@@ -592,7 +593,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Supply a provider nonce only for a DPoP challenge. The application owns permission for this operation.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One keyed read, one optional signature and one
-    /// commit that checks the session, account revision, link and grant. Metadata refresh can fetch two documents.
+    /// commit that checks the session, account revision, link and grant. One [metadata refresh](oidc::RelyingParty::refresh).
     ///
     /// # Errors
     ///
@@ -646,7 +647,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Refresh one link. Reserve its refresh token before the request. Only the holder of the reservation can
     /// replace the grant. A lost response or an interrupted refresh requires new consent. Never retry automatically.
     ///
-    /// Cost class: [`External`](crate::limits::Class::External). One read, up to two document fetches, one
+    /// Cost class: [`External`](crate::limits::Class::External). One read, one [metadata refresh](oidc::RelyingParty::refresh), one
     /// token request and two commits. No network request holds a commit driver.
     ///
     /// # Errors

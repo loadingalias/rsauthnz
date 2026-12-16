@@ -310,6 +310,16 @@ impl Profile {
     /// - [`Error::Signature`] if the signature does not verify, and [`Error::Malformed`] for each other difference from
     ///   the compact serialization.
     pub fn verify(&self, token: &str) -> Result<Jws, Error> {
+        self.verify_excluding(token, &[])
+    }
+
+    /// The thumbprint ties a delegated key to the key that verified a statement, even if two keys share a name.
+    pub(crate) fn thumbprint(&self, kid: &str) -> Option<[u8; 32]> {
+        let (_, key) = self.keys.iter().find(|(name, _)| name.as_deref() == Some(kid))?;
+        Some(*key.kid())
+    }
+
+    pub(crate) fn verify_excluding(&self, token: &str, excluded: &[&str]) -> Result<Jws, Error> {
         (token.len() <= TOKEN_BYTES_MAX).ok_or(Error::Limit)?;
         let (input, signature) = token.rsplit_once('.').ok_or(Error::Malformed)?;
         let (header, payload) = input.split_once('.').ok_or(Error::Malformed)?;
@@ -327,7 +337,7 @@ impl Profile {
                     kid = Some(value.str()?);
                 } else if name == "typ" {
                     typ = Some(value.str()?);
-                } else if REFUSED.iter().any(|refused| name == *refused) {
+                } else if REFUSED.iter().chain(excluded).any(|refused| name == *refused) {
                     value.skip()?;
                     refused = true;
                 }
@@ -448,6 +458,10 @@ pub(crate) struct Jwk<'a> {
 }
 
 impl<'a> Jwk<'a> {
+    pub(crate) const fn kid(&self) -> Option<Str<'a>> {
+        self.kid
+    }
+
     /// Reads the members of the JWK object `key`.
     pub(crate) fn read(key: json::Value<'_, 'a, '_>) -> Result<Self, json::Error> {
         let mut jwk = Self::default();
@@ -877,7 +891,7 @@ fn encode(bytes: &[u8]) -> String {
 }
 
 /// The bytes of the base64url text `text`, with no padding.
-fn base64url(text: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn base64url(text: &[u8]) -> Result<Vec<u8>, Error> {
     let mut out = vec![0; Url.decoded_len(text).map_err(|_| Error::Malformed)?];
     Url.decode(text, &mut out).map_err(|_| Error::Malformed)?;
     Ok(out)

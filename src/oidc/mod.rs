@@ -8,7 +8,8 @@
 //!
 //! 1. For an issuer of [`Metadata::Discovery`], [`RelyingParty::refresh`] gives the fetch of its discovery document,
 //!    then of its key set, and [`RelyingParty::install`] installs each one. The discovery document must name the
-//!    configured issuer. The key set comes from its `jwks_uri`, never from an address in a token.
+//!    configured issuer. [`Metadata::Federation`] resolves signed statements under configured trust anchors.
+//!    Both sources use the `jwks_uri` of the trusted metadata for the provider key set.
 //! 2. [`RelyingParty::start`] proposes a one-use login transaction for its [`Intent`]: a sign-in, a sign-up, or a link.
 //!    Its commit writes the transaction record, and [`Login::release`] then gives the [`Binding`] for a cookie of the
 //!    browser and the [`Authorization`] request. Send the browser to its address. With [`Par::Pushed`], send its
@@ -93,6 +94,29 @@
 //!     panic!("a fetch is due");
 //! };
 //! assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configuration");
+//!
+//! // For automatic registration, obtain the anchor's public JWK set through a trusted channel.
+//! # let anchor_jwks = br#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"k1","x":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w"}]}"#;
+//! # let anchor_jwks: &[u8] = anchor_jwks;
+//! use rsauthnz::oidc::{Federation, TrustAnchor};
+//!
+//! let anchors = [TrustAnchor { id: "https://root.example", key_set: anchor_jwks }];
+//! let config = Config {
+//!     client_id: "https://app.example",
+//!     metadata: Metadata::Federation(Federation {
+//!         freshness,
+//!         anchors: &anchors,
+//!         intermediates: &["https://middle.example"],
+//!         algorithms: &[Algorithm::Ed25519],
+//!     }),
+//!     ..config
+//! };
+//! let issuer = Issuer::new(&config, Limits::default())?;
+//! let rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
+//! let Refresh::Fetch(fetch) = rp.refresh("https://accounts.example", now)? else {
+//!     panic!("a fetch is due");
+//! };
+//! assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-federation");
 //! # std::fs::remove_dir_all(&dir)?;
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! # })?;
@@ -100,9 +124,11 @@
 //! ```
 
 mod api;
+mod federation;
 mod logout;
 pub use api::ApiRequest;
 pub(crate) use api::Tokens;
+pub use federation::{FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
 pub use logout::{LOGOUT_BYTES_MAX, Logout, LogoutRequest};
 pub(crate) use logout::{Target, session_digest, subject_digest};
 
@@ -391,7 +417,7 @@ impl Protection {
 pub struct Config<'a> {
     /// The issuer identifier: `https://`, a host, and an optional path, with no query and no fragment.
     pub issuer: &'a str,
-    /// The client ID that the provider registered.
+    /// The registered client ID. For [`Metadata::Federation`], use the HTTPS entity ID of the site.
     pub client_id: &'a str,
     /// The client authentication and the other client protections.
     pub security: Security<'a>,
@@ -459,6 +485,8 @@ pub enum Metadata<'a> {
     /// its `jwks_uri`. The host fetches both ([`RelyingParty::refresh`]), and each one ends after the maximum age of
     /// these times.
     Discovery(Freshness),
+    /// Resolve the configured provider through OpenID Federation and use automatic registration.
+    Federation(Federation<'a>),
 }
 
 /// A checked issuer: its configuration, and the source of its metadata and its keys.
@@ -525,6 +553,8 @@ struct Endpoints {
     jarm: Vec<Algorithm>,
     /// The JOSE name of the client key, for [`ClientAuth::PrivateKeyJwt`].
     client: Option<&'static str>,
+    /// The algorithm name for signed request objects can differ from the client assertion name.
+    request_object: Option<&'static str>,
     /// The JOSE name of the DPoP key.
     dpop: Option<&'static str>,
 }
@@ -565,13 +595,29 @@ enum Source {
     Discovery(Box<RwLock<Discovery>>),
 }
 
-/// The fetched metadata of an issuer of [`Metadata::Discovery`].
+impl Source {
+    fn fetched(origin: Origin, profiles: Vec<jose::Profile>, freshness: Freshness) -> Result<Self, Error> {
+        Ok(Self::Discovery(Box::new(RwLock::new(Discovery {
+            configured: profiles.iter().map(jose::Profile::algorithm).collect(),
+            origin,
+            metadata: Refreshed::new(freshness)?,
+            keys: KeySet::of(profiles, freshness)?,
+        }))))
+    }
+}
+
+#[derive(Debug)]
+enum Origin {
+    Discovery(Box<str>),
+    Federation(Box<federation::Resolver>),
+}
+
+/// The fetched metadata and the key set of one issuer.
 #[derive(Debug)]
 struct Discovery {
     /// The configured algorithms.
     configured: Vec<Algorithm>,
-    /// The address of the discovery document.
-    document: Box<str>,
+    origin: Origin,
     /// The endpoints of the discovery document, and its `jwks_uri`.
     metadata: Refreshed<(Arc<Endpoints>, Box<str>)>,
     keys: KeySet,
@@ -672,6 +718,7 @@ impl Issuer {
                         Jarm::Off => Vec::new(),
                     },
                     client: client.key().map(|key| named_static(key.algorithm())),
+                    request_object: client.key().map(|key| named_static(key.algorithm())),
                     dpop: client.dpop.as_ref().map(|key| named_static(key.algorithm())),
                 };
                 Source::Static {
@@ -679,12 +726,16 @@ impl Issuer {
                     profiles: keyed,
                 }
             }
-            Metadata::Discovery(freshness) => Source::Discovery(Box::new(RwLock::new(Discovery {
-                configured: algorithms.to_vec(),
-                document: format!("{}/.well-known/openid-configuration", id.trim_end_matches('/')).into(),
-                metadata: Refreshed::new(freshness)?,
-                keys: KeySet::of(profiles, freshness)?,
-            }))),
+            Metadata::Discovery(freshness) => {
+                let url = format!("{}/.well-known/openid-configuration", id.trim_end_matches('/'));
+                Source::fetched(Origin::Discovery(url.into()), profiles, freshness)?
+            }
+            Metadata::Federation(federation) => {
+                (client.key().is_some() && (client.par == Par::Pushed || client.jar == Jar::Signed))
+                    .ok_or(Error::Config)?;
+                let resolver = federation::Resolver::new(federation, &id, config.client_id, limits)?;
+                Source::fetched(Origin::Federation(Box::new(resolver)), profiles, federation.freshness)?
+            }
         };
         Ok(Self {
             id,
@@ -927,6 +978,7 @@ impl Discovered {
             algorithms: narrowed(&document.algorithms),
             jarm,
             client: document.client,
+            request_object: document.request_object,
             dpop: document.dpop,
         };
         (!endpoints.algorithms.is_empty()).ok_or(Error::Document)?;
@@ -1052,9 +1104,11 @@ impl RelyingParty {
     /// fetches its discovery document first, then its key set from the `jwks_uri` of the document. Each one is due
     /// with no installed value and after half of its maximum age, and one fetch of each is in flight at a time, as for a
     /// [trust snapshot](crate::trust). An issuer of [`Metadata::Static`] fetches nothing.
+    /// [`Metadata::Federation`] takes at most [`FEDERATION_FETCHES_MAX`] GETs to resolve the metadata, then one for the keys.
+    /// Call again after each successful install. Stop at the fetch bound, on a refusal or when no fetch is due.
     ///
     /// Fetch the address of [`Fetch::url`] with a `GET`, under the egress policy of the host, and give the result to
-    /// [`Self::install`]. No address comes from a request or a token.
+    /// [`Self::install`]. Only configured IDs and verified metadata can supply a destination.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -1063,24 +1117,57 @@ impl RelyingParty {
     /// [`Error::Issuer`] if the relying party has no issuer `issuer`, and [`Error::Trust`] for a reading with no bound
     /// or with a larger bound than the declared uncertainty.
     pub fn refresh(&self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
+        self.refresh_after(issuer, now, None)
+    }
+
+    /// One host call can resolve metadata once and fetch its key set once.
+    pub(crate) fn refresh_after(
+        &self,
+        issuer: &str,
+        now: Reading,
+        previous: Option<Document>,
+    ) -> Result<Refresh, Error> {
+        if previous == Some(Document::Keys) {
+            return Ok(Refresh::Fresh);
+        }
         let (at, issuer) = self.indexed(issuer)?;
         let Source::Discovery(found) = &issuer.source else {
             return Ok(Refresh::Fresh);
         };
         let Discovery {
-            document,
-            metadata,
-            keys,
-            ..
+            origin, metadata, keys, ..
         } = &mut *found.write().unwrap_or_else(PoisonError::into_inner);
-        let discovery = metadata.refresh(now)?;
-        if let trust::Refresh::Fetch(ticket) = discovery {
-            return Ok(Refresh::Fetch(Fetch {
+        let fetch = |ticket, url| {
+            Refresh::Fetch(Fetch {
                 issuer: at,
-                document: Document::Discovery,
+                document: Document::Metadata,
                 ticket,
-                url: document.clone(),
-            }));
+                url,
+            })
+        };
+        if let Origin::Federation(resolver) = origin
+            && let Some((ticket, end, url)) = resolver.next.take()
+        {
+            let valid = metadata
+                .pending(ticket, now)
+                .and_then(|latest| (latest < end).ok_or(trust::Error::Stale));
+            if let Err(error) = valid {
+                metadata.fail(ticket);
+                return Err(error.into());
+            }
+            return Ok(fetch(ticket, url));
+        }
+        let discovery = if previous.is_none() {
+            metadata.refresh(now)?
+        } else {
+            trust::Refresh::Fresh
+        };
+        if let trust::Refresh::Fetch(ticket) = discovery {
+            let url = match origin {
+                Origin::Discovery(url) => url.clone(),
+                Origin::Federation(resolver) => resolver.start(),
+            };
+            return Ok(fetch(ticket, url));
         }
         let Ok((_, jwks)) = metadata.view(now) else {
             return Ok(Refresh::Pending);
@@ -1143,7 +1230,10 @@ impl RelyingParty {
     /// - [`Error::Document`] if the status is not `200`, or the discovery document is not a JSON object within
     ///   [`DISCOVERY_BYTES_MAX`], lacks an endpoint, has an address that is not of its form, or names no algorithm of
     ///   the configuration.
-    /// - [`Error::Discovered`] if the discovery document names another issuer.
+    /// - [`Error::Discovered`] if the metadata names another issuer.
+    /// - [`Error::Federation`] if no path supplies trusted provider metadata. [`Error::FederationLimit`] if a
+    ///   statement exceeds [`jose::TOKEN_BYTES_MAX`] or the search reaches a bound. A successful intermediate step
+    ///   queues the next GET. Only a complete path installs. The earliest statement expiry or age limit ends reuse.
     /// - [`Error::Trust`] if the key set refuses ([`trust::Error::KeySet`]), the fetch started the maximum age or more
     ///   ago ([`trust::Error::Stale`]), `fetch` is not the fetch in flight ([`trust::Error::Ticket`]), or the reading
     ///   refuses.
@@ -1154,30 +1244,50 @@ impl RelyingParty {
         };
         let Discovery {
             configured,
+            origin,
             metadata,
             keys,
-            ..
         } = &mut *found.write().unwrap_or_else(PoisonError::into_inner);
         let body = match fetched {
             Ok(Fetched { status: 200, body }) => Ok(body),
             Ok(_) => Err(Error::Document),
             Err(error) => Err(Error::Fetch(error)),
         };
-        match (fetch.document, body) {
-            (Document::Discovery, Ok(body)) => {
-                let (id, client) = (&issuer.id, &issuer.client);
-                metadata.install(fetch.ticket, now, || Discovered::read(id, configured, client, body))
-            }
-            (Document::Keys, Ok(body)) => Ok(keys.install(fetch.ticket, body, now)?),
-            (Document::Discovery, Err(error)) => {
-                metadata.fail(fetch.ticket);
-                Err(error)
-            }
-            (Document::Keys, Err(error)) => {
-                keys.fail(fetch.ticket);
-                Err(error)
-            }
+        let ticket = fetch.ticket;
+        if fetch.document == Document::Keys {
+            return match body {
+                Ok(body) => Ok(keys.install(ticket, body, now)?),
+                Err(error) => {
+                    keys.fail(ticket);
+                    Err(error)
+                }
+            };
         }
+        let result = (|| {
+            let latest = metadata.pending(ticket, now)?;
+            let (value, end) = match origin {
+                Origin::Discovery(_) => (
+                    Discovered::read(&issuer.id, configured, &issuer.client, body?)?,
+                    Duration::MAX,
+                ),
+                Origin::Federation(resolver) => {
+                    let Some(resolved) = resolver.accept(ticket, body, now, latest, configured, &issuer.client)? else {
+                        return Ok(());
+                    };
+                    resolved
+                }
+            };
+            let changed = metadata.previous().is_some_and(|(_, url)| *url != value.1);
+            metadata.install_until(ticket, now, end, || Ok::<_, Error>(value))?;
+            if changed {
+                keys.invalidate();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            metadata.fail(ticket);
+        }
+        result
     }
 
     /// The index and the issuer with the identifier `id`.
@@ -1665,7 +1775,7 @@ impl Issuer {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<String, Error> {
-        let (key, name) = self.client.key().zip(endpoints.client).ok_or(Error::Config)?;
+        let (key, name) = self.client.key().zip(endpoints.request_object).ok_or(Error::Config)?;
         let iat = now.estimate().as_secs();
         // The earliest time of the reading, so a provider whose clock is within the bound of the reading takes it.
         let nbf = now.earliest().map_err(Error::Time)?.as_secs();
@@ -1830,18 +1940,17 @@ pub enum Refresh {
     Fresh,
 }
 
-/// One fetch of a document of an issuer: its discovery document or its key set.
+/// One fetch of a discovery document, federation statement or provider key set.
 #[derive(Debug)]
 pub struct Fetch {
     issuer: usize,
-    document: Document,
+    pub(crate) document: Document,
     ticket: Ticket,
     url: Box<str>,
 }
 
 impl Fetch {
-    /// The address to fetch with a `GET`: the discovery address of the configured issuer, or the `jwks_uri` of its
-    /// installed discovery document.
+    /// The address for the host GET. Check each destination against the host egress policy.
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
@@ -1850,8 +1959,8 @@ impl Fetch {
 
 /// The document of a fetch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Document {
-    Discovery,
+pub(crate) enum Document {
+    Metadata,
     Keys,
 }
 
@@ -2800,6 +2909,10 @@ pub enum Error {
     Document,
     /// The discovery document names another issuer than the configured one. The installed document stays.
     Discovered,
+    /// No valid federation path gives the required provider metadata. Check the configured authorities and policy.
+    Federation,
+    /// The federation search reached its fetch or path limit. Check the configured authorities.
+    FederationLimit,
     /// The discovery document or the key set of the issuer is missing, stale, or refused. The error gives the cause.
     Trust(trust::Error),
     /// No key of the fetched key set of the issuer verifies the ID token. Refresh the key set
@@ -2847,6 +2960,8 @@ impl Recover for Error {
             | Self::Time(_)
             | Self::Document
             | Self::Discovered
+            | Self::Federation
+            | Self::FederationLimit
             | Self::Trust(_)
             | Self::Unsupported(_)
             | Self::Requested => Recovery::Refuse,
@@ -2911,6 +3026,8 @@ impl fmt::Display for Error {
             Self::Fetch(error) => write!(f, "the fetch failed: {error:?}"),
             Self::Document => f.write_str("a fetched document of the issuer is not valid"),
             Self::Discovered => f.write_str("the discovery document names another issuer"),
+            Self::Federation => f.write_str("no trusted federation path gives the required provider metadata"),
+            Self::FederationLimit => f.write_str("the federation search reached its limit"),
             Self::Trust(error) => write!(f, "the metadata or the keys of the issuer refused: {error}"),
             Self::UnknownKey => f.write_str("no key of the key set of the issuer verifies the ID token"),
             Self::Token => f.write_str("the token response is not valid"),

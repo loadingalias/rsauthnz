@@ -132,6 +132,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "federation"
+path = "fuzz_targets/federation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "logout"
 path = "fuzz_targets/logout.rs"
 test = false
