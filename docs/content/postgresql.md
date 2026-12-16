@@ -99,6 +99,43 @@ and the name of the store is the first column of each primary key. So 100,000 st
 catalog, its caches, and `pg_dump` stay small. One schema for each store would add a table and its indexes for each
 store, which slows the catalog, autovacuum, and each new connection.
 
+### Cost of a join
+
+Keep one `Auth` for each active tenant. Reuse it across requests. The test built 1,000 sites in sequence.
+The idle sites shared two open connections, one per database. Each pool had a limit of eight connections.
+Concurrent requests can use more connections up to each pool limit.
+
+The release build ran on an Apple M1 Pro with macOS 27.2.1 on 2026-12-15. Each site had one driver,
+an ML-DSA-65 + ECDSA P-256 issuer and an authorization policy. The bridge had one client, one redirect,
+one resource and one scope. The custody held the site secret and issuer handle in memory.
+The test joined the existing site once before it timed subsequent joins.
+
+| Binding | Time to build one `Auth` | What the measurement includes |
+| --- | --- | --- |
+| Memory | 45.0 µs (Criterion estimate, 30 samples) | The idle `Auth` held 25,516 heap bytes. The store and custody stayed live when the measurement dropped the `Auth` |
+| PostgreSQL 19.0 | 1.98 ms (median of 101 joins) | Two databases in one local cluster, TLS over loopback, warm pools and `fsync` on |
+
+The memory measurement rose to 30,104 bytes with 32 clients, the bridge limit. Each client had one redirect.
+Allow for the size of your configuration. The memory figure excludes the database pools and the records of each store.
+
+PostgreSQL executed 25 statements in 25 round trips. The [driver start](servers.md#cost-of-each-shared-operation)
+took 20 trips. The site added five reads. The 12 journal trips included four appends.
+
+| Work | Store trips | Journal trips | Journal appends |
+| --- | ---: | ---: | ---: |
+| Read the instance, replay floor, mark and journal entries | 2 | 3 | 0 |
+| Reserve the start identity | 0 | 3 | 1 |
+| Move the mark | 6 | 6 | 3 |
+| Open the site | 5 | 0 | 0 |
+
+The mark update repeated two counter floors and recorded the mark write number. The site read the check value
+of the site secret and the issuer record together. It then read the policy version, sign-in floor and
+command-line interface (CLI) authority. The CLI authority had no record, so the site also checked for an
+administrator binding.
+
+This run measures local cost. Production deployments need separate failure domains for the databases.
+Network latency and work since the last mark can increase the join time.
+
 ## What a commit does
 
 Each commit is one transaction at READ COMMITTED, in 5 round trips: begin, lock, read, write, and commit. A commit

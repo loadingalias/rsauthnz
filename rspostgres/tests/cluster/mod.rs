@@ -44,6 +44,11 @@ impl Cluster {
     /// A new cluster of PostgreSQL `version` with TLS on `certificate`, a certificate and its key in PEM, or with no TLS
     /// for `None`.
     pub(crate) fn start(version: u32, certificate: Option<(&[u8], &[u8])>) -> Self {
+        Self::configured(version, certificate, &["-c", "fsync=off"])
+    }
+
+    /// Use explicit server options so a measurement can keep the default durable writes.
+    pub(crate) fn configured(version: u32, certificate: Option<(&[u8], &[u8])>, options: &[&str]) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let bin = PathBuf::from(if cfg!(target_os = "macos") {
             format!("/opt/homebrew/opt/postgresql@{version}/bin")
@@ -100,23 +105,26 @@ impl Cluster {
                 "-c",
                 &format!("ssl={ssl}"),
             ])
-            .args(["-c", "fsync=off"])
+            .args(options)
             .stdout(Stdio::null())
             .stderr(File::create(&log).expect("the log of the server"))
             .spawn()
             .expect("the server");
         let cluster = Self { dir, server, port };
         let start = Instant::now();
-        let read = || fs::read_to_string(&log).expect("the log of the server");
-        while !read().contains("ready to accept connections") {
+        while !cluster.log().contains("ready to accept connections") {
             assert!(
                 start.elapsed() < PATIENCE,
                 "PostgreSQL {version} did not start: {}",
-                read()
+                cluster.log()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
         cluster
+    }
+
+    pub(crate) fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log")).expect("the log of the server")
     }
 
     pub(crate) fn address(&self) -> SocketAddr {

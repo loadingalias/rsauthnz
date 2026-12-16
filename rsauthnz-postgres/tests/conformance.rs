@@ -28,6 +28,10 @@ use rspostgres::{ChannelBinding, Limits, Param, Password, Pool};
 
 #[path = "../../rspostgres/tests/cluster/mod.rs"]
 mod cluster;
+#[path = "../../bench/tenant.rs"]
+mod tenant;
+#[path = "tenants/mod.rs"]
+mod tenants;
 
 use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
 
@@ -92,6 +96,26 @@ fn bytes(bytes: &Option<Vec<u8>>) -> Param<'_> {
 /// A row of `rsauthnz_record`: key, version, end, data, shard, and share.
 type Row = (Vec<u8>, Vec<u8>, Option<Vec<u8>>, Vec<u8>, Option<i64>, Option<Vec<u8>>);
 
+fn settings(name: String, address: SocketAddr) -> Settings {
+    Settings {
+        store: name,
+        clock_bound: Duration::from_millis(100),
+        journal: format!("the database journal at {address}"),
+        failure_domain: "the scratch cluster of the test".into(),
+        // Two values, so the `Retention` case checks each record against its own.
+        retention: Retention {
+            audit: Duration::from_secs(2 * 86_400),
+            outcome: Duration::from_secs(86_400),
+        },
+        // Small, so that the suite fills a shard and a share.
+        signatures: Capacity {
+            records_max: 256,
+            share_max: 32,
+            shards: NonZeroUsize::new(4).expect("not zero"),
+        },
+    }
+}
+
 impl Pg {
     fn new(store: &Arc<Pool<Connector>>, journal: &Arc<Pool<Connector>>, name: String, address: SocketAddr) -> Self {
         let control = Arc::new(Control {
@@ -100,25 +124,8 @@ impl Pg {
             clock: Mutex::new(Reading::new(Duration::ZERO, None, ReadingSource::Caller)),
             restarts: AtomicU64::new(0),
         });
-        let settings = Settings {
-            store: name,
-            clock_bound: Duration::from_millis(100),
-            journal: format!("the database journal at {address}"),
-            failure_domain: "the scratch cluster of the test".into(),
-            // Two values, so the `Retention` case checks each record against its own.
-            retention: Retention {
-                audit: Duration::from_secs(2 * 86_400),
-                outcome: Duration::from_secs(86_400),
-            },
-            // Small, so that the suite fills a shard and a share.
-            signatures: Capacity {
-                records_max: 256,
-                share_max: 32,
-                shards: NonZeroUsize::new(4).expect("not zero"),
-            },
-        };
         let clock = Arc::clone(&control);
-        let binding = Postgres::new(Arc::clone(store), Arc::clone(journal), settings)
+        let binding = Postgres::new(Arc::clone(store), Arc::clone(journal), settings(name, address))
             .with_clock(move || *clock.clock.lock().unwrap_or_else(PoisonError::into_inner));
         Self {
             binding,

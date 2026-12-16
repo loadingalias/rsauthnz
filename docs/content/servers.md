@@ -93,8 +93,8 @@ gives `Outcome::Refused(transition::Error::Closed)`, whose recovery is `Restart`
 
 ## Upgrade from the single-driver contract
 
-A store that the single-driver contract wrote needs no migration. Its replay floor names its last instance, so the
-first start of the new driver joins it. The counter starts above the highest floor of each kind in the journal.
+A store that the single-driver contract wrote needs no migration. Its replay floor names its last instance.
+The new driver joins that instance and reserves its own identity for stamps.
 
 For a binding:
 
@@ -116,7 +116,7 @@ For an application:
 
 | Operation | Primary store | Journal |
 | --- | --- | --- |
-| A start that joins | One instance read, the reads of the floor and the mark record, and one read of each anchor with no end that the journal created after the mark. Then a move of the mark | The entries after the mark, then one read, one append, and one sync for the identity of the start |
+| A start that joins | Read the instance, replay floor and mark. Read each anchor with no end that the journal created after the mark. Then move the mark as below | Read the entries after the mark. Reserve the start identity with one read, one append and one sync. Then move the mark as below |
 | A commit with no journal entry, such as a sign-in | One commit, as with one driver | None |
 | A commit with an end entry, such as a revocation or a renewal | One commit, as with one driver | The appends and one sync, as with one driver. After a conflict: a read of the new entries, a sync when the read gives none, and a read of the turn or the outcome record before the next append |
 | A new record of a key that can repeat | One read of its dead-version record, and one commit that compares it | None |
@@ -124,7 +124,8 @@ For an application:
 | An anchor change | The reservation of the turns, the commit, and one commit that releases the turns and the journal intent | One read of the new entries, then the entries as with one driver |
 | A lookup | One read of the outcome record, and one range read of the intents of the operation after a receipt | One read of the new entries after a receipt |
 | A recovery | At most one read, one range read, and one commit | At most one append and one sync |
-| A move of the mark | One range read of the turn records, then the reads and the write as with one driver | The entries after the head |
+| A move of the mark | Read the turns by range and the records that the journal entries name. Commit the mark if it advances | Read entries after the head. If a counter floor stops the move, append each current floor again and sync once. After the mark commit, append the mark write number and sync |
 
-A replacement of a record that a peer wrote from a later block discards the rest of the block in use. Values are
-64-bit, so a discarded value costs no capacity that a store can reach.
+The [commit driver](restore.md#the-commit-driver) keeps the newest floor of each counter after the mark.
+The repeated floors let the mark pass the older entries. The mark write number lets a later start detect a lost mark.
+The [PostgreSQL measurement](postgresql.md#cost-of-a-join) includes these writes and the site reads that follow the start.
