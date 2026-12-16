@@ -2,8 +2,8 @@
 
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY};
 use http::{Method, Request, Response};
-use rsauthnz::account::Name;
-use rsauthnz::auth::{Auth, ProviderAction};
+use rsauthnz::account::{FRESH_MAX, Name};
+use rsauthnz::auth::{self, Auth, ProviderAction};
 use rsauthnz::oidc::{self, Binding, Callback, ResponseMode};
 use rsauthnz::store::{Journal, Store};
 use rscodec::base64::Profile::Url;
@@ -55,12 +55,32 @@ fn page(data: &[u8]) -> Result<Response<Vec<u8>>, Problem> {
         .body(body.into_bytes()).expect("fixed headers"))
 }
 
+fn login_binding<B>(request: &Request<B>) -> Result<Binding, Problem> {
+    LOGIN
+        .find(request.headers())?
+        .and_then(Binding::parse)
+        .ok_or_else(refuse)
+}
+
 fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[Box<str>; N], Problem> {
     let limits = rscodec::json::Limits {
         string_bytes_max: u32::try_from(oidc::CONFIG_BYTES_MAX).expect("the address limit fits u32"),
         ..FIELDS
     };
     fields_within::<N, { oidc::CONFIG_BYTES_MAX }>(body, &limits, names)
+}
+
+fn fedcm_options(options: &oidc::FedCm) -> Result<Response<Vec<u8>>, Problem> {
+    reply(|place| {
+        place.object(|out| {
+            out.member("configURL").str(&options.config_url)?;
+            out.member("clientId").str(&options.client_id)?;
+            out.member("params").object(|params| {
+                params.member("nonce").str(&options.nonce)?;
+                params.member("max_age").u64(FRESH_MAX.as_secs())
+            })
+        })
+    })
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
@@ -85,15 +105,50 @@ impl<S: Store + Journal + Clone> Routes<S> {
             }
             _ => {
                 let [issuer] = fields(body, ["issuer"])?;
+                if request.uri().path() == "/provider/fedcm/options" {
+                    match self.auth.fedcm_start(&issuer).await {
+                        Ok((binding, options)) => {
+                            return self.with_binding(fedcm_options(&options)?, &binding);
+                        }
+                        Err(auth::Error::Provider(oidc::Error::FedCmUnavailable)) => {}
+                        Err(error) => return Err(problem(error)),
+                    }
+                }
                 (issuer, ProviderAction::SignIn)
             }
         };
         let start = self.auth.provider_start(&issuer, action).await.map_err(problem)?;
-        let mut response = reply(|place| place.object(|object| object.member("address").str(&start.address)))?;
-        let cookie = start.binding.encode().ok_or_else(refuse)?;
+        let response = reply(|place| place.object(|object| object.member("address").str(&start.address)))?;
+        self.with_binding(response, &start.binding)
+    }
+
+    fn with_binding(&self, mut response: Response<Vec<u8>>, binding: &Binding) -> Result<Response<Vec<u8>>, Problem> {
+        let cookie = binding.encode().ok_or_else(refuse)?;
         self.site
             .set_cookie(response.headers_mut(), LOGIN, cookie.as_bytes(), oidc::LOGIN_LIFETIME)
             .map_err(|_| refuse())?;
+        Ok(response)
+    }
+
+    pub(super) async fn fedcm_finish<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
+        self.site.check_change(request)?;
+        let media = one(request.headers(), CONTENT_TYPE).ok_or_else(refuse)?;
+        let body = request.body().as_ref();
+        (media == "application/jwt" && (1..=BODY_BYTES_MAX).contains(&body.len())).ok_or_else(refuse)?;
+        let token = core::str::from_utf8(body).map_err(|_| refuse())?;
+        let binding = login_binding(request)?;
+        let current = super::SESSION.session(request.headers())?;
+        let opened = self
+            .auth
+            .fedcm_finish(token, &binding, current.as_ref(), client(request))
+            .await
+            .map_err(problem)?;
+        let mut response = self.with_session(&opened.session)?;
+        self.site.clear_cookie(response.headers_mut(), LOGIN);
         Ok(response)
     }
 
@@ -126,10 +181,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         }
         self.site.check_change(request)?;
         (media == "application/octet-stream" && body.len() <= BODY_BYTES_MAX).ok_or_else(refuse)?;
-        let binding = LOGIN
-            .find(request.headers())?
-            .and_then(Binding::parse)
-            .ok_or_else(refuse)?;
+        let binding = login_binding(request)?;
         let callback = match mode {
             ResponseMode::Query => Callback::Query(core::str::from_utf8(body).map_err(|_| refuse())?),
             ResponseMode::FormPost => Callback::Form(body),

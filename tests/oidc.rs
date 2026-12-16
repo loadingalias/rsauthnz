@@ -255,6 +255,24 @@ impl World {
         Started { binding, url }
     }
 
+    fn fedcm_start(&mut self) -> (Binding, String) {
+        self.rp.enable_fedcm(A, "https://a.example/fedcm.json").unwrap();
+        let site = Principal::Workload(Id::<Workload>::new("acme", "app").unwrap());
+        let (proposal, plan, login) = self
+            .rp
+            .start_fedcm(A, site, Some(Duration::from_secs(60)), at(10), &mut self.random)
+            .unwrap();
+        let (binding, options) = login.release(&self.commit(proposal, plan)).unwrap();
+        (binding, options.nonce.into())
+    }
+
+    fn fedcm_finish(&mut self, binding: &Binding, token: &str) -> Result<Federated, Error> {
+        ready(self.rp.fedcm(&mut self.memory, binding, at(20)))
+            .expect("an open FedCM transaction")
+            .finish(token, at(20))
+            .map(|sign_in| sign_in.evidence().clone())
+    }
+
     /// The first token request of `exchange` at `seconds`.
     fn request(&mut self, exchange: &mut Exchange, seconds: u64) -> Request {
         ready(exchange.request(&self.rp, None, &self.custody, at(seconds), &mut self.random)).expect("a token request")
@@ -491,8 +509,16 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
     let mut world = World::new();
     let login = world.start(A, Some(Duration::from_secs(60)), 10);
     let other = provider(B).0;
+    let (binding, nonce) = world.fedcm_start();
+    let fedcm_claims = || {
+        let mut claims = claims(&login, 19);
+        claims.nonce = Some(nonce.clone());
+        claims
+    };
     type Change = fn(&mut serde_like::Claims);
-    let cases: [(&str, Change, Error); 9] = [
+    let cases: [(&str, Change, Error); 12] = [
+        ("no sub", |claims| claims.sub = None, Error::Claims),
+        ("no auth_time", |claims| claims.auth_time = None, Error::AuthTime),
         ("nonce", |claims| claims.nonce = Some("another".into()), Error::Nonce),
         ("no nonce", |claims| claims.nonce = None, Error::Nonce),
         (
@@ -527,6 +553,11 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
             Error::IssuedAt,
         ),
         (
+            "future auth_time",
+            |claims| claims.auth_time = Some(START + 21 + 61),
+            Error::AuthTime,
+        ),
+        (
             "old auth_time",
             |claims| claims.auth_time = Some(START + 20 - 121),
             Error::AuthTime,
@@ -537,23 +568,28 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
         change(&mut claims);
         let mut exchange = world.callback_a(&login, 20).expect("a callback");
         assert_eq!(finish(&world.rp, &mut exchange, &claims, 20), Err(expected), "{name}");
+        let mut fedcm = fedcm_claims();
+        change(&mut fedcm);
+        let token = id_token(&provider(A).0, &fedcm);
+        assert_eq!(world.fedcm_finish(&binding, &token), Err(expected), "FedCM {name}");
     }
-    let mut claims = claims(&login, 19);
-    claims.sub = None;
-    let mut exchange = world.callback_a(&login, 20).expect("a callback");
-    assert_eq!(
-        finish(&world.rp, &mut exchange, &claims, 20),
-        Err(Error::Claims),
-        "no sub"
-    );
     // Two audiences with the client as the authorized party pass.
     let mut claims = self::claims(&login, 19);
     claims.aud.push("client-b".into());
     claims.azp = Some("client-a".into());
     let mut exchange = world.callback_a(&login, 20).expect("a callback");
-    finish(&world.rp, &mut exchange, &claims, 20).unwrap();
+    let evidence = finish(&world.rp, &mut exchange, &claims, 20).unwrap();
+    claims.nonce = Some(nonce.clone());
+    assert_eq!(
+        world.fedcm_finish(&binding, &id_token(&provider(A).0, &claims)),
+        Ok(evidence)
+    );
 
     // A token of another key refuses at its signature.
+    assert_eq!(
+        world.fedcm_finish(&binding, &id_token(&other, &fedcm_claims())),
+        Err(Error::IdToken(jose::Error::Signature))
+    );
     let body = response(&id_token(&other, &self::claims(&login, 19)));
     let mut exchange = world.callback_a(&login, 20).expect("a callback");
     let fetched = Fetched {
@@ -580,6 +616,13 @@ fn an_id_token_of_an_algorithm_outside_the_list_of_its_issuer_refuses() {
     let set = format!(r#"{{"keys":[{ec},{}]}}"#, provider(A).1);
     let only_es256 = Issuer::new(&config(A, &[Algorithm::Es256], &set), Limits::default()).expect("an issuer");
     let mut world = World::with(vec![only_es256]);
+    let (binding, nonce) = world.fedcm_start();
+    let mut fedcm = claims_with(nonce, 19);
+    fedcm.auth_time = Some(START + 14);
+    assert_eq!(
+        world.fedcm_finish(&binding, &id_token(&provider(A).0, &fedcm)),
+        Err(Error::IdToken(jose::Error::Algorithm))
+    );
     let login = world.start(A, None, 10);
     let mut exchange = world.callback_a(&login, 20).expect("a callback");
     assert_eq!(
@@ -1056,6 +1099,17 @@ fn claims_with(nonce: String, seconds: u64) -> serde_like::Claims {
         nonce: Some(nonce),
         auth_time: None,
     }
+}
+
+#[test]
+fn fedcm_cannot_bypass_the_protected_code_flow() {
+    let client = client_key(b"client-key-mldsa", Algorithm::MlDsa65);
+    let dpop = client_key(b"dpop-key-es256..", Algorithm::Es256);
+    let mut world = World::with(vec![fapi(Security::fapi2(&client, &dpop))]);
+    assert_eq!(
+        world.rp.enable_fedcm(A, "https://a.example/fedcm.json"),
+        Err(Error::Config)
+    );
 }
 
 /// Contract: against a provider with each protection, a sign-in of the FAPI 2.0 profile pushes its request with a

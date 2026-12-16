@@ -1,7 +1,7 @@
 // The page script of `cargo xtask portable`. It starts one dedicated Worker, which runs the core, and shows the approval
 // component of each review of `reviews/` under the Content Security Policy of the page. It posts one report to the
 // server of the command: the user agent, the report of the Worker, and the lines of the page cases.
-import { asserted } from "/rsauthnz.js";
+import { asserted, providerSignIn } from "/rsauthnz.js";
 
 const worker = new Promise((resolve) => {
   const worker = new Worker("worker.js");
@@ -60,6 +60,57 @@ async function assertionRecovery() {
   return `assertion recovery: ${refused === 2 && reply.status === 401 && lost === 1 && cause === failure ? "ok" : "FAIL"} one repeat after refusal and none after a lost reply`;
 }
 
+// Supply the browser API and the site replies. A refusal must never start a redirect.
+async function fedcm() {
+  const issuer = "https://id.example";
+  const options = "/provider/fedcm/options";
+  const finish = "/provider/fedcm/finish";
+  const paths = [];
+  const original = globalThis.fetch;
+  const identity = Object.getOwnPropertyDescriptor(globalThis, "IdentityCredential");
+  const credentials = Object.getOwnPropertyDescriptor(navigator, "credentials");
+  const restore = (object, key, value) => value ? Object.defineProperty(object, key, value) : delete object[key];
+  let cancel = false;
+  let posted = false;
+  try {
+    globalThis.fetch = async (path, init) => {
+      paths.push(path);
+      if (path === finish) {
+        posted = init.method === "POST" && init.headers["Content-Type"] === "application/jwt"
+          && init.body === "signed" && init.redirect === "error" && init.credentials === "same-origin";
+        return new Response('{"recovery":"restart"}', { status: 409 });
+      }
+      const provider = { configURL: issuer + "/config", clientId: "app", params: { nonce: "once" } };
+      return new Response(JSON.stringify(path === options ? provider : { address: "#redirect" }));
+    };
+    Object.defineProperty(globalThis, "IdentityCredential", { configurable: true, value: undefined });
+    const reason = await providerSignIn(issuer);
+    const fallback = reason === "browser-unsupported" && location.hash === "#redirect"
+      && paths.join() === "/provider/sign-in";
+    history.replaceState(null, "", location.pathname + location.search);
+    Object.defineProperty(globalThis, "IdentityCredential", { configurable: true, value: class {} });
+    const get = async ({ identity }) => {
+      if (cancel) throw new DOMException("Cancelled", "NotAllowedError");
+      const [provider] = identity.providers;
+      if (identity.mode === "active" && provider.configURL === issuer + "/config"
+          && provider.clientId === "app" && provider.params.nonce === "once") return { token: "signed" };
+    };
+    Object.defineProperty(navigator, "credentials", { configurable: true, value: { get } });
+    paths.length = 0;
+    const refused = await providerSignIn(issuer).catch((error) => error.status === 409);
+    cancel = true;
+    const stopped = await providerSignIn(issuer).catch((error) => error.name === "NotAllowedError");
+    return fallback && posted && refused === true && stopped === true && !location.hash
+      && paths.join() === [options, finish, options].join() ? "ok" : "FAIL";
+  } catch (error) {
+    return "FAIL " + error.name;
+  } finally {
+    globalThis.fetch = original;
+    restore(globalThis, "IdentityCredential", identity);
+    restore(navigator, "credentials", credentials);
+  }
+}
+
 let evaluated = false;
 try {
   evaluated = eval("true");
@@ -69,6 +120,9 @@ const csp = globalThis.inline || evaluated ? "FAIL" : "ok";
 const reviews = Promise.all(["kinds", "number", "choice", "time", "kind"].map(outcome));
 await import("/rsauthnz-approval.js");
 const [accepted, ...refused] = await reviews;
-const lines = [...card(accepted), ...refused.map(refusal), await assertionRecovery(), `csp: ${csp} an inline script and eval do not run`];
-const report = `${navigator.userAgent}\n${await worker}${lines.join("\n")}\n`;
+const results = await worker;
+const lines = [...card(accepted), ...refused.map(refusal), await assertionRecovery(),
+  `fedcm: ${await fedcm()} redirect without support and stop on refusal`,
+  `csp: ${csp} an inline script and eval do not run`];
+const report = `${navigator.userAgent}\n${results}${lines.join("\n")}\n`;
 fetch(`/report${location.search}`, { method: "POST", body: report });

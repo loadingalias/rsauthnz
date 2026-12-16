@@ -54,6 +54,18 @@ fn set(seed: u8) -> String {
     format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"k{seed}","x":"{x}"}}]}}"#)
 }
 
+fn token(issuer: &str, seed: u8, nonce: &str, now: u64) -> String {
+    let header = format!(r#"{{"alg":"EdDSA","kid":"k{seed}"}}"#);
+    let claims = format!(
+        r#"{{"iss":"{issuer}","aud":"app","sub":"user","iat":{now},"auth_time":{now},"exp":{},"nonce":"{}"}}"#,
+        now + 300,
+        nonce
+    );
+    let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
+    let key = Ed25519SecretKey::from_bytes([seed; 32]);
+    rsauthnz::jose::compact(&input, &key.sign(input.as_bytes()).to_bytes())
+}
+
 fn field(text: &str, name: &str) -> String {
     let (_, value) = text.split_once(&format!("{name}=")).expect("parameter");
     value.split(['&', '"']).next().expect("value").to_owned()
@@ -110,15 +122,7 @@ impl Provider {
                     assert!(request.dpop().is_none() && request.authorization().is_some());
                     (B, 3, "Bearer")
                 };
-                let header = format!(r#"{{"alg":"EdDSA","kid":"k{seed}"}}"#);
-                let claims = format!(
-                    r#"{{"iss":"{issuer}","aud":"app","sub":"user","iat":{now},"auth_time":{now},"exp":{},"nonce":"{}"}}"#,
-                    now + 300,
-                    self.nonce
-                );
-                let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
-                let key = Ed25519SecretKey::from_bytes([seed; 32]);
-                let token = rsauthnz::jose::compact(&input, &key.sign(input.as_bytes()).to_bytes());
+                let token = token(issuer, seed, &self.nonce, now);
                 format!(r#"{{"token_type":"{kind}","access_token":"token","id_token":"{token}"}}"#)
             }
             ProviderRequest::Get(_) => return Err(FetchError::Transport),
@@ -192,7 +196,9 @@ fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
                 .send(request, time.load(Ordering::SeqCst));
             Box::pin(core::future::ready(result))
         })
-        .expect("providers");
+        .expect("providers")
+        .fedcm(B, "https://b.example/fedcm.json")
+        .expect("FedCM");
     let routes = Routes::new(ready(builder.build(store, &custody, clock)).expect("site")).expect("routes");
     seconds.fetch_add(10, Ordering::SeqCst);
     (Site { routes, seconds }, provider, dir)
@@ -312,6 +318,55 @@ fn provider_callback_needs_the_starting_browser_and_signs_in_once_after_a_lost_r
             .unwrap()
             .contains(r#""name":"bob""#)
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fedcm_sign_in_binds_the_token_to_one_browser_transaction() {
+    const OPTIONS: &str = "/provider/fedcm/options";
+    const FINISH: &str = "/provider/fedcm/finish";
+    let (site, host, dir) = site();
+    let (mut browser, mut other) = (Browser::default(), Browser::default());
+    let address = site.post(&mut browser, "/provider/sign-up", SIGN_UP);
+    let data = host.lock().unwrap().authorize(&address);
+    site.post(&mut browser, FORM, data.as_bytes());
+    site.post(&mut browser, "/sign-out", b"{}");
+
+    // A protected issuer still requires a pushed authorization request.
+    let fallback = site.post(&mut other, OPTIONS, br#"{"issuer":"https://a.example"}"#);
+    assert!(fallback.contains("request_uri=urn%3Aexample%3Apush"));
+
+    let now = site.seconds.load(Ordering::SeqCst);
+    let redirect = site.post(&mut browser, "/provider/sign-in", SIGN_IN);
+    let from_code = token(B, 3, &field(&redirect, "nonce"), now);
+    assert_eq!(
+        site.send(&mut browser, "POST", FINISH, from_code.as_bytes()).status(),
+        StatusCode::CONFLICT
+    );
+
+    let options = site.post(&mut browser, OPTIONS, SIGN_IN);
+    assert!(options.contains(r#""configURL":"https://b.example/fedcm.json""#));
+    assert!(options.contains(r#""clientId":"app""#) && options.contains(r#""max_age":300"#));
+    let nonce = options.split_once(r#""nonce":""#).unwrap().1.split('"').next().unwrap();
+    let signed = token(B, 3, nonce, now);
+    site.post(&mut other, OPTIONS, SIGN_IN);
+    let before = audits(&site);
+    assert_eq!(
+        site.send(&mut other, "POST", FINISH, signed.as_bytes()).status(),
+        StatusCode::CONFLICT,
+        "FedCM refuses a token from another transaction"
+    );
+    assert!(other.0.is_none());
+    assert_eq!(audits(&site), before);
+
+    other.3.clone_from(&browser.3);
+    site.post(&mut browser, FINISH, signed.as_bytes());
+    assert!(browser.0.is_some() && browser.3.is_none());
+    assert_eq!(
+        site.send(&mut other, "POST", FINISH, signed.as_bytes()).status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(host.lock().unwrap().tokens, 1, "only sign-up exchanges a code");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

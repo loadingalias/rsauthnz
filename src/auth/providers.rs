@@ -111,6 +111,23 @@ impl Builder {
         }));
         Ok(self)
     }
+
+    /// Enable FedCM for sign-in to a linked account. Call after [`Self::identity_providers`].
+    /// Use the HTTPS configuration URL of the provider. Sign-up and linking keep their redirect flow.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`oidc::RelyingParty::enable_fedcm`]. An issuer that requires a client key cannot opt in.
+    pub fn fedcm(mut self, issuer: &str, config_url: &str) -> Result<Self, oidc::Error> {
+        self.identity
+            .as_mut()
+            .ok_or(oidc::Error::Issuer)?
+            .rp
+            .enable_fedcm(issuer, config_url)?;
+        Ok(self)
+    }
 }
 
 /// The action that the login transaction binds to the browser.
@@ -177,6 +194,66 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .identity
             .as_ref()
             .map_or(&[], |identity| identity.rp.issuers())
+    }
+
+    /// Start a FedCM sign-in. Set the binding in the HTTP-only login cookie. Give only the request to the browser.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). At most two document fetches and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::FedCmUnavailable`] permits a redirect before a start. A failed commit releases nothing.
+    pub async fn fedcm_start(&self, issuer: &str) -> Result<(Binding, oidc::FedCm), Error<<S as Store>::Error>> {
+        let providers = self.identity()?;
+        providers.rp.fedcm_issuer(issuer)?;
+        providers.refresh(issuer, &*self.inner.clock).await?;
+        let now = self.now();
+        let (proposal, plan, login) = providers.rp.start_fedcm(
+            issuer,
+            Principal::Workload(site_id()),
+            Some(FRESH_MAX),
+            now,
+            &mut self.random()?,
+        )?;
+        let receipt = self.slot().await?.commit(proposal, plan, now).await?;
+        login
+            .release(&Outcome::Accepted(receipt))
+            .ok_or(Error::Outcome(Recovery::Lookup))
+    }
+
+    /// Finish a FedCM sign-in. Only the account with the verified provider link can open a session.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). One ID token, one possible key refresh and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`] for a refused transaction or ID token. Commit errors as for [`Self::provider_finish`].
+    pub async fn fedcm_finish(
+        &self,
+        token: &str,
+        binding: &Binding,
+        current: Option<&Identifier>,
+        client: Client,
+    ) -> Result<Opened, Error<<S as Store>::Error>> {
+        let providers = self.identity()?;
+        let login = providers.rp.fedcm(&mut self.store(), binding, self.now()).await?;
+        let mut result = login.finish(token, self.now());
+        if let Err(oidc::Error::UnknownKey) = result
+            && self.refresh_key(providers, login.issuer()).await?
+        {
+            result = login.finish(token, self.now());
+        }
+        self.commit_provider(result?.with_client(client), current)
+            .await?
+            .ok_or(Error::Provider(oidc::Error::Record))
+    }
+
+    async fn refresh_key(&self, providers: &Providers, issuer: &str) -> Result<bool, oidc::Error> {
+        let Refresh::Fetch(fetch) = providers.rp.unknown_key(issuer, self.now())? else {
+            return Ok(false);
+        };
+        providers.install(fetch, &*self.inner.clock).await?;
+        Ok(true)
     }
 
     /// Start a provider login with a fresh verification. The browser gets the binding only after the commit.
@@ -285,12 +362,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
             result = exchange.finish(rp, Ok(reply.fetched()), self.now());
         }
         if let Err(oidc::Error::UnknownKey) = result
-            && let Refresh::Fetch(fetch) = rp.unknown_key(exchange.issuer(), self.now())?
+            && self.refresh_key(providers, exchange.issuer()).await?
         {
-            providers.install(fetch, &*self.inner.clock).await?;
             result = exchange.finish(rp, Ok(reply.fetched()), self.now());
         }
-        let sign_in = result?.with_client(client);
+        self.commit_provider(result?.with_client(client), current).await
+    }
+
+    async fn commit_provider(
+        &self,
+        sign_in: oidc::SignIn,
+        current: Option<&Identifier>,
+    ) -> Result<Option<Opened>, Error<<S as Store>::Error>> {
         // Session reuse can end a session family. Check it only after the provider and browser checks.
         let access = match current {
             Some(id) => match self.session(id).await {

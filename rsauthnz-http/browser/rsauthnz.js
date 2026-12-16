@@ -10,8 +10,7 @@ export class Problem extends Error {
   }
 }
 
-/** The client capabilities of WebAuthn Level 3, such as `conditionalGet`. With no `getClientCapabilities`, only
- * `conditionalGet`. With no WebAuthn, none. */
+/** WebAuthn capabilities, or an empty object without WebAuthn. */
 export async function capabilities() {
   const credential = globalThis.PublicKeyCredential;
   if (!credential) return {};
@@ -19,12 +18,8 @@ export async function capabilities() {
   return { conditionalGet: (await credential.isConditionalMediationAvailable?.()) === true };
 }
 
-/** Signs in with a passkey, and gives the JSON of the finish response. `options` and `finish` are paths of the server
- * (default: the routes of `Routes`). With `conditional`, the browser offers each passkey in the autofill of an input
- * with `autocomplete="username webauthn"`, and the call waits for a pick, with new options when the challenge ends.
- * Abort it with `signal` before an explicit sign-in. With no conditional mediation it gives `null`.
- * `consent(publicKey)` can stop before the authenticator with `false`. After the recovery `forget`, it calls
- * `signalDeleted` for the passkey, then throws the `Problem`. */
+/** Sign in with a passkey. Abort a conditional request with `signal` before explicit sign-in.
+ * Unsupported conditional mediation or denied consent returns `null`. */
 export async function signIn({
   options = "/sign-in/options",
   finish = "/sign-in/finish",
@@ -65,9 +60,7 @@ export async function signIn({
   }
 }
 
-/** Registers a passkey, and gives the JSON of the finish response. `body` goes to the start request, such as an
- * invitation. With `conditional`, the browser can create the passkey with no prompt after a sign-in of another kind
- * (an upgrade). With no conditional create it gives `null`. `consent` is that of `signIn`. */
+/** Register a passkey. Unsupported conditional creation or denied consent returns `null`. */
 export async function register({ options, finish, body = {}, conditional = false, signal, consent }) {
   if (conditional && !(await capabilities()).conditionalCreate) return null;
   const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(await post(options, body, signal, "restart"));
@@ -114,13 +107,39 @@ export async function asserted(send) {
   return send();
 }
 
-/** The account page: the names of `session`, `passkeys` as `{ id, name, retired }` with `id` in base64url, the
- * `sessions`, and `retired`, the primitives that the site retired. `null` with no session. */
+/** The account page, or `null` without a session. */
 export const account = () => read("/account");
 
 // The provider returns to the callback of this site. A link or an unlink needs a recent sign-in.
 const startProvider = async (path, body) => location.assign((await change(path, body)).address);
-export const providerSignIn = (issuer) => startProvider("/provider/sign-in", { issuer });
+/** @returns {Promise<"browser-unsupported" | "provider-unsupported" | "fedcm">} */
+export async function providerSignIn(issuer) {
+  const redirect = async () => {
+    await startProvider("/provider/sign-in", { issuer });
+    return "browser-unsupported";
+  };
+  if (!globalThis.IdentityCredential || !navigator.credentials?.get) return redirect();
+  const provider = await change("/provider/fedcm/options", { issuer });
+  if (provider.address) {
+    location.assign(provider.address);
+    return "provider-unsupported";
+  }
+  let credential;
+  try {
+    credential = await navigator.credentials.get({ identity: { mode: "active", providers: [provider] } });
+  } catch (error) {
+    if (error.name === "NotSupportedError") return redirect();
+    throw error;
+  }
+  if (typeof credential?.token !== "string" || !credential.token) throw new Problem("refuse", 0);
+  const response = await fetch("/provider/fedcm/finish", {
+    method: "POST", credentials: "same-origin", redirect: "error",
+    headers: { "Content-Type": "application/jwt" }, body: credential.token,
+  }).catch(() => { throw new Problem("check", 0); });
+  await answer(response);
+  location.replace("/");
+  return "fedcm";
+}
 export const providerSignUp = (issuer, name) => startProvider("/provider/sign-up", { issuer, name });
 export const linkProvider = (issuer) => startProvider("/provider/link", { issuer });
 export const providerLinks = async () => (await read("/provider/links"))?.links ?? [];

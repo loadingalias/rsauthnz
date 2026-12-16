@@ -11,6 +11,8 @@
 //! | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 //! | `POST /provider/sign-up` | `{"issuer","name"}` | The binding cookie and `{"address"}` of a provider sign-up |
 //! | `POST /provider/sign-in` or `/provider/link` | `{"issuer"}` | The cookie and address. A link needs fresh verification |
+//! | `POST /provider/fedcm/options` | `{"issuer":…}` | The binding cookie and the FedCM options or a redirect address for an issuer without FedCM |
+//! | `POST /provider/fedcm/finish` | The ID token as `application/jwt` | `{}` and the session cookie after a committed sign-in |
 //! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit |
 //! | `GET /provider/links` | | `{"links":[{"issuer","subject"}]}` of this account |
 //! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
@@ -179,7 +181,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let served = match request.uri().path() {
             "/rsauthnz.js" if get => Ok(browser_module()),
             "/rsauthnz-provider.js" if get => Ok(providers::script()),
-            "/provider/sign-in" | "/provider/sign-up" | "/provider/link" => self.provider_start(&request).await,
+            "/provider/sign-in" | "/provider/sign-up" | "/provider/link" | "/provider/fedcm/options" => {
+                self.provider_start(&request).await
+            }
+            "/provider/fedcm/finish" => self.fedcm_finish(&request).await,
             "/provider/links" if get => self.provider_links(&request).await,
             "/provider/unlink" => self.unlink_provider(&request).await,
             path if path.starts_with(providers::CALLBACK) => self.provider_callback(&request).await,

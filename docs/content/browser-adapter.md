@@ -14,8 +14,8 @@ each load a separate module on their own page.
 
 - Mount the HTTP binding ([Mount the HTTP binding](http-binding.md)). The route set of an `Auth` serves each path that
   the calls of [The short path](#the-short-path) use ([The route set](http-binding.md#the-route-set)).
-- Each state change of the module is a same-origin `POST` with `Content-Type: application/json`. Thus
-  `site.json_change` admits it.
+- Each state change uses a same-origin `POST`. The FedCM finish sends `application/jwt`.
+  Other changes in this module send `application/json`.
 - For a ceremony of the explicit path, give the server one path for the options and one path for the finish. Each path
   answers with JSON: the options, or the result of the finish. Answer a refusal or an outcome with `problem(recovery)`
   or `refusal.response()`.
@@ -40,7 +40,7 @@ With the route set, each journey is one call:
 | `signUp(name)` | `/sign-up/options`, `/sign-up/finish` | A new account with the name and its first passkey. No session: sign in next |
 | `signIn()` | `/sign-in/options`, `/sign-in/finish` | The session cookie ([Sign in](#sign-in)) |
 | `providerSignUp(issuer, name)` | `/provider/sign-up` | Go to the [provider](quickstart.md#sign-in-with-a-provider). A linked identity signs in to its account |
-| `providerSignIn(issuer)` | `/provider/sign-in` | Go to the provider to sign in with a linked identity |
+| `providerSignIn(issuer)` | `/provider/sign-in` or `/provider/fedcm/options` and `/provider/fedcm/finish` | Sign in with a linked identity. See [FedCM and redirect results](provider-sign-in.md#sign-in-with-fedcm) |
 | `linkProvider(issuer)` | `/provider/link` | Go to the provider to link an identity. Needs fresh verification |
 | `providerLinks()` | `GET /provider/links` | An array of `{ issuer, subject }`, or `[]` with no session |
 | `unlinkProvider(link)` | `/provider/unlink` | Remove a listed link after fresh verification. The last sign-in method stays |
@@ -210,7 +210,7 @@ browser takes the related origins of at least five registrable domains, and it c
 ## Support
 
 A test on this Mac checks that the module imports nothing and stays under 16 KiB. The page case of `cargo xtask
-portable` shows the approval component under `Content-Security-Policy: default-src 'self'` in Chrome 158, Firefox 161,
+portable` shows the approval component under `Content-Security-Policy: default-src 'self'` in Chrome 159, Firefox 162,
 and Safari 27.2 on this Mac ([Check the portable core](portable-core.md#check-the-portable-core)). A card of each
 kind equals its expected lines, a value with markup shows as text, and four cards that cannot render show no card and
 no button. No browser test runs a passkey approval through the element, and no accessibility check of WCAG 2.2 AA

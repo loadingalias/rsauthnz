@@ -93,6 +93,8 @@ impl Site {
                 "content-type",
                 if path.starts_with("/provider/callback/") {
                     "application/octet-stream"
+                } else if path == "/provider/fedcm/finish" {
+                    "application/jwt"
                 } else {
                     "application/json"
                 },

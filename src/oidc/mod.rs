@@ -170,6 +170,8 @@ const LOGIN_FORM: &str = "rsauthnz.oidc.login.3";
 
 /// The labels of the values that the secret of a binding gives.
 const STATE: &[u8] = b"rsauthnz.oidc.state.1";
+// A browser cannot finish a code transaction through FedCM, or a FedCM transaction through a redirect.
+const FEDCM_STATE: &[u8] = b"rsauthnz.oidc.fedcm.state.1";
 const NONCE: &[u8] = b"rsauthnz.oidc.nonce.1";
 const VERIFIER: &[u8] = b"rsauthnz.oidc.pkce.1";
 
@@ -454,6 +456,7 @@ pub struct Issuer {
     client_id: Box<str>,
     client: Client,
     redirect: Box<str>,
+    fedcm: Option<Box<str>>,
     source: Source,
 }
 
@@ -674,6 +677,7 @@ impl Issuer {
             client_id: config.client_id.into(),
             client,
             redirect: address(config.redirect_uri, Part::Redirect)?,
+            fedcm: None,
             source,
         })
     }
@@ -957,6 +961,30 @@ impl RelyingParty {
         })
     }
 
+    /// Enable FedCM sign-in for an issuer with an explicit HTTPS configuration URL.
+    /// The redirect client must use a client secret and have PAR, DPoP, JAR and JARM off.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Issuer`] for an unknown issuer. [`Error::Config`] for a repeated or invalid URL or an incompatible profile.
+    pub fn enable_fedcm(&mut self, issuer: &str, config_url: &str) -> Result<(), Error> {
+        let (at, _) = self.indexed(issuer)?;
+        let issuer = &mut self.issuers[at];
+        let client = &issuer.client;
+        (issuer.fedcm.is_none()
+            && client.key().is_none()
+            && client.par == Par::Off
+            && client.dpop.is_none()
+            && client.jar == Jar::Off
+            && client.jarm == Jarm::Off
+            && !config_url.contains('\\'))
+        .ok_or(Error::Config)?;
+        issuer.fedcm = Some(address(config_url, Part::Issuer)?);
+        Ok(())
+    }
+
     /// The issuers of the relying party, in the order of [`Self::new`].
     #[must_use]
     pub fn issuers(&self) -> &[Issuer] {
@@ -964,6 +992,12 @@ impl RelyingParty {
     }
 
     /// The issuer with the identifier `id`.
+    pub(crate) fn fedcm_issuer(&self, id: &str) -> Result<(&Issuer, &str), Error> {
+        let issuer = self.issuer(id).ok_or(Error::Issuer)?;
+        let url = issuer.fedcm.as_deref().ok_or(Error::FedCmUnavailable)?;
+        Ok((issuer, url))
+    }
+
     fn issuer(&self, id: &str) -> Option<&Issuer> {
         self.indexed(id).ok().map(|(_, issuer)| issuer)
     }
@@ -1141,13 +1175,69 @@ impl RelyingParty {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, Login), Error> {
-        let issuer = self
-            .issuers
-            .iter()
-            .find(|known| *known.id == *issuer)
-            .ok_or(Error::Issuer)?;
-        now.latest().map_err(Error::Time)?;
+        let issuer = self.issuer(issuer).ok_or(Error::Issuer)?;
         let endpoints = issuer.endpoints(now)?;
+        let (proposal, operation, binding) = self.begin(issuer, intent, max_age, STATE, now, random)?;
+        let parameters = issuer.parameters(&binding, max_age);
+        let authorization = issuer
+            .authorization(&endpoints, parameters, custody, now, random)
+            .await?;
+        Ok((
+            proposal,
+            Plan::default(),
+            Login {
+                operation,
+                binding,
+                authorization,
+            },
+        ))
+    }
+
+    /// Start a FedCM sign-in for a linked identity. Release the browser request only after the commit.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse), and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FedCmUnavailable`] if the issuer has no FedCM configuration. Other errors as for [`Self::start`].
+    pub fn start_fedcm(
+        &self,
+        issuer: &str,
+        site: Principal,
+        max_age: Option<Duration>,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<(Proposal, Plan, Login<FedCm>), Error> {
+        let (issuer, config_url) = self.fedcm_issuer(issuer)?;
+        issuer.endpoints(now)?;
+        let (proposal, operation, binding) =
+            self.begin(issuer, Intent::SignIn(site), max_age, FEDCM_STATE, now, random)?;
+        let authorization = FedCm {
+            config_url: config_url.into(),
+            client_id: issuer.client_id.clone(),
+            nonce: ascii(&binding.value(NONCE)).into(),
+        };
+        Ok((
+            proposal,
+            Plan::default(),
+            Login {
+                operation,
+                binding,
+                authorization,
+            },
+        ))
+    }
+
+    fn begin(
+        &self,
+        issuer: &Issuer,
+        intent: Intent<'_>,
+        max_age: Option<Duration>,
+        state_label: &[u8],
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<(Proposal, OperationId, Binding), Error> {
+        now.latest().map_err(Error::Time)?;
         let (actor, purpose) = match intent {
             Intent::SignIn(site) => (site, Purpose::SignIn),
             Intent::SignUp(site, user) => {
@@ -1174,8 +1264,7 @@ impl RelyingParty {
             random.fill_bytes(&mut secret);
             Binding::from_bytes(secret)
         });
-        let state = binding.value(STATE);
-        let key = self.login_key(&state);
+        let key = self.login_key(&binding.value(state_label));
         let audit = Audit {
             actor,
             action: Id::new("rsauthnz", START).expect("the action is a valid identifier"),
@@ -1217,19 +1306,7 @@ impl RelyingParty {
                 data: data.into_boxed_slice(),
             })
             .map_err(Error::Transition)?;
-        let parameters = issuer.parameters(&binding, max_age);
-        let authorization = issuer
-            .authorization(&endpoints, parameters, custody, now, random)
-            .await?;
-        Ok((
-            proposal,
-            Plan::default(),
-            Login {
-                operation,
-                binding,
-                authorization,
-            },
-        ))
+        Ok((proposal, operation, binding))
     }
 
     /// Checks the authorization response `callback`, which the browser of `binding` brought to the redirect URI
@@ -1283,16 +1360,7 @@ impl RelyingParty {
             let state = state.as_ref().ok_or(Error::State)?;
             (state.as_bytes() == expected.as_slice()).ok_or(Error::State)?;
         }
-        let latest = now.latest().map_err(Error::Time)?;
-        let key = self.login_key(&expected);
-        let record = store
-            .read(&key)
-            .await
-            .map_err(Failure::Store)?
-            .ok_or(Error::Transaction)?;
-        let end = record.end.ok_or(Error::Record)?;
-        (latest < end).ok_or(Error::Expired)?;
-        let (issuer, max_age, created, purpose, mut ran) = self.parse(&record).ok_or(Error::Record)?;
+        let (issuer, mut transaction) = self.pending(store, &expected, binding, now).await?;
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
         (issuer.client.mode == mode).ok_or(Error::ResponseMode)?;
         let code = match issuer.client.jarm {
@@ -1320,7 +1388,7 @@ impl RelyingParty {
                 let signed = Signed::parse(jwt.jws().payload())?;
                 (signed.state.as_deref().map(str::as_bytes) == Some(expected.as_slice())).ok_or(Error::State)?;
                 signed.error.is_none().ok_or(Error::Provider)?;
-                ran |= Protection::Jarm.bit();
+                transaction.ran |= Protection::Jarm.bit();
                 signed.code.ok_or(Error::Malformed)?
             }
         };
@@ -1335,16 +1403,62 @@ impl RelyingParty {
         Ok(Exchange {
             issuer: issuer.id.clone(),
             grant,
-            nonce: binding.value(NONCE),
-            max_age,
-            created,
-            purpose,
-            key,
-            version: record.version,
-            end,
-            ran,
+            transaction,
             sent: Sent::No,
         })
+    }
+
+    /// Read the FedCM sign-in of this browser. Only the transaction can select the issuer.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transaction`] for an unknown or consumed transaction, [`Error::Expired`] after its end,
+    /// [`Error::FedCmUnavailable`] after the site disables FedCM and [`Failure::Store`] on a failed read.
+    pub async fn fedcm<S: Store>(
+        &self,
+        store: &mut S,
+        binding: &Binding,
+        now: Reading,
+    ) -> Result<FedCmLogin<'_>, Failure<S::Error>> {
+        let state = binding.value(FEDCM_STATE);
+        let (issuer, transaction) = self.pending(store, &state, binding, now).await?;
+        issuer.fedcm.as_ref().ok_or(Error::FedCmUnavailable)?;
+        (transaction.purpose == Purpose::SignIn && transaction.ran == 0).ok_or(Error::Record)?;
+        Ok(FedCmLogin { issuer, transaction })
+    }
+
+    async fn pending<S: Store>(
+        &self,
+        store: &mut S,
+        state: &[u8; 43],
+        binding: &Binding,
+        now: Reading,
+    ) -> Result<(&Issuer, Transaction), Failure<S::Error>> {
+        let latest = now.latest().map_err(Error::Time)?;
+        let key = self.login_key(state);
+        let record = store
+            .read(&key)
+            .await
+            .map_err(Failure::Store)?
+            .ok_or(Error::Transaction)?;
+        let end = record.end.ok_or(Error::Record)?;
+        (latest < end).ok_or(Error::Expired)?;
+        let (issuer, max_age, created, purpose, ran) = self.parse(&record).ok_or(Error::Record)?;
+        Ok((
+            issuer,
+            Transaction {
+                nonce: binding.value(NONCE),
+                max_age,
+                created,
+                purpose,
+                key,
+                version: record.version,
+                end,
+                ran,
+            },
+        ))
     }
 
     /// The issuer, the maximum age, the start in whole seconds, the purpose, and the protections of the start of the
@@ -1758,20 +1872,36 @@ impl fmt::Debug for Binding {
 
 /// A started login transaction: its binding and its authorization request. The request holds the `state`, so `Debug`
 /// shows neither.
-pub struct Login {
+pub struct Login<T = Authorization> {
     operation: OperationId,
     binding: Binding,
-    authorization: Authorization,
+    authorization: T,
 }
 
-impl Login {
-    /// The binding and the authorization request, if `outcome` is the accepted commit of the start. Set the binding in a
-    /// cookie of the browser, then send the browser to the address of the request. A conflict, a refusal, and an
+/// The trusted provider registration and the one-use nonce for a FedCM request.
+pub struct FedCm {
+    /// The HTTPS address of the provider configuration.
+    pub config_url: Box<str>,
+    /// The registered client identifier.
+    pub client_id: Box<str>,
+    /// The nonce for `params.nonce`.
+    pub nonce: Box<str>,
+}
+
+impl fmt::Debug for FedCm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FedCm(..)")
+    }
+}
+
+impl<T> Login<T> {
+    /// The binding and request after an accepted start. Set the binding in a browser cookie before giving the request
+    /// to the browser. A conflict, a refusal, and an
     /// unknown outcome release nothing: start again.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn release(self, outcome: &transition::Outcome) -> Option<(Binding, Authorization)> {
+    pub fn release(self, outcome: &transition::Outcome) -> Option<(Binding, T)> {
         match outcome {
             transition::Outcome::Accepted(receipt) if *receipt.operation() == self.operation => {
                 Some((self.binding, self.authorization))
@@ -1854,7 +1984,7 @@ impl fmt::Debug for Pushed {
     }
 }
 
-impl fmt::Debug for Login {
+impl<T> fmt::Debug for Login<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Login(..)")
     }
@@ -1946,6 +2076,44 @@ pub struct Exchange {
     issuer: Box<str>,
     /// The form of the grant: `grant_type`, the code, `redirect_uri`, and the PKCE verifier.
     grant: SecretVec,
+    transaction: Transaction,
+    sent: Sent,
+}
+
+/// A FedCM sign-in bound to the browser and its configured issuer.
+pub struct FedCmLogin<'a> {
+    issuer: &'a Issuer,
+    transaction: Transaction,
+}
+
+impl FedCmLogin<'_> {
+    /// The issuer of the transaction, for a key refresh.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        self.issuer.id()
+    }
+
+    /// Verify the provider's ID token with the checks of [`Exchange::finish`]. Only the site commit consumes the login.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One ID token.
+    ///
+    /// # Errors
+    ///
+    /// The token and time errors of [`Exchange::finish`], including [`Error::Nonce`] for another login.
+    pub fn finish(&self, token: &str, now: Reading) -> Result<SignIn, Error> {
+        self.transaction.verify(self.issuer, token, now)
+    }
+}
+
+impl fmt::Debug for FedCmLogin<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FedCmLogin")
+            .field("issuer", &self.issuer.id())
+            .finish_non_exhaustive()
+    }
+}
+
+struct Transaction {
     nonce: [u8; 43],
     max_age: Option<Duration>,
     /// The start of the transaction, in whole seconds.
@@ -1956,7 +2124,6 @@ pub struct Exchange {
     end: Duration,
     /// The protections that ran, as bits of [`Protection`].
     ran: u8,
-    sent: Sent,
 }
 
 /// The token requests of an exchange: one, and one more after a `use_dpop_nonce` refusal.
@@ -2016,10 +2183,10 @@ impl Exchange {
         let request = request.await?;
         self.sent = next;
         if issuer.client.key().is_some() {
-            self.ran |= Protection::PrivateKeyJwt.bit();
+            self.transaction.ran |= Protection::PrivateKeyJwt.bit();
         }
         if request.dpop.is_some() {
-            self.ran |= Protection::Dpop.bit();
+            self.transaction.ran |= Protection::Dpop.bit();
         }
         Ok(request)
     }
@@ -2059,7 +2226,7 @@ impl Exchange {
     ) -> Result<SignIn, Error> {
         (self.sent != Sent::No).ok_or(Error::Requested)?;
         let fetched = fetched.map_err(Error::Fetch)?;
-        let bound = self.ran & Protection::Dpop.bit() != 0;
+        let bound = self.transaction.ran & Protection::Dpop.bit() != 0;
         if bound && fetched.status == 400 && refusal(fetched.body).as_deref() == Some("use_dpop_nonce") {
             if self.sent == Sent::Once {
                 self.sent = Sent::Nonce;
@@ -2078,7 +2245,15 @@ impl Exchange {
             (true, false, _) => return Err(Error::Protection(Protection::Dpop)),
             (false, _, false) => return Err(Error::Token),
         }
-        let jwt = verify(issuer, &token, |endpoints| &endpoints.algorithms, now)?;
+        self.transaction.verify(issuer, &token, now)
+    }
+}
+
+impl Transaction {
+    fn verify(&self, issuer: &Issuer, token: &str, now: Reading) -> Result<SignIn, Error> {
+        let latest = now.latest().map_err(Error::Time)?;
+        (latest < self.end).ok_or(Error::Expired)?;
+        let jwt = verify(issuer, token, |endpoints| &endpoints.algorithms, now)?;
         let claims = jwt.claims();
         let extra = Extra::parse(jwt.jws().payload())?;
         let client_id = &*issuer.client_id;
@@ -2088,13 +2263,16 @@ impl Exchange {
         }
         (extra.nonce.as_deref().map(str::as_bytes) == Some(self.nonce.as_slice())).ok_or(Error::Nonce)?;
         let iat = Duration::from_secs(claims.iat.ok_or(Error::Claims)?);
-        let latest = now.latest().map_err(Error::Time)?;
         let created = Duration::from_secs(self.created);
         let skewed = |time: Duration| time.checked_add(CLOCK_SKEW_MAX).ok_or(Error::Time(TimeError::Overflow));
-        (skewed(iat)? >= created && iat <= skewed(latest)?).ok_or(Error::IssuedAt)?;
+        let latest_allowed = skewed(latest)?;
+        (skewed(iat)? >= created && iat <= latest_allowed).ok_or(Error::IssuedAt)?;
         let subject = claims.sub.clone().ok_or(Error::Claims)?;
         (!subject.is_empty() && subject.len() <= SUBJECT_BYTES_MAX && subject.is_ascii()).ok_or(Error::Claims)?;
         let auth_time = extra.auth_time.map(Duration::from_secs);
+        auth_time
+            .is_none_or(|time| time <= latest_allowed)
+            .ok_or(Error::AuthTime)?;
         if let Some(max_age) = self.max_age {
             let auth_time = auth_time.ok_or(Error::AuthTime)?;
             let fresh = auth_time
@@ -2466,6 +2644,8 @@ pub enum Error {
     Keys(jose::Error),
     /// The relying party has no such issuer.
     Issuer,
+    /// The issuer has no FedCM registration. The browser can start the redirect flow.
+    FedCmUnavailable,
     /// The display name of a sign-up is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails
     /// the [text check](crate::text::check).
     Name,
@@ -2525,7 +2705,7 @@ pub enum Error {
     /// The `iat` of the ID token is more than [`CLOCK_SKEW_MAX`] before the start of the transaction or after the
     /// reading.
     IssuedAt,
-    /// The start asked for a maximum age, and the `auth_time` of the ID token is missing or older.
+    /// The `auth_time` exceeds the clock skew into the future, or is missing or too old for the requested maximum age.
     AuthTime,
     /// A claim of the ID token is missing, has another type, or passes its bound.
     Claims,
@@ -2545,6 +2725,7 @@ impl Recover for Error {
             Self::Config
             | Self::Keys(_)
             | Self::Issuer
+            | Self::FedCmUnavailable
             | Self::Name
             | Self::Record
             | Self::Time(_)
@@ -2585,6 +2766,7 @@ impl fmt::Display for Error {
             Self::Config => f.write_str("a value of the configuration of the issuer is not valid"),
             Self::Keys(error) => write!(f, "the key set of the issuer refused: {error}"),
             Self::Issuer => f.write_str("the relying party has no such issuer"),
+            Self::FedCmUnavailable => f.write_str("the issuer has no FedCM registration"),
             Self::Name => f.write_str("the display name of the sign-up is not valid"),
             Self::Unsupported(protection) => {
                 write!(f, "the metadata of the issuer lacks the protection {protection:?}")
@@ -2612,7 +2794,7 @@ impl fmt::Display for Error {
             Self::AuthorizedParty => f.write_str("the authorized party of the ID token is not the client"),
             Self::Nonce => f.write_str("the nonce of the ID token is not the nonce of the transaction"),
             Self::IssuedAt => f.write_str("the ID token was issued outside the transaction"),
-            Self::AuthTime => f.write_str("the authentication is older than the maximum age"),
+            Self::AuthTime => f.write_str("the authentication time is missing or outside the allowed interval"),
             Self::Claims => f.write_str("a claim of the ID token is missing or not valid"),
             Self::Record => f.write_str("a login transaction record is not valid"),
             Self::Time(error) => write!(f, "the time refused: {error}"),

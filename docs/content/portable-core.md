@@ -173,8 +173,10 @@ A run prints each step with its time, the version of each browser, and its user 
 a report that equals the expected text: a build alone passes no cell. A failed cell prints each line that differs, and
 the command fails. A trap in the Worker gives `trap: <error>` as the report. A browser that gives no report in 180
 seconds fails its cell. Each run owns its temporary profiles. The command stops its browser processes before it removes those profiles.
-A Safari error at `POST /session` occurs before the Worker starts. Check the Safari automation settings on that Mac.
+A Safari error at `POST /session` occurs before the Worker starts.
+If WebDriver times out during launch, make sure that the Mac is unlocked. Check the Safari automation settings.
 If Safari reports "Safari was not launched for automation", save your work and quit Safari.
+If Safari is closed and WebDriver cannot connect, open Safari once and quit it.
 Run `cargo xtask portable` and let WebDriver start Safari.
 
 ## The cases
@@ -226,6 +228,7 @@ set does. The command expects these lines in `xtask/portable/page.txt`:
 | `approval card text` | The card holds only the title, the labels, and the values |
 | `approval status`, `approval button` | The end of the request, and the button of the approval |
 | `approval card refusal` | No card and no button for an amount as a JSON number, a choice past its labels, a time past the range of a JavaScript `Date`, and an unknown kind |
+| `fedcm` | Controlled browser and site replies check the [FedCM adapter](provider-sign-in.md#sign-in-with-fedcm). Missing support selects a redirect. Cancellation and token refusal stop sign-in |
 | `assertion recovery` | The adapter repeats once after a backend requests a refresh. A lost response causes no repeat |
 | `csp` | An inline script and `eval` do not run: the positive control of the policy |
 
@@ -246,8 +249,9 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 
 | Target | Evidence |
 | --- | --- |
-| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 158.0.8127.108, Firefox 161.0.1, and Safari 27.2, on macOS 27.2.1 aarch64 |
-| The approval component on the page | Each page case passes in the same browsers, under `Content-Security-Policy: default-src 'self'`. No passkey approval and no accessibility check ran |
+| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 159.0.8154.108, Firefox 162.0.1 and Safari 27.2, on macOS 27.2.1 aarch64 |
+| The approval component on the page | The approval cases pass in the same browsers under `Content-Security-Policy: default-src 'self'`. No passkey approval or accessibility check ran |
+| The FedCM adapter on the page | The adapter passed in the same browsers with controlled API and site replies. The check uses no live provider |
 | `aarch64-apple-ios`, `aarch64-linux-android` | The consumer compiles as an rlib. No device run, custody, or mobile binding is claimed |
 
 The browser runs cover the codecs, credential proofs, policy, transitions, the memory binding, local authority, and offline agent grants.

@@ -219,6 +219,8 @@ let auth = Auth::builder("https://app.example", "Example")
 let routes = Routes::new(auth)?;
 ```
 
+This protected profile uses redirects. A compatible issuer can also offer [FedCM sign-in](provider-sign-in.md#sign-in-with-fedcm).
+
 Use one action per button. The first three actions send the browser to the provider.
 The route set handles the callback and returns the browser to `/`.
 

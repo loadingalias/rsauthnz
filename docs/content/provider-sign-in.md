@@ -46,11 +46,42 @@ The transport can deliver a POST twice. After a commit, the route refuses the sa
 On a successful reply, the browser returns to `/`. A sign-in or sign-up opens a session. A link keeps the current session.
 Link and unlink require fresh user verification. The last sign-in method stays.
 If the page cannot confirm the result, return to the site and check `session()` or `providerLinks()` before starting again.
-Never send the code again. The following sections describe the same operations with the explicit API.
+Never send the code again.
+
+## Sign in with FedCM
+
+Federated Credential Management (FedCM) lets a person select a linked identity in the browser.
+This option is experimental and off by default. It targets Chromium. The tests use controlled browser and provider replies.
+No live provider has completed this check.
+
+Use FedCM only if the provider can issue a signed OpenID Connect ID token directly to this client.
+The provider must put the requested nonce and `auth_time` in the token.
+FedCM has no code exchange or client authentication. The evidence records no code flow protections.
+Keep the protected redirect flow for each issuer that requires those protections.
+
+1. Check the [client protections](#choose-the-client-protections) of the issuer.
+   Only `ClientAuth::Basic` or `ClientAuth::Post` with PAR, DPoP, JAR and JARM off can opt in.
+2. Call `.fedcm("https://b.example", "https://b.example/fedcm.json")?` after `.identity_providers(…)?` and before `.build(…)`.
+   Supply the registered issuer and its trusted HTTPS configuration URL without a query, fragment or user information.
+   The builder refuses an incompatible profile or a second registration with `Error::Config`.
+3. Call [`providerSignIn(issuer)`](browser-adapter.md#the-short-path) from the sign-in button.
+   Sign-up and linking always use redirects.
+
+The site commits a ten-minute transaction before it sends the browser a nonce and the HTTP-only binding cookie.
+The adapter requests [active mode](https://developer.chrome.com/docs/identity/fedcm/implement/relying-party)
+with [`params.nonce`](https://developer.chrome.com/blog/fedcm-chrome-143-updates) and `params.max_age` of 300 seconds.
+It sends the ID token once to the [finish route](http-binding.md#the-route-set).
+The server uses the same [ID-token checks](#finish-and-commit-the-sign-in) and account commit as the redirect flow.
+A different browser transaction, a code transaction or an already consumed transaction cannot finish the sign-in.
+
+On success the adapter returns `"fedcm"` and loads `/`.
+Without browser support it starts a redirect and returns `"browser-unsupported"`.
+For an issuer without FedCM it uses the redirect address from the options response and returns `"provider-unsupported"`.
+Cancellation or a failed check stops sign-in. After a lost finish reply, check `session()`. Never resend the token.
 
 ## The flow
 
-The flow is the authorization code flow of [OpenID Connect Core
+The redirect flow is the authorization code flow of [OpenID Connect Core
 1.0](https://openid.net/specs/openid-connect-core-1_0.html), with PKCE S256, `state`, and `nonce`. Implicit and
 hybrid flows have no API.
 
@@ -369,7 +400,8 @@ verifies the ID token with the current keys and algorithm list of the issuer bef
 - `iat`: not more than `CLOCK_SKEW_MAX` (60 seconds) before the start of the transaction, or after the reading.
 - `nonce`: the nonce of the transaction.
 - `sub`: 1 to 255 bytes of ASCII.
-- `auth_time`: when the start set `max_age`, it must be there and no older than `max_age` plus `CLOCK_SKEW_MAX`.
+- `auth_time` cannot exceed the latest clock reading plus `CLOCK_SKEW_MAX`.
+  When the start sets `max_age`, the token must include this time within `max_age` plus `CLOCK_SKEW_MAX`.
 
 `sign_in.evidence()` gives the `Federated` evidence: `issuer`, `subject`, `auth_time`, `acr`, `amr`, `protections`,
 and `time`, the reading of the verification. `protections` names each client protection that ran, in the order `Par`,
@@ -394,6 +426,7 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 | `Error::Config` | A value of the configuration is not of its form, or two issuers share an identifier or a redirect URI |
 | `Error::Keys` | The key set refuses, or gives no key for an algorithm of the list |
 | `Error::Issuer` | The relying party has no such issuer |
+| `Error::FedCmUnavailable` | The issuer has no FedCM registration. Only a start can select a redirect instead |
 | `Error::Name` | The display name of a sign-up is empty, longer than `NAME_BYTES_MAX` (256 bytes), or fails the text check |
 | `Error::Unsupported` | The metadata of the issuer lacks a protection that the configuration turns on. The recovery is `Refuse`: turn the protection off, or ask the provider for it |
 | `Error::Protection` | The provider failed a protection that it advertises: it refused the pushed request, gave a `Bearer` token for a DPoP request, or gave a plain response while JARM is on |
@@ -419,7 +452,7 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 | `Error::AuthorizedParty` | More than one audience and no `azp`, or an `azp` that is not the client ID |
 | `Error::Nonce` | The `nonce` is missing, or is not the nonce of the transaction |
 | `Error::IssuedAt` | The `iat` is outside the transaction |
-| `Error::AuthTime` | The start asked for a maximum age, and the `auth_time` is missing or older |
+| `Error::AuthTime` | The authentication time exceeds the clock bound or fails the requested maximum age |
 | `Error::Claims` | A claim is missing, has another type, or passes its bound, such as more than `AMR_MAX` (8) `amr` values |
 | `Error::Record` | A transaction record is not valid, or names an issuer that the relying party no longer has, also at the finish |
 | `Error::Time` | The reading has no bound, or a time overflows |
@@ -446,6 +479,8 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 ## Support
 
 On macOS aarch64, the route tests use two in-test providers and the memory binding.
+For FedCM they check a linked sign-in, a protected redirect, a wrong transaction and replay after commit.
+The [page cases](portable-core.md#the-page-cases) check the adapter with controlled replies.
 They cover both callback modes, browser binding, sign-up, sign-in, link, unlink, a lost commit reply, a key rotation and a nonce challenge.
 
 The engine runs in the tests on this Mac (macOS aarch64), on the memory binding, against two in-test providers with
