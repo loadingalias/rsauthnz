@@ -144,10 +144,10 @@ use crate::time::Reading;
 use crate::transition::Key;
 
 /// The first item of the header of a stream. Its number changes with the form of the stream.
-pub const FORMAT: &str = "rsauthnz.export.2";
+pub const FORMAT: &str = "rsauthnz.export.3";
 
 /// The first item of the manifest, the bytes that the key of the source signs.
-const MANIFEST: &str = "rsauthnz.export.manifest.2";
+const MANIFEST: &str = "rsauthnz.export.manifest.3";
 
 /// The first item of an item of a record.
 const RECORD: &str = "record";
@@ -236,7 +236,8 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::AccountLink
         // An open hold counts against its budget after a move, and the application settles it there.
         | Kind::Hold
-        | Kind::OpenHold => Form::Record,
+        | Kind::OpenHold
+        | Kind::ProviderTokens => Form::Record,
     }
 }
 
@@ -350,6 +351,9 @@ pub struct Report {
     pub records: Vec<(Kind, u64)>,
     /// The count of the journal entries.
     pub entries: u64,
+    /// Sealed provider grants that need new consent because the import did not carry the site secret.
+    /// Only [`Import::finish_with_report`](crate::auth::Import::finish_with_report) knows the destination custody.
+    pub ended_provider_grants: u64,
     /// Each key and secret that the stream carries sealed.
     pub sealed: Vec<(KeyId, Item)>,
     /// Each key and secret that stays behind in the custody of the source.
@@ -666,10 +670,13 @@ impl Exporter {
                     let ordered = self.after.as_ref().is_none_or(|after| key > after);
                     (Kind::of(key) == Some(kind) && ordered).ok_or(Error::Binding)?;
                     (record.data.len() <= self.limits.bytes).ok_or(Error::RecordBytes)?;
-                    let item = record_item(key, record);
-                    self.tally(kind).add(&item);
-                    out.extend(item);
                     self.after = Some(key.clone());
+                    // A reservation has no token and cannot accept a reply at the destination.
+                    if kind != Kind::ProviderTokens || !record.data.is_empty() {
+                        let item = record_item(key, record);
+                        self.tally(kind).add(&item);
+                        out.extend(item);
+                    }
                 }
                 if page.len() < driver::PAGE.get() {
                     self.kinds.pop_front();

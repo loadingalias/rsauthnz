@@ -99,6 +99,10 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod api;
+pub use api::ApiRequest;
+pub(crate) use api::Tokens;
+
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -457,6 +461,7 @@ pub struct Issuer {
     client: Client,
     redirect: Box<str>,
     fedcm: Option<Box<str>>,
+    api: Option<api::Profile>,
     source: Source,
 }
 
@@ -678,6 +683,7 @@ impl Issuer {
             client,
             redirect: address(config.redirect_uri, Part::Redirect)?,
             fedcm: None,
+            api: None,
             source,
         })
     }
@@ -998,7 +1004,7 @@ impl RelyingParty {
         Ok((issuer, url))
     }
 
-    fn issuer(&self, id: &str) -> Option<&Issuer> {
+    pub(crate) fn issuer(&self, id: &str) -> Option<&Issuer> {
         self.indexed(id).ok().map(|(_, issuer)| issuer)
     }
 
@@ -1177,8 +1183,8 @@ impl RelyingParty {
     ) -> Result<(Proposal, Plan, Login), Error> {
         let issuer = self.issuer(issuer).ok_or(Error::Issuer)?;
         let endpoints = issuer.endpoints(now)?;
-        let (proposal, operation, binding) = self.begin(issuer, intent, max_age, STATE, now, random)?;
-        let parameters = issuer.parameters(&binding, max_age);
+        let (proposal, operation, binding, purpose) = self.begin(issuer, intent, max_age, STATE, now, random)?;
+        let parameters = issuer.parameters(&binding, max_age, &purpose);
         let authorization = issuer
             .authorization(&endpoints, parameters, custody, now, random)
             .await?;
@@ -1210,7 +1216,7 @@ impl RelyingParty {
     ) -> Result<(Proposal, Plan, Login<FedCm>), Error> {
         let (issuer, config_url) = self.fedcm_issuer(issuer)?;
         issuer.endpoints(now)?;
-        let (proposal, operation, binding) =
+        let (proposal, operation, binding, _) =
             self.begin(issuer, Intent::SignIn(site), max_age, FEDCM_STATE, now, random)?;
         let authorization = FedCm {
             config_url: config_url.into(),
@@ -1236,10 +1242,11 @@ impl RelyingParty {
         state_label: &[u8],
         now: Reading,
         random: &mut ChaCha20Rng,
-    ) -> Result<(Proposal, OperationId, Binding), Error> {
+    ) -> Result<(Proposal, OperationId, Binding, Purpose), Error> {
         now.latest().map_err(Error::Time)?;
         let (actor, purpose) = match intent {
             Intent::SignIn(site) => (site, Purpose::SignIn),
+            Intent::Api(site, scopes) => (site, issuer.api()?.purpose(scopes)?),
             Intent::SignUp(site, user) => {
                 passkey::name_valid(user.display_name).map_err(|_| Error::Name)?;
                 let purpose = Purpose::SignUp {
@@ -1306,7 +1313,7 @@ impl RelyingParty {
                 data: data.into_boxed_slice(),
             })
             .map_err(Error::Transition)?;
-        Ok((proposal, operation, binding))
+        Ok((proposal, operation, binding, purpose))
     }
 
     /// Checks the authorization response `callback`, which the browser of `binding` brought to the redirect URI
@@ -1362,6 +1369,9 @@ impl RelyingParty {
         }
         let (issuer, mut transaction) = self.pending(store, &expected, binding, now).await?;
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
+        if let Purpose::Api { scope, profile } = &transaction.purpose {
+            issuer.api()?.check(scope, profile)?;
+        }
         (issuer.client.mode == mode).ok_or(Error::ResponseMode)?;
         let code = match issuer.client.jarm {
             Jarm::Off => {
@@ -1405,6 +1415,7 @@ impl RelyingParty {
             grant,
             transaction,
             sent: Sent::No,
+            requested: Duration::ZERO,
         })
     }
 
@@ -1514,19 +1525,31 @@ enum Param {
 
 impl Issuer {
     /// The parameters of the authorization request of `binding`, in the order of the request.
-    fn parameters(&self, binding: &Binding, max_age: Option<Duration>) -> Vec<(&'static str, Param)> {
+    fn parameters(
+        &self,
+        binding: &Binding,
+        max_age: Option<Duration>,
+        purpose: &Purpose,
+    ) -> Vec<(&'static str, Param)> {
         let text = |value: &str| Param::Text(value.into());
         let challenge = base64url(&crypto::sha256(&binding.value(VERIFIER)));
+        let scope = match purpose {
+            Purpose::Api { scope, .. } => &**scope,
+            _ => "openid",
+        };
         let mut parameters = vec![
             ("response_type", text("code")),
             ("client_id", text(&self.client_id)),
             ("redirect_uri", text(&self.redirect)),
-            ("scope", text("openid")),
+            ("scope", text(scope)),
             ("state", text(ascii(&binding.value(STATE)))),
             ("nonce", text(ascii(&binding.value(NONCE)))),
             ("code_challenge", text(ascii(&challenge))),
             ("code_challenge_method", text("S256")),
         ];
+        if matches!(purpose, Purpose::Api { .. }) {
+            parameters.push(("prompt", text("consent")));
+        }
         if let Some(mode) = self.client.response_mode() {
             parameters.push(("response_mode", text(mode)));
         }
@@ -1723,19 +1746,21 @@ impl Issuer {
         random: &mut ChaCha20Rng,
     ) -> Result<Request, Error> {
         let assertion = self.assertion(endpoints, custody, now, random).await?;
-        let dpop = match (&self.client.dpop, endpoints.dpop) {
-            (Some(key), Some(name)) => {
-                let proof = dpop::sign(custody, key, name, &endpoints.token, nonce, now, random).await;
-                Some(proof.map_err(|error| match error {
-                    dpop::Error::Custody(error) => Error::Custody(error),
-                    _ => Error::Config,
-                })?)
-            }
-            (Some(_), None) => return Err(Error::Config),
-            (None, _) => None,
+        let target = dpop::Target {
+            method: "POST",
+            uri: &endpoints.token,
+            ath: None,
         };
+        let dpop = self.proof(endpoints, target, nonce, custody, now, random).await?;
         cleared(|| {
-            let mut form = Form::new(String::new());
+            // Reserve before copying a refresh token. Growth would free a block with its bytes.
+            // A form byte needs at most three bytes. A compact client assertion needs no escaping.
+            let extra = match &self.client.auth {
+                Auth::Basic(_) => 0,
+                Auth::Post(secret) => 32 + 3 * (self.client_id.len() + secret.len()),
+                Auth::Key(_) => 128 + 3 * self.client_id.len() + assertion.as_deref().map_or(0, str::len),
+            };
+            let mut form = Form::new(String::with_capacity(grant.len() + extra));
             form.raw(core::str::from_utf8(grant.as_bytes()).expect("the grant is a form"));
             if !matches!(self.client.auth, Auth::Basic(_)) {
                 form.pair("client_id", &self.client_id);
@@ -2078,6 +2103,7 @@ pub struct Exchange {
     grant: SecretVec,
     transaction: Transaction,
     sent: Sent,
+    requested: Duration,
 }
 
 /// A FedCM sign-in bound to the browser and its configured issuer.
@@ -2167,12 +2193,7 @@ impl Exchange {
         let next = match (self.sent, nonce) {
             (Sent::No, None) => Sent::Once,
             (Sent::Nonce, Some(nonce)) => {
-                // RFC 9449, section 8: `nonce = 1*NQCHAR`.
-                let valid = (1..=NONCE_BYTES_MAX).contains(&nonce.len())
-                    && nonce
-                        .bytes()
-                        .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\');
-                valid.ok_or(Error::Token)?;
+                api::check_nonce(nonce)?;
                 Sent::Twice
             }
             _ => return Err(Error::Requested),
@@ -2181,6 +2202,7 @@ impl Exchange {
         let endpoints = issuer.endpoints(now)?;
         let request = issuer.token_request(&endpoints, &self.grant, nonce, custody, now, random);
         let request = request.await?;
+        self.requested = now.earliest().map_err(Error::Time)?;
         self.sent = next;
         if issuer.client.key().is_some() {
             self.transaction.ran |= Protection::PrivateKeyJwt.bit();
@@ -2196,7 +2218,7 @@ impl Exchange {
     /// request with a DPoP proof, or `Bearer`. The ID token is verified with the keys of the issuer, under its algorithm
     /// list, before any claim is used: `iss`, `aud` (with `azp` for more than one audience), `exp`, `nbf`, `iat` within
     /// [`CLOCK_SKEW_MAX`] of the transaction and of `now`, the `nonce` of the transaction, `sub`, and `auth_time`
-    /// against the maximum age of the start. The engine keeps no provider token.
+    /// against the maximum age of the start. Only an explicit API sign-in retains provider tokens for its commit.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, after the checks of the header.
     ///
@@ -2235,17 +2257,15 @@ impl Exchange {
         }
         (fetched.status == 200).ok_or(Error::Token)?;
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
-        let (token, kind) = id_token(fetched.body)?;
-        match (
-            bound,
-            kind.eq_ignore_ascii_case("dpop"),
-            kind.eq_ignore_ascii_case("bearer"),
-        ) {
-            (true, true, _) | (false, _, true) => {}
-            (true, false, _) => return Err(Error::Protection(Protection::Dpop)),
-            (false, _, false) => return Err(Error::Token),
+        let purpose = &self.transaction.purpose;
+        let reply = api::Reply::read(fetched.body, api::Source::Exchange(&self.transaction))?;
+        let token = reply.id_token.as_deref().ok_or(Error::Token)?;
+        let mut sign_in = self.transaction.verify(issuer, token, now)?;
+        if let Purpose::Api { scope, profile } = purpose {
+            issuer.api()?.check(scope, profile)?;
+            sign_in.tokens = Some(reply.tokens(profile, scope, self.requested, None)?);
         }
-        self.transaction.verify(issuer, &token, now)
+        Ok(sign_in)
     }
 }
 
@@ -2282,6 +2302,7 @@ impl Transaction {
             fresh.ok_or(Error::AuthTime)?;
         }
         Ok(SignIn {
+            tokens: None,
             evidence: Federated {
                 issuer: issuer.id.clone(),
                 subject,
@@ -2434,25 +2455,6 @@ impl Extra {
     }
 }
 
-/// The ID token and the `token_type` of the token response `body`.
-fn id_token(body: &[u8]) -> Result<(String, String), Error> {
-    let mut scratch = [Slot::EMPTY; SLOTS];
-    let (token, kind) = json::read(body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
-        let (mut token, mut kind) = (None, None);
-        let mut members = reader.value().members()?;
-        while let Some((name, value)) = members.next()? {
-            if name == "id_token" {
-                token = Some(text(value.str()?)?);
-            } else if name == "token_type" {
-                kind = Some(text(value.str()?)?);
-            }
-        }
-        Ok((token, kind))
-    })
-    .map_err(|_| Error::Token)?;
-    token.zip(kind).ok_or(Error::Token)
-}
-
 /// The text of a JSON string, with its escapes read.
 fn text(value: Str<'_>) -> Result<String, json::Error> {
     let mut out = vec![0; value.len()];
@@ -2467,6 +2469,8 @@ pub enum Intent<'a> {
     /// audit of the start names. An identity with no link refuses with
     /// [`Unlinked`](crate::passkey::Error::Unlinked): offer a sign-up or a link.
     SignIn(Principal),
+    /// Request provider API access for a linked identity through [`ProviderAction::Api`](crate::auth::ProviderAction::Api).
+    Api(Principal, &'a [&'a str]),
     /// A sign-in that makes the account of the user when the provider identity has no link. The commit claims the name
     /// of the user, makes the account, links the identity, and opens a session. An identity with a link signs in to its
     /// account. The principal is the workload of the site, which the audit of the start names.
@@ -2480,6 +2484,10 @@ pub enum Intent<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
     SignIn,
+    Api {
+        scope: Box<str>,
+        profile: [u8; 32],
+    },
     SignUp {
         account: Id<Human>,
         handle: UserHandle,
@@ -2490,10 +2498,13 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
-    /// The form of the purpose: `[0]`, `[1, account, user handle, name, display name]`, or `[2, account]`.
+    /// The tag selects sign-in, sign-up, linking or a scoped provider API sign-in.
     fn form(&self) -> Value<'_> {
         match self {
             Self::SignIn => Value::Array(vec![Value::Unsigned(0)]),
+            Self::Api { scope, profile } => {
+                Value::Array(vec![Value::Unsigned(3), Value::Text(scope), Value::Bytes(profile)])
+            }
             Self::SignUp {
                 account,
                 handle,
@@ -2516,6 +2527,10 @@ impl Purpose {
         };
         Some(match items.as_slice() {
             [Value::Unsigned(0)] => Self::SignIn,
+            [Value::Unsigned(3), Value::Text(scope), Value::Bytes(profile)] => Self::Api {
+                scope: (*scope).into(),
+                profile: (*profile).try_into().ok()?,
+            },
             [
                 Value::Unsigned(1),
                 account,
@@ -2539,6 +2554,7 @@ impl Purpose {
 #[derive(Debug)]
 pub struct SignIn {
     evidence: Federated,
+    pub(crate) tokens: Option<Tokens>,
     purpose: Purpose,
     max_age: Option<Duration>,
     key: Key,
@@ -2646,6 +2662,14 @@ pub enum Error {
     Issuer,
     /// The issuer has no FedCM registration. The browser can start the redirect flow.
     FedCmUnavailable,
+    /// The issuer has no matching API profile, scope, target or bound key.
+    Api,
+    /// No usable grant remains for this link. Ask the person for consent again.
+    Consent,
+    /// The access token expired. Refresh it before use.
+    AccessExpired,
+    /// The refresh might have reached the provider. Never submit it again.
+    RefreshUnknown,
     /// The display name of a sign-up is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails
     /// the [text check](crate::text::check).
     Name,
@@ -2694,7 +2718,7 @@ pub enum Error {
     /// No key of the fetched key set of the issuer verifies the ID token. Refresh the key set
     /// ([`RelyingParty::unknown_key`]) and finish again.
     UnknownKey,
-    /// The token response is not `200`, or is not a JSON object with an `id_token` and a `token_type` of `Bearer`.
+    /// The token response has a refused status, token type, lifetime or payload.
     Token,
     /// The ID token refuses. The error gives the cause.
     IdToken(jose::Error),
@@ -2718,13 +2742,16 @@ pub enum Error {
 }
 
 impl Recover for Error {
-    /// Start again for each refusal of a transaction or a response: nothing committed. Refuse an error of the
-    /// configuration.
+    /// A lost provider refresh cannot be resolved with a local operation lookup. Stop and request new consent.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Config
             | Self::Keys(_)
             | Self::Issuer
+            | Self::Api
+            | Self::Consent
+            | Self::RefreshUnknown
+            | Self::AccessExpired
             | Self::FedCmUnavailable
             | Self::Name
             | Self::Record
@@ -2767,6 +2794,10 @@ impl fmt::Display for Error {
             Self::Keys(error) => write!(f, "the key set of the issuer refused: {error}"),
             Self::Issuer => f.write_str("the relying party has no such issuer"),
             Self::FedCmUnavailable => f.write_str("the issuer has no FedCM registration"),
+            Self::Api => f.write_str("the provider API profile does not permit this request"),
+            Self::Consent => f.write_str("provider API access requires new consent"),
+            Self::AccessExpired => f.write_str("the provider access token expired"),
+            Self::RefreshUnknown => f.write_str("the provider refresh outcome is unknown"),
             Self::Name => f.write_str("the display name of the sign-up is not valid"),
             Self::Unsupported(protection) => {
                 write!(f, "the metadata of the issuer lacks the protection {protection:?}")

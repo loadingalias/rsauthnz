@@ -384,6 +384,7 @@ impl RelyingParty {
     /// recoveries with one code: one commits, and the other conflicts. The deadline is the end of the challenge.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One code read and one range lookup for the newest account revision.
+    /// With provider API access, [`Methods::End`] reads one range of up to [`crate::account::LINKS_MAX`] sealed grants.
     /// [`Methods::Keep`] also reads the enrollment revision and up to [`CREDENTIALS_MAX`] passkeys. It returns [`Error::Full`] at the limit.
     ///
     /// # Errors
@@ -439,6 +440,9 @@ impl RelyingParty {
         let mut plan = Plan::default();
         if let Some(guard) = enrollment_guard {
             proposal.read(guard).map_err(Error::from)?;
+        }
+        if methods == Methods::End && self.seal.is_some() {
+            Self::end_provider_tokens(store, &epoch, &mut proposal).await?;
         }
         let next = epoch.advance(self, &account, methods, &mut proposal, &mut plan, driver)?;
         let credential_key = next.credential(credential.id());

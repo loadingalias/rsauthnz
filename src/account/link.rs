@@ -90,6 +90,20 @@ impl Link {
         &self.subject
     }
 
+    pub(crate) fn token_key(&self) -> Key {
+        token_key(&self.key, &self.record.version)
+    }
+
+    /// A link from an older method generation must fail even when the store still holds its anchor.
+    pub(crate) fn gate(&self, access: &Access, proposal: &mut Proposal) -> Result<(), Error> {
+        let session = access.session();
+        (session.account() == &self.account && self.key.as_bytes().starts_with(session.epoch.link_prefix().as_bytes()))
+            .ok_or(Error::Unlinked)?;
+        access.gate(proposal)?;
+        proposal.read(Dependency::Version(self.key.clone(), self.record.version.clone()))?;
+        Ok(())
+    }
+
     /// The link as a held anchor of its account.
     fn anchor(&self) -> Anchor {
         Anchor {
@@ -100,6 +114,15 @@ impl Link {
             data: self.record.data.clone(),
         }
     }
+}
+
+/// A new link of the same pair never inherits a grant, even after a restore.
+fn token_key(link: &Key, version: &AuthorityVersion) -> Key {
+    let form = passkey::encode(&Value::Array(vec![Value::Bytes(link.as_bytes()), version.to_cbor()]));
+    // Each account link starts with its kind and the 32-byte method generation.
+    Kind::ProviderTokens
+        .key(&[&link.as_bytes()[1..33], &crate::crypto::sha256(&form)].concat())
+        .expect("a key of 65 bytes is valid")
 }
 
 /// The pair record of a provider identity: the digest of its key, its key, and what it names.
@@ -138,8 +161,8 @@ impl RelyingParty {
     /// After a lost response, keep the opening, and look up the operation of the proposal when the driver serves again.
     /// A restore completes a sign-up that a crash left in doubt, with no session.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). At most two keyed reads, one account revision lookup, and
-    /// for a sign-up one name lookup.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). At most three keyed reads, one account revision lookup and
+    /// for a sign-up one name lookup. An API sign-in adds one paired read and one seal.
     ///
     /// # Errors
     ///
@@ -180,12 +203,31 @@ impl RelyingParty {
                 proposal
                     .read(Dependency::Version(pair.key, record.version))
                     .map_err(Error::from)?;
+                let mut plan = Plan::default();
+                if let Some(tokens) = &sign_in.tokens {
+                    let key = token_key(&link, &link_record.version);
+                    let [prior, dead] = store
+                        .read_keys([&key, &crate::store::ended_key(&key)])
+                        .await
+                        .map_err(Failure::Store)?;
+                    if let Some(dead) = dead {
+                        driver.observe(&dead.version);
+                    }
+                    (_, plan) = self.token_write(
+                        key,
+                        prior.as_ref().map(|record| &record.version),
+                        Some(tokens),
+                        driver,
+                        random,
+                        &mut proposal,
+                    )?;
+                }
                 proposal
                     .read(Dependency::Version(link, link_record.version))
                     .map_err(Error::from)?;
-                (proposal, Plan::default(), account, epoch)
+                (proposal, plan, account, epoch)
             }
-            (_, Purpose::SignIn) => return Err(Error::Unlinked.into()),
+            (_, Purpose::SignIn | Purpose::Api { .. }) => return Err(Error::Unlinked.into()),
             (
                 state,
                 Purpose::SignUp {
@@ -227,6 +269,47 @@ impl RelyingParty {
             )
             .map_err(Error::Session)?;
         Ok((proposal, plan, opening))
+    }
+
+    /// A reservation writes an empty record. Only its version can accept the reply of the refresh.
+    pub(crate) fn token_write(
+        &self,
+        key: Key,
+        previous: Option<&AuthorityVersion>,
+        tokens: Option<&oidc::Tokens>,
+        driver: &mut Driver,
+        random: &mut ChaCha20Rng,
+        proposal: &mut Proposal,
+    ) -> Result<(AuthorityVersion, Plan), Error> {
+        let mut plan = Plan::default();
+        let stamp = match previous {
+            Some(version) => {
+                // A restore must never bring back a spent refresh token.
+                plan.replaced.push(key.clone());
+                proposal.read(Dependency::Version(key.clone(), version.clone()))?;
+                driver.allocate_after(version)?
+            }
+            None => {
+                proposal.read(Dependency::Absent(key.clone()))?;
+                driver.allocate()?
+            }
+        };
+        let version = self.version(stamp);
+        let data = match tokens {
+            Some(tokens) => self
+                .seal
+                .as_ref()
+                .and_then(|seal| seal.seal(&key, &version, &tokens.0, random))
+                .ok_or(Error::Record)?,
+            None => Box::default(),
+        };
+        proposal.change(Change::Write {
+            key,
+            version: version.clone(),
+            end: None,
+            data,
+        })?;
+        Ok((version, plan))
     }
 
     /// Proposes the link of the provider identity of `sign_in`, a verified provider sign-in whose intent is a link, to
@@ -289,7 +372,7 @@ impl RelyingParty {
     /// restore journal records. A recovery value is no sign-in method. Add the reads of the decision of the application
     /// to the proposal before the submission.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read, and one range read of at most
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed reads and one range read of at most
     /// [`CREDENTIALS_MAX`](crate::passkey::CREDENTIALS_MAX) passkeys and one of at most [`LINKS_MAX`] links.
     ///
     /// # Errors
@@ -310,7 +393,7 @@ impl RelyingParty {
         let held = self.methods(store, &fresh.epoch, fresh.account()).await?;
         let target = held
             .iter()
-            .find(|anchor| anchor.key == link.key)
+            .find(|anchor| anchor.key == link.key && anchor.version == link.record.version)
             .ok_or(Error::Credential)?;
         let survivor = held
             .iter()
@@ -331,6 +414,15 @@ impl RelyingParty {
         proposal
             .read(Dependency::Version(pair_key.clone(), pair.version.clone()))
             .map_err(Error::from)?;
+        let tokens = token_key(&target.key, &target.version);
+        if let Some(record) = passkey::read(store, &tokens).await? {
+            proposal
+                .read(Dependency::Version(tokens.clone(), record.version))
+                .map_err(Error::from)?;
+            proposal.change(Change::End(tokens)).map_err(Error::from)?;
+        } else {
+            proposal.read(Dependency::Absent(tokens)).map_err(Error::from)?;
+        }
         proposal.change(Change::End(link.key.clone())).map_err(Error::from)?;
         proposal.change(Change::End(pair_key.clone())).map_err(Error::from)?;
         let mut plan = Plan {
@@ -369,6 +461,25 @@ impl RelyingParty {
             });
         let links = links.iter().filter(|link| link.account == *account).map(Link::anchor);
         Ok(passkeys.chain(links).collect())
+    }
+
+    /// End the grants of a full recovery. The epoch change also blocks a concurrent first grant.
+    pub(crate) async fn end_provider_tokens<S: Store>(
+        store: &mut S,
+        epoch: &Epoch,
+        proposal: &mut Proposal,
+    ) -> Result<(), Failure<S::Error>> {
+        let grants = store
+            .range(&epoch.token_prefix(), None, LINKS)
+            .await
+            .map_err(Failure::Store)?;
+        for (key, record) in grants {
+            proposal
+                .read(Dependency::Version(key.clone(), record.version))
+                .map_err(Error::from)?;
+            proposal.change(Change::End(key)).map_err(Error::from)?;
+        }
+        Ok(())
     }
 
     /// The provider links of the method generation `epoch`, from one range read.
@@ -496,6 +607,7 @@ impl RelyingParty {
 
     /// The link of the account link record form `["rsauthnz.oidc.link.1", account, issuer, subject]`.
     fn link_form(&self, key: Key, record: Record) -> Result<Link, Error> {
+        (key.as_bytes().len() == 65).ok_or(Error::Record)?;
         let form = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = &form else {
             return Err(Error::Record);

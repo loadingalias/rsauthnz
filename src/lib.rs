@@ -37,6 +37,7 @@ pub mod passkey;
 pub mod random;
 pub mod recovery;
 pub mod retire;
+mod seal;
 pub mod session;
 pub mod session_binding;
 pub mod store;

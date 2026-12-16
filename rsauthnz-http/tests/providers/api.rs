@@ -1,0 +1,335 @@
+//! Provider API consent, use, refresh, revocation and move through the public site API.
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "../../../tests/residue/scan.rs"]
+mod scan;
+
+use core::num::NonZeroUsize;
+use core::sync::atomic::Ordering;
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use rsauthnz::account::Link;
+use rsauthnz::auth::{Auth, Error, ProviderAction};
+use rsauthnz::client::Client;
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
+use rsauthnz::jose::dpop::Proof;
+use rsauthnz::limits::SignatureBudget;
+use rsauthnz::oidc::{self, Callback};
+use rsauthnz::session::{Access, Opened};
+use rsauthnz::store::{Kind, Record, Store as _};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::Key;
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rscrypto::ChaCha20Rng;
+
+use super::{A, B, Browser, FORM, Passkey, Provider, QUERY, Site, builder, ready, site};
+use crate::Kept;
+
+pub(super) const ACCESS: &str = "77fV0pUT8nGW4RT8KSgq1aMe";
+pub(super) const REFRESH: &str = "5a9zU7c3QoNPx3EvF2yLa8we";
+pub(super) const ORIGIN: &str = "https://api.example";
+const URL: &str = "https://api.example/invoices";
+
+fn records(auth: &Auth<Memory>) -> Vec<(Key, Record)> {
+    ready(auth.store().range(
+        &Kind::ProviderTokens.key(&[]).expect("a grant prefix"),
+        None,
+        NonZeroUsize::new(4).expect("a positive page size"),
+    ))
+    .expect("read the grant page")
+}
+
+fn linked(site: &Site, host: &Mutex<Provider>, issuer: &str) {
+    let mut browser = Browser::default();
+    let key = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let handle = site.register(&mut browser, &key);
+    site.sign_in(&mut browser, &key, handle);
+    let body = format!(r#"{{"issuer":"{issuer}"}}"#);
+    let address = site.post(&mut browser, "/provider/link", body.as_bytes());
+    let data = if issuer == A {
+        format!(
+            "state={}&code=one&iss=https%3A%2F%2Fa.example",
+            host.lock().expect("provider lock").state
+        )
+    } else {
+        host.lock().expect("provider lock").authorize(&address)
+    };
+    // A rotates its signing key after discovery. Its retry interval is five seconds.
+    site.seconds.fetch_add(10, Ordering::SeqCst);
+    site.post(&mut browser, if issuer == A { QUERY } else { FORM }, data.as_bytes());
+    assert!(records(site.routes.auth()).is_empty());
+}
+
+fn login(site: &Site, host: &Mutex<Provider>, issuer: &str, action: ProviderAction<'_>) -> Opened {
+    let auth = site.routes.auth();
+    let api = matches!(&action, ProviderAction::Api(_));
+    let start = ready(auth.provider_start(issuer, action)).expect("start a code flow");
+    let data;
+    let (path, callback) = if issuer == A {
+        data = format!(
+            "state={}&code=one&iss=https%3A%2F%2Fa.example",
+            host.lock().expect("provider lock").state
+        );
+        (QUERY, Callback::Query(&data))
+    } else {
+        if api {
+            assert!(start.address.contains("scope=openid+invoices&") && start.address.contains("prompt=consent"));
+        }
+        data = host.lock().expect("provider lock").authorize(&start.address);
+        (FORM, Callback::Form(data.as_bytes()))
+    };
+    ready(auth.provider_finish(
+        &format!("{}{path}", crate::ORIGIN),
+        callback,
+        &start.binding,
+        None,
+        Client::UNKNOWN,
+    ))
+    .expect("finish the code flow")
+    .expect("a sign-in opens a session")
+}
+
+fn account(auth: &Auth<Memory>, opened: &Opened) -> (Access, Link) {
+    let (access, account) = ready(auth.session(opened.session.identifier())).expect("open session");
+    let link = ready(auth.provider_links(&account))
+        .expect("list the provider links")
+        .pop()
+        .expect("one provider link");
+    (access, link)
+}
+
+#[test]
+fn api_consent_seals_the_grant_and_unlink_ends_access() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, B);
+    let auth = site.routes.auth();
+    let ordinary = login(&site, &host, B, ProviderAction::SignIn);
+    let (access, link) = account(auth, &ordinary);
+    assert!(records(auth).is_empty());
+    assert!(matches!(
+        ready(auth.provider_request(&access, &link, "GET", URL, None)),
+        Err(Error::Provider(oidc::Error::Consent))
+    ));
+    for scopes in [&[][..], &["payments"], &["invoices", "invoices"], &["openid"]] {
+        assert!(matches!(
+            ready(auth.provider_start(B, ProviderAction::Api(scopes))),
+            Err(Error::Provider(oidc::Error::Api))
+        ));
+    }
+    let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+    let (access, link) = account(auth, &opened);
+    let stored = records(auth);
+    assert_eq!(stored.len(), 1);
+    let request = ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap();
+    assert_eq!(request.authorization(), format!("Bearer {ACCESS}").as_bytes());
+    assert!(request.dpop().is_none());
+    for secret in [ACCESS, REFRESH] {
+        assert!(
+            !stored[0]
+                .1
+                .data
+                .windows(secret.len())
+                .any(|part| part == secret.as_bytes())
+        );
+        assert!(!format!("{request:?} {link:?} {opened:?}").contains(secret));
+    }
+    for wrong in [
+        "https://api.example.attacker.test/invoices",
+        "https://api.example@other.test/",
+        "http://api.example/",
+    ] {
+        assert!(matches!(
+            ready(auth.provider_request(&access, &link, "GET", wrong, None)),
+            Err(Error::Provider(oidc::Error::Api))
+        ));
+    }
+    ready(auth.unlink_provider(&access, &link)).unwrap();
+    assert!(
+        matches!(
+            ready(auth.provider_request(&access, &link, "GET", URL, None)),
+            Err(Error::Provider(oidc::Error::Consent))
+        ),
+        "unlink must remove the sealed provider grant"
+    );
+    assert!(records(auth).is_empty());
+}
+
+#[test]
+fn full_recovery_ends_provider_grants_even_for_the_new_session() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, B);
+    let auth = site.routes.auth();
+    let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+    let (access, account) = ready(auth.session(opened.session.identifier())).unwrap();
+    let link = ready(auth.provider_links(&account)).unwrap().pop().unwrap();
+    let code = ready(auth.recovery_code(&access, &account)).unwrap();
+    let code = rsauthnz::recovery::Code::parse(code.as_bytes()).unwrap();
+    let options = ready(auth.recovery_options(&rsauthnz::account::Name::new("alice").unwrap(), &code)).unwrap();
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 4);
+    let registration = crate::Registration::new(
+        &passkey,
+        crate::RP_ID,
+        crate::ORIGIN,
+        crate::authenticator::challenge(&options),
+    )
+    .json();
+    let opened = ready(auth.recover(&rsauthnz::passkey::Response::parse(&registration).unwrap())).unwrap();
+    let (access, account) = ready(auth.session(opened.session.identifier())).unwrap();
+    assert!(ready(auth.provider_links(&account)).unwrap().is_empty());
+    ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap_err();
+    assert!(ready(auth.refresh_provider(&access, &link)).is_err());
+    assert!(records(auth).is_empty());
+    assert_eq!(host.lock().unwrap().refreshes, 0);
+}
+
+#[test]
+fn one_refresh_can_start_and_an_unlink_refuses_its_late_reply() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, A);
+    let auth = site.routes.auth();
+    let opened = login(&site, &host, A, ProviderAction::Api(&["invoices"]));
+    let (access, link) = account(auth, &opened);
+    host.lock().unwrap().delay_next_reply = true;
+    let mut first = core::pin::pin!(auth.refresh_provider(&access, &link));
+    assert!(
+        first
+            .as_mut()
+            .poll(&mut core::task::Context::from_waker(core::task::Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(host.lock().unwrap().refreshes, 1);
+    assert!(matches!(
+        ready(auth.refresh_provider(&access, &link)),
+        Err(Error::Provider(oidc::Error::Consent))
+    ));
+    assert_eq!(host.lock().unwrap().refreshes, 1);
+    ready(auth.unlink_provider(&access, &link)).unwrap();
+    assert!(ready(first).is_err());
+    assert!(records(auth).is_empty());
+}
+
+#[test]
+fn dpop_binds_the_access_token_and_a_lost_refresh_cannot_repeat() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, A);
+    let auth = site.routes.auth();
+    let opened = login(&site, &host, A, ProviderAction::Api(&["invoices"]));
+    let (access, link) = account(auth, &opened);
+    let prove = |token: &str| {
+        let request =
+            ready(auth.provider_request(&access, &link, "GET", "https://api.example/invoices?page=2", None)).unwrap();
+        assert_eq!(request.authorization(), format!("DPoP {token}").as_bytes());
+        let check = |token| {
+            Proof::check(
+                request.dpop().unwrap(),
+                "GET",
+                URL,
+                Some(token),
+                auth.now(),
+                &mut SignatureBudget::new(&auth.limits()),
+            )
+        };
+        check("another").unwrap_err();
+        *check(token).unwrap().thumbprint()
+    };
+    let key = prove(ACCESS);
+    site.seconds.fetch_add(60, Ordering::SeqCst);
+    assert!(matches!(
+        ready(auth.provider_request(&access, &link, "GET", URL, None)),
+        Err(Error::Provider(oidc::Error::AccessExpired))
+    ));
+    ready(auth.refresh_provider(&access, &link)).unwrap();
+    assert_eq!(prove("rotated"), key);
+    assert!(matches!(
+        ready(auth.refresh_provider(&access, &link)),
+        Err(Error::Provider(oidc::Error::RefreshUnknown))
+    ));
+    assert!(matches!(
+        ready(auth.refresh_provider(&access, &link)),
+        Err(Error::Provider(oidc::Error::Consent))
+    ));
+    ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap_err();
+    assert_eq!(host.lock().unwrap().refreshes, 2);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn sealing_and_opening_a_grant_free_no_plaintext_token() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, B);
+    scan::os::open();
+    scan::KEY.set([ACCESS.as_bytes(), REFRESH.as_bytes()].concat()).unwrap();
+    let found = scan::freed_with_key(|| drop(core::hint::black_box(ACCESS.as_bytes().to_vec())));
+    assert!(found > 0, "the scan must detect a freed access token");
+    let leaked = scan::freed_with_key(|| {
+        let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+        let auth = site.routes.auth();
+        let (access, link) = account(auth, &opened);
+        drop(ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap());
+    });
+    assert_eq!(leaked, 0);
+}
+
+#[test]
+fn a_moved_grant_needs_the_original_site_secret() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(&dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, B);
+    let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+    let mut auth = site.routes.auth().clone();
+    let mut source = dir.clone();
+    let seconds = Arc::clone(&site.seconds);
+    let clock = move || {
+        Reading::new(
+            Duration::from_secs(seconds.load(Ordering::SeqCst)),
+            Some(Duration::from_secs(1)),
+            ReadingSource::Caller,
+        )
+    };
+    for step in [0_u8, 1] {
+        let next = dir.join(format!("move-{step}"));
+        std::fs::create_dir(&next).unwrap();
+        let from = FileCustody::open(&source, Isolation::User).unwrap();
+        let from: Box<dyn Custody> = if step == 0 {
+            Box::new(from)
+        } else {
+            Box::new(Kept(from))
+        };
+        let to = FileCustody::open(&next, Isolation::User).unwrap();
+        let with = KeyId::from_bytes([4; 16]);
+        let recipient = ready(to.recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))).unwrap();
+        let mut export = ready(auth.export(&recipient, &*from)).unwrap();
+        let pin = export.fingerprint();
+        let mut stream = Vec::new();
+        while let Some(bytes) = ready(export.next()).unwrap() {
+            stream.extend(bytes);
+        }
+        drop(export);
+        for secret in [ACCESS, REFRESH] {
+            assert!(!stream.windows(secret.len()).any(|part| part == secret.as_bytes()));
+        }
+        let memory = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
+        let mut import = builder(&next, &site.seconds, &host, 10 + step).import(memory, &to, with, pin);
+        ready(import.read(&stream)).unwrap();
+        site.seconds.fetch_add(10, Ordering::SeqCst);
+        let report;
+        (auth, report) = ready(import.finish_with_report(clock.clone())).unwrap();
+        assert_eq!(report.ended_provider_grants, u64::from(step));
+        site.seconds.fetch_add(10, Ordering::SeqCst);
+        let (access, link) = account(&auth, &opened);
+        let result = ready(auth.provider_request(&access, &link, "GET", URL, None));
+        if step == 0 {
+            assert_eq!(result.unwrap().authorization(), format!("Bearer {ACCESS}").as_bytes());
+        } else {
+            assert!(matches!(result, Err(Error::Provider(oidc::Error::Consent))));
+        }
+        source = next;
+    }
+}

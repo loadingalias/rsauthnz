@@ -301,7 +301,21 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
     /// for an issuer key, sealed or staying behind, with no custody of the issuer. [`Error::Custody`] for an open that
     /// refuses.
     /// [`Error::Profile`] and [`Error::Driver`] for an activation that refuses. Then the errors of [`Builder::build`].
-    pub async fn finish<C>(mut self, clock: C) -> Result<Auth<S>, Error<<S as Store>::Error>>
+    pub async fn finish<C>(self, clock: C) -> Result<Auth<S>, Error<<S as Store>::Error>>
+    where
+        C: Fn() -> Reading + Send + Sync + 'static,
+    {
+        self.finish_with_report(clock).await.map(|(auth, _)| auth)
+    }
+
+    /// Activate the destination and report the records, keys and provider grants that need new consent.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The work of [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::finish`].
+    pub async fn finish_with_report<C>(mut self, clock: C) -> Result<(Auth<S>, Report), Error<<S as Store>::Error>>
     where
         C: Fn() -> Reading + Send + Sync + 'static,
     {
@@ -339,7 +353,16 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         driver.import(&checked, now).map_err(Error::Driver)?;
         driver.run(&mut self.store).await.map_err(Error::Driver)?;
         serving(driver.status())?;
-        self.builder.build(self.store, self.custody, clock).await
+        let mut report = checked.report().clone();
+        if self.builder.moved.secret {
+            report.ended_provider_grants = report
+                .records
+                .iter()
+                .find(|(kind, _)| *kind == crate::store::Kind::ProviderTokens)
+                .map_or(0, |(_, count)| *count);
+        }
+        let auth = self.builder.build(self.store, self.custody, clock).await?;
+        Ok((auth, report))
     }
 }
 

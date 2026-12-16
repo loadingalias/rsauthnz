@@ -562,7 +562,14 @@ impl Builder {
                 key(b"challenge"),
                 self.limits,
             );
-            rp.and_then(|rp| rp.with_providers(self.providers)).map(|rp| {
+            rp.and_then(|rp| rp.with_providers(self.providers)).map(|mut rp| {
+                if self
+                    .identity
+                    .as_ref()
+                    .is_some_and(|providers| providers.rp.keeps_provider_tokens())
+                {
+                    rp.seal = Some(Box::new(crate::seal::SiteSeal::new(key(b"site-seal.1"))));
+                }
                 (
                     rp,
                     key(b"check"),

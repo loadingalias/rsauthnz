@@ -48,6 +48,50 @@ Link and unlink require fresh user verification. The last sign-in method stays.
 If the page cannot confirm the result, return to the site and check `session()` or `providerLinks()` before starting again.
 Never send the code again.
 
+## Request provider API access
+
+Use the code flow for an identity that already has a [link](account-linking.md).
+Ordinary sign-in, sign-up, linking and FedCM save no new API tokens.
+The site decides who can call each API operation. A provider grant gives no permission at this site.
+
+1. After `identity_providers`, call `builder.provider_api(issuer, "https://api.example", &["invoices"])?`.
+   Register one HTTPS origin per issuer. Omit the path, trailing slash and default port.
+   Allow 1 to 32 distinct OAuth scopes of 1 to 64 bytes each. Omit `openid`.
+   Keep [DPoP](#choose-the-client-protections) enabled when the provider supports it.
+2. Use a site action that checks the request origin. Select the issuer and scopes on the server.
+   Call `auth.provider_start(issuer, ProviderAction::Api(&["invoices"])).await?` with `rsauthnz::auth::ProviderAction`.
+   The request includes `openid`, the selected scopes and `prompt=consent`.
+3. Set the [binding cookie](#the-short-path) with `start.binding.encode()`. Stop if the encoding fails.
+   Use `Site::set_cookie` with `CookieName::new("provider")` and `oidc::LOGIN_LIFETIME`.
+   Send the browser to `start.address`. Use the existing callback route or `auth.provider_finish`.
+   The provider must return an access token and a positive `expires_in` in seconds.
+   If it returns `scope`, the set must match the request.
+4. Get `(access, account)` from `auth.session`. Select the exact issuer and subject from `auth.provider_links(&account).await?`.
+   Check the site policy. Call `auth.provider_request(&access, &link, "GET", "https://api.example/invoices", None).await?`.
+   The commit checks the session, account revision, link, grant version and token deadline.
+5. Send `request.authorization()` as `Authorization`. When `request.dpop()` gives a proof, send it as `DPoP` in the same request.
+   Use the exact method and URL immediately. Follow no redirects. Keep both headers out of logs and browser responses.
+   The proof binds the key, method, URL without query, and access token hash
+   ([RFC 9449 section 7](https://www.rfc-editor.org/rfc/rfc9449.html#section-7)).
+   For a DPoP challenge, supply the trusted API nonce as the last argument when a new request is safe.
+
+The sign-in commit replaces the grant for that link. It seals both tokens with XChaCha20-Poly1305 under a key derived from the site secret.
+The seal binds the record key and version. Unlink and full recovery end local access.
+They cannot retract a request that the site already sent to the provider.
+
+### Refresh a grant
+
+On `oidc::Error::AccessExpired`, call `auth.refresh_provider(&access, &link).await?` once.
+A commit reserves the refresh token before the host sends the request.
+Only that reservation can accept the reply, while the session and link remain current.
+Success replaces the tokens together. If the provider omits a replacement refresh token, the original stays
+([RFC 6749 section 6](https://www.rfc-editor.org/rfc/rfc6749.html#section-6)).
+Request fresh headers after success.
+
+A lost reply gives `RefreshUnknown`. The provider can already have rotated the token.
+Never retry a refresh. An interrupted or refused refresh after reservation requires new consent.
+The same applies when no refresh token exists. A [move without the site secret](export.md#keys-that-stay-behind) also requires new consent.
+
 ## Sign in with FedCM
 
 Federated Credential Management (FedCM) lets a person select a linked identity in the browser.
@@ -413,19 +457,22 @@ as an email address, enters the evidence.
 Give the `SignIn` to the site: `site_rp.provider_sign_in` for a sign-in or a sign-up, and `site_rp.link` for a link
 ([Link provider identities to accounts](account-linking.md)). Each commit reads the transaction at the version of the
 callback, ends it, and takes the end of the transaction as its deadline. After the commit, the same callback refuses
-with `Error::Transaction`. A sign-in keeps no provider token: neither the store nor the custody holds the access token
-or the refresh token of the response.
+with `Error::Transaction`. Only [explicit API consent](#request-provider-api-access) saves access and refresh tokens.
 
 ## Outcomes
 
-Each `oidc::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_http::Problem`. Each refusal of a
-response or a transaction has the recovery `Restart`: nothing committed, and the human starts again.
+Each `oidc::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_http::Problem`. For `Restart`, the human starts a new sign-in.
+A provider refresh can consume the old token before the reply. Never repeat that request.
 
 | Error | Cause |
 | --- | --- |
 | `Error::Config` | A value of the configuration is not of its form, or two issuers share an identifier or a redirect URI |
 | `Error::Keys` | The key set refuses, or gives no key for an algorithm of the list |
 | `Error::Issuer` | The relying party has no such issuer |
+| `Error::Api` | Check the configured origin, issuer, client, DPoP key and allowed scopes. Never downgrade the protection. |
+| `Error::Consent` | No usable grant or refresh token. Request consent again. |
+| `Error::AccessExpired` | The access token reached its deadline. [Refresh the grant](#refresh-a-grant). |
+| `Error::RefreshUnknown` | The refresh outcome is unknown. Stop and request new consent. |
 | `Error::FedCmUnavailable` | The issuer has no FedCM registration. Only a start can select a redirect instead |
 | `Error::Name` | The display name of a sign-up is empty, longer than `NAME_BYTES_MAX` (256 bytes), or fails the text check |
 | `Error::Unsupported` | The metadata of the issuer lacks a protection that the configuration turns on. The recovery is `Refuse`: turn the protection off, or ask the provider for it |
@@ -447,7 +494,7 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 | `Error::Discovered` | The discovery document names another issuer than the configured one. The installed document stays |
 | `Error::Trust` | The discovery document or the key set is missing, stale, or refused: the `trust::Error` gives the cause, such as `Missing`, `Stale`, `KeySet`, or `Ticket` |
 | `Error::UnknownKey` | No key of the fetched key set verifies the ID token. Refresh the key set with `rp.unknown_key` and finish again |
-| `Error::Token` | The token response is not `200`, or is not a JSON object within `TOKEN_RESPONSE_BYTES_MAX` (32 KiB) with an `id_token` and a `token_type`, or the `token_type` of a request with no DPoP proof is not `Bearer`. A DPoP nonce is empty, longer than `NONCE_BYTES_MAX` (512 bytes), or not of the characters of RFC 9449 |
+| `Error::Token` | Check the status, JSON limits (32 KiB), token type and DPoP nonce (1 to 512 bytes). A code exchange needs an ID token. A provider API grant also needs an access token and a positive lifetime. |
 | `Error::IdToken` | The ID token refuses: the `jose::Error` gives the cause, such as `Algorithm`, `Signature`, `Issuer`, `Audience`, or `Expired` |
 | `Error::AuthorizedParty` | More than one audience and no `azp`, or an `azp` that is not the client ID |
 | `Error::Nonce` | The `nonce` is missing, or is not the nonce of the transaction |
@@ -473,12 +520,13 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
 - A discovery document has at most `DISCOVERY_BYTES_MAX` (64 KiB), and a key set the bounds of
   `jose::Profile::with_key_set`. Each issuer has at most one fetch of each document in flight, and at most one key set
   fetch for unknown keys in each `retry`.
-- OpenID Federation trust chains, mutual TLS, provider tokens for provider API access, the native and device flows,
-  and logout are not part of this engine yet.
+- The engine does not implement OpenID Federation trust chains, mutual TLS, native and device flows, or logout.
 
 ## Support
 
 On macOS aarch64, the route tests use two in-test providers and the memory binding.
+The API tests check consent, bearer and DPoP headers, token rotation, lost replies, unlink, full recovery and moves with and without the site secret.
+They also check that only one refresh reaches the provider and that unlink blocks its late reply.
 For FedCM they check a linked sign-in, a protected redirect, a wrong transaction and replay after commit.
 The [page cases](portable-core.md#the-page-cases) check the adapter with controlled replies.
 They cover both callback modes, browser binding, sign-up, sign-in, link, unlink, a lost commit reply, a key rotation and a nonce challenge.

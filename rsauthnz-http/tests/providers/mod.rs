@@ -1,5 +1,7 @@
 //! Two OpenID providers. The first uses discovery, PAR and DPoP. The second uses static keys and form_post.
 
+mod api;
+
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
@@ -77,6 +79,8 @@ struct Provider {
     nonce: String,
     tokens: usize,
     keys: usize,
+    refreshes: usize,
+    delay_next_reply: bool,
 }
 
 impl Provider {
@@ -101,6 +105,21 @@ impl Provider {
                 return Ok(ProviderReply::new(201, body.to_vec(), None));
             }
             ProviderRequest::Post(request) => {
+                if request.body().starts_with(b"grant_type=refresh_token&") {
+                    self.refreshes += 1;
+                    assert!(!format!("{request:?}").contains(api::REFRESH));
+                    let body = core::str::from_utf8(request.body()).expect("a refresh form");
+                    if request.url() == "https://a.example/token" {
+                        assert!(request.dpop().is_some() && body.contains("client_assertion="));
+                    }
+                    if self.refreshes == 1 {
+                        assert!(body.contains(api::REFRESH));
+                        let body = br#"{"token_type":"DPoP","access_token":"rotated","refresh_token":"replacement","expires_in":60}"#;
+                        return Ok(ProviderReply::new(200, body.to_vec(), None));
+                    }
+                    assert!(body.contains("refresh_token=replacement"));
+                    return Err(FetchError::Transport);
+                }
                 self.tokens += 1;
                 let (issuer, seed, kind) = if request.url() == "https://a.example/token" {
                     let proof = request.dpop().expect("proof");
@@ -108,14 +127,16 @@ impl Provider {
                         let body = br#"{"error":"use_dpop_nonce"}"#;
                         return Ok(ProviderReply::new(400, body.to_vec(), Some("challenge".into())));
                     }
-                    let part = proof.split('.').nth(1).expect("DPoP claims").as_bytes();
-                    let mut bytes = vec![0; Url.decoded_len(part).expect("claims length")];
-                    Url.decode(part, &mut bytes).expect("claims");
-                    assert!(
-                        core::str::from_utf8(&bytes)
-                            .expect("JSON")
-                            .contains(r#""nonce":"challenge""#)
-                    );
+                    if self.tokens == 2 {
+                        let part = proof.split('.').nth(1).expect("DPoP claims").as_bytes();
+                        let mut bytes = vec![0; Url.decoded_len(part).expect("claims length")];
+                        Url.decode(part, &mut bytes).expect("claims");
+                        assert!(
+                            core::str::from_utf8(&bytes)
+                                .expect("JSON")
+                                .contains(r#""nonce":"challenge""#)
+                        );
+                    }
                     (A, 2, "DPoP")
                 } else {
                     assert_eq!(request.url(), "https://b.example/token");
@@ -123,7 +144,10 @@ impl Provider {
                     (B, 3, "Bearer")
                 };
                 let token = token(issuer, seed, &self.nonce, now);
-                format!(r#"{{"token_type":"{kind}","access_token":"token","id_token":"{token}"}}"#)
+                use core::fmt::Write as _;
+                let mut response = String::with_capacity(2048);
+                write!(response, r#"{{"token_type":"{kind}","access_token":"{}","refresh_token":"{}","expires_in":60,"id_token":"{token}"}}"#, api::ACCESS, api::REFRESH).expect("write the token response");
+                response
             }
             ProviderRequest::Get(_) => return Err(FetchError::Transport),
         };
@@ -131,12 +155,14 @@ impl Provider {
     }
 }
 
-fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
-    let dir = std::env::temp_dir().join(format!("provider-{}", std::process::id()));
-    std::fs::create_dir(&dir).expect("a directory");
-    let custody = FileCustody::open(&dir, Isolation::User).expect("custody");
-    let keys = FileCustody::open(&dir, Isolation::User).expect("custody");
-    let mut random = ChaCha20Rng::from_seed([8; 32]);
+fn builder(
+    dir: &std::path::Path,
+    seconds: &Arc<AtomicU64>,
+    provider: &Arc<Mutex<Provider>>,
+    seed: u8,
+) -> rsauthnz::auth::Builder {
+    let keys = FileCustody::open(dir, Isolation::User).expect("custody");
+    let mut random = ChaCha20Rng::from_seed([seed; 32]);
     let client = ready(keys.key(KeyId::from_bytes([1; 16]), Algorithm::Ed25519, &mut random)).expect("client");
     let dpop = ready(keys.key(KeyId::from_bytes([2; 16]), Algorithm::Es256, &mut random)).expect("dpop");
     let work = Config::discovery(
@@ -174,6 +200,41 @@ fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
             key_set: set.as_bytes(),
         },
     };
+    let host = Arc::clone(provider);
+    let time = Arc::clone(seconds);
+    Auth::builder(ORIGIN, "Example")
+        .random(random)
+        .identity_providers(&[work, other], keys, move |request| {
+            let mut host = host.lock().expect("provider");
+            let result = host.send(request, time.load(Ordering::SeqCst));
+            let mut delay = core::mem::take(&mut host.delay_next_reply);
+            Box::pin(async move {
+                core::future::poll_fn(|cx| {
+                    if core::mem::take(&mut delay) {
+                        cx.waker().wake_by_ref();
+                        core::task::Poll::Pending
+                    } else {
+                        core::task::Poll::Ready(())
+                    }
+                })
+                .await;
+                result
+            })
+        })
+        .expect("providers")
+        .fedcm(B, "https://b.example/fedcm.json")
+        .expect("FedCM")
+        .provider_api(A, api::ORIGIN, &["invoices", "profile"])
+        .expect("DPoP API profile")
+        .provider_api(B, api::ORIGIN, &["invoices"])
+        .expect("bearer API profile")
+        .issuer(FileCustody::open(dir, Isolation::User).expect("issuer custody"))
+}
+
+fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("provider-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a directory");
+    let custody = FileCustody::open(&dir, Isolation::User).expect("custody");
     let seconds = Arc::new(AtomicU64::new(1_800_000_000));
     let now = Arc::clone(&seconds);
     let clock = move || {
@@ -185,20 +246,7 @@ fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
     };
     let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
     let provider = Arc::new(Mutex::new(Provider::default()));
-    let host = Arc::clone(&provider);
-    let time = Arc::clone(&seconds);
-    let builder = Auth::builder(ORIGIN, "Example")
-        .random(random)
-        .identity_providers(&[work, other], keys, move |request| {
-            let result = host
-                .lock()
-                .expect("provider")
-                .send(request, time.load(Ordering::SeqCst));
-            Box::pin(core::future::ready(result))
-        })
-        .expect("providers")
-        .fedcm(B, "https://b.example/fedcm.json")
-        .expect("FedCM");
+    let builder = builder(&dir, &seconds, &provider, 8);
     let routes = Routes::new(ready(builder.build(store, &custody, clock)).expect("site")).expect("routes");
     seconds.fetch_add(10, Ordering::SeqCst);
     (Site { routes, seconds }, provider, dir)

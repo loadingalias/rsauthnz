@@ -24,6 +24,8 @@ The steps below use the explicit API.
 - Both records are anchors of the restore journal. A restore keeps each link that an acknowledged commit left, and it
   completes a link or a sign-up that a crash left in doubt ([Restore](restore.md)).
 - An account has at most `LINKS_MAX` (16) provider links.
+- A link can have a [provider API grant](provider-sign-in.md#request-provider-api-access).
+  Unlink and full recovery end that grant. A new link of the same identity needs new consent.
 
 ## Before you start
 
@@ -128,9 +130,10 @@ only by an accepted commit, so start again.
 
 ## Limits
 
-- A sign-in reads at most two keyed records and the newest revision of the account. A sign-up also reads the name. A
-  link and a recovery code also read one range of at most `LINKS_MAX` links, and an unlink and a passkey removal read
-  the passkeys and the links of the account.
+- A sign-in reads the pair record, account link and newest account revision.
+  API consent adds one paired read for the grant and its last ended version. A sign-up also reads the name.
+- A link and a recovery code each read one range of at most `LINKS_MAX` links.
+  Unlink and passkey removal read the passkeys and links. Unlink also checks the grant of the link.
 - The account link has no end. Expiry makes no call for the pair records and the account links.
 
 ## Support

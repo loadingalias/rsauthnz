@@ -196,6 +196,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Site` | A site key record of a relying party: the check value of the site secret, a key that the secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret or issuer key differs refuses to start. It has no end | `None` |
 | `BridgeRefresh` | The refresh family of a client agent of the bearer bridge: the generation of its current refresh token. It ends at the grant deadline ([Refresh a token](bearer-bridge.md#refresh-a-token)) | `Pays::Nothing` |
 | `BridgeToken` | A reference access token of the bearer bridge: the claims of the token at the digest of its handle, until its end. A restore keeps it, and introspection reads the current grant ([Introspect a reference token](bearer-bridge.md#introspect-a-reference-token)) | `None` |
+| `ProviderTokens` | The [sealed grant](provider-sign-in.md#request-provider-api-access) of one link version. A refresh reserves it with an empty record. Each replacement ends the previous version in the journal. | `None` |
 | `AccountLink` | A provider link in the sign-in methods of an account: the issuer and the subject, under the prefix of the method generation of the account, so a full recovery ends it. It has no end ([Link provider identities to accounts](account-linking.md#the-model)) | `None` |
 | `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](grants.md#set-a-budget)) | `None` |
 | `Hold` | The hold of the budget of one operation whose effect commits in a store of the application: its facts, the key of its window record, and its settlement. Its key holds a digest of the operation identity. It ends with its window, and it is not an anchor, so a restore can lose it or give an earlier settlement: the replay floor then refuses each charge of its window ([Hold a budget for an effect in your store](grants.md#hold-a-budget-for-an-effect-in-your-store)) | `None` |
@@ -274,6 +275,7 @@ index serves it without a scan of other records. The core reads these prefixes:
 | The kind byte of `Kind::Administrator` and the SHA-256 digest of a local authority: 33 bytes | The administrator bindings of the authority | The report, the issue, and the unlink of a [local authority](local-authority.md), and its open after a restore lost its record |
 | That prefix and the SHA-256 digest of the authority and an administrator: 65 bytes | The bindings of the administrator | The bootstrap, the challenge, and the recovery of a credential of a [local authority](local-authority.md) |
 | `Kind::Credential` and the current passkey prefix (33 bytes) | Current passkeys of one account and passkey site | [Manage passkeys](accounts.md) |
+| `Kind::ProviderTokens` and the digest of the current method generation (33 bytes) | Up to 16 provider grants or reservations of one account | [Full recovery](account-linking.md#recovery-and-restore) |
 | `Kind::AccountLink` and the digest of the current method generation (33 bytes) | Current provider links of one account and passkey site | [Link provider identities to accounts](account-linking.md) |
 | `Kind::Credential` and the device prefix for the issuer, account, and recovery number (33 bytes) | Connected account CLIs | [List and disconnect a CLI](cli.md#list-and-disconnect-a-cli) |
 | `Kind::AccountState` and the 32-byte scope | Newest account recovery revision or newest passkey or CLI enrollment revision | [Recover](recovery.md#recover) and [enroll a CLI](cli.md) |
@@ -289,7 +291,7 @@ Full recovery selects a new method generation, so a new passkey prefix and a new
 provider links under an earlier prefix cannot sign in.
 
 `kind.prefix_bytes()` gives the bytes of the shortest prefix that the core reads of each kind, or `None` for a kind
-that it reads with no range: 33 for `Credential`, `AccountLink`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
+that it reads with no range: 33 for `Credential`, `AccountLink`, `ProviderTokens`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
 and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, and `Workload`. No range read of the core reads a shorter
 prefix, except an authority export, which reads each kind whole. A store that partitions its keys can use the first
 `prefix_bytes` bytes of each key of a kind as its partition key, and the whole key for a kind with `None`. Then each

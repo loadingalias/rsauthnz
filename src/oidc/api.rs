@@ -1,0 +1,352 @@
+//! Scoped code sign-in and requests to one trusted resource server.
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+use core::time::Duration;
+
+use rscodec::json::{self, Profile::IJson, Slot, Str};
+use rscrypto::{ChaCha20Rng, SecretVec};
+
+use super::{
+    CONFIG_BYTES_MAX, Endpoints, Error, Issuer, NONCE_BYTES_MAX, Protection, Purpose, RelyingParty, Request, SLOTS,
+    TOKEN_RESPONSE, ascii, base64url, required, text,
+};
+use crate::cbor::Value;
+use crate::clear::cleared;
+use crate::crypto;
+use crate::custody::Custody;
+use crate::form::Form;
+use crate::jose::{self, dpop};
+use crate::passkey;
+use crate::time::Reading;
+
+const SCOPES_MAX: usize = 32;
+const METHOD_BYTES_MAX: usize = 32;
+
+pub(super) struct Profile {
+    origin: Box<str>,
+    scopes: Vec<Box<str>>,
+    id: [u8; 32],
+}
+
+fn valid(scopes: &[&str]) -> bool {
+    (1..=SCOPES_MAX).contains(&scopes.len())
+        && scopes
+            .iter()
+            .enumerate()
+            .all(|(i, scope)| crate::bridge::scope_token(scope) && *scope != "openid" && !scopes[..i].contains(scope))
+}
+
+impl RelyingParty {
+    pub(crate) fn keeps_provider_tokens(&self) -> bool {
+        self.issuers.iter().any(|issuer| issuer.api.is_some())
+    }
+
+    pub(crate) fn enable_api(&mut self, issuer: &str, origin: &str, scopes: &[&str]) -> Result<(), Error> {
+        let (index, _) = self.indexed(issuer)?;
+        let issuer = &mut self.issuers[index];
+        (issuer.api.is_none()
+            && valid(scopes)
+            && origin.len() <= CONFIG_BYTES_MAX
+            && passkey::origin_host(origin, false).is_some())
+        .ok_or(Error::Config)?;
+        let thumbprint = issuer.client.dpop.as_ref().map(|key| jose::thumbprint(&required(key)));
+        let form = Value::Array(vec![
+            Value::Text(&issuer.id),
+            Value::Text(&issuer.client_id),
+            Value::Text(origin),
+            thumbprint.as_deref().map_or(Value::Null, Value::Text),
+        ]);
+        issuer.api = Some(Profile {
+            origin: origin.into(),
+            scopes: scopes.iter().map(|scope| Box::from(*scope)).collect(),
+            id: crypto::sha256(&passkey::encode(&form)),
+        });
+        Ok(())
+    }
+}
+
+impl Profile {
+    fn allow(&self, scopes: &[&str]) -> Result<(), Error> {
+        (valid(scopes)
+            && scopes
+                .iter()
+                .all(|scope| self.scopes.iter().any(|allowed| &**allowed == *scope)))
+        .ok_or(Error::Api)
+    }
+
+    pub(super) fn purpose(&self, scopes: &[&str]) -> Result<Purpose, Error> {
+        self.allow(scopes)?;
+        Ok(Purpose::Api {
+            scope: format!("openid {}", scopes.join(" ")).into(),
+            profile: self.id,
+        })
+    }
+
+    pub(super) fn check(&self, scope: &str, profile: &[u8; 32]) -> Result<(), Error> {
+        (self.id == *profile).ok_or(Error::Api)?;
+        let scopes = scope.strip_prefix("openid ").ok_or(Error::Api)?;
+        let parts: Vec<_> = scopes.split(' ').take(SCOPES_MAX + 1).collect();
+        self.allow(&parts)
+    }
+}
+
+/// RFC 9449 section 8 requires one or more NQCHAR bytes.
+pub(super) fn check_nonce(nonce: &str) -> Result<(), Error> {
+    ((1..=NONCE_BYTES_MAX).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'))
+    .ok_or(Error::Token)
+}
+
+#[derive(Default)]
+pub(super) struct Reply<'a> {
+    pub(super) id_token: Option<String>,
+    access: Option<Str<'a>>,
+    refresh: Option<Str<'a>>,
+    expires: Option<u64>,
+    scope: Option<String>,
+}
+
+pub(super) enum Source<'a> {
+    Exchange(&'a super::Transaction),
+    Refresh(&'a Issuer),
+}
+
+impl<'a> Reply<'a> {
+    pub(super) fn read(body: &'a [u8], source: Source<'_>) -> Result<Self, Error> {
+        let (bound, retain) = match source {
+            Source::Exchange(tx) => (
+                tx.ran & Protection::Dpop.bit() != 0,
+                matches!(tx.purpose, Purpose::Api { .. }),
+            ),
+            Source::Refresh(issuer) => (issuer.client.dpop.is_some(), true),
+        };
+        let mut scratch = [Slot::EMPTY; SLOTS];
+        let (reply, kind) = json::read(body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
+            let mut reply = Reply::default();
+            let mut kind = None;
+            let mut members = reader.value().members()?;
+            while let Some((name, value)) = members.next()? {
+                if name == "id_token" {
+                    reply.id_token = Some(text(value.str()?)?);
+                } else if name == "token_type" {
+                    kind = Some(text(value.str()?)?);
+                } else if retain {
+                    if name == "access_token" {
+                        reply.access = Some(value.str()?);
+                    } else if name == "refresh_token" {
+                        reply.refresh = Some(value.str()?);
+                    } else if name == "expires_in" {
+                        reply.expires = Some(value.number()?.to_u64()?);
+                    } else if name == "scope" {
+                        reply.scope = Some(text(value.str()?)?);
+                    }
+                }
+            }
+            Ok((reply, kind))
+        })
+        .map_err(|_| Error::Token)?;
+        let kind = kind.ok_or(Error::Token)?;
+        if bound {
+            kind.eq_ignore_ascii_case("dpop")
+                .ok_or(Error::Protection(Protection::Dpop))?;
+        } else {
+            kind.eq_ignore_ascii_case("bearer").ok_or(Error::Token)?;
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn tokens(
+        &self,
+        profile: &[u8; 32],
+        scope: &str,
+        sent: Duration,
+        old: Option<&[u8]>,
+    ) -> Result<Tokens, Error> {
+        if let Some(granted) = &self.scope {
+            // Refuse a changed set, including a different set after a refresh. Scope order has no meaning.
+            (scope.split(' ').count() == granted.split(' ').count()
+                && scope.split(' ').all(|want| granted.split(' ').any(|got| got == want)))
+            .ok_or(Error::Api)?;
+        }
+        let age = self.expires.filter(|age| *age > 0).ok_or(Error::Token)?;
+        let end = sent.as_secs().checked_add(age).ok_or(Error::Token)?;
+        cleared(|| {
+            let access = secret(self.access.ok_or(Error::Token)?)?;
+            let refresh = self.refresh.map(secret).transpose()?;
+            let refresh = refresh.as_ref().map(SecretVec::as_bytes).or(old).unwrap_or_default();
+            let data = [
+                profile.as_slice(),
+                &end.to_be_bytes(),
+                scope.as_bytes(),
+                &[0],
+                access.as_bytes(),
+                &[0],
+                refresh,
+            ]
+            .concat();
+            Ok(Tokens(SecretVec::from_vec(data)))
+        })
+    }
+}
+
+fn secret(value: Str<'_>) -> Result<SecretVec, Error> {
+    let mut bytes = vec![0; value.len()];
+    if let Some(text) = value.borrowed() {
+        bytes.copy_from_slice(text.as_bytes());
+    } else {
+        value.decode(&mut bytes).map_err(|_| Error::Token)?;
+    }
+    let secret = SecretVec::from_vec(bytes);
+    (!secret.is_empty() && secret.as_bytes().iter().all(u8::is_ascii_graphic)).ok_or(Error::Token)?;
+    Ok(secret)
+}
+
+/// A single zeroizing allocation. The profile and deadline have fixed widths. No field can contain a zero byte.
+#[derive(Debug)]
+pub(crate) struct Tokens(pub(crate) SecretVec);
+
+struct Grant<'a> {
+    scope: &'a str,
+    end: Duration,
+    access: &'a [u8],
+    refresh: &'a [u8],
+}
+
+impl Tokens {
+    fn grant(&self, issuer: &Issuer) -> Result<Grant<'_>, Error> {
+        let (id, rest) = self.0.as_bytes().split_first_chunk::<32>().ok_or(Error::Record)?;
+        let (end, rest) = rest.split_first_chunk::<8>().ok_or(Error::Record)?;
+        let (scope, rest) = rest.split_once(|b| *b == 0).ok_or(Error::Record)?;
+        let (access, refresh) = rest.split_once(|b| *b == 0).ok_or(Error::Record)?;
+        let scope = core::str::from_utf8(scope).map_err(|_| Error::Record)?;
+        issuer.api()?.check(scope, id)?;
+        Ok(Grant {
+            scope,
+            end: Duration::from_secs(u64::from_be_bytes(*end)),
+            access,
+            refresh,
+        })
+    }
+}
+
+impl Issuer {
+    pub(super) fn api(&self) -> Result<&Profile, Error> {
+        self.api.as_ref().ok_or(Error::Api)
+    }
+
+    pub(super) async fn proof(
+        &self,
+        endpoints: &Endpoints,
+        target: dpop::Target<'_>,
+        nonce: Option<&str>,
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Option<String>, Error> {
+        let Some(key) = &self.client.dpop else { return Ok(None) };
+        let name = endpoints.dpop.ok_or(Error::Config)?;
+        let proof = dpop::sign(custody, key, name, target, nonce, now, random).await;
+        proof.map(Some).map_err(|error| match error {
+            dpop::Error::Custody(error) => Error::Custody(error),
+            _ => Error::Config,
+        })
+    }
+
+    pub(crate) async fn refresh_request(
+        &self,
+        tokens: &Tokens,
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Request, Error> {
+        let endpoints = self.endpoints(now)?;
+        let refresh = tokens.grant(self)?.refresh;
+        (!refresh.is_empty()).ok_or(Error::Consent)?;
+        let form = cleared(|| {
+            let mut form = Form::new(String::with_capacity(64 + 3 * refresh.len()));
+            form.pair("grant_type", "refresh_token");
+            form.pair("refresh_token", ascii(refresh));
+            SecretVec::from_vec(form.into_string().into_bytes())
+        });
+        self.token_request(&endpoints, &form, None, custody, now, random).await
+    }
+
+    pub(crate) fn refreshed(&self, tokens: &Tokens, body: &[u8], sent: Duration) -> Result<Tokens, Error> {
+        let previous = tokens.grant(self)?;
+        let reply = Reply::read(body, Source::Refresh(self))?;
+        reply.tokens(&self.api()?.id, previous.scope, sent, Some(previous.refresh))
+    }
+
+    pub(crate) async fn api_request(
+        &self,
+        tokens: &Tokens,
+        target: (&str, &str, Option<&str>),
+        custody: &dyn Custody,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<ApiRequest, Error> {
+        let (method, url, nonce) = target;
+        let origin = &self.api()?.origin;
+        ((1..=METHOD_BYTES_MAX).contains(&method.len())
+            && method.bytes().all(|b| b.is_ascii_uppercase())
+            && url.len() <= CONFIG_BYTES_MAX
+            && url.strip_prefix(&**origin).is_some_and(|path| path.starts_with('/'))
+            && url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'#')))
+        .ok_or(Error::Api)?;
+        if let Some(nonce) = nonce {
+            check_nonce(nonce)?;
+        }
+        let grant = tokens.grant(self)?;
+        (now.latest().map_err(Error::Time)? < grant.end).ok_or(Error::AccessExpired)?;
+        let endpoints = self.endpoints(now)?;
+        let digest = cleared(|| base64url(&crypto::sha256(grant.access)));
+        let target = dpop::Target {
+            method,
+            uri: url,
+            ath: Some(ascii(&digest)),
+        };
+        let dpop = self.proof(&endpoints, target, nonce, custody, now, random).await?;
+        let prefix: &[u8] = if dpop.is_some() { b"DPoP " } else { b"Bearer " };
+        let authorization = cleared(|| SecretVec::from_vec([prefix, grant.access].concat()));
+        Ok(ApiRequest {
+            authorization,
+            dpop,
+            end: grant.end,
+        })
+    }
+}
+
+/// Headers for one request to the exact method and URL passed to [`Auth::provider_request`](crate::auth::Auth::provider_request).
+/// Send both fields together over HTTPS. Never forward them on a redirect or log their values.
+pub struct ApiRequest {
+    authorization: SecretVec,
+    dpop: Option<String>,
+    pub(crate) end: Duration,
+}
+
+impl ApiRequest {
+    /// The complete `Authorization` value, including its scheme.
+    #[must_use]
+    pub fn authorization(&self) -> &[u8] {
+        self.authorization.as_bytes()
+    }
+
+    /// The `DPoP` header for a bound token.
+    #[must_use]
+    pub fn dpop(&self) -> Option<&str> {
+        self.dpop.as_deref()
+    }
+}
+
+impl fmt::Debug for ApiRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiRequest(..)")
+    }
+}

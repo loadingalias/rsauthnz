@@ -11,6 +11,10 @@ cut-over and the activation of the commit driver ([Move a store](#move-a-store))
 
 ## Before you start
 
+Use export version 3 at both ends. The signed manifest now counts sealed provider grants.
+If you have a version 2 stream, import it with the matching version before you upgrade.
+To move again, make a new export with version 3. Never edit the signed stream.
+
 - The source and the destination bindings each keep a restore journal (`Restore::Journal`).
 - The destination binding implements `rsauthnz::store::Import`, and no start opened its store. The
   [memory binding](memory-binding.md) and the file binding of `examples/storage-binding` implement it.
@@ -201,7 +205,7 @@ data, and 16 KiB more.
 
 ## Move the custody keys
 
-The store holds no secret, so the keys of the site move apart from the records, in the same stream. An `Auth` keeps
+The store holds no plaintext key or provider token. The stream carries the keys separately from the records. An `Auth` keeps
 its site secret at `auth::site_secret(rp_id)` (`Item::Secret`) in its custody, and its first issuer key at
 `auth::issuer_key(rp_id)` (`Item::Key(Algorithm::MlDsa65EcdsaP256)`) in the custody of its issuer. Both IDs come from the
 relying-party ID, so the destination has the same IDs ([The keys of a site](custody.md#the-keys-of-a-site)).
@@ -270,13 +274,18 @@ version repeats one of the source.
 | What the user had | After the move |
 | --- | --- |
 | A passkey, a session, a recovery code, an invitation, a bootstrap value, a grant, an agent | The same. A grant keeps its deadline |
+| A [provider API grant](provider-sign-in.md#request-provider-api-access) | The destination needs the original site secret, issuer, client, API origin, scopes and any bound DPoP key. The site supplies the provider keys separately. An empty refresh reservation carries no grant. |
 | A revoked session, an ended grant revision, a used recovery code or bootstrap value | It refuses, as at the source |
 | A sign-in or registration challenge, a provider login, a CLI or agent enrollment, a pairing offer, an operation approval, a bridge code or refresh family | It refuses (`export::Form::Ended`): start the ceremony again. The cut-over settled each consumption in doubt, so none is lost |
 | A signed request or DPoP proof from before the export | It refuses: the replay floor of the activation is after the export |
 
-A lookup of an operation that committed at the source finds its outcome record at the destination. The store holds
-only digests and public keys, and a custody key is only in the stream sealed to the recipient. So the stream holds no
-plaintext secret, and `Debug` of each value of the move shows no record data and no key.
+A lookup of an operation that committed at the source finds its outcome record at the destination. The stream contains no plaintext secret.
+Provider tokens stay sealed under the site secret. The recipient key protects the custody keys.
+`Debug` shows no record data or key.
+
+Use `let (auth, report) = import.finish_with_report(clock).await?;` to check the effect of the move.
+If the site secret stays behind, `report.ended_provider_grants` counts the sealed grants that need new consent.
+The old ciphertext cannot open under the new secret. The count does not cover changes to provider configuration.
 
 ## The stream
 
@@ -284,13 +293,13 @@ The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742
 
 | Item | Form |
 | --- | --- |
-| Header | `["rsauthnz.export.2", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
+| Header | `["rsauthnz.export.3", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
 | Record | `["record", key, version, end, data]`, with the end `[seconds, nanoseconds]` or null. The closed mark record comes first, then each record in key order |
 | Entry | `["entry", sequence, data]`: each journal entry after the low-water mark, in the order of the sequences |
 | Key | `["key", id, item, [encapsulation, ciphertext]]`: a custody key sealed to the recipient, or null in place of the array for a key that stays behind. `item` is 0 for a secret, else the number of the algorithm: 1 Ed25519, 2 ES256, 6 ML-DSA-65, 7 ML-DSA-65 + ECDSA P-256, 8 ML-DSA-65 + P-256, 9 SLH-DSA-SHA2-128s |
 | Last | `["signed", manifest, signature]` |
 
-The manifest is `["rsauthnz.export.manifest.2", authority, rp_id, [origin, …], generation, [sequence, link], head,
+The manifest is `["rsauthnz.export.manifest.3", authority, rp_id, [origin, …], generation, [sequence, link], head,
 time, [[kind, count, digest], …], [count, digest], [count, digest]]`. It names the values of the header again, the
 journal head, the latest time of the reading of the export, and the count and the SHA-256 digest of the items of each
 kind, of the journal entries, and of the keys. The key of the header signs it.
@@ -303,6 +312,7 @@ kind, of the journal entries, and of the keys. The key of the header signs it.
 | `export.next()`, `export.fingerprint()`, `export.report()` | The next part of the stream, the fingerprint of the issuer key, and the report after the last part |
 | `builder.import(store, &custody, with, pin)` | The `Import` of a stream into a store that no start opened |
 | `import.read(part)`, `import.finish(clock)` | Takes a part of the stream, then checks it, opens the keys, activates the store, and gives the `Auth` |
+| `import.finish_with_report(clock)` | Activates the destination and returns the `Auth` and the import report together |
 | `driver.cut_over(now)` | Closes the store for an export. A restore of the store keeps it closed |
 | `driver.reopen(now)` | Serves a closed store again, when a move stops before its activation |
 | `driver.import(&checked, now)` | Activates the destination with a restore. `Error::Unsupported` for a binding with no journal |

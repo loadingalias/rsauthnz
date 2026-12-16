@@ -297,6 +297,8 @@ pub struct RelyingParty {
     name: String,
     /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges.
     pub(crate) key: SecretBytes<32>,
+    /// The site key for sealed records when the site configures identity providers.
+    pub(crate) seal: Option<Box<crate::seal::SiteSeal>>,
     pub(crate) limits: Limits,
     /// The providers that name a passkey by its AAGUID ([`Self::with_providers`]).
     providers: &'static [Provider],
@@ -343,6 +345,7 @@ impl RelyingParty {
             related: Vec::new(),
             name: name.into(),
             key: SecretBytes::new(key),
+            seal: None,
             limits,
             providers: PROVIDERS,
         })
@@ -2272,7 +2275,7 @@ fn base64url(text: Str<'_>) -> Result<Vec<u8>, Error> {
 /// The host of `origin` in the form that a browser writes in `clientDataJSON`: `https://` and a domain name in lowercase,
 /// with a port only when it is not 443, or, when `localhost` is true, `http://` and a domain name with an optional port.
 /// A browser writes a port with no leading zero, and no default port.
-fn origin_host(origin: &str, localhost: bool) -> Option<&str> {
+pub(crate) fn origin_host(origin: &str, localhost: bool) -> Option<&str> {
     let (rest, default) = match origin.strip_prefix("https://") {
         Some(rest) => (rest, 443),
         None if localhost => (origin.strip_prefix("http://")?, 80),

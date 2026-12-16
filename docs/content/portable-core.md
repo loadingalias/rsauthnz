@@ -242,7 +242,7 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 | `rsauthnz-conformance` | None |
 | `rsauthnz-portable` | None |
 | `rscodec` | `base64`, `hex`, `json`, `std` |
-| `rscrypto` | `alloc`, `blake3`, `chacha20-rng`, `ecdsa-p256`, `ecdsa-p384`, `ed25519`, `hkdf`, `hmac`, `ml-dsa`, `mldsa65-ecdsa-p256`, `mldsa65-ed25519`, `rapidhash`, `rsa`, `sha2`, `sha3`, `slh-dsa` |
+| `rscrypto` | `alloc`, `blake3`, `chacha20-rng`, `chacha20poly1305`, `ecdsa-p256`, `ecdsa-p384`, `ed25519`, `hkdf`, `hmac`, `hpke`, `ml-dsa`, `ml-kem`, `mldsa65-ecdsa-p256`, `mldsa65-ed25519`, `rapidhash`, `rsa`, `sha2`, `sha3`, `siphash`, `slh-dsa`, `std`, `x-wing`, `x25519`, `xchacha20poly1305` |
 | `rstypes` | None |
 
 ## Support

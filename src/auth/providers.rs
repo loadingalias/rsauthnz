@@ -10,15 +10,17 @@ use rscrypto::SecretVec;
 
 use super::{Auth, Builder, Error, SignUp, authority, manage, site_id};
 use crate::account::{Account, FRESH_MAX, Fresh, Link, Name};
+use crate::cbor::Value;
 use crate::client::Client;
 use crate::custody::Custody;
-use crate::id::Principal;
+use crate::id::{AuthorityVersion, Principal};
 use crate::oidc::{self, Authorization, Binding, Callback, FetchError, Fetched, Intent, Issuer, Purpose, Refresh};
 use crate::passkey::{self, User};
 use crate::session::{Access, Identifier, Opened};
+use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
 use crate::time::Reading;
-use crate::transition::{Outcome, Recovery};
+use crate::transition::{Dependency, OperationId, Outcome, Proposal, Recovery};
 
 /// One HTTPS request to an identity provider. Use no cookies, redirects or automatic retries.
 #[derive(Debug)]
@@ -70,7 +72,7 @@ impl fmt::Debug for ProviderReply {
 pub type ProviderFetch<'a> = Pin<Box<dyn Future<Output = Result<ProviderReply, FetchError>> + Send + 'a>>;
 
 pub(super) struct Providers {
-    rp: oidc::RelyingParty,
+    pub(super) rp: oidc::RelyingParty,
     keys: Box<dyn Custody>,
     send: Box<dyn Fn(ProviderRequest<'_>) -> ProviderFetch<'_> + Send + Sync>,
 }
@@ -112,6 +114,23 @@ impl Builder {
         Ok(self)
     }
 
+    /// Allow scoped provider API sign-in for this issuer. Register one HTTPS origin without a path.
+    /// Each of the 1 to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::Issuer`] for an unknown issuer. [`oidc::Error::Config`] for an invalid or repeated registration.
+    pub fn provider_api(mut self, issuer: &str, origin: &str, scopes: &[&str]) -> Result<Self, oidc::Error> {
+        self.identity
+            .as_mut()
+            .ok_or(oidc::Error::Issuer)?
+            .rp
+            .enable_api(issuer, origin, scopes)?;
+        Ok(self)
+    }
+
     /// Enable FedCM for sign-in to a linked account. Call after [`Self::identity_providers`].
     /// Use the HTTPS configuration URL of the provider. Sign-up and linking keep their redirect flow.
     ///
@@ -135,6 +154,8 @@ impl Builder {
 pub enum ProviderAction<'a> {
     /// Sign in with a linked identity.
     SignIn,
+    /// Ask for consent to these configured scopes during code sign-in with a linked identity.
+    Api(&'a [&'a str]),
     /// Claim this name for a new account, or sign in if the identity already has a link.
     SignUp(&'a Name),
     /// Link to the account of the current session.
@@ -275,6 +296,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let account;
         let intent = match action {
             ProviderAction::SignIn => Intent::SignIn(site),
+            ProviderAction::Api(scopes) => Intent::Api(site, scopes),
             ProviderAction::SignUp(name) => {
                 (self.inner.sign_up == SignUp::Open).ok_or(Error::Closed)?;
                 self.inner
@@ -406,6 +428,125 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .release(&Outcome::Accepted(receipt))
             .map(Some)
             .ok_or(Error::Outcome(Recovery::Lookup))
+    }
+
+    async fn provider_tokens(
+        &self,
+        link: &Link,
+    ) -> Result<(AuthorityVersion, oidc::Tokens), Error<<S as Store>::Error>> {
+        let key = link.token_key();
+        let record = Store::read(&mut self.store(), &key)
+            .await
+            .map_err(Error::Store)?
+            .ok_or(oidc::Error::Consent)?;
+        let plain = self
+            .inner
+            .rp
+            .seal
+            .as_ref()
+            .and_then(|seal| seal.open(&key, &record))
+            .ok_or(oidc::Error::Consent)?;
+        Ok((record.version, oidc::Tokens(plain)))
+    }
+
+    fn api_proposal(&self, access: &Access, link: &Link, action: &str) -> Result<Proposal, Error<<S as Store>::Error>> {
+        let key = link.token_key();
+        let mut proposal = self.inner.rp.proposal(
+            OperationId::random(&mut self.random()?),
+            access.session().account(),
+            action,
+            &Value::Bytes(key.as_bytes()),
+            self.now(),
+        )?;
+        link.gate(access, &mut proposal)?;
+        Ok(proposal)
+    }
+
+    /// Authorize one request to the configured provider API. Supply the exact HTTP method in uppercase and the
+    /// absolute HTTPS URL. Send the returned headers together and immediately. Never follow a redirect.
+    /// Supply a provider nonce only for a DPoP challenge. The application owns permission for this operation.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). One keyed read, one optional signature and one
+    /// commit that checks the session, account revision, link and grant. Metadata refresh can fetch two documents.
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::Api`] for a different origin or profile, [`oidc::Error::Consent`] for an absent grant,
+    /// [`oidc::Error::AccessExpired`] for an expired token, or a custody, storage or commit failure.
+    pub async fn provider_request(
+        &self,
+        access: &Access,
+        link: &Link,
+        method: &str,
+        url: &str,
+        nonce: Option<&str>,
+    ) -> Result<oidc::ApiRequest, Error<<S as Store>::Error>> {
+        let mut proposal = self.api_proposal(access, link, "oidc.api.use")?;
+        let providers = self.identity()?;
+        let issuer = providers.rp.issuer(link.issuer()).ok_or(oidc::Error::Issuer)?;
+        let (version, tokens) = self.provider_tokens(link).await?;
+        providers.refresh(issuer.id(), &*self.inner.clock).await?;
+        let request = issuer
+            .api_request(
+                &tokens,
+                (method, url, nonce),
+                &*providers.keys,
+                self.now(),
+                &mut self.random()?,
+            )
+            .await?;
+        proposal.read(Dependency::Version(link.token_key(), version))?;
+        proposal.until(request.end);
+        self.slot().await?.commit(proposal, Plan::default(), self.now()).await?;
+        Ok(request)
+    }
+
+    async fn replace_tokens(
+        &self,
+        link: &Link,
+        previous: &AuthorityVersion,
+        tokens: Option<&oidc::Tokens>,
+        mut proposal: Proposal,
+    ) -> Result<AuthorityVersion, Error<<S as Store>::Error>> {
+        let mut slot = self.slot().await?;
+        let (_, driver, random) = slot.parts();
+        let (version, plan) =
+            self.inner
+                .rp
+                .token_write(link.token_key(), Some(previous), tokens, driver, random, &mut proposal)?;
+        slot.commit(proposal, plan, self.now()).await?;
+        Ok(version)
+    }
+
+    /// Refresh one link. Reserve its refresh token before the request. Only the holder of the reservation can
+    /// replace the grant. A lost response or an interrupted refresh requires new consent. Never retry automatically.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). One read, up to two document fetches, one
+    /// token request and two commits. No network request holds a commit driver.
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::Consent`] without a refresh token. [`oidc::Error::RefreshUnknown`] for a lost reply.
+    /// A provider refusal, a malformed reply or a changed link cannot restore the old grant.
+    pub async fn refresh_provider(&self, access: &Access, link: &Link) -> Result<(), Error<<S as Store>::Error>> {
+        let reserve = self.api_proposal(access, link, "oidc.api.reserve")?;
+        let providers = self.identity()?;
+        let issuer = providers.rp.issuer(link.issuer()).ok_or(oidc::Error::Issuer)?;
+        let (version, tokens) = self.provider_tokens(link).await?;
+        providers.refresh(issuer.id(), &*self.inner.clock).await?;
+        let request = issuer
+            .refresh_request(&tokens, &*providers.keys, self.now(), &mut self.random()?)
+            .await?;
+        let reserved = self.replace_tokens(link, &version, None, reserve).await?;
+        let sent = self.now().earliest().map_err(oidc::Error::Time)?;
+        let reply = (providers.send)(ProviderRequest::Post(&request))
+            .await
+            .map_err(|_| oidc::Error::RefreshUnknown)?;
+        (reply.status == 200).ok_or(oidc::Error::Consent)?;
+        let next = issuer.refreshed(&tokens, reply.body.as_bytes(), sent)?;
+        let replace = self.api_proposal(access, link, "oidc.api.refresh")?;
+        self.replace_tokens(link, &reserved, Some(&next), replace).await?;
+        Ok(())
     }
 
     /// The provider identities of the account of an authenticated session.

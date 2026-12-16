@@ -179,7 +179,14 @@ fn thumbprint(jwk: &Jwk<'_>, algorithm: Algorithm) -> Result<[u8; 32], Error> {
     Ok(crypto::sha256(required.as_bytes()))
 }
 
-/// The DPoP proof of the key of `handle` in `custody`, with the JOSE name `name`, for a `POST` to `uri` at `now`: its
+/// Only a resource request binds an access token.
+pub(crate) struct Target<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) uri: &'a str,
+    pub(crate) ath: Option<&'a str>,
+}
+
+/// The DPoP proof of the key of `handle` in `custody`, with the JOSE name `name`, for `target` at `now`. Its
 /// header holds the public key, and its claims a random `jti`, `htm`, `htu` (`uri` with no query and no fragment),
 /// `iat`, and `nonce` when the server gave one. A request with no access token has no `ath`.
 ///
@@ -190,7 +197,7 @@ pub(crate) async fn sign(
     custody: &dyn Custody,
     handle: &Handle,
     name: &str,
-    uri: &str,
+    target: Target<'_>,
     nonce: Option<&str>,
     now: Reading,
     random: &mut ChaCha20Rng,
@@ -199,10 +206,13 @@ pub(crate) async fn sign(
     let header = format!(r#"{{"alg":"{name}","typ":"{TYP}","jwk":{jwk}}}"#);
     let jti = super::jti(random);
     let iat = now.estimate().as_secs();
-    let htu = uri.split(['?', '#']).next().unwrap_or_default();
+    let htu = target.uri.split(['?', '#']).next().unwrap_or_default();
     let claims = super::object(PROOF_BYTES_MAX, |claims| {
         claims.member("jti").str(&jti)?;
-        claims.member("htm").str("POST")?;
+        claims.member("htm").str(target.method)?;
+        if let Some(ath) = target.ath {
+            claims.member("ath").str(ath)?;
+        }
         claims.member("htu").str(htu)?;
         claims.member("iat").u64(iat)?;
         nonce.map_or(Ok(()), |nonce| claims.member("nonce").str(nonce))

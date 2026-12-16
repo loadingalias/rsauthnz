@@ -229,6 +229,8 @@ pub enum Kind {
     /// of the hold, so one range gives the open holds of an agent, of an owner, or of the site. It ends at the
     /// deadline of the hold, and the settlement of the hold ends it before. It is not an anchor.
     OpenHold = 41,
+    /// The sealed credentials of one provider link. A refresh reservation has no credentials.
+    ProviderTokens = 42,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -243,7 +245,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 42] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -285,6 +287,7 @@ impl Kind {
         Self::AccountLink,
         Self::Hold,
         Self::OpenHold,
+        Self::ProviderTokens,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -329,7 +332,8 @@ impl Kind {
             | Self::Budget
             | Self::AccountLink
             | Self::Hold
-            | Self::OpenHold => None,
+            | Self::OpenHold
+            | Self::ProviderTokens => None,
         }
     }
 
@@ -339,7 +343,10 @@ impl Kind {
     /// The keys of the other kinds hold fresh random bytes or a fresh counter value.
     #[must_use]
     pub const fn repeats(&self) -> bool {
-        matches!(self, Self::Grant | Self::Agent | Self::Name | Self::Account)
+        matches!(
+            self,
+            Self::Grant | Self::Agent | Self::Name | Self::Account | Self::ProviderTokens
+        )
     }
 
     /// Whether the end of a record of this kind writes the dead-version record of its key ([`Kind::Ended`]): a kind
@@ -367,6 +374,7 @@ impl Kind {
             self,
             Self::ProviderLink
                 | Self::AccountLink
+                | Self::ProviderTokens
                 | Self::Agent
                 | Self::ReplayFloor
                 | Self::Intent
@@ -391,8 +399,8 @@ impl Kind {
     /// range from one place:
     ///
     /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the provider links of an
-    ///   account ([`Kind::AccountLink`]), the revisions of an account ([`Kind::AccountState`]), and the administrator
-    ///   bindings of an authority ([`Kind::Administrator`]).
+    ///   account ([`Kind::AccountLink`]), its provider grants ([`Kind::ProviderTokens`]), the account revisions
+    ///   ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
     /// - 17 bytes: the agents and the grants of an owner ([`Kind::Grant`]) and the sessions of an account
     ///   ([`Kind::Session`]).
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
@@ -407,7 +415,9 @@ impl Kind {
     #[must_use]
     pub const fn prefix_bytes(&self) -> Option<usize> {
         match self {
-            Self::Credential | Self::AccountLink | Self::AccountState | Self::Administrator => Some(33),
+            Self::Credential | Self::AccountLink | Self::AccountState | Self::Administrator | Self::ProviderTokens => {
+                Some(33)
+            }
             Self::Grant | Self::Session => Some(17),
             Self::Intent | Self::Turn | Self::Issuer | Self::Workload | Self::OpenHold => Some(1),
             Self::ProviderLink

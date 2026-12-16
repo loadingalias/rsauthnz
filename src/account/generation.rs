@@ -180,6 +180,11 @@ impl Epoch {
         store::prefix(Kind::AccountLink, &self.methods_digest())
     }
 
+    /// The sealed grants of the same method generation as the provider links.
+    pub(crate) fn token_prefix(&self) -> Key {
+        store::prefix(Kind::ProviderTokens, &self.methods_digest())
+    }
+
     /// The key of the provider link of the pair with the digest `pair` in the method generation.
     pub(crate) fn link(&self, pair: &[u8; 32]) -> Key {
         Key::new(&[self.link_prefix().as_bytes(), pair].concat()).expect("a link key has 65 bytes")

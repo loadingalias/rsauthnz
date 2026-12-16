@@ -576,7 +576,7 @@ fn portless(uri: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether `text` is a scope value of 1 to 64 characters of RFC 6749, section 3.3.
-fn scope_token(text: &str) -> bool {
+pub(crate) fn scope_token(text: &str) -> bool {
     (1..=64).contains(&text.len())
         && text
             .bytes()
