@@ -4,10 +4,11 @@
 PostgreSQL 15 and later. It uses the owned client `rspostgres`, with TLS and SCRAM-SHA-256 with channel binding, so no
 C enters the closure. The crate is not published yet.
 
-The binding passes each case of the [conformance suite](conformance.md) on PostgreSQL 15 and 19, and an authority
-[export](export.md) moves between it and the memory binding. It declares no crash injection, so the suite skips its 4
-crash cases (`LostResponse`, `FailedSync`, `CrashPoints`, and `RestoreCompletions`). Kills of the real database and
-process at each commit point give that evidence on Linux, and that evidence is not recorded yet.
+The binding passes the applicable cases of the [conformance suite](conformance.md) on PostgreSQL 15 and 19.
+An authority [export](export.md) moves between it and the memory binding.
+The suite skips four cases because the binding cannot inject crashes.
+These cases are `LostResponse`, `FailedSync`, `CrashPoints`, and `RestoreCompletions`.
+A separate [crash recovery test](#crash-recovery) stops the writer and the database.
 
 ## Set up the two databases
 
@@ -161,6 +162,36 @@ windows must both commit.
 
 The bounds of the declaration are `RECORD_BYTES_MAX` (1,000,000 bytes, so one row fits a message of the client),
 `COMMIT_ITEMS_MAX` (4,096 records), and `COMMIT_BYTES_MAX` (1 GiB, the largest message of PostgreSQL).
+
+## Crash recovery
+
+A journal append commits before it returns. The next `sync` checks the store instance.
+If the writer stops after the store commit and before the creation entry, a lookup can return `Unknown`.
+Use the original handle to [recover the lost reply](servers.md#recover-a-lost-reply). Do not submit the enrollment again.
+
+The durability test stops the writer and PostgreSQL at nine points during two enrollments.
+It stops after the first receipt and the reservation. It stops after each of two journal appends and each sync.
+It also stops after the store commit, the release, and the final receipt.
+It checks the records and replays the journal before the driver can repair the store.
+It then checks the receipts, recovers an interrupted enrollment, and restores the sign-in methods from the journal alone.
+
+On 2026-12-16, PostgreSQL 15.20 and 19.0 passed all nine points on each Linux host.
+Debian 12 ran on x86_64. Ubuntu 26.04 ran on aarch64. Both used ext4 on disk.
+All acknowledged sign-in methods survived. Each journal replay succeeded, and the driver served again.
+On Debian, a test build that acknowledged an uncommitted journal write failed at the first receipt.
+
+The test uses two databases in one cluster. It covers process crashes with `fsync=on` and `synchronous_commit=on`.
+It does not cover a power loss or the loss of a host. Use separate failure domains in production.
+
+To repeat the test on Linux, install PostgreSQL 15 and 19 in `/usr/lib/postgresql/<version>/bin`.
+Use a disk directory for `TMPDIR`. Run the command as a non-root user from the repository root.
+
+```sh
+TMPDIR=/var/tmp cargo xtask test -p rsauthnz-postgres --test conformance --run-ignored only \
+  -E 'test(acknowledged_anchors_survive_each_commit_point)' --success-output immediate
+```
+
+The test prints each server version and each stop point. Check for one passing test and nine points per version.
 
 ## Restore a snapshot
 

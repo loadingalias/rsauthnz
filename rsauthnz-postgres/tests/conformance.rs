@@ -28,6 +28,8 @@ use rspostgres::{ChannelBinding, Limits, Param, Password, Pool};
 
 #[path = "../../rspostgres/tests/cluster/mod.rs"]
 mod cluster;
+#[path = "durability/mod.rs"]
+mod durability;
 #[path = "../../bench/tenant.rs"]
 mod tenant;
 #[path = "tenants/mod.rs"]

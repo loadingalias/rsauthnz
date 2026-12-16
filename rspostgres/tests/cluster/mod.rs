@@ -36,7 +36,8 @@ pub(crate) const ECDSA: Option<(&[u8], &[u8])> = Some((
 /// A running cluster, which stops and leaves no file at its drop.
 pub(crate) struct Cluster {
     dir: PathBuf,
-    server: Child,
+    command: Command,
+    server: Option<Child>,
     port: u16,
 }
 
@@ -64,7 +65,7 @@ impl Cluster {
         let initdb = Command::new(bin.join("initdb"))
             .arg("-D")
             .arg(&data)
-            .args(["-U", "postgres", "--auth=scram-sha-256", "-E", "UTF8", "--no-sync"])
+            .args(["-U", "postgres", "--auth=scram-sha-256", "-E", "UTF8"])
             .arg(format!("--pwfile={}", password.display()))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -94,8 +95,9 @@ impl Cluster {
         }
         let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr());
         let port = free.expect("a free loopback port").port();
-        let log = dir.join("log");
-        let server = Command::new(bin.join("postgres"))
+        let mut command = Command::new(bin.join("postgres"));
+        command
+            .env("LC_MESSAGES", "C")
             .arg("-D")
             .arg(&data)
             .args(["-c", &format!("port={port}"), "-c", "listen_addresses=127.0.0.1"])
@@ -106,21 +108,57 @@ impl Cluster {
                 &format!("ssl={ssl}"),
             ])
             .args(options)
-            .stdout(Stdio::null())
-            .stderr(File::create(&log).expect("the log of the server"))
-            .spawn()
-            .expect("the server");
-        let cluster = Self { dir, server, port };
+            .stdout(Stdio::null());
+        let mut cluster = Self {
+            dir,
+            command,
+            server: None,
+            port,
+        };
+        cluster.launch();
+        cluster
+    }
+
+    /// Start the same data directory with the same options. Read only this start's log.
+    pub(crate) fn launch(&mut self) {
+        assert!(self.server.is_none());
+        self.server = Some(
+            self.command
+                .stderr(File::create(self.dir.join("log")).expect("the log of the server"))
+                .spawn()
+                .expect("the server"),
+        );
         let start = Instant::now();
-        while !cluster.log().contains("ready to accept connections") {
+        while !self.log().contains("ready to accept connections") {
             assert!(
-                start.elapsed() < PATIENCE,
-                "PostgreSQL {version} did not start: {}",
-                cluster.log()
+                start.elapsed() < PATIENCE
+                    && self
+                        .server
+                        .as_mut()
+                        .expect("the server")
+                        .try_wait()
+                        .expect("status")
+                        .is_none(),
+                "PostgreSQL did not start: {}",
+                self.log()
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        cluster
+    }
+
+    pub(crate) fn stop(&mut self, signal: &str) {
+        let Some(mut server) = self.server.take() else { return };
+        if server.try_wait().expect("status").is_some() {
+            return;
+        }
+        let stopped = Command::new("/bin/kill")
+            .args([signal, &server.id().to_string()])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !stopped {
+            drop(server.kill());
+        }
+        drop(server.wait());
     }
 
     pub(crate) fn log(&self) -> String {
@@ -135,15 +173,7 @@ impl Cluster {
 impl Drop for Cluster {
     fn drop(&mut self) {
         // The fast shutdown, which ends each connection and removes the shared memory of the cluster.
-        let pid = self.server.id().to_string();
-        let stopped = Command::new("/bin/kill")
-            .args(["-INT", &pid])
-            .status()
-            .is_ok_and(|status| status.success());
-        if !stopped {
-            drop(self.server.kill());
-        }
-        drop(self.server.wait());
+        self.stop("-INT");
         drop(fs::remove_dir_all(&self.dir));
     }
 }
