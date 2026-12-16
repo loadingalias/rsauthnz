@@ -15,6 +15,9 @@ The records live in the store database. The restore journal and the store instan
 in another failure domain: a restore of a snapshot of the store database must not also restore the journal
 ([Restore journal](restore.md)). Put the journal database on another host or cluster, with its own backups.
 
+If your TLS client used `roots: &roots`, set `trust: rsnetwork::tls::Trust::Roots(&roots)` in `ClientOptions`.
+The client still trusts only the certificates you supply. The `rspostgres::tokio` example shows the complete configuration.
+
 1. Make a role for the binding in each database. The client accepts only SCRAM-SHA-256 over TLS.
 2. Make one bounded pool for each database. Each store of a server takes its connections from these two pools, so a
    store owns no connection.

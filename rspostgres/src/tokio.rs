@@ -18,7 +18,7 @@
 //!     let slot = Layout::array::<u8>(tls::RECORD_BYTES_MAX)?;
 //!     let pools = Pools::new(&budget, NonZeroU32::new(16).ok_or("no slot")?, slot);
 //!     let options = ClientOptions {
-//!         roots: &[CertificateDer::from(ca)],
+//!         trust: tls::Trust::Roots(&[CertificateDer::from(ca)]),
 //!         identity: None,
 //!         protocols: &[],
 //!         resumption: Resumption::Off,

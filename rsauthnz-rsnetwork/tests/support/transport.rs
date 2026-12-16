@@ -18,7 +18,7 @@ use rsnetwork::host::Io as _;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, KeyExchangeProfile, Limits,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, UnixTime,
+    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Trust, UnixTime,
 };
 
 const TURN_LIMIT: usize = 32;
@@ -51,7 +51,7 @@ impl Pair {
         let budget = Budget::new(NonZeroU64::new(1 << 24).expect("positive budget"));
         let client = ClientConfig::with_key_exchange(
             ClientOptions {
-                roots: &[CertificateDer::from(include_bytes!("ca.der").to_vec())],
+                trust: Trust::Roots(&[CertificateDer::from(include_bytes!("ca.der").as_slice())]),
                 identity: None,
                 protocols: &[b"native"],
                 resumption: Resumption::Off,

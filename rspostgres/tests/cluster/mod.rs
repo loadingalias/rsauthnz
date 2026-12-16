@@ -154,7 +154,7 @@ pub(crate) fn tls(ca: &[u8]) -> Tls {
     let slot = Layout::array::<u8>(tls::RECORD_BYTES_MAX).expect("the layout of a record");
     let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
     let options = ClientOptions {
-        roots: &[CertificateDer::from(ca.to_vec())],
+        trust: tls::Trust::Roots(&[CertificateDer::from(ca)]),
         identity: None,
         protocols: &[],
         resumption: Resumption::Off,

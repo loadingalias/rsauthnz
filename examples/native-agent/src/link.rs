@@ -29,7 +29,7 @@ use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, KeyExchangeProfile, Limits, Resumption, Stream,
-    StreamLimits, TimeProvider, UnixTime,
+    StreamLimits, TimeProvider, Trust, UnixTime,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -364,7 +364,7 @@ pub fn client(root: Vec<u8>, clock: &Clock, seed: [u8; 32]) -> Result<ClientConf
     let budget = budget();
     let roots = [CertificateDer::from(root)];
     let options = ClientOptions {
-        roots: &roots,
+        trust: Trust::Roots(&roots),
         identity: None,
         protocols: &[PROTOCOL],
         resumption: Resumption::Off,
