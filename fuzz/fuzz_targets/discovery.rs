@@ -1,6 +1,7 @@
 //! OpenID discovery: `oidc::RelyingParty::install` of an untrusted discovery document, and of an untrusted key set
 //! after a fixed discovery document. The first byte of the input selects the document; the rest is its body. A
-//! discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`.
+//! discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`, and a key set over 128 KiB
+//! refuses.
 #![no_main]
 
 use core::time::Duration;
@@ -14,7 +15,7 @@ use rsauthnz::oidc::{
     RelyingParty, ResponseMode, Security,
 };
 use rsauthnz::trust::Freshness;
-use rsauthnz_fuzz::now;
+use rsauthnz_fuzz::{KEY_SET_BYTES_MAX, now};
 
 /// The issuer of the seeds.
 const ISSUER: &str = "https://a.example";
@@ -72,6 +73,9 @@ fuzz_target!(|input: &[u8]| {
         }
     } else {
         install(&mut rp, DISCOVERY).expect("the discovery document of the target");
-        let _ = install(&mut rp, body);
+        let installed = install(&mut rp, body);
+        if body.len() > KEY_SET_BYTES_MAX {
+            assert!(installed.is_err(), "a key set over the bound passed its limit");
+        }
     }
 });

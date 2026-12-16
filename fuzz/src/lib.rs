@@ -1,12 +1,24 @@
 //! The shared setup of the fuzz targets of rsauthnz: the trusted key of the seeds, the time of each check, the limits
-//! that a fuzz input draws, and the check that no signature work ran.
+//! that a fuzz input draws, the check that no signature work ran, the provider that signs an input, and a relying
+//! party with a committed login.
 
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId, Operation, Report};
+use rsauthnz::id::{Id, Principal, Workload};
+use rsauthnz::jose;
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::oidc::{Authorization, Binding, Intent, Issuer, RelyingParty};
+use rsauthnz::store::driver::{Answer, Driver};
+use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rscrypto::auth::Ed25519SecretKey;
+use rscrypto::{ChaCha20Rng, SecretBytes};
 
 /// The Ed25519 public key of the secret key `[1; 32]`, which signed the credential and the JWT of `seeds/`.
 pub const ISSUER: [u8; 32] = [
@@ -42,6 +54,9 @@ pub fn now() -> Reading {
     )
 }
 
+/// The most bytes of a JWK set, which `jose` reads but does not export.
+pub const KEY_SET_BYTES_MAX: usize = 128 * 1024;
+
 /// The length of the limits at the end of a fuzz input ([`drawn`]).
 pub const LIMITS_BYTES: usize = 8;
 
@@ -67,4 +82,149 @@ pub fn drawn(data: &[u8]) -> Option<(&[u8], Limits)> {
 #[must_use]
 pub fn untouched(budget: &SignatureBudget, limits: &Limits) -> bool {
     budget.remaining() == limits.signature_checks
+}
+
+/// The signature of `message` by the secret key `[1; 32]` of [`ISSUER`].
+fn sign(message: &[u8]) -> [u8; 64] {
+    Ed25519SecretKey::from_bytes([1; 32]).sign(message).to_bytes()
+}
+
+/// The compact JWT of `claims` with the type `typ`, which the key `k1` of `seeds/jose/key-set` signs: the provider of
+/// a target. `None` if the token would pass `jose::TOKEN_BYTES_MAX`.
+#[must_use]
+pub fn signed(typ: Option<&str>, claims: &[u8]) -> Option<String> {
+    let input = jose::signing_input(Algorithm::Ed25519, Some("k1"), typ, claims).ok()?;
+    Some(jose::compact(&input, &sign(input.as_bytes())))
+}
+
+/// The custody of the client of a target. It signs with the secret key of [`ISSUER`], and holds no other item.
+pub struct Keys;
+
+impl Custody for Keys {
+    fn report(&self) -> Report {
+        Report {
+            owner: "the fuzz target",
+            plaintext: "the fuzz target",
+            zeroization: "none",
+            recovery: "none",
+            isolation: Isolation::User,
+        }
+    }
+
+    fn enroll<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
+    }
+
+    fn rotate<'a>(&'a self, _: &'a Handle, _: KeyId, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
+    }
+
+    fn sign<'a>(
+        &'a self,
+        _: &'a Handle,
+        _: Algorithm,
+        message: &'a [u8],
+        _: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async move { Ok(sign(message).to_vec()) })
+    }
+
+    fn delete(&self, _: KeyId) -> Operation<'_, ()> {
+        Box::pin(async { Err(custody::Error::Unknown) })
+    }
+
+    fn secret<'a>(&'a self, _: KeyId, _: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
+        Box::pin(async { Err(custody::Error::Unknown) })
+    }
+
+    fn key<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
+        Box::pin(async { Err(custody::Error::Algorithm) })
+    }
+}
+
+/// The output of `future`. Each future of the memory binding and of [`Keys`] is ready at its first poll.
+///
+/// # Panics
+///
+/// If `future` waits.
+pub fn ready<F: Future>(future: F) -> F::Output {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => panic!("the memory binding does no I/O"),
+    }
+}
+
+/// A relying party on the memory binding, for the targets that read a login transaction.
+pub struct Site {
+    /// The relying party.
+    pub rp: RelyingParty,
+    /// The store of its login transactions.
+    pub memory: Memory,
+    /// The random source of its starts and its token requests.
+    pub random: ChaCha20Rng,
+    driver: Driver,
+}
+
+impl Site {
+    /// The relying party of `issuers` on an empty memory binding, with its commit driver started at [`now`].
+    ///
+    /// # Panics
+    ///
+    /// If `issuers` is not a valid list of a relying party.
+    #[must_use]
+    pub fn new(issuers: Vec<Issuer>) -> Self {
+        let memory = Memory::new(Schedule::None);
+        let mut random = ChaCha20Rng::from_seed([5; 32]);
+        let profile = Profile::new(memory.declaration()).expect("a profile");
+        let driver = Driver::new(profile, Limits::default(), &mut random).expect("a driver");
+        let authority = Id::new("acme", "oidc").expect("an identifier");
+        let rp = RelyingParty::new(authority, issuers, Limits::default()).expect("a relying party");
+        let mut site = Self {
+            rp,
+            memory,
+            random,
+            driver,
+        };
+        site.driver.start(now());
+        site.run();
+        site
+    }
+
+    fn run(&mut self) {
+        ready(self.driver.run(&mut self.memory)).expect("the driver takes the output");
+    }
+
+    /// Commits a login with `issuer` at [`now`], and gives its binding and the address of its authorization request.
+    ///
+    /// # Panics
+    ///
+    /// If the start refuses, the commit is not accepted, or the request is pushed.
+    pub fn login(&mut self, issuer: &str) -> (Binding, String) {
+        let site = Principal::Workload(Id::<Workload>::new("acme", "app").expect("an identifier"));
+        let start = self
+            .rp
+            .start(issuer, Intent::SignIn(site), None, &Keys, now(), &mut self.random);
+        let (proposal, plan, login) = ready(start).expect("a start");
+        let ticket = self.driver.submit(proposal, plan).expect("a submission");
+        self.run();
+        let Some(Answer::Outcome(outcome)) = self.driver.take(ticket) else {
+            panic!("the commit gave no outcome");
+        };
+        let Some((binding, Authorization::Redirect(url))) = login.release(&outcome) else {
+            panic!("the start gave no address");
+        };
+        (binding, url)
+    }
+}
+
+/// The value of the parameter `name` of the address `url` of an authorization request.
+///
+/// # Panics
+///
+/// If `url` has no such parameter.
+#[must_use]
+pub fn parameter<'a>(url: &'a str, name: &str) -> &'a str {
+    url.split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        .expect("a parameter of the request")
 }

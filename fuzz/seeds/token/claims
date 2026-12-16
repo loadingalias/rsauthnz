@@ -1,0 +1,1 @@
+{"iss":"https://a.example","aud":"client-a","sub":"248289761001","iat":1800000100,"exp":1800000400,"auth_time":1800000090,"sid":"browser","acr":"urn:mace:incommon:iap:silver","amr":["pwd","otp"]}

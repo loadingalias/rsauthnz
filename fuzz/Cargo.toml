@@ -19,6 +19,8 @@ link = ["libfuzzer-sys/link_libfuzzer"]
 [dependencies]
 libfuzzer-sys = { version = "=0.4.13", default-features = false }
 rsauthnz = { path = ".." }
+# The memory binding, for the targets `callback` and `token`, which read a login transaction of a store.
+rsauthnz-conformance = { path = "../rsauthnz-conformance" }
 # The PostgreSQL client, and the SCRAM of a server that knows the password, for the target `postgres`.
 rspostgres = { path = "../rspostgres" }
 rscodec = { version = "0.1.0", default-features = false, features = ["base64", "std"] }
@@ -141,6 +143,20 @@ bench = false
 [[bin]]
 name = "logout"
 path = "fuzz_targets/logout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "callback"
+path = "fuzz_targets/callback.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
 test = false
 doc = false
 bench = false

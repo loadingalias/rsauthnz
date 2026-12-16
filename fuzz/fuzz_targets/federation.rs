@@ -15,15 +15,12 @@ use rsauthnz::oidc::{
     ResponseMode, Security, TrustAnchor,
 };
 use rsauthnz::trust::Freshness;
-use rsauthnz_fuzz::{ISSUER, now};
-use rscrypto::auth::Ed25519SecretKey;
+use rsauthnz_fuzz::{ISSUER, now, signed};
 
 const OP: &str = "https://a.example";
 
 fn sign(body: &[u8]) -> Option<String> {
-    let input = jose::signing_input(Algorithm::Ed25519, Some("k1"), Some("entity-statement+jwt"), body).ok()?;
-    let key = Ed25519SecretKey::from_bytes([1; 32]);
-    Some(jose::compact(&input, &key.sign(input.as_bytes()).to_bytes()))
+    signed(Some("entity-statement+jwt"), body)
 }
 
 static LEAF: LazyLock<String> = LazyLock::new(|| sign(include_bytes!("../seeds/federation/leaf")).expect("leaf"));

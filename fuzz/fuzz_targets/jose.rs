@@ -1,12 +1,13 @@
 //! JOSE: `jose::Profile::verify_jwt` of an untrusted compact token, and `jose::Profile::with_key_set` of an untrusted
-//! key set, with the default limits. A token over `TOKEN_BYTES_MAX` refuses at its limit.
+//! key set, with the default limits. A token over `TOKEN_BYTES_MAX` refuses at its limit, and a key set over 128 KiB
+//! refuses.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::jose::{self, Error, Kind, TOKEN_BYTES_MAX};
 use rsauthnz::limits::Limits;
-use rsauthnz_fuzz::{issuer, now};
+use rsauthnz_fuzz::{KEY_SET_BYTES_MAX, issuer, now};
 
 fuzz_target!(|input: &[u8]| {
     let profile = jose::Profile::new(
@@ -27,5 +28,8 @@ fuzz_target!(|input: &[u8]| {
             );
         }
     }
-    let _ = profile.with_key_set(input);
+    let keyed = profile.with_key_set(input);
+    if input.len() > KEY_SET_BYTES_MAX {
+        assert!(keyed.is_err(), "a key set over the bound passed its limit");
+    }
 });

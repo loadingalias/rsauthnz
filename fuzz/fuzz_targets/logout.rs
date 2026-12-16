@@ -5,13 +5,11 @@ use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
     ClientAuth, Config, Dpop, IssParameter, Issuer, Jar, Jarm, LOGOUT_BYTES_MAX, Metadata, Par, ResponseMode, Security,
 };
-use rsauthnz_fuzz::now;
-use rscrypto::auth::Ed25519SecretKey;
+use rsauthnz_fuzz::{now, signed};
 
 static PROVIDER: LazyLock<Issuer> = LazyLock::new(|| {
     let config = Config {
@@ -45,12 +43,9 @@ fuzz_target!(|body: &[u8]| {
     if body.len() > LOGOUT_BYTES_MAX {
         assert!(checked.is_err(), "accepted an oversized logout form");
     }
-    if body.len() <= jose::TOKEN_BYTES_MAX
-        && body.first() == Some(&b'{')
-        && let Ok(input) = jose::signing_input(Algorithm::Ed25519, Some("k1"), Some("logout+jwt"), body)
+    if body.first() == Some(&b'{')
+        && let Some(jwt) = signed(Some("logout+jwt"), body)
     {
-        let key = Ed25519SecretKey::from_bytes([1; 32]);
-        let jwt = jose::compact(&input, &key.sign(input.as_bytes()).to_bytes());
         let _ = PROVIDER.verify_logout(format!("logout_token={jwt}").as_bytes(), now());
     }
 });

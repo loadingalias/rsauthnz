@@ -12,11 +12,13 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `cose` | `cose::Key::decode`, `cose::Sign1::decode` and `Sign1::verify`, `cose::Profile::verify` | With drawn limits: an input over `Limits::bytes` refuses, and a decode or a limit that refuses does no signature work. A signature check runs only for a `Sign1` that decodes |
 | `credential` | `credential::Profile::verify` | With drawn limits: an artifact over `credential::MAX_BYTES` refuses with `Error::Size`, an artifact over `Limits::bytes` refuses, and a decode or a limit that refuses does no signature work |
 | `passkey` | `passkey::Response::parse`, `RelyingParty::verify`, `passkey::Assertion::parse` | A response over 64 KiB refuses |
-| `jose` | `jose::Profile::verify_jwt`, `jose::Profile::with_key_set` | A token over `jose::TOKEN_BYTES_MAX` refuses with `Error::Limit` |
+| `jose` | `jose::Profile::verify_jwt`, `jose::Profile::with_key_set` | A token over `jose::TOKEN_BYTES_MAX` refuses with `Error::Limit`. A key set over 128 KiB refuses |
 | `document` | `bridge::Document::parse` | A client metadata document over `bridge::DOCUMENT_BYTES_MAX` refuses with `DocumentError::Size`. Each input is also a client identifier |
 | `federation` | `oidc::RelyingParty::install` | A statement over `jose::TOKEN_BYTES_MAX` refuses. The target signs JSON inputs at each position in a direct chain. |
 | `logout` | `oidc::Issuer::verify_logout` | A form over `LOGOUT_BYTES_MAX` refuses. The target also signs JSON inputs to exercise the verified claims reader. |
-| `discovery` | `oidc::RelyingParty::install` | The first byte selects the document. A discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`. A key set installs after a fixed discovery document |
+| `discovery` | `oidc::RelyingParty::install` | The first byte selects the document. A discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`. A key set installs after a fixed discovery document, and a key set over 128 KiB refuses |
+| `callback` | `oidc::RelyingParty::callback` | A form over `oidc::CALLBACK_BYTES_MAX` refuses with `Error::Malformed`, for an issuer of plain responses and for an issuer of signed responses (JARM). The target also gives each input after the state of its login, and signs a JSON input as the claims of a signed response |
+| `token` | `oidc::Exchange::finish` | A body over `oidc::TOKEN_RESPONSE_BYTES_MAX` refuses with `Error::Token`, as the answer `200` and as the refusal `400` of a token request with a DPoP proof. The target also signs a JSON input as the claims of an ID token, after the nonce of its login |
 | `x509` | `x509::Certificate::parse`, `Certificate::verify`, `Certificate::timestamps` | An input over `CERTIFICATE_BYTES_MAX` refuses with `Error::Bytes`. A signature check runs only for a certificate that parses. A timestamp list with no trusted log gives no timestamp and does no signature work |
 | `session` | `session::Identifier::parse` | A cookie value of another length than `IDENTIFIER_CHARS` refuses |
 | `bootstrap` | `local::Bootstrap::parse` | No input panics |
@@ -34,6 +36,10 @@ work ran, and the targets read it from outside the crate.
 Each target also fails on a panic, on a report of AddressSanitizer, and on one allocation of more than 16 MB. The
 JSON reader and base64url are rscodec's, and rscodec fuzzes them. The `passkey`, `jose`, and `session` targets give
 their input to the core entry points that call them.
+
+The `callback` and `token` targets start one login on the memory binding of `rsauthnz-conformance`, and each input
+uses that login. Each target stops at its start if a seed with valid claims does not pass. The `token` target reads no
+access token and no refresh token: only an API sign-in of `Auth` keeps them.
 
 ## Drawn limits
 
@@ -61,6 +67,41 @@ tests of the crate check these bounds in each run. `a_response_over_64_kib_refus
 `a_key_set_over_128_kib_refuses` read a text at the bound and one byte past it.
 `a_signing_input_gives_only_tokens_that_verify` and `a_header_that_does_not_match_its_profile_refuses` verify a token
 one byte under the bound and refuse one a byte over it.
+
+## Seed a byte limit
+
+The provider targets also read with fixed bounds. A campaign of these targets starts from each seed of this table
+with spaces after it, up to its bound and to one byte past it:
+
+| Seed | Bound | Bytes at the bound |
+| --- | --- | --- |
+| `discovery/discovery` | `oidc::DISCOVERY_BYTES_MAX`, after the byte that selects the document | 65,537 |
+| `discovery/key-set` | 128 KiB for a key set, after the byte that selects the document | 131,073 |
+| `jose/jwt` | `jose::TOKEN_BYTES_MAX` | 16,384 |
+| `jose/key-set` | 128 KiB for a key set | 131,072 |
+| `callback/code` | `oidc::CALLBACK_BYTES_MAX` | 17,408 |
+| `token/response` | `oidc::TOKEN_RESPONSE_BYTES_MAX` | 32,768 |
+| `logout/event` | `oidc::LOGOUT_BYTES_MAX` | 16,397 |
+| `federation/leaf` | `jose::TOKEN_BYTES_MAX` | 16,384 |
+
+JSON allows spaces after its value, so the discovery document, the key sets, and the token response still parse at
+their bound. Each other seed refuses for its form at its bound. Each seed refuses for its length one byte past its
+bound, and its target fails if it does not.
+
+Make the seeds in the corpus directories, which Git ignores:
+
+```sh
+pad() { cat "fuzz/seeds/$1"; head -c "$(($2 - $(wc -c <"fuzz/seeds/$1")))" /dev/zero | tr '\0' ' '; }
+for seed in discovery/discovery:65537 discovery/key-set:131073 jose/jwt:16384 jose/key-set:131072 \
+  callback/code:17408 token/response:32768 logout/event:16397 federation/leaf:16384; do
+  name="${seed%:*}" bytes="${seed#*:}"
+  mkdir -p "fuzz/corpus/${name%/*}"
+  pad "$name" "$bytes" >"fuzz/corpus/${name%/*}/at-bound-${name#*/}"
+  pad "$name" "$((bytes + 1))" >"fuzz/corpus/${name%/*}/past-bound-${name#*/}"
+done
+```
+
+Then [run each target](#run-a-target) with `-max_len=131074`: one byte past the longest bound, with its first byte.
 
 ## Before you start
 
@@ -117,6 +158,8 @@ approval of the owner.
 | `federation` | A provider configuration, anchor configuration and delegation with [federation policy](provider-sign-in.md#use-federation-trust) |
 | `logout` | A [back-channel logout](provider-sign-in.md#accept-a-signed-logout) event for a provider session ID |
 | `discovery` | A discovery document of one issuer that names EdDSA, and the JWK set of `jose` after it |
+| `callback` | A form with a code and its issuer, a form with an error of the provider, and the claims of a signed response. The target adds the state of its login to each one |
+| `token` | The claims of an ID token, to which the target adds the nonce of its login. Also a token response with the JWT of `jose`, and a `use_dpop_nonce` refusal |
 | `passkey` | The registration of the ES256 case of WebAuthn Level 3, section 16.2, and an assertion of the same credential |
 | `x509` | The five OpenSSL certificates and the three Sigstore certificates of `tests/x509/`, and the two composite certificates of the LAMPS draft |
 | `session`, `bootstrap` | One identifier and one bootstrap value in their forms |
@@ -211,3 +254,26 @@ from the seeds. It found no crash, leak, assertion failure, or allocation of mor
 A message declares its length in its first 5 bytes, so the refusal of a message over its bound needs no long input.
 No input held 65 rows, so the row bound did not run here. The tests of `rspostgres` check both bounds against
 PostgreSQL 15 and 19.
+
+The campaign of 2026-12-16 ran `discovery`, `jose`, `callback`, `token`, `logout`, and `federation` for their budget,
+with AddressSanitizer, on rsauthnz `200f735` and the targets of this page. Its named risk is untrusted bytes of a
+provider that reach expensive work past a size limit, or that cause a panic. Two disposable EC2 hosts with Ubuntu
+26.04.1 (kernel 7.0.0-1021-aws) ran it: a c8i.xlarge (x86_64, image `ami-0d5994d8bd96ddfb9`) and a c8g.xlarge
+(aarch64, image `ami-0f0c6d8ce396b711c`). Each target started from its seeds and from the seeds of [Seed a byte
+limit](#seed-a-byte-limit), with `-max_len=131074` and `-len_control=0`. No target found a crash, a leak, an assertion
+failure, an allocation of more than 16 MB, or an input that ran for 10 seconds:
+
+| Target | Runs on x86_64 | Coverage on x86_64 | Runs on aarch64 | Coverage on aarch64 |
+| --- | --- | --- | --- | --- |
+| `discovery` | 1,500,306 | 4,325 | 2,950,656 | 3,551 |
+| `jose` | 2,701,441 | 3,960 | 4,274,407 | 3,301 |
+| `callback` | 274,372 | 4,008 | 654,193 | 2,831 |
+| `token` | 418,937 | 5,486 | 887,085 | 4,239 |
+| `logout` | 423,145 | 4,419 | 724,663 | 2,870 |
+| `federation` | 191,582 | 7,872 | 229,259 | 6,361 |
+
+Each corpus holds the seed one byte past each bound of its target, so each refusal past a bound ran on both hosts.
+One replay of that seed on this Mac failed its target in a copy of the crate with a wrong bound. A form reader with
+no byte bound failed `callback`. A longer bound of the token response failed `token`. A longer bound of a key set
+failed `jose` and `discovery`. No wrong copy ran for the bounds of a token, a discovery document, a logout form, or
+an entity statement.

@@ -85,11 +85,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsauthnz-conformance"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rsauthnz",
+ "rscrypto",
+]
+
+[[package]]
 name = "rsauthnz-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "rsauthnz",
+ "rsauthnz-conformance",
  "rscodec",
  "rscrypto",
  "rspostgres",
