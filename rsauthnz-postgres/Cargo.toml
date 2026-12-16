@@ -11,13 +11,15 @@ publish.workspace = true
 [dependencies]
 rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
 rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres" }
+# The keyed hash of the record keys of one read.
+rscrypto = { version = "=0.15.0", default-features = false, features = ["siphash"] }
 # The transport of a pooled connection.
 rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
 rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres", features = ["tokio"] }
-rscrypto = { version = "=0.14.0", default-features = false, features = ["alloc", "chacha20-rng"] }
+rscrypto = { version = "=0.15.0", default-features = false, features = ["alloc", "chacha20-rng"] }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"] }
 
 [lints]

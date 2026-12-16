@@ -70,11 +70,11 @@ pub(super) enum Lookup {
     Refused(DocumentError),
 }
 
-/// A checked document, the time of its fetch, and the time until which it serves with no new fetch.
+/// A checked document and its separate deadlines for refresh and expiry.
 struct Entry {
     document: Arc<Document>,
-    fetched: Duration,
     fresh: Duration,
+    expires: Duration,
 }
 
 /// The documents and the URLs whose fetch runs.
@@ -119,7 +119,7 @@ impl Documents {
     /// The document of the client identifier `url`, at the readings of `clock`. A fresh document serves with no fetch.
     /// Else the request fetches, unless a fetch of `url` runs or [`DOCUMENT_FETCHES_MAX`] fetches run: then a document
     /// that is due but younger than [`DOCUMENT_LIFE_MAX`] serves, or the request refuses with [`Lookup::Busy`]. A
-    /// failed fetch keeps such a document and serves it. A document that refuses removes the earlier one, and no
+    /// failed fetch can use the earlier document only if it still serves when the fetch ends. A refusal removes it. No
     /// refusal stays. The lock is never held across the fetch, and a dropped request releases its fetch place.
     pub(super) async fn get(&self, url: &str, clock: impl Fn() -> Reading) -> Result<Arc<Document>, Lookup> {
         let latest = clock().latest().map_err(|_| Lookup::Clock)?;
@@ -127,9 +127,7 @@ impl Documents {
             let mut state = self.lock();
             let earlier = match state.entries.get(url) {
                 Some(entry) if latest < entry.fresh => return Ok(Arc::clone(&entry.document)),
-                Some(entry) if latest < entry.fetched.saturating_add(DOCUMENT_LIFE_MAX) => {
-                    Some(Arc::clone(&entry.document))
-                }
+                Some(entry) if latest < entry.expires => Some((Arc::clone(&entry.document), entry.expires)),
                 Some(_) => {
                     state.entries.remove(url);
                     None
@@ -137,7 +135,7 @@ impl Documents {
                 None => None,
             };
             if state.fetching.contains(url) || state.fetching.len() >= DOCUMENT_FETCHES_MAX {
-                return earlier.ok_or(Lookup::Busy);
+                return earlier.map(|(document, _)| document).ok_or(Lookup::Busy);
             }
             state.fetching.insert(url.into());
             earlier
@@ -148,7 +146,10 @@ impl Documents {
         let body = (self.fetch)(url).await;
         let fetched = clock().latest().map_err(|_| Lookup::Clock)?;
         let Some(body) = body else {
-            return earlier.ok_or(Lookup::Refused(DocumentError::Fetch));
+            return earlier
+                .filter(|(_, expires)| fetched < *expires)
+                .map(|(document, _)| document)
+                .ok_or(Lookup::Refused(DocumentError::Fetch));
         };
         let parsed = Document::parse(url, &body.bytes, self.limits);
         let mut state = self.lock();
@@ -164,15 +165,19 @@ impl Documents {
             .max_age
             .unwrap_or(DOCUMENT_LIFE_DEFAULT)
             .clamp(DOCUMENT_LIFE_MIN, DOCUMENT_LIFE_MAX);
-        if !state.entries.contains_key(url) && state.entries.len() >= DOCUMENTS_MAX {
-            evict(&mut state.entries, fetched);
-        }
         let entry = Entry {
             document: Arc::clone(&document),
-            fetched,
             fresh: fetched.saturating_add(life),
+            expires: fetched.saturating_add(DOCUMENT_LIFE_MAX),
         };
-        state.entries.insert(url.into(), entry);
+        if let Some(current) = state.entries.get_mut(url) {
+            *current = entry;
+        } else {
+            if state.entries.len() >= DOCUMENTS_MAX {
+                evict(&mut state.entries, fetched);
+            }
+            state.entries.insert(url.into(), entry);
+        }
         Ok(document)
     }
 }
@@ -180,11 +185,18 @@ impl Documents {
 /// Removes one document from the full table `entries` at the latest time `latest`: one that serves no more, else the
 /// one that is due first.
 fn evict(entries: &mut HashMap<Box<str>, Entry, SipRandomState>, latest: Duration) {
-    let dead = entries
-        .iter()
-        .find(|(_, entry)| entry.fetched.saturating_add(DOCUMENT_LIFE_MAX) <= latest);
-    let victim = dead.or_else(|| entries.iter().min_by_key(|(_, entry)| entry.fresh));
-    if let Some(url) = victim.map(|(url, _)| url.clone()) {
-        entries.remove(&url);
+    let mut victim: Option<&Entry> = None;
+    for entry in entries.values() {
+        if entry.expires <= latest {
+            victim = Some(entry);
+            break;
+        }
+        if victim.is_none_or(|first| entry.fresh < first.fresh) {
+            victim = Some(entry);
+        }
+    }
+    // The checked client ID is the cache key. Keep the document alive without copying the URL.
+    if let Some(document) = victim.map(|entry| Arc::clone(&entry.document)) {
+        entries.remove(document.client().id.as_str());
     }
 }

@@ -24,7 +24,7 @@ use http::{Request, StatusCode};
 use kept::Kept;
 use rsauthnz::account::Name;
 use rsauthnz::agent::DeviceCode;
-use rsauthnz::auth::{self, Auth, DOCUMENT_FETCHES_MAX, DocumentBody};
+use rsauthnz::auth::{self, Auth, DOCUMENT_FETCHES_MAX, DOCUMENTS_MAX, DocumentBody};
 use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource as BridgeResource, Scope};
 use rsauthnz::cbor::Value;
@@ -1151,8 +1151,55 @@ fn a_document_serves_five_minutes_at_least_and_a_failed_refetch_keeps_it_for_a_d
         (StatusCode::OK, 2),
         "the failed fetch keeps the due document"
     );
-    site.advance(24 * 60 * 60);
-    assert_eq!((site.review(DOCUMENT).0, host.fetches()), (StatusCode::FORBIDDEN, 3));
+    host.open.store(false, Ordering::SeqCst);
+    let mut refresh = std::pin::pin!(site.routes.serve(review(DOCUMENT)));
+    assert!(
+        refresh
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    site.advance(24 * 60 * 60 - 6 * 60);
+    host.open.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ready(refresh).status(),
+        StatusCode::FORBIDDEN,
+        "the fetch ended at the deadline"
+    );
+    assert_eq!((site.review(DOCUMENT).0, host.fetches()), (StatusCode::FORBIDDEN, 4));
+}
+
+/// A full cache removes an expired document first. When all documents can still serve, it removes the one due first.
+#[test]
+fn a_full_cache_removes_an_expired_document_before_one_due_for_refresh() {
+    let host = Host::new();
+    let site = Site::with("document-eviction", host.documents());
+    let insert = |url: &str, life| {
+        host.answer(Some(document(url)), Some(life));
+        assert_eq!(site.review(url).0, StatusCode::OK);
+    };
+    let day = 24 * 60 * 60;
+    insert(DOCUMENT, day);
+    site.advance(1);
+    let first = "https://agent.example/first.json";
+    insert(first, 300);
+    for index in 2..DOCUMENTS_MAX {
+        insert(&format!("https://agent.example/{index}.json"), day);
+    }
+    let next = "https://agent.example/next.json";
+    insert(next, 300);
+    assert_eq!(
+        site.review(first).0,
+        StatusCode::FORBIDDEN,
+        "the first refresh was due earliest"
+    );
+    site.advance(day - 1);
+    insert("https://agent.example/new.json", day);
+    assert_eq!(
+        site.review(next).0,
+        StatusCode::OK,
+        "only the original document expired"
+    );
 }
 
 /// Contract: at most `DOCUMENT_FETCHES_MAX` fetches run at one time, and one more request gets `503`. A request that

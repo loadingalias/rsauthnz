@@ -22,6 +22,9 @@ in another failure domain: a restore of a snapshot of the store database must no
    indexes. Each statement is idempotent.
 4. Make one `Postgres` handle for each store, and give each driver of a server its own clone of it.
 
+`Postgres::new` uses the system random generator once to make a secret SipHash key for record lookups.
+Clones use the same key. The key stays in memory.
+
 This example is the rustdoc example of `rsauthnz_postgres`, and `cargo xtask test` compiles it:
 
 ```rust

@@ -89,6 +89,7 @@ use rsauthnz::store::{
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
+use rscrypto::SipRandomState;
 use rsnetwork::bind::Transport;
 use rsnetwork::tls;
 use rspostgres::{Client, Connect, Param, Pool, Row, Rows, Transaction, Type};
@@ -190,6 +191,7 @@ pub struct Postgres<C: Connect> {
     store: Arc<Pool<C>>,
     journal: Arc<Pool<C>>,
     settings: Arc<Settings>,
+    hasher: SipRandomState,
     clock: Option<Arc<dyn Fn() -> Reading + Send + Sync>>,
     stopped: bool,
 }
@@ -200,6 +202,7 @@ impl<C: Connect> Clone for Postgres<C> {
             store: Arc::clone(&self.store),
             journal: Arc::clone(&self.journal),
             settings: Arc::clone(&self.settings),
+            hasher: self.hasher.clone(),
             clock: self.clock.clone(),
             stopped: self.stopped,
         }
@@ -235,8 +238,8 @@ impl<B: Transport<Connection = tls::Stream>> Query for Transaction<'_, B> {
 /// The parameters of one written record that the binding makes: its version, its end, and its shard.
 type Form = (Vec<u8>, Option<[u8; 12]>, Option<i64>);
 
-/// The records of one read, by key, and the store instance number when the read asked for it.
-type Found = (Option<Instance>, HashMap<Box<[u8]>, Record>);
+/// The records of one read, by key.
+type Records = HashMap<Box<[u8]>, Record, SipRandomState>;
 
 /// The placeholders `$first` to `$first + count - 1`, separated by commas.
 fn list(first: usize, count: usize) -> String {
@@ -327,30 +330,8 @@ fn groups(capacity: &Capacity, key: &Key) -> Option<[Vec<u8>; 2]> {
     ])
 }
 
-/// The rows of `store` at `keys`, and its instance number with `with_instance`.
-async fn read_rows(q: &mut impl Query, store: &str, keys: &[&[u8]], with_instance: bool) -> Result<Found, Error> {
-    let mut params = vec![Param::Text(store)];
-    params.extend(keys.iter().map(|key| Param::Bytes(key)));
-    if with_instance {
-        params.push(Param::Bytes(&[]));
-    }
-    let sql = format!(
-        "SELECT key, version, \"end\", data FROM rsauthnz_record WHERE store = $1 AND key IN ({})",
-        list(2, params.len() - 1)
-    );
-    let rows = q.rows(&sql, &params).await?;
-    let mut found = (None, HashMap::with_capacity(rows.len()));
-    for row in rows.iter() {
-        match record(row)? {
-            (_, Some(record)) => drop(found.1.insert(row.get::<&[u8]>(0)?.into(), record)),
-            (_, None) => found.0 = Some(instance(row.get(3)?)?),
-        }
-    }
-    Ok(found)
-}
-
 /// Whether `dependency` holds for the records of `found`.
-fn holds(found: &HashMap<Box<[u8]>, Record>, dependency: &Dependency) -> bool {
+fn holds(found: &Records, dependency: &Dependency) -> bool {
     let record = found.get(read_key(dependency).as_bytes());
     match dependency {
         Dependency::Policy(version) | Dependency::Version(_, version) => {
@@ -380,12 +361,18 @@ fn read_key(dependency: &Dependency) -> Key {
 
 impl<C: Connect> Postgres<C> {
     /// The handle of the store of `settings`, with the connections of `store` and `journal`.
+    /// The handle and its clones share one secret SipHash key from [`rsauthnz::random::system`].
     #[must_use]
     pub fn new(store: Arc<Pool<C>>, journal: Arc<Pool<C>>, settings: Settings) -> Self {
+        let Ok(hasher) = SipRandomState::try_new_with(|key| {
+            rsauthnz::random::system().fill_bytes(key);
+            Ok::<(), !>(())
+        });
         Self {
             store,
             journal,
             settings: Arc::new(settings),
+            hasher,
             clock: None,
             stopped: false,
         }
@@ -429,6 +416,33 @@ impl<C: Connect> Postgres<C> {
         ))
     }
 
+    /// The rows at `keys` and, if requested, the store instance number.
+    async fn read_rows(
+        &self,
+        q: &mut impl Query,
+        keys: &[&[u8]],
+        with_instance: bool,
+    ) -> Result<(Option<Instance>, Records), Error> {
+        let mut params = vec![Param::Text(&self.settings.store)];
+        params.extend(keys.iter().map(|key| Param::Bytes(key)));
+        if with_instance {
+            params.push(Param::Bytes(&[]));
+        }
+        let sql = format!(
+            "SELECT key, version, \"end\", data FROM rsauthnz_record WHERE store = $1 AND key IN ({})",
+            list(2, params.len() - 1)
+        );
+        let rows = q.rows(&sql, &params).await?;
+        let mut found = (None, Records::with_capacity_and_hasher(rows.len(), self.hasher.clone()));
+        for row in rows.iter() {
+            match record(row)? {
+                (_, Some(record)) => drop(found.1.insert(row.get::<&[u8]>(0)?.into(), record)),
+                (_, None) => found.0 = Some(instance(row.get(3)?)?),
+            }
+        }
+        Ok(found)
+    }
+
     /// The ended records that a step removes so that the new records at `written` fit the capacity, as
     /// [`store::reclaim`] selects them: never a record at a key of `kept`, and never a live one. A record has ended
     /// when its end is before `before`. A key of another kind, and a key in `found`, need no room. `None` when one
@@ -437,7 +451,7 @@ impl<C: Connect> Postgres<C> {
         &self,
         q: &mut impl Query,
         written: &[&Key],
-        found: &HashMap<Box<[u8]>, Record>,
+        found: &Records,
         kept: &[&Key],
         before: Option<Duration>,
     ) -> Result<Option<Vec<Key>>, Error> {
@@ -563,7 +577,6 @@ impl<C: Connect> Postgres<C> {
         at: Instance,
         records: &[(Key, Record)],
     ) -> Result<Commit, Error> {
-        let store = self.settings.store.as_str();
         let (outcome, _) = store::outcome_record(proposal);
         let changes = proposal.changes();
         let signatures: Vec<&Key> = changes
@@ -580,7 +593,7 @@ impl<C: Connect> Postgres<C> {
             .chain(signatures.iter().copied())
             .map(Key::as_bytes)
             .collect();
-        let (current, found) = read_rows(t, store, &keys, true).await?;
+        let (current, found) = self.read_rows(t, &keys, true).await?;
         if current != Some(at) {
             return Ok(Commit::Superseded);
         }
@@ -634,7 +647,7 @@ impl<C: Connect> Postgres<C> {
     async fn insert_step(&self, t: &mut impl Query, insert: &Insert) -> Result<Inserted, Error> {
         let floor = store::floor_key();
         let keys = [floor.as_bytes(), insert.key().as_bytes()];
-        let (current, found) = read_rows(t, &self.settings.store, &keys, true).await?;
+        let (current, found) = self.read_rows(t, &keys, true).await?;
         if !insert.admits(found.get(floor.as_bytes()), current.unwrap_or(Instance(0))) {
             return Ok(Inserted::Floor);
         }
@@ -670,7 +683,7 @@ impl<C: Connect> Postgres<C> {
         at: Instance,
     ) -> Result<Expiry, Error> {
         let keys: Vec<&[u8]> = keys.iter().map(Key::as_bytes).collect();
-        let (current, found) = read_rows(t, &self.settings.store, &keys, true).await?;
+        let (current, found) = self.read_rows(t, &keys, true).await?;
         if current != Some(at) {
             return Ok(Expiry::Superseded);
         }
@@ -801,7 +814,7 @@ impl<C: Connect> Store for Postgres<C> {
         let result = async {
             let mut connection = self.store.get().await?;
             let bytes = keys.map(Key::as_bytes);
-            let (_, found) = read_rows(&mut *connection, &self.settings.store, &bytes, false).await?;
+            let (_, found) = self.read_rows(&mut *connection, &bytes, false).await?;
             // A repeated key gives the same record again.
             Ok(keys.map(|key| found.get(key.as_bytes()).cloned()))
         }
@@ -1021,7 +1034,7 @@ impl<C: Connect> Import for Postgres<C> {
             async |t| {
                 for batch in installed.chunks(BATCH) {
                     let keys: Vec<&[u8]> = batch.iter().map(|(key, _)| key.as_bytes()).collect();
-                    if !read_rows(t, &this.settings.store, &keys, false).await?.1.is_empty() {
+                    if !this.read_rows(t, &keys, false).await?.1.is_empty() {
                         return Ok(Installed::Occupied);
                     }
                     let written: Vec<Write<'_>> = batch

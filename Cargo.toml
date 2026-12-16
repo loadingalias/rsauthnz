@@ -10,14 +10,13 @@ publish.workspace = true
 
 [dependencies]
 # The physical-time reading of the family, which evidence times use. Like each owned crate,
-# rstypes comes from its Git `main`. rscrypto is an exact crates.io release, so a consumer graph holds one
-# source of it: rscrypto-rustls of rsnetwork takes the same release.
+# rstypes comes from its Git `main`. Each direct user of rscrypto takes the same exact crates.io release.
 rstypes = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
 # The only source of signatures, digests, the HKDF of the site secret, and the seeded random generator. Its `alloc` gives the owners that clear a
 # secret when they drop (`SecretVec`), and it builds each secret key of custody in place in its allocation. Its `std`
 # gives the run-time CPU detection of x86_64: without it, each primitive uses its compile-time backend there, such as
 # the portable SHA-256 on a CPU with SHA-NI.
-rscrypto = { version = "=0.14.0", default-features = false, features = ["alloc", "blake3", "chacha20-rng", "chacha20poly1305", "ecdsa-p256", "ecdsa-p384", "ed25519", "hkdf", "hpke", "ml-dsa", "mldsa65-ecdsa-p256", "mldsa65-ed25519", "rsa", "sha2", "siphash", "slh-dsa", "std", "x-wing"] }
+rscrypto = { version = "=0.15.0", default-features = false, features = ["alloc", "blake3", "chacha20-rng", "chacha20poly1305", "ecdsa-p256", "ecdsa-p384", "ed25519", "hkdf", "hpke", "ml-dsa", "mldsa65-ecdsa-p256", "mldsa65-ed25519", "rsa", "sha2", "siphash", "slh-dsa", "std", "x-wing"] }
 # The JSON reader and writer and base64url of the passkey ceremonies, the base64url of session identifiers, and the
 # hex text of recovery codes. Its `std` detects DIT on aarch64, so the secret kernels run in a `with_dit` scope.
 rscodec = { version = "0.1.0", default-features = false, features = ["base64", "hex", "json", "std"] }

@@ -168,10 +168,10 @@ The fetch is your I/O, so your host owns its egress policy. Give the bridge a bo
 
 | Rule | Value |
 | --- | --- |
-| Documents | At most 1,024 (`auth::DOCUMENTS_MAX`). A new document replaces one that serves no more, else the one that is due first |
+| Documents | At most 1,024 (`auth::DOCUMENTS_MAX`). A full cache replaces an expired document first. If none expired, it replaces the one due for refresh first |
 | Life | The `max-age` of the answer, at least 5 minutes and at most 24 hours (`DOCUMENT_LIFE_MIN`, `DOCUMENT_LIFE_MAX`), and 1 hour with none (`DOCUMENT_LIFE_DEFAULT`) |
-| Fetches | At most 8 at one time (`DOCUMENT_FETCHES_MAX`), and one for each URL. One more request gets `503` with `Retry-After: 1` |
-| A failed fetch | The earlier document of the URL serves until 24 hours after its own fetch. With none, the request refuses |
+| Fetches | At most 8 at one time (`DOCUMENT_FETCHES_MAX`), and one for each URL. If a fetch cannot start, `Auth` uses an unexpired document or returns an overload error (HTTP `503` with `Retry-After: 1`) |
+| A failed fetch | `Auth` uses the earlier document only if it is less than 24 hours old when the fetch ends. A failure never extends this deadline |
 | A document that refuses | It removes the earlier document. No refusal stays, so the next request fetches again |
 
 A request that finds a fresh document fetches nothing. A request that drops while its fetch runs frees its place.

@@ -14,7 +14,7 @@ rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main"
 
 [dev-dependencies]
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
-rscrypto = { version = "=0.14.0", default-features = false, features = ["mldsa65-ed25519", "hkdf", "sha2"] }
+rscrypto = { version = "=0.15.0", default-features = false, features = ["mldsa65-ed25519", "hkdf", "sha2"] }
 
 [lints]
 workspace = true

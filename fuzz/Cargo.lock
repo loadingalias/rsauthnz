@@ -80,7 +80,7 @@ name = "rsauthnz"
 version = "0.1.0-alpha.1"
 dependencies = [
  "rscodec",
- "rscrypto",
+ "rscrypto 0.15.0",
  "rstypes",
 ]
 
@@ -91,7 +91,7 @@ dependencies = [
  "libfuzzer-sys",
  "rsauthnz",
  "rscodec",
- "rscrypto",
+ "rscrypto 0.15.0",
  "rspostgres",
 ]
 
@@ -108,12 +108,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d64971473ba58aeb34de2cbeaf46bfeba23c3afadde50d825eca588ebd93da82"
 
 [[package]]
+name = "rscrypto"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f761a7e78f29ea5e01ec4e910ae3c665f32f62869ff4327fdff5398f1682cb60"
+
+[[package]]
 name = "rscrypto-rustls"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebc41a8c6baf5c7232ae7bc9034aaad29ec7b13c9518d06fe07f2a4fe7128e4"
 dependencies = [
- "rscrypto",
+ "rscrypto 0.14.0",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -125,7 +131,7 @@ name = "rsnetwork"
 version = "0.1.0-alpha.1"
 source = "git+https://github.com/loadingalias/rsnetwork?branch=main#a52e49aff1ccfa5f14a741efa8a108c9b149f5fd"
 dependencies = [
- "rscrypto",
+ "rscrypto 0.14.0",
  "rscrypto-rustls",
  "rstypes",
  "rustls",
@@ -136,7 +142,7 @@ name = "rspostgres"
 version = "0.1.0-alpha.1"
 dependencies = [
  "rscodec",
- "rscrypto",
+ "rscrypto 0.15.0",
  "rsnetwork",
 ]
 
