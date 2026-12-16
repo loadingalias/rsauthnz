@@ -7,7 +7,8 @@ use libfuzzer_sys::fuzz_target;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    ClientAuth, Config, Dpop, IssParameter, Issuer, Jar, Jarm, LOGOUT_BYTES_MAX, Metadata, Par, ResponseMode, Security,
+    ClientAuth, Config, IssParameter, Issuer, Jar, Jarm, LOGOUT_BYTES_MAX, Metadata, Par, ResponseMode, Security,
+    TokenBinding,
 };
 use rsauthnz_fuzz::{now, signed};
 
@@ -17,7 +18,7 @@ static PROVIDER: LazyLock<Issuer> = LazyLock::new(|| {
         client_id: "client-a",
         security: Security {
             client_auth: ClientAuth::Basic("secret"),
-            dpop: Dpop::Off,
+            token_binding: TokenBinding::Off,
             par: Par::Off,
             jar: Jar::Off,
             jarm: Jarm::Off,

@@ -9,8 +9,8 @@ use libfuzzer_sys::fuzz_target;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    Binding, CALLBACK_BYTES_MAX, Callback, ClientAuth, Config, Dpop, Error, Exchange, Failure, IssParameter, Issuer,
-    Jar, Jarm, Metadata, Par, ResponseMode, Security,
+    Binding, CALLBACK_BYTES_MAX, Callback, ClientAuth, Config, Error, Exchange, Failure, IssParameter, Issuer, Jar,
+    Jarm, Metadata, Par, ResponseMode, Security, TokenBinding,
 };
 use rsauthnz_conformance::memory;
 use rsauthnz_fuzz::{Site, now, parameter, ready, signed};
@@ -37,7 +37,7 @@ fn issuer(id: &str, redirect_uri: &str, jarm: Jarm) -> Issuer {
         client_id: "client-a",
         security: Security {
             client_auth: ClientAuth::Basic("secret"),
-            dpop: Dpop::Off,
+            token_binding: TokenBinding::Off,
             par: Par::Off,
             jar: Jar::Off,
             jarm,

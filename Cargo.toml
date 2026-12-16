@@ -31,6 +31,11 @@ native-custody = []
 # receipt of an accepted transition gives a prepared artifact.
 rsauthnz-conformance = { path = "rsauthnz-conformance" }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
+# The provider tests use the same TLS stack as rsnetwork with a signer in custody.
+rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std", "webpki"] }
+rscrypto-rustls = { version = "=0.3.0", default-features = false, features = ["aes-gcm", "ed25519", "hkdf", "hmac", "os-entropy", "sha2", "x25519"] }
+
 [lints]
 workspace = true
 

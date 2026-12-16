@@ -30,10 +30,11 @@ Send no cookies. Follow no redirect. Never repeat a request automatically.
 | Request | Host action |
 | --- | --- |
 | `ProviderRequest::Get(url)` | Get the discovery document, federation statement or key set at `url`. |
-| `ProviderRequest::Post(request)` | Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
+| `ProviderRequest::Post(request)` | Check [`request.tls_identity()`](#use-mutual-tls) first. Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
 
 Return `ProviderReply::new(status, body, nonce)` for a complete response, including a provider refusal.
 Give the decoded body as bytes. Give the single `DPoP-Nonce` field as a string, or `None` when absent.
+For mutual TLS, add the handshake result with `reply.with_certificate(presented)`.
 Return `FetchError` for a transport failure, timeout, truncated body or size violation.
 
 The start sets the HTTP-only `__Host-provider` cookie for ten minutes. A new start replaces it in all tabs.
@@ -107,7 +108,7 @@ The site decides who can call each API operation. A provider grant gives no perm
 1. After `identity_providers`, call `builder.provider_api(issuer, "https://api.example", &["invoices"])?`.
    Register one HTTPS origin per issuer. Omit the path, trailing slash and default port.
    Allow 1 to 32 distinct OAuth scopes of 1 to 64 bytes each. Omit `openid`.
-   Keep [DPoP](#choose-the-client-protections) enabled when the provider supports it.
+   Select [DPoP](#choose-the-client-protections) or a [certificate binding](#use-mutual-tls) when the provider supports it.
 2. Use a site action that checks the request origin. Select the issuer and scopes on the server.
    Call `auth.provider_start(issuer, ProviderAction::Api(&["invoices"])).await?` with `rsauthnz::auth::ProviderAction`.
    The request includes `openid`, the selected scopes and `prompt=consent`.
@@ -119,7 +120,9 @@ The site decides who can call each API operation. A provider grant gives no perm
 4. Get `(access, account)` from `auth.session`. Select the exact issuer and subject from `auth.provider_links(&account).await?`.
    Check the site policy. Call `auth.provider_request(&access, &link, "GET", "https://api.example/invoices", None).await?`.
    The commit checks the session, account revision, link, grant version and token deadline.
-5. Send `request.authorization()` as `Authorization`. When `request.dpop()` gives a proof, send it as `DPoP` in the same request.
+5. Check `request.tls_identity()` before you connect. For a certificate binding, present that identity on the API connection.
+   Pass the [handshake result](#use-mutual-tls) to `request.authorization(presented)`. Pass `None` for a connection without a client certificate.
+   Send the successful result as `Authorization`. When `request.dpop()` gives a proof, send it as `DPoP` in the same request.
    Use the exact method and URL immediately. Follow no redirects. Keep both headers out of logs and browser responses.
    The proof binds the key, method, URL without query, and access token hash
    ([RFC 9449 section 7](https://www.rfc-editor.org/rfc/rfc9449.html#section-7)).
@@ -154,7 +157,7 @@ FedCM has no code exchange or client authentication. The evidence records no cod
 Keep the protected redirect flow for each issuer that requires those protections.
 
 1. Check the [client protections](#choose-the-client-protections) of the issuer.
-   Only `ClientAuth::Basic` or `ClientAuth::Post` with PAR, DPoP, JAR and JARM off can opt in.
+   Only `ClientAuth::Basic` or `ClientAuth::Post` with PAR, token binding, JAR and JARM off can opt in.
 2. Call `.fedcm("https://b.example", "https://b.example/fedcm.json")?` after `.identity_providers(…)?` and before `.build(…)`.
    Supply the registered issuer and its trusted HTTPS configuration URL without a query, fragment or user information.
    The builder refuses an incompatible profile or a second registration with `Error::Config`.
@@ -284,7 +287,7 @@ assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configurati
 | --- | --- |
 | `issuer` | `https://`, a host, and an optional path, with no query and no fragment |
 | `client_id` | The client ID: 1 to 2,048 bytes of visible ASCII or the space |
-| `security` | The client protections: `Security::fapi2(&client_key, &dpop_key)`, or that profile with a protection turned off ([Choose the client protections](#choose-the-client-protections)) |
+| `security` | Start with `Security::fapi2(&client_key, &dpop_key)`. [Choose the client protections](#choose-the-client-protections) for the issuer. |
 | `redirect_uri` | `https://`, with no fragment. Each issuer has its own |
 | `response_mode` | `ResponseMode::Query`, or `ResponseMode::FormPost` for a `POST` of the response |
 | `algorithms` | The algorithms that you accept for the ID tokens and the signed responses: 1 to `ALGORITHMS_MAX` (4). Discovery can only narrow the list: a token of an algorithm that the list or the discovery document lacks refuses, also when the key set holds its key |
@@ -367,14 +370,16 @@ Refresh starts halfway through the remaining lifetime. A failed refresh leaves t
 
 ## Choose the client protections
 
-`Security::fapi2(&client_key, &dpop_key)` is the default. It turns on the three client protections of FAPI 2.0. Each
-protection removes one attack, and costs one signature or one round trip:
+`Security::fapi2(&client_key, &dpop_key)` enables PAR, `private_key_jwt` and DPoP by default.
+Choose client authentication and token binding separately for each issuer.
 
 | Protection | Field | What it stops | Cost |
 | --- | --- | --- | --- |
 | Pushed authorization request ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)) | `par: Par::Pushed` | A change of the request in the browser. The browser takes only the client ID and the `request_uri` | One `POST` before the redirect |
 | `private_key_jwt` ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)) | `client_auth: ClientAuth::PrivateKeyJwt(&key)` | The theft of a client secret: the client key stays in custody | One custody signature for each request to the provider |
-| DPoP ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) | `dpop: Dpop::Key(&key)` | The use of a stolen code or token by another client. The request binds the code to the key with `dpop_jkt` | One custody signature for each token request |
+| DPoP ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) | `token_binding: TokenBinding::Dpop(&key)` | The use of a stolen code or token by another client. The request binds the code to the key with `dpop_jkt` | One custody signature for each token request |
+| [Mutual TLS](#use-mutual-tls) | `client_auth: ClientAuth::TlsClient(method, &identity)` | Client impersonation without the certificate key | One custody signature per full TLS handshake |
+| [Certificate binding](#use-mutual-tls) | `token_binding: TokenBinding::Certificate(&identity)` | Use of a stolen token without the certificate key | Shares the same handshake |
 | Signed request ([RFC 9101](https://www.rfc-editor.org/rfc/rfc9101)) | `jar: Jar::Signed` | A request that no one can attribute to the client. Off by default | One custody signature for each start |
 | Signed response ([JARM](https://openid.net/specs/oauth-v2-jarm-final.html)) | `jarm: Jarm::Signed` | A change of the response in the browser. Off by default | One signature check for each callback |
 
@@ -402,8 +407,52 @@ Discovery and federation require these fields for each enabled protection.
 | PAR | `pushed_authorization_request_endpoint` |
 | `private_key_jwt` | `private_key_jwt` in `token_endpoint_auth_methods_supported`, and the algorithm of the client key in `token_endpoint_auth_signing_alg_values_supported` |
 | DPoP | The algorithm of the DPoP key in `dpop_signing_alg_values_supported` |
+| Mutual TLS client authentication | The registered method in `token_endpoint_auth_methods_supported` |
+| Certificate binding | `tls_client_certificate_bound_access_tokens: true` |
 | Signed request | The algorithm of the client key in `request_object_signing_alg_values_supported`. With `Par::Off`, also `request_parameter_supported: true` |
 | Signed response | `query.jwt` or `form_post.jwt`, as your `response_mode`, in `response_modes_supported`, and an algorithm of your list in `authorization_signing_alg_values_supported` |
+
+### Use mutual TLS
+
+Mutual TLS authenticates both peers on one connection. The private key stays in [custody](custody.md).
+The host needs a TLS client that can sign through `Custody::sign` and confirm the certificate it presented.
+Import `TlsIdentity`, `TlsMethod`, `ClientAuth`, `TokenBinding`, `Presented` and `FetchError` from `rsauthnz::oidc`.
+
+1. [Issue a client certificate](certificates.md#issue-a-certificate) with `Usage::Identity` and `Purpose::Client`.
+   Use the leaf from the accepted commit. Call `TlsIdentity::new(&handle, leaf_der)?` with its custody handle.
+2. Register one [RFC 8705 client method](https://www.rfc-editor.org/rfc/rfc8705.html#section-2) if the certificate authenticates the client.
+   - For `tls_client_auth`, choose `TlsMethod::Pki`. Register the subject or an alternative name with the provider.
+     Supply the intermediate certificates to your TLS client.
+   - For `self_signed_tls_client_auth`, choose `TlsMethod::SelfSigned`. Use the same name and key for issuer and subject.
+     Register `identity.key_set()?` as `jwks` or serve it at the registered `jwks_uri`.
+     Its `x5c` entry contains the exact certificate. The public key alone cannot register it.
+3. Set `Security.client_auth` to `ClientAuth::TlsClient(method, &identity)` for certificate authentication.
+   For automatic federation registration or signed request objects, keep `ClientAuth::PrivateKeyJwt(&client_key)`.
+4. For certificate-bound tokens, register `tls_client_certificate_bound_access_tokens: true`.
+   Set `Security.token_binding` to `TokenBinding::Certificate(&identity)`.
+   Use the same certificate and handle if both settings require TLS. You can also combine certificate authentication with DPoP.
+
+For each pushed request, code exchange and refresh, use the exact URL from the request.
+The engine checks the ordinary endpoint even when the metadata includes a [mutual TLS endpoint alias](https://www.rfc-editor.org/rfc/rfc8705.html#section-5).
+It uses the alias only for mutual TLS. If the alias is absent, it uses the ordinary endpoint.
+With static metadata, supply the correct endpoints directly.
+The browser, discovery and key requests use their ordinary addresses without a client certificate.
+
+1. Check `request.tls_identity()`. Keep connections separate for each issuer and certificate.
+2. For `Some(identity)`, present `identity.certificate()`. Use `identity.key()` as the custody handle for the TLS signature.
+   Check the handshake before sending headers or the body. Stop with `FetchError::TlsIdentity` if you cannot confirm the requested identity.
+3. Compute `Presented::new(leaf_der)?` from the client leaf that the connection actually used.
+   Never infer it from the request. Use `reply.with_certificate(presented)` on the short path.
+   On the explicit path, put `Some(presented)` in `Fetched.presented`. Use `None` when the host presented no certificate.
+
+Successful evidence includes `Protection::MutualTls` when the host confirms the certificate on the token connection.
+A certificate-bound token uses the `Bearer` scheme. The client treats its contents as opaque.
+The [resource server checks the token binding](https://www.rfc-editor.org/rfc/rfc8705.html#section-3) against the client certificate.
+The site also checks the certificate before it releases the API header. A replacement certificate requires fresh consent, even with the same key.
+
+When upgrading, replace `dpop: Dpop::Key(&key)` with `token_binding: TokenBinding::Dpop(&key)`.
+Use `TokenBinding::Off` for the previous `Dpop::Off`. Add `presented` to each `Fetched` value.
+For API requests without a client certificate, handle the result of `request.authorization(None)`.
 
 ### Choose the algorithm of the client keys
 
@@ -438,8 +487,9 @@ The relying party releases the lock before a fetch or a call to custody.
 
 1. Call `rp.refresh(issuer, now)` before each start, or on a timer. It gives `Refresh::Fetch(fetch)` when a document is
    due: with none installed, and after half of its maximum age. The discovery document comes first.
-2. Fetch `fetch.url()` with a `GET`. Give the result to `rp.install(fetch, fetched, now)`: `Ok(Fetched { status, body })`
-   only for the complete body, or the typed failure, as for the [token request](#send-the-token-request).
+2. Fetch `fetch.url()` with a `GET`. Call `rp.install(fetch, fetched, now)` with the result.
+   Use `Ok(Fetched { status, body, presented: None })` only for a complete body.
+   On failure, give the typed error as for the [token request](#send-the-token-request).
 3. After a successful install, call `refresh` again for the next document. Stop at two GETs for discovery or 17 for federation.
 4. Stop on `Refresh::Fresh` or `Refresh::Pending`. A pending request can indicate an active fetch or a retry delay.
 
@@ -517,8 +567,9 @@ callback again.
 
 ## Send the token request
 
-`exchange.request(&rp, None, &custody, now, random).await` gives the token `Request`. The custody signs its client assertion
-and its DPoP proof. Send a `POST` to `request.url()`, with:
+`exchange.request(&rp, None, &custody, now, random).await` gives the token `Request`.
+Custody signs the client assertion and DPoP proof when enabled.
+Check [the TLS identity](#use-mutual-tls) first. Send a `POST` to `request.url()` with these fields.
 
 - `Content-Type: application/x-www-form-urlencoded` and `Accept: application/json`.
 - `Authorization: request.authorization()` when it is `Some`, for a client secret.
@@ -531,11 +582,9 @@ could spend the code twice. A lost response is an unknown outcome: the human sta
 
 Give the result to `exchange.finish(&rp, fetched, now)`:
 
-- `Ok(Fetched { status, body })` only after the complete body arrived, each framing and checksum check passed, each
-  content coding was decoded within your bounds, and within the deadline of the fetch.
-- `Err(FetchError::Deadline)`, `Err(FetchError::Truncated)`, `Err(FetchError::TooLarge)`, or
-  `Err(FetchError::Transport)` for each other end. A failed fetch gives no evidence, also when a part of the body
-  arrived.
+- Return `Ok(Fetched { status, body, presented })` only after all checks pass.
+  Check framing and checksums. Finish decoding the entire body within the byte limits and deadline.
+- Return the applicable `FetchError` on failure. A partial body gives no evidence.
 
 A provider can ask for a DPoP nonce ([RFC 9449, section 8](https://www.rfc-editor.org/rfc/rfc9449#section-8)). It
 answers `400` with the error `use_dpop_nonce` and a `DPoP-Nonce` field, and the finish gives `Error::DpopNonce`. This
@@ -567,7 +616,7 @@ verifies the ID token with the current keys and algorithm list of the issuer bef
 
 `sign_in.evidence()` gives the `Federated` evidence: `issuer`, `subject`, optional `sid`, `auth_time`, `acr`, `amr`, `protections`,
 and `time`, the reading of the verification. `protections` names each client protection that ran, in the order `Par`,
-`PrivateKeyJwt`, `Dpop`, `Jar`, `Jarm`. The transaction record holds the protections of the start, so a change of the
+`PrivateKeyJwt`, `Dpop`, `Jar`, `Jarm`, `MutualTls`. The transaction record holds the protections of the start, so a change of the
 configuration before the callback does not change them. A provider identity is the pair of the issuer and the subject. The `acr` and the `amr` are
 statements of the provider: the evidence derives no strength and no phishing resistance from them. No other claim, such
 as an email address, enters the evidence.
@@ -587,7 +636,7 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Config` | A value of the configuration is not of its form, or two issuers share an identifier or a redirect URI |
 | `Error::Keys` | The key set refuses, or gives no key for an algorithm of the list |
 | `Error::Issuer` | The relying party has no such issuer |
-| `Error::Api` | Check the configured origin, issuer, client, DPoP key and allowed scopes. Never downgrade the protection. |
+| `Error::Api` | Check the configured origin, issuer, client, token binding and allowed scopes. Never downgrade the protection. |
 | `Error::Consent` | No usable grant or refresh token. Request consent again. |
 | `Error::AccessExpired` | The access token reached its deadline. [Refresh the grant](#refresh-a-grant). |
 | `Error::RefreshUnknown` | The refresh outcome is unknown. Stop and request new consent. |
@@ -611,6 +660,7 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Mixup` | The `iss` is missing while the issuer advertises it, or names another issuer |
 | `Error::Provider` | The provider answered with an error, such as `access_denied` |
 | `Error::Fetch` | The host could not fetch a token response, discovery document, federation statement or key set. |
+| `Error::Fetch(FetchError::TlsIdentity)` | Check the certificate, custody handle and connection pool. Never repeat the request without the certificate. A reserved refresh requires fresh consent. |
 | `Error::Document` | A fetched discovery document or key set has another status than `200`, or the discovery document is not a JSON object within `DISCOVERY_BYTES_MAX` (64 KiB), lacks an endpoint, has an address that is not `https://`, or names no algorithm of your list. The installed document stays |
 | `Error::Discovered` | The metadata names another issuer. The installed document stays. |
 | `Error::Federation` | No valid path supplied usable metadata. Check the anchors, delegations, policy, issue times and automatic registration. |
@@ -643,9 +693,14 @@ A provider refresh can consume the old token before the reply. Never repeat that
 - A discovery document has at most `DISCOVERY_BYTES_MAX` (64 KiB), and a key set the bounds of
   `jose::Profile::with_key_set`. Each issuer has at most one fetch of each document in flight, and at most one key set
   fetch for unknown keys in each `retry`.
-- The engine does not implement mutual TLS, native flows or device flows.
+- A client leaf has at most 16 KiB. The host owns TLS and its connection limits.
+- The engine does not implement native flows or device flows.
 
 ## Support
+
+The [mutual TLS tests](../../tests/oidc/tls.rs) use TLS 1.3 with Ed25519 keys in file custody on macOS aarch64.
+They check both registration methods, endpoint aliases, one client signature per full handshake and certificate-bound API requests.
+The provider runs in the test process. No live provider or independent FAPI conformance suite ran for mutual TLS.
 
 The [federation tests](../../tests/oidc/federation.rs) on macOS aarch64 use controlled Ed25519 statements and client keys.
 They check automatic registration with pushed requests and signed request objects, delegation, metadata policy, fetch limits, expiry and rollback.

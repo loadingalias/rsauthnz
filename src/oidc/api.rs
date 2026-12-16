@@ -12,8 +12,8 @@ use rscodec::json::{self, Profile::IJson, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretVec};
 
 use super::{
-    CONFIG_BYTES_MAX, Endpoints, Error, Issuer, NONCE_BYTES_MAX, Protection, Purpose, RelyingParty, Request, SLOTS,
-    TOKEN_RESPONSE, ascii, base64url, required, text,
+    CONFIG_BYTES_MAX, Endpoints, Error, FetchError, Issuer, NONCE_BYTES_MAX, Presented, Protection, Purpose,
+    RelyingParty, Request, SLOTS, TOKEN_RESPONSE, TlsIdentity, ascii, base64url, required, text,
 };
 use crate::cbor::Value;
 use crate::clear::cleared;
@@ -55,11 +55,17 @@ impl RelyingParty {
             && passkey::origin_host(origin, false).is_some())
         .ok_or(Error::Config)?;
         let thumbprint = issuer.client.dpop.as_ref().map(|key| jose::thumbprint(&required(key)));
+        let certificate = issuer.client.certificate.as_ref().map(TlsIdentity::hash);
+        // Preserve the stored profile of an unbound or DPoP token. A certificate digest uses a byte string.
+        let binding = match &certificate {
+            Some(hash) => Value::Bytes(hash.bytes()),
+            None => thumbprint.as_deref().map_or(Value::Null, Value::Text),
+        };
         let form = Value::Array(vec![
             Value::Text(&issuer.id),
             Value::Text(&issuer.client_id),
             Value::Text(origin),
-            thumbprint.as_deref().map_or(Value::Null, Value::Text),
+            binding,
         ]);
         issuer.api = Some(Profile {
             origin: origin.into(),
@@ -317,6 +323,7 @@ impl Issuer {
         let authorization = cleared(|| SecretVec::from_vec([prefix, grant.access].concat()));
         Ok(ApiRequest {
             authorization,
+            tls: self.client.certificate.clone(),
             dpop,
             end: grant.end,
         })
@@ -327,15 +334,29 @@ impl Issuer {
 /// Send both fields together over HTTPS. Never forward them on a redirect or log their values.
 pub struct ApiRequest {
     authorization: SecretVec,
+    tls: Option<TlsIdentity>,
     dpop: Option<String>,
     pub(crate) end: Duration,
 }
 
 impl ApiRequest {
-    /// The complete `Authorization` value, including its scheme.
+    /// The client certificate required for this API request.
     #[must_use]
-    pub fn authorization(&self) -> &[u8] {
-        self.authorization.as_bytes()
+    pub const fn tls_identity(&self) -> Option<&TlsIdentity> {
+        self.tls.as_ref()
+    }
+
+    /// Release the complete `Authorization` value for the connection that will send it.
+    /// Pass `None` when the handshake used no client certificate.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError::TlsIdentity`] if the handshake differs from [`Self::tls_identity`].
+    pub fn authorization(&self, presented: Option<Presented>) -> Result<&[u8], FetchError> {
+        Presented::check(self.tls_identity().map(TlsIdentity::hash), presented)?;
+        Ok(self.authorization.as_bytes())
     }
 
     /// The `DPoP` header for a bound token.

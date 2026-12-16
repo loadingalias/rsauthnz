@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use rscodec::json;
 
-use super::super::{Client, DISCOVERY_BYTES_MAX, Jar, LISTS, Par, text};
+use super::super::{Client, DISCOVERY_BYTES_MAX, Jar, LISTS, Par, text, tls::Aliases};
 use super::{check, strings};
 use crate::jose;
 
@@ -15,6 +15,7 @@ enum Field {
     Text,
     Flag,
     List,
+    Aliases,
 }
 
 fn field(name: &str) -> Option<Field> {
@@ -26,11 +27,13 @@ fn field(name: &str) -> Option<Field> {
         | "pushed_authorization_request_endpoint"
         | "end_session_endpoint" => Some(Field::Text),
         "authorization_response_iss_parameter_supported"
+        | "tls_client_certificate_bound_access_tokens"
         | "backchannel_logout_supported"
         | "request_parameter_supported"
         | "require_pushed_authorization_requests"
         | "require_signed_request_object" => Some(Field::Flag),
         "client_registration_types_supported" => Some(Field::List),
+        "mtls_endpoint_aliases" => Some(Field::Aliases),
         _ => LISTS.contains(&name).then_some(Field::List),
     }
 }
@@ -40,6 +43,7 @@ enum Value {
     Text(String),
     Flag(bool),
     List(Vec<String>),
+    Aliases(Aliases),
     Remove,
 }
 
@@ -49,6 +53,7 @@ impl Value {
             Field::Text => Self::Text(text(value.str()?)?),
             Field::Flag => Self::Flag(value.bool()?),
             Field::List => Self::List(strings(value)?),
+            Field::Aliases => Self::Aliases(Aliases::read(value)?),
         })
     }
 }
@@ -100,6 +105,15 @@ impl Provider {
                 match value {
                     Value::Text(value) => slot.str(&value)?,
                     Value::Flag(value) => slot.bool(value)?,
+                    Value::Aliases(aliases) => slot.object(|object| {
+                        if let Some(url) = aliases.token {
+                            object.member("token_endpoint").str(&url)?;
+                        }
+                        if let Some(url) = aliases.par {
+                            object.member("pushed_authorization_request_endpoint").str(&url)?;
+                        }
+                        Ok(())
+                    })?,
                     Value::List(items) => {
                         slot.array(|array| items.iter().try_for_each(|item| array.item().str(item)))?
                     }

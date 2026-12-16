@@ -11,8 +11,8 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    ClientAuth, Config, DISCOVERY_BYTES_MAX, Dpop, Error, Fetched, Issuer, Jar, Jarm, Metadata, Par, Refresh,
-    RelyingParty, ResponseMode, Security,
+    ClientAuth, Config, DISCOVERY_BYTES_MAX, Error, Fetched, Issuer, Jar, Jarm, Metadata, Par, Refresh, RelyingParty,
+    ResponseMode, Security, TokenBinding,
 };
 use rsauthnz::trust::Freshness;
 use rsauthnz_fuzz::{KEY_SET_BYTES_MAX, now};
@@ -30,7 +30,7 @@ fn relying_party() -> RelyingParty {
         client_id: "client-a",
         security: Security {
             client_auth: ClientAuth::Basic("secret a"),
-            dpop: Dpop::Off,
+            token_binding: TokenBinding::Off,
             par: Par::Off,
             jar: Jar::Off,
             jarm: Jarm::Off,
@@ -55,7 +55,15 @@ fn install(rp: &mut RelyingParty, body: &[u8]) -> Result<(), Error> {
     let Ok(Refresh::Fetch(fetch)) = rp.refresh(ISSUER, now()) else {
         return Err(Error::Issuer);
     };
-    rp.install(fetch, Ok(Fetched { status: 200, body }), now())
+    rp.install(
+        fetch,
+        Ok(Fetched {
+            presented: None,
+            status: 200,
+            body,
+        }),
+        now(),
+    )
 }
 
 fuzz_target!(|input: &[u8]| {

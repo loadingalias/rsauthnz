@@ -36,6 +36,7 @@ pub struct ProviderReply {
     status: u16,
     body: SecretVec,
     nonce: Option<String>,
+    presented: Option<oidc::Presented>,
 }
 
 impl ProviderReply {
@@ -49,13 +50,24 @@ impl ProviderReply {
             status,
             body: SecretVec::from_vec(body),
             nonce,
+            presented: None,
         }
+    }
+
+    /// Report the actual client certificate on the TLS connection that gave this reply.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn with_certificate(mut self, presented: oidc::Presented) -> Self {
+        self.presented = Some(presented);
+        self
     }
 
     fn fetched(&self) -> Fetched<'_> {
         Fetched {
             status: self.status,
             body: self.body.as_bytes(),
+            presented: self.presented,
         }
     }
 }
@@ -87,6 +99,8 @@ impl Builder {
     /// Configure the identity providers of the site, the custody of their client keys and the HTTPS operation.
     /// Set the limits first. Give each issuer its own redirect URI. `send` enforces the egress policy, the byte
     /// limits and a deadline. It sends no cookies and follows no redirects. Only a complete answer gives a reply.
+    /// Present the identity of [`oidc::Request::tls_identity`] and call [`ProviderReply::with_certificate`] when required.
+    /// If the handshake cannot confirm that identity, stop before sending the request. Return [`FetchError::TlsIdentity`].
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). Checks the static keys or configured anchor keys of each issuer.
     ///
@@ -667,7 +681,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let sent = self.now().earliest().map_err(oidc::Error::Time)?;
         let reply = (providers.send)(ProviderRequest::Post(&request))
             .await
-            .map_err(|_| oidc::Error::RefreshUnknown)?;
+            .map_err(|error| match error {
+                FetchError::TlsIdentity => oidc::Error::Fetch(error),
+                _ => oidc::Error::RefreshUnknown,
+            })?;
+        request.check(reply.presented)?;
         (reply.status == 200).ok_or(oidc::Error::Consent)?;
         let next = issuer.refreshed(&tokens, reply.body.as_bytes(), sent)?;
         let replace = self.api_proposal(access, link, "oidc.api.refresh")?;

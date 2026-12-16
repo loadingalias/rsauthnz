@@ -18,8 +18,7 @@
 //! 3. The provider sends the browser to the redirect URI of the issuer. [`RelyingParty::callback`] checks the response
 //!    against the transaction of the cookie: the `state`, the redirect URI, the response mode, and the `iss` response
 //!    parameter, or the signature of a JARM response. It gives the [`Exchange`] of the code. [`Exchange::request`]
-//!    gives the token [`Request`], which the custody authenticates and binds to the DPoP key. The host sends it to the
-//!    token endpoint.
+//!    gives the token [`Request`]. The host sends it with the specified client authentication and token binding.
 //! 4. [`Exchange::finish`] takes the completed token response, verifies the ID token with the current keys and the
 //!    algorithm list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence, which names each protection
 //!    that ran, and the transaction. A `use_dpop_nonce` refusal gives [`Error::DpopNonce`]: one more
@@ -35,7 +34,7 @@
 //! callback in another browser refuses.
 //!
 //! The client protections of an issuer are its [`Security`]: by default the ones of the FAPI 2.0 Security Profile,
-//! PAR, `private_key_jwt`, and DPoP, with keys in custody ([`Security::fapi2`]). JAR and JARM are options. Each
+//! PAR, `private_key_jwt`, and DPoP, with keys in custody ([`Security::fapi2`]). Mutual TLS, JAR and JARM are options. Each
 //! downgrade is a field of the configuration, and metadata that lacks a protection that is on refuses the issuer
 //! ([`Error::Unsupported`]). [`jose::key_set`] gives the JWK set of the client key for its registration.
 //!
@@ -126,11 +125,13 @@
 mod api;
 mod federation;
 mod logout;
+mod tls;
 pub use api::ApiRequest;
 pub(crate) use api::Tokens;
 pub use federation::{FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
 pub use logout::{LOGOUT_BYTES_MAX, Logout, LogoutRequest};
 pub(crate) use logout::{Target, session_digest, subject_digest};
+pub use tls::{Presented, TlsIdentity, TlsMethod};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -288,6 +289,8 @@ pub enum ClientAuth<'a> {
     /// key in custody signs, with the issuer identifier as its audience, as FAPI 2.0 requires. The key is of
     /// ML-DSA-65, ES256, or Ed25519. The default ([`Security::fapi2`]).
     PrivateKeyJwt(&'a Handle),
+    /// Authenticate each direct request with this certificate and its custody key (RFC 8705, section 2).
+    TlsClient(TlsMethod, &'a TlsIdentity),
     /// `client_secret_basic`: the HTTP Basic authentication of the client ID and the secret (RFC 6749, section
     /// 2.3.1). A downgrade.
     Basic(&'a str),
@@ -300,6 +303,7 @@ impl fmt::Debug for ClientAuth<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PrivateKeyJwt(key) => f.debug_tuple("PrivateKeyJwt").field(key).finish(),
+            Self::TlsClient(method, identity) => f.debug_tuple("TlsClient").field(method).field(identity).finish(),
             Self::Basic(_) => f.write_str("Basic(..)"),
             Self::Post(_) => f.write_str("Post(..)"),
         }
@@ -317,12 +321,15 @@ pub enum Par {
     Off,
 }
 
-/// The DPoP key of the token requests ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
+/// The proof of possession for provider tokens. Select it independently of client authentication.
 #[derive(Clone, Copy, Debug)]
-pub enum Dpop<'a> {
+pub enum TokenBinding<'a> {
     /// Each token request has a proof of this key in custody, and the authorization request binds the code to it
     /// (`dpop_jkt`). The key is of ML-DSA-65, ES256, or Ed25519. The default.
-    Key(&'a Handle),
+    Dpop(&'a Handle),
+    /// Bind the token to the exact leaf certificate (RFC 8705, section 3).
+    /// Use the same identity for [`ClientAuth::TlsClient`] when both protections run.
+    Certificate(&'a TlsIdentity),
     /// No proof. A downgrade.
     Off,
 }
@@ -354,8 +361,8 @@ pub enum Jarm {
 pub struct Security<'a> {
     /// The client authentication.
     pub client_auth: ClientAuth<'a>,
-    /// The DPoP key.
-    pub dpop: Dpop<'a>,
+    /// The proof for provider tokens.
+    pub token_binding: TokenBinding<'a>,
     /// Whether the authorization request is pushed.
     pub par: Par,
     /// Whether the authorization request is signed.
@@ -378,7 +385,7 @@ impl<'a> Security<'a> {
     pub const fn fapi2(client_key: &'a Handle, dpop_key: &'a Handle) -> Self {
         Self {
             client_auth: ClientAuth::PrivateKeyJwt(client_key),
-            dpop: Dpop::Key(dpop_key),
+            token_binding: TokenBinding::Dpop(dpop_key),
             par: Par::Pushed,
             jar: Jar::Off,
             jarm: Jarm::Off,
@@ -400,11 +407,20 @@ pub enum Protection {
     Jar,
     /// A signed authorization response.
     Jarm,
+    /// The host confirmed the configured client certificate on the token connection.
+    MutualTls,
 }
 
 impl Protection {
     /// Each protection, in the order of the evidence.
-    const ALL: [Self; 5] = [Self::Par, Self::PrivateKeyJwt, Self::Dpop, Self::Jar, Self::Jarm];
+    const ALL: [Self; 6] = [
+        Self::Par,
+        Self::PrivateKeyJwt,
+        Self::Dpop,
+        Self::Jar,
+        Self::Jarm,
+        Self::MutualTls,
+    ];
 
     /// The bit of the protection in a set of protections.
     const fn bit(self) -> u8 {
@@ -504,6 +520,7 @@ pub struct Issuer {
 struct Client {
     auth: Auth,
     dpop: Option<Handle>,
+    certificate: Option<TlsIdentity>,
     par: Par,
     jar: Jar,
     jarm: Jarm,
@@ -515,7 +532,14 @@ impl Client {
     const fn key(&self) -> Option<&Handle> {
         match &self.auth {
             Auth::Key(key) => Some(key),
-            Auth::Basic(_) | Auth::Post(_) => None,
+            Auth::Basic(_) | Auth::Post(_) | Auth::Tls(..) => None,
+        }
+    }
+
+    fn tls(&self) -> Option<&TlsIdentity> {
+        match &self.auth {
+            Auth::Tls(_, identity) => Some(identity),
+            _ => self.certificate.as_ref(),
         }
     }
 
@@ -533,6 +557,7 @@ impl Client {
 /// The client authentication of an issuer, with its secret or its key.
 enum Auth {
     Key(Handle),
+    Tls(TlsMethod, TlsIdentity),
     Basic(SecretVec),
     Post(SecretVec),
 }
@@ -634,7 +659,8 @@ impl Issuer {
     /// [`Error::Config`] if an address is not of its form, a client value is empty, longer than
     /// [`CONFIG_BYTES_MAX`], or has a byte that is not visible ASCII or a space, the algorithm list is empty, longer than
     /// [`ALGORITHMS_MAX`], or names an algorithm twice, a client key or a DPoP key is not of ML-DSA-65, ES256, or
-    /// Ed25519, or [`Jar::Signed`] has no client key. [`Error::Unsupported`] for [`Par::Pushed`] with static metadata
+    /// Ed25519, or [`Jar::Signed`] has no client key. A mismatched TLS identity or invalid self-signature also refuses.
+    /// [`Error::Unsupported`] for [`Par::Pushed`] with static metadata
     /// that has no pushed authorization request endpoint. [`Error::Keys`] if a static key set refuses, or gives no key
     /// for an algorithm of the list. [`Error::Trust`] with [`trust::Error::Freshness`] for times of discovery that
     /// cannot keep their promises.
@@ -657,14 +683,28 @@ impl Issuer {
         };
         let auth = match security.client_auth {
             ClientAuth::PrivateKeyJwt(key) => Auth::Key(signs(key)?),
+            ClientAuth::TlsClient(method, identity) => {
+                if method == TlsMethod::SelfSigned {
+                    identity.self_signed(limits)?;
+                }
+                Auth::Tls(method, identity.clone())
+            }
             ClientAuth::Basic(text) => Auth::Basic(secret(text)?),
             ClientAuth::Post(text) => Auth::Post(secret(text)?),
         };
+        let (dpop, certificate) = match security.token_binding {
+            TokenBinding::Dpop(key) => (Some(signs(key)?), None),
+            TokenBinding::Certificate(identity) => {
+                if let Auth::Tls(_, client) = &auth {
+                    (client.hash() == identity.hash() && client.key() == identity.key()).ok_or(Error::Config)?;
+                }
+                (None, Some(identity.clone()))
+            }
+            TokenBinding::Off => (None, None),
+        };
         let client = Client {
-            dpop: match security.dpop {
-                Dpop::Key(key) => Some(signs(key)?),
-                Dpop::Off => None,
-            },
+            dpop,
+            certificate,
             auth,
             par: security.par,
             jar: security.jar,
@@ -824,6 +864,9 @@ struct Discovered {
     authorization: Option<String>,
     token: Option<String>,
     par: Option<String>,
+    aliases: tls::Aliases,
+    tls_client: bool,
+    certificate_bound: bool,
     jwks: Option<String>,
     logout: Option<String>,
     backchannel: bool,
@@ -868,6 +911,10 @@ impl Discovered {
                     document.backchannel = value.bool()?;
                 } else if name == "request_parameter_supported" {
                     document.request_parameter = value.bool()?;
+                } else if name == "mtls_endpoint_aliases" && client.tls().is_some() {
+                    document.aliases = tls::Aliases::read(value)?;
+                } else if name == "tls_client_certificate_bound_access_tokens" && client.certificate.is_some() {
+                    document.certificate_bound = value.bool()?;
                 } else if let Some(&list) = LISTS.iter().find(|list| name == **list) {
                     let mut items = value.elements()?;
                     while let Some(item) = items.next()? {
@@ -877,6 +924,9 @@ impl Discovered {
                             "authorization_signing_alg_values_supported" => &mut document.jarm,
                             "token_endpoint_auth_methods_supported" => {
                                 document.private_key_jwt |= item == "private_key_jwt";
+                                if let Auth::Tls(method, _) = &client.auth {
+                                    document.tls_client |= item == method.name();
+                                }
                                 continue;
                             }
                             "token_endpoint_auth_signing_alg_values_supported" => {
@@ -928,6 +978,10 @@ impl Discovered {
         (document.issuer.as_deref() == Some(id)).ok_or(Error::Discovered)?;
         let endpoint =
             |text: Option<String>| address(&text.ok_or(Error::Document)?, Part::Endpoint).map_err(|_| Error::Document);
+        let direct = |primary, alias: Option<String>| {
+            let standard = endpoint(primary)?;
+            alias.map_or(Ok(standard), |url| endpoint(Some(url)))
+        };
         // The order of the configuration, so the configuration decides the order of the checks.
         let narrowed = |named: &[Algorithm]| -> Vec<Algorithm> {
             configured
@@ -937,10 +991,21 @@ impl Discovered {
                 .collect()
         };
         let needs = |on: bool, supported: bool, protection| (!on || supported).ok_or(Error::Unsupported(protection));
+        needs(
+            matches!(client.auth, Auth::Tls(..)),
+            document.tls_client,
+            Protection::MutualTls,
+        )?;
+        needs(
+            client.certificate.is_some(),
+            document.certificate_bound,
+            Protection::MutualTls,
+        )?;
         let par = match client.par {
-            Par::Pushed => Some(endpoint(Some(
-                document.par.ok_or(Error::Unsupported(Protection::Par))?,
-            ))?),
+            Par::Pushed => {
+                document.par.is_some().ok_or(Error::Unsupported(Protection::Par))?;
+                Some(direct(document.par, document.aliases.par)?)
+            }
             Par::Off => None,
         };
         let jarm = narrowed(&document.jarm);
@@ -961,7 +1026,7 @@ impl Discovered {
         )?;
         let endpoints = Endpoints {
             authorization: endpoint(document.authorization)?,
-            token: endpoint(document.token)?,
+            token: direct(document.token, document.aliases.token)?,
             logout: document
                 .logout
                 .as_deref()
@@ -1073,6 +1138,7 @@ impl RelyingParty {
         let client = &issuer.client;
         (issuer.fedcm.is_none()
             && client.key().is_none()
+            && client.tls().is_none()
             && client.par == Par::Off
             && client.dpop.is_none()
             && client.jar == Jar::Off
@@ -1249,7 +1315,8 @@ impl RelyingParty {
             keys,
         } = &mut *found.write().unwrap_or_else(PoisonError::into_inner);
         let body = match fetched {
-            Ok(Fetched { status: 200, body }) => Ok(body),
+            Ok(Fetched { presented: Some(_), .. }) => Err(Error::Fetch(FetchError::TlsIdentity)),
+            Ok(Fetched { status: 200, body, .. }) => Ok(body),
             Ok(_) => Err(Error::Document),
             Err(error) => Err(Error::Fetch(error)),
         };
@@ -1562,6 +1629,7 @@ impl RelyingParty {
             grant,
             transaction,
             sent: Sent::No,
+            expected: None,
             requested: Duration::ZERO,
         })
     }
@@ -1757,6 +1825,7 @@ impl Issuer {
         Ok(Authorization::Push(Pushed {
             request: Request {
                 url: par.clone(),
+                tls: self.client.tls().cloned(),
                 authorization,
                 dpop: None,
                 body: SecretVec::from_vec(form.into_string().into_bytes()),
@@ -1836,7 +1905,7 @@ impl Issuer {
                 let assertion = jose::sign_with(custody, key, &header, claims.as_bytes(), random).await;
                 assertion.map(Some).map_err(Error::Custody)
             }
-            Auth::Post(_) | Auth::Basic(_) => Ok(None),
+            Auth::Post(_) | Auth::Basic(_) | Auth::Tls(..) => Ok(None),
         }
     }
 
@@ -1845,6 +1914,7 @@ impl Issuer {
     /// Run it in [`cleared`]: `form` holds the secret.
     fn authenticate(&self, form: &mut Form, assertion: Option<&str>) -> Result<Option<SecretVec>, Error> {
         match &self.client.auth {
+            Auth::Tls(..) => Ok(None),
             Auth::Key(_) => {
                 form.pair(
                     "client_assertion_type",
@@ -1904,6 +1974,7 @@ impl Issuer {
             // A form byte needs at most three bytes. A compact client assertion needs no escaping.
             let extra = match &self.client.auth {
                 Auth::Basic(_) => 0,
+                Auth::Tls(..) => 16 + 3 * self.client_id.len(),
                 Auth::Post(secret) => 32 + 3 * (self.client_id.len() + secret.len()),
                 Auth::Key(_) => 128 + 3 * self.client_id.len() + assertion.as_deref().map_or(0, str::len),
             };
@@ -1915,6 +1986,7 @@ impl Issuer {
             let authorization = self.authenticate(&mut form, assertion.as_deref())?;
             Ok(Request {
                 url: endpoints.token.clone(),
+                tls: self.client.tls().cloned(),
                 authorization,
                 dpop,
                 body: SecretVec::from_vec(form.into_string().into_bytes()),
@@ -2124,6 +2196,7 @@ impl Pushed {
     /// request, or its answer is not `201` with a `request_uri` of at most [`CONFIG_BYTES_MAX`] visible ASCII bytes.
     pub fn finish(self, fetched: Result<Fetched<'_>, FetchError>) -> Result<String, Error> {
         let fetched = fetched.map_err(Error::Fetch)?;
+        self.request.check(fetched.presented)?;
         let refused = Error::Protection(Protection::Par);
         (fetched.status == 201).ok_or(refused)?;
         let mut scratch = [Slot::EMPTY; SLOTS];
@@ -2177,12 +2250,23 @@ pub enum Callback<'a> {
 /// code, the PKCE verifier, the client secret, and one-use proofs. So `Debug` shows only the address. Never log them.
 pub struct Request {
     url: Box<str>,
+    tls: Option<TlsIdentity>,
     authorization: Option<SecretVec>,
     dpop: Option<String>,
     body: SecretVec,
 }
 
 impl Request {
+    /// The identity the host must present before it sends this request. Keep connections separate by identity.
+    #[must_use]
+    pub const fn tls_identity(&self) -> Option<&TlsIdentity> {
+        self.tls.as_ref()
+    }
+
+    pub(crate) fn check(&self, presented: Option<Presented>) -> Result<(), Error> {
+        Presented::check(self.tls_identity().map(TlsIdentity::hash), presented).map_err(Error::Fetch)
+    }
+
     /// The endpoint of the issuer.
     #[must_use]
     pub fn url(&self) -> &str {
@@ -2219,12 +2303,22 @@ impl fmt::Debug for Request {
 /// A completed fetch: the status and the complete body. The host gives it only after the end of the body and each
 /// framing and checksum check, within the deadline of the fetch, and after it decoded each content coding within its
 /// bounds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Fetched<'a> {
     /// The HTTP status.
     pub status: u16,
     /// The complete body, with its content coding removed.
     pub body: &'a [u8],
+    /// The client certificate from this handshake. Use `None` when the host presented no certificate.
+    pub presented: Option<Presented>,
+}
+
+impl fmt::Debug for Fetched<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fetched")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The typed failure of a fetch of the host. A fetch that failed gives no payload, also when a part of the body
@@ -2239,6 +2333,8 @@ pub enum FetchError {
     TooLarge,
     /// The connection or the TLS session failed.
     Transport,
+    /// The host could not present or confirm the requested client certificate. Never send the request without it.
+    TlsIdentity,
 }
 
 /// A callback that passed its checks: the grant of its code, and the transaction that the ID token must fit.
@@ -2249,6 +2345,7 @@ pub struct Exchange {
     grant: SecretVec,
     transaction: Transaction,
     sent: Sent,
+    expected: Option<Presented>,
     requested: Duration,
 }
 
@@ -2347,9 +2444,14 @@ impl Exchange {
             _ => return Err(Error::Requested),
         };
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
+        let expected = issuer.client.tls().map(TlsIdentity::hash);
+        if self.sent == Sent::Nonce {
+            Presented::check(self.expected, expected).map_err(Error::Fetch)?;
+        }
         let endpoints = issuer.endpoints(now)?;
         let request = issuer.token_request(&endpoints, &self.grant, nonce, custody, now, random);
         let request = request.await?;
+        self.expected = expected;
         self.requested = now.earliest().map_err(Error::Time)?;
         self.sent = next;
         if issuer.client.key().is_some() {
@@ -2397,6 +2499,9 @@ impl Exchange {
     ) -> Result<SignIn, Error> {
         (self.sent != Sent::No).ok_or(Error::Requested)?;
         let fetched = fetched.map_err(Error::Fetch)?;
+        Presented::check(self.expected, fetched.presented).map_err(Error::Fetch)?;
+        let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
+        Presented::check(self.expected, issuer.client.tls().map(TlsIdentity::hash)).map_err(Error::Fetch)?;
         let bound = self.transaction.ran & Protection::Dpop.bit() != 0;
         if bound && fetched.status == 400 && refusal(fetched.body).as_deref() == Some("use_dpop_nonce") {
             if self.sent == Sent::Once {
@@ -2405,7 +2510,9 @@ impl Exchange {
             return Err(Error::DpopNonce);
         }
         (fetched.status == 200).ok_or(Error::Token)?;
-        let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
+        if self.expected.is_some() {
+            self.transaction.ran |= Protection::MutualTls.bit();
+        }
         let purpose = &self.transaction.purpose;
         let reply = api::Reply::read(fetched.body, api::Source::Exchange(&self.transaction))?;
         let token = cleared(|| api::secret(reply.id_token.ok_or(Error::Token)?))?;

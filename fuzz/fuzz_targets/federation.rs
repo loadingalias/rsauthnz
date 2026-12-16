@@ -11,8 +11,8 @@ use rsauthnz::id::Id;
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    ClientAuth, Config, Dpop, Federation, Fetched, Issuer, Jar, Jarm, Metadata, Par, Refresh, RelyingParty,
-    ResponseMode, Security, TrustAnchor,
+    ClientAuth, Config, Federation, Fetched, Issuer, Jar, Jarm, Metadata, Par, Refresh, RelyingParty, ResponseMode,
+    Security, TokenBinding, TrustAnchor,
 };
 use rsauthnz::trust::Freshness;
 use rsauthnz_fuzz::{ISSUER, now, signed};
@@ -33,7 +33,7 @@ fn party() -> RelyingParty {
         client_id: "https://app.example",
         security: Security {
             client_auth: ClientAuth::PrivateKeyJwt(&client),
-            dpop: Dpop::Off,
+            token_binding: TokenBinding::Off,
             par: Par::Pushed,
             jar: Jar::Off,
             jarm: Jarm::Off,
@@ -69,7 +69,17 @@ fn install(party: &RelyingParty, body: &[u8]) -> bool {
     let Ok(Refresh::Fetch(fetch)) = party.refresh(OP, now()) else {
         return false;
     };
-    party.install(fetch, Ok(Fetched { status: 200, body }), now()).is_ok()
+    party
+        .install(
+            fetch,
+            Ok(Fetched {
+                presented: None,
+                status: 200,
+                body,
+            }),
+            now(),
+        )
+        .is_ok()
 }
 
 fuzz_target!(|input: &[u8]| {

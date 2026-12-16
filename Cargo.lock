@@ -656,7 +656,9 @@ dependencies = [
  "rsauthnz-conformance",
  "rscodec",
  "rscrypto",
+ "rscrypto-rustls",
  "rstypes",
+ "rustls",
 ]
 
 [[package]]

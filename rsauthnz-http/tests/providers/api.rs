@@ -136,7 +136,10 @@ fn api_consent_seals_the_grant_and_unlink_ends_access() {
     let stored = records(auth);
     assert_eq!(stored.len(), 1);
     let request = ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap();
-    assert_eq!(request.authorization(), format!("Bearer {ACCESS}").as_bytes());
+    assert_eq!(
+        request.authorization(None).unwrap(),
+        format!("Bearer {ACCESS}").as_bytes()
+    );
     assert!(request.dpop().is_none());
     for secret in [ACCESS, REFRESH] {
         assert!(
@@ -236,7 +239,7 @@ fn dpop_binds_the_access_token_and_a_lost_refresh_cannot_repeat() {
     let prove = |token: &str| {
         let request =
             ready(auth.provider_request(&access, &link, "GET", "https://api.example/invoices?page=2", None)).unwrap();
-        assert_eq!(request.authorization(), format!("DPoP {token}").as_bytes());
+        assert_eq!(request.authorization(None).unwrap(), format!("DPoP {token}").as_bytes());
         let check = |token| {
             Proof::check(
                 request.dpop().unwrap(),
@@ -350,7 +353,10 @@ fn moved_grants_and_logout_hints_need_the_original_site_secret() {
             let (second, _) = account(&auth, &other);
             let request = ready(auth.provider_sign_out(&second)).unwrap();
             assert!(request.id_token_hint() == hint && !format!("{request:?}").contains(&hint));
-            assert_eq!(result.unwrap().authorization(), format!("Bearer {ACCESS}").as_bytes());
+            assert_eq!(
+                result.unwrap().authorization(None).unwrap(),
+                format!("Bearer {ACCESS}").as_bytes()
+            );
         } else {
             assert!(matches!(result, Err(Error::Provider(oidc::Error::Consent))));
             assert!(matches!(

@@ -15,7 +15,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody as _, FileCustody, Isolation, KeyId};
 use rsauthnz::id::{Action, Id};
 use rsauthnz::oidc::{
-    ClientAuth, Config, Dpop, FetchError, IssParameter, Jar, Jarm, Metadata, Par, ResponseMode, Security,
+    ClientAuth, Config, FetchError, IssParameter, Jar, Jarm, Metadata, Par, ResponseMode, Security, TokenBinding,
 };
 use rsauthnz::store::{Kind, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -198,7 +198,7 @@ fn builder(
         security: Security {
             client_auth: ClientAuth::Basic("secret"),
             par: Par::Off,
-            dpop: Dpop::Off,
+            token_binding: TokenBinding::Off,
             jar: Jar::Off,
             jarm: Jarm::Off,
         },

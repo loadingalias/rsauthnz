@@ -8,6 +8,8 @@
 
 #[path = "oidc/federation.rs"]
 mod federation;
+#[path = "oidc/tls.rs"]
+mod tls;
 
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -19,9 +21,9 @@ use rsauthnz::id::{Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::oidc::{
-    Authorization, Binding, Callback, ClientAuth, Config, DISCOVERY_BYTES_MAX, Dpop, Error, Exchange, Federated, Fetch,
+    Authorization, Binding, Callback, ClientAuth, Config, DISCOVERY_BYTES_MAX, Error, Exchange, Federated, Fetch,
     FetchError, Fetched, Intent, IssParameter, Issuer, Jar, Jarm, LOGIN_LIFETIME, Metadata, Par, Protection, Pushed,
-    Refresh, RelyingParty, Request, ResponseMode, Security,
+    Refresh, RelyingParty, Request, ResponseMode, Security, TokenBinding,
 };
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
@@ -73,7 +75,7 @@ fn provider(issuer: &str) -> (Ed25519SecretKey, String) {
 fn downgraded(client_auth: ClientAuth<'_>) -> Security<'_> {
     Security {
         client_auth,
-        dpop: Dpop::Off,
+        token_binding: TokenBinding::Off,
         par: Par::Off,
         jar: Jar::Off,
         jarm: Jarm::Off,
@@ -424,6 +426,7 @@ fn finish(
 ) -> Result<Federated, Error> {
     let body = response(&id_token(&provider(A).0, claims));
     let fetched = Fetched {
+        presented: None,
         status: 200,
         body: body.as_bytes(),
     };
@@ -484,6 +487,7 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
 
     let body = response(&id_token(&provider(A).0, &claims(&login, 19)));
     let fetched = Fetched {
+        presented: None,
         status: 200,
         body: body.as_bytes(),
     };
@@ -643,6 +647,7 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
     let body = response(&id_token(&other, &self::claims(&login, 19)));
     let mut exchange = world.callback_a(&login, 20).expect("a callback");
     let fetched = Fetched {
+        presented: None,
         status: 200,
         body: body.as_bytes(),
     };
@@ -707,6 +712,7 @@ fn a_failed_token_fetch_gives_no_evidence_even_after_a_complete_json_prefix() {
     for (status, body) in [(200, format!("{body}{{")), (400, body)] {
         let mut exchange = world.callback_a(&login, 20).expect("a callback");
         let fetched = Fetched {
+            presented: None,
             status,
             body: body.as_bytes(),
         };
@@ -762,6 +768,12 @@ fn the_secrets_of_a_transaction_never_enter_debug() {
     let request = world.request(&mut exchange, 20);
     let body = core::str::from_utf8(request.body()).expect("ASCII").to_owned();
     let verifier = body.rsplit_once("code_verifier=").expect("a verifier").1.to_owned();
+    let reply = Fetched {
+        status: 200,
+        body: b"provider-secret",
+        presented: None,
+    };
+    assert!(!format!("{reply:?}").contains(&format!("{:?}", reply.body)));
     let output = format!("{exchange:?} {rp} {binding} {request:?}");
     for secret in [
         &state,
@@ -856,6 +868,7 @@ impl World {
     /// Gives `body`, or `failure`, to `fetch` at `seconds`.
     fn give(&mut self, fetch: Fetch, body: Result<&str, FetchError>, seconds: u64) -> Result<(), Error> {
         let fetched = body.map(|body| Fetched {
+            presented: None,
             status: 200,
             body: body.as_bytes(),
         });
@@ -878,6 +891,7 @@ impl World {
         let mut exchange = self.callback_a(login, seconds)?;
         let body = response(token);
         let fetched = Fetched {
+            presented: None,
             status: 200,
             body: body.as_bytes(),
         };
@@ -1223,6 +1237,7 @@ fn a_fapi2_sign_in_pushes_its_request_authenticates_by_the_client_key_and_binds_
     let debug = format!("{pushed:?}");
     let url = pushed
         .finish(Ok(Fetched {
+            presented: None,
             status: 201,
             body: answer.as_bytes(),
         }))
@@ -1258,6 +1273,7 @@ fn a_fapi2_sign_in_pushes_its_request_authenticates_by_the_client_key_and_binds_
     ] {
         let body = typed_response(&token, kind);
         let fetched = Fetched {
+            presented: None,
             status: 200,
             body: body.as_bytes(),
         };
@@ -1301,6 +1317,7 @@ fn a_provider_that_advertises_par_and_refuses_it_fails_the_sign_in_with_no_reque
     ] {
         let (_, pushed) = world.push(10);
         let fetched = Fetched {
+            presented: None,
             status,
             body: body.as_bytes(),
         };
@@ -1390,6 +1407,7 @@ fn a_use_dpop_nonce_refusal_gives_one_more_request_with_the_nonce() {
     let refusal =
         r#"{"error":"use_dpop_nonce","error_description":"Authorization server requires nonce in DPoP proof"}"#;
     let refused = || Fetched {
+        presented: None,
         status: 400,
         body: refusal.as_bytes(),
     };
@@ -1455,6 +1473,7 @@ fn a_signed_request_and_a_signed_response_run_and_a_plain_response_refuses() {
     let answer = r#"{"request_uri":"urn:ietf:params:oauth:request_uri:jar","expires_in":60}"#;
     pushed
         .finish(Ok(Fetched {
+            presented: None,
             status: 201,
             body: answer.as_bytes(),
         }))
@@ -1494,6 +1513,7 @@ fn a_signed_request_and_a_signed_response_run_and_a_plain_response_refuses() {
     world.request(&mut exchange, 20);
     let body = typed_response(&id_token(&key(1), &claims_with(nonce, 19)), "DPoP");
     let fetched = Fetched {
+        presented: None,
         status: 200,
         body: body.as_bytes(),
     };

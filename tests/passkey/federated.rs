@@ -14,8 +14,8 @@ use rsauthnz::id::{Human, Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    self, Authorization, Binding, Callback, ClientAuth, Config, Dpop, Fetched, Intent, IssParameter, Issuer, Jar, Jarm,
-    Metadata, Par, ResponseMode, Security,
+    self, Authorization, Binding, Callback, ClientAuth, Config, Fetched, Intent, IssParameter, Issuer, Jar, Jarm,
+    Metadata, Par, ResponseMode, Security, TokenBinding,
 };
 use rsauthnz::passkey::{Error, User, UserHandle};
 use rsauthnz::recovery::Methods;
@@ -70,7 +70,7 @@ fn issuer(issuer: &str) -> Issuer {
         client_id: "client",
         security: Security {
             client_auth: ClientAuth::Basic("secret"),
-            dpop: Dpop::Off,
+            token_binding: TokenBinding::Off,
             par: Par::Off,
             jar: Jar::Off,
             jarm: Jarm::Off,
@@ -197,6 +197,7 @@ impl World {
             r#"{{"token_type":"Bearer","access_token":"{ACCESS_TOKEN}","refresh_token":"{REFRESH_TOKEN}","id_token":"{token}"}}"#
         );
         let fetched = Fetched {
+            presented: None,
             status: 200,
             body: body.as_bytes(),
         };

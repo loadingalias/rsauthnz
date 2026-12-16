@@ -10,8 +10,8 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::limits::Limits;
 use rsauthnz::oidc::{
-    Callback, ClientAuth, Config, Dpop, Error, Exchange, Fetched, IssParameter, Issuer, Jar, Jarm, Metadata, Par,
-    RelyingParty, ResponseMode, Security, SignIn, TOKEN_RESPONSE_BYTES_MAX,
+    Callback, ClientAuth, Config, Error, Exchange, Fetched, IssParameter, Issuer, Jar, Jarm, Metadata, Par,
+    RelyingParty, ResponseMode, Security, SignIn, TOKEN_RESPONSE_BYTES_MAX, TokenBinding,
 };
 use rsauthnz_fuzz::{ISSUER, Keys, Site, now, parameter, ready, signed};
 
@@ -34,7 +34,7 @@ impl World {
             client_id: "client-a",
             security: Security {
                 client_auth: ClientAuth::Basic("secret"),
-                dpop: Dpop::Key(&dpop),
+                token_binding: TokenBinding::Dpop(&dpop),
                 par: Par::Off,
                 jar: Jar::Off,
                 jarm: Jarm::Off,
@@ -72,7 +72,15 @@ impl World {
     }
 
     fn finish(&mut self, status: u16, body: &[u8]) -> Result<SignIn, Error> {
-        self.exchange.finish(&self.rp, Ok(Fetched { status, body }), now())
+        self.exchange.finish(
+            &self.rp,
+            Ok(Fetched {
+                presented: None,
+                status,
+                body,
+            }),
+            now(),
+        )
     }
 
     /// The finish of the response whose ID token the provider signs for the JSON object `claims` and the nonce of the
