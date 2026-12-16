@@ -1,6 +1,7 @@
 //! Two OpenID providers. The first uses discovery, PAR and DPoP. The second uses static keys and form_post.
 
 mod api;
+mod logout;
 
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +9,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use http::{Request, StatusCode};
-use rsauthnz::auth::{Auth, ProviderReply, ProviderRequest};
+use rsauthnz::auth::{Auth, Builder, ProviderReply, ProviderRequest};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody as _, FileCustody, Isolation, KeyId};
@@ -38,6 +39,7 @@ const PAIR: &[u8] = br#"{"issuer":"https://b.example","subject":"user"}"#;
 const DISCOVERY: &str = r#"{
  "issuer":"https://a.example","authorization_endpoint":"https://a.example/auth",
  "token_endpoint":"https://a.example/token","jwks_uri":"https://a.example/keys",
+ "backchannel_logout_supported":true,
  "pushed_authorization_request_endpoint":"https://a.example/par",
  "id_token_signing_alg_values_supported":["EdDSA"],"authorization_response_iss_parameter_supported":true,
  "token_endpoint_auth_methods_supported":["private_key_jwt"],
@@ -57,12 +59,20 @@ fn set(seed: u8) -> String {
 }
 
 fn token(issuer: &str, seed: u8, nonce: &str, now: u64) -> String {
-    let header = format!(r#"{{"alg":"EdDSA","kid":"k{seed}"}}"#);
+    id_token(issuer, seed, nonce, now, None)
+}
+
+fn id_token(issuer: &str, seed: u8, nonce: &str, now: u64, sid: Option<&str>) -> String {
+    let session = sid.map_or_else(String::new, |sid| format!(r#","sid":"{sid}""#));
     let claims = format!(
-        r#"{{"iss":"{issuer}","aud":"app","sub":"user","iat":{now},"auth_time":{now},"exp":{},"nonce":"{}"}}"#,
-        now + 300,
-        nonce
+        r#"{{"iss":"{issuer}","aud":"app","sub":"user","iat":{now},"auth_time":{now},"exp":{},"nonce":"{nonce}"{session}}}"#,
+        now + 300
     );
+    signed(seed, &claims)
+}
+
+fn signed(seed: u8, claims: &str) -> String {
+    let header = format!(r#"{{"alg":"EdDSA","kid":"k{seed}"}}"#);
     let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
     let key = Ed25519SecretKey::from_bytes([seed; 32]);
     rsauthnz::jose::compact(&input, &key.sign(input.as_bytes()).to_bytes())
@@ -77,6 +87,7 @@ fn field(text: &str, name: &str) -> String {
 struct Provider {
     state: String,
     nonce: String,
+    sid: Option<String>,
     tokens: usize,
     keys: usize,
     refreshes: usize,
@@ -143,7 +154,7 @@ impl Provider {
                     assert!(request.dpop().is_none() && request.authorization().is_some());
                     (B, 3, "Bearer")
                 };
-                let token = token(issuer, seed, &self.nonce, now);
+                let token = id_token(issuer, seed, &self.nonce, now, self.sid.as_deref());
                 use core::fmt::Write as _;
                 let mut response = String::with_capacity(2048);
                 write!(response, r#"{{"token_type":"{kind}","access_token":"{}","refresh_token":"{}","expires_in":60,"id_token":"{token}"}}"#, api::ACCESS, api::REFRESH).expect("write the token response");
@@ -196,6 +207,8 @@ fn builder(
             authorization_endpoint: "https://b.example/auth",
             token_endpoint: "https://b.example/token",
             pushed_authorization_request_endpoint: None,
+            end_session_endpoint: Some("https://b.example/logout"),
+            backchannel_logout_supported: true,
             iss_parameter: IssParameter::Required,
             key_set: set.as_bytes(),
         },
@@ -224,32 +237,36 @@ fn builder(
         .expect("providers")
         .fedcm(B, "https://b.example/fedcm.json")
         .expect("FedCM")
-        .provider_api(A, api::ORIGIN, &["invoices", "profile"])
-        .expect("DPoP API profile")
-        .provider_api(B, api::ORIGIN, &["invoices"])
-        .expect("bearer API profile")
         .issuer(FileCustody::open(dir, Isolation::User).expect("issuer custody"))
 }
 
 fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
+    configured(core::convert::identity)
+}
+
+fn configured(configure: impl FnOnce(Builder) -> Builder) -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("provider-{}", std::process::id()));
     std::fs::create_dir(&dir).expect("a directory");
     let custody = FileCustody::open(&dir, Isolation::User).expect("custody");
     let seconds = Arc::new(AtomicU64::new(1_800_000_000));
-    let now = Arc::clone(&seconds);
-    let clock = move || {
+    let clock = clock(&seconds);
+    let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
+    let provider = Arc::new(Mutex::new(Provider::default()));
+    let builder = configure(builder(&dir, &seconds, &provider, 8));
+    let routes = Routes::new(ready(builder.build(store, &custody, clock)).expect("site")).expect("routes");
+    seconds.fetch_add(10, Ordering::SeqCst);
+    (Site { routes, seconds }, provider, dir)
+}
+
+fn clock(seconds: &Arc<AtomicU64>) -> impl Fn() -> Reading + Clone + use<> {
+    let now = Arc::clone(seconds);
+    move || {
         Reading::new(
             Duration::from_secs(now.load(Ordering::SeqCst)),
             Some(Duration::from_secs(1)),
             ReadingSource::Caller,
         )
-    };
-    let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
-    let provider = Arc::new(Mutex::new(Provider::default()));
-    let builder = builder(&dir, &seconds, &provider, 8);
-    let routes = Routes::new(ready(builder.build(store, &custody, clock)).expect("site")).expect("routes");
-    seconds.fetch_add(10, Ordering::SeqCst);
-    (Site { routes, seconds }, provider, dir)
+    }
 }
 
 fn audits(site: &Site) -> Vec<Id<Action>> {

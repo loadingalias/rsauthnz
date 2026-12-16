@@ -34,6 +34,10 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `GET /provider/callback/{name}` or `POST /provider/callback/{name}` | Query or form from the provider | A callback page. A form needs the authorization endpoint origin. Neither request commits a change |
 | `GET /rsauthnz-provider.js` | | The script of the callback page |
 | `POST /provider/callback/{name}` | Same-origin `application/octet-stream` from that page | `{}` after the commit. A sign-in or sign-up sets the session cookie. A link keeps it |
+| `POST /provider/sign-out` | Same-origin `{}` | The [logout endpoint and four form fields](provider-sign-in.md#send-the-person-to-the-provider) after local revocation. Keep the body secret. |
+| `GET /provider/logged-out` | Returned state | The page checks the state in this tab. |
+| `GET /rsauthnz-logout.js` | | The logout return script. |
+| `POST /provider/backchannel-logout/{name}` | [Signed provider logout](provider-sign-in.md#accept-a-signed-logout) in a form | Empty `200` on completion or `400` on refusal or interruption. |
 | `GET /provider/links` | | `{"links":[{"issuer":"…","subject":"…"}]}` of the signed-in account |
 | `POST /provider/unlink` | `{"issuer":"…","subject":"…"}` | `{}` after fresh verification. The last sign-in method stays |
 | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
@@ -92,8 +96,8 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval. The passkey is of the owner, with user verification |
 | `POST /approvals/deny` | `{"instance":"…"}` | `{}` after the commit of the denial by the owner. A session of another account gets `403` |
 
-Each other path gets `404` with no body. Each state change passes `site.check_change`, and a body has at most
-`routes::BODY_BYTES_MAX` (16 KiB). The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is
+Each other path gets `404` with no body. A browser change passes `site.check_change` with at most `routes::BODY_BYTES_MAX` (16 KiB).
+Back-channel logout uses a signed form of at most `oidc::LOGOUT_BYTES_MAX` (16,397 bytes) and ignores cookies. The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is
 a sign-in with user verification at most 5 minutes old ([Fresh user verification](accounts.md#fresh-user-verification)).
 An invitation needs the authorization policy of the application: `Auth::builder(…).authorization(policy)`. The policy
 permits `auth::invite_action()` on `auth::invite_resource()`, and the store holds the record of its version. With no

@@ -106,7 +106,7 @@ pub(super) fn check_nonce(nonce: &str) -> Result<(), Error> {
 
 #[derive(Default)]
 pub(super) struct Reply<'a> {
-    pub(super) id_token: Option<String>,
+    pub(super) id_token: Option<Str<'a>>,
     access: Option<Str<'a>>,
     refresh: Option<Str<'a>>,
     expires: Option<u64>,
@@ -134,7 +134,7 @@ impl<'a> Reply<'a> {
             let mut members = reader.value().members()?;
             while let Some((name, value)) = members.next()? {
                 if name == "id_token" {
-                    reply.id_token = Some(text(value.str()?)?);
+                    reply.id_token = Some(value.str()?);
                 } else if name == "token_type" {
                     kind = Some(text(value.str()?)?);
                 } else if retain {
@@ -196,7 +196,7 @@ impl<'a> Reply<'a> {
     }
 }
 
-fn secret(value: Str<'_>) -> Result<SecretVec, Error> {
+pub(super) fn secret(value: Str<'_>) -> Result<SecretVec, Error> {
     let mut bytes = vec![0; value.len()];
     if let Some(text) = value.borrowed() {
         bytes.copy_from_slice(text.as_bytes());

@@ -144,10 +144,10 @@ use crate::time::Reading;
 use crate::transition::Key;
 
 /// The first item of the header of a stream. Its number changes with the form of the stream.
-pub const FORMAT: &str = "rsauthnz.export.3";
+pub const FORMAT: &str = "rsauthnz.export.4";
 
 /// The first item of the manifest, the bytes that the key of the source signs.
-const MANIFEST: &str = "rsauthnz.export.manifest.3";
+const MANIFEST: &str = "rsauthnz.export.manifest.4";
 
 /// The first item of an item of a record.
 const RECORD: &str = "record";
@@ -237,7 +237,8 @@ pub const fn form(kind: Kind) -> Form {
         // An open hold counts against its budget after a move, and the application settles it there.
         | Kind::Hold
         | Kind::OpenHold
-        | Kind::ProviderTokens => Form::Record,
+        | Kind::ProviderTokens
+        | Kind::ProviderSession => Form::Record,
     }
 }
 

@@ -563,12 +563,9 @@ impl Builder {
                 self.limits,
             );
             rp.and_then(|rp| rp.with_providers(self.providers)).map(|mut rp| {
-                if self
-                    .identity
-                    .as_ref()
-                    .is_some_and(|providers| providers.rp.keeps_provider_tokens())
-                {
-                    rp.seal = Some(Box::new(crate::seal::SiteSeal::new(key(b"site-seal.1"))));
+                if let Some(providers) = &self.identity {
+                    rp.provider_api = providers.rp.keeps_provider_tokens();
+                    rp.seal = Some(Arc::new(crate::seal::SiteSeal::new(key(b"site-seal.1"))));
                 }
                 (
                     rp,
@@ -581,6 +578,7 @@ impl Builder {
         })?;
         drop(secret);
         let mut sessions = Sessions::new(authority.clone(), site_id(), self.policy, self.limits)?;
+        sessions.seal = rp.seal.clone();
         sessions.assertions = Some(session::assertion::Issuer::new(
             assertion_seed.as_bytes(),
             &self.assertion_audience,
@@ -1344,8 +1342,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn renew(&self, access: &Access) -> Result<Issued, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
-        let (_, driver, random) = slot.parts();
-        let (proposal, plan, renewal) = self.inner.sessions.renew(access, now, random, driver)?;
+        let (store, driver, random) = slot.parts();
+        let (proposal, plan, renewal) = self.inner.sessions.renew(store, access, now, random, driver).await?;
         let receipt = slot.commit(proposal, plan, now).await?;
         renewal
             .release(&Outcome::Accepted(receipt))

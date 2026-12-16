@@ -29,9 +29,16 @@ call each ([Quickstart: passkeys and sessions](quickstart.md#manage-the-sessions
 - The **audience** (`Id<Audience>`) is the service that accepts the sessions, such as `acme:app`. A session of one
   audience never serves another audience of the same store.
 
-The record form is the canonical CBOR array `["rsauthnz.session.2", evidence, epoch, started, issued, tag,
-previous tag or null]`. `started` and `issued` are nanoseconds since the Unix epoch. The evidence is the form of
-`Evidence::to_cbor`. `epoch` records the account scope, recovery number, record version, and passkey generation. [Vocabulary](vocabulary.md)
+The family record uses the canonical CBOR array
+`["rsauthnz.session.3", evidence, epoch, started, issued, tag, previous tag or null, client]`.
+The reader also accepts version 2 without the client label.
+`started` and `issued` are nanoseconds since the Unix epoch. The evidence uses `Evidence::to_cbor`.
+`epoch` records the account scope, recovery number, record version and passkey generation.
+
+A [provider session](provider-sign-in.md#sign-out-with-a-provider) uses `rsauthnz.session.4`.
+It adds the array of registration, subject and optional provider session ID digests after the client label.
+The subject index holds the sealed ID token. A session check reads neither index.
+An older family has no provider indexes. Sign in again to enable provider logout for it.
 
 ## Choose the times
 
@@ -196,9 +203,14 @@ revocation. The keys that the backend holds stay valid until the end of their da
 ## Renew
 
 1. After a check, call `access.renewal_due(now)`. It is true for the current generation after half of the idle time.
-2. Call `sessions.renew(&access, now, &mut random, &mut driver)`. It gives the proposal, its plan, and a `Renewal`.
+2. Call `sessions.renew(&mut store, &access, now, &mut random, &mut driver).await?`.
+   The result contains the proposal, its plan and a `Renewal`.
 3. Submit the proposal with its plan, and give the outcome to `renewal.release(&outcome)`. On `Some(issued)`, write
    the new cookie with `site.set_session` on the response.
+
+The low-level call now takes a store and returns `Result<_, session::Failure<S::Error>>`.
+Only a provider renewal reads the subject index. It seals the hint again and replaces each index at the new family version.
+The high-level `auth.renew(&access).await` call stays the same.
 
 The commit reads the family at its version, writes the next generation, and its plan names the key as replaced
 (`Plan::replaced`). Thus two renewals of one generation commit once. The other one conflicts, and its identifier is

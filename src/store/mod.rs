@@ -140,7 +140,7 @@ pub enum Kind {
     /// A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent
     /// ([`crate::approval`]). Its consumption pays for no anchor, so a restore ends each record of the kind.
     Approval = 14,
-    /// The replay record of the challenge of one passkey sign-in.
+    /// The replay record of a passkey sign-in challenge or a completed provider logout.
     Replay = 15,
     /// The replay floor of the store. Each replay insert reads it.
     ReplayFloor = 16,
@@ -231,6 +231,9 @@ pub enum Kind {
     OpenHold = 41,
     /// The sealed credentials of one provider link. A refresh reservation has no credentials.
     ProviderTokens = 42,
+    /// A provider session entry has the version and deadline of its family. Its key ends in the family key bytes.
+    /// A logout in progress has no family suffix. Its record holds the token digest until completion or expiry.
+    ProviderSession = 43,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -245,7 +248,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -288,6 +291,7 @@ impl Kind {
         Self::Hold,
         Self::OpenHold,
         Self::ProviderTokens,
+        Self::ProviderSession,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -333,7 +337,8 @@ impl Kind {
             | Self::AccountLink
             | Self::Hold
             | Self::OpenHold
-            | Self::ProviderTokens => None,
+            | Self::ProviderTokens
+            | Self::ProviderSession => None,
         }
     }
 
@@ -399,7 +404,8 @@ impl Kind {
     /// range from one place:
     ///
     /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the provider links of an
-    ///   account ([`Kind::AccountLink`]), its provider grants ([`Kind::ProviderTokens`]), the account revisions
+    ///   account ([`Kind::AccountLink`]), its provider grants ([`Kind::ProviderTokens`]), the sessions of a provider
+    ///   subject or session ID ([`Kind::ProviderSession`]), the account revisions
     ///   ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
     /// - 17 bytes: the agents and the grants of an owner ([`Kind::Grant`]) and the sessions of an account
     ///   ([`Kind::Session`]).
@@ -415,9 +421,12 @@ impl Kind {
     #[must_use]
     pub const fn prefix_bytes(&self) -> Option<usize> {
         match self {
-            Self::Credential | Self::AccountLink | Self::AccountState | Self::Administrator | Self::ProviderTokens => {
-                Some(33)
-            }
+            Self::Credential
+            | Self::AccountLink
+            | Self::AccountState
+            | Self::Administrator
+            | Self::ProviderTokens
+            | Self::ProviderSession => Some(33),
             Self::Grant | Self::Session => Some(17),
             Self::Intent | Self::Turn | Self::Issuer | Self::Workload | Self::OpenHold => Some(1),
             Self::ProviderLink

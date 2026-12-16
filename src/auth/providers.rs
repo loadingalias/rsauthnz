@@ -13,14 +13,14 @@ use crate::account::{Account, FRESH_MAX, Fresh, Link, Name};
 use crate::cbor::Value;
 use crate::client::Client;
 use crate::custody::Custody;
-use crate::id::{AuthorityVersion, Principal};
+use crate::id::{AuthorityVersion, Id, Principal};
 use crate::oidc::{self, Authorization, Binding, Callback, FetchError, Fetched, Intent, Issuer, Purpose, Refresh};
 use crate::passkey::{self, User};
-use crate::session::{Access, Identifier, Opened};
+use crate::session::{Access, Identifier, Opened, Revoker};
 use crate::store::driver::Plan;
-use crate::store::{Journal, Store};
+use crate::store::{self, Journal, Kind, Store};
 use crate::time::Reading;
-use crate::transition::{Dependency, OperationId, Outcome, Proposal, Recovery};
+use crate::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal, Recovery};
 
 /// One HTTPS request to an identity provider. Use no cookies, redirects or automatic retries.
 #[derive(Debug)]
@@ -428,6 +428,131 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .release(&Outcome::Accepted(receipt))
             .map(Some)
             .ok_or(Error::Outcome(Recovery::Lookup))
+    }
+
+    /// End this session and release the form for a browser POST to its provider.
+    /// Register the return address `/provider/logged-out` at the site origin.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). At most two document fetches, one read and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::LogoutUnavailable`] without a provider hint or endpoint. A failed commit releases no hint.
+    pub async fn provider_sign_out(&self, access: &Access) -> Result<oidc::LogoutRequest, Error<<S as Store>::Error>> {
+        let session = access.session();
+        let registration = session.registration().ok_or(oidc::Error::LogoutUnavailable)?;
+        let providers = self.identity()?;
+        let issuer = providers
+            .rp
+            .issuers()
+            .iter()
+            .find(|issuer| issuer.registration() == *registration)
+            .ok_or(oidc::Error::LogoutUnavailable)?;
+        providers.refresh(issuer.id(), &*self.inner.clock).await?;
+        let sessions = &self.inner.sessions;
+        let hint = sessions
+            .hint(&mut self.store(), session)
+            .await?
+            .ok_or(oidc::Error::LogoutUnavailable)?;
+        let mut slot = self.slot().await?;
+        let now = self.now();
+        let (_, _, random) = slot.parts();
+        let request = issuer.logout_request(hint, self.inner.rp.origin(), now, random)?;
+        let (mut proposal, plan) = sessions.revoke(session, Revoker::Own(access), &[], now, random)?;
+        access.gate(&mut proposal)?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(request)
+    }
+
+    /// Verify the form POST on the registered route of `issuer`. Revoke matching sessions in bounded commits.
+    /// The final commit consumes the token even when no sessions remain.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). At most two documents, one key refresh and
+    /// 16 pages. Each page reads at most 21 index entries and ends at most 20 families.
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::Logout`] on invalid evidence or replay. [`oidc::Error::LogoutPending`] at the page limit.
+    /// After an interruption the same signed token can resume until expiry. Never retry an unknown commit.
+    pub async fn backchannel_logout(&self, issuer: &str, body: &[u8]) -> Result<(), Error<<S as Store>::Error>> {
+        const PAGES_MAX: usize = 16;
+        (1..=oidc::LOGOUT_BYTES_MAX)
+            .contains(&body.len())
+            .ok_or(oidc::Error::Logout)?;
+        let providers = self.identity()?;
+        let issuer = providers.rp.issuer(issuer).ok_or(oidc::Error::Issuer)?;
+        providers.refresh(issuer.id(), &*self.inner.clock).await?;
+        let mut checked = issuer.verify_logout(body, self.now());
+        if let Err(oidc::Error::UnknownKey) = checked
+            && self.refresh_key(providers, issuer.id()).await?
+        {
+            checked = issuer.verify_logout(body, self.now());
+        }
+        let logout = checked?;
+        for _ in 0..PAGES_MAX {
+            if !self.logout_page(&logout).await? {
+                return Ok(());
+            }
+        }
+        Err(oidc::Error::LogoutPending.into())
+    }
+
+    async fn logout_page(&self, logout: &oidc::Logout) -> Result<bool, Error<<S as Store>::Error>> {
+        let mut slot = self.slot().await?;
+        let now = self.now();
+        (now.latest().map_err(oidc::Error::Time)? < logout.end).ok_or(oidc::Error::Logout)?;
+        let (store, driver, random) = slot.parts();
+        let replay = Kind::Replay.key(&logout.replay)?;
+        // The progress key has no family suffix. A journaled end prevents restore from reopening completed work.
+        let pending = Kind::ProviderSession.key(&logout.replay)?;
+        let floor = store::floor_key();
+        let [used, progress, current] = store
+            .read_keys([&replay, &pending, &floor])
+            .await
+            .map_err(Error::Store)?;
+        used.is_none().ok_or(oidc::Error::Logout)?;
+        let current = current.ok_or(oidc::Error::Record)?;
+        let audit = Audit {
+            actor: Principal::Workload(site_id()),
+            action: Id::new("rsauthnz", "oidc.logout").expect("a fixed action"),
+            time: now,
+        };
+        let mut proposal = Proposal::new(
+            OperationId::random(random),
+            audit,
+            &Value::Bytes(&logout.digest),
+            self.limits(),
+        )?;
+        proposal.until(logout.end);
+        proposal.read(Dependency::Absent(replay.clone()))?;
+        proposal.read(Dependency::Version(floor, current.version))?;
+        if let Some(record) = &progress {
+            (record.data.as_ref() == logout.digest && record.end == Some(logout.end)).ok_or(oidc::Error::Logout)?;
+            proposal.read(Dependency::Version(pending.clone(), record.version.clone()))?;
+        } else {
+            let floor = store::driver::record::floor_end(&current.data).ok_or(oidc::Error::Record)?;
+            (logout.issued.saturating_sub(oidc::CLOCK_SKEW_MAX) > floor).ok_or(oidc::Error::Logout)?;
+            proposal.read(Dependency::Absent(pending.clone()))?;
+        }
+        let more = self
+            .inner
+            .sessions
+            .logout_page(store, &logout.target, &mut proposal)
+            .await?;
+        if !more || progress.is_none() {
+            if !more && progress.is_some() {
+                proposal.change(Change::End(pending.clone()))?;
+            }
+            proposal.change(Change::Write {
+                key: if more { pending } else { replay },
+                version: AuthorityVersion::new(authority(), &driver.allocate().map_err(Error::Driver)?.to_bytes())
+                    .expect("a driver stamp fits a version"),
+                end: Some(logout.end),
+                data: if more { logout.digest.into() } else { Box::default() },
+            })?;
+        }
+        slot.commit(proposal, Plan::default(), now).await?;
+        Ok(more)
     }
 
     async fn provider_tokens(

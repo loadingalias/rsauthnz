@@ -94,6 +94,8 @@ use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover, Recovery};
 
 pub mod assertion;
+mod provider;
+use provider::Provider;
 
 /// The bytes for the locator, family, account scope, recovery revision, and bearer secret.
 pub const IDENTIFIER_BYTES: usize = 104;
@@ -111,6 +113,7 @@ const PAGE: NonZeroUsize = NonZeroUsize::new(PAGE_MAX).expect("the bound is not 
 const FORM: &str = "rsauthnz.session.2";
 /// The first item of the record form of a session family.
 const RECORD_FORM: &str = "rsauthnz.session.3";
+const PROVIDER_FORM: &str = "rsauthnz.session.4";
 
 /// The audit actions.
 const RENEW: &str = "session.renew";
@@ -150,6 +153,7 @@ pub struct Sessions {
     audience: Id<Audience>,
     namespace: [u8; 32],
     pub(crate) assertions: Option<assertion::Issuer>,
+    pub(crate) seal: Option<alloc::sync::Arc<crate::seal::SiteSeal>>,
     policy: Policy,
     limits: Limits,
 }
@@ -183,6 +187,7 @@ impl Sessions {
             audience,
             namespace,
             assertions: None,
+            seal: None,
             policy,
             limits,
         })
@@ -253,20 +258,22 @@ impl Sessions {
     /// Submit the proposal with the plan, and give its outcome to [`Renewal::release`]. Two renewals of one generation
     /// commit once: the other one conflicts, and its identifier is then the replaced one.
     ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest and one HMAC-SHA256 tag.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One digest and one tag.
+    /// Only a provider session reads its subject entry and reseals the hint.
     ///
     /// # Errors
     ///
     /// [`Error::Replaced`] if `access` has the replaced generation, [`Error::Ended`] if the session ends at `now`,
     /// [`Error::Time`] if `now` has no bound, [`Error::Driver`] if the driver does not serve, and
     /// [`Error::Transition`] for the proposal.
-    pub fn renew(
+    pub async fn renew<S: Store>(
         &self,
+        store: &mut S,
         access: &Access,
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
-    ) -> Result<(Proposal, Plan, Renewal), Error> {
+    ) -> Result<(Proposal, Plan, Renewal), Failure<S::Error>> {
         (access.generation == Generation::Current).ok_or(Error::Replaced)?;
         let session = &access.session;
         (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
@@ -274,8 +281,8 @@ impl Sessions {
         (now.latest().map_err(Error::Time)? < session.end).ok_or(Error::Ended)?;
         let (identifier, tag) =
             Identifier::draw(session.locator(), &access.family, &session.epoch, &session.key, random);
-        let mut proposal = self.proposal(OperationId::random(random), &session.account, RENEW, &session.key, now)?;
-        access.gate(&mut proposal)?;
+        let mut proposal = self.proposal(OperationId::random(random), session.account(), RENEW, &session.key, now)?;
+        access.gate(&mut proposal).map_err(Error::from)?;
         let end = add(earliest, self.policy.idle)?.min(session.expires);
         let times = (session.started, earliest);
         let data = self.record(
@@ -283,21 +290,39 @@ impl Sessions {
             session.client,
             &session.epoch,
             times,
-            &tag,
-            Some(&session.tag),
+            (&tag, Some(&session.tag)),
+            session.provider.as_deref(),
         )?;
         let issued = self.issued(identifier, &session.key, &session.evidence, end, now)?;
-        let version = self.version(driver.allocate_after(&session.version)?);
-        proposal.change(Change::Write {
-            key: session.key.clone(),
-            version,
-            end: Some(end),
-            data,
-        })?;
-        let plan = Plan {
+        let version = self.version(driver.allocate_after(&session.version).map_err(Error::from)?);
+        let mut plan = Plan {
             replaced: vec![session.key.clone()],
             ..Plan::default()
         };
+        if let Some(provider) = &session.provider {
+            let token = self.hint(store, session).await?;
+            for key in provider.keys(&session.key) {
+                proposal
+                    .read(Dependency::Version(key.clone(), session.version.clone()))
+                    .map_err(Error::from)?;
+                plan.replaced.push(key);
+            }
+            self.index(
+                provider,
+                (&session.key, &version, end),
+                token.as_ref(),
+                &mut proposal,
+                random,
+            )?;
+        }
+        proposal
+            .change(Change::Write {
+                key: session.key.clone(),
+                version,
+                end: Some(end),
+                data,
+            })
+            .map_err(Error::from)?;
         let renewal = Renewal {
             operation: proposal.operation().id.clone(),
             issued,
@@ -327,14 +352,14 @@ impl Sessions {
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan), Error> {
         (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
-        let account = Principal::Human(session.account.clone());
+        let account = Principal::Human(session.account().clone());
         let (actor, fresh) = match by {
             Revoker::Own(access) => {
                 (access.session.key == session.key).ok_or(Error::Fresh)?;
                 (account, None)
             }
             Revoker::Fresh(fresh) => {
-                (*fresh.account() == session.account && fresh.epoch == session.epoch).ok_or(Error::Fresh)?;
+                (fresh.account() == session.account() && fresh.epoch == session.epoch).ok_or(Error::Fresh)?;
                 (account, Some(fresh))
             }
             Revoker::Other(actor) => {
@@ -386,7 +411,7 @@ impl Sessions {
         for (key, record) in &records {
             let (session, _) = self.session(key.clone(), record)?;
             // Two accounts can share a locator only by a collision of 128 bits: the record names its account.
-            if session.account == owner.account && session.epoch == owner.epoch && latest < session.end {
+            if session.account() == owner.account() && session.epoch == owner.epoch && latest < session.end {
                 sessions.push(session);
             }
         }
@@ -421,7 +446,7 @@ impl Sessions {
         let record = record.ok_or(Error::Ended)?;
         session.epoch.holds(guard.as_ref()).ok_or(Error::Ended)?;
         let (mut current, _) = self.session(session.key.clone(), &record)?;
-        (current.account == session.account && latest < current.end).ok_or(Error::Ended)?;
+        (current.account() == session.account() && latest < current.end).ok_or(Error::Ended)?;
         Ok(self.retirement(&mut current, retired.as_ref())?)
     }
 
@@ -441,13 +466,14 @@ impl Sessions {
     /// `replaces`. The family starts at the time of the audit of `proposal`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the proposal, the evidence, the client label, the epoch, the replaced session, the random source, and the driver are each one input of one sign-in"
+        reason = "the proposal, the evidence, the client label, the provider sign-in, the epoch, the replaced session, the random source, and the driver are each one input of one sign-in"
     )]
     pub(crate) fn open(
         &self,
         proposal: &mut Proposal,
         evidence: Evidence,
         client: Client,
+        sign_in: Option<&crate::oidc::SignIn>,
         epoch: &Epoch,
         replaces: Option<&Access>,
         random: &mut ChaCha20Rng,
@@ -466,10 +492,30 @@ impl Sessions {
         let key = self.key(&locator, &family);
         let (identifier, tag) = Identifier::draw(&locator, &family, epoch, &key, random);
         let end = add(started, self.policy.idle)?;
-        let data = self.record(&evidence, client, epoch, (started, started), &tag, None)?;
+        let provider = sign_in.map(Provider::new);
+        let data = self.record(
+            &evidence,
+            client,
+            epoch,
+            (started, started),
+            (&tag, None),
+            provider.as_ref(),
+        )?;
         proposal.read(Dependency::Absent(key.clone()))?;
         let issued = self.issued(identifier, &key, &evidence, end, proposal.audit().time)?;
         let version = self.version(driver.allocate()?);
+        if let Some((provider, sign_in)) = provider.zip(sign_in) {
+            for index in provider.keys(&key) {
+                proposal.read(Dependency::Absent(index))?;
+            }
+            self.index(
+                &provider,
+                (&key, &version, end),
+                Some(&sign_in.id_token),
+                proposal,
+                random,
+            )?;
+        }
         proposal.change(Change::Write {
             key,
             version,
@@ -509,7 +555,7 @@ impl Sessions {
         let version = cbor::encode(&session.version.to_cbor(), Limits::FORM).map_err(|_| Error::Record)?;
         let id = crypto::sha256_parts(&[FORM.as_bytes(), REUSE.as_bytes(), session.key.as_bytes(), &version]);
         let operation = OperationId::new(&id).expect("32 bytes are a valid operation identity");
-        let mut proposal = self.proposal(operation, &session.account, REUSE, &session.key, now)?;
+        let mut proposal = self.proposal(operation, session.account(), REUSE, &session.key, now)?;
         end(&mut proposal, session)?;
         Ok((proposal, Plan::default()))
     }
@@ -540,20 +586,20 @@ impl Sessions {
         ])
     }
 
-    /// The record form `["rsauthnz.session.3", evidence, epoch, started, issued, tag, previous tag or null, client]`,
-    /// with each time in nanoseconds since the Unix epoch. `times` is the start of the family and of the generation.
+    /// Version 3 ends with the client label. Version 4 adds the provider digests.
+    /// The two times are the starts of the family and generation in nanoseconds since the Unix epoch.
     fn record(
         &self,
         evidence: &Evidence,
         client: Client,
         epoch: &Epoch,
         (started, issued): (Duration, Duration),
-        tag: &[u8; 32],
-        previous: Option<&[u8; 32]>,
+        (tag, previous): (&[u8; 32], Option<&[u8; 32]>),
+        provider: Option<&Provider>,
     ) -> Result<Box<[u8]>, Error> {
         let nanos = |time: Duration| u64::try_from(time.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow));
-        let form = Value::Array(vec![
-            Value::Text(RECORD_FORM),
+        let mut items = vec![
+            Value::Text(if provider.is_some() { PROVIDER_FORM } else { RECORD_FORM }),
             evidence.to_cbor(),
             epoch.form(),
             Value::Unsigned(nanos(started)?),
@@ -561,8 +607,11 @@ impl Sessions {
             Value::Bytes(tag),
             previous.map_or(Value::Null, |tag| Value::Bytes(tag)),
             Value::Unsigned(client.number()),
-        ]);
-        let data = cbor::encode(&form, self.limits).map_err(|_| Error::Record)?;
+        ];
+        if let Some(provider) = provider {
+            items.push(provider.form());
+        }
+        let data = cbor::encode(&Value::Array(items), self.limits).map_err(|_| Error::Record)?;
         Ok(data.into_boxed_slice())
     }
 
@@ -574,9 +623,16 @@ impl Sessions {
             return Err(Error::Record);
         };
         // A record of the earlier form has no client label. A consumer of `main` can hold one until its family ends.
-        let (base, client) = match items.as_slice() {
-            [Value::Text(RECORD_FORM), base @ .., Value::Unsigned(client)] => (base, Client::from_number(*client)),
-            [Value::Text(FORM), base @ ..] => (base, Client::UNKNOWN),
+        let (base, client, provider) = match items.as_slice() {
+            [Value::Text(PROVIDER_FORM), base @ .., Value::Unsigned(client), provider] => (
+                base,
+                Client::from_number(*client),
+                Some(Box::new(Provider::parse(provider)?)),
+            ),
+            [Value::Text(RECORD_FORM), base @ .., Value::Unsigned(client)] => {
+                (base, Client::from_number(*client), None)
+            }
+            [Value::Text(FORM), base @ ..] => (base, Client::UNKNOWN, None),
             _ => return Err(Error::Record),
         };
         let [
@@ -598,19 +654,19 @@ impl Sessions {
         let (started, issued) = (Duration::from_nanos(*started), Duration::from_nanos(*issued));
         let expires = add(started, self.policy.lifetime)?;
         let evidence = Evidence::from_cbor(evidence).map_err(|_| Error::Record)?;
-        let Principal::Human(account) = evidence.subject() else {
-            return Err(Error::Record);
-        };
+        human(&evidence).ok_or(Error::Record)?;
         let session = Session {
             epoch: Epoch::parse(epoch).ok_or(Error::Record)?,
             key,
             version: record.version.clone(),
-            account: account.clone(),
             evidence,
             client,
+            provider,
             started,
             issued,
-            end: add(issued, self.policy.idle)?.min(expires),
+            end: add(issued, self.policy.idle)?
+                .min(expires)
+                .min(record.end.ok_or(Error::Record)?),
             renew: add(issued, self.policy.idle / 2)?,
             expires,
             tag: <[u8; 32]>::try_from(*tag).map_err(|_| Error::Record)?,
@@ -642,8 +698,21 @@ impl Sessions {
 /// Reads `session` at its version and ends it.
 fn end(proposal: &mut Proposal, session: &Session) -> Result<(), Error> {
     proposal.read(session.epoch.dependency())?;
-    proposal.read(Dependency::Version(session.key.clone(), session.version.clone()))?;
-    proposal.change(Change::End(session.key.clone()))?;
+    end_family(proposal, session)
+}
+
+// Verified provider logout also ends families that an account recovery already invalidated.
+fn end_family(proposal: &mut Proposal, session: &Session) -> Result<(), Error> {
+    let mut remove = |key: Key| {
+        proposal.read(Dependency::Version(key.clone(), session.version.clone()))?;
+        proposal.change(Change::End(key))
+    };
+    remove(session.key.clone())?;
+    if let Some(provider) = &session.provider {
+        for index in provider.keys(&session.key) {
+            remove(index)?;
+        }
+    }
     Ok(())
 }
 
@@ -772,15 +841,22 @@ impl fmt::Debug for Identifier {
     }
 }
 
+const fn human(evidence: &Evidence) -> Option<&Id<Human>> {
+    match evidence.subject() {
+        Principal::Human(account) => Some(account),
+        _ => None,
+    }
+}
+
 /// A session family as its record holds it: its account, the evidence of its sign-in, and its times.
 #[derive(Clone, Debug)]
 pub struct Session {
     pub(crate) epoch: Epoch,
     key: Key,
     version: AuthorityVersion,
-    account: Id<Human>,
     evidence: Evidence,
     client: Client,
+    provider: Option<Box<Provider>>,
     started: Duration,
     issued: Duration,
     end: Duration,
@@ -800,7 +876,7 @@ impl Session {
     /// The account.
     #[must_use]
     pub const fn account(&self) -> &Id<Human> {
-        &self.account
+        human(&self.evidence).expect("a session record requires human evidence")
     }
 
     /// The evidence of the sign-in of the family, such as its method, its time, and its user verification.

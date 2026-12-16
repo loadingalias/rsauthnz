@@ -103,6 +103,8 @@ fn config<'a>(issuer: &'a str, algorithms: &'a [Algorithm], set: &'a str) -> Con
                 "https://b.example/token"
             },
             pushed_authorization_request_endpoint: None,
+            end_session_endpoint: None,
+            backchannel_logout_supported: a,
             iss_parameter: if a {
                 IssParameter::Required
             } else {
@@ -361,6 +363,50 @@ fn id_token(key: &Ed25519SecretKey, claims: &serde_like::Claims) -> String {
     jose::compact(&input, &key.sign(input.as_bytes()).to_bytes())
 }
 
+#[test]
+fn logout_requires_a_signed_short_lived_event_for_this_issuer_and_client() {
+    const CLAIMS: &str = r#"{"iss":"https://a.example","aud":"client-a","sid":"browser","iat":1800000000,"exp":1800000300,"jti":"one","events":{"http://schemas.openid.net/event/backchannel-logout":{}}}"#;
+    let a = issuer(A);
+    let signed = |provider_id: &str, typ: &str, claims: &str| {
+        let input = jose::signing_input(Algorithm::Ed25519, None, Some(typ), claims.as_bytes()).unwrap();
+        let token = jose::compact(&input, &provider(provider_id).0.sign(input.as_bytes()).to_bytes());
+        format!("logout_token={token}")
+    };
+    let valid = signed(A, "logout+jwt", CLAIMS);
+    let check = |body: &str| a.verify_logout(body.as_bytes(), at(100));
+    check(&valid).expect("a valid session-only event");
+    assert_eq!(
+        issuer(B).verify_logout(valid.as_bytes(), at(100)).unwrap_err(),
+        Error::LogoutUnavailable
+    );
+    a.verify_logout(valid.as_bytes(), at(299)).unwrap_err();
+    check(&signed(B, "logout+jwt", CLAIMS)).unwrap_err();
+    check(&signed(A, "at+jwt", CLAIMS)).unwrap_err();
+    check(&format!("{valid}&{valid}")).unwrap_err();
+    for (from, to) in [
+        ("a.example", "b.example"),
+        ("client-a", "client-b"),
+        ("backchannel-logout", "other"),
+        (":{}", ":null"),
+        ("1800000300", "1800000301"),
+        ("1800000000", "1800000161"),
+        (r#""one""#, r#""""#),
+        (r#""jti""#, r#""other""#),
+        (r#""sid""#, r#""other""#),
+        (r#""browser""#, r#""""#),
+        (r#""browser""#, r#""browser","nonce":null"#),
+        (r#""browser""#, r#""browser","nonce":"extra""#),
+    ] {
+        let body = signed(A, "logout+jwt", &CLAIMS.replace(from, to));
+        assert_eq!(check(&body).unwrap_err(), Error::Logout, "{from} to {to}");
+    }
+    let mut body = format!("{valid}&extension=");
+    body.extend(core::iter::repeat_n('x', rsauthnz::oidc::LOGOUT_BYTES_MAX - body.len()));
+    check(&body).expect("a form at the byte limit");
+    body.push('x');
+    assert_eq!(check(&body).unwrap_err(), Error::Logout);
+}
+
 /// The token response of the ID token `token`.
 fn response(token: &str) -> String {
     format!(r#"{{"access_token":"at-1","token_type":"Bearer","expires_in":3600,"id_token":"{token}"}}"#)
@@ -444,6 +490,7 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
         &Federated {
             issuer: A.into(),
             subject: "248289761001".into(),
+            sid: None,
             auth_time: Some(Duration::from_secs(START + 14)),
             acr: Some("urn:mace:incommon:iap:silver".into()),
             amr: vec!["pwd".into(), "otp".into()],
@@ -1192,8 +1239,7 @@ fn a_fapi2_sign_in_pushes_its_request_authenticates_by_the_client_key_and_binds_
             "{kind}"
         );
     }
-    // A sign-in with no provider API access keeps no provider token: no file of the custody, which holds the client
-    // keys, has one. The store side is in `tests/passkey/federated.rs`.
+    // Without API consent, the custody holds only the client keys. The store check is in `tests/passkey/federated.rs`.
     let files: Vec<Vec<u8>> = std::fs::read_dir(custody_dir())
         .expect("the custody directory")
         .map(|file| std::fs::read(file.expect("a file").path()).expect("a file of the custody"))

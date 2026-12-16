@@ -64,8 +64,14 @@ impl Site {
     }
 
     fn renew(&mut self, access: &Access, now: Reading) -> Result<(Proposal, Plan, Renewal), Error> {
-        self.sessions
-            .renew(access, now, &mut self.random, &mut self.node.driver)
+        ready(self.sessions.renew(
+            &mut self.node.memory,
+            access,
+            now,
+            &mut self.random,
+            &mut self.node.driver,
+        ))
+        .map_err(refused)
     }
 
     /// The next generation of the accepted renewal of `access` at `now`.

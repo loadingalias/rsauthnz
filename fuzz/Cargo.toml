@@ -132,6 +132,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "logout"
+path = "fuzz_targets/logout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "postgres"
 path = "fuzz_targets/postgres.rs"
 test = false

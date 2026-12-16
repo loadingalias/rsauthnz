@@ -6,9 +6,9 @@ options from the server and calls the WebAuthn API. Then it sends `credential.to
 calls the Signals API, so that a password manager stays in step with the passkeys of the server. The browser runs each
 ceremony, and the server checks and commits it. The page of the [web example](web-example.md) uses the module.
 
-The module is under 16 KiB, and 4.8 KB with gzip. The adapter needs no WebAssembly, local database, or framework.
-The [approval component](#show-an-approval-with-the-component) and the [provider callback](provider-sign-in.md#the-short-path)
-each load a separate module on their own page.
+The module is under 16 KiB and under 5 KB with gzip. The adapter needs no WebAssembly, local database, or framework.
+The [approval component](#show-an-approval-with-the-component), [provider callback](provider-sign-in.md#the-short-path)
+and [logout return page](provider-sign-in.md#send-the-person-to-the-provider) each load a separate module when needed.
 
 ## Before you start
 
@@ -44,6 +44,7 @@ With the route set, each journey is one call:
 | `linkProvider(issuer)` | `/provider/link` | Go to the provider to link an identity. Needs fresh verification |
 | `providerLinks()` | `GET /provider/links` | An array of `{ issuer, subject }`, or `[]` with no session |
 | `unlinkProvider(link)` | `/provider/unlink` | Remove a listed link after fresh verification. The last sign-in method stays |
+| `providerSignOut()` | `/provider/sign-out`, then a form POST to the provider | End this session and ask the [provider to sign out](provider-sign-in.md#sign-out-with-a-provider). Register the return address first. |
 | `signOut()` | `/sign-out` | The session ends |
 | `session()` | `GET /session` | `{ rpId, userId, name, displayName }` of the session, or `null` with no session |
 | `sessions()` | `GET /sessions` | The sessions of the account: `{ key, current, started }`, or `[]` with no session |

@@ -298,7 +298,9 @@ pub struct RelyingParty {
     /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges.
     pub(crate) key: SecretBytes<32>,
     /// The site key for sealed records when the site configures identity providers.
-    pub(crate) seal: Option<Box<crate::seal::SiteSeal>>,
+    pub(crate) seal: Option<alloc::sync::Arc<crate::seal::SiteSeal>>,
+    /// Only sites with provider API access read grants during full recovery.
+    pub(crate) provider_api: bool,
     pub(crate) limits: Limits,
     /// The providers that name a passkey by its AAGUID ([`Self::with_providers`]).
     providers: &'static [Provider],
@@ -346,6 +348,7 @@ impl RelyingParty {
             name: name.into(),
             key: SecretBytes::new(key),
             seal: None,
+            provider_api: false,
             limits,
             providers: PROVIDERS,
         })
@@ -2077,6 +2080,7 @@ impl SignIn {
                 &mut proposal,
                 evidence,
                 assertion.client,
+                None,
                 &records.epoch,
                 replaces,
                 random,

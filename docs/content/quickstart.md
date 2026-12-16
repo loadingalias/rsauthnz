@@ -220,6 +220,7 @@ let routes = Routes::new(auth)?;
 ```
 
 This protected profile uses redirects. A compatible issuer can also offer [FedCM sign-in](provider-sign-in.md#sign-in-with-fedcm).
+For [provider sign-out](provider-sign-in.md#sign-out-with-a-provider), register the return address and offer a separate button.
 To call a provider API, [request consent for specific scopes](provider-sign-in.md#request-provider-api-access) through the code flow.
 
 Use one action per button. The first three actions send the browser to the provider.

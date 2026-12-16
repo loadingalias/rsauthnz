@@ -48,6 +48,56 @@ Link and unlink require fresh user verification. The last sign-in method stays.
 If the page cannot confirm the result, return to the site and check `session()` or `providerLinks()` before starting again.
 Never send the code again.
 
+## Sign out with a provider
+
+Use `signOut()` for local sign-out. Offer `providerSignOut()` as a separate action.
+It ends this session and asks the provider to end its session.
+Both logout features work without provider API consent. Discovery enables each feature that the issuer advertises.
+Front-channel logout has no route.
+
+### Send the person to the provider
+
+1. Check that the provider advertises an HTTPS `end_session_endpoint`.
+2. Register the site origin and `/provider/logged-out` as the return address, for example `https://app.example/provider/logged-out`.
+3. Permit a form POST to the provider endpoint in the page's `form-action` policy. Allow session storage in the tab.
+4. Call `providerSignOut()` from `/rsauthnz.js` on the sign-out button.
+
+The site checks the browser origin and session. Only a committed local revocation releases the ID token of that session.
+The browser sends `id_token_hint`, `client_id`, `post_logout_redirect_uri` and a fresh `state` in a form POST.
+Keep the response and form bodies out of logs. Never put the hint in a URL.
+The return page compares the state with the value in this tab, removes it on success and returns to `/`.
+A return gives no authority. See [RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html).
+
+Without a usable hint or endpoint, offer local sign-out. After a lost response, check `session()` before another action.
+The provider session can remain active after local sign-out. A sign-out does not unlink the identity or revoke an API grant.
+
+For a custom adapter, call `auth.provider_sign_out(&access).await` after the same browser checks.
+Use `LogoutRequest::endpoint` as the form action and `id_token_hint()` only in the body.
+Use the sessions from `auth.sessions()`. A separate `Sessions::new` has no site key to seal a hint.
+
+### Accept a signed logout
+
+1. Check that the provider advertises `backchannel_logout_supported`.
+2. Register `/provider/backchannel-logout/{name}` at the site origin. Use the same name as the issuer's callback.
+3. Accept a provider POST with `Content-Type: application/x-www-form-urlencoded` and one `logout_token`.
+   Limit the body to `oidc::LOGOUT_BYTES_MAX` (16,397 bytes). The route needs no browser cookie.
+
+The route selects the issuer. The site checks its signature, issuer, audience, time, `jti` and
+[back-channel logout event](https://openid.net/specs/openid-connect-backchannel-1_0.html).
+A `nonce` refuses. The interval from `iat` to `exp` must be positive and at most five minutes.
+The token must still be valid at each commit. The site allows up to 60 seconds of issuer clock skew.
+For a new logout, `iat` less the skew must be later than the [replay floor](restore.md).
+
+A `sid` selects only sessions of that provider session ID. A supplied `sub` must agree.
+Only a token without `sid` can select all sessions of its `sub`. Both lookups stay within one issuer and client.
+Each commit revokes at most 20 local sessions. One delivery can commit up to 16 pages.
+The last commit consumes `jti` until expiry, even when no session matches.
+
+The response has an empty body. HTTP 200 means completion. HTTP 400 means refusal or incomplete work.
+After interruption, the provider can deliver the same signed token until expiry. Completed pages stay revoked.
+A different token with the same `jti` cannot resume the work. After expiry, request a new logout.
+For a custom route, call `auth.backchannel_logout(issuer, body).await`. Never take the issuer from the token.
+
 ## Request provider API access
 
 Use the code flow for an identity that already has a [link](account-linking.md).
@@ -172,8 +222,8 @@ keys:
 - `Metadata::Discovery(freshness)`: the recommended source. Your host fetches the discovery document of the configured
   issuer, then the JWK set at its `jwks_uri` ([Keep the metadata and the keys fresh](#keep-the-metadata-and-the-keys-fresh)).
   A rotation of the keys of the provider needs no change of your configuration.
-- `Metadata::Static { authorization_endpoint, token_endpoint, pushed_authorization_request_endpoint, iss_parameter,
-  key_set }`: values of your configuration. The keys change only with the configuration, so use it only for a provider
+- `Metadata::Static { authorization_endpoint, token_endpoint, pushed_authorization_request_endpoint,
+  end_session_endpoint, backchannel_logout_supported, iss_parameter, key_set }`: values of your configuration. The keys change only with the configuration, so use it only for a provider
   whose keys you pin.
 
 This example is also the example of the `rsauthnz::oidc` module documentation, and `cargo xtask test` runs it. It
@@ -240,6 +290,8 @@ assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configurati
 | `metadata` | `Metadata::Discovery(freshness)`, or `Metadata::Static` with the fields below |
 | `authorization_endpoint`, `token_endpoint` (static) | `https://`, with an optional query and no fragment |
 | `pushed_authorization_request_endpoint` (static) | `Some` address of the same form for `Par::Pushed`, else `Issuer::new` refuses with `Error::Unsupported(Protection::Par)`. `None` for `Par::Off` |
+| `end_session_endpoint` (static) | Set `Some(url)` for [provider sign-out](#sign-out-with-a-provider) or `None` without it. Use an HTTPS origin with a lowercase domain and no default port. Omit logout form fields from the query. |
+| `backchannel_logout_supported` (static) | Set `true` for signed logout, otherwise `false`. |
 | `iss_parameter` (static) | `IssParameter::Required` if the metadata of the provider has `authorization_response_iss_parameter_supported`, else `IssParameter::Optional`. A response that has `iss` is compared in both cases |
 | `key_set` (static) | The JWK set of the provider ([Verify and sign JOSE tokens](jose.md)). It must give a key for each algorithm of the list, else `Issuer::new` refuses with `Error::Keys` |
 
@@ -447,7 +499,7 @@ verifies the ID token with the current keys and algorithm list of the issuer bef
 - `auth_time` cannot exceed the latest clock reading plus `CLOCK_SKEW_MAX`.
   When the start sets `max_age`, the token must include this time within `max_age` plus `CLOCK_SKEW_MAX`.
 
-`sign_in.evidence()` gives the `Federated` evidence: `issuer`, `subject`, `auth_time`, `acr`, `amr`, `protections`,
+`sign_in.evidence()` gives the `Federated` evidence: `issuer`, `subject`, optional `sid`, `auth_time`, `acr`, `amr`, `protections`,
 and `time`, the reading of the verification. `protections` names each client protection that ran, in the order `Par`,
 `PrivateKeyJwt`, `Dpop`, `Jar`, `Jarm`. The transaction record holds the protections of the start, so a change of the
 configuration before the callback does not change them. A provider identity is the pair of the issuer and the subject. The `acr` and the `amr` are
@@ -473,6 +525,9 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Consent` | No usable grant or refresh token. Request consent again. |
 | `Error::AccessExpired` | The access token reached its deadline. [Refresh the grant](#refresh-a-grant). |
 | `Error::RefreshUnknown` | The refresh outcome is unknown. Stop and request new consent. |
+| `Error::LogoutUnavailable` | No usable endpoint, hint or advertised support. Offer local sign-out. |
+| `Error::Logout` | Invalid or consumed logout token. Refuse the request. |
+| `Error::LogoutPending` | More pages remain. Only the same valid signed token can continue. |
 | `Error::FedCmUnavailable` | The issuer has no FedCM registration. Only a start can select a redirect instead |
 | `Error::Name` | The display name of a sign-up is empty, longer than `NAME_BYTES_MAX` (256 bytes), or fails the text check |
 | `Error::Unsupported` | The metadata of the issuer lacks a protection that the configuration turns on. The recovery is `Refuse`: turn the protection off, or ask the provider for it |
@@ -520,7 +575,7 @@ A provider refresh can consume the old token before the reply. Never repeat that
 - A discovery document has at most `DISCOVERY_BYTES_MAX` (64 KiB), and a key set the bounds of
   `jose::Profile::with_key_set`. Each issuer has at most one fetch of each document in flight, and at most one key set
   fetch for unknown keys in each `retry`.
-- The engine does not implement OpenID Federation trust chains, mutual TLS, native and device flows, or logout.
+- The engine does not implement OpenID Federation trust chains, mutual TLS, native flows or device flows.
 
 ## Support
 
@@ -528,8 +583,9 @@ On macOS aarch64, the route tests use two in-test providers and the memory bindi
 The API tests check consent, bearer and DPoP headers, token rotation, lost replies, unlink, full recovery and moves with and without the site secret.
 They also check that only one refresh reaches the provider and that unlink blocks its late reply.
 For FedCM they check a linked sign-in, a protected redirect, a wrong transaction and replay after commit.
-The [page cases](portable-core.md#the-page-cases) check the adapter with controlled replies.
-They cover both callback modes, browser binding, sign-up, sign-in, link, unlink, a lost commit reply, a key rotation and a nonce challenge.
+The route tests cover both callback modes, browser binding, account changes, a lost commit reply, key rotation and a nonce challenge.
+They check logout scope, replay, renewal, expiry and recovery from an interrupted logout.
+The [page cases](portable-core.md#the-page-cases) check the adapter with controlled replies and no live provider.
 
 The engine runs in the tests on this Mac (macOS aarch64), on the memory binding, against two in-test providers with
 Ed25519 keys: one that answers in the query and advertises `iss`, and one that answers with form_post and does not. They

@@ -1,7 +1,7 @@
 // The page script of `cargo xtask portable`. It starts one dedicated Worker, which runs the core, and shows the approval
 // component of each review of `reviews/` under the Content Security Policy of the page. It posts one report to the
 // server of the command: the user agent, the report of the Worker, and the lines of the page cases.
-import { asserted, providerSignIn } from "/rsauthnz.js";
+import { asserted, providerSignIn, providerSignOut } from "/rsauthnz.js";
 
 const worker = new Promise((resolve) => {
   const worker = new Worker("worker.js");
@@ -111,6 +111,43 @@ async function fedcm() {
   }
 }
 
+// Inspect the browser's submission before it leaves this origin.
+async function logout() {
+  const original = globalThis.fetch;
+  const endpoint = "https://id.example/logout";
+  const fields = {
+    id_token_hint: "signed.hint.value", client_id: "app",
+    post_logout_redirect_uri: location.origin + "/provider/logged-out", state: "return",
+  };
+  let starts = 0;
+  let posts = 0;
+  let valid = false;
+  const inspect = (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const body = new FormData(form);
+    posts++;
+    valid = form.method === "post" && form.action === endpoint && [...body].length === 4
+      && Object.entries(fields).every(([name, value]) => body.get(name) === value);
+    form.remove();
+  };
+  try {
+    document.addEventListener("submit", inspect);
+    globalThis.fetch = async (path, init) => {
+      starts++;
+      if (path !== "/provider/sign-out" || init.method !== "POST" || init.redirect !== "error") throw Error();
+      return new Response(JSON.stringify({ endpoint, ...fields }));
+    };
+    await providerSignOut();
+    return starts === 1 && posts === 1 && valid ? "ok" : "FAIL";
+  } catch (error) {
+    return "FAIL " + error.name;
+  } finally {
+    globalThis.fetch = original;
+    document.removeEventListener("submit", inspect);
+  }
+}
+
 let evaluated = false;
 try {
   evaluated = eval("true");
@@ -123,6 +160,7 @@ const [accepted, ...refused] = await reviews;
 const results = await worker;
 const lines = [...card(accepted), ...refused.map(refusal), await assertionRecovery(),
   `fedcm: ${await fedcm()} redirect without support and stop on refusal`,
+  `logout: ${await logout()} one POST with the hint only in the form`,
   `csp: ${csp} an inline script and eval do not run`];
 const report = `${navigator.userAgent}\n${results}${lines.join("\n")}\n`;
 fetch(`/report${location.search}`, { method: "POST", body: report });

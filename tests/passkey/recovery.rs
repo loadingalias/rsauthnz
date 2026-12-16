@@ -700,10 +700,14 @@ fn recovery_ends_every_session_with_one_commit_of_fixed_size() {
         let Ok(Check::Active(access)) = site.session(old[0].session.identifier(), 16) else {
             panic!("a live session")
         };
-        let (renew, renew_plan, _) = site
-            .sessions
-            .renew(&access, at(17), &mut site.random, &mut site.node.driver)
-            .expect("a renewal");
+        let (renew, renew_plan, _) = ready(site.sessions.renew(
+            &mut site.node.memory,
+            &access,
+            at(17),
+            &mut site.random,
+            &mut site.node.driver,
+        ))
+        .expect("a renewal");
         let challenge = site
             .recovery_challenge(&alice(), &lost.text, 20)
             .expect("a recovery code");

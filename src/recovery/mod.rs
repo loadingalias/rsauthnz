@@ -441,7 +441,7 @@ impl RelyingParty {
         if let Some(guard) = enrollment_guard {
             proposal.read(guard).map_err(Error::from)?;
         }
-        if methods == Methods::End && self.seal.is_some() {
+        if methods == Methods::End && self.provider_api {
             Self::end_provider_tokens(store, &epoch, &mut proposal).await?;
         }
         let next = epoch.advance(self, &account, methods, &mut proposal, &mut plan, driver)?;
@@ -483,6 +483,7 @@ impl RelyingParty {
                 &mut proposal,
                 evidence,
                 credential.client(),
+                None,
                 &next,
                 None,
                 random,

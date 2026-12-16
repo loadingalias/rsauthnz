@@ -12,6 +12,7 @@ use super::{BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem
 use crate::{CookieName, Error, Problem, one};
 
 pub(super) const CALLBACK: &str = "/provider/callback/";
+pub(super) const BACKCHANNEL: &str = "/provider/backchannel-logout/";
 const LOGIN: CookieName = CookieName::new("provider").expect("a token");
 
 pub(super) fn check_callbacks<S: Store + Journal + Clone>(auth: &Auth<S>) -> Result<(), Error> {
@@ -30,11 +31,11 @@ pub(super) fn check_callbacks<S: Store + Journal + Clone>(auth: &Auth<S>) -> Res
     Ok(())
 }
 
-pub(super) fn script() -> Response<Vec<u8>> {
+pub(super) fn script(bytes: &[u8]) -> Response<Vec<u8>> {
     Response::builder()
         .header(CONTENT_TYPE, "text/javascript; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
-        .body(include_bytes!("../../browser/provider.js").to_vec())
+        .body(bytes.to_vec())
         .expect("fixed headers")
 }
 
@@ -47,12 +48,20 @@ fn page(data: &[u8]) -> Result<Response<Vec<u8>>, Problem> {
     let body = format!(
         r#"<!doctype html><meta charset="utf-8"><meta name="reply" content="{text}"><title>Sign in</title><body>Checking the provider response.<script type="module" src="/rsauthnz-provider.js"></script></body>"#
     );
-    Ok(Response::builder()
+    Ok(html(body.into_bytes()))
+}
+
+pub(super) fn logged_out() -> Response<Vec<u8>> {
+    html(br#"<!doctype html><meta charset="utf-8"><title>Sign out</title><body>Checking the sign-out response.<script type="module" src="/rsauthnz-logout.js"></script></body>"#.to_vec())
+}
+
+fn html(body: Vec<u8>) -> Response<Vec<u8>> {
+    Response::builder()
         .header(CONTENT_TYPE, "text/html; charset=utf-8")
         .header(CACHE_CONTROL, "no-store")
         .header(REFERRER_POLICY, "no-referrer")
         .header(CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-        .body(body.into_bytes()).expect("fixed headers"))
+        .body(body).expect("fixed headers")
 }
 
 fn login_binding<B>(request: &Request<B>) -> Result<Binding, Problem> {
@@ -84,6 +93,62 @@ fn fedcm_options(options: &oidc::FedCm) -> Result<Response<Vec<u8>>, Problem> {
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
+    pub(super) async fn provider_sign_out<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
+        (self.site.json_change(request, BODY_BYTES_MAX)? == b"{}").ok_or_else(refuse)?;
+        let (access, _) = self.session(request).await?;
+        let logout = self.auth.provider_sign_out(&access).await.map_err(problem)?;
+        let mut response = reply(|place| {
+            place.object(|out| {
+                out.member("endpoint").str(&logout.endpoint)?;
+                out.member("id_token_hint").str(logout.id_token_hint())?;
+                out.member("client_id").str(&logout.client_id)?;
+                out.member("post_logout_redirect_uri")
+                    .str(&logout.post_logout_redirect_uri)?;
+                out.member("state").str(&logout.state)
+            })
+        })?;
+        self.site.clear_session(response.headers_mut(), super::SESSION);
+        Ok(response)
+    }
+
+    pub(super) async fn backchannel_logout<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Response<Vec<u8>> {
+        let name = request
+            .uri()
+            .path()
+            .strip_prefix(BACKCHANNEL)
+            .expect("the route prefix");
+        let origin = self.auth.relying_party().origin();
+        let issuer = self.auth.identity_providers().iter().find(|issuer| {
+            issuer
+                .redirect_uri()
+                .strip_prefix(origin)
+                .and_then(|path| path.strip_prefix(CALLBACK))
+                == Some(name)
+        });
+        let mut response = Response::new(Vec::new());
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        if request.method() == Method::POST
+            && request.uri().query().is_none()
+            && one(request.headers(), CONTENT_TYPE).is_some_and(|value| value == "application/x-www-form-urlencoded")
+            && let Some(issuer) = issuer
+            && self
+                .auth
+                .backchannel_logout(issuer.id(), request.body().as_ref())
+                .await
+                .is_ok()
+        {
+            return response;
+        }
+        *response.status_mut() = http::StatusCode::BAD_REQUEST;
+        response
+    }
+
     pub(super) async fn provider_start<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,

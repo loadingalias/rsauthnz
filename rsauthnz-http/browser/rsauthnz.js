@@ -71,12 +71,30 @@ export async function register({ options, finish, body = {}, conditional = false
   return post(finish, credential.toJSON(), signal, "check");
 }
 
-/** Makes an account with the name `name` and its first passkey. Then sign in with it. */
+/** Create an account with its first passkey. Sign in next. */
 export const signUp = (name, { signal, consent } = {}) =>
   register({ options: "/sign-up/options", finish: "/sign-up/finish", body: { name }, signal, consent });
 
-/** Ends this session. */
 export const signOut = () => change("/sign-out");
+
+/** End this session, then POST its hint to the provider. */
+export async function providerSignOut() {
+  const request = await post("/provider/sign-out", {}, undefined, "check", "error");
+  sessionStorage.setItem("rsauthnz.logout", request.state);
+  const form = document.createElement("form");
+  form.method = "post";
+  form.action = request.endpoint;
+  for (const name of ["id_token_hint", "client_id", "post_logout_redirect_uri", "state"]) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = request[name];
+    form.append(input);
+  }
+  document.body.append(form);
+  addEventListener("pagehide", () => form.remove(), { once: true });
+  form.requestSubmit();
+}
 
 /** The account of this session, `{ rpId, userId, name, displayName }`, or `null`. */
 export const session = () => read("/session");
@@ -84,10 +102,9 @@ export const session = () => read("/session");
 /** The sessions of the account: `{ key, current, started }`, `started` in Unix seconds. */
 export const sessions = async () => (await read("/sessions"))?.sessions ?? [];
 
-/** Ends the session `key`. Another session than this one needs a recent sign-in (recovery `verify`). */
+/** A different session needs a recent sign-in. */
 export const revoke = (key) => change("/sessions/revoke", { key });
 
-/** Gives this session a new identifier. */
 export const renew = () => change("/sessions/renew");
 
 let refreshAt = Infinity;
@@ -149,7 +166,6 @@ export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink"
 export const addPasskey = ({ signal, consent } = {}) =>
   register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish", signal, consent });
 
-/** Gives the passkey `id` the name `name`, in NFC: the server refuses another form. */
 export const renamePasskey = (id, name) => change("/passkeys/rename", { id, name: name.normalize("NFC") });
 
 /** Removes the passkey `id`, and the provider forgets it. It needs a recent sign-in. */
@@ -158,8 +174,7 @@ export async function removePasskey(id) {
   await signalDeleted({ rpId, credentialId: id });
 }
 
-/** Gives the account the name `name` and the display name `displayName`, in NFC, and the provider shows them. A new name
- * needs a recent sign-in. */
+/** A new account name needs a recent sign-in. */
 export const renameAccount = async (name, displayName) =>
   signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));
 
@@ -177,8 +192,7 @@ export const recoveryCode = async () => (await change("/recovery-code")).code;
  * approved }`. */
 export const cliRequest = (code) => change("/cli/request", { code });
 
-/** Approves the CLI of the user code `code` for the account `accountId` of the review. It gives `{ redirect }` for a
- * CLI that listens on this computer: send the browser there. It needs a recent sign-in. */
+/** Approve the reviewed account after a recent sign-in. Follow `redirect` for a local CLI. */
 export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
 
 /** The agent of the user code `code`, for the review of the person: `{ agent, workload, name, fingerprint, route,
@@ -186,8 +200,7 @@ export const cliApprove = (code, accountId) => change("/cli/approve", { code, ac
  * and the `name` as the claim of the agent. */
 export const agentRequest = (code) => change("/agents/request", { code });
 
-/** Approves the agent of the user code `code` for the account `accountId` of the review. It gives `{ redirect }` to the
- * listener of the agent: send the browser there. It needs a recent sign-in. */
+/** Approve the reviewed account after a recent sign-in. Follow `redirect` to the agent. */
 export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
 
 /** Declines the agent of the user code `code`: its request ends. */
@@ -253,25 +266,22 @@ export const approvalDeny = (review, { signal } = {}) =>
 export const recover = (name, code, { signal, consent } = {}) =>
   register({ options: "/recover/options", finish: "/recover/finish", body: { name, code }, signal, consent });
 
-/** A JSON state change with no ceremony: a `POST` of `body` to `path`. It gives the JSON of the response, or throws a
- * `Problem`. A request with no response can have committed, so its recovery is `check`. */
+/** POST JSON once. A lost response gives a Problem with recovery "check". */
 export function change(path, body = {}, { signal } = {}) {
   return post(path, body, signal, "check");
 }
 
-/** After the deletion of the passkey `credentialId` (base64url): the provider removes it. `false` with no Signals
- * API. */
+// Each signal returns false without the Signals API. Credential IDs use base64url.
 export function signalDeleted({ rpId, credentialId }) {
   return notify("signalUnknownCredential", { rpId, credentialId });
 }
 
-/** After a change of the passkeys of the account `userId` (its user handle, base64url): the provider keeps only the
- * passkeys of `credentialIds`. `false` with no Signals API. */
+/** Keep only the listed passkeys for this user handle. */
 export function signalAccepted({ rpId, userId, credentialIds }) {
   return notify("signalAllAcceptedCredentials", { rpId, userId, allAcceptedCredentialIds: credentialIds });
 }
 
-/** After a rename of the account `userId`: the provider shows `name` and `displayName`. `false` with no Signals API. */
+/** Update the names shown by the provider. */
 export function signalRenamed({ rpId, userId, name, displayName }) {
   return notify("signalCurrentUserDetails", { rpId, userId, name, displayName });
 }
@@ -287,9 +297,9 @@ async function notify(method, details) {
 const ATTEMPTS = 5;
 
 // Only a "restart" request can repeat on 503. An aborted finish can still commit.
-async function post(path, body, signal, lost) {
+async function post(path, body, signal, lost, redirect) {
   const headers = { "Content-Type": "application/json" };
-  const init = { method: "POST", credentials: "same-origin", headers, body: JSON.stringify(body), signal };
+  const init = { method: "POST", credentials: "same-origin", redirect, headers, body: JSON.stringify(body), signal };
   for (let attempt = 1; ; attempt++) {
     const response = await fetch(path, init).catch((error) => {
       throw lost === "restart" && signal?.aborted ? error : new Problem(lost, 0);

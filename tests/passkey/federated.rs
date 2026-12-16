@@ -82,6 +82,8 @@ fn issuer(issuer: &str) -> Issuer {
             authorization_endpoint: &authorize,
             token_endpoint: &token,
             pushed_authorization_request_endpoint: None,
+            end_session_endpoint: None,
+            backchannel_logout_supported: false,
             iss_parameter: IssParameter::Required,
             key_set: set.as_bytes(),
         },
@@ -581,11 +583,11 @@ fn a_provider_sign_in_is_fresh_only_with_a_max_age_of_at_most_fresh_max() {
     }
 }
 
-/// Contract: a sign-in that asks for no provider API access keeps no provider token. After the sign-up and a sign-in,
+/// Contract: a sign-in without API consent keeps no API token. After the sign-up and a sign-in,
 /// no record of the store holds the access token or the refresh token of the token responses. The FAPI 2.0 sign-in of
 /// `tests/oidc.rs` checks the files of a custody that holds client keys.
 #[test]
-fn a_sign_in_keeps_no_provider_token_in_the_store() {
+fn a_sign_in_keeps_no_provider_api_token_in_the_store() {
     let mut world = World::new();
     world
         .sign_up(A, "248289761001", &alice(), HANDLE, "alice", 10)

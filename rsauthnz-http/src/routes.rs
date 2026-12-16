@@ -14,6 +14,10 @@
 //! | `POST /provider/fedcm/options` | `{"issuer":…}` | The binding cookie and the FedCM options or a redirect address for an issuer without FedCM |
 //! | `POST /provider/fedcm/finish` | The ID token as `application/jwt` | `{}` and the session cookie after a committed sign-in |
 //! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit |
+//! | `POST /provider/sign-out` | `{}` | The provider endpoint and the POST fields after local revocation. Keep the body secret |
+//! | `GET /provider/logged-out` | The returned state | The return page. Its script checks the state in this tab |
+//! | `GET /rsauthnz-logout.js` | | The script of the logout return page |
+//! | `POST /provider/backchannel-logout/{name}` | The form field `logout_token` | `200` on completion or `400` on refusal |
 //! | `GET /provider/links` | | `{"links":[{"issuer","subject"}]}` of this account |
 //! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
@@ -72,8 +76,9 @@
 //! | `POST /approvals/deny` | `{"instance":…}` | `{}` after the commit of the denial by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!
-//! Each other path gets `404`. A state change passes the checks of [`Site::check_change`], and a body has at most
-//! [`BODY_BYTES_MAX`] bytes. A fresh user verification is a sign-in with user verification at most
+//! Each other path gets `404`. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
+//! Back-channel logout needs a signed token and at most [`rsauthnz::oidc::LOGOUT_BYTES_MAX`] bytes. It ignores cookies.
+//! A fresh user verification is a sign-in with user verification at most
 //! [`FRESH_MAX`](rsauthnz::account::FRESH_MAX) ago. The session cookie is `__Host-session`. A refusal has the problem
 //! response of its recovery ([`Problem`]): an overload gives `503`, and a session that does not serve clears its
 //! cookie. The CLI routes need [`Builder::issuer`](rsauthnz::auth::Builder::issuer). A machine route of the CLI takes the body of
@@ -180,7 +185,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let get = request.method() == Method::GET;
         let served = match request.uri().path() {
             "/rsauthnz.js" if get => Ok(browser_module()),
-            "/rsauthnz-provider.js" if get => Ok(providers::script()),
+            "/rsauthnz-provider.js" if get => Ok(providers::script(include_bytes!("../browser/provider.js"))),
+            "/rsauthnz-logout.js" if get => Ok(providers::script(include_bytes!("../browser/logout.js"))),
+            "/provider/logged-out" if get => Ok(providers::logged_out()),
+            "/provider/sign-out" => self.provider_sign_out(&request).await,
+            path if path.starts_with(providers::BACKCHANNEL) => return self.backchannel_logout(&request).await,
             "/provider/sign-in" | "/provider/sign-up" | "/provider/link" | "/provider/fedcm/options" => {
                 self.provider_start(&request).await
             }

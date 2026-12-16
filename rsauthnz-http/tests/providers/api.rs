@@ -24,13 +24,25 @@ use rsauthnz::transition::Key;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
 
-use super::{A, B, Browser, FORM, Passkey, Provider, QUERY, Site, builder, ready, site};
+use super::{A, B, Browser, Builder, FORM, Passkey, Provider, QUERY, Site, builder, ready};
 use crate::Kept;
 
 pub(super) const ACCESS: &str = "77fV0pUT8nGW4RT8KSgq1aMe";
 pub(super) const REFRESH: &str = "5a9zU7c3QoNPx3EvF2yLa8we";
 pub(super) const ORIGIN: &str = "https://api.example";
 const URL: &str = "https://api.example/invoices";
+
+fn with_api(builder: Builder) -> Builder {
+    builder
+        .provider_api(A, ORIGIN, &["invoices", "profile"])
+        .expect("DPoP API profile")
+        .provider_api(B, ORIGIN, &["invoices"])
+        .expect("bearer API profile")
+}
+
+fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
+    super::configured(with_api)
+}
 
 fn records(auth: &Auth<Memory>) -> Vec<(Key, Record)> {
     ready(auth.store().range(
@@ -278,11 +290,20 @@ fn sealing_and_opening_a_grant_free_no_plaintext_token() {
 }
 
 #[test]
-fn a_moved_grant_needs_the_original_site_secret() {
+fn moved_grants_and_logout_hints_need_the_original_site_secret() {
     let (site, host, dir) = site();
     let _cleanup = core::mem::DropGuard::new(&dir, |dir| std::fs::remove_dir_all(dir).unwrap());
     linked(&site, &host, B);
     let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+    host.lock().unwrap().sid = Some("moved".into());
+    let other = login(&site, &host, B, ProviderAction::SignIn);
+    let hint = super::id_token(
+        B,
+        3,
+        &host.lock().unwrap().nonce,
+        site.seconds.load(Ordering::SeqCst),
+        Some("moved"),
+    );
     let mut auth = site.routes.auth().clone();
     let mut source = dir.clone();
     let seconds = Arc::clone(&site.seconds);
@@ -312,11 +333,11 @@ fn a_moved_grant_needs_the_original_site_secret() {
             stream.extend(bytes);
         }
         drop(export);
-        for secret in [ACCESS, REFRESH] {
+        for secret in [ACCESS, REFRESH, &hint] {
             assert!(!stream.windows(secret.len()).any(|part| part == secret.as_bytes()));
         }
         let memory = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
-        let mut import = builder(&next, &site.seconds, &host, 10 + step).import(memory, &to, with, pin);
+        let mut import = with_api(builder(&next, &site.seconds, &host, 10 + step)).import(memory, &to, with, pin);
         ready(import.read(&stream)).unwrap();
         site.seconds.fetch_add(10, Ordering::SeqCst);
         let report;
@@ -326,9 +347,16 @@ fn a_moved_grant_needs_the_original_site_secret() {
         let (access, link) = account(&auth, &opened);
         let result = ready(auth.provider_request(&access, &link, "GET", URL, None));
         if step == 0 {
+            let (second, _) = account(&auth, &other);
+            let request = ready(auth.provider_sign_out(&second)).unwrap();
+            assert!(request.id_token_hint() == hint && !format!("{request:?}").contains(&hint));
             assert_eq!(result.unwrap().authorization(), format!("Bearer {ACCESS}").as_bytes());
         } else {
             assert!(matches!(result, Err(Error::Provider(oidc::Error::Consent))));
+            assert!(matches!(
+                ready(auth.provider_sign_out(&access)),
+                Err(Error::Provider(oidc::Error::LogoutUnavailable))
+            ));
         }
         source = next;
     }

@@ -268,7 +268,12 @@ async fn exported<S: Subject>(binding: S) -> Result<Exported<S>, String> {
     let session = key(Kind::Session, "s-1");
     source
         .commit(
-            Build::new("revoke").ends(&session, 1).done(),
+            Build::new("revoke")
+                .ends(&session, 1)
+                .writes_until(&key(Kind::Session, "provider"), 1, Some(super::LATER))
+                .writes_until(&key(Kind::ProviderSession, "sub"), 1, Some(super::LATER))
+                .writes_until(&key(Kind::ProviderSession, "sid"), 1, Some(super::LATER))
+                .done(),
             Plan::default(),
             "the revocation",
         )
@@ -405,6 +410,10 @@ async fn round_trip<S: Subject, D: Subject + Import>(mut exported: Exported<S>, 
         "the report of the import is not the report of the export",
     )?;
     let mut destination = activate(binding, &checked).await?;
+    ensure(
+        checked.report().records.contains(&(Kind::ProviderSession, 2)),
+        "the move must keep both provider session indexes",
+    )?;
     for kind in Kind::ALL {
         let prefix = kind.key(&[]).expect("a key of one byte is valid");
         match form(kind) {

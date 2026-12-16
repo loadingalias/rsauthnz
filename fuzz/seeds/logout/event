@@ -1,0 +1,1 @@
+{"iss":"https://a.example","aud":"client-a","sid":"browser","iat":1800000000,"exp":1800000300,"jti":"one","events":{"http://schemas.openid.net/event/backchannel-logout":{}}}

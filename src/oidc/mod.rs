@@ -100,8 +100,11 @@
 //! ```
 
 mod api;
+mod logout;
 pub use api::ApiRequest;
 pub(crate) use api::Tokens;
+pub use logout::{LOGOUT_BYTES_MAX, Logout, LogoutRequest};
+pub(crate) use logout::{Target, session_digest, subject_digest};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -442,6 +445,10 @@ pub enum Metadata<'a> {
         /// The pushed authorization request endpoint, for [`Par::Pushed`]: `https://`, with an optional query and no
         /// fragment.
         pushed_authorization_request_endpoint: Option<&'a str>,
+        /// The HTTPS endpoint for RP-initiated logout, if supported.
+        end_session_endpoint: Option<&'a str>,
+        /// Whether the issuer supports signed back-channel logout.
+        backchannel_logout_supported: bool,
         /// Whether the issuer advertises the `iss` response parameter.
         iss_parameter: IssParameter,
         /// The JWK set of the issuer ([`jose::Profile::with_key_set`]).
@@ -509,6 +516,8 @@ struct Endpoints {
     token: Box<str>,
     /// The pushed authorization request endpoint, for [`Par::Pushed`].
     par: Option<Box<str>>,
+    logout: Option<Box<str>>,
+    backchannel: bool,
     iss: IssParameter,
     /// The configured algorithms of the ID tokens, narrowed by discovery.
     algorithms: Vec<Algorithm>,
@@ -585,10 +594,6 @@ impl Issuer {
     /// cannot keep their promises.
     pub fn new(config: &Config<'_>, limits: Limits) -> Result<Self, Error> {
         let id = address(config.issuer, Part::Issuer)?;
-        // A client ID and a secret are VSCHAR (RFC 6749, appendix A): visible ASCII and the space.
-        let visible = |text: &str| {
-            (1..=CONFIG_BYTES_MAX).contains(&text.len()) && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
-        };
         visible(config.client_id).ok_or(Error::Config)?;
         // A client key signs JOSE for a provider, which verifies no composite.
         let signs = |key: &Handle| {
@@ -638,6 +643,8 @@ impl Issuer {
                 authorization_endpoint,
                 token_endpoint,
                 pushed_authorization_request_endpoint,
+                end_session_endpoint,
+                backchannel_logout_supported,
                 iss_parameter,
                 key_set,
             } => {
@@ -656,6 +663,8 @@ impl Issuer {
                     authorization: address(authorization_endpoint, Part::Endpoint)?,
                     token: address(token_endpoint, Part::Endpoint)?,
                     par,
+                    logout: end_session_endpoint.map(logout_endpoint).transpose()?,
+                    backchannel: backchannel_logout_supported,
                     iss: iss_parameter,
                     algorithms: algorithms.to_vec(),
                     jarm: match client.jarm {
@@ -765,6 +774,8 @@ struct Discovered {
     token: Option<String>,
     par: Option<String>,
     jwks: Option<String>,
+    logout: Option<String>,
+    backchannel: bool,
     iss: bool,
     /// The configured algorithms that `id_token_signing_alg_values_supported` names.
     algorithms: Vec<Algorithm>,
@@ -802,6 +813,8 @@ impl Discovered {
             while let Some((name, value)) = members.next()? {
                 if name == "authorization_response_iss_parameter_supported" {
                     document.iss = value.bool()?;
+                } else if name == "backchannel_logout_supported" {
+                    document.backchannel = value.bool()?;
                 } else if name == "request_parameter_supported" {
                     document.request_parameter = value.bool()?;
                 } else if let Some(&list) = LISTS.iter().find(|list| name == **list) {
@@ -848,6 +861,8 @@ impl Discovered {
                         &mut document.token
                     } else if name == "pushed_authorization_request_endpoint" {
                         &mut document.par
+                    } else if name == "end_session_endpoint" {
+                        &mut document.logout
                     } else if name == "jwks_uri" {
                         &mut document.jwks
                     } else {
@@ -896,6 +911,13 @@ impl Discovered {
         let endpoints = Endpoints {
             authorization: endpoint(document.authorization)?,
             token: endpoint(document.token)?,
+            logout: document
+                .logout
+                .as_deref()
+                .map(logout_endpoint)
+                .transpose()
+                .map_err(|_| Error::Document)?,
+            backchannel: document.backchannel,
             par,
             iss: if document.iss {
                 IssParameter::Required
@@ -910,6 +932,24 @@ impl Discovered {
         (!endpoints.algorithms.is_empty()).ok_or(Error::Document)?;
         Ok((Arc::new(endpoints), endpoint(document.jwks)?))
     }
+}
+
+// The browser parses a form action as a URL. Reject ambiguous authorities and reserved logout fields.
+fn logout_endpoint(url: &str) -> Result<Box<str>, Error> {
+    let endpoint = address(url, Part::Endpoint)?;
+    let rest = url.strip_prefix("https://").ok_or(Error::Config)?;
+    let origin = rest
+        .find(['/', '?'])
+        .and_then(|at| url.get(.."https://".len() + at))
+        .unwrap_or(url);
+    (passkey::origin_host(origin, false).is_some() && !url.contains('\\')).ok_or(Error::Config)?;
+    if let Some((_, query)) = url.split_once('?') {
+        let fields = ["id_token_hint", "client_id", "post_logout_redirect_uri", "state"];
+        form::parameters(query.as_bytes(), fields, CONFIG_BYTES_MAX)
+            .is_some_and(|values| values.iter().all(Option::is_none))
+            .ok_or(Error::Config)?;
+    }
+    Ok(endpoint)
 }
 
 /// The part of the configuration that an address is.
@@ -1388,13 +1428,10 @@ impl RelyingParty {
                 // JARM: a plain response refuses, and never passes as a plain one.
                 let response = response.ok_or(Error::Protection(Protection::Jarm))?;
                 (code.is_none() && state.is_none() && iss.is_none() && error.is_none()).ok_or(Error::Malformed)?;
-                let jwt =
-                    verify(issuer, response.as_str(), |endpoints| &endpoints.jarm, now).map_err(
-                        |error| match error {
-                            Error::IdToken(error) => Error::Response(error),
-                            error => error,
-                        },
-                    )?;
+                let jwt = verify(issuer, response.as_str(), Token::Response, now).map_err(|error| match error {
+                    Error::IdToken(error) => Error::Response(error),
+                    error => error,
+                })?;
                 let signed = Signed::parse(jwt.jws().payload())?;
                 (signed.state.as_deref().map(str::as_bytes) == Some(expected.as_slice())).ok_or(Error::State)?;
                 signed.error.is_none().ok_or(Error::Provider)?;
@@ -2127,7 +2164,9 @@ impl FedCmLogin<'_> {
     ///
     /// The token and time errors of [`Exchange::finish`], including [`Error::Nonce`] for another login.
     pub fn finish(&self, token: &str, now: Reading) -> Result<SignIn, Error> {
-        self.transaction.verify(self.issuer, token, now)
+        (token.len() <= jose::TOKEN_BYTES_MAX).ok_or(Error::IdToken(jose::Error::Limit))?;
+        self.transaction
+            .verify(self.issuer, SecretVec::from_vec(token.as_bytes().to_vec()), now)
     }
 }
 
@@ -2218,7 +2257,8 @@ impl Exchange {
     /// request with a DPoP proof, or `Bearer`. The ID token is verified with the keys of the issuer, under its algorithm
     /// list, before any claim is used: `iss`, `aud` (with `azp` for more than one audience), `exp`, `nbf`, `iat` within
     /// [`CLOCK_SKEW_MAX`] of the transaction and of `now`, the `nonce` of the transaction, `sub`, and `auth_time`
-    /// against the maximum age of the start. Only an explicit API sign-in retains provider tokens for its commit.
+    /// against the maximum age of the start. The site seals the ID token for logout.
+    /// Only an explicit API sign-in retains access and refresh tokens for its commit.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, after the checks of the header.
     ///
@@ -2259,7 +2299,7 @@ impl Exchange {
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let purpose = &self.transaction.purpose;
         let reply = api::Reply::read(fetched.body, api::Source::Exchange(&self.transaction))?;
-        let token = reply.id_token.as_deref().ok_or(Error::Token)?;
+        let token = cleared(|| api::secret(reply.id_token.ok_or(Error::Token)?))?;
         let mut sign_in = self.transaction.verify(issuer, token, now)?;
         if let Purpose::Api { scope, profile } = purpose {
             issuer.api()?.check(scope, profile)?;
@@ -2270,17 +2310,14 @@ impl Exchange {
 }
 
 impl Transaction {
-    fn verify(&self, issuer: &Issuer, token: &str, now: Reading) -> Result<SignIn, Error> {
+    fn verify(&self, issuer: &Issuer, token: SecretVec, now: Reading) -> Result<SignIn, Error> {
         let latest = now.latest().map_err(Error::Time)?;
         (latest < self.end).ok_or(Error::Expired)?;
-        let jwt = verify(issuer, token, |endpoints| &endpoints.algorithms, now)?;
+        let text = core::str::from_utf8(token.as_bytes()).map_err(|_| Error::Token)?;
+        let jwt = verify(issuer, text, Token::Id, now)?;
         let claims = jwt.claims();
         let extra = Extra::parse(jwt.jws().payload())?;
-        let client_id = &*issuer.client_id;
-        match extra.azp.as_deref() {
-            Some(azp) => (azp == client_id).ok_or(Error::AuthorizedParty)?,
-            None => (claims.aud.len() == 1).ok_or(Error::AuthorizedParty)?,
-        }
+        extra.check_party(issuer, claims)?;
         (extra.nonce.as_deref().map(str::as_bytes) == Some(self.nonce.as_slice())).ok_or(Error::Nonce)?;
         let iat = Duration::from_secs(claims.iat.ok_or(Error::Claims)?);
         let created = Duration::from_secs(self.created);
@@ -2288,7 +2325,8 @@ impl Transaction {
         let latest_allowed = skewed(latest)?;
         (skewed(iat)? >= created && iat <= latest_allowed).ok_or(Error::IssuedAt)?;
         let subject = claims.sub.clone().ok_or(Error::Claims)?;
-        (!subject.is_empty() && subject.len() <= SUBJECT_BYTES_MAX && subject.is_ascii()).ok_or(Error::Claims)?;
+        check_subject(&subject)?;
+        check_sid(extra.sid.as_deref())?;
         let auth_time = extra.auth_time.map(Duration::from_secs);
         auth_time
             .is_none_or(|time| time <= latest_allowed)
@@ -2302,10 +2340,13 @@ impl Transaction {
             fresh.ok_or(Error::AuthTime)?;
         }
         Ok(SignIn {
+            registration: issuer.registration(),
+            id_token: token,
             tokens: None,
             evidence: Federated {
                 issuer: issuer.id.clone(),
                 subject,
+                sid: extra.sid,
                 auth_time,
                 acr: extra.acr,
                 amr: extra.amr,
@@ -2325,15 +2366,16 @@ impl Transaction {
     }
 }
 
-/// The JWT `token` of `issuer`, an ID token or a signed response, under the profile of its algorithm of `algorithms` at
+enum Token {
+    Id,
+    Response,
+    Logout,
+}
+
+/// The JWT `token` of `issuer` under the profile of its algorithm at
 /// `now`, or the refusal of the first profile that took its algorithm. Each other profile refuses before signature
 /// work. A token that no key of a fetched key set verifies refuses with [`Error::UnknownKey`].
-fn verify(
-    issuer: &Issuer,
-    token: &str,
-    algorithms: fn(&Endpoints) -> &[Algorithm],
-    now: Reading,
-) -> Result<jose::Jwt, Error> {
+fn verify(issuer: &Issuer, token: &str, kind: Token, now: Reading) -> Result<jose::Jwt, Error> {
     // Use one read of discovery for both the allowed algorithms and their current keys.
     let view;
     let (endpoints, profiles, fetched) = match &issuer.source {
@@ -2343,7 +2385,11 @@ fn verify(
             (&view.metadata.view(now)?.0, view.keys.views(now)?, true)
         }
     };
-    let allowed = algorithms(endpoints);
+    let allowed = match kind {
+        Token::Response => &endpoints.jarm,
+        Token::Logout if !endpoints.backchannel => return Err(Error::LogoutUnavailable),
+        Token::Id | Token::Logout => &endpoints.algorithms,
+    };
     let mut refusal = jose::Error::Algorithm;
     for profile in profiles.iter().filter(|p| allowed.contains(&p.algorithm())) {
         match profile.verify_jwt(token, now) {
@@ -2415,10 +2461,12 @@ fn refusal(body: &[u8]) -> Option<String> {
     .flatten()
 }
 
-/// The claims of an ID token that [`jose::Claims`] does not read.
+/// The provider claims that [`jose::Claims`] does not read.
 #[derive(Default)]
 struct Extra {
     nonce: Option<String>,
+    sid: Option<Box<str>>,
+    logout: bool,
     azp: Option<String>,
     auth_time: Option<u64>,
     acr: Option<Box<str>>,
@@ -2426,6 +2474,13 @@ struct Extra {
 }
 
 impl Extra {
+    fn check_party(&self, issuer: &Issuer, claims: &jose::Claims) -> Result<(), Error> {
+        match self.azp.as_deref() {
+            Some(azp) => (azp == &*issuer.client_id).ok_or(Error::AuthorizedParty),
+            None => (claims.aud.len() == 1).ok_or(Error::AuthorizedParty),
+        }
+    }
+
     /// Reads the claims of the verified payload `payload`.
     fn parse(payload: &[u8]) -> Result<Self, Error> {
         let mut scratch = [Slot::EMPTY; SLOTS];
@@ -2435,6 +2490,15 @@ impl Extra {
             while let Some((name, mut value)) = members.next()? {
                 if name == "nonce" {
                     extra.nonce = Some(text(value.str()?)?);
+                } else if name == "events" && value.kind()? == json::Kind::Object {
+                    let mut events = value.members()?;
+                    while let Some((event, mut detail)) = events.next()? {
+                        if event == "http://schemas.openid.net/event/backchannel-logout" {
+                            extra.logout = detail.kind()? == json::Kind::Object;
+                        }
+                    }
+                } else if name == "sid" {
+                    extra.sid = Some(text(value.str()?)?.into());
                 } else if name == "azp" {
                     extra.azp = Some(text(value.str()?)?);
                 } else if name == "acr" {
@@ -2453,6 +2517,19 @@ impl Extra {
         .map_err(|_| Error::Claims)
         .and_then(|extra| (extra.amr.len() <= AMR_MAX).then_some(extra).ok_or(Error::Claims))
     }
+}
+
+fn check_subject(subject: &str) -> Result<(), Error> {
+    (!subject.is_empty() && subject.len() <= SUBJECT_BYTES_MAX && subject.is_ascii()).ok_or(Error::Claims)
+}
+
+fn check_sid(sid: Option<&str>) -> Result<(), Error> {
+    sid.is_none_or(visible).ok_or(Error::Claims)
+}
+
+// OAuth client identifiers and provider session IDs use VSCHAR (RFC 6749, appendix A).
+fn visible(text: &str) -> bool {
+    (1..=CONFIG_BYTES_MAX).contains(&text.len()) && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
 }
 
 /// The text of a JSON string, with its escapes read.
@@ -2554,6 +2631,8 @@ impl Purpose {
 #[derive(Debug)]
 pub struct SignIn {
     evidence: Federated,
+    pub(crate) registration: [u8; 32],
+    pub(crate) id_token: SecretVec,
     pub(crate) tokens: Option<Tokens>,
     purpose: Purpose,
     max_age: Option<Duration>,
@@ -2626,6 +2705,8 @@ pub struct Federated {
     pub issuer: Box<str>,
     /// The subject (`sub`) of the issuer.
     pub subject: Box<str>,
+    /// The provider session ID, when the verified ID token contains `sid`.
+    pub sid: Option<Box<str>>,
     /// The time of the authentication (`auth_time`), as the time since the Unix epoch.
     pub auth_time: Option<Duration>,
     /// The authentication context class (`acr`).
@@ -2662,6 +2743,12 @@ pub enum Error {
     Issuer,
     /// The issuer has no FedCM registration. The browser can start the redirect flow.
     FedCmUnavailable,
+    /// The issuer or session does not support this logout operation.
+    LogoutUnavailable,
+    /// The logout token failed verification or a previous logout spent it.
+    Logout,
+    /// The request reached its page limit. The provider can deliver the same valid token again.
+    LogoutPending,
     /// The issuer has no matching API profile, scope, target or bound key.
     Api,
     /// No usable grant remains for this link. Ask the person for consent again.
@@ -2752,6 +2839,8 @@ impl Recover for Error {
             | Self::Consent
             | Self::RefreshUnknown
             | Self::AccessExpired
+            | Self::Logout
+            | Self::LogoutUnavailable
             | Self::FedCmUnavailable
             | Self::Name
             | Self::Record
@@ -2761,6 +2850,7 @@ impl Recover for Error {
             | Self::Trust(_)
             | Self::Unsupported(_)
             | Self::Requested => Recovery::Refuse,
+            Self::LogoutPending => Recovery::Restart,
             Self::Custody(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Malformed
@@ -2794,6 +2884,9 @@ impl fmt::Display for Error {
             Self::Keys(error) => write!(f, "the key set of the issuer refused: {error}"),
             Self::Issuer => f.write_str("the relying party has no such issuer"),
             Self::FedCmUnavailable => f.write_str("the issuer has no FedCM registration"),
+            Self::LogoutUnavailable => f.write_str("provider logout is unavailable for this session or issuer"),
+            Self::Logout => f.write_str("the logout token is invalid or already spent"),
+            Self::LogoutPending => f.write_str("more sessions remain for this provider logout"),
             Self::Api => f.write_str("the provider API profile does not permit this request"),
             Self::Consent => f.write_str("provider API access requires new consent"),
             Self::AccessExpired => f.write_str("the provider access token expired"),
