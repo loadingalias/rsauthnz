@@ -108,7 +108,7 @@ pub(crate) mod os {
 
     /// Opens the memory of the process before a scan, because a scan allocates nothing.
     pub(crate) fn open() {
-        MEMORY.get_or_init(|| File::open("/proc/self/mem").unwrap());
+        MEMORY.get_or_init(|| File::open("/proc/self/mem").expect("open process memory for the residue scan"));
     }
 
     /// Copies the bytes at `address` into `out`, or gives false if the OS cannot read them.
