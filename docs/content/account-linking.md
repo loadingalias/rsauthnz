@@ -5,6 +5,9 @@ or links it to an account that they already have. The `passkey::RelyingParty` of
 of these transitions. It takes the verified `oidc::SignIn` of [Sign in with an identity provider](provider-sign-in.md),
 and each commit consumes the login transaction of that sign-in.
 
+For a browser site, use the [provider routes and adapter calls](quickstart.md#sign-in-with-a-provider).
+The steps below use the explicit API.
+
 ## The model
 
 - A **provider identity** is the pair of an issuer and its subject (`sub`). An email address, a name, or a group of the

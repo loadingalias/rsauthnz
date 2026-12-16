@@ -8,6 +8,46 @@ the complete result or a typed failure.
 The engine verifies the provider. The site commits the sign-in, the sign-up, or the link, which consumes the
 transaction ([Link provider identities to accounts](account-linking.md)).
 
+## The short path
+
+Use [Sign in with a provider](quickstart.md#sign-in-with-a-provider) to add a provider to an existing site.
+`Auth` handles discovery, pushed authorization requests, one DPoP nonce challenge and the account commit.
+If the ID token names an unknown key, `Auth` can refresh the keys once and check the same response again.
+
+1. Register a different HTTPS address on the site for each issuer. Use `/provider/callback/{name}`.
+   Use one or more ASCII letters, digits, hyphens or underscores for `name`.
+   `Config::discovery` selects a query response. For `form_post`, set `config.response_mode = ResponseMode::FormPost`.
+2. Give `Auth::builder(…).identity_providers` the configurations, key custody and one HTTPS function.
+   Use the [client keys and freshness bounds](#configure-the-issuers) of the site.
+3. Mount the [route set](http-binding.md#the-route-set) and enable JavaScript.
+   Keep query strings, request bodies, cookies and provider credentials out of logs, including proxy logs.
+
+The host function takes `rsauthnz::auth::ProviderRequest<'_>` and returns a future that implements `Send`.
+Its result is `Result<rsauthnz::auth::ProviderReply, rsauthnz::oidc::FetchError>`.
+Check TLS and the destination against the egress policy. Set a deadline and a byte limit that include body decoding.
+Send no cookies. Follow no redirect. Never repeat a request automatically.
+
+| Request | Host action |
+| --- | --- |
+| `ProviderRequest::Get(url)` | Get the discovery document or key set at `url`. |
+| `ProviderRequest::Post(request)` | Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
+
+Return `ProviderReply::new(status, body, nonce)` for a complete response, including a provider refusal.
+Give the decoded body as bytes. Give the single `DPoP-Nonce` field as a string, or `None` when absent.
+Return `FetchError` for a transport failure, timeout, truncated body or size violation.
+
+The start sets the HTTP-only `__Host-provider` cookie for ten minutes. A new start replaces it in all tabs.
+The callback page accepts a query or a form of at most 16 KiB, in the configured mode.
+A form needs the exact origin of the authorization endpoint. The page makes no account change.
+Its script removes the query from browser history and calls `fetch` once from the site origin.
+This request carries the binding cookie with either `SameSite=Lax` or `SameSite=Strict`.
+The transport can deliver a POST twice. After a commit, the route refuses the same transaction before another token request.
+
+On a successful reply, the browser returns to `/`. A sign-in or sign-up opens a session. A link keeps the current session.
+Link and unlink require fresh user verification. The last sign-in method stays.
+If the page cannot confirm the result, return to the site and check `session()` or `providerLinks()` before starting again.
+Never send the code again. The following sections describe the same operations with the explicit API.
+
 ## The flow
 
 The flow is the authorization code flow of [OpenID Connect Core
@@ -104,7 +144,7 @@ let config = Config {
     metadata: Metadata::Discovery(freshness),
 };
 let issuer = Issuer::new(&config, Limits::default())?;
-let mut rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
+let rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
 
 // The first fetch is the discovery document of the configured issuer.
 let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
@@ -200,8 +240,9 @@ An issuer of `Metadata::Discovery` has two fetched documents: its discovery docu
 `{issuer}/.well-known/openid-configuration`, and its JWK set at the `jwks_uri` of that document. Each one ends
 `max_age` after the start of its fetch, as a [key set](trust-snapshots.md#refresh-the-key-set-of-an-outside-issuer)
 does. A start, a callback, and a finish refuse with `Error::Trust(trust::Error::Missing)` or
-`Error::Trust(trust::Error::Stale)` while a document is missing or ended. Share the relying party in an `RwLock`:
-`refresh`, `unknown_key`, and `install` take the write lock, and never across a fetch.
+`Error::Trust(trust::Error::Stale)` while a document is missing or ended.
+Each issuer with discovery protects its documents with an internal read-write lock.
+The relying party releases the lock before a fetch or a call to custody.
 
 1. Call `rp.refresh(issuer, now)` before each start, or on a timer. It gives `Refresh::Fetch(fetch)` when a document is
    due: with none installed, and after half of its maximum age. The discovery document comes first.
@@ -403,6 +444,9 @@ response or a transaction has the recovery `Restart`: nothing committed, and the
   and logout are not part of this engine yet.
 
 ## Support
+
+On macOS aarch64, the route tests use two in-test providers and the memory binding.
+They cover both callback modes, browser binding, sign-up, sign-in, link, unlink, a lost commit reply, a key rotation and a nonce challenge.
 
 The engine runs in the tests on this Mac (macOS aarch64), on the memory binding, against two in-test providers with
 Ed25519 keys: one that answers in the query and advertises `iss`, and one that answers with form_post and does not. They

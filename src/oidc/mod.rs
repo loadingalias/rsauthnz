@@ -85,7 +85,7 @@
 //!     metadata: Metadata::Discovery(freshness),
 //! };
 //! let issuer = Issuer::new(&config, Limits::default())?;
-//! let mut rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
+//! let rp = RelyingParty::new(Id::new("acme", "oidc")?, vec![issuer], Limits::default())?;
 //!
 //! // The first fetch is the discovery document of the configured issuer.
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
@@ -101,10 +101,12 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
+use std::sync::{PoisonError, RwLock};
 
 use rscodec::base64::Profile::{Standard, Url};
 use rscodec::json::{self, Profile::IJson, Slot, Str};
@@ -395,6 +397,32 @@ pub struct Config<'a> {
     pub metadata: Metadata<'a>,
 }
 
+impl<'a> Config<'a> {
+    /// A provider with discovery and a query callback. Set [`Self::response_mode`] to
+    /// [`ResponseMode::FormPost`] for a form callback. [`Issuer::new`] checks the configuration.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn discovery(
+        issuer: &'a str,
+        client_id: &'a str,
+        redirect_uri: &'a str,
+        security: Security<'a>,
+        algorithms: &'a [Algorithm],
+        freshness: Freshness,
+    ) -> Self {
+        Self {
+            issuer,
+            client_id,
+            redirect_uri,
+            security,
+            algorithms,
+            response_mode: ResponseMode::Query,
+            metadata: Metadata::Discovery(freshness),
+        }
+    }
+}
+
 /// The source of the metadata and the keys of an issuer.
 #[derive(Clone, Copy, Debug)]
 pub enum Metadata<'a> {
@@ -513,11 +541,11 @@ fn named_static(algorithm: Algorithm) -> &'static str {
 enum Source {
     /// The metadata of the configuration, and one JOSE profile with its keys for each configured algorithm.
     Static {
-        endpoints: Endpoints,
+        endpoints: Arc<Endpoints>,
         profiles: Vec<jose::Profile>,
     },
     /// The fetched discovery document and key set.
-    Discovery(Box<Discovery>),
+    Discovery(Box<RwLock<Discovery>>),
 }
 
 /// The fetched metadata of an issuer of [`Metadata::Discovery`].
@@ -528,7 +556,7 @@ struct Discovery {
     /// The address of the discovery document.
     document: Box<str>,
     /// The endpoints of the discovery document, and its `jwks_uri`.
-    metadata: Refreshed<(Endpoints, Box<str>)>,
+    metadata: Refreshed<(Arc<Endpoints>, Box<str>)>,
     keys: KeySet,
 }
 
@@ -630,16 +658,16 @@ impl Issuer {
                     dpop: client.dpop.as_ref().map(|key| named_static(key.algorithm())),
                 };
                 Source::Static {
-                    endpoints,
+                    endpoints: Arc::new(endpoints),
                     profiles: keyed,
                 }
             }
-            Metadata::Discovery(freshness) => Source::Discovery(Box::new(Discovery {
+            Metadata::Discovery(freshness) => Source::Discovery(Box::new(RwLock::new(Discovery {
                 configured: algorithms.to_vec(),
                 document: format!("{}/.well-known/openid-configuration", id.trim_end_matches('/')).into(),
                 metadata: Refreshed::new(freshness)?,
                 keys: KeySet::of(profiles, freshness)?,
-            })),
+            }))),
         };
         Ok(Self {
             id,
@@ -662,25 +690,37 @@ impl Issuer {
         &self.redirect
     }
 
-    /// The endpoints of the issuer at `now`: the static ones, or the ones of the fresh discovery document.
-    fn endpoints(&self, now: Reading) -> Result<&Endpoints, Error> {
-        match &self.source {
-            Source::Static { endpoints, .. } => Ok(endpoints),
-            Source::Discovery(discovery) => Ok(&discovery.metadata.view(now)?.0),
-        }
+    /// The response mode that this issuer must use at its redirect URI.
+    #[must_use]
+    pub const fn response_mode(&self) -> ResponseMode {
+        self.client.mode
     }
 
-    /// The profiles with keys of each algorithm of `algorithms` at `now`, and whether the host fetches the key set.
-    fn verifiers(&self, algorithms: &[Algorithm], now: Reading) -> Result<(Vec<&jose::Profile>, bool), Error> {
-        let (profiles, fetched) = match &self.source {
-            Source::Static { profiles, .. } => (profiles.as_slice(), false),
-            Source::Discovery(discovery) => (discovery.keys.views(now)?, true),
-        };
-        let allowed = profiles
-            .iter()
-            .filter(|profile| algorithms.contains(&profile.algorithm()))
-            .collect();
-        Ok((allowed, fetched))
+    /// Whether the authorization endpoint has this HTTPS origin at `now`. A stale document gives no origin.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn authorization_origin(&self, origin: &str, now: Reading) -> bool {
+        self.endpoints(now).is_ok_and(|endpoints| {
+            let url = &endpoints.authorization;
+            origin
+                .strip_prefix("https://")
+                .is_some_and(|host| !host.is_empty() && !host.contains(['/', '?', '#']))
+                && url
+                    .strip_prefix(origin)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+        })
+    }
+
+    /// Keep the addresses across custody operations without holding a lock across an await.
+    fn endpoints(&self, now: Reading) -> Result<Arc<Endpoints>, Error> {
+        match &self.source {
+            Source::Static { endpoints, .. } => Ok(Arc::clone(endpoints)),
+            Source::Discovery(found) => {
+                let view = found.read().unwrap_or_else(PoisonError::into_inner);
+                Ok(Arc::clone(&view.metadata.view(now)?.0))
+            }
+        }
     }
 }
 
@@ -737,7 +777,12 @@ struct Discovered {
 impl Discovered {
     /// The endpoints and the `jwks_uri` of the discovery document `body` of the issuer `id`, with the algorithms of
     /// `configured` that it names, for `client`. Each protection that `client` turns on needs its metadata.
-    fn read(id: &str, configured: &[Algorithm], client: &Client, body: &[u8]) -> Result<(Endpoints, Box<str>), Error> {
+    fn read(
+        id: &str,
+        configured: &[Algorithm],
+        client: &Client,
+        body: &[u8],
+    ) -> Result<(Arc<Endpoints>, Box<str>), Error> {
         let key = client.key().map(Handle::algorithm);
         let mode = client.response_mode().unwrap_or("query");
         let mut scratch = [Slot::EMPTY; SLOTS];
@@ -853,7 +898,7 @@ impl Discovered {
             dpop: document.dpop,
         };
         (!endpoints.algorithms.is_empty()).ok_or(Error::Document)?;
-        Ok((endpoints, endpoint(document.jwks)?))
+        Ok((Arc::new(endpoints), endpoint(document.jwks)?))
     }
 }
 
@@ -920,7 +965,7 @@ impl RelyingParty {
 
     /// The issuer with the identifier `id`.
     fn issuer(&self, id: &str) -> Option<&Issuer> {
-        self.issuers.iter().find(|issuer| *issuer.id == *id)
+        self.indexed(id).ok().map(|(_, issuer)| issuer)
     }
 
     /// Whether the host fetches a document of the issuer `issuer` at `now`. An issuer of [`Metadata::Discovery`]
@@ -937,9 +982,9 @@ impl RelyingParty {
     ///
     /// [`Error::Issuer`] if the relying party has no issuer `issuer`, and [`Error::Trust`] for a reading with no bound
     /// or with a larger bound than the declared uncertainty.
-    pub fn refresh(&mut self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
-        let (at, issuer) = self.issuer_mut(issuer)?;
-        let Source::Discovery(found) = &mut issuer.source else {
+    pub fn refresh(&self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
+        let (at, issuer) = self.indexed(issuer)?;
+        let Source::Discovery(found) = &issuer.source else {
             return Ok(Refresh::Fresh);
         };
         let Discovery {
@@ -947,7 +992,7 @@ impl RelyingParty {
             metadata,
             keys,
             ..
-        } = &mut **found;
+        } = &mut *found.write().unwrap_or_else(PoisonError::into_inner);
         let discovery = metadata.refresh(now)?;
         if let trust::Refresh::Fetch(ticket) = discovery {
             return Ok(Refresh::Fetch(Fetch {
@@ -982,12 +1027,12 @@ impl RelyingParty {
     /// # Errors
     ///
     /// The errors of [`Self::refresh`].
-    pub fn unknown_key(&mut self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
-        let (at, issuer) = self.issuer_mut(issuer)?;
-        let Source::Discovery(found) = &mut issuer.source else {
+    pub fn unknown_key(&self, issuer: &str, now: Reading) -> Result<Refresh, Error> {
+        let (at, issuer) = self.indexed(issuer)?;
+        let Source::Discovery(found) = &issuer.source else {
             return Ok(Refresh::Fresh);
         };
-        let Discovery { metadata, keys, .. } = &mut **found;
+        let Discovery { metadata, keys, .. } = &mut *found.write().unwrap_or_else(PoisonError::into_inner);
         let Ok((_, jwks)) = metadata.view(now) else {
             return Ok(Refresh::Pending);
         };
@@ -1022,14 +1067,9 @@ impl RelyingParty {
     /// - [`Error::Trust`] if the key set refuses ([`trust::Error::KeySet`]), the fetch started the maximum age or more
     ///   ago ([`trust::Error::Stale`]), `fetch` is not the fetch in flight ([`trust::Error::Ticket`]), or the reading
     ///   refuses.
-    pub fn install(
-        &mut self,
-        fetch: Fetch,
-        fetched: Result<Fetched<'_>, FetchError>,
-        now: Reading,
-    ) -> Result<(), Error> {
-        let issuer = self.issuers.get_mut(fetch.issuer).ok_or(Error::Issuer)?;
-        let Source::Discovery(found) = &mut issuer.source else {
+    pub fn install(&self, fetch: Fetch, fetched: Result<Fetched<'_>, FetchError>, now: Reading) -> Result<(), Error> {
+        let issuer = self.issuers.get(fetch.issuer).ok_or(Error::Issuer)?;
+        let Source::Discovery(found) = &issuer.source else {
             return Err(Error::Issuer);
         };
         let Discovery {
@@ -1037,7 +1077,7 @@ impl RelyingParty {
             metadata,
             keys,
             ..
-        } = &mut **found;
+        } = &mut *found.write().unwrap_or_else(PoisonError::into_inner);
         let body = match fetched {
             Ok(Fetched { status: 200, body }) => Ok(body),
             Ok(_) => Err(Error::Document),
@@ -1061,9 +1101,9 @@ impl RelyingParty {
     }
 
     /// The index and the issuer with the identifier `id`.
-    fn issuer_mut(&mut self, id: &str) -> Result<(usize, &mut Issuer), Error> {
+    fn indexed(&self, id: &str) -> Result<(usize, &Issuer), Error> {
         self.issuers
-            .iter_mut()
+            .iter()
             .enumerate()
             .find(|(_, issuer)| *issuer.id == *id)
             .ok_or(Error::Issuer)
@@ -1179,7 +1219,7 @@ impl RelyingParty {
             .map_err(Error::Transition)?;
         let parameters = issuer.parameters(&binding, max_age);
         let authorization = issuer
-            .authorization(endpoints, parameters, custody, now, random)
+            .authorization(&endpoints, parameters, custody, now, random)
             .await?;
         Ok((
             proposal,
@@ -1255,9 +1295,9 @@ impl RelyingParty {
         let (issuer, max_age, created, purpose, mut ran) = self.parse(&record).ok_or(Error::Record)?;
         (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
         (issuer.client.mode == mode).ok_or(Error::ResponseMode)?;
-        let endpoints = issuer.endpoints(now)?;
         let code = match issuer.client.jarm {
             Jarm::Off => {
+                let endpoints = issuer.endpoints(now)?;
                 response.is_none().ok_or(Error::Malformed)?;
                 match iss {
                     Some(iss) => (iss.as_str() == &*issuer.id).ok_or(Error::Mixup)?,
@@ -1270,10 +1310,13 @@ impl RelyingParty {
                 // JARM: a plain response refuses, and never passes as a plain one.
                 let response = response.ok_or(Error::Protection(Protection::Jarm))?;
                 (code.is_none() && state.is_none() && iss.is_none() && error.is_none()).ok_or(Error::Malformed)?;
-                let jwt = verify(issuer, response.as_str(), &endpoints.jarm, now).map_err(|error| match error {
-                    Error::IdToken(error) => Error::Response(error),
-                    error => error,
-                })?;
+                let jwt =
+                    verify(issuer, response.as_str(), |endpoints| &endpoints.jarm, now).map_err(
+                        |error| match error {
+                            Error::IdToken(error) => Error::Response(error),
+                            error => error,
+                        },
+                    )?;
                 let signed = Signed::parse(jwt.jws().payload())?;
                 (signed.state.as_deref().map(str::as_bytes) == Some(expected.as_slice())).ok_or(Error::State)?;
                 signed.error.is_none().ok_or(Error::Provider)?;
@@ -1661,6 +1704,40 @@ impl Binding {
         self.0.as_bytes()
     }
 
+    /// Encode the binding for an HTTP-only cookie. Refuse a host without data-independent timing.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn encode(&self) -> Option<SecretBytes<43>> {
+        cleared(|| {
+            SecretBytes::try_fill_with(|text| {
+                rscodec::with_dit(|dit| Url.encode_secret(dit, self.as_bytes(), text).map(drop))
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or(())
+            })
+            .ok()
+        })
+    }
+
+    /// Decode one binding cookie with data-independent timing. A malformed cookie gives no binding.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn parse(text: &[u8]) -> Option<Self> {
+        (text.len() == 43).then_some(())?;
+        cleared(|| {
+            let bytes = SecretBytes::try_fill_with(|bytes| {
+                rscodec::with_dit(|dit| Url.decode_secret(dit, text, bytes).map(drop))
+                    .ok()
+                    .and_then(Result::ok)
+                    .ok_or(())
+            })
+            .ok()?;
+            Some(Self(Box::new(bytes)))
+        })
+    }
+
     /// The base64url of the HMAC-SHA256 tag of `label` under the secret.
     fn value(&self, label: &[u8]) -> [u8; 43] {
         cleared(|| {
@@ -1893,6 +1970,11 @@ enum Sent {
 }
 
 impl Exchange {
+    /// The provider from the stored transaction. Only this issuer may refresh its keys.
+    pub(crate) fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
     /// The token request of the code, which `custody` authenticates and binds to the DPoP key of the issuer in `rp` at
     /// `now`. The host sends it, and gives the result to [`Self::finish`]. Give `nonce` only after
     /// [`Error::DpopNonce`]: the value of the `DPoP-Nonce` field of that answer. The exchange gives one request, and one
@@ -1930,7 +2012,7 @@ impl Exchange {
         };
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let endpoints = issuer.endpoints(now)?;
-        let request = issuer.token_request(endpoints, &self.grant, nonce, custody, now, random);
+        let request = issuer.token_request(&endpoints, &self.grant, nonce, custody, now, random);
         let request = request.await?;
         self.sent = next;
         if issuer.client.key().is_some() {
@@ -1996,7 +2078,7 @@ impl Exchange {
             (true, false, _) => return Err(Error::Protection(Protection::Dpop)),
             (false, _, false) => return Err(Error::Token),
         }
-        let jwt = verify(issuer, &token, &issuer.endpoints(now)?.algorithms, now)?;
+        let jwt = verify(issuer, &token, |endpoints| &endpoints.algorithms, now)?;
         let claims = jwt.claims();
         let extra = Extra::parse(jwt.jws().payload())?;
         let client_id = &*issuer.client_id;
@@ -2047,10 +2129,24 @@ impl Exchange {
 /// The JWT `token` of `issuer`, an ID token or a signed response, under the profile of its algorithm of `algorithms` at
 /// `now`, or the refusal of the first profile that took its algorithm. Each other profile refuses before signature
 /// work. A token that no key of a fetched key set verifies refuses with [`Error::UnknownKey`].
-fn verify(issuer: &Issuer, token: &str, algorithms: &[Algorithm], now: Reading) -> Result<jose::Jwt, Error> {
-    let (profiles, fetched) = issuer.verifiers(algorithms, now)?;
+fn verify(
+    issuer: &Issuer,
+    token: &str,
+    algorithms: fn(&Endpoints) -> &[Algorithm],
+    now: Reading,
+) -> Result<jose::Jwt, Error> {
+    // Use one read of discovery for both the allowed algorithms and their current keys.
+    let view;
+    let (endpoints, profiles, fetched) = match &issuer.source {
+        Source::Static { endpoints, profiles } => (endpoints, profiles.as_slice(), false),
+        Source::Discovery(found) => {
+            view = found.read().unwrap_or_else(PoisonError::into_inner);
+            (&view.metadata.view(now)?.0, view.keys.views(now)?, true)
+        }
+    };
+    let allowed = algorithms(endpoints);
     let mut refusal = jose::Error::Algorithm;
-    for profile in profiles {
+    for profile in profiles.iter().filter(|p| allowed.contains(&p.algorithm())) {
         match profile.verify_jwt(token, now) {
             Ok(jwt) => return Ok(jwt),
             Err(jose::Error::Algorithm) => {}

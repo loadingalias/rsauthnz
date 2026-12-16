@@ -1,0 +1,190 @@
+//! The callback page has no authority. The same-origin request carries the original browser cookies.
+
+use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY};
+use http::{Method, Request, Response};
+use rsauthnz::account::Name;
+use rsauthnz::auth::{Auth, ProviderAction};
+use rsauthnz::oidc::{self, Binding, Callback, ResponseMode};
+use rsauthnz::store::{Journal, Store};
+use rscodec::base64::Profile::Url;
+
+use super::{BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem, refuse, reply};
+use crate::{CookieName, Error, Problem, one};
+
+pub(super) const CALLBACK: &str = "/provider/callback/";
+const LOGIN: CookieName = CookieName::new("provider").expect("a token");
+
+pub(super) fn check_callbacks<S: Store + Journal + Clone>(auth: &Auth<S>) -> Result<(), Error> {
+    for issuer in auth.identity_providers() {
+        let name = issuer
+            .redirect_uri()
+            .strip_prefix(auth.relying_party().origin())
+            .and_then(|path| path.strip_prefix(CALLBACK))
+            .ok_or(Error::Origin)?;
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .ok_or(Error::Origin)?;
+    }
+    Ok(())
+}
+
+pub(super) fn script() -> Response<Vec<u8>> {
+    Response::builder()
+        .header(CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .body(include_bytes!("../../browser/provider.js").to_vec())
+        .expect("fixed headers")
+}
+
+/// Only base64url text enters the page. A query or a form cannot add markup.
+fn page(data: &[u8]) -> Result<Response<Vec<u8>>, Problem> {
+    (!data.is_empty() && data.len() <= BODY_BYTES_MAX).ok_or_else(refuse)?;
+    let mut text = vec![0; Url.encoded_len(data.len()).ok_or_else(refuse)?];
+    Url.encode(data, &mut text).map_err(|_| refuse())?;
+    let text = core::str::from_utf8(&text).expect("base64url");
+    let body = format!(
+        r#"<!doctype html><meta charset="utf-8"><meta name="reply" content="{text}"><title>Sign in</title><body>Checking the provider response.<script type="module" src="/rsauthnz-provider.js"></script></body>"#
+    );
+    Ok(Response::builder()
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CACHE_CONTROL, "no-store")
+        .header(REFERRER_POLICY, "no-referrer")
+        .header(CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        .body(body.into_bytes()).expect("fixed headers"))
+}
+
+fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[Box<str>; N], Problem> {
+    let limits = rscodec::json::Limits {
+        string_bytes_max: u32::try_from(oidc::CONFIG_BYTES_MAX).expect("the address limit fits u32"),
+        ..FIELDS
+    };
+    fields_within::<N, { oidc::CONFIG_BYTES_MAX }>(body, &limits, names)
+}
+
+impl<S: Store + Journal + Clone> Routes<S> {
+    pub(super) async fn provider_start<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        (request.method() == Method::POST).ok_or_else(refuse)?;
+        let body = self.site.json_change(request, BODY_BYTES_MAX)?;
+        let name;
+        let access;
+        let (issuer, action) = match request.uri().path() {
+            "/provider/sign-up" => {
+                let [issuer, value] = fields(body, ["issuer", "name"])?;
+                name = Name::new(&value)?;
+                (issuer, ProviderAction::SignUp(&name))
+            }
+            "/provider/link" => {
+                let [issuer] = fields(body, ["issuer"])?;
+                (access, _) = self.session(request).await?;
+                (issuer, ProviderAction::Link(&access))
+            }
+            _ => {
+                let [issuer] = fields(body, ["issuer"])?;
+                (issuer, ProviderAction::SignIn)
+            }
+        };
+        let start = self.auth.provider_start(&issuer, action).await.map_err(problem)?;
+        let mut response = reply(|place| place.object(|object| object.member("address").str(&start.address)))?;
+        let cookie = start.binding.encode().ok_or_else(refuse)?;
+        self.site
+            .set_cookie(response.headers_mut(), LOGIN, cookie.as_bytes(), oidc::LOGIN_LIFETIME)
+            .map_err(|_| refuse())?;
+        Ok(response)
+    }
+
+    pub(super) async fn provider_callback<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let origin = self.auth.relying_party().origin();
+        let issuer = self
+            .auth
+            .identity_providers()
+            .iter()
+            .find(|issuer| issuer.redirect_uri().strip_prefix(origin) == Some(request.uri().path()))
+            .ok_or_else(refuse)?;
+        let mode = issuer.response_mode();
+        if request.method() == Method::GET && mode == ResponseMode::Query {
+            return page(request.uri().query().ok_or_else(refuse)?.as_bytes());
+        }
+        (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
+        let media = one(request.headers(), CONTENT_TYPE).ok_or_else(refuse)?;
+        let body = request.body().as_ref();
+        if media == "application/x-www-form-urlencoded" && mode == ResponseMode::FormPost {
+            let source = one(request.headers(), ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(refuse)?;
+            issuer
+                .authorization_origin(source, self.auth.now())
+                .ok_or_else(refuse)?;
+            return page(body);
+        }
+        self.site.check_change(request)?;
+        (media == "application/octet-stream" && body.len() <= BODY_BYTES_MAX).ok_or_else(refuse)?;
+        let binding = LOGIN
+            .find(request.headers())?
+            .and_then(Binding::parse)
+            .ok_or_else(refuse)?;
+        let callback = match mode {
+            ResponseMode::Query => Callback::Query(core::str::from_utf8(body).map_err(|_| refuse())?),
+            ResponseMode::FormPost => Callback::Form(body),
+        };
+        let current = super::SESSION.session(request.headers())?;
+        let opened = self
+            .auth
+            .provider_finish(
+                issuer.redirect_uri(),
+                callback,
+                &binding,
+                current.as_ref(),
+                client(request),
+            )
+            .await
+            .map_err(problem)?;
+        let mut response = match opened {
+            Some(opened) => self.with_session(&opened.session)?,
+            None => done(),
+        };
+        self.site.clear_cookie(response.headers_mut(), LOGIN);
+        Ok(response)
+    }
+
+    pub(super) async fn provider_links<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let (_, account) = self.session(request).await?;
+        let links = self.auth.provider_links(&account).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|object| {
+                object.member("links").array(|items| {
+                    for link in &links {
+                        items.item().object(|item| {
+                            item.member("issuer").str(link.issuer())?;
+                            item.member("subject").str(link.subject())
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+    }
+
+    pub(super) async fn unlink_provider<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        (request.method() == Method::POST).ok_or_else(refuse)?;
+        let [issuer, subject] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["issuer", "subject"])?;
+        let (access, account) = self.session(request).await?;
+        let links = self.auth.provider_links(&account).await.map_err(problem)?;
+        let link = links
+            .iter()
+            .find(|link| link.issuer() == &*issuer && link.subject() == &*subject)
+            .ok_or_else(refuse)?;
+        self.auth.unlink_provider(&access, link).await.map_err(problem)?;
+        Ok(done())
+    }
+}

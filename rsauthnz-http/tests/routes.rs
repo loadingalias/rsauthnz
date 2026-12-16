@@ -11,6 +11,8 @@
 mod authenticator;
 #[path = "support/kept.rs"]
 mod kept;
+#[path = "providers/mod.rs"]
+mod providers;
 
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -48,9 +50,9 @@ struct Site {
     seconds: Arc<AtomicU64>,
 }
 
-/// A browser: the session cookie and the assertion cookie that the site gave it, and its `User-Agent` field.
+/// The session and assertion cookies, the user agent and the provider login cookie of a browser.
 #[derive(Default)]
-struct Browser(Option<String>, Option<String>, Option<&'static str>);
+struct Browser(Option<String>, Option<String>, Option<&'static str>, Option<String>);
 
 impl Site {
     /// The site with the site secret in the custody of `dir`.
@@ -87,12 +89,22 @@ impl Site {
             .uri(path)
             .header("origin", ORIGIN)
             .header("sec-fetch-site", "same-origin")
-            .header("content-type", "application/json");
+            .header(
+                "content-type",
+                if path.starts_with("/provider/callback/") {
+                    "application/octet-stream"
+                } else {
+                    "application/json"
+                },
+            );
         if let Some(cookie) = &browser.0 {
             request = request.header("cookie", format!("__Host-session={cookie}"));
         }
         if let Some(agent) = browser.2 {
             request = request.header("user-agent", agent);
+        }
+        if let Some(cookie) = &browser.3 {
+            request = request.header("cookie", format!("__Host-provider={cookie}"));
         }
         let response = ready(self.routes.serve(request.body(body.to_vec()).expect("a request")));
         for header in response.headers().get_all("set-cookie") {
@@ -102,6 +114,10 @@ impl Site {
             let (name, value) = pair.split_once('=').expect("a pair");
             let target = match name {
                 "__Host-session" => &mut browser.0,
+                "__Host-provider" => {
+                    assert!(set.contains("Secure; HttpOnly; SameSite=Lax"));
+                    &mut browser.3
+                }
                 "__Host-assertion" | "__Secure-assertion" => &mut browser.1,
                 _ => continue,
             };
@@ -223,7 +239,10 @@ fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_r
     let dir = std::env::temp_dir().join(format!("rsauthnz-http-names-{}", std::process::id()));
     std::fs::create_dir(&dir).expect("a directory");
     let site = Site::new(&dir);
-    let (mut laptop, mut phone) = (Browser(None, None, Some(SAFARI)), Browser(None, None, Some(ANDROID)));
+    let (mut laptop, mut phone) = (
+        Browser(None, None, Some(SAFARI), None),
+        Browser(None, None, Some(ANDROID), None),
+    );
     let register = |browser: &mut Browser, path: &str, passkey: &Passkey, aaguid: u128| {
         let options = site.post(browser, &format!("{path}/options"), br#"{"name":"Alice"}"#);
         let challenge = authenticator::challenge(options.as_bytes());
@@ -371,7 +390,7 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     rotated
         .check(first.as_bytes(), now())
         .expect("the previous key serves the live assertion");
-    let mut replaced = Browser(browser.0.clone(), None, None);
+    let mut replaced = Browser(browser.0.clone(), None, None, None);
     site.post(&mut browser, "/sessions/renew", b"{}");
     let next = browser.1.as_ref().expect("an assertion at renewal");
     let renewed = rotated.check(next.as_bytes(), now()).unwrap();
@@ -387,7 +406,7 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     assert_eq!(grace.end, Duration::from_secs(midnight + 31));
     let exact_end = Reading::new(checked.end, Some(Duration::ZERO), ReadingSource::Caller);
     assert!(matches!(rotated.check(first.as_bytes(), exact_end), Err(Error::Ended)));
-    let mut revoked = Browser(browser.0.clone(), None, None);
+    let mut revoked = Browser(browser.0.clone(), None, None, None);
     site.post(&mut browser, "/sign-out", b"{}");
     let refused = site.send(&mut revoked, "POST", "/sessions/assertion", b"{}");
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);

@@ -200,6 +200,42 @@ A CLI of the account needs the issuer key of your server: `Auth::builder(…).is
 the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
 ([Enroll the CLI from a browser](cli.md#enroll-the-cli-from-a-browser)).
 
+## Sign in with a provider
+
+Use an HTTPS site. Register one callback for each issuer, for example `https://app.example/provider/callback/work`.
+Use the [client and DPoP keys and freshness bounds](provider-sign-in.md#configure-the-issuers) of the registration.
+Supply their custody as `keys` and a bounded HTTPS function, `send`, for the [provider requests](provider-sign-in.md#the-short-path).
+Reuse the site custody. Set `store` to the storage binding and `clock` to the function that reads the clock.
+
+```rust
+use rsauthnz::{crypto::Algorithm, oidc::{Config, Security}};
+let work = Config::discovery(
+    "https://accounts.example", "app", "https://app.example/provider/callback/work",
+    Security::fapi2(&client_key, &dpop_key), &[Algorithm::Es256], freshness,
+);
+let auth = Auth::builder("https://app.example", "Example")
+    .identity_providers(&[work], keys, |request| Box::pin(send(request)))?
+    .build(store, &custody, clock).await?;
+let routes = Routes::new(auth)?;
+```
+
+Use one action per button. The first three actions send the browser to the provider.
+The route set handles the callback and returns the browser to `/`.
+
+```js
+import { providerSignUp, providerSignIn, linkProvider, providerLinks, unlinkProvider } from "/rsauthnz.js";
+const work = "https://accounts.example";
+signup.onclick = () => providerSignUp(work, "alice");
+signin.onclick = () => providerSignIn(work);
+link.onclick = () => linkProvider(work);
+list.onclick = async () => showLinks(await providerLinks());
+remove.onclick = () => unlinkProvider(selectedLink);
+```
+
+Show each link by issuer and subject. Give `unlinkProvider` the entry that the person selects.
+Link and unlink need a sign-in with user verification in the last five minutes.
+An account must keep a passkey or another provider link.
+
 ## Give an agent access
 
 An agent, such as a coding assistant, calls your server in the name of its owner: only for the actions that the owner

@@ -1,14 +1,19 @@
-//! The route set of an [`Auth`]: the passkey sign-up and sign-in, the sign-out, the sessions, the passkeys, and the
-//! names of the account, invitations, and recovery.
+//! The route set of an [`Auth`] serves passkeys, provider sign-in, sessions, account management, invitations and recovery.
 //!
 //! | Route | Body | Answer |
 //! | --- | --- | --- |
 //! | `GET /rsauthnz.js` | | The browser adapter ([`browser_module`]) |
+//! | `GET /rsauthnz-provider.js` | | The script of the provider callback page |
 //! | `GET /rsauthnz-approval.js` | | The approval component ([`approval_component`]) |
 //! | `POST /sign-up/options` | `{"name":…}` | The creation options of a new account with the name |
 //! | `POST /sign-up/finish` | `credential.toJSON()` | `{}` after the commit of the first passkey |
 //! | `POST /sign-in/options` | `{}` | The request options, or `503` with `Retry-After` just after a start of the store |
 //! | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
+//! | `POST /provider/sign-up` | `{"issuer","name"}` | The binding cookie and `{"address"}` of a provider sign-up |
+//! | `POST /provider/sign-in` or `/provider/link` | `{"issuer"}` | The cookie and address. A link needs fresh verification |
+//! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit |
+//! | `GET /provider/links` | | `{"links":[{"issuer","subject"}]}` of this account |
+//! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 //! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 //! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the sessions of the account, each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |
@@ -98,6 +103,7 @@ mod agents;
 mod approvals;
 mod cli;
 mod holds;
+mod providers;
 
 pub use self::holds::HOLD_BYTES_MAX;
 
@@ -137,10 +143,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Origin`] if the origin of `auth` is not one that [`Site::new`] takes.
+    /// [`Error::Origin`] for an invalid site or a provider redirect outside `/provider/callback/{name}` on the site.
     pub fn new(auth: Auth<S>) -> Result<Self, Error> {
         let metadata = auth.resource().map(|resource| agents::metadata_address(&resource.uri));
         let site = Site::new(auth.relying_party().origin())?.with_metadata(metadata);
+        providers::check_callbacks(&auth)?;
         Ok(Self { auth, site })
     }
 
@@ -171,6 +178,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let get = request.method() == Method::GET;
         let served = match request.uri().path() {
             "/rsauthnz.js" if get => Ok(browser_module()),
+            "/rsauthnz-provider.js" if get => Ok(providers::script()),
+            "/provider/sign-in" | "/provider/sign-up" | "/provider/link" => self.provider_start(&request).await,
+            "/provider/links" if get => self.provider_links(&request).await,
+            "/provider/unlink" => self.unlink_provider(&request).await,
+            path if path.starts_with(providers::CALLBACK) => self.provider_callback(&request).await,
             "/rsauthnz-approval.js" if get => Ok(approval_component()),
             "/sign-up/options" => self.sign_up_options(&request).await,
             "/sign-up/finish" => self.sign_up(&request).await,

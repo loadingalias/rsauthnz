@@ -1,10 +1,5 @@
-// The browser adapter of rsauthnz: passkey ceremonies, sessions, and the Signals API of WebAuthn Level 3, with no
-// dependency. It only moves JSON between the server and the WebAuthn API.
-
-/** A refusal, or an outcome that the browser cannot know. `recovery` is the action of the page: "restart" (start
- * again), "check" (load the current state, and never send the request again), "verify" (sign in again, then start the
- * change again), or "refuse" (stop). `status` is the HTTP status, or 0 with no response. `type` is the problem type of
- * a refusal with a cause, such as a URI that ends in `#name-taken`, or undefined. */
+/** Follow `recovery`. For "check", load the current state. Never repeat the request.
+ * `status` is 0 without a response. `type` is the optional problem URI. */
 export class Problem extends Error {
   constructor(recovery, status, type) {
     super(`rsauthnz: ${recovery} (${status})`);
@@ -122,6 +117,14 @@ export async function asserted(send) {
 /** The account page: the names of `session`, `passkeys` as `{ id, name, retired }` with `id` in base64url, the
  * `sessions`, and `retired`, the primitives that the site retired. `null` with no session. */
 export const account = () => read("/account");
+
+// The provider returns to the callback of this site. A link or an unlink needs a recent sign-in.
+const startProvider = async (path, body) => location.assign((await change(path, body)).address);
+export const providerSignIn = (issuer) => startProvider("/provider/sign-in", { issuer });
+export const providerSignUp = (issuer, name) => startProvider("/provider/sign-up", { issuer, name });
+export const linkProvider = (issuer) => startProvider("/provider/link", { issuer });
+export const providerLinks = async () => (await read("/provider/links"))?.links ?? [];
+export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink", { issuer, subject });
 
 /** Adds a passkey to the account. It needs a recent sign-in (recovery `verify`). */
 export const addPasskey = ({ signal, consent } = {}) =>
@@ -264,9 +267,7 @@ async function notify(method, details) {
 // The most attempts of a request that commits nothing, while it gets 503.
 const ATTEMPTS = 5;
 
-// A same-origin JSON state change. With no response, the recovery is `lost`: "restart" for a request that commits
-// nothing, where an abort stays an abort, and "check" for a finish, which can have committed also when aborted. A 503
-// committed nothing, so a "restart" request tries again after its `Retry-After`.
+// Only a "restart" request can repeat on 503. An aborted finish can still commit.
 async function post(path, body, signal, lost) {
   const headers = { "Content-Type": "application/json" };
   const init = { method: "POST", credentials: "same-origin", headers, body: JSON.stringify(body), signal };

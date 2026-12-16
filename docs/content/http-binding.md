@@ -5,7 +5,7 @@ It works on `http` 1.x values: `http::Request`, `http::Response`, and `http::Hea
 framework, server, or runtime. A framework that gives `http::Request` values, such as axum or hyper, calls it with no
 conversion.
 
-The binding has two levels. The route set (`Routes`) serves the passkey sign-up and sign-in, the sign-out, and the
+The binding has two levels. The route set (`Routes`) serves passkey and provider sign-in, sign-up, sign-out and
 sessions of an [`Auth`](quickstart.md), with each check of this page. Start there:
 [Quickstart: passkeys and sessions](quickstart.md). The checks below are the explicit path for each other route: a
 ceremony, such as a [passkey registration](passkeys.md), gives the body to its verifier and commits its transition
@@ -27,6 +27,13 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /sign-up/finish` | `credential.toJSON()` | `{}` after the commit of the first passkey. No session |
 | `POST /sign-in/options` | `{}` | The request options. Just after a start of the store: `503` with `Retry-After` |
 | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
+| `POST /provider/sign-up` | `{"issuer":"…","name":"…"}` | `{"address":"…"}` and the [provider cookie](provider-sign-in.md#the-short-path) |
+| `POST /provider/sign-in` or `POST /provider/link` | `{"issuer":"…"}` | The same address and cookie format. A link needs fresh verification |
+| `GET /provider/callback/{name}` or `POST /provider/callback/{name}` | Query or form from the provider | A callback page. A form needs the authorization endpoint origin. Neither request commits a change |
+| `GET /rsauthnz-provider.js` | | The script of the callback page |
+| `POST /provider/callback/{name}` | Same-origin `application/octet-stream` from that page | `{}` after the commit. A sign-in or sign-up sets the session cookie. A link keeps it |
+| `GET /provider/links` | | `{"links":[{"issuer":"…","subject":"…"}]}` of the signed-in account |
+| `POST /provider/unlink` | `{"issuer":"…","subject":"…"}` | `{}` after fresh verification. The last sign-in method stays |
 | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the first page of the sessions of the account, with the client label of each sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |

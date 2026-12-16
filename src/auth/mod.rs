@@ -75,6 +75,7 @@ pub mod issuer;
 mod manage;
 mod moves;
 mod pool;
+mod providers;
 
 use alloc::boxed::Box;
 
@@ -98,6 +99,7 @@ use moves::Moved;
 pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
+pub use providers::{ProviderAction, ProviderFetch, ProviderReply, ProviderRequest, ProviderStart};
 
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
 use crate::cbor::{self, Value};
@@ -211,6 +213,8 @@ struct Inner<S> {
     bridge: Option<Box<crate::bridge::Bridge>>,
     /// The client metadata documents of the bridge ([`Builder::documents`]).
     documents: Option<Box<documents::Documents>>,
+    /// The OpenID Connect issuers and the host that serves their requests.
+    identity: Option<Box<providers::Providers>>,
     /// The resource of the bridge that is the site.
     site: Option<crate::bridge::Resource>,
     /// The platforms of hosted agents ([`Builder::platform`]).
@@ -248,6 +252,7 @@ pub struct Builder {
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
     documents: Option<DocumentFetch>,
+    identity: Option<Box<providers::Providers>>,
     remote: crate::agent::Remote,
     platforms: Vec<Fetched<crate::agent::Platform>>,
     workloads: Option<Box<Workloads>>,
@@ -682,6 +687,7 @@ impl Builder {
                 grants,
                 bridge: bridge.map(Box::new),
                 documents,
+                identity: self.identity,
                 site,
                 platforms: self.platforms,
                 workloads: self.workloads,
@@ -968,6 +974,7 @@ impl Auth<()> {
             issuer: None,
             bridge: None,
             documents: None,
+            identity: None,
             remote: crate::agent::Remote::Pairing,
             platforms: Vec::new(),
             workloads: None,
@@ -1512,6 +1519,8 @@ pub enum Error<E> {
     Driver(driver::Error),
     /// A passkey ceremony refused.
     Passkey(passkey::Error),
+    /// The provider or its login transaction refused.
+    Provider(crate::oidc::Error),
     /// A session operation refused.
     Session(session::Error),
     /// An account check refused, such as a fresh user verification.
@@ -1569,6 +1578,7 @@ impl<E> Recover for Error<E> {
             Self::Custody(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
             Self::Passkey(error) => error.recovery(),
+            Self::Provider(error) => error.recovery(),
             Self::Session(error) => error.recovery(),
             Self::Account(error) => error.recovery(),
             Self::Local(error) => error.recovery(),
@@ -1624,6 +1634,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Profile(error) => write!(f, "the store declares a binding that the core refuses: {error}"),
             Self::Driver(error) => error.fmt(f),
             Self::Passkey(error) => error.fmt(f),
+            Self::Provider(error) => error.fmt(f),
             Self::Session(error) => error.fmt(f),
             Self::Account(error) => error.fmt(f),
             Self::Local(error) => error.fmt(f),
@@ -1648,6 +1659,12 @@ impl<E: fmt::Debug + fmt::Display> core::error::Error for Error<E> {}
 impl<E> From<passkey::Error> for Error<E> {
     fn from(error: passkey::Error) -> Self {
         Self::Passkey(error)
+    }
+}
+
+impl<E> From<crate::oidc::Error> for Error<E> {
+    fn from(error: crate::oidc::Error) -> Self {
+        Self::Provider(error)
     }
 }
 

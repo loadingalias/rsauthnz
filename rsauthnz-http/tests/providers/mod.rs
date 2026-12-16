@@ -1,0 +1,363 @@
+//! Two OpenID providers. The first uses discovery, PAR and DPoP. The second uses static keys and form_post.
+
+use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicU64, Ordering};
+use core::time::Duration;
+use std::sync::{Arc, Mutex};
+
+use http::{Request, StatusCode};
+use rsauthnz::auth::{Auth, ProviderReply, ProviderRequest};
+use rsauthnz::cbor::{self, Value};
+use rsauthnz::crypto::Algorithm;
+use rsauthnz::custody::{Custody as _, FileCustody, Isolation, KeyId};
+use rsauthnz::id::{Action, Id};
+use rsauthnz::oidc::{
+    ClientAuth, Config, Dpop, FetchError, IssParameter, Jar, Jarm, Metadata, Par, ResponseMode, Security,
+};
+use rsauthnz::store::{Kind, Store as _};
+use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::trust::Freshness;
+use rsauthnz_conformance::memory::{Memory, Schedule};
+use rsauthnz_conformance::suite::Fault;
+use rsauthnz_http::Routes;
+use rscodec::base64::Profile::Url;
+use rscrypto::ChaCha20Rng;
+use rscrypto::auth::Ed25519SecretKey;
+
+use super::{Browser, ORIGIN, Passkey, Site, ready};
+
+const A: &str = "https://a.example";
+const B: &str = "https://b.example";
+const QUERY: &str = "/provider/callback/a";
+const FORM: &str = "/provider/callback/b";
+const SIGN_UP: &[u8] = br#"{"issuer":"https://b.example","name":"bob"}"#;
+const SIGN_IN: &[u8] = br#"{"issuer":"https://b.example"}"#;
+const PAIR: &[u8] = br#"{"issuer":"https://b.example","subject":"user"}"#;
+const DISCOVERY: &str = r#"{
+ "issuer":"https://a.example","authorization_endpoint":"https://a.example/auth",
+ "token_endpoint":"https://a.example/token","jwks_uri":"https://a.example/keys",
+ "pushed_authorization_request_endpoint":"https://a.example/par",
+ "id_token_signing_alg_values_supported":["EdDSA"],"authorization_response_iss_parameter_supported":true,
+ "token_endpoint_auth_methods_supported":["private_key_jwt"],
+ "token_endpoint_auth_signing_alg_values_supported":["EdDSA"],
+ "dpop_signing_alg_values_supported":["ES256"],"response_modes_supported":["query"]
+}"#;
+
+fn b64(bytes: &[u8]) -> String {
+    let mut out = vec![0; Url.encoded_len(bytes.len()).expect("a length")];
+    Url.encode(bytes, &mut out).expect("base64url");
+    String::from_utf8(out).expect("ASCII")
+}
+
+fn set(seed: u8) -> String {
+    let x = b64(&Ed25519SecretKey::from_bytes([seed; 32]).public_key().to_bytes());
+    format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"k{seed}","x":"{x}"}}]}}"#)
+}
+
+fn field(text: &str, name: &str) -> String {
+    let (_, value) = text.split_once(&format!("{name}=")).expect("parameter");
+    value.split(['&', '"']).next().expect("value").to_owned()
+}
+
+#[derive(Default)]
+struct Provider {
+    state: String,
+    nonce: String,
+    tokens: usize,
+    keys: usize,
+}
+
+impl Provider {
+    fn authorize(&mut self, parameters: &str) -> String {
+        self.state = field(parameters, "state");
+        self.nonce = field(parameters, "nonce");
+        format!("state={}&code=one&iss=https%3A%2F%2Fb.example", self.state)
+    }
+
+    fn send(&mut self, request: ProviderRequest<'_>, now: u64) -> Result<ProviderReply, FetchError> {
+        let body = match request {
+            ProviderRequest::Get("https://a.example/.well-known/openid-configuration") => DISCOVERY.to_owned(),
+            ProviderRequest::Get("https://a.example/keys") => {
+                self.keys += 1;
+                set(if self.keys == 1 { 1 } else { 2 })
+            }
+            ProviderRequest::Post(request) if request.url() == "https://a.example/par" => {
+                let input = core::str::from_utf8(request.body()).expect("form");
+                assert!(input.contains("client_assertion=") && input.contains("dpop_jkt="));
+                self.authorize(input);
+                let body = br#"{"request_uri":"urn:example:push","expires_in":60}"#;
+                return Ok(ProviderReply::new(201, body.to_vec(), None));
+            }
+            ProviderRequest::Post(request) => {
+                self.tokens += 1;
+                let (issuer, seed, kind) = if request.url() == "https://a.example/token" {
+                    let proof = request.dpop().expect("proof");
+                    if self.tokens == 1 {
+                        let body = br#"{"error":"use_dpop_nonce"}"#;
+                        return Ok(ProviderReply::new(400, body.to_vec(), Some("challenge".into())));
+                    }
+                    let part = proof.split('.').nth(1).expect("DPoP claims").as_bytes();
+                    let mut bytes = vec![0; Url.decoded_len(part).expect("claims length")];
+                    Url.decode(part, &mut bytes).expect("claims");
+                    assert!(
+                        core::str::from_utf8(&bytes)
+                            .expect("JSON")
+                            .contains(r#""nonce":"challenge""#)
+                    );
+                    (A, 2, "DPoP")
+                } else {
+                    assert_eq!(request.url(), "https://b.example/token");
+                    assert!(request.dpop().is_none() && request.authorization().is_some());
+                    (B, 3, "Bearer")
+                };
+                let header = format!(r#"{{"alg":"EdDSA","kid":"k{seed}"}}"#);
+                let claims = format!(
+                    r#"{{"iss":"{issuer}","aud":"app","sub":"user","iat":{now},"auth_time":{now},"exp":{},"nonce":"{}"}}"#,
+                    now + 300,
+                    self.nonce
+                );
+                let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
+                let key = Ed25519SecretKey::from_bytes([seed; 32]);
+                let token = rsauthnz::jose::compact(&input, &key.sign(input.as_bytes()).to_bytes());
+                format!(r#"{{"token_type":"{kind}","access_token":"token","id_token":"{token}"}}"#)
+            }
+            ProviderRequest::Get(_) => return Err(FetchError::Transport),
+        };
+        Ok(ProviderReply::new(200, body.into_bytes(), None))
+    }
+}
+
+fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("provider-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a directory");
+    let custody = FileCustody::open(&dir, Isolation::User).expect("custody");
+    let keys = FileCustody::open(&dir, Isolation::User).expect("custody");
+    let mut random = ChaCha20Rng::from_seed([8; 32]);
+    let client = ready(keys.key(KeyId::from_bytes([1; 16]), Algorithm::Ed25519, &mut random)).expect("client");
+    let dpop = ready(keys.key(KeyId::from_bytes([2; 16]), Algorithm::Es256, &mut random)).expect("dpop");
+    let work = Config::discovery(
+        A,
+        "app",
+        "https://app.example/provider/callback/a",
+        Security::fapi2(&client, &dpop),
+        &[Algorithm::Ed25519],
+        Freshness {
+            max_age: Duration::from_secs(300),
+            uncertainty: Duration::from_secs(1),
+            propagation: Duration::from_secs(301),
+            retry: Duration::from_secs(5),
+        },
+    );
+    let set = set(3);
+    let other = Config {
+        issuer: B,
+        client_id: "app",
+        redirect_uri: "https://app.example/provider/callback/b",
+        response_mode: ResponseMode::FormPost,
+        security: Security {
+            client_auth: ClientAuth::Basic("secret"),
+            par: Par::Off,
+            dpop: Dpop::Off,
+            jar: Jar::Off,
+            jarm: Jarm::Off,
+        },
+        algorithms: &[Algorithm::Ed25519],
+        metadata: Metadata::Static {
+            authorization_endpoint: "https://b.example/auth",
+            token_endpoint: "https://b.example/token",
+            pushed_authorization_request_endpoint: None,
+            iss_parameter: IssParameter::Required,
+            key_set: set.as_bytes(),
+        },
+    };
+    let seconds = Arc::new(AtomicU64::new(1_800_000_000));
+    let now = Arc::clone(&seconds);
+    let clock = move || {
+        Reading::new(
+            Duration::from_secs(now.load(Ordering::SeqCst)),
+            Some(Duration::from_secs(1)),
+            ReadingSource::Caller,
+        )
+    };
+    let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
+    let provider = Arc::new(Mutex::new(Provider::default()));
+    let host = Arc::clone(&provider);
+    let time = Arc::clone(&seconds);
+    let builder = Auth::builder(ORIGIN, "Example")
+        .random(random)
+        .identity_providers(&[work, other], keys, move |request| {
+            let result = host
+                .lock()
+                .expect("provider")
+                .send(request, time.load(Ordering::SeqCst));
+            Box::pin(core::future::ready(result))
+        })
+        .expect("providers");
+    let routes = Routes::new(ready(builder.build(store, &custody, clock)).expect("site")).expect("routes");
+    seconds.fetch_add(10, Ordering::SeqCst);
+    (Site { routes, seconds }, provider, dir)
+}
+
+fn audits(site: &Site) -> Vec<Id<Action>> {
+    let key = Kind::Audit.key(&[]).expect("prefix");
+    let page = ready(
+        site.routes
+            .auth()
+            .store()
+            .range(&key, None, NonZeroUsize::new(128).expect("page")),
+    )
+    .expect("audit");
+    assert!(page.len() < 128);
+    page.iter()
+        .map(|(_, record)| {
+            let fields = match cbor::decode(&record.data, site.routes.auth().limits()).expect("audit record") {
+                Value::Array(fields) => Some(fields),
+                _ => None,
+            }
+            .expect("audit array");
+            Id::from_cbor(&fields[3]).expect("audit action")
+        })
+        .collect()
+}
+
+/// The browser receives the query or form without site cookies, then submits the page's bytes from the site.
+fn page(site: &Site, path: &str, data: &str) {
+    let request = if path == FORM {
+        Request::post(path)
+            .header("origin", B)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(data.to_owned())
+    } else {
+        Request::get(format!("{path}?{data}")).body(String::new())
+    }
+    .expect("request");
+    let response = ready(site.routes.serve(request));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().get("set-cookie").is_none());
+    assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let body = core::str::from_utf8(response.body()).expect("page");
+    assert!(body.contains(&format!(r#"content="{}""#, b64(data.as_bytes()))));
+    assert!(body.contains("/rsauthnz-provider.js"));
+}
+
+#[test]
+fn provider_callback_needs_the_starting_browser_and_signs_in_once_after_a_lost_reply() {
+    let (site, host, dir) = site();
+    let (mut owner, mut visitor) = (Browser::default(), Browser::default());
+    site.post(&mut visitor, "/provider/sign-in", SIGN_IN);
+    let address = site.post(&mut owner, "/provider/sign-up", SIGN_UP);
+    let data = host.lock().unwrap().authorize(&address);
+    let before = audits(&site);
+    page(&site, FORM, &data);
+    for (media, origin) in [
+        ("application/x-www-form-urlencoded", A),
+        ("application/octet-stream", B),
+    ] {
+        let request = Request::post(FORM)
+            .header("origin", origin)
+            .header("sec-fetch-site", "cross-site")
+            .header("content-type", media)
+            .header("cookie", format!("__Host-provider={}", owner.3.as_ref().unwrap()))
+            .body(data.as_bytes())
+            .unwrap();
+        assert_eq!(ready(site.routes.serve(request)).status(), StatusCode::FORBIDDEN);
+    }
+    let mixed = data.replace("b.example", "a.example");
+    let wrong = data.replace("state=", "state=wrong");
+    for bad in [mixed, wrong] {
+        let response = site.send(&mut owner, "POST", FORM, bad.as_bytes());
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.body(), br#"{"recovery":"restart"}"#);
+    }
+    let other = site.send(&mut visitor, "POST", FORM, data.as_bytes());
+    assert_eq!(
+        other.status(),
+        StatusCode::CONFLICT,
+        "another browser cannot accept the owner's valid state"
+    );
+    assert!(visitor.0.is_none());
+    assert_eq!(host.lock().unwrap().tokens, 0);
+    assert_eq!(audits(&site), before);
+    site.post(&mut owner, FORM, data.as_bytes());
+    assert!(owner.0.is_some() && owner.3.is_none());
+    assert_eq!(host.lock().unwrap().tokens, 1);
+    assert_eq!(
+        site.send(&mut owner, "POST", "/provider/unlink", PAIR).status(),
+        StatusCode::FORBIDDEN
+    );
+    site.post(&mut owner, "/sign-out", b"{}");
+    let address = site.post(&mut owner, "/provider/sign-in", SIGN_IN);
+    let data = host.lock().unwrap().authorize(&address);
+    let mut original = Browser(owner.0.clone(), owner.1.clone(), owner.2, owner.3.clone());
+    site.routes.auth().store().inject_application(Fault::LostResponse);
+    site.post(&mut owner, FORM, data.as_bytes());
+    let actions = audits(&site);
+    // A transport can deliver the same POST again when it loses the HTTP response.
+    assert_eq!(
+        site.send(&mut original, "POST", FORM, data.as_bytes()).status(),
+        StatusCode::CONFLICT
+    );
+    assert!(original.0.is_none());
+    assert_eq!(host.lock().unwrap().tokens, 2);
+    assert_eq!(audits(&site), actions);
+    assert_eq!(
+        actions.iter().filter(|action| action.value() == "oidc.sign-in").count(),
+        1,
+        "{actions:?}"
+    );
+    let session = site.send(&mut owner, "GET", "/session", b"");
+    assert!(
+        core::str::from_utf8(session.body())
+            .unwrap()
+            .contains(r#""name":"bob""#)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn provider_link_requires_fresh_verification_and_handles_a_nonce_and_a_rotated_key() {
+    let (site, host, dir) = site();
+    let mut browser = Browser::default();
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let handle = site.register(&mut browser, &passkey);
+    site.sign_in(&mut browser, &passkey, handle);
+    let issuer = br#"{"issuer":"https://a.example"}"#;
+    let address = site.post(&mut browser, "/provider/link", issuer);
+    assert!(address.contains("request_uri=urn%3Aexample%3Apush") && !address.contains("state="));
+    let data = format!(
+        "state={}&code=one&iss=https%3A%2F%2Fa.example",
+        host.lock().unwrap().state
+    );
+    page(&site, QUERY, &data);
+    site.seconds.fetch_add(10, Ordering::SeqCst);
+    let original = browser.0.clone();
+    site.post(&mut browser, QUERY, data.as_bytes());
+    assert_eq!(browser.0, original);
+    {
+        let calls = host.lock().unwrap();
+        assert_eq!((calls.tokens, calls.keys), (2, 2));
+    }
+    let links = site.send(&mut browser, "GET", "/provider/links", b"");
+    assert_eq!(
+        links.body(),
+        br#"{"links":[{"issuer":"https://a.example","subject":"user"}]}"#
+    );
+    let link = br#"{"issuer":"https://a.example","subject":"user"}"#;
+    site.seconds.fetch_add(301, Ordering::SeqCst);
+    assert_eq!(
+        site.send(&mut browser, "POST", "/provider/link", issuer).status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        site.send(&mut browser, "POST", "/provider/unlink", link).status(),
+        StatusCode::FORBIDDEN
+    );
+    site.sign_in(&mut browser, &passkey, handle);
+    site.post(&mut browser, "/provider/unlink", link);
+    assert_eq!(
+        site.send(&mut browser, "GET", "/provider/links", b"").body(),
+        br#"{"links":[]}"#
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
