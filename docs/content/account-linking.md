@@ -143,5 +143,7 @@ Ed25519 keys. They cover a sign-up and the later sign-ins of its identity, a cal
 email address matches an account name, two links of one identity by two accounts, an unlink of the last sign-in method
 with a recovery code, a passkey removal with a link that stays, a link in doubt at a restore, a recovery with
 `Methods::End`, and the fresh verification of a provider sign-in. The conformance case `ProviderLink` checks the
-uniqueness condition of a binding ([Run the conformance suite](conformance.md)). No real provider has run them yet, and
-the HTTP routes of these flows are not part of the release yet.
+uniqueness condition of a binding ([Run the conformance suite](conformance.md)).
+
+The [Keycloak test](provider-sign-in.md#support) signed up an account through a native client.
+Device sign-in opened that account. Linking and unlinking an existing account still use in-test providers.

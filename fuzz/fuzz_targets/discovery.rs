@@ -10,10 +10,7 @@ use libfuzzer_sys::fuzz_target;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::oidc::{
-    ClientAuth, Config, DISCOVERY_BYTES_MAX, Error, Fetched, Issuer, Jar, Jarm, Metadata, Par, Refresh, RelyingParty,
-    ResponseMode, Security, TokenBinding,
-};
+use rsauthnz::oidc::{Config, DISCOVERY_BYTES_MAX, Error, Fetched, Issuer, Refresh, RelyingParty};
 use rsauthnz::trust::Freshness;
 use rsauthnz_fuzz::{KEY_SET_BYTES_MAX, now};
 
@@ -25,26 +22,18 @@ const DISCOVERY: &[u8] = br#"{"issuer":"https://a.example","authorization_endpoi
 
 /// The relying party with one issuer of discovered metadata.
 fn relying_party() -> RelyingParty {
-    let config = Config {
-        issuer: ISSUER,
-        client_id: "client-a",
-        security: Security {
-            client_auth: ClientAuth::Basic("secret a"),
-            token_binding: TokenBinding::Off,
-            par: Par::Off,
-            jar: Jar::Off,
-            jarm: Jarm::Off,
-        },
-        redirect_uri: "https://app.example/oidc/a",
-        response_mode: ResponseMode::Query,
-        algorithms: &[Algorithm::Ed25519],
-        metadata: Metadata::Discovery(Freshness {
+    let config = Config::native(
+        ISSUER,
+        "client-a",
+        "https://app.example/oidc/a",
+        &[Algorithm::Ed25519],
+        Freshness {
             max_age: Duration::from_secs(3600),
             uncertainty: Duration::from_secs(5),
             propagation: Duration::from_secs(3605),
             retry: Duration::from_secs(60),
-        }),
-    };
+        },
+    );
     let issuer = Issuer::new(&config, Limits::default()).expect("a configuration of the target");
     let authority = Id::new("acme", "oidc").expect("an identifier");
     RelyingParty::new(authority, vec![issuer], Limits::default()).expect("a relying party")

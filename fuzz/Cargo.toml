@@ -19,7 +19,7 @@ link = ["libfuzzer-sys/link_libfuzzer"]
 [dependencies]
 libfuzzer-sys = { version = "=0.4.13", default-features = false }
 rsauthnz = { path = ".." }
-# The memory binding, for the targets `callback` and `token`, which read a login transaction of a store.
+# The memory binding for the provider login targets.
 rsauthnz-conformance = { path = "../rsauthnz-conformance" }
 # The PostgreSQL client, and the SCRAM of a server that knows the password, for the target `postgres`.
 rspostgres = { path = "../rspostgres" }
@@ -129,6 +129,13 @@ bench = false
 [[bin]]
 name = "discovery"
 path = "fuzz_targets/discovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device"
+path = "fuzz_targets/device.rs"
 test = false
 doc = false
 bench = false

@@ -12,10 +12,11 @@ use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId, Operation, Repo
 use rsauthnz::id::{Id, Principal, Workload};
 use rsauthnz::jose;
 use rsauthnz::limits::{Limits, SignatureBudget};
-use rsauthnz::oidc::{Authorization, Binding, Intent, Issuer, RelyingParty};
-use rsauthnz::store::driver::{Answer, Driver};
+use rsauthnz::oidc::{Authorization, Binding, Intent, Issuer, Login, RelyingParty};
+use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::Proposal;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::auth::Ed25519SecretKey;
 use rscrypto::{ChaCha20Rng, SecretBytes};
@@ -204,16 +205,25 @@ impl Site {
         let start = self
             .rp
             .start(issuer, Intent::SignIn(site), None, &Keys, now(), &mut self.random);
-        let (proposal, plan, login) = ready(start).expect("a start");
+        let start = ready(start).expect("a start");
+        let (binding, Authorization::Redirect(url)) = self.release(start) else {
+            panic!("the start gave no address");
+        };
+        (binding, url)
+    }
+
+    /// Commit the start before the host sees the request.
+    ///
+    /// # Panics
+    ///
+    /// If the store refuses the start.
+    pub fn release<T>(&mut self, (proposal, plan, login): (Proposal, Plan, Login<T>)) -> (Binding, T) {
         let ticket = self.driver.submit(proposal, plan).expect("a submission");
         self.run();
         let Some(Answer::Outcome(outcome)) = self.driver.take(ticket) else {
             panic!("the commit gave no outcome");
         };
-        let Some((binding, Authorization::Redirect(url))) = login.release(&outcome) else {
-            panic!("the start gave no address");
-        };
-        (binding, url)
+        login.release(&outcome).expect("an accepted start")
     }
 }
 

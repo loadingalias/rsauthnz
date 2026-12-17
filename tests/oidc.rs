@@ -8,6 +8,8 @@
 
 #[path = "oidc/federation.rs"]
 mod federation;
+#[path = "oidc/native.rs"]
+mod native;
 #[path = "oidc/tls.rs"]
 mod tls;
 

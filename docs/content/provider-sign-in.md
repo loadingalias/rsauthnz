@@ -8,6 +8,8 @@ the complete result or a typed failure.
 The engine verifies the provider. The site commits the sign-in, the sign-up, or the link, which consumes the
 transaction ([Link provider identities to accounts](account-linking.md)).
 
+For a CLI, use [native sign-in](#sign-in-from-a-native-application) or [device sign-in](#sign-in-without-a-browser-on-the-device).
+
 ## The short path
 
 Use [Sign in with a provider](quickstart.md#sign-in-with-a-provider) to add a provider to an existing site.
@@ -144,6 +146,70 @@ Request fresh headers after success.
 A lost reply gives `RefreshUnknown`. The provider can already have rotated the token.
 Never retry a refresh. An interrupted or refused refresh after reservation requires new consent.
 The same applies when no refresh token exists. A [move without the site secret](export.md#keys-that-stay-behind) also requires new consent.
+
+## Sign in from a native application
+
+Use the system browser and a public OpenID Connect client with [S256 PKCE](https://www.rfc-editor.org/rfc/rfc8252.html#section-6).
+The application keeps the login binding in memory. It needs no shared provider secret.
+Use the Rust API directly. The web routes keep their own HTTPS callback and cookie checks.
+
+1. Register a distinct callback path for each issuer. Use one of the [native redirect types](https://www.rfc-editor.org/rfc/rfc8252.html#section-7).
+   - For loopback, bind an available port on `127.0.0.1` or `[::1]` before you configure the client.
+     Use the actual port, for example `http://127.0.0.1:55001/oidc/a`. Avoid `localhost` and wildcard interfaces.
+     The address has at most 128 bytes. Use ASCII letters, digits, `-._~/` in the path.
+   - For claimed HTTPS, register the exact address with the provider and the operating system.
+     Verify that the operating system directs it to your application. Omit the query and fragment.
+2. Build `rsauthnz::oidc::Config::native(issuer, client_id, redirect, algorithms, freshness)`.
+   Supply it to [`identity_providers`](#the-short-path) with custody and the HTTPS function.
+   This configuration selects discovery, `ClientAuth::Public`, a query response and S256 PKCE.
+   The provider must support authorization codes, S256 and a signed ID token with `nonce` and `auth_time`.
+3. Call `auth.provider_start(issuer, ProviderAction::SignIn).await?` with `rsauthnz::auth::ProviderAction`.
+   For explicit sign-up, use `ProviderAction::SignUp(&name)`. Keep linking and provider API consent on the web.
+4. Open `start.address` in the system browser. Keep `start.binding` private. Use no embedded browser.
+5. Check the callback address against the registered address and the listening socket.
+   Reject a wrong host, port, path or method. Pass the original query without the leading `?`.
+   Call `auth.provider_finish(redirect, Callback::Query(query), &start.binding, None, client).await?`.
+   Use `rsauthnz::oidc::Callback` and a `rsauthnz::client::Client` label.
+6. Close the listener at completion, cancellation or the ten-minute deadline.
+   Only `Some(opened)` gives a committed session. After a lost reply, discard the transaction.
+
+The engine checks the state against the binding and exact address before exchanging the code.
+The [explicit path](#start-a-sign-in) uses the same configuration and an in-memory binding.
+
+## Sign in without a browser on the device
+
+A person visits the provider on another device and approves the CLI sign-in.
+Use the [public client](#sign-in-from-a-native-application) with `Config::native`.
+The provider must advertise `device_authorization_endpoint` and list `urn:ietf:params:oauth:grant-type:device_code` in `grant_types_supported`.
+It must accept the requested nonce and include it in a signed ID token.
+The client sends an S256 challenge and includes the verifier in each poll.
+Check that the provider enforces PKCE if you rely on this protection for device codes.
+This profile uses no PAR, JAR, JARM, DPoP or client certificate. An incompatible profile refuses the start.
+
+Before enabling the flow, check the provider's [user-code generation and attempt limits](https://www.rfc-editor.org/rfc/rfc8628.html#section-5.1).
+The provider enforces the attempt limit. A client cannot count guesses on the provider's page.
+The client accepts 8 to 32 ASCII letters, digits and hyphens, with at least eight letters or digits.
+The display format alone gives no guarantee of randomness.
+
+1. Call `auth.device_start(issuer, ProviderAction::SignIn).await?`. Use `ProviderAction::SignUp(&name)` for explicit sign-up.
+2. Show `device.verification_uri()` and `device.user_code()` separately to the person who started the request.
+   Ask the person to check the provider and application before approval.
+   Never log either code or put it in a URL. The CLI keeps the device code private.
+3. Wait until the earliest possible clock reading reaches `device.next_poll()` in time since the Unix epoch.
+   Stop at `device.deadline()` or when there is no next poll. Drop the device login to cancel.
+4. Call `auth.device_poll(&mut device, client).await` once.
+   On `Ok(None)`, return to step 3. An early call sends no request.
+   On `Ok(Some(opened))`, use the committed session. Device sign-in gives no fresh verification for sensitive changes.
+5. Stop on any error or lost reply. Start a new transaction only on a new request from the person.
+
+The [polling interval](https://www.rfc-editor.org/rfc/rfc8628.html#section-3.5) starts at the provider value or five seconds when absent.
+Each `slow_down` adds five seconds to all subsequent intervals. The wait starts after each reply.
+Expiry uses the earlier of the provider deadline and ten minutes. The store also checks this deadline at commit.
+
+On the explicit path, commit `rp.start_device` and release the binding and the `DeviceRequest` named `start`.
+Send `start.request()` once and call `start.finish(binding, fetched, now)`.
+Call `device.poll(&rp, &mut store, now).await?` when due. Send only a returned `DevicePoll` request.
+Its `finish` method gives either a wait or a verified sign-in for the [account commit](#finish-and-commit-the-sign-in).
 
 ## Sign in with FedCM
 
@@ -288,7 +354,7 @@ assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configurati
 | `issuer` | `https://`, a host, and an optional path, with no query and no fragment |
 | `client_id` | The client ID: 1 to 2,048 bytes of visible ASCII or the space |
 | `security` | Start with `Security::fapi2(&client_key, &dpop_key)`. [Choose the client protections](#choose-the-client-protections) for the issuer. |
-| `redirect_uri` | `https://`, with no fragment. Each issuer has its own |
+| `redirect_uri` | Each issuer has its own HTTPS address without a fragment. Only a [native client](#sign-in-from-a-native-application) can use loopback HTTP. |
 | `response_mode` | `ResponseMode::Query`, or `ResponseMode::FormPost` for a `POST` of the response |
 | `algorithms` | The algorithms that you accept for the ID tokens and the signed responses: 1 to `ALGORITHMS_MAX` (4). Discovery can only narrow the list: a token of an algorithm that the list or the discovery document lacks refuses, also when the key set holds its key |
 | `metadata` | `Metadata::Discovery(freshness)`, [`Metadata::Federation(federation)`](#use-federation-trust) or `Metadata::Static` with the fields below |
@@ -644,6 +710,8 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Logout` | Invalid or consumed logout token. Refuse the request. |
 | `Error::LogoutPending` | More pages remain. Only the same valid signed token can continue. |
 | `Error::FedCmUnavailable` | The issuer has no FedCM registration. Only a start can select a redirect instead |
+| `Error::NativeUnavailable` | Check the authorization code grant, the code response type and S256 support. Keep PKCE enabled. |
+| `Error::DeviceUnavailable` | Check the public registration, device grant, device endpoint and client protections. |
 | `Error::Name` | The display name of a sign-up is empty, longer than `NAME_BYTES_MAX` (256 bytes), or fails the text check |
 | `Error::Unsupported` | The metadata of the issuer lacks a protection that the configuration turns on. The recovery is `Refuse`: turn the protection off, or ask the provider for it |
 | `Error::Protection` | The provider failed a protection that it advertises: it refused the pushed request, gave a `Bearer` token for a DPoP request, or gave a plain response while JARM is on |
@@ -694,9 +762,23 @@ A provider refresh can consume the old token before the reply. Never repeat that
   `jose::Profile::with_key_set`. Each issuer has at most one fetch of each document in flight, and at most one key set
   fetch for unknown keys in each `retry`.
 - A client leaf has at most 16 KiB. The host owns TLS and its connection limits.
-- The engine does not implement native flows or device flows.
+- A device authorization response has at most `DEVICE_RESPONSE_BYTES_MAX` (8 KiB). Each string has at most 2,048 bytes.
 
 ## Support
+
+The [native tests](../../tests/oidc/native.rs) check IPv4, IPv6, claimed HTTPS, device polling, nonce rejection and account commits.
+The [Keycloak test](../../rsauthnz-http/tests/providers/keycloak.rs) passed with Keycloak 26.8.2 on Ubuntu 26.04.1 arm64.
+An [HTTP form client](../../rsauthnz-http/tests/providers/keycloak.py) completed native sign-up with IPv4 loopback and claimed HTTPS.
+Device sign-in opened the same account as loopback sign-up. Web sign-up passed with query and `form_post` callbacks.
+The test checks the claimed HTTPS address. Check the application association on the operating system separately.
+
+To run this test, use a disposable Linux host with Python 3, OpenSSL and Docker.
+The test needs `sudo -n docker` and a free loopback port 8443.
+It pulls the pinned image, creates a temporary realm and removes the container after the test.
+
+```sh
+cargo xtask test -p rsauthnz-http --test routes --run-ignored only -E 'test(=providers::keycloak::keycloak_accepts_native_device_query_and_form_post_sign_in)'
+```
 
 The [mutual TLS tests](../../tests/oidc/tls.rs) use TLS 1.3 with Ed25519 keys in file custody on macOS aarch64.
 They check both registration methods, endpoint aliases, one client signature per full handshake and certificate-bound API requests.
@@ -726,5 +808,4 @@ FAPI 2.0 protection, with client keys of a file custody of ML-DSA-65, ES256, and
 a `use_dpop_nonce` refusal, a `Bearer` token for a DPoP request, and a signed request and response. The provider of
 the tests checks each client assertion, request object, and DPoP proof with the verifiers of this crate, so these tests
 show no interoperability. The commits of the site, with the consumption of the transaction, have their own tests
-([Link provider identities to accounts](account-linking.md#support)). No real provider and no FAPI 2.0 conformance plan
-has run it yet.
+([Link provider identities to accounts](account-linking.md#support)). FAPI 2.0 conformance remains unverified.

@@ -123,11 +123,13 @@
 //! ```
 
 mod api;
+mod device;
 mod federation;
 mod logout;
 mod tls;
 pub use api::ApiRequest;
 pub(crate) use api::Tokens;
+pub use device::{DEVICE_RESPONSE_BYTES_MAX, Device, DevicePoll, DeviceRequest};
 pub use federation::{FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
 pub use logout::{LOGOUT_BYTES_MAX, Logout, LogoutRequest};
 pub(crate) use logout::{Target, session_digest, subject_digest};
@@ -285,6 +287,8 @@ pub enum IssParameter {
 /// The client authentication at the token endpoint and at the pushed authorization request endpoint.
 #[derive(Clone, Copy)]
 pub enum ClientAuth<'a> {
+    /// A public native application. It uses a client ID without a shared secret.
+    Public,
     /// `private_key_jwt` ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)): for each request, a JWT that the client
     /// key in custody signs, with the issuer identifier as its audience, as FAPI 2.0 requires. The key is of
     /// ML-DSA-65, ES256, or Ed25519. The default ([`Security::fapi2`]).
@@ -302,6 +306,7 @@ pub enum ClientAuth<'a> {
 impl fmt::Debug for ClientAuth<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Public => f.write_str("Public"),
             Self::PrivateKeyJwt(key) => f.debug_tuple("PrivateKeyJwt").field(key).finish(),
             Self::TlsClient(method, identity) => f.debug_tuple("TlsClient").field(method).field(identity).finish(),
             Self::Basic(_) => f.write_str("Basic(..)"),
@@ -437,7 +442,7 @@ pub struct Config<'a> {
     pub client_id: &'a str,
     /// The client authentication and the other client protections.
     pub security: Security<'a>,
-    /// The redirect URI of this issuer alone: `https://`, with no fragment. No other issuer of the relying party has it.
+    /// The unique HTTPS redirect URI. Only a public native client can use a loopback HTTP address.
     pub redirect_uri: &'a str,
     /// The response mode.
     pub response_mode: ResponseMode,
@@ -449,6 +454,29 @@ pub struct Config<'a> {
 }
 
 impl<'a> Config<'a> {
+    /// A public native client with discovery, query responses and S256 PKCE. Bind the loopback socket first,
+    /// or give the exact HTTPS address that the operating system assigns to your application.
+    /// The device flow uses the same public registration when the provider supports it.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn native(
+        issuer: &'a str,
+        client_id: &'a str,
+        redirect_uri: &'a str,
+        algorithms: &'a [Algorithm],
+        freshness: Freshness,
+    ) -> Self {
+        let security = Security {
+            client_auth: ClientAuth::Public,
+            token_binding: TokenBinding::Off,
+            par: Par::Off,
+            jar: Jar::Off,
+            jarm: Jarm::Off,
+        };
+        Self::discovery(issuer, client_id, redirect_uri, security, algorithms, freshness)
+    }
+
     /// A provider with discovery and a query callback. Set [`Self::response_mode`] to
     /// [`ResponseMode::FormPost`] for a form callback. [`Issuer::new`] checks the configuration.
     ///
@@ -532,7 +560,7 @@ impl Client {
     const fn key(&self) -> Option<&Handle> {
         match &self.auth {
             Auth::Key(key) => Some(key),
-            Auth::Basic(_) | Auth::Post(_) | Auth::Tls(..) => None,
+            Auth::Public | Auth::Basic(_) | Auth::Post(_) | Auth::Tls(..) => None,
         }
     }
 
@@ -556,6 +584,7 @@ impl Client {
 
 /// The client authentication of an issuer, with its secret or its key.
 enum Auth {
+    Public,
     Key(Handle),
     Tls(TlsMethod, TlsIdentity),
     Basic(SecretVec),
@@ -567,6 +596,8 @@ enum Auth {
 struct Endpoints {
     authorization: Box<str>,
     token: Box<str>,
+    device: Option<Box<str>>,
+    native: bool,
     /// The pushed authorization request endpoint, for [`Par::Pushed`].
     par: Option<Box<str>>,
     logout: Option<Box<str>>,
@@ -682,6 +713,10 @@ impl Issuer {
                 .ok_or(Error::Config)
         };
         let auth = match security.client_auth {
+            ClientAuth::Public => {
+                (config.response_mode == ResponseMode::Query).ok_or(Error::Config)?;
+                Auth::Public
+            }
             ClientAuth::PrivateKeyJwt(key) => Auth::Key(signs(key)?),
             ClientAuth::TlsClient(method, identity) => {
                 if method == TlsMethod::SelfSigned {
@@ -748,6 +783,8 @@ impl Issuer {
                 let endpoints = Endpoints {
                     authorization: address(authorization_endpoint, Part::Endpoint)?,
                     token: address(token_endpoint, Part::Endpoint)?,
+                    device: None,
+                    native: true,
                     par,
                     logout: end_session_endpoint.map(logout_endpoint).transpose()?,
                     backchannel: backchannel_logout_supported,
@@ -777,11 +814,23 @@ impl Issuer {
                 Source::fetched(Origin::Federation(Box::new(resolver)), profiles, federation.freshness)?
             }
         };
+        let redirect = config.redirect_uri;
+        let redirect = if matches!(client.auth, Auth::Public) && redirect.starts_with("http://") {
+            crate::agent::Loopback::parse(redirect)
+                .map_err(|_| Error::Config)?
+                .as_str()
+                .into()
+        } else {
+            if matches!(client.auth, Auth::Public) {
+                (!redirect.contains(['?', '\\'])).ok_or(Error::Config)?;
+            }
+            address(redirect, Part::Redirect)?
+        };
         Ok(Self {
             id,
             client_id: config.client_id.into(),
             client,
-            redirect: address(config.redirect_uri, Part::Redirect)?,
+            redirect,
             fedcm: None,
             api: None,
             source,
@@ -863,6 +912,9 @@ struct Discovered {
     issuer: Option<String>,
     authorization: Option<String>,
     token: Option<String>,
+    device: Option<String>,
+    device_grant: bool,
+    native_unavailable: bool,
     par: Option<String>,
     aliases: tls::Aliases,
     tls_client: bool,
@@ -915,6 +967,27 @@ impl Discovered {
                     document.aliases = tls::Aliases::read(value)?;
                 } else if name == "tls_client_certificate_bound_access_tokens" && client.certificate.is_some() {
                     document.certificate_bound = value.bool()?;
+                } else if matches!(client.auth, Auth::Public)
+                    && (name == "grant_types_supported"
+                        || name == "response_types_supported"
+                        || name == "code_challenge_methods_supported")
+                {
+                    let grants = name == "grant_types_supported";
+                    let required = if grants {
+                        "authorization_code"
+                    } else if name == "response_types_supported" {
+                        "code"
+                    } else {
+                        "S256"
+                    };
+                    let mut items = value.elements()?;
+                    let mut supported = false;
+                    while let Some(item) = items.next()? {
+                        let item = item.str()?;
+                        supported |= item == required;
+                        document.device_grant |= grants && item == device::GRANT;
+                    }
+                    document.native_unavailable |= !supported;
                 } else if let Some(&list) = LISTS.iter().find(|list| name == **list) {
                     let mut items = value.elements()?;
                     while let Some(item) = items.next()? {
@@ -960,6 +1033,8 @@ impl Discovered {
                         &mut document.authorization
                     } else if name == "token_endpoint" {
                         &mut document.token
+                    } else if matches!(client.auth, Auth::Public) && name == "device_authorization_endpoint" {
+                        &mut document.device
                     } else if name == "pushed_authorization_request_endpoint" {
                         &mut document.par
                     } else if name == "end_session_endpoint" {
@@ -1027,6 +1102,11 @@ impl Discovered {
         let endpoints = Endpoints {
             authorization: endpoint(document.authorization)?,
             token: direct(document.token, document.aliases.token)?,
+            native: !document.native_unavailable,
+            device: match document.device {
+                Some(url) if document.device_grant => Some(endpoint(Some(url))?),
+                _ => None,
+            },
             logout: document
                 .logout
                 .as_deref()
@@ -1137,6 +1217,7 @@ impl RelyingParty {
         let issuer = &mut self.issuers[at];
         let client = &issuer.client;
         (issuer.fedcm.is_none()
+            && !matches!(client.auth, Auth::Public)
             && client.key().is_none()
             && client.tls().is_none()
             && client.par == Par::Off
@@ -1400,7 +1481,9 @@ impl RelyingParty {
     ) -> Result<(Proposal, Plan, Login), Error> {
         let issuer = self.issuer(issuer).ok_or(Error::Issuer)?;
         let endpoints = issuer.endpoints(now)?;
-        let (proposal, operation, binding, purpose) = self.begin(issuer, intent, max_age, STATE, now, random)?;
+        endpoints.native.ok_or(Error::NativeUnavailable)?;
+        let (proposal, operation, binding, purpose) =
+            self.begin(issuer, intent, max_age, issuer.state_label(), now, random)?;
         let parameters = issuer.parameters(&binding, max_age, &purpose);
         let authorization = issuer
             .authorization(&endpoints, parameters, custody, now, random)
@@ -1461,6 +1544,9 @@ impl RelyingParty {
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, OperationId, Binding, Purpose), Error> {
         now.latest().map_err(Error::Time)?;
+        if matches!(issuer.client.auth, Auth::Public) {
+            matches!(intent, Intent::SignIn(_) | Intent::SignUp(..)).ok_or(Error::Config)?;
+        }
         let (actor, purpose) = match intent {
             Intent::SignIn(site) => (site, Purpose::SignIn),
             Intent::Api(site, scopes) => (site, issuer.api()?.purpose(scopes)?),
@@ -1577,7 +1663,12 @@ impl RelyingParty {
             CALLBACK_BYTES_MAX,
         )
         .ok_or(Error::Malformed)?;
-        let expected = binding.value(STATE);
+        let route = self
+            .issuers
+            .iter()
+            .find(|issuer| *issuer.redirect == *redirect_uri)
+            .ok_or(Error::RedirectUri)?;
+        let expected = binding.value(route.state_label());
         // The state of a plain response is the state of this browser before any read. A signed response gives its state
         // after its signature check.
         if response.is_none() {
@@ -1585,7 +1676,7 @@ impl RelyingParty {
             (state.as_bytes() == expected.as_slice()).ok_or(Error::State)?;
         }
         let (issuer, mut transaction) = self.pending(store, &expected, binding, now).await?;
-        (*issuer.redirect == *redirect_uri).ok_or(Error::RedirectUri)?;
+        (issuer.id == route.id).ok_or(Error::RedirectUri)?;
         if let Purpose::Api { scope, profile } = &transaction.purpose {
             issuer.api()?.check(scope, profile)?;
         }
@@ -1739,6 +1830,15 @@ enum Param {
 }
 
 impl Issuer {
+    // Bind even a reconfigured native client to the exact listening port. The URL scheme separates this
+    // label from the fixed labels of the web, FedCM and device flows.
+    fn state_label(&self) -> &[u8] {
+        match self.client.auth {
+            Auth::Public => self.redirect.as_bytes(),
+            _ => STATE,
+        }
+    }
+
     /// The parameters of the authorization request of `binding`, in the order of the request.
     fn parameters(
         &self,
@@ -1747,7 +1847,7 @@ impl Issuer {
         purpose: &Purpose,
     ) -> Vec<(&'static str, Param)> {
         let text = |value: &str| Param::Text(value.into());
-        let challenge = base64url(&crypto::sha256(&binding.value(VERIFIER)));
+        let challenge = binding.challenge();
         let scope = match purpose {
             Purpose::Api { scope, .. } => &**scope,
             _ => "openid",
@@ -1757,7 +1857,7 @@ impl Issuer {
             ("client_id", text(&self.client_id)),
             ("redirect_uri", text(&self.redirect)),
             ("scope", text(scope)),
-            ("state", text(ascii(&binding.value(STATE)))),
+            ("state", text(ascii(&binding.value(self.state_label())))),
             ("nonce", text(ascii(&binding.value(NONCE)))),
             ("code_challenge", text(ascii(&challenge))),
             ("code_challenge_method", text("S256")),
@@ -1905,7 +2005,7 @@ impl Issuer {
                 let assertion = jose::sign_with(custody, key, &header, claims.as_bytes(), random).await;
                 assertion.map(Some).map_err(Error::Custody)
             }
-            Auth::Post(_) | Auth::Basic(_) | Auth::Tls(..) => Ok(None),
+            Auth::Public | Auth::Post(_) | Auth::Basic(_) | Auth::Tls(..) => Ok(None),
         }
     }
 
@@ -1914,7 +2014,7 @@ impl Issuer {
     /// Run it in [`cleared`]: `form` holds the secret.
     fn authenticate(&self, form: &mut Form, assertion: Option<&str>) -> Result<Option<SecretVec>, Error> {
         match &self.client.auth {
-            Auth::Tls(..) => Ok(None),
+            Auth::Public | Auth::Tls(..) => Ok(None),
             Auth::Key(_) => {
                 form.pair(
                     "client_assertion_type",
@@ -1974,7 +2074,7 @@ impl Issuer {
             // A form byte needs at most three bytes. A compact client assertion needs no escaping.
             let extra = match &self.client.auth {
                 Auth::Basic(_) => 0,
-                Auth::Tls(..) => 16 + 3 * self.client_id.len(),
+                Auth::Public | Auth::Tls(..) => 16 + 3 * self.client_id.len(),
                 Auth::Post(secret) => 32 + 3 * (self.client_id.len() + secret.len()),
                 Auth::Key(_) => 128 + 3 * self.client_id.len() + assertion.as_deref().map_or(0, str::len),
             };
@@ -2093,6 +2193,10 @@ impl Binding {
             .ok()?;
             Some(Self(Box::new(bytes)))
         })
+    }
+
+    fn challenge(&self) -> [u8; 43] {
+        cleared(|| base64url(&crypto::sha256(&self.value(VERIFIER))))
     }
 
     /// The base64url of the HMAC-SHA256 tag of `label` under the secret.
@@ -2959,6 +3063,10 @@ pub enum Error {
     Issuer,
     /// The issuer has no FedCM registration. The browser can start the redirect flow.
     FedCmUnavailable,
+    /// Discovery excludes the authorization code grant or S256 PKCE for a native client.
+    NativeUnavailable,
+    /// This client or its issuer does not support device authorization.
+    DeviceUnavailable,
     /// The issuer or session does not support this logout operation.
     LogoutUnavailable,
     /// The logout token failed verification or a previous logout spent it.
@@ -3062,6 +3170,8 @@ impl Recover for Error {
             | Self::Logout
             | Self::LogoutUnavailable
             | Self::FedCmUnavailable
+            | Self::NativeUnavailable
+            | Self::DeviceUnavailable
             | Self::Name
             | Self::Record
             | Self::Time(_)
@@ -3106,6 +3216,8 @@ impl fmt::Display for Error {
             Self::Keys(error) => write!(f, "the key set of the issuer refused: {error}"),
             Self::Issuer => f.write_str("the relying party has no such issuer"),
             Self::FedCmUnavailable => f.write_str("the issuer has no FedCM registration"),
+            Self::NativeUnavailable => f.write_str("the issuer lacks the native code flow with S256 PKCE"),
+            Self::DeviceUnavailable => f.write_str("device authorization is unavailable for this client"),
             Self::LogoutUnavailable => f.write_str("provider logout is unavailable for this session or issuer"),
             Self::Logout => f.write_str("the logout token is invalid or already spent"),
             Self::LogoutPending => f.write_str("more sessions remain for this provider logout"),

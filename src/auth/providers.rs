@@ -13,7 +13,7 @@ use crate::account::{Account, FRESH_MAX, Fresh, Link, Name};
 use crate::cbor::Value;
 use crate::client::Client;
 use crate::custody::Custody;
-use crate::id::{AuthorityVersion, Id, Principal};
+use crate::id::{AuthorityVersion, Human, Id, Principal};
 use crate::oidc::{self, Authorization, Binding, Callback, FetchError, Fetched, Intent, Issuer, Purpose, Refresh};
 use crate::passkey::{self, User};
 use crate::session::{Access, Identifier, Opened, Revoker};
@@ -27,7 +27,7 @@ use crate::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposa
 pub enum ProviderRequest<'a> {
     /// Get the discovery document, federation statement or key set at this address.
     Get(&'a str),
-    /// Send this pushed authorization or token request, with each field of [`oidc::Request`].
+    /// Send this pushed authorization, device authorization or token request with each field of [`oidc::Request`].
     Post(&'a oidc::Request),
 }
 
@@ -176,7 +176,8 @@ pub enum ProviderAction<'a> {
     Link(&'a Access),
 }
 
-/// A committed login start. Keep the binding in an HTTP-only cookie. Send the browser to the address once.
+/// A committed login start. Keep the binding in an HTTP-only cookie or in native process memory.
+/// Send the system browser to the address once.
 pub struct ProviderStart {
     /// The secret of this browser.
     pub binding: Binding,
@@ -292,7 +293,108 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(true)
     }
 
-    /// Start a provider login with a fresh verification. The browser gets the binding only after the commit.
+    async fn provider_intent<'a>(
+        &self,
+        action: ProviderAction<'a>,
+        account: &'a mut Option<Id<Human>>,
+        random: &mut rscrypto::ChaCha20Rng,
+    ) -> Result<Intent<'a>, Error<<S as Store>::Error>> {
+        let site = Principal::Workload(site_id());
+        Ok(match action {
+            ProviderAction::SignIn => Intent::SignIn(site),
+            ProviderAction::Api(scopes) => Intent::Api(site, scopes),
+            ProviderAction::SignUp(name) => {
+                (self.inner.sign_up == SignUp::Open).ok_or(Error::Closed)?;
+                self.inner
+                    .rp
+                    .find(&mut self.store(), name)
+                    .await?
+                    .is_none()
+                    .ok_or(passkey::Error::Taken)?;
+                let (id, handle) = manage::draft(random);
+                Intent::SignUp(
+                    site,
+                    User {
+                        account: account.insert(id),
+                        handle,
+                        name,
+                        display_name: name.as_str(),
+                    },
+                )
+            }
+            ProviderAction::Link(access) => {
+                Fresh::check(access, FRESH_MAX, self.now())?;
+                Intent::Link(access)
+            }
+        })
+    }
+
+    /// Start a public device sign-in or sign-up. Display the verification address and user code separately.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). One metadata refresh, one commit and one device request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`] for an unsupported device grant or invalid response. Sign-up errors as for [`Self::provider_start`].
+    pub async fn device_start(
+        &self,
+        issuer: &str,
+        action: ProviderAction<'_>,
+    ) -> Result<oidc::Device, Error<<S as Store>::Error>> {
+        let providers = self.identity()?;
+        let mut random = self.random()?;
+        let mut account = None;
+        let intent = self.provider_intent(action, &mut account, &mut random).await?;
+        providers.refresh(issuer, &*self.inner.clock).await?;
+        let now = self.now();
+        let (proposal, plan, login) = providers.rp.start_device(issuer, intent, now, &mut random)?;
+        let receipt = self.slot().await?.commit(proposal, plan, now).await?;
+        let (binding, start) = login
+            .release(&Outcome::Accepted(receipt))
+            .ok_or(Error::Outcome(Recovery::Lookup))?;
+        let reply = (providers.send)(ProviderRequest::Post(start.request())).await;
+        Ok(start.finish(
+            binding,
+            reply.as_ref().map(ProviderReply::fetched).map_err(|e| *e),
+            self.now(),
+        )?)
+    }
+
+    /// Poll once when due. On `None`, wait until [`oidc::Device::next_poll`]. Stop after any error or cancellation.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). At most one poll, one key refresh and one account commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`] for expiry, refusal, an unknown outcome or an invalid token.
+    /// Account errors as for [`Self::provider_finish`].
+    pub async fn device_poll(
+        &self,
+        device: &mut oidc::Device,
+        client: Client,
+    ) -> Result<Option<Opened>, Error<<S as Store>::Error>> {
+        let providers = self.identity()?;
+        if !device.due(self.now())? {
+            return Ok(None);
+        }
+        providers.refresh(device.issuer(), &*self.inner.clock).await?;
+        let Some(mut poll) = device.poll(&providers.rp, &mut self.store(), self.now()).await? else {
+            return Ok(None);
+        };
+        let reply = (providers.send)(ProviderRequest::Post(poll.request()))
+            .await
+            .map_err(oidc::Error::Fetch)?;
+        let mut result = poll.finish(Ok(reply.fetched()), self.now());
+        if let Err(oidc::Error::UnknownKey) = result
+            && self.refresh_key(providers, poll.issuer()).await?
+        {
+            result = poll.finish(Ok(reply.fetched()), self.now());
+        }
+        let Some(sign_in) = result? else { return Ok(None) };
+        self.commit_provider(sign_in.with_client(client), None).await
+    }
+
+    /// Start a provider login with a fresh verification. The browser or native client gets the binding after the commit.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh) and at most one pushed request.
     ///
@@ -306,37 +408,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         action: ProviderAction<'_>,
     ) -> Result<ProviderStart, Error<<S as Store>::Error>> {
         let providers = self.identity()?;
-        let site = Principal::Workload(site_id());
         let mut random = self.random()?;
-        let account;
-        let intent = match action {
-            ProviderAction::SignIn => Intent::SignIn(site),
-            ProviderAction::Api(scopes) => Intent::Api(site, scopes),
-            ProviderAction::SignUp(name) => {
-                (self.inner.sign_up == SignUp::Open).ok_or(Error::Closed)?;
-                self.inner
-                    .rp
-                    .find(&mut self.store(), name)
-                    .await?
-                    .is_none()
-                    .ok_or(passkey::Error::Taken)?;
-                let (id, handle) = manage::draft(&mut random);
-                account = id;
-                Intent::SignUp(
-                    site,
-                    User {
-                        account: &account,
-                        handle,
-                        name,
-                        display_name: name.as_str(),
-                    },
-                )
-            }
-            ProviderAction::Link(access) => {
-                Fresh::check(access, FRESH_MAX, self.now())?;
-                Intent::Link(access)
-            }
-        };
+        let mut account = None;
+        let intent = self.provider_intent(action, &mut account, &mut random).await?;
         providers.refresh(issuer, &*self.inner.clock).await?;
         let now = self.now();
         let (proposal, plan, login) = providers

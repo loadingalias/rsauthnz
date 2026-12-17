@@ -220,6 +220,7 @@ let routes = Routes::new(auth)?;
 ```
 
 For automatic registration, [configure federation trust](provider-sign-in.md#use-federation-trust) with pinned anchors.
+For a CLI, use the [system browser](provider-sign-in.md#sign-in-from-a-native-application) or a [device code](provider-sign-in.md#sign-in-without-a-browser-on-the-device).
 If your provider requires a client certificate, [configure mutual TLS](provider-sign-in.md#use-mutual-tls) before the first request.
 This protected profile uses redirects. A compatible issuer can also offer [FedCM sign-in](provider-sign-in.md#sign-in-with-fedcm).
 For [provider sign-out](provider-sign-in.md#sign-out-with-a-provider), register the return address and offer a separate button.
