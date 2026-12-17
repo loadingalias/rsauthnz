@@ -18,4 +18,11 @@ rsauthnz is one part of a family of Rust libraries:
 rsauthnz (auth), and
 [rscodec](https://github.com/loadingalias/rscodec) (codecs).
 
-License: Apache-2.0.
+## License
+
+We license the code in this repository under [Apache-2.0](LICENSE).
+This includes the core library and the PostgreSQL binding.
+You can use the library in a commercial service.
+
+We license our multi-tenant server and management console separately.
+This repository contains neither product.
