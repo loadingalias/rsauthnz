@@ -1,9 +1,8 @@
 # Sign in with an identity provider
 
-A human signs in through an external OpenID Connect provider. The relying party of module `rsauthnz::oidc` verifies
-the answer of the provider and gives federated evidence: the issuer, the subject, and the statements of the provider
-about the authentication. The engine does no I/O: your host sends each request, with its own deadline, and gives back
-the complete result or a typed failure.
+A person signs in with OpenID Connect or an OAuth provider that identifies the access token owner.
+The relying party in `rsauthnz::oidc` verifies the provider response and records the issuer, subject and source of the evidence.
+Your host sends each request with a deadline and returns a complete response or a typed failure.
 
 The engine verifies the provider. The site commits the sign-in, the sign-up, or the link, which consumes the
 transaction ([Link provider identities to accounts](account-linking.md)).
@@ -32,7 +31,8 @@ Send no cookies. Follow no redirect. Never repeat a request automatically.
 | Request | Host action |
 | --- | --- |
 | `ProviderRequest::Get(url)` | Get the discovery document, federation statement or key set at `url`. |
-| `ProviderRequest::Post(request)` | Check [`request.tls_identity()`](#use-mutual-tls) first. Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
+| `ProviderRequest::Post(request)` | Ask for JSON with `Accept: application/json`. Check [`request.tls_identity()`](#use-mutual-tls) first. Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
+| `ProviderRequest::UserInfo(request)` | Send one HTTPS GET to `request.url()`. Set `Authorization` to the bytes of `request.authorization()`. Ask for JSON and send a `User-Agent` that identifies the application. |
 
 Return `ProviderReply::new(status, body, nonce)` for a complete response, including a provider refusal.
 Give the decoded body as bytes. Give the single `DPoP-Nonce` field as a string, or `None` when absent.
@@ -50,6 +50,48 @@ On a successful reply, the browser returns to `/`. A sign-in or sign-up opens a 
 Link and unlink require fresh user verification. The last sign-in method stays.
 If the page cannot confirm the result, return to the site and check `session()` or `providerLinks()` before starting again.
 Never send the code again.
+
+## Choose a web profile
+
+Use one `rsauthnz::oidc::Config` per registered callback. Supply the [freshness limits](#configure-the-issuers) for discovery.
+Keep the client secret on the server. Check the [test coverage](#support) before deployment.
+
+| Registration | Constructor | What the profile checks |
+| --- | --- | --- |
+| Generic OpenID Connect, including Keycloak, Okta and Auth0 | `Config::discovery(issuer, client_id, redirect_uri, security, algorithms, freshness)` | Exact issuer, configured algorithms and [client protections](#choose-the-client-protections) |
+| [Google](https://developers.google.com/identity/openid-connect/openid-connect) | `Config::google(client_id, redirect_uri, secret, freshness)` | `https://accounts.google.com`, query callback and RS256 ID token |
+| [Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens) | `Config::entra(issuer, client_id, redirect_uri, secret, freshness)` | Tenant issuer, signing key scope, signed tenant ID (`tid`), query callback and RS256 ID token |
+| [Sign in with Apple](https://developer.apple.com/documentation/signinwithapple/configuring-your-environment-for-sign-in-with-apple) | `Config::apple(services_id, redirect_uri, team_id, key_id, &key, freshness)` | `https://appleid.apple.com`, form POST callback and RS256 ID token |
+| [GitHub OAuth app](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) | `Config::github(client_id, redirect_uri, secret)` | Query callback and the numeric ID from the [authenticated user request](#get-the-oauth-user) |
+
+Each named web profile uses an authorization code, `state`, S256 PKCE and client authentication in the POST body.
+These profiles turn off PAR, DPoP, mutual TLS, JAR and JARM. Each OpenID Connect profile also checks a signed nonce.
+The GitHub profile requests no scopes. Never use an email address or login name as the subject.
+
+For Entra, register a separate callback for each allowed tenant.
+Use `https://login.microsoftonline.com/<tenant-guid>/v2.0` as the issuer. Replace `<tenant-guid>` with the tenant ID.
+Shared discovery at `common/v2.0` must give the template `https://login.microsoftonline.com/{tenantid}/v2.0`.
+A signing key must name the template or the exact issuer. The signed issuer and `tid` must match the registration.
+A token cannot select a tenant or a fetch address.
+
+For Apple, supply the custody handle of the registered ES256 key and its Apple key ID.
+A new, unrelated key cannot sign for that registration.
+`ClientAuth::SignedPost` sends a JWT as `client_secret`. Custody signs it for the provider issuer.
+The JWT names the team as issuer and the Services ID as subject. It expires after 60 seconds.
+
+### Select the verification requirement
+
+`Config::discovery` and `Config::native` use `Verification::Recent`.
+For redirects, `Auth` requests a maximum age of 300 seconds and checks the signed `auth_time`.
+Google, Entra, Apple and GitHub constructors select `Verification::SignIn`.
+A sign-in with this setting gives no fresh verification, even if the token includes `auth_time`.
+For an OpenID provider that supports the requirement, set `config.verification = Verification::Recent`.
+GitHub refuses that setting. Linking still needs a current session with fresh verification.
+
+For existing `Config` literals, add `verification: rsauthnz::oidc::Verification::Recent` to keep the previous behavior.
+Handle `ProviderRequest::UserInfo` in the [host function](#the-short-path).
+Check `Federated::assertion` before you use a claim that needs an ID token.
+To add another provider, see [Extend provider sign-in](provider-extensions.md).
 
 ## Sign out with a provider
 
@@ -244,7 +286,7 @@ Cancellation or a failed check stops sign-in. After a lost finish reply, check `
 
 ## The flow
 
-The redirect flow is the authorization code flow of [OpenID Connect Core
+The OpenID Connect redirect flow is the authorization code flow of [OpenID Connect Core
 1.0](https://openid.net/specs/openid-connect-core-1_0.html), with PKCE S256, `state`, and `nonce`. Implicit and
 hybrid flows have no API.
 
@@ -264,8 +306,8 @@ These are the steps of the default client protections of the
 protection off skips its part ([Choose the client protections](#choose-the-client-protections)).
 
 The issuer of a callback comes only from its transaction, never from the response or the ID token. Each issuer has its
-own redirect URI, and the `iss` response parameter ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)) must name the
-issuer of the transaction. These two checks stop a mix-up: a response of one provider that comes to the transaction of
+own redirect URI. An advertised `iss` response parameter ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)) is mandatory.
+When present, it must name the issuer of the transaction. These two checks stop a mix-up: a response of one provider that comes to the transaction of
 another provider refuses before its code goes to a token endpoint.
 
 The transaction record holds no secret. `state`, `nonce`, and the PKCE verifier each are an HMAC-SHA256 tag of the
@@ -291,6 +333,8 @@ keys:
 - `Metadata::Discovery(freshness)`: the recommended source. Your host fetches the discovery document of the configured
   issuer, then the JWK set at its `jwks_uri` ([Keep the metadata and the keys fresh](#keep-the-metadata-and-the-keys-fresh)).
   A rotation of the keys of the provider needs no change of your configuration.
+- `Metadata::Tenant` uses a shared discovery address and an issuer template for [tenant checks](#choose-a-web-profile).
+- `Metadata::UserInfo` sets the authorization, token and authenticated user endpoints. It needs no key set.
 - `Metadata::Federation(federation)` uses [federation trust](#use-federation-trust) with automatic registration.
 - `Metadata::Static { authorization_endpoint, token_endpoint, pushed_authorization_request_endpoint,
   end_session_endpoint, backchannel_logout_supported, iss_parameter, key_set }`: values of your configuration. The keys change only with the configuration, so use it only for a provider
@@ -334,6 +378,7 @@ let config = Config {
     client_id: "app-client",
     security: Security::fapi2(&client_key, &dpop_key),
     redirect_uri: "https://app.example/oidc/accounts",
+    verification: rsauthnz::oidc::Verification::Recent,
     response_mode: ResponseMode::Query,
     algorithms: &[Algorithm::MlDsa65, Algorithm::Es256],
     metadata: Metadata::Discovery(freshness),
@@ -355,9 +400,10 @@ assert_eq!(fetch.url(), "https://accounts.example/.well-known/openid-configurati
 | `client_id` | The client ID: 1 to 2,048 bytes of visible ASCII or the space |
 | `security` | Start with `Security::fapi2(&client_key, &dpop_key)`. [Choose the client protections](#choose-the-client-protections) for the issuer. |
 | `redirect_uri` | Each issuer has its own HTTPS address without a fragment. Only a [native client](#sign-in-from-a-native-application) can use loopback HTTP. |
+| `verification` | [Verification requirement](#select-the-verification-requirement) for redirects through `Auth`. The explicit `rp.start` call takes its own `max_age`. |
 | `response_mode` | `ResponseMode::Query`, or `ResponseMode::FormPost` for a `POST` of the response |
-| `algorithms` | The algorithms that you accept for the ID tokens and the signed responses: 1 to `ALGORITHMS_MAX` (4). Discovery can only narrow the list: a token of an algorithm that the list or the discovery document lacks refuses, also when the key set holds its key |
-| `metadata` | `Metadata::Discovery(freshness)`, [`Metadata::Federation(federation)`](#use-federation-trust) or `Metadata::Static` with the fields below |
+| `algorithms` | Use an empty list for `Metadata::UserInfo`. For OpenID Connect, give the algorithms for the ID tokens and the signed responses: 1 to `ALGORITHMS_MAX` (4). Discovery can only narrow the list: a token of an algorithm that the list or the discovery document lacks refuses, also when the key set holds its key |
+| `metadata` | `Metadata::Discovery(freshness)`, `Metadata::Tenant`, `Metadata::UserInfo`, [`Metadata::Federation(federation)`](#use-federation-trust) or `Metadata::Static` with the fields below |
 | `authorization_endpoint`, `token_endpoint` (static) | `https://`, with an optional query and no fragment |
 | `pushed_authorization_request_endpoint` (static) | `Some` address of the same form for `Par::Pushed`, else `Issuer::new` refuses with `Error::Unsupported(Protection::Par)`. `None` for `Par::Off` |
 | `end_session_endpoint` (static) | Set `Some(url)` for [provider sign-out](#sign-out-with-a-provider) or `None` without it. Use an HTTPS origin with a lowercase domain and no default port. Omit logout form fields from the query. |
@@ -646,7 +692,7 @@ The body and the fields hold the code, the PKCE verifier, the client assertion, 
 log them. The exchange gives one request. A second call refuses with `Error::Requested`, because a second request
 could spend the code twice. A lost response is an unknown outcome: the human starts again.
 
-Give the result to `exchange.finish(&rp, fetched, now)`:
+For OpenID Connect, give the result to `exchange.finish(&rp, fetched, now)`. For OAuth, [get the user](#get-the-oauth-user).
 
 - Return `Ok(Fetched { status, body, presented })` only after all checks pass.
   Check framing and checksums. Finish decoding the entire body within the byte limits and deadline.
@@ -664,9 +710,24 @@ answer is a refusal, so it spent no code:
 Each fetch of the host goes to a provider over TLS. Use a TLS client that negotiates a hybrid post-quantum key exchange,
 such as X25519MLKEM768, where the provider offers one. The engine does not see the TLS session, so it cannot check it.
 
+## Get the OAuth user
+
+`Auth` requests the user automatically. For the explicit API, check `issuer.uses_user_info()`.
+Start with `max_age = None`. OAuth uses the same one-use transaction, callback checks and token request.
+
+1. Call `exchange.user_info(&rp, fetched, now)` with the token response.
+   A successful response needs a bearer access token. An ID token or an error field stops the exchange.
+2. Send the [authenticated GET](#the-short-path) once. For GitHub, the address is `https://api.github.com/user`.
+   Limit the decoded response to `USER_INFO_BYTES_MAX` (16 KiB). Never forward the header or send it in a URL.
+3. Call `request.finish(fetched, now)` with the complete response before the transaction ends.
+   A 200 response with a positive integer `id` gives a `SignIn`. The subject is the decimal ID.
+   A malformed or missing ID gives `Error::Claims`. After a lost response, start a new sign-in.
+4. [Commit the sign-in](#finish-and-commit-the-sign-in). The evidence gives `Assertion::UserInfo`.
+   The engine verified no ID token. It keeps no access token, API grant, logout hint or fresh verification.
+
 ## Finish and commit the sign-in
 
-`exchange.finish` checks the `token_type`: `DPoP` for a request with a DPoP proof, else `Bearer`. A `Bearer` token for a
+For OpenID Connect, `exchange.finish` checks the `token_type`: `DPoP` for a request with a DPoP proof, else `Bearer`. A `Bearer` token for a
 request with a proof refuses with `Error::Protection(Protection::Dpop)`: the provider did not bind it. Then the finish
 verifies the ID token with the current keys and algorithm list of the issuer before it uses a claim, and gives a
 `SignIn`:
@@ -680,7 +741,8 @@ verifies the ID token with the current keys and algorithm list of the issuer bef
 - `auth_time` cannot exceed the latest clock reading plus `CLOCK_SKEW_MAX`.
   When the start sets `max_age`, the token must include this time within `max_age` plus `CLOCK_SKEW_MAX`.
 
-`sign_in.evidence()` gives the `Federated` evidence: `issuer`, `subject`, optional `sid`, `auth_time`, `acr`, `amr`, `protections`,
+Read `sign_in.evidence().assertion`. Only `Assertion::IdToken` means that the engine verified an ID token.
+The other fields of `Federated` are `issuer`, `subject`, optional `sid`, `auth_time`, `acr`, `amr`, `protections`,
 and `time`, the reading of the verification. `protections` names each client protection that ran, in the order `Par`,
 `PrivateKeyJwt`, `Dpop`, `Jar`, `Jarm`, `MutualTls`. The transaction record holds the protections of the start, so a change of the
 configuration before the callback does not change them. A provider identity is the pair of the issuer and the subject. The `acr` and the `amr` are
@@ -765,6 +827,10 @@ A provider refresh can consume the old token before the reply. Never repeat that
 - A device authorization response has at most `DEVICE_RESPONSE_BYTES_MAX` (8 KiB). Each string has at most 2,048 bytes.
 
 ## Support
+
+The [profile tests](../../tests/oidc/profiles.rs) use controlled responses and real signatures.
+They cover Google, Entra, Apple, GitHub and an additional OpenID Connect registration.
+They give no live interoperability result for those providers. Sign in with Apple needs a separate run with a registered key.
 
 The [native tests](../../tests/oidc/native.rs) check IPv4, IPv6, claimed HTTPS, device polling, nonce rejection and account commits.
 The [Keycloak test](../../rsauthnz-http/tests/providers/keycloak.rs) passed with Keycloak 26.8.2 on Ubuntu 26.04.1 arm64.

@@ -76,6 +76,7 @@ fn issuer(issuer: &str) -> Issuer {
             jarm: Jarm::Off,
         },
         redirect_uri: &redirect,
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: ResponseMode::Query,
         algorithms: &[Algorithm::Ed25519],
         metadata: Metadata::Static {

@@ -244,6 +244,7 @@ fn a_device_sign_up_commits_once_and_never_gives_fresh_verification() {
         .random(ChaCha20Rng::from_seed([7; 32]))
         .identity_providers(&[config(LOOPBACK)], custody(), move |request| {
             let body = match request {
+                ProviderRequest::UserInfo(_) => panic!("unexpected user information request"),
                 ProviderRequest::Get(JWKS_A) => set(&[1]),
                 ProviderRequest::Get("https://a.example/.well-known/openid-configuration") => metadata(),
                 ProviderRequest::Get(_) => panic!("unexpected fetch"),

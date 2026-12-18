@@ -50,6 +50,7 @@ impl RelyingParty {
         let (index, _) = self.indexed(issuer)?;
         let issuer = &mut self.issuers[index];
         (issuer.api.is_none()
+            && issuer.user_endpoint.is_none()
             && valid(scopes)
             && origin.len() <= CONFIG_BYTES_MAX
             && passkey::origin_host(origin, false).is_some())
@@ -113,14 +114,15 @@ pub(super) fn check_nonce(nonce: &str) -> Result<(), Error> {
 #[derive(Default)]
 pub(super) struct Reply<'a> {
     pub(super) id_token: Option<Str<'a>>,
-    access: Option<Str<'a>>,
+    pub(super) access: Option<Str<'a>>,
     refresh: Option<Str<'a>>,
-    expires: Option<u64>,
+    pub(super) expires: Option<u64>,
     scope: Option<String>,
 }
 
 pub(super) enum Source<'a> {
     Exchange(&'a super::Transaction),
+    UserInfo,
     Refresh(&'a Issuer),
 }
 
@@ -132,31 +134,37 @@ impl<'a> Reply<'a> {
                 matches!(tx.purpose, Purpose::Api { .. }),
             ),
             Source::Refresh(issuer) => (issuer.client.dpop.is_some(), true),
+            Source::UserInfo => (false, true),
         };
         let mut scratch = [Slot::EMPTY; SLOTS];
-        let (reply, kind) = json::read(body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
-            let mut reply = Reply::default();
-            let mut kind = None;
-            let mut members = reader.value().members()?;
-            while let Some((name, value)) = members.next()? {
-                if name == "id_token" {
-                    reply.id_token = Some(value.str()?);
-                } else if name == "token_type" {
-                    kind = Some(text(value.str()?)?);
-                } else if retain {
-                    if name == "access_token" {
-                        reply.access = Some(value.str()?);
-                    } else if name == "refresh_token" {
-                        reply.refresh = Some(value.str()?);
-                    } else if name == "expires_in" {
-                        reply.expires = Some(value.number()?.to_u64()?);
-                    } else if name == "scope" {
-                        reply.scope = Some(text(value.str()?)?);
+        let (reply, kind) = rscodec::with_dit(|dit| {
+            json::read_secret(dit, body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
+                let mut reply = Reply::default();
+                let mut kind = None;
+                let mut members = reader.value().members()?;
+                while let Some((name, value)) = members.next()? {
+                    if name == "error" {
+                        return Ok((reply, None));
+                    } else if name == "id_token" {
+                        reply.id_token = Some(value.str()?);
+                    } else if name == "token_type" {
+                        kind = Some(text(value.str()?)?);
+                    } else if retain {
+                        if name == "access_token" {
+                            reply.access = Some(value.str()?);
+                        } else if name == "refresh_token" {
+                            reply.refresh = Some(value.str()?);
+                        } else if name == "expires_in" {
+                            reply.expires = Some(value.number()?.to_u64()?);
+                        } else if name == "scope" {
+                            reply.scope = Some(text(value.str()?)?);
+                        }
                     }
                 }
-            }
-            Ok((reply, kind))
+                Ok((reply, kind))
+            })
         })
+        .map_err(|_| Error::Token)?
         .map_err(|_| Error::Token)?;
         let kind = kind.ok_or(Error::Token)?;
         if bound {

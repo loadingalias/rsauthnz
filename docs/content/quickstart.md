@@ -203,7 +203,8 @@ the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
 ## Sign in with a provider
 
 Use an HTTPS site. Register one callback for each issuer, for example `https://app.example/provider/callback/work`.
-Use the [client and DPoP keys and freshness bounds](provider-sign-in.md#configure-the-issuers) of the registration.
+Choose a [web profile](provider-sign-in.md#choose-a-web-profile) for the registration.
+The following OpenID Connect example uses the [client and DPoP keys and freshness bounds](provider-sign-in.md#configure-the-issuers) of the registration.
 Supply their custody as `keys` and a bounded HTTPS function, `send`, for the [provider requests](provider-sign-in.md#the-short-path).
 Reuse the site custody. Set `store` to the storage binding and `clock` to the function that reads the clock.
 

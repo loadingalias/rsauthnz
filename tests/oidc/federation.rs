@@ -26,6 +26,7 @@ fn config<'a>(
         client_id,
         security,
         redirect_uri: REDIRECT_A,
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: ResponseMode::Query,
         algorithms: &[Algorithm::Ed25519],
         metadata: Metadata::Federation(Federation {
@@ -138,6 +139,7 @@ fn the_site_resolves_a_cold_chain_before_par_and_reuses_it_on_the_next_sign_in()
             move |request| {
                 let mut replies = replies.lock().expect("host");
                 let reply = match request {
+                    ProviderRequest::UserInfo(_) => panic!("unexpected user information request"),
                     ProviderRequest::Get(url) => {
                         let (expected, body) = replies.next().expect("no extra fetch");
                         assert_eq!(url, expected);

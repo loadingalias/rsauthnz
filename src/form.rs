@@ -44,6 +44,11 @@ impl Form {
         self.0.push_str(text);
     }
 
+    /// Reserve before writing a secret. Growth can leave its bytes in a freed block.
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
     /// The encoded text.
     pub(crate) fn into_string(self) -> String {
         self.0

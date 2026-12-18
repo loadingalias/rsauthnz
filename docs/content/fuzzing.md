@@ -15,6 +15,7 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `jose` | `jose::Profile::verify_jwt`, `jose::Profile::with_key_set` | A token over `jose::TOKEN_BYTES_MAX` refuses with `Error::Limit`. A key set over 128 KiB refuses |
 | `document` | `bridge::Document::parse` | A client metadata document over `bridge::DOCUMENT_BYTES_MAX` refuses with `DocumentError::Size`. Each input is also a client identifier |
 | `federation` | `oidc::RelyingParty::install` | A statement over `jose::TOKEN_BYTES_MAX` refuses. The target signs JSON inputs at each position in a direct chain. |
+| `user_info` | `oidc::UserInfo::finish` | A body over `oidc::USER_INFO_BYTES_MAX` gives `Error::Claims`. A successful response gives only `Assertion::UserInfo` and no authentication time. |
 | `device` | `oidc::DeviceRequest::finish` | A device authorization reply over `oidc::DEVICE_RESPONSE_BYTES_MAX` refuses with `Error::Malformed`. Each input gets a committed device start. |
 | `logout` | `oidc::Issuer::verify_logout` | A form over `LOGOUT_BYTES_MAX` refuses. The target also signs JSON inputs to exercise the verified claims reader. |
 | `discovery` | `oidc::RelyingParty::install` | The first byte selects the document. A discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`. A key set installs after a fixed discovery document, and a key set over 128 KiB refuses |
@@ -82,11 +83,12 @@ with spaces after it, up to its bound and to one byte past it:
 | `jose/key-set` | 128 KiB for a key set | 131,072 |
 | `callback/code` | `oidc::CALLBACK_BYTES_MAX` | 17,408 |
 | `token/response` | `oidc::TOKEN_RESPONSE_BYTES_MAX` | 32,768 |
+| `user_info/response` | `oidc::USER_INFO_BYTES_MAX` | 16,384 |
 | `device/response` | `oidc::DEVICE_RESPONSE_BYTES_MAX` | 8,192 |
 | `logout/event` | `oidc::LOGOUT_BYTES_MAX` | 16,397 |
 | `federation/leaf` | `jose::TOKEN_BYTES_MAX` | 16,384 |
 
-JSON allows spaces after its value, so the discovery document, key sets, device response and token response still parse at
+JSON allows spaces after its value, so the discovery document, key sets, user response, device response and token response still parse at
 their bound. Each other seed refuses for its form at its bound. Each seed refuses for its length one byte past its
 bound, and its target fails if it does not.
 
@@ -95,7 +97,7 @@ Make the seeds in the corpus directories, which Git ignores:
 ```sh
 pad() { cat "fuzz/seeds/$1"; head -c "$(($2 - $(wc -c <"fuzz/seeds/$1")))" /dev/zero | tr '\0' ' '; }
 for seed in discovery/discovery:65537 discovery/key-set:131073 jose/jwt:16384 jose/key-set:131072 \
-  callback/code:17408 token/response:32768 device/response:8192 logout/event:16397 federation/leaf:16384; do
+  callback/code:17408 token/response:32768 user_info/response:16384 device/response:8192 logout/event:16397 federation/leaf:16384; do
   name="${seed%:*}" bytes="${seed#*:}"
   mkdir -p "fuzz/corpus/${name%/*}"
   pad "$name" "$bytes" >"fuzz/corpus/${name%/*}/at-bound-${name#*/}"
@@ -158,6 +160,7 @@ approval of the owner.
 | `jose` | A JWT from `jose::signing_input` and `jose::compact`, signed by the same key, and a JWK set of the key |
 | `document` | A client metadata document with no client authentication, and one of `private_key_jwt` with an Ed25519 key in `jwks` |
 | `federation` | A provider configuration, anchor configuration and delegation with [federation policy](provider-sign-in.md#use-federation-trust) |
+| `user_info` | An [OAuth user response](provider-sign-in.md#get-the-oauth-user) with a numeric ID, a login name and an email address |
 | `device` | A [device authorization reply](provider-sign-in.md#sign-in-without-a-browser-on-the-device) with a verification address, two codes, lifetime and polling interval |
 | `logout` | A [back-channel logout](provider-sign-in.md#accept-a-signed-logout) event for a provider session ID |
 | `discovery` | A discovery document of one issuer that names EdDSA, and the JWK set of `jose` after it |

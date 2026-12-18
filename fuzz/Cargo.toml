@@ -169,6 +169,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "user_info"
+path = "fuzz_targets/user_info.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "postgres"
 path = "fuzz_targets/postgres.rs"
 test = false

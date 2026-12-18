@@ -80,6 +80,7 @@ impl Host {
 
     fn send(&mut self, request: ProviderRequest<'_>) -> Result<ProviderReply, FetchError> {
         let (status, body) = match request {
+            ProviderRequest::UserInfo(_) => return Err(FetchError::Transport),
             ProviderRequest::Get(url) => self.call("GET", url, &[]),
             ProviderRequest::Post(request) => {
                 if request.tls_identity().is_some() {

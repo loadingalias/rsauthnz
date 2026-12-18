@@ -27,8 +27,10 @@ use crate::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposa
 pub enum ProviderRequest<'a> {
     /// Get the discovery document, federation statement or key set at this address.
     Get(&'a str),
-    /// Send this pushed authorization, device authorization or token request with each field of [`oidc::Request`].
+    /// Post each field of [`oidc::Request`]. Send `Accept: application/json` for a token response.
     Post(&'a oidc::Request),
+    /// Send one HTTPS GET to `url()` with `authorization()`. Ask for JSON. Never forward the header.
+    UserInfo(&'a oidc::UserInfo<'a>),
 }
 
 /// The complete response of a provider. A token response can contain secrets.
@@ -394,7 +396,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.commit_provider(sign_in.with_client(client), None).await
     }
 
-    /// Start a provider login with a fresh verification. The browser or native client gets the binding after the commit.
+    /// Start a login with the configured [verification](oidc::Verification). Only a commit releases the binding.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh) and at most one pushed request.
     ///
@@ -413,9 +415,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let intent = self.provider_intent(action, &mut account, &mut random).await?;
         providers.refresh(issuer, &*self.inner.clock).await?;
         let now = self.now();
+        let max_age = providers
+            .rp
+            .issuer(issuer)
+            .ok_or(oidc::Error::Issuer)?
+            .verification
+            .max_age();
         let (proposal, plan, login) = providers
             .rp
-            .start(issuer, intent, Some(FRESH_MAX), &*providers.keys, now, &mut random)
+            .start(issuer, intent, max_age, &*providers.keys, now, &mut random)
             .await?;
         let receipt = self.slot().await?.commit(proposal, plan, now).await?;
         let (binding, authorization) = login
@@ -437,7 +445,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// current session. A sign-in replaces it. Never submit the same code again after a lost reply.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One token request, one more only for a DPoP
-    /// nonce challenge, and at most one key refresh for an unknown key.
+    /// nonce challenge, and at most one key refresh or one authenticated user GET.
     ///
     /// # Errors
     ///
@@ -466,6 +474,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 .map_err(oidc::Error::Fetch)
         };
         let mut reply = send(&mut exchange, None).await?;
+        if rp.issuer(exchange.issuer()).is_some_and(Issuer::uses_user_info) {
+            let request = exchange.user_info(rp, Ok(reply.fetched()), self.now())?;
+            drop(reply);
+            let response = (providers.send)(ProviderRequest::UserInfo(&request))
+                .await
+                .map_err(oidc::Error::Fetch)?;
+            let login = request.finish(Ok(response.fetched()), self.now())?;
+            return self.commit_provider(login.with_client(client), current).await;
+        }
         let mut result = exchange.finish(rp, Ok(reply.fetched()), self.now());
         if let Err(oidc::Error::DpopNonce) = result {
             let nonce = reply.nonce.as_deref().ok_or(oidc::Error::DpopNonce)?;

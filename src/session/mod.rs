@@ -511,7 +511,7 @@ impl Sessions {
             self.index(
                 &provider,
                 (&key, &version, end),
-                Some(&sign_in.id_token),
+                sign_in.id_token.as_ref(),
                 proposal,
                 random,
             )?;

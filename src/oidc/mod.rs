@@ -19,7 +19,8 @@
 //!    against the transaction of the cookie: the `state`, the redirect URI, the response mode, and the `iss` response
 //!    parameter, or the signature of a JARM response. It gives the [`Exchange`] of the code. [`Exchange::request`]
 //!    gives the token [`Request`]. The host sends it with the specified client authentication and token binding.
-//! 4. [`Exchange::finish`] takes the completed token response, verifies the ID token with the current keys and the
+//! 4. For [`Metadata::UserInfo`], call [`Exchange::user_info`], send its authenticated GET and call [`UserInfo::finish`].
+//!    For OpenID Connect, [`Exchange::finish`] verifies the ID token with the current keys and the
 //!    algorithm list of the issuer, and gives the [`SignIn`]: the [`Federated`] evidence, which names each protection
 //!    that ran, and the transaction. A `use_dpop_nonce` refusal gives [`Error::DpopNonce`]: one more
 //!    [`Exchange::request`] takes the nonce. An ID token whose key the fetched set lacks gives [`Error::UnknownKey`]:
@@ -80,6 +81,7 @@
 //!     client_id: "app-client",
 //!     security: Security::fapi2(&client_key, &dpop_key),
 //!     redirect_uri: "https://app.example/oidc/accounts",
+//!     verification: rsauthnz::oidc::Verification::Recent,
 //!     response_mode: ResponseMode::Query,
 //!     algorithms: &[Algorithm::MlDsa65, Algorithm::Es256],
 //!     metadata: Metadata::Discovery(freshness),
@@ -126,6 +128,10 @@ mod api;
 mod device;
 mod federation;
 mod logout;
+mod profiles;
+mod user_info;
+pub use profiles::Verification;
+pub use user_info::{USER_INFO_BYTES_MAX, UserInfo};
 mod tls;
 pub use api::ApiRequest;
 pub(crate) use api::Tokens;
@@ -195,7 +201,7 @@ pub const AMR_MAX: usize = 8;
 /// The most bytes of `sub` (OpenID Connect Core 1.0, section 2).
 pub const SUBJECT_BYTES_MAX: usize = 255;
 
-/// The lifetime of a client assertion of `private_key_jwt`: 60 seconds from the reading.
+/// The lifetime of a client assertion or signed client secret.
 pub const ASSERTION_LIFETIME: Duration = Duration::from_secs(60);
 
 /// The most bytes of a DPoP nonce of a provider.
@@ -300,6 +306,15 @@ pub enum ClientAuth<'a> {
     Basic(&'a str),
     /// `client_secret_post`: the client ID and the secret in the body of the request. A downgrade.
     Post(&'a str),
+    /// A short-lived ES256 JWT in `client_secret`. The client ID is its subject.
+    SignedPost {
+        /// The custody key registered with the provider.
+        key: &'a Handle,
+        /// The identifier the provider assigned to this key.
+        key_id: &'a str,
+        /// The issuer of the secret, such as an Apple Team ID.
+        issuer: &'a str,
+    },
 }
 
 // The secret never enters `Debug`.
@@ -311,6 +326,7 @@ impl fmt::Debug for ClientAuth<'_> {
             Self::TlsClient(method, identity) => f.debug_tuple("TlsClient").field(method).field(identity).finish(),
             Self::Basic(_) => f.write_str("Basic(..)"),
             Self::Post(_) => f.write_str("Post(..)"),
+            Self::SignedPost { .. } => f.write_str("SignedPost(..)"),
         }
     }
 }
@@ -433,7 +449,7 @@ impl Protection {
     }
 }
 
-/// The configuration of an issuer. Each value comes from the configuration of the host, never from a request.
+/// The provider profile of an issuer. Each value comes from the configuration of the host, never from a request.
 #[derive(Clone, Copy, Debug)]
 pub struct Config<'a> {
     /// The issuer identifier: `https://`, a host, and an optional path, with no query and no fragment.
@@ -444,9 +460,11 @@ pub struct Config<'a> {
     pub security: Security<'a>,
     /// The unique HTTPS redirect URI. Only a public native client can use a loopback HTTP address.
     pub redirect_uri: &'a str,
+    /// The verification that `Auth` requests on a redirect.
+    pub verification: Verification,
     /// The response mode.
     pub response_mode: ResponseMode,
-    /// The algorithms that the ID tokens and the signed responses of the issuer can have. Discovery can only narrow the
+    /// Use an empty list for [`Metadata::UserInfo`]. For ID tokens and signed responses, discovery can only narrow the
     /// list: a token of an algorithm that the list or the discovery document lacks refuses.
     pub algorithms: &'a [Algorithm],
     /// The source of the endpoints and the keys.
@@ -496,6 +514,7 @@ impl<'a> Config<'a> {
             redirect_uri,
             security,
             algorithms,
+            verification: Verification::Recent,
             response_mode: ResponseMode::Query,
             metadata: Metadata::Discovery(freshness),
         }
@@ -529,6 +548,24 @@ pub enum Metadata<'a> {
     /// its `jwks_uri`. The host fetches both ([`RelyingParty::refresh`]), and each one ends after the maximum age of
     /// these times.
     Discovery(Freshness),
+    /// Shared discovery with one registered tenant per issuer. Require the signed `tid` and key issuer.
+    Tenant {
+        /// The trusted base address for the discovery document.
+        discovery_issuer: &'a str,
+        /// The exact issuer in shared metadata. One path segment is `{tenantid}`.
+        template: &'a str,
+        /// The age and refresh limits of discovery and its keys.
+        freshness: Freshness,
+    },
+    /// OAuth code flow with a bearer GET for a positive numeric `id`. Requires a confidential client.
+    UserInfo {
+        /// The HTTPS authorization endpoint.
+        authorization_endpoint: &'a str,
+        /// The HTTPS token endpoint.
+        token_endpoint: &'a str,
+        /// The HTTPS endpoint for the account of the access token.
+        user_endpoint: &'a str,
+    },
     /// Resolve the configured provider through OpenID Federation and use automatic registration.
     Federation(Federation<'a>),
 }
@@ -539,6 +576,9 @@ pub struct Issuer {
     client_id: Box<str>,
     client: Client,
     redirect: Box<str>,
+    pub(crate) verification: Verification,
+    tenant: Option<Box<str>>,
+    user_endpoint: Option<Box<str>>,
     fedcm: Option<Box<str>>,
     api: Option<api::Profile>,
     source: Source,
@@ -560,7 +600,7 @@ impl Client {
     const fn key(&self) -> Option<&Handle> {
         match &self.auth {
             Auth::Key(key) => Some(key),
-            Auth::Public | Auth::Basic(_) | Auth::Post(_) | Auth::Tls(..) => None,
+            _ => None,
         }
     }
 
@@ -589,6 +629,11 @@ enum Auth {
     Tls(TlsMethod, TlsIdentity),
     Basic(SecretVec),
     Post(SecretVec),
+    SignedPost {
+        key: Handle,
+        key_id: Box<str>,
+        issuer: Box<str>,
+    },
 }
 
 /// The endpoints of an issuer, the algorithms of its tokens, and the JOSE names of the client keys that it takes.
@@ -664,7 +709,7 @@ impl Source {
 
 #[derive(Debug)]
 enum Origin {
-    Discovery(Box<str>),
+    Discovery { url: Box<str>, expected: Box<str> },
     Federation(Box<federation::Resolver>),
 }
 
@@ -688,9 +733,10 @@ impl Issuer {
     /// # Errors
     ///
     /// [`Error::Config`] if an address is not of its form, a client value is empty, longer than
-    /// [`CONFIG_BYTES_MAX`], or has a byte that is not visible ASCII or a space, the algorithm list is empty, longer than
+    /// [`CONFIG_BYTES_MAX`], or has a byte that is not visible ASCII or a space, the ID token algorithm list is empty, longer than
     /// [`ALGORITHMS_MAX`], or names an algorithm twice, a client key or a DPoP key is not of ML-DSA-65, ES256, or
     /// Ed25519, or [`Jar::Signed`] has no client key. A mismatched TLS identity or invalid self-signature also refuses.
+    /// [`Metadata::UserInfo`] requires an empty algorithm list, a client secret, [`Verification::SignIn`] and no token protection.
     /// [`Error::Unsupported`] for [`Par::Pushed`] with static metadata
     /// that has no pushed authorization request endpoint. [`Error::Keys`] if a static key set refuses, or gives no key
     /// for an algorithm of the list. [`Error::Trust`] with [`trust::Error::Freshness`] for times of discovery that
@@ -726,6 +772,14 @@ impl Issuer {
             }
             ClientAuth::Basic(text) => Auth::Basic(secret(text)?),
             ClientAuth::Post(text) => Auth::Post(secret(text)?),
+            ClientAuth::SignedPost { key, key_id, issuer } => {
+                (key.algorithm() == Algorithm::Es256 && visible(key_id) && visible(issuer)).ok_or(Error::Config)?;
+                Auth::SignedPost {
+                    key: key.clone(),
+                    key_id: key_id.into(),
+                    issuer: issuer.into(),
+                }
+            }
         };
         let (dpop, certificate) = match security.token_binding {
             TokenBinding::Dpop(key) => (Some(signs(key)?), None),
@@ -748,17 +802,50 @@ impl Issuer {
         };
         (client.jar == Jar::Off || client.key().is_some()).ok_or(Error::Config)?;
         let algorithms = config.algorithms;
+        let mut tenant = None;
+        let mut user_endpoint = None;
+        if let Metadata::Tenant { template, .. } = config.metadata {
+            address(template, Part::Issuer)?;
+            tenant = Some(profiles::tenant(&id, template)?);
+        }
+        if matches!(config.metadata, Metadata::UserInfo { .. }) {
+            (algorithms.is_empty()
+                && client.par == Par::Off
+                && client.jar == Jar::Off
+                && client.jarm == Jarm::Off
+                && matches!(client.auth, Auth::Post(_) | Auth::Basic(_))
+                && client.dpop.is_none()
+                && client.tls().is_none()
+                && config.verification == Verification::SignIn)
+                .ok_or(Error::Config)?;
+        } else {
+            (1..=ALGORITHMS_MAX).contains(&algorithms.len()).ok_or(Error::Config)?;
+        }
         let distinct = algorithms
             .iter()
             .enumerate()
             .all(|(at, algorithm)| !algorithms[..at].contains(algorithm));
-        ((1..=ALGORITHMS_MAX).contains(&algorithms.len()) && distinct).ok_or(Error::Config)?;
+        distinct.ok_or(Error::Config)?;
         let mut profiles = Vec::with_capacity(algorithms.len());
         for &algorithm in algorithms {
-            let profile = jose::Profile::new(algorithm, jose::Kind::Jwt, &id, config.client_id, limits)
+            let mut profile = jose::Profile::new(algorithm, jose::Kind::Jwt, &id, config.client_id, limits)
                 .map_err(|_| Error::Config)?;
+            if let Metadata::Tenant { template, .. } = config.metadata {
+                profile.restrict_key_issuer(template);
+            }
             profiles.push(profile);
         }
+        let discovery = |base: &str, expected: &str, profiles, freshness| {
+            let url = format!("{}/.well-known/openid-configuration", base.trim_end_matches('/'));
+            Source::fetched(
+                Origin::Discovery {
+                    url: url.into(),
+                    expected: expected.into(),
+                },
+                profiles,
+                freshness,
+            )
+        };
         let source = match config.metadata {
             Metadata::Static {
                 authorization_endpoint,
@@ -803,9 +890,39 @@ impl Issuer {
                     profiles: keyed,
                 }
             }
-            Metadata::Discovery(freshness) => {
-                let url = format!("{}/.well-known/openid-configuration", id.trim_end_matches('/'));
-                Source::fetched(Origin::Discovery(url.into()), profiles, freshness)?
+            Metadata::Discovery(freshness) => discovery(&id, &id, profiles, freshness)?,
+            Metadata::Tenant {
+                discovery_issuer,
+                template,
+                freshness,
+            } => {
+                address(discovery_issuer, Part::Issuer)?;
+                discovery(discovery_issuer, template, profiles, freshness)?
+            }
+            Metadata::UserInfo {
+                authorization_endpoint,
+                token_endpoint,
+                user_endpoint: url,
+            } => {
+                user_endpoint = Some(address(url, Part::Endpoint)?);
+                Source::Static {
+                    endpoints: Arc::new(Endpoints {
+                        authorization: address(authorization_endpoint, Part::Endpoint)?,
+                        token: address(token_endpoint, Part::Endpoint)?,
+                        device: None,
+                        native: true,
+                        par: None,
+                        logout: None,
+                        backchannel: false,
+                        iss: IssParameter::Optional,
+                        algorithms: Vec::new(),
+                        jarm: Vec::new(),
+                        client: None,
+                        request_object: None,
+                        dpop: None,
+                    }),
+                    profiles,
+                }
             }
             Metadata::Federation(federation) => {
                 (client.key().is_some() && (client.par == Par::Pushed || client.jar == Jar::Signed))
@@ -831,10 +948,19 @@ impl Issuer {
             client_id: config.client_id.into(),
             client,
             redirect,
+            verification: config.verification,
+            tenant,
+            user_endpoint,
             fedcm: None,
             api: None,
             source,
         })
+    }
+
+    /// Whether the code exchange requires [`Exchange::user_info`] in place of [`Exchange::finish`].
+    #[must_use]
+    pub const fn uses_user_info(&self) -> bool {
+        self.user_endpoint.is_some()
     }
 
     /// The issuer identifier.
@@ -1217,8 +1343,8 @@ impl RelyingParty {
         let issuer = &mut self.issuers[at];
         let client = &issuer.client;
         (issuer.fedcm.is_none()
-            && !matches!(client.auth, Auth::Public)
-            && client.key().is_none()
+            && issuer.user_endpoint.is_none()
+            && matches!(client.auth, Auth::Basic(_) | Auth::Post(_))
             && client.tls().is_none()
             && client.par == Par::Off
             && client.dpop.is_none()
@@ -1311,7 +1437,7 @@ impl RelyingParty {
         };
         if let trust::Refresh::Fetch(ticket) = discovery {
             let url = match origin {
-                Origin::Discovery(url) => url.clone(),
+                Origin::Discovery { url, .. } => url.clone(),
                 Origin::Federation(resolver) => resolver.start(),
             };
             return Ok(fetch(ticket, url));
@@ -1414,8 +1540,8 @@ impl RelyingParty {
         let result = (|| {
             let latest = metadata.pending(ticket, now)?;
             let (value, end) = match origin {
-                Origin::Discovery(_) => (
-                    Discovered::read(&issuer.id, configured, &issuer.client, body?)?,
+                Origin::Discovery { expected, .. } => (
+                    Discovered::read(expected, configured, &issuer.client, body?)?,
                     Duration::MAX,
                 ),
                 Origin::Federation(resolver) => {
@@ -1465,6 +1591,7 @@ impl RelyingParty {
     ///
     /// # Errors
     ///
+    /// [`Error::AuthTime`] if an OAuth user profile receives a maximum age.
     /// [`Error::Issuer`] if the relying party has no issuer `issuer`. [`Error::Trust`] if the discovery document of the
     /// issuer is missing or stale: refresh it ([`Self::refresh`]). [`Error::Name`] if the display name of a sign-up is
     /// empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails the
@@ -1482,6 +1609,7 @@ impl RelyingParty {
         let issuer = self.issuer(issuer).ok_or(Error::Issuer)?;
         let endpoints = issuer.endpoints(now)?;
         endpoints.native.ok_or(Error::NativeUnavailable)?;
+        (issuer.user_endpoint.is_none() || max_age.is_none()).ok_or(Error::AuthTime)?;
         let (proposal, operation, binding, purpose) =
             self.begin(issuer, intent, max_age, issuer.state_label(), now, random)?;
         let parameters = issuer.parameters(&binding, max_age, &purpose);
@@ -1835,6 +1963,7 @@ impl Issuer {
     fn state_label(&self) -> &[u8] {
         match self.client.auth {
             Auth::Public => self.redirect.as_bytes(),
+            _ if self.user_endpoint.is_some() => b"rsauthnz.oauth.user.state.1",
             _ => STATE,
         }
     }
@@ -1856,12 +1985,14 @@ impl Issuer {
             ("response_type", text("code")),
             ("client_id", text(&self.client_id)),
             ("redirect_uri", text(&self.redirect)),
-            ("scope", text(scope)),
             ("state", text(ascii(&binding.value(self.state_label())))),
-            ("nonce", text(ascii(&binding.value(NONCE)))),
             ("code_challenge", text(ascii(&challenge))),
             ("code_challenge_method", text("S256")),
         ];
+        if self.user_endpoint.is_none() {
+            parameters.push(("scope", text(scope)));
+            parameters.push(("nonce", text(ascii(&binding.value(NONCE)))));
+        }
         if matches!(purpose, Purpose::Api { .. }) {
             parameters.push(("prompt", text("consent")));
         }
@@ -1918,7 +2049,7 @@ impl Issuer {
             return Ok(Authorization::Redirect(form.into_string()));
         };
         let assertion = self.assertion(endpoints, custody, now, random).await?;
-        let authorization = self.authenticate(&mut form, assertion.as_deref())?;
+        let authorization = cleared(|| self.authenticate(&mut form, assertion.as_ref()))?;
         // FAPI 2.0: the browser takes only the client ID and the `request_uri`.
         let mut url = start(&endpoints.authorization);
         url.pair("client_id", &self.client_id);
@@ -1974,45 +2105,54 @@ impl Issuer {
             .map_err(Error::Custody)
     }
 
-    /// The client assertion of `private_key_jwt`: a JWT of the client key for the issuer identifier, which ends after
-    /// [`ASSERTION_LIFETIME`], or `None` for a client with a secret. It reads no secret of the request, so the signature
-    /// of custody waits with no secret.
+    /// Sign the client assertion or posted secret before the request body holds any secret.
     async fn assertion(
         &self,
         endpoints: &Endpoints,
         custody: &dyn Custody,
         now: Reading,
         random: &mut ChaCha20Rng,
-    ) -> Result<Option<String>, Error> {
-        match &self.client.auth {
-            Auth::Key(key) => {
-                let name = endpoints.client.ok_or(Error::Config)?;
-                let iat = now.estimate().as_secs();
-                let exp = iat
-                    .checked_add(ASSERTION_LIFETIME.as_secs())
-                    .ok_or(Error::Time(TimeError::Overflow))?;
-                let claims = jose::object(CLIENT_CLAIMS_BYTES_MAX, |claims| {
-                    claims.member("iss").str(&self.client_id)?;
-                    claims.member("sub").str(&self.client_id)?;
-                    // FAPI 2.0: the audience is the issuer identifier alone.
-                    claims.member("aud").str(&self.id)?;
-                    claims.member("jti").str(&jose::jti(random))?;
-                    claims.member("iat").u64(iat)?;
-                    claims.member("exp").u64(exp)
-                })
-                .expect("the claims of the bounded configuration fit");
-                let header = format!(r#"{{"alg":"{name}","kid":"{}"}}"#, jose::thumbprint(&required(key)));
-                let assertion = jose::sign_with(custody, key, &header, claims.as_bytes(), random).await;
-                assertion.map(Some).map_err(Error::Custody)
+    ) -> Result<Option<SecretString>, Error> {
+        let (key, algorithm, kid, issuer) = match &self.client.auth {
+            Auth::Key(key) => (
+                key,
+                endpoints.client.ok_or(Error::Config)?,
+                jose::thumbprint(&required(key)),
+                &self.client_id,
+            ),
+            Auth::SignedPost { key, key_id, issuer } => (key, "ES256", key_id.to_string(), issuer),
+            _ => return Ok(None),
+        };
+        let header = jose::object(CLIENT_CLAIMS_BYTES_MAX, |header| {
+            header.member("alg").str(algorithm)?;
+            header.member("kid").str(&kid)
+        })
+        .map_err(|_| Error::Config)?;
+        let iat = now.estimate().as_secs();
+        let exp = iat
+            .checked_add(ASSERTION_LIFETIME.as_secs())
+            .ok_or(Error::Time(TimeError::Overflow))?;
+        let claims = jose::object(CLIENT_CLAIMS_BYTES_MAX, |claims| {
+            claims.member("iss").str(issuer)?;
+            claims.member("sub").str(&self.client_id)?;
+            claims.member("aud").str(&self.id)?;
+            if matches!(self.client.auth, Auth::Key(_)) {
+                claims.member("jti").str(&jose::jti(random))?;
             }
-            Auth::Public | Auth::Post(_) | Auth::Basic(_) | Auth::Tls(..) => Ok(None),
-        }
+            claims.member("iat").u64(iat)?;
+            claims.member("exp").u64(exp)
+        })
+        .map_err(|_| Error::Config)?;
+        let jwt = jose::sign_with(custody, key, &header, claims.as_bytes(), random)
+            .await
+            .map_err(Error::Custody)?;
+        Ok(Some(SecretString::from_string(jwt)))
     }
 
     /// Adds the client authentication of the issuer to `form`, and gives the `Authorization` field of
     /// `client_secret_basic`. With `private_key_jwt`, it adds the client assertion `assertion` ([`Self::assertion`]).
     /// Run it in [`cleared`]: `form` holds the secret.
-    fn authenticate(&self, form: &mut Form, assertion: Option<&str>) -> Result<Option<SecretVec>, Error> {
+    fn authenticate(&self, form: &mut Form, assertion: Option<&SecretString>) -> Result<Option<SecretVec>, Error> {
         match &self.client.auth {
             Auth::Public | Auth::Tls(..) => Ok(None),
             Auth::Key(_) => {
@@ -2020,32 +2160,43 @@ impl Issuer {
                     "client_assertion_type",
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 );
-                form.pair("client_assertion", assertion.ok_or(Error::Config)?);
+                form.raw("&client_assertion=");
+                form.raw(assertion.ok_or(Error::Config)?.as_str());
+                Ok(None)
+            }
+            Auth::SignedPost { .. } => {
+                form.raw("&client_secret=");
+                form.raw(assertion.ok_or(Error::Config)?.as_str());
                 Ok(None)
             }
             Auth::Post(text) => {
+                form.reserve("&client_secret=".len() + 3 * text.len());
                 form.pair("client_secret", ascii(text.as_bytes()));
                 Ok(None)
             }
             Auth::Basic(text) => {
                 // RFC 6749, section 2.3.1: the form encoding of each value, then base64 of `id:secret`.
-                let mut pair = Form::new(String::new());
+                let capacity = 3 * (self.client_id.len() + text.len()) + 1;
+                let mut pair = Form::new(String::with_capacity(capacity));
                 pair.value(&self.client_id);
                 pair.raw(":");
                 pair.value(ascii(text.as_bytes()));
-                let credentials = pair.into_string().into_bytes();
-                let mut out = vec![
-                    0;
-                    Standard
-                        .encoded_len(credentials.len())
-                        .expect("a bounded length encodes")
-                ];
+                let credentials = SecretVec::from_vec(pair.into_string().into_bytes());
+                let prefix = b"Basic ";
                 let len = Standard
-                    .encode(&credentials, &mut out)
-                    .expect("the buffer has the encoded length")
-                    .len();
-                out.truncate(len);
-                Ok(Some(SecretVec::from_vec([b"Basic ".as_slice(), &out].concat())))
+                    .encoded_len(credentials.len())
+                    .expect("a bounded length encodes");
+                let header = SecretVec::try_fill_with(prefix.len() + len, |out| {
+                    let (scheme, encoded) = out.split_at_mut(prefix.len());
+                    scheme.copy_from_slice(prefix);
+                    rscodec::with_dit(|dit| {
+                        Standard
+                            .encode_secret(dit, credentials.as_bytes(), encoded)
+                            .expect("the buffer has the encoded length");
+                    })
+                })
+                .map_err(|_| Error::Config)?;
+                Ok(Some(header))
             }
         }
     }
@@ -2076,20 +2227,23 @@ impl Issuer {
                 Auth::Basic(_) => 0,
                 Auth::Public | Auth::Tls(..) => 16 + 3 * self.client_id.len(),
                 Auth::Post(secret) => 32 + 3 * (self.client_id.len() + secret.len()),
-                Auth::Key(_) => 128 + 3 * self.client_id.len() + assertion.as_deref().map_or(0, str::len),
+                Auth::Key(_) | Auth::SignedPost { .. } => {
+                    128 + 3 * self.client_id.len() + assertion.as_ref().map_or(0, SecretString::len)
+                }
             };
             let mut form = Form::new(String::with_capacity(grant.len() + extra));
             form.raw(core::str::from_utf8(grant.as_bytes()).expect("the grant is a form"));
             if !matches!(self.client.auth, Auth::Basic(_)) {
                 form.pair("client_id", &self.client_id);
             }
-            let authorization = self.authenticate(&mut form, assertion.as_deref())?;
+            let authorization = self.authenticate(&mut form, assertion.as_ref());
+            let body = SecretVec::from_vec(form.into_string().into_bytes());
             Ok(Request {
                 url: endpoints.token.clone(),
                 tls: self.client.tls().cloned(),
-                authorization,
+                authorization: authorization?,
                 dpop,
-                body: SecretVec::from_vec(form.into_string().into_bytes()),
+                body,
             })
         })
     }
@@ -2475,8 +2629,11 @@ impl FedCmLogin<'_> {
     /// The token and time errors of [`Exchange::finish`], including [`Error::Nonce`] for another login.
     pub fn finish(&self, token: &str, now: Reading) -> Result<SignIn, Error> {
         (token.len() <= jose::TOKEN_BYTES_MAX).ok_or(Error::IdToken(jose::Error::Limit))?;
-        self.transaction
-            .verify(self.issuer, SecretVec::from_vec(token.as_bytes().to_vec()), now)
+        self.transaction.verify(
+            self.issuer,
+            IdToken(SecretVec::from_vec(token.as_bytes().to_vec())),
+            now,
+        )
     }
 }
 
@@ -2606,6 +2763,7 @@ impl Exchange {
         Presented::check(self.expected, fetched.presented).map_err(Error::Fetch)?;
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         Presented::check(self.expected, issuer.client.tls().map(TlsIdentity::hash)).map_err(Error::Fetch)?;
+        issuer.user_endpoint.is_none().ok_or(Error::Token)?;
         let bound = self.transaction.ran & Protection::Dpop.bit() != 0;
         if bound && fetched.status == 400 && refusal(fetched.body).as_deref() == Some("use_dpop_nonce") {
             if self.sent == Sent::Once {
@@ -2620,7 +2778,7 @@ impl Exchange {
         let purpose = &self.transaction.purpose;
         let reply = api::Reply::read(fetched.body, api::Source::Exchange(&self.transaction))?;
         let token = cleared(|| api::secret(reply.id_token.ok_or(Error::Token)?))?;
-        let mut sign_in = self.transaction.verify(issuer, token, now)?;
+        let mut sign_in = self.transaction.verify(issuer, IdToken(token), now)?;
         if let Purpose::Api { scope, profile } = purpose {
             issuer.api()?.check(scope, profile)?;
             sign_in.tokens = Some(reply.tokens(profile, scope, self.requested, None)?);
@@ -2629,18 +2787,30 @@ impl Exchange {
     }
 }
 
-impl Transaction {
-    fn verify(&self, issuer: &Issuer, token: SecretVec, now: Reading) -> Result<SignIn, Error> {
+/// Only a verifier inside this module can supply an identity to a transaction.
+trait IdentitySource {
+    fn verify(self, issuer: &Issuer, login: &Transaction, now: Reading) -> Result<Identity, Error>;
+}
+
+struct Identity {
+    subject: Box<str>,
+    open_id: Option<(SecretVec, Extra)>,
+}
+
+struct IdToken(SecretVec);
+
+impl IdentitySource for IdToken {
+    fn verify(self, issuer: &Issuer, login: &Transaction, now: Reading) -> Result<Identity, Error> {
+        let token = self.0;
         let latest = now.latest().map_err(Error::Time)?;
-        (latest < self.end).ok_or(Error::Expired)?;
         let text = core::str::from_utf8(token.as_bytes()).map_err(|_| Error::Token)?;
         let jwt = verify(issuer, text, Token::Id, now)?;
         let claims = jwt.claims();
         let extra = Extra::parse(jwt.jws().payload())?;
         extra.check_party(issuer, claims)?;
-        (extra.nonce.as_deref().map(str::as_bytes) == Some(self.nonce.as_slice())).ok_or(Error::Nonce)?;
+        (extra.nonce.as_deref().map(str::as_bytes) == Some(login.nonce.as_slice())).ok_or(Error::Nonce)?;
         let iat = Duration::from_secs(claims.iat.ok_or(Error::Claims)?);
-        let created = Duration::from_secs(self.created);
+        let created = Duration::from_secs(login.created);
         let skewed = |time: Duration| time.checked_add(CLOCK_SKEW_MAX).ok_or(Error::Time(TimeError::Overflow));
         let latest_allowed = skewed(latest)?;
         (skewed(iat)? >= created && iat <= latest_allowed).ok_or(Error::IssuedAt)?;
@@ -2651,7 +2821,7 @@ impl Transaction {
         auth_time
             .is_none_or(|time| time <= latest_allowed)
             .ok_or(Error::AuthTime)?;
-        if let Some(max_age) = self.max_age {
+        if let Some(max_age) = login.max_age {
             let auth_time = auth_time.ok_or(Error::AuthTime)?;
             let fresh = auth_time
                 .checked_add(max_age)
@@ -2659,15 +2829,34 @@ impl Transaction {
                 .is_some_and(|end| latest <= end);
             fresh.ok_or(Error::AuthTime)?;
         }
+        Ok(Identity {
+            subject,
+            open_id: Some((token, extra)),
+        })
+    }
+}
+
+impl Transaction {
+    fn verify(&self, issuer: &Issuer, source: impl IdentitySource, now: Reading) -> Result<SignIn, Error> {
+        (now.latest().map_err(Error::Time)? < self.end).ok_or(Error::Expired)?;
+        let Identity { subject, open_id } = source.verify(issuer, self, now)?;
+        let (assertion, id_token, extra) = match open_id {
+            Some((token, extra)) => (Assertion::IdToken, Some(token), extra),
+            None => {
+                self.max_age.is_none().ok_or(Error::AuthTime)?;
+                (Assertion::UserInfo, None, Extra::default())
+            }
+        };
         Ok(SignIn {
             registration: issuer.registration(),
-            id_token: token,
+            id_token,
             tokens: None,
             evidence: Federated {
+                assertion,
                 issuer: issuer.id.clone(),
                 subject,
                 sid: extra.sid,
-                auth_time,
+                auth_time: extra.auth_time.map(Duration::from_secs),
                 acr: extra.acr,
                 amr: extra.amr,
                 protections: Protection::ALL
@@ -2785,6 +2974,7 @@ fn refusal(body: &[u8]) -> Option<String> {
 #[derive(Default)]
 struct Extra {
     nonce: Option<String>,
+    tid: Option<Box<str>>,
     sid: Option<Box<str>>,
     logout: bool,
     azp: Option<String>,
@@ -2795,6 +2985,9 @@ struct Extra {
 
 impl Extra {
     fn check_party(&self, issuer: &Issuer, claims: &jose::Claims) -> Result<(), Error> {
+        if let Some(tenant) = &issuer.tenant {
+            (self.tid.as_ref() == Some(tenant)).ok_or(Error::Claims)?;
+        }
         match self.azp.as_deref() {
             Some(azp) => (azp == &*issuer.client_id).ok_or(Error::AuthorizedParty),
             None => (claims.aud.len() == 1).ok_or(Error::AuthorizedParty),
@@ -2810,6 +3003,8 @@ impl Extra {
             while let Some((name, mut value)) = members.next()? {
                 if name == "nonce" {
                     extra.nonce = Some(text(value.str()?)?);
+                } else if name == "tid" && value.kind()? == json::Kind::String {
+                    extra.tid = Some(text(value.str()?)?.into());
                 } else if name == "events" && value.kind()? == json::Kind::Object {
                     let mut events = value.members()?;
                     while let Some((event, mut detail)) = events.next()? {
@@ -2952,7 +3147,7 @@ impl Purpose {
 pub struct SignIn {
     evidence: Federated,
     pub(crate) registration: [u8; 32],
-    pub(crate) id_token: SecretVec,
+    pub(crate) id_token: Option<SecretVec>,
     pub(crate) tokens: Option<Tokens>,
     purpose: Purpose,
     max_age: Option<Duration>,
@@ -3016,14 +3211,25 @@ impl SignIn {
     }
 }
 
-/// The evidence of a verified ID token: the statements of the provider, and nothing that the engine derived from them.
+/// The external assertion that established the subject.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assertion {
+    /// The configured issuer signed an ID token for this client and login.
+    IdToken,
+    /// The configured HTTPS endpoint identified the bearer. No ID token was verified.
+    UserInfo,
+}
+
+/// The evidence of an external sign-in.
 /// The `acr` and the `amr` are statements of the provider: no strength and no phishing resistance comes from them. A
 /// provider identity is the pair of the issuer and the subject. An email address, a name, or a group never names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Federated {
+    /// The kind of assertion that the source verified.
+    pub assertion: Assertion,
     /// The issuer identifier, from the configuration of the transaction.
     pub issuer: Box<str>,
-    /// The subject (`sub`) of the issuer.
+    /// The subject of the issuer. This is the signed `sub` or the decimal user ID.
     pub subject: Box<str>,
     /// The provider session ID, when the verified ID token contains `sid`.
     pub sid: Option<Box<str>>,
@@ -3146,7 +3352,7 @@ pub enum Error {
     IssuedAt,
     /// The `auth_time` exceeds the clock skew into the future, or is missing or too old for the requested maximum age.
     AuthTime,
-    /// A claim of the ID token is missing, has another type, or passes its bound.
+    /// A provider claim is missing, has another type, or passes its bound.
     Claims,
     /// A transaction record has no valid form, or names an issuer that the relying party no longer has.
     Record,
@@ -3255,7 +3461,7 @@ impl fmt::Display for Error {
             Self::Nonce => f.write_str("the nonce of the ID token is not the nonce of the transaction"),
             Self::IssuedAt => f.write_str("the ID token was issued outside the transaction"),
             Self::AuthTime => f.write_str("the authentication time is missing or outside the allowed interval"),
-            Self::Claims => f.write_str("a claim of the ID token is missing or not valid"),
+            Self::Claims => f.write_str("a provider claim is missing or invalid"),
             Self::Record => f.write_str("a login transaction record is not valid"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),

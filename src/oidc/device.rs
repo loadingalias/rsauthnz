@@ -377,7 +377,7 @@ impl DevicePoll<'_> {
         (fetched.status == 200).ok_or(Error::Token)?;
         let reply = api::Reply::read(fetched.body, api::Source::Exchange(&transaction))?;
         let token = cleared(|| api::secret(reply.id_token.ok_or(Error::Token)?))?;
-        let result = transaction.verify(self.issuer, token, now);
+        let result = transaction.verify(self.issuer, super::IdToken(token), now);
         if let Err(Error::UnknownKey) = result {
             self.transaction = Some(transaction);
         }

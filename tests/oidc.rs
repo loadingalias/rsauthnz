@@ -10,6 +10,8 @@
 mod federation;
 #[path = "oidc/native.rs"]
 mod native;
+#[path = "oidc/profiles.rs"]
+mod profiles;
 #[path = "oidc/tls.rs"]
 mod tls;
 
@@ -96,6 +98,7 @@ fn config<'a>(issuer: &'a str, algorithms: &'a [Algorithm], set: &'a str) -> Con
             ClientAuth::Post("secret-b")
         }),
         redirect_uri: if a { REDIRECT_A } else { REDIRECT_B },
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: if a { ResponseMode::Query } else { ResponseMode::FormPost },
         algorithms,
         metadata: Metadata::Static {
@@ -497,6 +500,7 @@ fn a_valid_callback_gives_evidence_with_exactly_the_verified_claims() {
     assert_eq!(
         sign_in.evidence(),
         &Federated {
+            assertion: rsauthnz::oidc::Assertion::IdToken,
             issuer: A.into(),
             subject: "248289761001".into(),
             sid: None,
@@ -851,6 +855,7 @@ fn discovered(algorithms: &[Algorithm]) -> Issuer {
         client_id: "client-a",
         security: downgraded(ClientAuth::Basic("secret a")),
         redirect_uri: REDIRECT_A,
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: ResponseMode::Query,
         algorithms,
         metadata: Metadata::Discovery(FRESHNESS),
@@ -1122,6 +1127,7 @@ fn fapi(security: Security<'_>) -> Issuer {
         client_id: "client-a",
         security,
         redirect_uri: REDIRECT_A,
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: ResponseMode::Query,
         algorithms: &[Algorithm::Ed25519],
         metadata: Metadata::Discovery(FRESHNESS),

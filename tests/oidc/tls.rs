@@ -476,6 +476,7 @@ fn a_bound_api_token_requires_the_same_certificate_on_use_and_refresh() {
         .random(ChaCha20Rng::from_seed([7; 32]))
         .identity_providers(&[config], custody(), move |request| {
             let reply = match request {
+                ProviderRequest::UserInfo(_) => panic!("unexpected user information request"),
                 ProviderRequest::Get(super::JWKS_A) => ProviderReply::new(200, super::set(&[1]).into_bytes(), None),
                 ProviderRequest::Get("https://a.example/.well-known/openid-configuration") => {
                     ProviderReply::new(200, metadata("tls_client_auth").into_bytes(), None)

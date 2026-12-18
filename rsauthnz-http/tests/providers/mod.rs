@@ -161,7 +161,7 @@ impl Provider {
                 write!(response, r#"{{"token_type":"{kind}","access_token":"{}","refresh_token":"{}","expires_in":60,"id_token":"{token}"}}"#, api::ACCESS, api::REFRESH).expect("write the token response");
                 response
             }
-            ProviderRequest::Get(_) => return Err(FetchError::Transport),
+            ProviderRequest::Get(_) | ProviderRequest::UserInfo(_) => return Err(FetchError::Transport),
         };
         Ok(ProviderReply::new(200, body.into_bytes(), None))
     }
@@ -195,6 +195,7 @@ fn builder(
         issuer: B,
         client_id: "app",
         redirect_uri: "https://app.example/provider/callback/b",
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: ResponseMode::FormPost,
         security: Security {
             client_auth: ClientAuth::Basic("secret"),

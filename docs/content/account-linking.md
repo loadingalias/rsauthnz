@@ -10,8 +10,9 @@ The steps below use the explicit API.
 
 ## The model
 
-- A **provider identity** is the pair of an issuer and its subject (`sub`). An email address, a name, or a group of the
-  provider never links, finds, or recovers an account: no operation takes one.
+- A **provider identity** is the pair of an issuer and its subject.
+  The subject is the signed `sub` or the decimal ID from the [OAuth user request](provider-sign-in.md#get-the-oauth-user).
+  An email address, name or group never links, finds or recovers an account.
 - A **provider link** joins one provider identity to one account. It is a **sign-in method** of the account, as a
   passkey is. A recovery code is no sign-in method.
 - Each link has two records, as an account name has ([Manage accounts](accounts.md#the-model)):

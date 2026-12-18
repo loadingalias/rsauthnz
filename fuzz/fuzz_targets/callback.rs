@@ -43,6 +43,7 @@ fn issuer(id: &str, redirect_uri: &str, jarm: Jarm) -> Issuer {
             jarm,
         },
         redirect_uri,
+        verification: rsauthnz::oidc::Verification::Recent,
         response_mode: ResponseMode::FormPost,
         algorithms: &[Algorithm::Ed25519],
         metadata: Metadata::Static {

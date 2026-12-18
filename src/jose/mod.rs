@@ -182,6 +182,7 @@ pub struct Profile {
     algorithm: Algorithm,
     kind: Kind,
     issuer: Box<str>,
+    key_issuer_template: Option<Box<str>>,
     audience: Box<str>,
     keys: Vec<Entry>,
     limits: Limits,
@@ -206,10 +207,16 @@ impl Profile {
             algorithm,
             kind,
             issuer: issuer.into(),
+            key_issuer_template: None,
             audience: audience.into(),
             keys: Vec::new(),
             limits,
         })
+    }
+
+    /// A shared key set can contain keys restricted to another issuer.
+    pub(crate) fn restrict_key_issuer(&mut self, template: &str) {
+        self.key_issuer_template = Some(template.into());
     }
 
     /// The profile with the trusted key `key`, which a header selects with the key ID `kid`. A header with no `kid`
@@ -267,6 +274,14 @@ impl Profile {
         for jwk in jwks {
             // A SPIFFE bundle marks each key with its SVID type (SPIFFE Trust Domain and Bundle, section 4.2.2).
             let usage = if self.kind == Kind::Svid { "jwt-svid" } else { "sig" };
+            if let Some(template) = &self.key_issuer_template
+                && !jwk
+                    .issuer
+                    .is_some_and(|scope| scope == &**template || scope == &*self.issuer)
+            {
+                (!jwk.private).ok_or(Error::Key)?;
+                continue;
+            }
             if let Some(key) = jwk.key(self.algorithm, usage)? {
                 (self.keys.len() < KEYS_MAX).ok_or(Error::Limit)?;
                 self.keys.push(key);
@@ -441,6 +456,7 @@ type Entry = (Option<Box<str>>, TrustedKey);
 #[derive(Default)]
 pub(crate) struct Jwk<'a> {
     kty: Option<Str<'a>>,
+    issuer: Option<Str<'a>>,
     crv: Option<Str<'a>>,
     alg: Option<Str<'a>>,
     usage: Option<Str<'a>>,
@@ -494,6 +510,7 @@ impl<'a> Jwk<'a> {
             jwk.unreadable |= text.is_none() && (name == "alg" || name == "use");
             let slot = [
                 ("kty", &mut jwk.kty),
+                ("issuer", &mut jwk.issuer),
                 ("crv", &mut jwk.crv),
                 ("alg", &mut jwk.alg),
                 ("use", &mut jwk.usage),
@@ -865,7 +882,22 @@ pub(crate) async fn sign_with(
     let signature = custody
         .sign(handle, handle.algorithm(), input.as_bytes(), random)
         .await?;
-    Ok(compact(&input, &signature))
+    // A signed client secret must have no unprotected copy of the signature.
+    crate::clear::cleared(|| {
+        let signature = rscrypto::SecretVec::from_vec(signature);
+        let size = Url.encoded_len(signature.len()).ok_or(custody::Error::Crypto)?;
+        let mut token = input.into_bytes();
+        token.push(b'.');
+        let offset = token.len();
+        token.resize(offset.checked_add(size).ok_or(custody::Error::Crypto)?, 0);
+        rscodec::with_dit(|dit| {
+            Url.encode_secret(dit, signature.as_bytes(), &mut token[offset..])
+                .map(drop)
+        })
+        .map_err(|_| custody::Error::Crypto)?
+        .map_err(|_| custody::Error::Crypto)?;
+        Ok(String::from_utf8(token).expect("the token is base64url and dots"))
+    })
 }
 
 /// The JWS compact serialization of the signing input `input` and the signature `signature`.

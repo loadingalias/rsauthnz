@@ -1,17 +1,19 @@
 //! The contracts of JOSE under trusted profiles: the published JWS cases verify, a header can only match its profile,
 //! and the claims of a JWT hold at the time reading.
 
+#[path = "support/jwk.rs"]
+mod jwk;
 #[path = "jose/vectors.rs"]
 mod vectors;
 
 use core::time::Duration;
 
+use jwk::member;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::jose::{self, Error, Kind, Profile};
 use rsauthnz::limits::Limits;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscodec::base64::Profile::Url;
-use rscodec::json::{self, Slot};
 use rscrypto::auth::{CompositeMlDsaError, Ed25519SecretKey, MlDsa65Ed25519};
 use rscrypto::{HmacSha256, RsaPublicKey, RsaPublicKeyPolicy};
 
@@ -37,34 +39,6 @@ fn b64(bytes: &[u8]) -> String {
     let len = Url.encode(bytes, &mut out).expect("base64url").len();
     out.truncate(len);
     String::from_utf8(out).expect("ASCII")
-}
-
-/// The bytes of the base64url member `name` of the JWK `jwk`.
-fn member(jwk: &str, name: &str) -> Vec<u8> {
-    let limits = json::Limits {
-        input_bytes_max: 8192,
-        depth_max: 2,
-        string_bytes_max: 4096,
-        members_max: 16,
-        elements_max: 16,
-        number_digits_max: 16,
-    };
-    let mut scratch = [Slot::EMPTY; 40];
-    let text = json::read(jwk.as_bytes(), &limits, json::Profile::IJson, &mut scratch, |reader| {
-        let mut found = None;
-        let mut members = reader.value().members()?;
-        while let Some((key, value)) = members.next()? {
-            if key == name {
-                found = value.str()?.borrowed();
-            }
-        }
-        Ok(found)
-    })
-    .expect("a JWK")
-    .expect("the member");
-    let mut out = vec![0; Url.decoded_len(text.as_bytes()).expect("base64url")];
-    Url.decode(text.as_bytes(), &mut out).expect("base64url");
-    out
 }
 
 /// The key set of the JWKs `jwks`.
@@ -98,7 +72,7 @@ fn unsigned(header: &str) -> String {
 #[test]
 fn the_published_jws_cases_verify_under_their_profiles() {
     let cases = [
-        ("RS256", Algorithm::Rs256, vectors::RS256_KEY, vectors::RS256_TOKEN),
+        ("RS256", Algorithm::Rs256, jwk::RS256_KEY, vectors::RS256_TOKEN),
         ("ES256", Algorithm::Es256, vectors::ES256_KEY, vectors::ES256_TOKEN),
         (
             "EdDSA",
@@ -143,7 +117,7 @@ fn the_published_jws_cases_verify_under_their_profiles() {
 #[test]
 fn a_key_set_gives_the_keys_of_the_algorithm_of_its_profile() {
     // A set with an RSA and a P-256 key: each profile takes one key, so a token with no `kid` selects it.
-    let mixed = set(&[vectors::ES256_KEY, vectors::RS256_KEY]);
+    let mixed = set(&[vectors::ES256_KEY, jwk::RS256_KEY]);
     profile(Algorithm::Rs256, Kind::Jwt, &mixed)
         .expect("a profile")
         .verify(vectors::RS256_TOKEN)
@@ -163,11 +137,11 @@ fn a_key_set_gives_the_keys_of_the_algorithm_of_its_profile() {
     assert_eq!(ed.verify(vectors::ED25519_TOKEN).err(), Some(Error::Key));
     // A key set is public: a private member refuses the set.
     assert_eq!(
-        profile(Algorithm::Rs256, Kind::Jwt, &set(&[vectors::RS256_PRIVATE])).err(),
+        profile(Algorithm::Rs256, Kind::Jwt, &set(&[jwk::RS256_PRIVATE])).err(),
         Some(Error::Key)
     );
     // A key whose `alg` or `use` does not fit does not join.
-    let other = vectors::RS256_KEY.replacen('{', r#"{"use":"enc","#, 1);
+    let other = jwk::RS256_KEY.replacen('{', r#"{"use":"enc","#, 1);
     assert_eq!(
         profile(Algorithm::Rs256, Kind::Jwt, &set(&[&other]))
             .expect("a profile")
@@ -183,7 +157,7 @@ fn a_key_set_keeps_the_restrictions_of_each_key() {
         profile(Algorithm::Rs256, Kind::Jwt, &set(&[jwk]))
             .and_then(|profile| profile.verify(vectors::RS256_TOKEN).map(drop))
     };
-    let with = |member: &str| vectors::RS256_KEY.replacen('{', &format!("{{{member},"), 1);
+    let with = |member: &str| jwk::RS256_KEY.replacen('{', &format!("{{{member},"), 1);
     // The control: the key joins with a `key_ops` that permits a signature check.
     assert_eq!(verifies(&with(r#""key_ops":["verify"]"#)), Ok(()));
     // A key whose `key_ops` permits no signature check, or whose restriction the reader cannot read, does not join.
@@ -204,7 +178,7 @@ fn a_key_set_keeps_the_restrictions_of_each_key() {
         r#"{"kty":"OKP","crv":"Ed25519","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","#,
         r#""d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"}"#
     );
-    let private = set(&[vectors::RS256_KEY, okp]);
+    let private = set(&[jwk::RS256_KEY, okp]);
     assert_eq!(profile(Algorithm::Rs256, Kind::Jwt, &private).err(), Some(Error::Key));
     // The `oth` primes of a private RSA key are objects deeper than the bound of a set, so the set refuses.
     let oth = set(&[&with(r#""oth":[{"r":"AQ","d":"AQ","t":"AQ"}]"#)]);
@@ -283,7 +257,7 @@ fn a_key_set_over_128_kib_refuses() {
 
 #[test]
 fn a_header_that_does_not_match_its_profile_refuses() {
-    let rs256 = profile(Algorithm::Rs256, Kind::Jwt, &set(&[vectors::RS256_KEY])).expect("a profile");
+    let rs256 = profile(Algorithm::Rs256, Kind::Jwt, &set(&[jwk::RS256_KEY])).expect("a profile");
     let cases = [
         (r#"{"alg":"none"}"#, Error::Algorithm),
         (r#"{"alg":"ES256"}"#, Error::Algorithm),
@@ -322,7 +296,7 @@ fn a_header_that_does_not_match_its_profile_refuses() {
 fn an_hmac_token_keyed_with_the_public_key_refuses() {
     // The algorithm-confusion attack: an HS256 token whose HMAC key is the public RSA key of the profile, here its
     // RSAPublicKey DER. A verifier that takes the algorithm from the header accepts it.
-    let n = member(vectors::RS256_KEY, "n");
+    let n = member(jwk::RS256_KEY, "n");
     let public = RsaPublicKey::from_modulus_exponent_with_policy(&n, 65_537, &RSA_POLICY)
         .expect("an RSA key")
         .to_pkcs1_der();
@@ -330,7 +304,7 @@ fn an_hmac_token_keyed_with_the_public_key_refuses() {
     let input = format!("{header}.{}", b64(br#"{"iss":"joe"}"#));
     let tag = HmacSha256::mac(&public, input.as_bytes());
     let token = jose::compact(&input, tag.as_bytes());
-    let rs256 = profile(Algorithm::Rs256, Kind::Jwt, &set(&[vectors::RS256_KEY])).expect("a profile");
+    let rs256 = profile(Algorithm::Rs256, Kind::Jwt, &set(&[jwk::RS256_KEY])).expect("a profile");
     assert_eq!(rs256.verify(&token).err(), Some(Error::Algorithm));
 }
 

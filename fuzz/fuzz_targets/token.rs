@@ -40,6 +40,7 @@ impl World {
                 jarm: Jarm::Off,
             },
             redirect_uri: REDIRECT,
+            verification: rsauthnz::oidc::Verification::Recent,
             response_mode: ResponseMode::FormPost,
             algorithms: &[Algorithm::Ed25519],
             metadata: Metadata::Static {
