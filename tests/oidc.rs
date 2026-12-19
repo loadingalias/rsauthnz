@@ -8,6 +8,8 @@
 
 #[path = "oidc/federation.rs"]
 mod federation;
+#[path = "oidc/foundation.rs"]
+mod foundation;
 #[path = "oidc/native.rs"]
 mod native;
 #[path = "oidc/profiles.rs"]
