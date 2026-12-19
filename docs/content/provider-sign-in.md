@@ -100,7 +100,7 @@ Use this option for a confidential web client with bearer tokens.
 The same issuer cannot use FedCM, DPoP, mutual TLS or a provider API registration.
 
 1. After `identity_providers`, register the trusted HTTPS endpoint and the scopes that the provider requires.
-   Give 1 to 32 distinct scopes of 1 to 64 OAuth scope characters each. The client adds `openid`.
+   Give up to 32 distinct scopes of 1 to 64 OAuth scope characters each. The client adds `openid`.
 
    ```rust
    let builder = builder.provider_user_info(issuer, "https://id.example/userinfo", &["profile"])?;
@@ -174,15 +174,17 @@ The site decides who can call each API operation. A provider grant gives no perm
 
 1. After `identity_providers`, call `builder.provider_api(issuer, "https://api.example", &["invoices"])?`.
    Register one HTTPS origin per issuer. Omit the path, trailing slash and default port.
-   Allow 1 to 32 distinct OAuth scopes of 1 to 64 bytes each. Omit `openid`.
+   Allow up to 32 distinct OAuth scopes of 1 to 64 bytes each. Omit `openid`.
+   With no scope, the provider grants API access by the registration of the client.
    Select [DPoP](#choose-the-client-protections) or a [certificate binding](#use-mutual-tls) when the provider supports it.
 2. Use a site action that checks the request origin. Select the issuer and scopes on the server.
    Call `auth.provider_start(issuer, ProviderAction::Api(&["invoices"])).await?` with `rsauthnz::auth::ProviderAction`.
+   Give at least one registered scope. For a registration with no scope, give `&[]`.
    The request includes `openid`, the selected scopes and `prompt=consent`.
 3. Set the [binding cookie](#the-short-path) with `start.binding.encode()`. Stop if the encoding fails.
    Use `Site::set_cookie` with `CookieName::new("provider")` and `oidc::LOGIN_LIFETIME`.
    Send the browser to `start.address`. Use the existing callback route or `auth.provider_finish`.
-   The provider must return an access token and a positive `expires_in` in seconds.
+   The provider must return an access token. A missing `expires_in` gives the token 300 seconds. A zero refuses.
    If it returns `scope`, the set must match the request.
 4. Get `(access, account)` from `auth.session`. Select the exact issuer and subject from `auth.provider_links(&account).await?`.
    Check the site policy. Call `auth.provider_request(&access, &link, "GET", "https://api.example/invoices", None).await?`.
@@ -545,7 +547,7 @@ Discovery and federation require these fields for each enabled protection.
 | Mutual TLS client authentication | The registered method in `token_endpoint_auth_methods_supported` |
 | Certificate binding | `tls_client_certificate_bound_access_tokens: true` |
 | Signed request | The algorithm of the client key in `request_object_signing_alg_values_supported`. With `Par::Off`, also `request_parameter_supported: true` |
-| Signed response | `query.jwt` or `form_post.jwt`, as your `response_mode`, in `response_modes_supported`, and an algorithm of your list in `authorization_signing_alg_values_supported` |
+| Signed response | `jwt` or `query.jwt` for a query response, or `form_post.jwt`, in `response_modes_supported`, and an algorithm of your list in `authorization_signing_alg_values_supported` |
 
 ### Use mutual TLS
 
@@ -570,6 +572,7 @@ Import `TlsIdentity`, `TlsMethod`, `ClientAuth`, `TokenBinding`, `Presented` and
 For each pushed request, code exchange and refresh, use the exact URL from the request.
 The engine checks the ordinary endpoint even when the metadata includes a [mutual TLS endpoint alias](https://www.rfc-editor.org/rfc/rfc8705.html#section-5).
 It uses the alias only for mutual TLS. If the alias is absent, it uses the ordinary endpoint.
+A pushed request uses mutual TLS only for certificate authentication. A certificate binding needs only the token and API requests.
 With static metadata, supply the correct endpoints directly.
 The browser, discovery and key requests use their ordinary addresses without a client certificate.
 
@@ -757,7 +760,7 @@ verifies the ID token with the current keys and algorithm list of the issuer bef
 
 - The signature, under the profile of its algorithm in the list of the issuer, and the issuer, the audience, `exp`,
   and `nbf` ([Verify and sign JOSE tokens](jose.md)).
-- `azp`: for more than one audience, it must be there, and it must be the client ID.
+- `aud` and `azp`: each audience and any `azp` must be the client ID. The client trusts no other audience.
 - `iat`: not more than `CLOCK_SKEW_MAX` (60 seconds) before the start of the transaction, or after the reading.
 - `nonce`: the nonce of the transaction.
 - `sub`: 1 to 255 bytes of ASCII.
@@ -822,7 +825,7 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::UnknownKey` | No key of the fetched key set verifies the ID token. Refresh the key set with `rp.unknown_key` and finish again |
 | `Error::Token` | Check the status, JSON limits (32 KiB), token type and DPoP nonce (1 to 512 bytes). A code exchange needs an ID token. A provider API grant also needs an access token and a positive lifetime. |
 | `Error::IdToken` | The ID token refuses: the `jose::Error` gives the cause, such as `Algorithm`, `Signature`, `Issuer`, `Audience`, or `Expired` |
-| `Error::AuthorizedParty` | More than one audience and no `azp`, or an `azp` that is not the client ID |
+| `Error::AuthorizedParty` | An audience or an `azp` that is not the client ID |
 | `Error::Nonce` | The `nonce` is missing, or is not the nonce of the transaction |
 | `Error::IssuedAt` | The `iat` is outside the transaction |
 | `Error::AuthTime` | The authentication time exceeds the clock bound or fails the requested maximum age |
@@ -874,13 +877,33 @@ The links give the suite conditions, verdicts and client decisions. These result
 The client rejected each unsigned ID token before UserInfo. The suite marked those three optional cases as skipped.
 The test clock models a site that started two minutes earlier. All provider requests and token checks use live time.
 
-To repeat the run, use a disposable Linux host with Python 3, OpenSSL and `sudo -n docker`.
+To repeat the run, use a disposable Linux host with Python 3, OpenSSL and `sudo -n docker`. Start the Docker service first.
+The command runs these five plans and the [FAPI 2.0 plans](#fapi-20-relying-party-plans).
 The [driver](../../tests/oidc/foundation.py) starts the suite and MongoDB on a private Docker network.
 It writes filtered logs under `target/sanitizers/oidf/` and removes the containers and network on exit.
 
 ```sh
 cargo xtask test -p rsauthnz --test oidc --run-ignored only -E 'test(=foundation::foundation_relying_party_plans)' --no-capture
 ```
+
+### FAPI 2.0 relying party plans
+
+On 2026-12-19, the [client](../../tests/oidc/foundation.rs) passed all 117 tests of five FAPI 2.0 Final plans in suite v5.3.5.
+Each plan used `plain_fapi`, OpenID Connect, pushed requests, a simple authorization request and no grant management.
+The client and DPoP keys were ES256 in file custody. The mutual TLS key was Ed25519. The suite signed with PS256.
+
+| Plan and log | Client authentication | Token binding | Request and response | Passed |
+| --- | --- | --- | --- | ---: |
+| [Security profile](../../tests/oidc/records/2026-12-19/fapi2-security-profile-final-client-test-plan-private_key_jwt-dpop.jsonl) | `private_key_jwt` | DPoP | Plain | 23 |
+| [Security profile](../../tests/oidc/records/2026-12-19/fapi2-security-profile-final-client-test-plan-private_key_jwt-mtls.jsonl) | `private_key_jwt` | Certificate | Plain | 21 |
+| [Security profile](../../tests/oidc/records/2026-12-19/fapi2-security-profile-final-client-test-plan-mtls-dpop.jsonl) | `tls_client_auth` | DPoP | Plain | 23 |
+| [Security profile](../../tests/oidc/records/2026-12-19/fapi2-security-profile-final-client-test-plan-mtls-mtls.jsonl) | `tls_client_auth` | Certificate | Plain | 21 |
+| [Message signing](../../tests/oidc/records/2026-12-19/fapi2-message-signing-final-client-test-plan-private_key_jwt-dpop.jsonl) | `private_key_jwt` | DPoP | JAR and JARM | 29 |
+
+Each test signs up, signs in for API access, then calls the protected resource of the suite.
+Both sign-ins request only `openid`, because a plan accepts one configured scope.
+Each fault ends at the client refusal that the log names. No test was skipped. These results confer no formal certification.
+The plans did not cover ecosystem profiles, grant management, rich authorization requests or attestation-based client authentication.
 
 ### Other provider tests
 
@@ -900,7 +923,7 @@ cargo xtask test -p rsauthnz-http --test routes --run-ignored only -E 'test(=pro
 
 The [mutual TLS tests](../../tests/oidc/tls.rs) use TLS 1.3 with Ed25519 keys in file custody on macOS aarch64.
 They check both registration methods, endpoint aliases, one client signature per full handshake and certificate-bound API requests.
-The provider runs in the test process. No live provider or independent FAPI conformance suite ran for mutual TLS.
+The provider runs in the test process. The [FAPI 2.0 plans](#fapi-20-relying-party-plans) also ran `tls_client_auth` and certificate-bound tokens.
 
 The [federation tests](../../tests/oidc/federation.rs) on macOS aarch64 use controlled Ed25519 statements and client keys.
 They check automatic registration with pushed requests and signed request objects, delegation, metadata policy, fetch limits, expiry and rollback.
@@ -926,4 +949,4 @@ FAPI 2.0 protection, with client keys of a file custody of ML-DSA-65, ES256, and
 a `use_dpop_nonce` refusal, a `Bearer` token for a DPoP request, and a signed request and response. The provider of
 the tests checks each client assertion, request object, and DPoP proof with the verifiers of this crate, so these tests
 show no interoperability. The commits of the site, with the consumption of the transaction, have their own tests
-([Link provider identities to accounts](account-linking.md#support)). FAPI 2.0 conformance remains unverified.
+([Link provider identities to accounts](account-linking.md#support)). The [FAPI 2.0 plans](#fapi-20-relying-party-plans) give the conformance result.

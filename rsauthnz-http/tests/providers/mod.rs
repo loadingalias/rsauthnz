@@ -127,10 +127,11 @@ impl Provider {
                     }
                     if self.refreshes == 1 {
                         assert!(body.contains(api::REFRESH));
-                        let body = br#"{"token_type":"DPoP","access_token":"rotated","refresh_token":"replacement","expires_in":60}"#;
+                        let body = br#"{"token_type":"DPoP","access_token":"rotated","refresh_token":"re placement","expires_in":60}"#;
                         return Ok(ProviderReply::new(200, body.to_vec(), None));
                     }
-                    assert!(body.contains("refresh_token=replacement"));
+                    // RFC 6749 appendix A.17: a refresh token can hold a space.
+                    assert!(body.contains("refresh_token=re+placement"));
                     return Err(FetchError::Transport);
                 }
                 self.tokens += 1;

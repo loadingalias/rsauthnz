@@ -131,7 +131,7 @@ impl Builder {
     }
 
     /// Require the UserInfo subject to match the verified ID token before a web sign-in, sign-up or link.
-    /// Register the trusted HTTPS endpoint and 1 to 32 distinct scopes. The client adds `openid`.
+    /// Register the trusted HTTPS endpoint and up to 32 distinct scopes. The client adds `openid`.
     /// The host sends one [`ProviderRequest::UserInfo`] with a bearer token. The site saves no API grant.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -150,7 +150,7 @@ impl Builder {
     }
 
     /// Allow scoped provider API sign-in for this issuer. Register one HTTPS origin without a path.
-    /// Each of the 1 to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`.
+    /// Each of up to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///

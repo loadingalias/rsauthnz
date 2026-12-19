@@ -26,12 +26,12 @@ use super::{
 const PAR: &str = "https://mtls.example/par";
 const TOKEN: &str = "https://mtls.example/token";
 const PUSHED: &[u8] = br#"{"request_uri":"urn:example:push","expires_in":60}"#;
-const CLIENT: Usage<'_> = Usage::Identity {
+pub(super) const CLIENT: Usage<'_> = Usage::Identity {
     names: &[AltName::Dns("app.example")],
     purposes: &[Purpose::Client],
 };
 
-fn enroll(world: &mut World, id: u8) -> Handle {
+pub(super) fn enroll(world: &mut World, id: u8) -> Handle {
     ready(
         world
             .custody
@@ -40,7 +40,7 @@ fn enroll(world: &mut World, id: u8) -> Handle {
     .expect("key")
 }
 
-fn issue(world: &mut World, signer: &Handle, subject: &Handle, usage: Usage<'_>) -> Vec<u8> {
+pub(super) fn issue(world: &mut World, signer: &Handle, subject: &Handle, usage: Usage<'_>) -> Vec<u8> {
     let public = |key: &Handle| PublicKey::new(key.algorithm(), &key.public_key()).expect("public key");
     let issuer = signer.id().to_string();
     let name = subject.id().to_string();
@@ -48,9 +48,10 @@ fn issue(world: &mut World, signer: &Handle, subject: &Handle, usage: Usage<'_>)
         serial: Serial::random(&mut world.random),
         issuer: &[(Attribute::CommonName, &issuer)],
         subject: &[(Attribute::CommonName, &name)],
+        // The fixed test time and a live conformance run both fall inside.
         validity: Validity {
-            not_before: Duration::from_secs(START),
-            not_after: Duration::from_secs(START + 3600),
+            not_before: Duration::ZERO,
+            not_after: Duration::from_secs(START * 2),
         },
         key: &public(subject),
         usage,
@@ -118,7 +119,7 @@ impl Signer for Key {
     }
 }
 
-fn credentials(handle: &Handle, der: &[u8], calls: Arc<AtomicUsize>) -> Arc<SingleCredential> {
+pub(super) fn credentials(handle: &Handle, der: &[u8], calls: Arc<AtomicUsize>) -> Arc<SingleCredential> {
     let identity = Identity::from_cert_chain(vec![CertificateDer::from(der.to_vec())]).expect("identity");
     let signer = Key {
         handle: handle.clone(),
@@ -140,7 +141,7 @@ impl rustls::time_provider::TimeProvider for Clock {
     }
 }
 
-fn roots(der: &[u8]) -> RootCertStore {
+pub(super) fn roots(der: &[u8]) -> RootCertStore {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(der.to_vec())).expect("trust anchor");
     roots
@@ -428,8 +429,10 @@ fn mutual_tls_never_substitutes_an_authentication_method_key_or_endpoint() {
         ..config
     };
     configure(&mut world, bound_only, &metadata("private_key_jwt")).unwrap();
+    // A pushed request needs the certificate only for certificate authentication (RFC 8705 section 2).
     let (_, push) = world.push(11);
-    assert!(push.request().tls_identity().is_some());
+    assert_eq!(push.request().url(), "https://a.example/par");
+    assert!(push.request().tls_identity().is_none());
     assert!(
         core::str::from_utf8(push.request().body())
             .unwrap()

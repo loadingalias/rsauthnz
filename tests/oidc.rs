@@ -578,7 +578,7 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
         claims
     };
     type Change = fn(&mut serde_like::Claims);
-    let cases: [(&str, Change, Error); 12] = [
+    let cases: [(&str, Change, Error); 13] = [
         ("no sub", |claims| claims.sub = None, Error::Claims),
         ("no auth_time", |claims| claims.auth_time = None, Error::AuthTime),
         ("nonce", |claims| claims.nonce = Some("another".into()), Error::Nonce),
@@ -596,6 +596,14 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
         (
             "azp",
             |claims| claims.azp = Some("client-b".into()),
+            Error::AuthorizedParty,
+        ),
+        (
+            "untrusted audience with the client as azp",
+            |claims| {
+                claims.aud.push("client-b".into());
+                claims.azp = Some("client-a".into());
+            },
             Error::AuthorizedParty,
         ),
         (
@@ -635,9 +643,8 @@ fn each_wrong_claim_of_the_id_token_refuses_with_its_outcome() {
         let token = id_token(&provider(A).0, &fedcm);
         assert_eq!(world.fedcm_finish(&binding, &token), Err(expected), "FedCM {name}");
     }
-    // Two audiences with the client as the authorized party pass.
+    // The client as the only audience and the authorized party passes.
     let mut claims = self::claims(&login, 19);
-    claims.aud.push("client-b".into());
     claims.azp = Some("client-a".into());
     let mut exchange = world.callback_a(&login, 20).expect("a callback");
     let evidence = finish(&world.rp, &mut exchange, &claims, 20).unwrap();
@@ -1473,7 +1480,7 @@ fn a_signed_request_and_a_signed_response_run_and_a_plain_response_refuses() {
     let object = client_jwt(&client, &field(&body, "request").expect("a request object"), 10);
     assert_eq!(object.jws().typ(), Some("oauth-authz-req+jwt"));
     let payload = core::str::from_utf8(object.jws().payload()).expect("JSON").to_owned();
-    assert!(payload.contains(r#""response_mode":"query.jwt""#), "{payload}");
+    assert!(payload.contains(r#""response_mode":"jwt""#), "{payload}");
     assert!(payload.contains(r#""code_challenge_method":"S256""#), "{payload}");
     let quoted = |name: &str| {
         let (_, rest) = payload.split_once(&format!(r#""{name}":""#)).expect("a claim");

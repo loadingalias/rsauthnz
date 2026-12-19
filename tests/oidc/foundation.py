@@ -34,13 +34,22 @@ IMAGES = {
 # Basic and Form Post fix client authentication and response mode. The other three require both.
 STATIC_CLIENT = dict(client_registration="static_client", request_type="plain_http_request")
 QUERY_CLIENT = dict(STATIC_CLIENT, client_auth_type="client_secret_basic", response_mode="default")
-PLANS = {
-    "basic-certification-test-plan": (14, "query", STATIC_CLIENT),
-    "config-certification-test-plan": (6, "query", QUERY_CLIENT),
-    "formpost-basic-certification-test-plan": (14, "form_post", STATIC_CLIENT),
-    "rp-initiated-logout-rp-basic": (3, "query", QUERY_CLIENT),
-    "back-channel-logout-rp-basic": (8, "query", QUERY_CLIENT),
-}
+# The seven FAPI 2.0 RP certification names. The security profile plan fixes an unsigned request and a plain response.
+FAPI = dict(fapi_profile="plain_fapi", fapi_client_type="oidc", authorization_request_type="simple",
+            grant_management="disabled")
+SIGNED = dict(FAPI, fapi_request_method="signed_non_repudiation", fapi_response_mode="jarm")
+PLANS = [
+    ("oidcc-client-basic-certification-test-plan", 14, "query", STATIC_CLIENT),
+    ("oidcc-client-config-certification-test-plan", 6, "query", QUERY_CLIENT),
+    ("oidcc-client-formpost-basic-certification-test-plan", 14, "form_post", STATIC_CLIENT),
+    ("oidcc-client-rp-initiated-logout-rp-basic", 3, "query", QUERY_CLIENT),
+    ("oidcc-client-back-channel-logout-rp-basic", 8, "query", QUERY_CLIENT),
+    *(("fapi2-security-profile-final-client-test-plan", 23 if binding == "dpop" else 21, "query",
+       dict(FAPI, client_auth_type=auth, sender_constrain=binding))
+      for auth in ("private_key_jwt", "mtls") for binding in ("dpop", "mtls")),
+    ("fapi2-message-signing-final-client-test-plan", 29, "query",
+     dict(SIGNED, client_auth_type="private_key_jwt", sender_constrain="dpop")),
+]
 
 
 def report(*fields):
@@ -58,9 +67,13 @@ def start(stack, directory):
     stack.callback(docker, "network", "rm", network)
     gateway = docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", network)
     cert, key = directory / "cert.pem", directory / "key.pem"
-    subprocess.run(["openssl", "req", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "1",
-                    "-subj", f"/CN={SERVER}", "-addext", f"subjectAltName=DNS:{SERVER},DNS:client.example",
-                    "-keyout", key, "-out", cert], check=True, capture_output=True, timeout=15)
+    site, site_key = directory / "site.pem", directory / "site-key.pem"
+    # The Rust TLS client has no RSA and accepts no CA certificate as the server's own.
+    for out, private, kind, extra in ((cert, key, "rsa:2048", ()),
+                                      (site, site_key, "ed25519", ("-addext", "basicConstraints=critical,CA:FALSE"))):
+        subprocess.run(["openssl", "req", "-newkey", kind, "-nodes", "-x509", "-days", "1", "-subj", f"/CN={SERVER}",
+                        "-addext", f"subjectAltName=DNS:{SERVER},DNS:client.example", *extra,
+                        "-keyout", private, "-out", out], check=True, capture_output=True, timeout=15)
     options = {
         "mongodb": [],
         "server": ["--add-host", f"client.example:{gateway}", "-e", "SPRING_PROFILES_ACTIVE=dev",
@@ -70,8 +83,8 @@ def start(stack, directory):
                    "-e", "JAVA_EXTRA_ARGS=-Dopenid.mongodb.targetFeatureCompatibilityVersion=8.0",
                    "-e", "OIDC_GOOGLE_CLIENTID=google-client", "-e", "OIDC_GOOGLE_SECRET=unused",
                    "-e", "OIDC_GITLAB_CLIENTID=gitlab-client", "-e", "OIDC_GITLAB_SECRET=unused"],
-        "nginx": ["--network-alias", SERVER, "-v", f"{cert}:/etc/ssl/certs/nginx-selfsigned.crt:ro",
-                  "-v", f"{key}:/etc/ssl/private/nginx-selfsigned.key:ro"],
+        "nginx": ["--network-alias", SERVER, "-v", f"{site}:/etc/ssl/certs/nginx-selfsigned.crt:ro",
+                  "-v", f"{site_key}:/etc/ssl/private/nginx-selfsigned.key:ro"],
     }
     containers = {}
     for role, image in IMAGES.items():
@@ -83,9 +96,9 @@ def start(stack, directory):
         containers[role] = name
     address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                      containers["nginx"])
-    context = ssl.create_default_context(cafile=str(cert))
+    context = ssl.create_default_context(cafile=str(site))
 
-    def fetch(method, url, data=None, authorization=b"", limit=MAX_BODY):
+    def fetch(method, url, data=None, authorization=b"", limit=MAX_BODY, dpop=b""):
         if not url.startswith(BASE + "/"):
             raise ValueError("provider origin")
         headers = {"Accept": "text/html" if "/authorize?" in url else "application/json"}
@@ -94,6 +107,8 @@ def start(stack, directory):
                                        else "application/x-www-form-urlencoded")
         if authorization:
             headers["Authorization"] = authorization
+        if dpop:
+            headers["DPoP"] = dpop
         with closing(HTTPSConnection(SERVER, 8443, context=context, timeout=20)) as conn:
             sock = socket.create_connection((address, 8443), timeout=20)
             conn.sock = context.wrap_socket(sock, server_hostname=SERVER)
@@ -102,7 +117,7 @@ def start(stack, directory):
                 body = response.read(limit + 1)
                 if len(body) > limit or response.length:
                     raise ValueError("provider response size")
-                return response.status, response.getheader("Location"), body
+                return response.status, response.getheader("Location"), body, response.getheader("DPoP-Nonce", "")
 
     last = None
     deadline = time.monotonic() + 90
@@ -132,7 +147,8 @@ def start(stack, directory):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     listener.socket = tls.wrap_socket(listener.socket, server_side=True)
-    return fetch, listener, containers["mongodb"]
+    der = ssl.PEM_cert_to_DER_cert(site.read_text())
+    return fetch, listener, containers["mongodb"], address.encode() + b"\n" + der
 
 
 class BackChannel(BaseHTTPRequestHandler):
@@ -169,7 +185,7 @@ class Form(HTMLParser):
 
 
 def callback(fetch, address, redirect, mode):
-    status, location, body = fetch("GET", address)
+    status, location, body, _ = fetch("GET", address)
     if mode == "query" and status in (302, 303) and location and location.startswith(redirect + "?"):
         return 200, urlsplit(location).query.encode()
     if mode == "form_post" and status == 200:
@@ -217,12 +233,12 @@ def request():
         if len(part) != length:
             raise EOFError
         parts.append(part)
-    url, auth, body = parts
-    return op, url.decode(), auth, body
+    url, auth, body, dpop = parts
+    return op, url.decode(), auth, body, dpop
 
 
-def reply(status, data=b""):
-    sys.stdout.buffer.write(f"{status} {len(data)}\n".encode() + data)
+def reply(status, data=b"", nonce=""):
+    sys.stdout.buffer.write(f"{status} {len(data)} {len(nonce)}\n".encode() + data + nonce.encode())
     sys.stdout.buffer.flush()
 
 
@@ -238,12 +254,12 @@ def logout(fetch, listener, database, url, body):
         except Empty:
             return 0, b""
         reply(200, token)
-        op, code, _, _ = request()
+        op, code, _, _, _ = request()
         if op != "deliver" or code not in ("200", "400", "500"):
             raise ValueError("back-channel reply")
         listener.outbox.put(int(code), timeout=2)
         delivery.result()
-        status, location, _ = browser.result()
+        status, location, _, _ = browser.result()
     if status not in (302, 303):
         return 0, b""
     try:
@@ -253,12 +269,12 @@ def logout(fetch, listener, database, url, body):
         return 0, b""
 
 
-def exercise(fetch, listener, database, client, issuer, module, mode):
+def exercise(fetch, listener, database, client, issuer, module, mode, profile):
     origin = f"https://client.example:{listener.server_port}"
-    registration = "\n".join((module, issuer, origin, mode, client["client_secret"]))
+    registration = "\n".join((module, issuer, origin, mode, client.get("client_secret", ""), *profile))
     reply(200, registration.encode())
     for _ in range(32):
-        op, url, auth, body = request()
+        op, url, auth, body, dpop = request()
         if op == "next":
             return body.decode()
         if op == "authorize":
@@ -266,8 +282,8 @@ def exercise(fetch, listener, database, client, issuer, module, mode):
         elif op == "logout":
             reply(*logout(fetch, listener, database, url, body))
         elif op in ("GET", "POST"):
-            status, _, data = fetch(op, url, body if op == "POST" else None, auth)
-            reply(status, data)
+            status, _, data, nonce = fetch(op, url, body if op == "POST" else None, auth, dpop=dpop)
+            reply(status, data, nonce)
         else:
             raise ValueError("unknown operation")
     raise ValueError("too many client requests")
@@ -276,7 +292,7 @@ def exercise(fetch, listener, database, client, issuer, module, mode):
 def api(fetch, route, *, post=None, **params):
     query = "?" + urlencode(params) if params else ""
     method = "GET" if post is None else "POST"
-    status, _, data = fetch(method, BASE + "/api/" + route + query, post, limit=MAX_LOG)
+    status, _, data, _ = fetch(method, BASE + "/api/" + route + query, post, limit=MAX_LOG)
     if status not in (200, 201):
         report("Suite API", method, route.split("/")[0], status)
         raise ValueError("suite API")
@@ -292,8 +308,39 @@ def wait(fetch, test_id, states, seconds):
     return info
 
 
+# A FAPI 2.0 happy path ends at the protected resource. Each fault names the refusal that detects it.
+FAPI_REFUSALS = {
+    "discovery-issuer-mismatch": {"Discovered"},
+    "invalid-iss": {"IdToken(Issuer)"},
+    "invalid-missing-iss": {"IdToken(Issuer)", "IdToken(Claims)"},
+    "invalid-aud": {"IdToken(Audience)"},
+    "invalid-missing-aud": {"IdToken(Audience)", "IdToken(Claims)"},
+    "invalid-secondary-aud": {"AuthorizedParty"},
+    "invalid-null-alg": {"IdToken(Algorithm)", "IdToken(Malformed)"},
+    "invalid-alternate-alg": {"IdToken(Algorithm)"},
+    "invalid-expired-exp": {"IdToken(Expired)"},
+    "invalid-missing-exp": {"IdToken(Expired)", "IdToken(Claims)"},
+    "invalid-nonce": {"Nonce"},
+    "invalid-missing-nonce": {"Nonce"},
+    "invalid-authorization-response-iss": {"Mixup"},
+    "remove-authorization-response-iss": {"Mixup"},
+    "ensure-authorization-response-with-invalid-state-fails": {"State"},
+    "ensure-authorization-response-with-invalid-missing-state-fails": {"State"},
+    "ensure-jarm-without-iss-fails": {"Response(Issuer)", "Response(Claims)"},
+    "ensure-jarm-with-invalid-iss-fails": {"Response(Issuer)"},
+    "ensure-jarm-without-aud-fails": {"Response(Audience)", "Response(Claims)"},
+    "ensure-jarm-with-invalid-aud-fails": {"Response(Audience)"},
+    "ensure-jarm-without-exp-fails": {"Response(Expired)", "Response(Claims)"},
+    "ensure-jarm-with-expired-exp-fails": {"Response(Expired)"},
+    "ensure-jarm-with-invalid-sig-fails": {"Response(Signature)"},
+    "ensure-jarm-signature-is-not-none": {"Response(Algorithm)", "Response(Malformed)"},
+}
+
+
 # Negative tests can finish after silence. Check the client's decision independently.
-def expected(module):
+def expected(module, fapi):
+    if fapi:
+        return FAPI_REFUSALS.get(module, {"api-200"})
     if module.startswith("rp-backchannel-rpinitlogout-"):
         return {"logout-400-200"}
     if module.startswith("rp-init-logout-"):
@@ -316,11 +363,12 @@ def expected(module):
     }.get(module, {"signed-in"})
 
 
-def run_module(fetch, listener, database, plan, entry, config, mode):
+def run_module(fetch, listener, database, plan, entry, config, mode, profile):
     name = entry["testModule"]
-    if not re.fullmatch("oidcc-client-test[-a-z0-9]*", name):
+    prefix = re.match("(oidcc|fapi2-security-profile-final)-client-test-?", name)
+    if not prefix or not re.fullmatch("[-a-z0-9_]*", name):
         raise ValueError("unexpected module")
-    module = name.removeprefix("oidcc-client-test").removeprefix("-")
+    module = name[prefix.end():]
     params = {"plan": plan["id"], "test": name}
     if "variant" in entry:
         params["variant"] = json.dumps(entry["variant"])
@@ -332,7 +380,7 @@ def run_module(fetch, listener, database, plan, entry, config, mode):
     outcome = "not-started"
     if info["status"] == "WAITING":
         issuer = BASE + "/test/a/" + config["alias"] + "/"
-        outcome = exercise(fetch, listener, database, config["client"], issuer, module, mode)
+        outcome = exercise(fetch, listener, database, config["client"], issuer, module, mode, profile)
         info = wait(fetch, test_id, set(), 10)
     logs = api(fetch, "log/" + test_id)
     # Project each event onto suite condition names and verdicts. Even free text can contain credentials.
@@ -344,7 +392,7 @@ def run_module(fetch, listener, database, plan, entry, config, mode):
             events.append([src, result])
     status, result = info["status"], info["result"]
     failures = [src for src, verdict in events if verdict == "FAILURE"]
-    checked = bool(events) and not failures and status == "FINISHED" and outcome in expected(module)
+    checked = bool(events) and not failures and status == "FINISHED" and outcome in expected(module, bool(profile))
     ok = checked and result in ("PASSED", "WARNING")
     # The suite skips the optional unsigned ID token case when the client refuses the token.
     optional_skip = checked and module == "idtoken-sig-none" and result == "SKIPPED"
@@ -353,25 +401,40 @@ def run_module(fetch, listener, database, plan, entry, config, mode):
                 optional_skip=optional_skip, events=events)
 
 
-def run_plans(fetch, listener, database):
-    op, _, _, _ = request()
-    if op != "next":
+def run_plans(fetch, listener, database, site):
+    # The client gives its public key set and its TLS certificate, and it takes the address and certificate of nginx.
+    op, _, _, keys, _ = request()
+    if op != "client":
+        raise ValueError("expected the client keys")
+    jwks, _, der = keys.partition(b"\n")
+    reply(200, site)
+    if request()[0] != "next":
         raise ValueError("expected initial request")
     origin = f"https://client.example:{listener.server_port}"
+    redirect = origin + "/provider/callback/oidf"
     records = ROOT / "target/sanitizers/oidf" / secrets.token_hex(6)
     records.mkdir(parents=True)
     passed = True
-    for suffix, (count, mode, variant) in PLANS.items():
-        name = "oidcc-client-" + suffix
-        client = dict(client_id="rsauthnz", client_secret=secrets.token_urlsafe(32),
-                      redirect_uri=origin + "/provider/callback/oidf",
-                      token_endpoint_auth_method="client_secret_basic", id_token_signed_response_alg="RS256")
-        if "logout" in suffix:
-            client.update(backchannel_logout_uri=origin + "/backchannel",
-                          post_logout_redirect_uri=origin + "/provider/logged-out")
-        config = dict(client=client, alias="client" + secrets.token_hex(6), publish="none",
-                      description="OpenID Connect RP", waitTimeoutSeconds=4)
-        report("Plan", name)
+    for name, count, mode, variant in PLANS:
+        alias = "client" + secrets.token_hex(6)
+        if "fapi_profile" in variant:
+            auth, binding = variant["client_auth_type"], variant["sender_constrain"]
+            # A certificate-bound token reaches the resource only at the mutual TLS address.
+            base = f"https://{SERVER}:8444/test-mtls/a/{alias}/" if binding == "mtls" else f"{BASE}/test/a/{alias}/"
+            profile = (auth, binding, variant.get("fapi_request_method", "unsigned"),
+                       variant.get("fapi_response_mode", "plain_response"), base + "open-banking/v1.1/accounts")
+            client = dict(client_id="rsauthnz", scope="openid", redirect_uri=redirect,
+                          jwks=json.loads(jwks), certificate=ssl.DER_cert_to_PEM_cert(der))
+            record = f"{name}-{auth}-{binding}"
+        else:
+            profile, record = (), name
+            client = dict(client_id="rsauthnz", client_secret=secrets.token_urlsafe(32), redirect_uri=redirect,
+                          token_endpoint_auth_method="client_secret_basic", id_token_signed_response_alg="RS256")
+            if "logout" in name:
+                client.update(backchannel_logout_uri=origin + "/backchannel",
+                              post_logout_redirect_uri=origin + "/provider/logged-out")
+        config = dict(client=client, alias=alias, publish="none", description="OpenID Connect RP", waitTimeoutSeconds=4)
+        report("Plan", record)
         plan = api(fetch, "plan", post=json.dumps(config).encode(), planName=name, variant=json.dumps(variant))
         modules = plan["modules"]
         names = {entry["testModule"] for entry in modules}
@@ -380,13 +443,13 @@ def run_plans(fetch, listener, database):
             passed = False
         if len(modules) > 32:
             raise ValueError("module count")
-        with (records / (name + ".jsonl")).open("x") as output:
+        with (records / (record + ".jsonl")).open("x") as output:
             print(json.dumps(dict(suite="5.3.5", images=IMAGES, plan=name, id=plan["id"], variant=variant)),
                   file=output)
             for entry in modules:
-                record = run_module(fetch, listener, database, plan, entry, config, mode)
-                print(json.dumps(record), file=output, flush=True)
-                passed &= record["ok"] or record["optional_skip"]
+                result = run_module(fetch, listener, database, plan, entry, config, mode, profile)
+                print(json.dumps(result), file=output, flush=True)
+                passed &= result["ok"] or result["optional_skip"]
     return passed
 
 

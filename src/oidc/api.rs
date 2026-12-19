@@ -1,7 +1,6 @@
 //! Scoped code sign-in and requests to one trusted resource server.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -25,6 +24,8 @@ use crate::passkey;
 use crate::time::Reading;
 
 const SCOPES_MAX: usize = 32;
+/// The lifetime of an access token whose response has no `expires_in`.
+const ACCESS_LIFETIME_DEFAULT_SECS: u64 = 300;
 const METHOD_BYTES_MAX: usize = 32;
 
 pub(super) struct Profile {
@@ -33,8 +34,9 @@ pub(super) struct Profile {
     id: [u8; 32],
 }
 
+/// Up to 32 distinct scopes besides `openid`. A provider can grant API access by registration with none.
 pub(super) fn valid(scopes: &[&str]) -> bool {
-    (1..=SCOPES_MAX).contains(&scopes.len())
+    scopes.len() <= SCOPES_MAX
         && scopes
             .iter()
             .enumerate()
@@ -79,8 +81,10 @@ impl RelyingParty {
 }
 
 impl Profile {
+    /// A request names some registered scopes, or none when the registration names none.
     fn allow(&self, scopes: &[&str]) -> Result<(), Error> {
         (valid(scopes)
+            && scopes.is_empty() == self.scopes.is_empty()
             && scopes
                 .iter()
                 .all(|scope| self.scopes.iter().any(|allowed| &**allowed == *scope)))
@@ -90,17 +94,22 @@ impl Profile {
     pub(super) fn purpose(&self, scopes: &[&str]) -> Result<Purpose, Error> {
         self.allow(scopes)?;
         Ok(Purpose::Api {
-            scope: format!("openid {}", scopes.join(" ")).into(),
+            scope: request_scope(scopes),
             profile: self.id,
         })
     }
 
     pub(super) fn check(&self, scope: &str, profile: &[u8; 32]) -> Result<(), Error> {
         (self.id == *profile).ok_or(Error::Api)?;
-        let scopes = scope.strip_prefix("openid ").ok_or(Error::Api)?;
-        let parts: Vec<_> = scopes.split(' ').take(SCOPES_MAX + 1).collect();
-        self.allow(&parts)
+        let mut parts = scope.split(' ');
+        (parts.next() == Some("openid")).ok_or(Error::Api)?;
+        self.allow(&parts.take(SCOPES_MAX + 1).collect::<Vec<_>>())
     }
+}
+
+/// The `scope` parameter: `openid`, then `scopes`.
+pub(super) fn request_scope(scopes: &[&str]) -> Box<str> {
+    [&["openid"], scopes].concat().join(" ").into()
 }
 
 /// RFC 9449 section 8 requires one or more NQCHAR bytes.
@@ -190,11 +199,13 @@ impl<'a> Reply<'a> {
                 && scope.split(' ').all(|want| granted.split(' ').any(|got| got == want)))
             .ok_or(Error::Api)?;
         }
-        let age = self.expires.filter(|age| *age > 0).ok_or(Error::Token)?;
+        // RFC 6749 section 5.1 makes `expires_in` optional. Assume a short life, so a refresh or consent follows soon.
+        let age = self.expires.unwrap_or(ACCESS_LIFETIME_DEFAULT_SECS);
+        (age > 0).ok_or(Error::Token)?;
         let end = sent.as_secs().checked_add(age).ok_or(Error::Token)?;
         cleared(|| {
             let access = secret(self.access.ok_or(Error::Token)?)?;
-            let refresh = self.refresh.map(secret).transpose()?;
+            let refresh = self.refresh.map(vschar).transpose()?;
             let refresh = refresh.as_ref().map(SecretVec::as_bytes).or(old).unwrap_or_default();
             let data = [
                 profile.as_slice(),
@@ -211,7 +222,15 @@ impl<'a> Reply<'a> {
     }
 }
 
+/// A token for an HTTP field or a JWT, so with no space.
 pub(super) fn secret(value: Str<'_>) -> Result<SecretVec, Error> {
+    let secret = vschar(value)?;
+    secret.as_bytes().iter().all(u8::is_ascii_graphic).ok_or(Error::Token)?;
+    Ok(secret)
+}
+
+/// A refresh token: 1*VSCHAR, which includes the space (RFC 6749 appendix A.17). Only a form carries it.
+fn vschar(value: Str<'_>) -> Result<SecretVec, Error> {
     let mut bytes = vec![0; value.len()];
     if let Some(text) = value.borrowed() {
         bytes.copy_from_slice(text.as_bytes());
@@ -219,7 +238,7 @@ pub(super) fn secret(value: Str<'_>) -> Result<SecretVec, Error> {
         value.decode(&mut bytes).map_err(|_| Error::Token)?;
     }
     let secret = SecretVec::from_vec(bytes);
-    (!secret.is_empty() && secret.as_bytes().iter().all(u8::is_ascii_graphic)).ok_or(Error::Token)?;
+    (!secret.is_empty() && secret.as_bytes().iter().all(|byte| (b' '..=b'~').contains(byte))).ok_or(Error::Token)?;
     Ok(secret)
 }
 

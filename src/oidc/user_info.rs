@@ -1,7 +1,6 @@
 //! OAuth identifies the user. OpenID Connect checks the subject of an already verified ID token.
 
 use alloc::boxed::Box;
-use alloc::format;
 use core::fmt;
 
 use rscodec::json::{self, Profile::IJson, Slot};
@@ -55,7 +54,7 @@ impl RelyingParty {
         .ok_or(Error::Config)?;
         issuer.subject_check = Some(SubjectCheck {
             url: super::address(url, super::Part::Endpoint)?,
-            scope: format!("openid {}", scopes.join(" ")).into(),
+            scope: api::request_scope(scopes),
         });
         Ok(())
     }

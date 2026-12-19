@@ -605,11 +605,16 @@ impl Client {
         }
     }
 
-    fn tls(&self) -> Option<&TlsIdentity> {
+    /// The certificate of certificate authentication. Only it needs mutual TLS on a pushed request (RFC 8705 section 2).
+    const fn auth_tls(&self) -> Option<&TlsIdentity> {
         match &self.auth {
             Auth::Tls(_, identity) => Some(identity),
-            _ => self.certificate.as_ref(),
+            _ => None,
         }
+    }
+
+    fn tls(&self) -> Option<&TlsIdentity> {
+        self.auth_tls().or(self.certificate.as_ref())
     }
 
     /// The value of the `response_mode` parameter, or `None` for the default of the code flow: `query`.
@@ -617,7 +622,8 @@ impl Client {
         match (self.mode, self.jarm) {
             (ResponseMode::Query, Jarm::Off) => None,
             (ResponseMode::FormPost, Jarm::Off) => Some("form_post"),
-            (ResponseMode::Query, Jarm::Signed) => Some("query.jwt"),
+            // JARM section 2.3.4: `jwt` is the query for a code response. FAPI clients request it.
+            (ResponseMode::Query, Jarm::Signed) => Some("jwt"),
             (ResponseMode::FormPost, Jarm::Signed) => Some("form_post.jwt"),
         }
     }
@@ -1143,7 +1149,7 @@ impl Discovered {
                                 continue;
                             }
                             _ => {
-                                document.mode |= item == mode;
+                                document.mode |= item == mode || (mode == "jwt" && item == "query.jwt");
                                 continue;
                             }
                         };
@@ -1207,7 +1213,10 @@ impl Discovered {
         let par = match client.par {
             Par::Pushed => {
                 document.par.is_some().ok_or(Error::Unsupported(Protection::Par))?;
-                Some(direct(document.par, document.aliases.par)?)
+                Some(direct(
+                    document.par,
+                    document.aliases.par.filter(|_| client.auth_tls().is_some()),
+                )?)
             }
             Par::Off => None,
         };
@@ -2059,7 +2068,7 @@ impl Issuer {
         Ok(Authorization::Push(Pushed {
             request: Request {
                 url: par.clone(),
-                tls: self.client.tls().cloned(),
+                tls: self.client.auth_tls().cloned(),
                 authorization,
                 dpop: None,
                 body: SecretVec::from_vec(form.into_string().into_bytes()),
@@ -3011,10 +3020,10 @@ impl Extra {
         if let Some(tenant) = &issuer.tenant {
             (self.tid.as_ref() == Some(tenant)).ok_or(Error::Claims)?;
         }
-        match self.azp.as_deref() {
-            Some(azp) => (azp == &*issuer.client_id).ok_or(Error::AuthorizedParty),
-            None => (claims.aud.len() == 1).ok_or(Error::AuthorizedParty),
-        }
+        // OpenID Connect Core 3.1.3.7: refuse each audience that the client does not trust. It trusts only itself.
+        let client = &*issuer.client_id;
+        (claims.aud.iter().all(|aud| **aud == *client) && self.azp.as_deref().is_none_or(|azp| azp == client))
+            .ok_or(Error::AuthorizedParty)
     }
 
     /// Reads the claims of the verified payload `payload`.
@@ -3366,7 +3375,7 @@ pub enum Error {
     Token,
     /// The ID token refuses. The error gives the cause.
     IdToken(jose::Error),
-    /// The ID token has more than one audience and no `azp`, or an `azp` that is not the client ID.
+    /// The ID token names an audience or an `azp` other than the client ID.
     AuthorizedParty,
     /// The `nonce` of the ID token is missing, or is not the nonce of the transaction.
     Nonce,
