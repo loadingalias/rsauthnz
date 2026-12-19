@@ -62,6 +62,8 @@ def start(stack, directory):
         "server": ["--add-host", f"client.example:{gateway}", "-e", "SPRING_PROFILES_ACTIVE=dev",
                    "-e", f"BASE_URL={BASE}", "-e", f"BASE_MTLS_URL=https://{SERVER}:8444",
                    "-e", "MONGODB_HOST=mongodb",
+                   # Suite 5.3.5 otherwise requests compatibility level 6.0 when the server starts.
+                   "-e", "JAVA_EXTRA_ARGS=-Dopenid.mongodb.targetFeatureCompatibilityVersion=8.0",
                    "-e", "OIDC_GOOGLE_CLIENTID=google-client", "-e", "OIDC_GOOGLE_SECRET=unused",
                    "-e", "OIDC_GITLAB_CLIENTID=gitlab-client", "-e", "OIDC_GITLAB_SECRET=unused"],
         "nginx": ["--network-alias", SERVER, "-v", f"{cert}:/etc/ssl/certs/nginx-selfsigned.crt:ro",
