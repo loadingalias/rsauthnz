@@ -30,12 +30,16 @@ IMAGES = {
     "server": REGISTRY + "@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961",
     "nginx": REGISTRY + "/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d",
 }
+# The API rejects a setting that the plan fixes, even if both values agree.
+# Basic and Form Post fix client authentication and response mode. The other three require both.
+STATIC_CLIENT = dict(client_registration="static_client", request_type="plain_http_request")
+QUERY_CLIENT = dict(STATIC_CLIENT, client_auth_type="client_secret_basic", response_mode="default")
 PLANS = {
-    "basic-certification-test-plan": 14,
-    "config-certification-test-plan": 6,
-    "formpost-basic-certification-test-plan": 14,
-    "rp-initiated-logout-rp-basic": 3,
-    "back-channel-logout-rp-basic": 8,
+    "basic-certification-test-plan": (14, "query", STATIC_CLIENT),
+    "config-certification-test-plan": (6, "query", QUERY_CLIENT),
+    "formpost-basic-certification-test-plan": (14, "form_post", STATIC_CLIENT),
+    "rp-initiated-logout-rp-basic": (3, "query", QUERY_CLIENT),
+    "back-channel-logout-rp-basic": (8, "query", QUERY_CLIENT),
 }
 
 
@@ -357,9 +361,8 @@ def run_plans(fetch, listener, database):
     records = ROOT / "target/sanitizers/oidf" / secrets.token_hex(6)
     records.mkdir(parents=True)
     passed = True
-    for suffix, count in PLANS.items():
+    for suffix, (count, mode, variant) in PLANS.items():
         name = "oidcc-client-" + suffix
-        mode = "form_post" if suffix.startswith("formpost") else "query"
         client = dict(client_id="rsauthnz", client_secret=secrets.token_urlsafe(32),
                       redirect_uri=origin + "/provider/callback/oidf",
                       token_endpoint_auth_method="client_secret_basic", id_token_signed_response_alg="RS256")
@@ -368,8 +371,6 @@ def run_plans(fetch, listener, database):
                           post_logout_redirect_uri=origin + "/provider/logged-out")
         config = dict(client=client, alias="client" + secrets.token_hex(6), publish="none",
                       description="OpenID Connect RP", waitTimeoutSeconds=4)
-        variant = dict(client_registration="static_client", request_type="plain_http_request",
-                       client_auth_type="client_secret_basic")
         report("Plan", name)
         plan = api(fetch, "plan", post=json.dumps(config).encode(), planName=name, variant=json.dumps(variant))
         modules = plan["modules"]
