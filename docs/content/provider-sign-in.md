@@ -154,6 +154,7 @@ The route selects the issuer. The site checks its signature, issuer, audience, t
 A `nonce` refuses. The interval from `iat` to `exp` must be positive and at most five minutes.
 The token must still be valid at each commit. The site allows up to 60 seconds of issuer clock skew.
 For a new logout, `iat` less the skew must be later than the [replay floor](restore.md).
+The memory store sets this floor on every start. It can refuse a valid logout during the first minute after startup.
 
 A `sid` selects only sessions of that provider session ID. A supplied `sub` must agree.
 Only a token without `sid` can select all sessions of its `sub`. Both lookups stay within one issuer and client.
@@ -855,7 +856,33 @@ They cover Google, Entra, Apple, GitHub and an additional OpenID Connect registr
 They give no live interoperability result for those providers. Sign in with Apple needs a separate run with a registered key.
 
 The [UserInfo test](../../rsauthnz-http/tests/providers/mod.rs) checks the order of verification and the subject match with controlled responses.
-It gives no OpenID Foundation conformance result.
+
+### OpenID Connect relying party plans
+
+On 2026-12-19, the [client](../../tests/oidc/foundation.rs) passed all required tests in five [OpenID Foundation suite v5.3.5](https://gitlab.com/openid/conformance-suite/-/tags/release-v5.3.5) plans.
+The run used Ubuntu 26.04.1 arm64, static registration, the authorization code flow, `client_secret_basic`, RS256 and the [UserInfo subject check](#check-the-openid-connect-userinfo-subject).
+The links give the suite conditions, verdicts and client decisions. These results confer no formal certification.
+
+| Plan and log | Passed | Optional skips |
+| --- | ---: | ---: |
+| [Basic](../../tests/oidc/records/2026-12-19/oidcc-client-basic-certification-test-plan.jsonl) | 13 | 1 |
+| [Config](../../tests/oidc/records/2026-12-19/oidcc-client-config-certification-test-plan.jsonl) | 5 | 1 |
+| [Form Post Basic](../../tests/oidc/records/2026-12-19/oidcc-client-formpost-basic-certification-test-plan.jsonl) | 13 | 1 |
+| [RP-initiated logout](../../tests/oidc/records/2026-12-19/oidcc-client-rp-initiated-logout-rp-basic.jsonl) | 3 | 0 |
+| [Back-channel logout](../../tests/oidc/records/2026-12-19/oidcc-client-back-channel-logout-rp-basic.jsonl) | 8 | 0 |
+
+The client rejected each unsigned ID token before UserInfo. The suite marked those three optional cases as skipped.
+The test clock models a site that started two minutes earlier. All provider requests and token checks use live time.
+
+To repeat the run, use a disposable Linux host with Python 3, OpenSSL and `sudo -n docker`.
+The [driver](../../tests/oidc/foundation.py) starts the suite and MongoDB on a private Docker network.
+It writes filtered logs under `target/sanitizers/oidf/` and removes the containers and network on exit.
+
+```sh
+cargo xtask test -p rsauthnz --test oidc --run-ignored only -E 'test(=foundation::foundation_relying_party_plans)' --no-capture
+```
+
+### Other provider tests
 
 The [native tests](../../tests/oidc/native.rs) check IPv4, IPv6, claimed HTTPS, device polling, nonce rejection and account commits.
 The [Keycloak test](../../rsauthnz-http/tests/providers/keycloak.rs) passed with Keycloak 26.8.2 on Ubuntu 26.04.1 arm64.

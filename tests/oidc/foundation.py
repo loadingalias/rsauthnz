@@ -180,7 +180,7 @@ def callback(fetch, address, redirect, mode):
 
 
 def check_return(database, uri, state, location):
-    if not location or not location.startswith(uri + "?"):
+    if not location or location.partition("?")[0] != uri or "#" in location:
         return 0
     # Run the shipped browser module in the JavaScript runtime of the database image.
     # Only browser effects come from the host. The module checks the returned state.

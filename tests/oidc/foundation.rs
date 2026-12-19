@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use rsauthnz::account::Name;
 use rsauthnz::auth::{Auth, Error as Failure, ProviderAction, ProviderReply, ProviderRequest};
 use rsauthnz::client::Client;
-use rsauthnz::oidc::Verification;
+use rsauthnz::oidc::{CLOCK_SKEW_MAX, Verification};
 use rsauthnz_conformance::memory;
 
 use super::{
@@ -122,8 +122,25 @@ fn run(peer: &Arc<Mutex<Host>>, registration: &str) -> Result<String, SiteError>
         Box::pin(async move { reply })
     })?;
     let builder = builder.provider_user_info(issuer, &format!("{issuer}userinfo"), &["profile"])?;
-    let store = Memory::new(Schedule::None).with_clock(Arc::new(now));
-    let site = ready(builder.build(store, &custody(), now))?;
+    // A fresh memory store rejects logout tokens inside its startup replay window.
+    // Model an established site. All provider traffic uses the live clock.
+    let time = now();
+    let start = time
+        .estimate()
+        .checked_sub(CLOCK_SKEW_MAX.checked_mul(2).unwrap())
+        .unwrap();
+    let setup = Arc::new(Mutex::new(Some(Reading::new(
+        start,
+        time.bound(),
+        ReadingSource::Caller,
+    ))));
+    let clock = {
+        let setup = Arc::clone(&setup);
+        move || setup.lock().unwrap().unwrap_or_else(now)
+    };
+    let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
+    let site = ready(builder.build(store, &custody(), clock))?;
+    *setup.lock().unwrap() = None;
     let name = Name::new("alice").unwrap();
     let login = |action| {
         let start = ready(site.provider_start(issuer, action))?;
