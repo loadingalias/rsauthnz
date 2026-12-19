@@ -13,7 +13,7 @@ use crate::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use crate::cli::Call;
 use crate::credential::Serial;
 use crate::id::{Human, Id};
-use crate::local::enroll::{CliId, Request, Status};
+use crate::local::enroll::{CliId, Device, Request, Status};
 use crate::local::{self, Admitted, Offer};
 use crate::passkey;
 use crate::session::Access;
@@ -224,6 +224,40 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 manage::artifact(&mut slot, (proposal, plan), now, |bytes| Some(bytes.to_vec())).await
             }
         }
+    }
+
+    /// The connected CLIs of the account of `access`, on one bounded page.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One paired session read and one page of at most 17 records.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoIssuer`] with no issuer key. [`Error::Local`] if the session ended or a record is not valid.
+    /// [`Error::Store`] if a read fails.
+    pub async fn clis(&self, access: &Access) -> Result<Vec<Device>, Error<<S as Store>::Error>> {
+        let loaded = self.verifiers()?;
+        Ok(loaded.cli.account_clis(&mut self.store(), access, self.now()).await?)
+    }
+
+    /// The end of the CLI `serial` of the account of `access`, with a fresh user verification. The account keeps its
+    /// other CLIs, and the next call of the ended CLI refuses.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One paired read and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoIssuer`] with no issuer key, and [`Error::Account`] with no fresh user verification. [`Error::Local`]
+    /// if the account has no such live CLI. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn disconnect_cli(&self, access: &Access, serial: Serial) -> Result<(), Error<<S as Store>::Error>> {
+        let loaded = self.verifiers()?;
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let operation = OperationId::random(random);
+        let (proposal, plan) = loaded.cli.disconnect(store, &fresh, serial, now, operation).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
     }
 
     /// The admission of the call `call` of a bound CLI, with its credential `credential` and its proof `proof`, for a

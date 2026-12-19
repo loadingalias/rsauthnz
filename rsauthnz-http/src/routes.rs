@@ -48,6 +48,8 @@
 //! | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, after the commit |
 //! | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 //! | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
+//! | `GET /clis` | | `{"clis":[{"serial":…,"name":…,"fingerprint":…,"expires":…}]}`: the live CLIs of the account, with the serial and the key fingerprint in base64url, and the end in seconds since the Unix epoch |
+//! | `POST /clis/disconnect` | `{"serial":…}` | `{}`: the CLI ends, and its next call refuses. Needs a fresh user verification |
 //! | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}` | The device authorization response, with the page [`AGENT_PAGE`]. With no loopback address, it needs [`Builder::remote_agents`](rsauthnz::auth::Builder::remote_agents) |
 //! | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, `{}` after the commit of the identity |
 //! | `POST /agents/offer` | `{}` | `{"code":…}` after the commit: a pairing code that the person gives the agent. Needs a fresh user verification |
@@ -230,6 +232,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/cli/finish" => self.cli_finish(&request).await,
             "/cli/credential" => self.cli_credential(&request).await,
             "/cli/challenge" => self.cli_challenge(&request).await,
+            "/clis" if get => self.clis(&request).await,
+            "/clis/disconnect" => self.disconnect_cli(&request).await,
             "/agents/enroll" => self.agent_enroll(&request).await,
             "/agents/finish" => self.agent_finish(&request).await,
             "/agents/offer" => self.agent_offer(&request).await,

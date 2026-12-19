@@ -1,5 +1,6 @@
 //! A person approves the real native CLI. With its device code, a committed finish loses its response, and the CLI
-//! recovers and proves possession. On the loopback interface, the browser brings the redirect code to the CLI.
+//! recovers and proves possession. After a disconnect, its next call refuses. On the loopback interface, the browser
+//! brings the redirect code to the CLI.
 #![cfg(feature = "native-custody")]
 
 #[cfg(test)]
@@ -30,7 +31,7 @@ use rsauthnz_conformance::suite::Fault;
 use support::{Browser, Site, member};
 
 #[tokio::test]
-async fn browser_approval_requires_fresh_verification_and_the_native_cli_recovers_a_lost_finish() {
+async fn approval_and_disconnect_require_fresh_verification_and_the_native_cli_recovers_a_lost_finish() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("loopback listener");
@@ -156,10 +157,11 @@ async fn browser_approval_requires_fresh_verification_and_the_native_cli_recover
         format!("Approved account alice ({id})\nStatus admitted for {id}\n")
     );
 
-    let output = tokio::task::spawn_blocking(move || Command::new(cli).arg("status").arg(directory).output())
-        .await
-        .expect("the second process")
-        .expect("run status");
+    let status = || {
+        let directory = directory.clone();
+        tokio::task::spawn_blocking(move || Command::new(cli).arg("status").arg(directory).output())
+    };
+    let output = status().await.expect("the second process").expect("run status");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(
         *requests.lock().expect("requests"),
@@ -169,6 +171,28 @@ async fn browser_approval_requires_fresh_verification_and_the_native_cli_recover
         String::from_utf8_lossy(&output.stdout),
         format!("Status admitted for {id}\n")
     );
+
+    // The account page lists the CLI. Its end needs a fresh user verification, and its next call then refuses.
+    let listed = site.send(&mut browser, "GET", "/clis", b"").await.body;
+    let name = format!(r#""name":"Alice laptop","fingerprint":"{fingerprint}""#);
+    assert!(listed.contains(&name), "{listed}");
+    let (_, rest) = listed.split_once(r#""serial":""#).expect("a serial");
+    let disconnect = format!(r#"{{"serial":"{}"}}"#, rest.split_once('"').expect("a serial").0);
+    site.advance(age);
+    let stale = site
+        .send(&mut browser, "POST", "/clis/disconnect", disconnect.as_bytes())
+        .await;
+    assert_eq!(stale.body, r#"{"recovery":"verify"}"#);
+    let kept = status().await.expect("the third process").expect("run status");
+    assert!(kept.status.success(), "{}", String::from_utf8_lossy(&kept.stderr));
+    site.sign_in(&mut browser, &passkey, handle).await;
+    site.post(&mut browser, "/clis/disconnect", disconnect.as_bytes()).await;
+    assert_eq!(
+        site.send(&mut browser, "GET", "/clis", b"").await.body,
+        r#"{"clis":[]}"#
+    );
+    let ended = status().await.expect("the fourth process").expect("run status");
+    assert!(!ended.status.success(), "{}", String::from_utf8_lossy(&ended.stdout));
 }
 
 /// A CLI on this computer listens on the loopback interface and opens the approval page with its code. The approval

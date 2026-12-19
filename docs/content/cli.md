@@ -110,8 +110,12 @@ shows both flows.
 
 ### List and disconnect a CLI
 
-Call `authority.account_clis(store, &access, now)` to list the signed-in account's CLIs. Show each name, public-key fingerprint, and expiry.
-To disconnect one, get fresh user verification. Submit the proposal and plan from `authority.disconnect(store, &fresh, serial, now, operation)`.
+With the route set, `GET /clis` lists the CLIs of the signed-in account, and `POST /clis/disconnect` with
+`{"serial":…}` ends one ([HTTP binding](http-binding.md#the-route-set)). In process, call `auth.clis(&access)` and
+`auth.disconnect_cli(&access, serial)`. Show each name, public-key fingerprint, and expiry.
+A disconnect needs fresh user verification. Without it, the route answers `{"recovery":"verify"}` and ends nothing.
+With a local authority, call `authority.account_clis(store, &access, now)`. To disconnect, submit the proposal and plan
+from `authority.disconnect(store, &fresh, serial, now, operation)`.
 After it commits, the selected CLI cannot receive a challenge, reissue its credential, or complete a pending call.
 Either account recovery policy disconnects all earlier CLIs and ends their unfinished approvals. Each CLI needs a new browser approval after an upgrade from A208.
 

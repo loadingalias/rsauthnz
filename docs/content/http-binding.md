@@ -67,6 +67,8 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, only after the commit |
 | `POST /cli/credential` | CBOR `[account, serial, holder]` | CBOR bytes: a new credential of the bound CLI |
 | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
+| `GET /clis` | | `{"clis":[{"serial":…,"name":…,"fingerprint":…,"expires":…}]}`: the live CLIs of the account, with the serial and the key fingerprint in base64url, and the end in seconds since the Unix epoch |
+| `POST /clis/disconnect` | `{"serial":"…"}` | `{}`: the CLI ends, and its next challenge or credential refuses. Needs a fresh user verification |
 | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}`, and for a hosted agent `"token"`, or `"credential"` and `"proof"` | The device authorization response, whose page is `/agent` (`routes::AGENT_PAGE`). A token needs `Builder::platform` for its issuer, and a credential needs `Builder::workloads` ([Bootstrap a hosted agent](agent-enrollment.md#bootstrap-a-hosted-agent-from-its-workload)). An enrollment with no loopback address and no workload needs `Builder::remote_agents(Remote::ShownCode)` |
 | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, and `{}` after the commit of the agent identity |
 | `POST /agents/offer` | `{}` | `{"code":…}` after the commit: a pairing code that the person gives their agent. Needs a fresh user verification |

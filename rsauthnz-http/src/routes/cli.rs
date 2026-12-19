@@ -14,7 +14,7 @@ use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 
-use super::{BODY_BYTES_MAX, Routes, done, fields, problem, refuse, reply};
+use super::{BODY_BYTES_MAX, Routes, base64url, done, fields, problem, refuse, reply};
 use crate::response::cbor as cbor_reply;
 use crate::{Problem, machine_cbor};
 
@@ -124,6 +124,39 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (id, holder) = (identity(&account, &serial)?, holder.try_into().map_err(|_| refuse())?);
         let challenge = self.auth.cli_challenge(&id, holder).await.map_err(problem)?;
         output(&Value::Bytes(&challenge))
+    }
+
+    /// The connected CLIs of the account of the session.
+    pub(super) async fn clis<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let (access, _) = self.session(request).await?;
+        let devices = self.auth.clis(&access).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("clis").array(|items| {
+                    for device in &devices {
+                        items.item().object(|item| {
+                            item.member("serial").base64url(&device.serial.0.to_bytes())?;
+                            item.member("name").str(&device.name)?;
+                            item.member("fingerprint").base64url(&device.fingerprint)?;
+                            item.member("expires").u64(device.expires.as_secs())
+                        })?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+    }
+
+    /// The end of one CLI of the account of the session, after a fresh user verification.
+    pub(super) async fn disconnect_cli<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [serial] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["serial"])?;
+        let serial = Serial(Stamp::from_bytes(&base64url(&serial)?).ok_or_else(refuse)?);
+        let (access, _) = self.session(request).await?;
+        self.auth.disconnect_cli(&access, serial).await.map_err(problem)?;
+        Ok(done())
     }
 
     /// The session of a browser route of the CLI. A request with no session asks for a sign-in.
