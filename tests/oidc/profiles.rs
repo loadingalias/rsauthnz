@@ -229,6 +229,16 @@ fn basic_authentication_clears_both_the_client_secret_and_the_encoded_header() {
 
 #[test]
 fn a_signed_client_secret_leaves_no_signature_in_freed_memory() {
+    // A growing decoder can free a copy of the signature before the scan. A compact JWT needs no form escapes.
+    fn signature(request: &super::Request) -> &[u8] {
+        let form = core::str::from_utf8(request.body()).unwrap();
+        let secret = form
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("client_secret="))
+            .unwrap();
+        secret.rsplit_once('.').unwrap().1.as_bytes()
+    }
+
     let key = client_key(b"apple-client-key", Algorithm::Es256);
     let apple = Config::apple("client", REDIRECT_A, "ABC123TEAM", "ABCD123456", &key, FRESHNESS);
     let mut world = oidc(&apple, APPLE);
@@ -241,17 +251,9 @@ fn a_signed_client_secret_leaves_no_signature_in_freed_memory() {
         world.request(&mut exchange, 20)
     };
     let first = request();
-    let secret = field(core::str::from_utf8(first.body()).unwrap(), "client_secret").unwrap();
-    let signature = secret.rsplit_once('.').unwrap().1;
-    scan_for(signature.as_bytes());
-    let leaked = scan::freed_with_key(|| {
-        let next = request();
-        assert!(
-            next.body()
-                .windows(signature.len())
-                .any(|part| part == signature.as_bytes())
-        );
-    });
+    let expected = signature(&first);
+    scan_for(expected);
+    let leaked = scan::freed_with_key(|| assert!(signature(&request()) == expected));
     assert_eq!(leaked, 0);
 }
 
