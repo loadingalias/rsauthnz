@@ -1188,15 +1188,29 @@ actions Proof GroupRestore ProofStepRestoreJobs
         let mut fixture = CheckerFixture::new();
         fixture.job("late", "time.sleep(60)", "NoError", 0);
         let (profile, out) = fixture.jobs[0].clone();
-        let result = fixture
+        let run = fixture
             .checkers
-            .run_native(&profile, &out, core::time::Duration::from_millis(500));
+            .start_native(&profile, &out)
+            .map_err(|error| error.message)
+            .expect("start checker");
+        // The cap can expire before the child writes its first event.
+        let pid = run.child.id();
+        let result = run.wait(core::time::Duration::from_millis(500));
         assert!(
             matches!(&result, Err(error) if error.message.contains("exceeded its cap")),
             "{:?}",
             result.map_err(|error| error.message)
         );
-        fixture.assert_reaped();
+        assert_reaped(&pid.to_string());
+    }
+
+    #[cfg(unix)]
+    fn assert_reaped(pid: &str) {
+        let probe = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .output()
+            .expect("probe child");
+        assert!(!probe.status.success(), "checker {pid} remains after its run");
     }
 
     #[cfg(unix)]
@@ -1304,11 +1318,7 @@ actions Proof GroupRestore ProofStepRestoreJobs
         fn assert_reaped(&self) {
             for line in self.events().lines().filter(|line| line.starts_with("start ")) {
                 let pid = line.split_whitespace().nth(2).expect("child PID");
-                let probe = std::process::Command::new("kill")
-                    .args(["-0", pid])
-                    .output()
-                    .expect("probe child");
-                assert!(!probe.status.success(), "checker {pid} remains after its aggregate");
+                assert_reaped(pid);
             }
         }
     }

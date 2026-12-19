@@ -754,28 +754,8 @@ impl Checkers {
         if induction::is_step(profile)? {
             induction::run(self, profile, out)
         } else {
-            self.run_native(profile, out, core::time::Duration::from_secs(PROFILE_SECONDS))
-        }
-    }
-
-    /// At the cap, kill the checker and fail. Each checker is the direct child:
-    /// TLC is java, and apalache-mc replaces itself with java through `exec`.
-    fn run_native(&self, profile: &Profile, out: &Path, cap: core::time::Duration) -> Result<(), Failure> {
-        let mut run = self.start_native(profile, out)?;
-        loop {
-            let status = run
-                .child
-                .try_wait()
-                .map_err(|error| Failure::new(format!("{}: cannot wait for checker: {error}", profile.name)))?;
-            if let Some(status) = status {
-                return run.finish(status);
-            }
-            if run.started.elapsed() >= cap {
-                let reason = format!("{}: exceeded its cap of {} seconds", profile.name, cap.as_secs());
-                run.cancel(&reason)?;
-                return Err(Failure::new(reason));
-            }
-            std::thread::sleep(core::time::Duration::from_millis(20));
+            self.start_native(profile, out)?
+                .wait(core::time::Duration::from_secs(PROFILE_SECONDS))
         }
     }
 
@@ -857,6 +837,26 @@ impl Checkers {
 }
 
 impl NativeRun {
+    /// At the cap, kill the checker and fail. Each checker is the direct child:
+    /// TLC is java, and apalache-mc replaces itself with java through `exec`.
+    fn wait(mut self, cap: core::time::Duration) -> Result<(), Failure> {
+        loop {
+            let status = self
+                .child
+                .try_wait()
+                .map_err(|error| Failure::new(format!("{}: cannot wait for checker: {error}", self.profile.name)))?;
+            if let Some(status) = status {
+                return self.finish(status);
+            }
+            if self.started.elapsed() >= cap {
+                let reason = format!("{}: exceeded its cap of {} seconds", self.profile.name, cap.as_secs());
+                self.cancel(&reason)?;
+                return Err(Failure::new(reason));
+            }
+            std::thread::sleep(core::time::Duration::from_millis(20));
+        }
+    }
+
     fn finish(self, status: ExitStatus) -> Result<(), Failure> {
         let Self {
             profile,
