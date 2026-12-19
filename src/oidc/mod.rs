@@ -369,7 +369,7 @@ pub enum Jar {
 /// ([JARM](https://openid.net/specs/oauth-v2-jarm-final.html)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Jarm {
-    /// The response is a JWT of the keys of the issuer, in the response mode `query.jwt` or `form_post.jwt`.
+    /// The response is a JWT of the keys of the issuer, in the response mode `jwt` (a query) or `form_post.jwt`.
     Signed,
     /// The response is its parameters. The default.
     Off,
@@ -2739,7 +2739,7 @@ impl Exchange {
     /// Verifies the token response `fetched` with the current keys of the issuer in `rp` at `now`, and gives the
     /// sign-in. The response is `200` with a JSON object that has an `id_token` and a `token_type` of `DPoP` for a
     /// request with a DPoP proof, or `Bearer`. The ID token is verified with the keys of the issuer, under its algorithm
-    /// list, before any claim is used: `iss`, `aud` (with `azp` for more than one audience), `exp`, `nbf`, `iat` within
+    /// list, before any claim is used: `iss`, `aud` and `azp` (only the client ID), `exp`, `nbf`, `iat` within
     /// [`CLOCK_SKEW_MAX`] of the transaction and of `now`, the `nonce` of the transaction, `sub`, and `auth_time`
     /// against the maximum age of the start. The site seals the ID token for logout.
     /// Only an explicit API sign-in retains access and refresh tokens for its commit.
