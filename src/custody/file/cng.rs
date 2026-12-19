@@ -36,9 +36,10 @@ const TAG: u64 = 16;
 /// under DPAPI-NG. Available with the feature `native-custody`, on Windows.
 ///
 /// A key of [`Algorithm::MlDsa65EcdsaP256`] is two native keys of the Microsoft Software Key Storage Provider: its
-/// ML-DSA-65 half and its P-256 half. The provider never gives a private key, and VBS isolates each key where the host
-/// runs VBS. The provider names them `rsauthnz-<tag>-ml-dsa-65` and `rsauthnz-<tag>-p-256`. The tag is 16 random bytes
-/// in hexadecimal, so two custodies of one user never share a key. The custody signs each half in the provider, and
+/// ML-DSA-65 half and its P-256 half. The provider never gives a private key. The custody requires VBS for new keys
+/// when the provider can isolate both halves with VBS. The provider names them `rsauthnz-<tag>-ml-dsa-65` and
+/// `rsauthnz-<tag>-p-256`. The tag is 16 random bytes in hexadecimal, so two custodies of one user never share a key.
+/// The custody signs each half in the provider, and
 /// rscrypto verifies the composite before the custody gives it. Such a key cannot leave the custody, so a move leaves
 /// it behind ([`Error::Bound`]), and the destination makes a new one ([`crate::export`]).
 ///

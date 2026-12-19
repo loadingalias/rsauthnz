@@ -37,10 +37,10 @@ fn verifies(handle: &Handle, message: &[u8], signature: &[u8]) -> bool {
     handle.verify(message, signature, &mut SignatureBudget::new(&Limits::default())) == Ok(true)
 }
 
-/// Whether the OS gives a TPM to the process: Plug and Play has a security device, the TPM, with the status OK.
+/// Windows can report other security devices on a host without a TPM. Ask the TPM service for presence.
 #[cfg(windows)]
 fn given() -> bool {
-    let given = powershell("[bool](Get-PnpDevice -Class SecurityDevices -Status OK -ErrorAction SilentlyContinue)");
+    let given = powershell("(Get-Tpm -ErrorAction Stop).TpmPresent");
     assert!(given == "True" || given == "False", "{given}");
     given == "True"
 }

@@ -22,7 +22,7 @@ type Object = usize;
 pub(super) const SOFTWARE: &str = "Microsoft Software Key Storage Provider";
 /// `MS_PLATFORM_CRYPTO_PROVIDER`: the provider of the TPM.
 pub(super) const PLATFORM: &str = "Microsoft Platform Crypto Provider";
-/// `NCRYPT_PREFER_VBS_FLAG`: the provider isolates the key with VBS where the host runs VBS.
+/// `NCRYPT_PREFER_VBS_FLAG`: prefer VBS if the provider supports it for this key.
 pub(super) const PREFER_VBS: u32 = 0x0001_0000;
 /// `NCRYPT_REQUIRE_VBS_FLAG`: the provider isolates the key with VBS, or refuses to make it.
 pub(super) const REQUIRE_VBS: u32 = 0x0002_0000;

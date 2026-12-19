@@ -277,10 +277,13 @@ random bytes in hexadecimal, which the key file holds, so two custodies of one u
 "Microsoft Software Key Storage Provider" -key` lists them. A crash during an enroll can leave two keys with no key
 file. Delete such a key with `certutil -csp "Microsoft Software Key Storage Provider" -delkey <name>`.
 
-Where the host runs virtualization-based security (VBS), the provider can isolate each key from the rest of Windows.
-`CngCustody::open` makes one ephemeral key of each half to learn whether VBS isolates both. Then its report is
-`CngCustody::VBS_REPORT`, and the custody makes each new native key with VBS or refuses to make it. Otherwise its
-report is `CngCustody::REPORT`. A native key made before VBS ran keeps the protection of its make. On EC2, AWS gives
+Check the custody report for virtualization-based security (VBS). Windows can run VBS without [VBS key protection](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptcreatepersistedkey#additional-hardware-requirements-for-vbs-keys).
+`CngCustody::open` asks the provider for one ephemeral ML-DSA-65 key and one ephemeral P-256 key.
+
+- `CngCustody::VBS_REPORT` means VBS isolated both keys. The custody then requires VBS for each new native key or refuses to create it.
+- `CngCustody::REPORT` means the check could not confirm VBS isolation for both keys. New native keys use the provider's isolation process.
+
+An existing key keeps the protection that it had at creation. On EC2, AWS gives
 VBS only on the instance types of [Credential Guard for Windows
 instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/credential-guard.html). A c8i.xlarge host with VBS set
 by policy did not run it, so the custody gave `CngCustody::REPORT` there.
