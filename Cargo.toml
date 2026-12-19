@@ -169,3 +169,7 @@ private_intra_doc_links = "deny"
 # saturating arithmetic uses explicit operations.
 [profile.release]
 overflow-checks = true
+
+# Unoptimized SLH-DSA takes seconds per key, so a loaded host passes the stall timeout of the Keychain tests.
+[profile.test.package.rscrypto]
+opt-level = 3

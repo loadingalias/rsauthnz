@@ -26,8 +26,9 @@ const MASK: u64 = u64::from_ne_bytes([0xa5; PART]);
 const SEED: [u8; 32] = [8; 32];
 /// The IDs of the key and of its successor.
 const IDS: [KeyId; 2] = [KeyId::from_bytes([1; 16]), KeyId::from_bytes([2; 16])];
-/// The most bytes that one copy through the OS reads: a multiple of `PART`.
-const CHUNK: usize = 1 << 16;
+/// The most bytes that one copy through the OS reads: a multiple of `PART`. Each copy has a fixed cost, and a scan reads
+/// about 350 MiB.
+const CHUNK: usize = 1 << 20;
 
 /// The output of a custody operation: a native custody waits for nothing, so its future is ready at its first poll.
 fn ready<F: Future>(operation: F) -> F::Output {
