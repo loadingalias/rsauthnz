@@ -92,6 +92,7 @@ struct Provider {
     tokens: usize,
     keys: usize,
     refreshes: usize,
+    user_info: Option<&'static str>,
     delay_next_reply: bool,
 }
 
@@ -161,7 +162,15 @@ impl Provider {
                 write!(response, r#"{{"token_type":"{kind}","access_token":"{}","refresh_token":"{}","expires_in":60,"id_token":"{token}"}}"#, api::ACCESS, api::REFRESH).expect("write the token response");
                 response
             }
-            ProviderRequest::Get(_) | ProviderRequest::UserInfo(_) => return Err(FetchError::Transport),
+            ProviderRequest::UserInfo(request) => {
+                assert_eq!(request.url(), "https://b.example/userinfo");
+                assert!(request.authorization() == format!("Bearer {}", api::ACCESS).as_bytes());
+                self.user_info
+                    .take()
+                    .expect("one GET after a verified ID token")
+                    .to_owned()
+            }
+            ProviderRequest::Get(_) => return Err(FetchError::Transport),
         };
         Ok(ProviderReply::new(200, body.into_bytes(), None))
     }
@@ -237,8 +246,6 @@ fn builder(
             })
         })
         .expect("providers")
-        .fedcm(B, "https://b.example/fedcm.json")
-        .expect("FedCM")
         .issuer(FileCustody::open(dir, Isolation::User).expect("issuer custody"))
 }
 
@@ -312,6 +319,49 @@ fn page(site: &Site, path: &str, data: &str) {
     let body = core::str::from_utf8(response.body()).expect("page");
     assert!(body.contains(&format!(r#"content="{}""#, b64(data.as_bytes()))));
     assert!(body.contains("/rsauthnz-provider.js"));
+}
+
+#[test]
+fn user_info_requires_a_verified_id_token_and_the_same_subject_before_sign_up() {
+    let (site, host, dir) = configured(|builder| {
+        builder
+            .provider_user_info(B, "https://b.example/userinfo", &["profile"])
+            .unwrap()
+    });
+    let mut browser = Browser::default();
+    for reply in [
+        None,
+        Some(r#"{"id":7}"#),
+        Some(r#"{"sub":"other"}"#),
+        Some(r#"{"sub":"user","sub":"user"}"#),
+    ] {
+        let address = site.post(&mut browser, "/provider/sign-up", SIGN_UP);
+        assert_eq!(field(&address, "scope"), "openid+profile");
+        let data = {
+            let mut provider = host.lock().unwrap();
+            let data = provider.authorize(&address);
+            provider.user_info = reply;
+            if reply.is_none() {
+                provider.nonce = "wrong".into();
+            }
+            data
+        };
+        let before = audits(&site);
+        assert!(
+            !site
+                .send(&mut browser, "POST", FORM, data.as_bytes())
+                .status()
+                .is_success()
+        );
+        assert!(browser.0.is_none() && host.lock().unwrap().user_info.is_none());
+        assert_eq!(audits(&site), before);
+    }
+    let address = site.post(&mut browser, "/provider/sign-up", SIGN_UP);
+    let data = host.lock().unwrap().authorize(&address);
+    host.lock().unwrap().user_info = Some(r#"{"sub":"us\u0065r","id":7}"#);
+    site.post(&mut browser, FORM, data.as_bytes());
+    assert!(browser.0.is_some() && host.lock().unwrap().user_info.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -392,7 +442,7 @@ fn provider_callback_needs_the_starting_browser_and_signs_in_once_after_a_lost_r
 fn fedcm_sign_in_binds_the_token_to_one_browser_transaction() {
     const OPTIONS: &str = "/provider/fedcm/options";
     const FINISH: &str = "/provider/fedcm/finish";
-    let (site, host, dir) = site();
+    let (site, host, dir) = configured(|builder| builder.fedcm(B, "https://b.example/fedcm.json").expect("FedCM"));
     let (mut browser, mut other) = (Browser::default(), Browser::default());
     let address = site.post(&mut browser, "/provider/sign-up", SIGN_UP);
     let data = host.lock().unwrap().authorize(&address);

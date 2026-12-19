@@ -1,5 +1,7 @@
-//! OAuth user information. Only the configured endpoint can identify the owner of the access token.
+//! OAuth identifies the user. OpenID Connect checks the subject of an already verified ID token.
 
+use alloc::boxed::Box;
+use alloc::format;
 use core::fmt;
 
 use rscodec::json::{self, Profile::IJson, Slot};
@@ -21,7 +23,7 @@ const RESPONSE: json::Limits = json::Limits {
     number_digits_max: 20,
 };
 
-/// The most bytes of a decoded OAuth user response.
+/// The most bytes of a decoded user response.
 pub const USER_INFO_BYTES_MAX: usize = RESPONSE.input_bytes_max as usize;
 
 /// An authenticated HTTPS GET for the current login. Never follow a redirect or log the header.
@@ -30,6 +32,41 @@ pub struct UserInfo<'a> {
     url: &'a str,
     authorization: SecretVec,
     transaction: Transaction,
+}
+
+pub(super) struct SubjectCheck {
+    url: Box<str>,
+    pub(super) scope: Box<str>,
+}
+
+impl RelyingParty {
+    pub(crate) fn require_user_info(&mut self, id: &str, url: &str, scopes: &[&str]) -> Result<(), Error> {
+        let (at, _) = self.indexed(id)?;
+        let issuer = &mut self.issuers[at];
+        (issuer.subject_check.is_none()
+            && issuer.user_endpoint.is_none()
+            && issuer.api.is_none()
+            && issuer.fedcm.is_none()
+            && !matches!(issuer.client.auth, super::Auth::Public)
+            && issuer.client.dpop.is_none()
+            && issuer.client.tls().is_none()
+            && !url.contains('\\')
+            && api::valid(scopes))
+        .ok_or(Error::Config)?;
+        issuer.subject_check = Some(SubjectCheck {
+            url: super::address(url, super::Part::Endpoint)?,
+            scope: format!("openid {}", scopes.join(" ")).into(),
+        });
+        Ok(())
+    }
+}
+
+pub(super) fn bearer(reply: api::Reply<'_>) -> Result<SecretVec, Error> {
+    (reply.expires != Some(0)).ok_or(Error::Token)?;
+    cleared(|| {
+        let token = api::secret(reply.access.ok_or(Error::Token)?)?;
+        Ok(SecretVec::from_vec([b"Bearer ".as_slice(), token.as_bytes()].concat()))
+    })
 }
 
 impl fmt::Debug for UserInfo<'_> {
@@ -46,6 +83,17 @@ fn body(fetched: Result<Fetched<'_>, FetchError>) -> Result<&[u8], Error> {
 }
 
 impl Exchange {
+    pub(crate) fn subject_request(self, rp: &RelyingParty, authorization: SecretVec) -> Result<UserInfo<'_>, Error> {
+        let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
+        let check = issuer.subject_check.as_ref().ok_or(Error::Config)?;
+        Ok(UserInfo {
+            issuer,
+            url: &check.url,
+            authorization,
+            transaction: self.transaction,
+        })
+    }
+
     /// Use the OAuth token response to request the authenticated user's ID.
     /// Send `Accept: application/json` on the token request and on this GET.
     ///
@@ -65,16 +113,12 @@ impl Exchange {
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let url = issuer.user_endpoint.as_deref().ok_or(Error::Config)?;
         (now.latest().map_err(Error::Time)? < self.transaction.end).ok_or(Error::Expired)?;
-        let authorization = cleared(|| {
-            let reply = api::Reply::read(body(fetched)?, api::Source::UserInfo)?;
-            (reply.id_token.is_none() && reply.expires != Some(0)).ok_or(Error::Token)?;
-            let token = api::secret(reply.access.ok_or(Error::Token)?)?;
-            Ok::<_, Error>(SecretVec::from_vec([b"Bearer ".as_slice(), token.as_bytes()].concat()))
-        })?;
+        let reply = cleared(|| api::Reply::read(body(fetched)?, api::Source::UserInfo))?;
+        reply.id_token.is_none().ok_or(Error::Token)?;
         Ok(UserInfo {
             issuer,
             url,
-            authorization,
+            authorization: bearer(reply)?,
             transaction: self.transaction,
         })
     }
@@ -93,7 +137,7 @@ impl UserInfo<'_> {
         self.authorization.as_bytes()
     }
 
-    /// Take the complete response of this GET. No token passes to the sign-in.
+    /// Take the complete response of this GET. The sign-in keeps no access token.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). At most [`USER_INFO_BYTES_MAX`] bytes.
     ///
@@ -102,7 +146,28 @@ impl UserInfo<'_> {
     /// [`Error::Fetch`] for an incomplete response, [`Error::Provider`] for a status other than 200,
     /// [`Error::Claims`] for a missing or invalid account ID, or [`Error::Expired`] at the deadline.
     pub fn finish(self, fetched: Result<Fetched<'_>, FetchError>, now: Reading) -> Result<SignIn, Error> {
+        self.issuer.user_endpoint.is_some().ok_or(Error::Config)?;
         self.transaction.verify(self.issuer, UserReply(body(fetched)?), now)
+    }
+
+    pub(crate) fn confirm(self, login: SignIn, fetched: Fetched<'_>, now: Reading) -> Result<SignIn, Error> {
+        (self.transaction.key == login.key && self.transaction.version == login.version).ok_or(Error::Record)?;
+        (now.latest().map_err(Error::Time)? < self.transaction.end).ok_or(Error::Expired)?;
+        let mut scratch = [Slot::EMPTY; 4 * (128 + 1)];
+        let matches = json::read(body(Ok(fetched))?, &RESPONSE, IJson, &mut scratch, |reader| {
+            let mut found = false;
+            let mut members = reader.value().members()?;
+            while let Some((name, value)) = members.next()? {
+                if name == "sub" {
+                    found = value.str()? == &*login.evidence.subject;
+                } else if name == "error" {
+                    return Ok(false);
+                }
+            }
+            Ok(found)
+        })
+        .map_err(|_| Error::Claims)?;
+        matches.then_some(login).ok_or(Error::Claims)
     }
 }
 

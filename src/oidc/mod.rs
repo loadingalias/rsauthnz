@@ -579,6 +579,7 @@ pub struct Issuer {
     pub(crate) verification: Verification,
     tenant: Option<Box<str>>,
     user_endpoint: Option<Box<str>>,
+    subject_check: Option<user_info::SubjectCheck>,
     fedcm: Option<Box<str>>,
     api: Option<api::Profile>,
     source: Source,
@@ -951,6 +952,7 @@ impl Issuer {
             verification: config.verification,
             tenant,
             user_endpoint,
+            subject_check: None,
             fedcm: None,
             api: None,
             source,
@@ -1343,6 +1345,7 @@ impl RelyingParty {
         let issuer = &mut self.issuers[at];
         let client = &issuer.client;
         (issuer.fedcm.is_none()
+            && issuer.subject_check.is_none()
             && issuer.user_endpoint.is_none()
             && matches!(client.auth, Auth::Basic(_) | Auth::Post(_))
             && client.tls().is_none()
@@ -1979,7 +1982,7 @@ impl Issuer {
         let challenge = binding.challenge();
         let scope = match purpose {
             Purpose::Api { scope, .. } => &**scope,
-            _ => "openid",
+            _ => self.subject_check.as_ref().map_or("openid", |check| &check.scope),
         };
         let mut parameters = vec![
             ("response_type", text("code")),
@@ -2758,6 +2761,16 @@ impl Exchange {
         fetched: Result<Fetched<'_>, FetchError>,
         now: Reading,
     ) -> Result<SignIn, Error> {
+        let (login, check) = self.finish_open_id(rp, fetched, now)?;
+        check.is_none().then_some(login).ok_or(Error::Config)
+    }
+
+    pub(crate) fn finish_open_id(
+        &mut self,
+        rp: &RelyingParty,
+        fetched: Result<Fetched<'_>, FetchError>,
+        now: Reading,
+    ) -> Result<(SignIn, Option<SecretVec>), Error> {
         (self.sent != Sent::No).ok_or(Error::Requested)?;
         let fetched = fetched.map_err(Error::Fetch)?;
         Presented::check(self.expected, fetched.presented).map_err(Error::Fetch)?;
@@ -2776,14 +2789,24 @@ impl Exchange {
             self.transaction.ran |= Protection::MutualTls.bit();
         }
         let purpose = &self.transaction.purpose;
-        let reply = api::Reply::read(fetched.body, api::Source::Exchange(&self.transaction))?;
+        let source = if issuer.subject_check.is_some() {
+            api::Source::UserInfo
+        } else {
+            api::Source::Exchange(&self.transaction)
+        };
+        let reply = api::Reply::read(fetched.body, source)?;
         let token = cleared(|| api::secret(reply.id_token.ok_or(Error::Token)?))?;
         let mut sign_in = self.transaction.verify(issuer, IdToken(token), now)?;
         if let Purpose::Api { scope, profile } = purpose {
             issuer.api()?.check(scope, profile)?;
             sign_in.tokens = Some(reply.tokens(profile, scope, self.requested, None)?);
         }
-        Ok(sign_in)
+        let header = issuer
+            .subject_check
+            .as_ref()
+            .map(|_| user_info::bearer(reply))
+            .transpose()?;
+        Ok((sign_in, header))
     }
 }
 

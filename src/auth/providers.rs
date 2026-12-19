@@ -130,6 +130,25 @@ impl Builder {
         Ok(self)
     }
 
+    /// Require the UserInfo subject to match the verified ID token before a web sign-in, sign-up or link.
+    /// Register the trusted HTTPS endpoint and 1 to 32 distinct scopes. The client adds `openid`.
+    /// The host sends one [`ProviderRequest::UserInfo`] with a bearer token. The site saves no API grant.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::Issuer`] for an unknown issuer. [`oidc::Error::Config`] for invalid or repeated settings,
+    /// OAuth, a public client, DPoP, mutual TLS, FedCM or a provider API registration for the same issuer.
+    pub fn provider_user_info(mut self, issuer: &str, endpoint: &str, scopes: &[&str]) -> Result<Self, oidc::Error> {
+        self.identity
+            .as_mut()
+            .ok_or(oidc::Error::Issuer)?
+            .rp
+            .require_user_info(issuer, endpoint, scopes)?;
+        Ok(self)
+    }
+
     /// Allow scoped provider API sign-in for this issuer. Register one HTTPS origin without a path.
     /// Each of the 1 to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`.
     ///
@@ -445,7 +464,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// current session. A sign-in replaces it. Never submit the same code again after a lost reply.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One token request, one more only for a DPoP
-    /// nonce challenge, and at most one key refresh or one authenticated user GET.
+    /// nonce challenge, at most one key refresh and at most one authenticated user GET.
     ///
     /// # Errors
     ///
@@ -474,27 +493,35 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 .map_err(oidc::Error::Fetch)
         };
         let mut reply = send(&mut exchange, None).await?;
-        if rp.issuer(exchange.issuer()).is_some_and(Issuer::uses_user_info) {
-            let request = exchange.user_info(rp, Ok(reply.fetched()), self.now())?;
-            drop(reply);
-            let response = (providers.send)(ProviderRequest::UserInfo(&request))
-                .await
-                .map_err(oidc::Error::Fetch)?;
-            let login = request.finish(Ok(response.fetched()), self.now())?;
-            return self.commit_provider(login.with_client(client), current).await;
-        }
-        let mut result = exchange.finish(rp, Ok(reply.fetched()), self.now());
-        if let Err(oidc::Error::DpopNonce) = result {
-            let nonce = reply.nonce.as_deref().ok_or(oidc::Error::DpopNonce)?;
-            reply = send(&mut exchange, Some(nonce)).await?;
-            result = exchange.finish(rp, Ok(reply.fetched()), self.now());
-        }
-        if let Err(oidc::Error::UnknownKey) = result
-            && self.refresh_key(providers, exchange.issuer()).await?
-        {
-            result = exchange.finish(rp, Ok(reply.fetched()), self.now());
-        }
-        self.commit_provider(result?.with_client(client), current).await
+        let (request, login) = if rp.issuer(exchange.issuer()).is_some_and(Issuer::uses_user_info) {
+            (exchange.user_info(rp, Ok(reply.fetched()), self.now())?, None)
+        } else {
+            let mut result = exchange.finish_open_id(rp, Ok(reply.fetched()), self.now());
+            if let Err(oidc::Error::DpopNonce) = result {
+                let nonce = reply.nonce.as_deref().ok_or(oidc::Error::DpopNonce)?;
+                reply = send(&mut exchange, Some(nonce)).await?;
+                result = exchange.finish_open_id(rp, Ok(reply.fetched()), self.now());
+            }
+            if let Err(oidc::Error::UnknownKey) = result
+                && self.refresh_key(providers, exchange.issuer()).await?
+            {
+                result = exchange.finish_open_id(rp, Ok(reply.fetched()), self.now());
+            }
+            let (login, header) = result?;
+            let Some(header) = header else {
+                return self.commit_provider(login.with_client(client), current).await;
+            };
+            (exchange.subject_request(rp, header)?, Some(login))
+        };
+        drop(reply);
+        let response = (providers.send)(ProviderRequest::UserInfo(&request))
+            .await
+            .map_err(oidc::Error::Fetch)?;
+        let login = match login {
+            Some(login) => request.confirm(login, response.fetched(), self.now())?,
+            None => request.finish(Ok(response.fetched()), self.now())?,
+        };
+        self.commit_provider(login.with_client(client), current).await
     }
 
     async fn commit_provider(

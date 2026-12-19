@@ -29,6 +29,7 @@ let work = Config::discovery(
 The registration uses a query callback and requires recent verification.
 For a form callback, set `work.response_mode` to `ResponseMode::FormPost` on a mutable configuration.
 For shared tenant keys or a signed client secret, see the [profile settings](provider-sign-in.md#choose-a-web-profile).
+To compare the UserInfo subject with the verified ID token, [configure the subject check](provider-sign-in.md#check-the-openid-connect-userinfo-subject).
 
 Check a valid sign-in and a refusal for another callback, audience, nonce and issuer.
 The [profile tests](../../tests/oidc/profiles.rs) add a provider through `Config::discovery` alone.

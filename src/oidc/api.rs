@@ -33,7 +33,7 @@ pub(super) struct Profile {
     id: [u8; 32],
 }
 
-fn valid(scopes: &[&str]) -> bool {
+pub(super) fn valid(scopes: &[&str]) -> bool {
     (1..=SCOPES_MAX).contains(&scopes.len())
         && scopes
             .iter()
@@ -50,6 +50,7 @@ impl RelyingParty {
         let (index, _) = self.indexed(issuer)?;
         let issuer = &mut self.issuers[index];
         (issuer.api.is_none()
+            && issuer.subject_check.is_none()
             && issuer.user_endpoint.is_none()
             && valid(scopes)
             && origin.len() <= CONFIG_BYTES_MAX

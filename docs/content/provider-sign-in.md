@@ -93,6 +93,28 @@ Handle `ProviderRequest::UserInfo` in the [host function](#the-short-path).
 Check `Federated::assertion` before you use a claim that needs an ID token.
 To add another provider, see [Extend provider sign-in](provider-extensions.md).
 
+### Check the OpenID Connect UserInfo subject
+
+By default, an OpenID Connect sign-in needs no UserInfo request.
+Use this option for a confidential web client with bearer tokens.
+The same issuer cannot use FedCM, DPoP, mutual TLS or a provider API registration.
+
+1. After `identity_providers`, register the trusted HTTPS endpoint and the scopes that the provider requires.
+   Give 1 to 32 distinct scopes of 1 to 64 OAuth scope characters each. The client adds `openid`.
+
+   ```rust
+   let builder = builder.provider_user_info(issuer, "https://id.example/userinfo", &["profile"])?;
+   ```
+
+2. Handle `ProviderRequest::UserInfo` in the [host function](#the-short-path).
+   Send the bearer token only to the registered endpoint. Limit the decoded JSON reply to 16 KiB.
+
+The client verifies the ID token before one GET.
+It requires HTTP 200 and a single string `sub` equal to the subject in the ID token.
+A failed check prevents sign-in, sign-up and linking. Start again with a new code after a refusal.
+The ID token remains the identity evidence. The site keeps no access token or refresh token for this check.
+See [OpenID Connect Core, UserInfo response](https://openid.net/specs/openid-connect-core-1_0.html#UserInfoResponse).
+
 ## Sign out with a provider
 
 Use `signOut()` for local sign-out. Offer `providerSignOut()` as a separate action.
@@ -831,6 +853,9 @@ A provider refresh can consume the old token before the reply. Never repeat that
 The [profile tests](../../tests/oidc/profiles.rs) use controlled responses and real signatures.
 They cover Google, Entra, Apple, GitHub and an additional OpenID Connect registration.
 They give no live interoperability result for those providers. Sign in with Apple needs a separate run with a registered key.
+
+The [UserInfo test](../../rsauthnz-http/tests/providers/mod.rs) checks the order of verification and the subject match with controlled responses.
+It gives no OpenID Foundation conformance result.
 
 The [native tests](../../tests/oidc/native.rs) check IPv4, IPv6, claimed HTTPS, device polling, nonce rejection and account commits.
 The [Keycloak test](../../rsauthnz-http/tests/providers/keycloak.rs) passed with Keycloak 26.8.2 on Ubuntu 26.04.1 arm64.
