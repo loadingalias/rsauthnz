@@ -145,7 +145,7 @@ them. In `GrantAccess.tla`, `charged` (the committed charges of each window) is 
 | `GrantAccess!PolicyChange` | A relevant new policy version (an application input) | A405, A406 |
 | `GrantAccess!AgentRevoke` | Revocation of an agent | A404 |
 | `GrantAccess!OwnerStop` | The one stop: one commit revokes each agent and each grant of the owner, and each agent check reads the stop record | A447 |
-| `GrantAccess!GrantIssue`, `GrantChange` | Agent grant issuance or change: a new revision within the owner's current authority, with a finite deadline and the current policy version | A405 |
+| `GrantAccess!GrantIssue`, `GrantChange` | Agent grant issuance or change: a new revision within the owner's current authority, with a finite deadline and the current policy version. The approval of a bridge client, a grant request, and the finish of an enrollment or a pairing issue through it: each commit reads the policy version and each record that the decision read | A405, A410, A738, A745 |
 | `GrantAccess!GrantRevoke` | Revocation of a grant | A405 |
 | `GrantAccess!Deadline` | Time passes the grant deadline | A405, A406 |
 | `GrantAccess!Submit` | The agent request check, which reads its dependencies. With a budget, it reads the record of the window that holds the earliest time of its reading, and a cost over the rest refuses before any effect | A406, A444 |

@@ -258,3 +258,32 @@ fn a_decision_over_the_step_bound_refuses_before_the_next_read() {
         assert_eq!(counting.pairs, reads);
     }
 }
+
+/// Contract: the first grant of an enrollment reads each record that its decision read, as an issue does. A tuple
+/// change between the approval and the finish makes the finish conflict, so the grant is within the authority of the
+/// owner at its commit.
+#[test]
+fn a_tuple_change_between_the_approval_and_the_finish_stops_the_first_grant() {
+    let mut grantor = Grantor::stored();
+    let first = rsauthnz::agent::FirstGrant {
+        audiences: vec![audience(API)],
+        permissions: vec![permission("repo-x", "repo.read")],
+        deadline: time(3600),
+        reason: "Read the repository".into(),
+    };
+    let agent = grantor.world.asking(4, &first, 40);
+    let (_, fresh) = grantor.world.session();
+    let memory = &mut grantor.world.site.node.memory;
+    let decided = ready(
+        grantor
+            .grants
+            .decide(memory, fresh.account(), &first.draft(), &grantor.policy, at(41)),
+    );
+    let decided = decided.expect("a decision");
+    assert!(matches!(
+        grantor.world.approve_with(&agent, &fresh, &decided, 42),
+        Outcome::Accepted(_)
+    ));
+    grantor.tuple(&alice(), "repo-x", "repo.read", Some(2));
+    assert!(matches!(grantor.world.enroll(&agent, None, 43), Outcome::Conflict));
+}

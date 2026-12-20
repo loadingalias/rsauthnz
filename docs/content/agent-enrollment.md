@@ -157,8 +157,9 @@ second approval.
    Some(&decided), now, random)` refuses with `Error::Wider` for a grant that names an audience or a permission that the
    request does not name, or a later deadline. With the route set, `POST /agents/approve` takes `"deadline"` and
    `"permissions"`.
-4. The finish writes the identity and the grant together. A policy change between the approval and the finish makes
-   the finish conflict, and it writes neither: decline the request, and the agent asks again.
+4. The finish writes the identity and the grant together. It reads the policy version and each record that the
+   decision read, as an issue does. A change of either between the approval and the finish makes the finish conflict,
+   and it writes neither: decline the request, and the agent asks again.
 
 A pairing offer can carry a first grant too: `agents.offer(&fresh, Some(&decided), now, random)`, or
 `POST /agents/offer` with `{"deadline","permissions"}`. The pairing then writes the identity and the grant together.
