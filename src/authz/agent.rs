@@ -2,6 +2,7 @@
 //! enforces at each use.
 
 use alloc::vec;
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use super::step::{self, Decision, Reads};
@@ -15,12 +16,12 @@ use crate::credential::Subject;
 use crate::crypto::{Algorithm, Authentication};
 use crate::evidence::{Artifact, Evidence};
 use crate::grant::budget::Charge;
-use crate::grant::hold::{self, Held, Hold, Settlement};
+use crate::grant::hold::{self, Counted, Held, Hold, Settlement};
 use crate::grant::{self, Approval, Budget, Error, Failure, Grant, Grants, LastUse, Permission};
 use crate::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::Limits;
 use crate::store::driver::Stamp;
-use crate::store::{Record, Store};
+use crate::store::{self, Record, Store};
 use crate::time::Reading;
 use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 
@@ -38,6 +39,11 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// the grant intersected with the current authority of the owner, and it never exceeds either one. The scope keeps each
 /// record that the decision read, so each use and each commit of the scope refuses after a change of one.
 ///
+/// The grant of a child names the grant of each ancestor ([`Grant::chain`]). The check of a child then reads each of
+/// them from one store state, and each must have the revision that the grant of the child binds. So a revocation, a
+/// change, or a stop of an ancestor ends each grant below it. The grant of the child names no more than the grant of
+/// its parent, and a grant never widens without a new revision, so the revisions are enough.
+///
 /// The requirements of the permit of the owner do not apply: they are requirements on the evidence of the owner, and
 /// the issue of the grant took a fresh user verification of the owner.
 ///
@@ -47,7 +53,8 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 ///
 /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys and of the keys of the first step of the
 /// decision, one SHA-256 digest of the key of the agent, and one policy decision. Each later step of the decision is one
-/// more read, at most [`STEPS_MAX`](super::STEPS_MAX) reads in all.
+/// more read, at most [`STEPS_MAX`](super::STEPS_MAX) reads in all. A child adds one read of at most
+/// [`DEPTH_MAX`](grant::DEPTH_MAX) keys: the grant of each ancestor.
 ///
 /// # Errors
 ///
@@ -55,7 +62,8 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// [`bridge::purpose`], [`Error::Holder`] if the proof does not fit the holder of the agent, and
 /// [`Error::Issuer`] for a credential of another authority. [`Error::NotEnrolled`] if the store holds no identity of the agent, [`Error::Owner`] if the
 /// credential names another owner, and [`Error::Key`] if a rotation replaced the key. [`Error::NoGrant`] if the agent
-/// has no grant, and [`Error::Revision`] if the credential names another revision. [`Error::Expired`] at or after the
+/// has no grant, and [`Error::Revision`] if the credential names another revision. For a child, [`Error::NoGrant`] if
+/// an ancestor has no grant, and [`Error::Revision`] if a change replaced the grant of an ancestor. [`Error::Expired`] at or after the
 /// end of the credential, its issuer key, or the grant. [`Error::Audience`] and [`Error::Permission`] for an audience or a permission that the grant
 /// does not name, [`Error::Policy`] for a grant of another policy version, and [`Error::Authority`] if the owner does
 /// not hold the permission now. [`Error::Undecided`] for a decision over the bounds of its steps. [`Error::Record`] for
@@ -111,6 +119,7 @@ pub async fn check_agent<S: Store>(
         .filter(|grant| grant.agent == *agent && grant.owner == *owner)
         .ok_or(Error::Record)?;
     let (permission, deadline) = grant.permission(artifact, action, resource, &decision, now, latest)?;
+    let chain = ancestors(grants, store, &grant, action, resource).await?;
     Ok(Granted {
         agent: agent.clone(),
         owner: owner.clone(),
@@ -120,7 +129,8 @@ pub async fn check_agent<S: Store>(
         resource: resource.clone(),
         approval: permission.approval,
         budget: permission.budget.clone(),
-        charge: None,
+        chain,
+        charges: Vec::new(),
         deadline,
         ends: grant.deadline,
         policy: grant.policy,
@@ -135,6 +145,46 @@ pub async fn check_agent<S: Store>(
         consumption: None,
         limits: grants.limits,
     })
+}
+
+/// The grant of each ancestor of the child grant `grant`, from one store state, each at the revision that `grant`
+/// binds, with its budget of `action` on `resource`. A grant of the owner has no ancestor, and the call reads nothing.
+async fn ancestors<S: Store>(
+    grants: &Grants,
+    store: &mut S,
+    grant: &Grant,
+    action: &Id<Action>,
+    resource: &Id<Resource>,
+) -> Result<Vec<Ancestor>, Failure<S::Error>> {
+    if grant.chain.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys: Vec<Key> = grant
+        .chain
+        .iter()
+        .map(|link| grant::key(&grants.authority, &grant.owner, &link.agent))
+        .collect();
+    let records = store::read_many(store, &keys.iter().collect::<Vec<_>>())
+        .await
+        .map_err(Failure::Store)?;
+    let ancestors = grant.chain.iter().zip(keys).zip(records).map(|((link, key), record)| {
+        let record = record.ok_or(Error::NoGrant)?;
+        let ancestor = Grant::parse(&record, grants.limits)
+            .filter(|ancestor| ancestor.agent == link.agent)
+            .ok_or(Error::Record)?;
+        (ancestor.revision == link.revision).ok_or(Error::Revision)?;
+        let permission = ancestor
+            .permissions
+            .into_iter()
+            .find(|permission| permission.resource == *resource && permission.action == *action);
+        Ok(Ancestor {
+            grant: (key, record.version),
+            revision: link.revision,
+            ends: ancestor.deadline,
+            budget: permission.ok_or(Error::Permission)?.budget,
+        })
+    });
+    Ok(ancestors.collect::<Result<_, Error>>()?)
 }
 
 impl Grant {
@@ -176,6 +226,16 @@ impl Grant {
     }
 }
 
+/// The grant of an ancestor of a child, as the check read it: the key and the version of its record, its deadline, and
+/// its budget of the permission of the scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ancestor {
+    grant: (Key, AuthorityVersion),
+    revision: Stamp,
+    ends: Duration,
+    budget: Option<Budget>,
+}
+
 /// The scope of one request of an agent, which [`check_agent`] gave: the agent, its human owner, the grant revision,
 /// the action on the resource, and the deadline. The operation enforces it at each use ([`Self::enforce`]), and an
 /// operation that commits takes its proposal from it ([`Self::propose`]).
@@ -191,8 +251,10 @@ pub struct Granted {
     approval: Approval,
     /// The budget of the permission.
     budget: Option<Budget>,
-    /// The charge of the cost of the operation to the budget ([`Self::charge`]).
-    charge: Option<Charge>,
+    /// The grant of each ancestor of a child, from the grant of the owner to the parent.
+    chain: Vec<Ancestor>,
+    /// The charge of the cost of the operation to each budget of the chain ([`Self::charge`]): of the grant first.
+    charges: Vec<Charge>,
     deadline: Duration,
     /// The grant deadline.
     ends: Duration,
@@ -229,7 +291,8 @@ impl Granted {
     /// algorithm, or a change of a record of the decision then stops the work at its next use. The scope keeps no copy of
     /// the state, so each call reads it from one store state ([`Store::read_keys`]).
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys and of the keys of the decision.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys and of the keys of the decision. A
+    /// child adds one read of the grant of each ancestor.
     ///
     /// # Errors
     ///
@@ -260,6 +323,13 @@ impl Granted {
         same(identity, &self.identity, Error::NotEnrolled, Error::Key)?;
         same(anchor, &self.anchor, Error::NotEnrolled, Error::NotEnrolled)?;
         same(grant, &self.grant, Error::NoGrant, Error::Revision)?;
+        if !self.chain.is_empty() {
+            let keys: Vec<&Key> = self.chain.iter().map(|ancestor| &ancestor.grant.0).collect();
+            let records = store::read_many(store, &keys).await.map_err(Failure::Store)?;
+            for (record, ancestor) in records.into_iter().zip(&self.chain) {
+                same(record, &ancestor.grant, Error::NoGrant, Error::Revision)?;
+            }
+        }
         let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         let (proof, issuer) = self.algorithms;
         retired.check(issuer, None).map_err(Error::Retired)?;
@@ -285,13 +355,15 @@ impl Granted {
     /// holds the charge, and its proposal ([`Self::propose`]) reads both records at their versions, writes the new sum,
     /// and ends at the end of the window. So in each window, the committed charges never pass the limit, also with
     /// concurrent operations: of two operations that each need the last unit, one commits and one conflicts. A cost of
-    /// zero charges nothing. A permission with no budget charges nothing, and the call reads nothing.
+    /// zero charges nothing. A permission with no budget charges nothing, and the call reads nothing. A child charges its
+    /// own budget and the budget of each ancestor that has one for the permission, in one commit, so a cost over the rest
+    /// of one refuses.
     ///
     /// Charge before an effect outside the store: commit the proposal with its audit first, then run the effect. A
     /// failed effect keeps its charge. A lost reply of the commit is an unknown outcome: look it up with the operation
     /// identity, and never charge again.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys for each budget of the chain.
     ///
     /// # Errors
     ///
@@ -306,14 +378,24 @@ impl Granted {
         cost: u64,
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
-        let Some(budget) = &self.budget else {
-            return Ok(());
-        };
         let earliest = now.earliest().map_err(Error::Time)?;
         let permission = (&self.resource, &self.action);
-        let grant = (&self.grant.0, &self.grant.1, self.ends);
-        let charge = Charge::new(store, budget, permission, grant, unit, cost, earliest, self.limits).await?;
-        self.charge = Some(charge);
+        let own = self
+            .budget
+            .as_ref()
+            .map(|budget| (budget, (&self.grant.0, &self.grant.1, self.ends)));
+        let chain = self.chain.iter().filter_map(|ancestor| {
+            let (key, version) = &ancestor.grant;
+            ancestor
+                .budget
+                .as_ref()
+                .map(|budget| (budget, (key, version, ancestor.ends)))
+        });
+        let mut charges = Vec::new();
+        for (budget, grant) in own.into_iter().chain(chain) {
+            charges.push(Charge::new(store, budget, permission, grant, unit, cost, earliest, self.limits).await?);
+        }
+        self.charges = charges;
         Ok(())
     }
 
@@ -345,13 +427,13 @@ impl Granted {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, transition::Error> {
-        (self.budget.is_none() || self.charge.is_some()).ok_or(transition::Error::Cost)?;
+        (!self.budgeted() || !self.charges.is_empty()).ok_or(transition::Error::Cost)?;
         (!self.needs_approval() || self.consumption.is_some()).ok_or(transition::Error::Approval)?;
         let mut proposal = self.proposal(operation, self.action.clone(), request, now)?;
         if let Some(consumption) = &self.consumption {
             consumption.apply(&mut proposal)?;
         }
-        if let Some(charge) = &self.charge {
+        for charge in &self.charges {
             charge.apply(&mut proposal)?;
         }
         Ok(proposal)
@@ -384,9 +466,10 @@ impl Granted {
         now: Reading,
     ) -> Result<(Proposal, Hold), Error> {
         (deadline <= grant::DEADLINE_MAX).ok_or(Error::HoldDeadline)?;
-        let charge = self.charge.as_ref().ok_or(Error::Transition(transition::Error::Cost))?;
+        let charge = self.charges.first().ok_or(Error::Transition(transition::Error::Cost))?;
+        let end = self.charges.iter().map(|charge| charge.end).min().unwrap_or(charge.end);
         let asked = now.earliest().map_err(Error::Time)?.saturating_add(deadline);
-        let deadline = Duration::from_secs(asked.min(charge.end).min(self.deadline).as_secs());
+        let deadline = Duration::from_secs(asked.min(end).min(self.deadline).as_secs());
         (deadline > now.latest().map_err(Error::Time)?).ok_or(Error::HoldDeadline)?;
         let mut proposal = self
             .propose(operation.clone(), request, now)
@@ -404,11 +487,20 @@ impl Granted {
             deadline,
             settlement: Settlement::Open,
         };
-        Held::new(hold.clone(), charge.window.clone(), self.grant.0.clone()).open(
-            &mut proposal,
-            hold::version(&self.grant.1, 1),
-            charge.end,
-        )?;
+        // The charges follow the grants of the chain, its own first, one for each grant with a budget.
+        let mut windows = self.charges.iter().map(|charge| charge.window.clone());
+        let mut counted = |grant: &(Key, AuthorityVersion), revision, budget: &Option<Budget>| Counted {
+            grant: grant.0.clone(),
+            revision,
+            window: budget.as_ref().and_then(|_| windows.next()),
+        };
+        let own = counted(&self.grant, self.revision, &self.budget);
+        let ancestors = self
+            .chain
+            .iter()
+            .map(|ancestor| counted(&ancestor.grant, ancestor.revision, &ancestor.budget))
+            .collect();
+        Held::new(hold.clone(), own, ancestors).open(&mut proposal, hold::version(&self.grant.1, 1), end)?;
         Ok((proposal, hold))
     }
 
@@ -422,7 +514,12 @@ impl Granted {
     /// The cost of the charge in the scope ([`Self::charge`]), or `None`.
     #[must_use]
     pub fn cost(&self) -> Option<u64> {
-        self.charge.as_ref().map(|charge| charge.cost)
+        self.charges.first().map(|charge| charge.cost)
+    }
+
+    /// Whether a grant of the chain has a budget of the permission, so each operation states its cost.
+    fn budgeted(&self) -> bool {
+        self.budget.is_some() || self.chain.iter().any(|ancestor| ancestor.budget.is_some())
     }
 
     /// The proposal of [`Self::propose`] whose audit names `action`, such as the approval request of the operation.
@@ -448,7 +545,11 @@ impl Granted {
             self.retired.1.clone(),
             Dependency::Policy(self.policy.clone()),
         ];
-        for read in reads.into_iter().chain(step::dependencies(&self.reads)) {
+        let chain = self
+            .chain
+            .iter()
+            .map(|ancestor| Dependency::Version(ancestor.grant.0.clone(), ancestor.grant.1.clone()));
+        for read in reads.into_iter().chain(chain).chain(step::dependencies(&self.reads)) {
             proposal.read(read)?;
         }
         proposal.until(self.deadline);

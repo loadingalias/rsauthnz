@@ -240,6 +240,7 @@ impl Grantor {
             audiences: &audiences,
             permissions: &permissions,
             deadline: time(3600),
+            allowance: None,
         };
         let reason = "Triage the open issues";
         let statement = approval::ask_statement(&authority(), &agent, &draft, reason);

@@ -122,7 +122,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Store`] if a read fails.
     pub async fn policy_pending(&self) -> Result<Ack, Error<<S as Store>::Error>> {
         let policy = self.authorization()?.version().clone();
-        let covers = |hold: &Hold| hold.policy != policy;
+        let covers = |held: &hold::Held| held.hold.policy != policy;
         Ok(hold::ack(&mut self.store(), &hold::prefix(&[]), covers, self.now(), self.limits()).await?)
     }
 

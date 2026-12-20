@@ -56,6 +56,8 @@
 //! | `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the identity |
 //! | `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the identity of the pairing, after a lost reply. It commits nothing |
 //! | `POST /agents/rotate` | JSON of an agent: the rotation, signed by both keys | `{}` |
+//! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","name","deadline","permissions","allowance","nonce","proof"}`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit |
+//! | `POST /agents/child/end` | JSON of a parent agent: `{"agent","child","nonce","proof"}`, whose proof covers [`end_statement`](rsauthnz::agent::end_statement) | `{}` after the end of the child |
 //! | `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}` | `{"credential","expires","renew_at"}` after the commit |
 //! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","workload","name","fingerprint","route","loopback","approved","created","ends","account","accountId","grant"}`, with `"grant"` the first grant that the agent asks for, `{"reason","deadline","permissions"}`, or `null` |
 //! | `POST /agents/approve` | `{"code":…,"accountId":…}`, and `"deadline"` and `"permissions"` for the first grant: the request of the agent or a narrower grant | `{"redirect":…}` to the loopback listener of the agent, or `{}`. The finish writes the identity and the grant together. Needs a fresh user verification |
@@ -245,6 +247,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/agents/pair" => self.agent_pair(&request).await,
             "/agents/paired" => self.agent_paired(&request).await,
             "/agents/rotate" => self.agent_rotate(&request).await,
+            "/agents/child" => self.agent_child(&request).await,
+            "/agents/child/end" => self.agent_end_child(&request).await,
             "/agents/credential" => self.agent_credential(&request).await,
             "/agents/request" => self.agent_request(&request).await,
             "/agents/approve" => self.agent_approve(&request).await,

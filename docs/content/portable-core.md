@@ -133,6 +133,7 @@ The authority holds the signing keys and the grant store.
 
 The result names the agent, its human owner, and the earliest deadline of the snapshot, credential, grant, or current owner permission.
 A changed grant revision or a known revocation stops the next read. A disconnected reader can miss a revocation until its snapshot ends.
+A child agent has no offline grant: its snapshot signs no grant, because the reader cannot read the grant of each ancestor.
 The example sets a 12-second maximum age and a two-second clock bound. Its declared residual revocation window is 14 seconds.
 
 Keep the signed snapshot in the host cache. Protect the latest 56-byte `trust.checkpoint()` record against replacement and rollback.

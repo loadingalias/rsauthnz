@@ -253,6 +253,7 @@ impl Grantor {
             audiences: &[audience(API)],
             permissions,
             deadline,
+            allowance: None,
         };
         self.draft(fresh, &draft, seconds)
     }
@@ -588,6 +589,7 @@ fn a_grant_needs_a_deadline_after_now_and_each_use_ends_at_it() {
             audiences,
             permissions,
             deadline: time(3600),
+            allowance: None,
         };
         assert_eq!(grantor.draft(&fresh, &draft, 40).err(), Some(error));
     }
@@ -1067,6 +1069,8 @@ mod approval;
 mod bridge;
 #[path = "budgets.rs"]
 mod budgets;
+#[path = "child.rs"]
+mod child;
 #[path = "holds.rs"]
 mod holds;
 #[path = "retire.rs"]

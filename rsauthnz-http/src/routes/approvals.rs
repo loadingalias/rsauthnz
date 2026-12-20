@@ -158,6 +158,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             audiences: &audiences,
             permissions: &body.permissions,
             deadline: body.deadline.ok_or_else(refuse)?,
+            allowance: None,
         };
         let ask = Ask {
             agent: &agent,
@@ -230,6 +231,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             audiences: &audiences,
             permissions: &body.permissions,
             deadline,
+            allowance: body.allowance,
         });
         let grant = self.auth.grant_request_approve(&access, &id, narrower.as_ref()).await;
         granted(&grant.map_err(problem)?)

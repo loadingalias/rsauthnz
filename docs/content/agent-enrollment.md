@@ -389,6 +389,9 @@ a request of an agent with the cookies of a human, and no route of an agent take
 
 The JSON readers ignore each member that they do not name. A member such as `"owner"` names no owner.
 
+An enrolled agent with an allowance in its grant also enrolls child agents on these routes, with the route `child` on
+the active-access page ([Let an agent enroll child agents](grants.md#let-an-agent-enroll-child-agents)).
+
 ## Lost responses and restore
 
 - **A lost response of a request.** The agent makes a new request. The earlier request ends unused.
@@ -459,7 +462,8 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 | --- | --- | --- |
 | `Error::Malformed` | A body is not of its form, or is longer than `BODY_BYTES_MAX` (32,768 bytes). A body with a token and a credential, or with a credential and no proof, is not of its form | Refuse |
 | `Error::Reason` | The reason of the first grant of an enrollment request is empty, longer than 512 bytes, or fails the text check | Correct the reason |
-| `Error::Wider` | The first grant of an approval names an audience or a permission that the request does not name, or a later deadline | Approve the request, or a narrower grant |
+| `Error::Wider` | The first grant of an approval names an audience or a permission that the request does not name, or a later deadline. Or the grant of a child names more than the grant of its parent or its allowance permits, or the parent has no allowance ([Let an agent enroll child agents](grants.md#let-an-agent-enroll-child-agents)) | Approve the request, or a narrower grant. A parent asks for less |
+| `Error::Children` | The parent holds the most live children of its allowance | End a child, then enroll again (`Restart`) |
 | `Error::Grant(error)` | The first grant refuses: a deadline that passed, a draft that is not valid, a new budget at or before the replay floor, or a policy change | Follow its recovery |
 | `Error::Name` | The name is empty, longer than 64 bytes, or fails the [text check](parser-limits.md#text-shown-to-a-person) | Give the name in NFC, with no control or format character |
 | `Error::Loopback` | The text is not a loopback address | Give a loopback address |

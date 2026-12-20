@@ -972,6 +972,7 @@ fn a_refresh_family_follows_an_extension_of_its_grant() {
         audiences: &[audience("mcp")],
         permissions: &[permission("repo-x", "repo.read")],
         deadline: time(3_600),
+        allowance: None,
     };
     let site = &mut mcp.grantor.world.site;
     let issue = mcp.grantor.grants.issue(
@@ -1270,6 +1271,7 @@ impl Mcp {
             audiences: &[audience(at_audience)],
             permissions: &[permission("repo-x", "repo.read"), write],
             deadline: time(3600),
+            allowance: None,
         };
         let site = &mut self.grantor.world.site;
         let issue = self.grantor.grants.issue(

@@ -35,6 +35,9 @@ gives the explicit path, on the same mechanisms.
 - The agent presents an **agent credential** when it authenticates. It names the agent, its owner, the current revision,
   and one audience of the grant, with the key of the agent as its proof key. It lives 15 minutes by default, and it
   never ends after the grant deadline, so a refresh never extends the grant.
+- A grant can carry an **allowance**: its agent then enrolls **child** agents with narrower grants, with no prompt of
+  the owner ([Let an agent enroll child agents](#let-an-agent-enroll-child-agents)). A child grant binds the revision
+  of the grant of each ancestor, so a change, a revocation, or a stop of an ancestor ends each grant below it.
 - The **last use** of a grant is the start of the window in which a host last recorded a use. A host records at most
   one use of each revision in each window (5 minutes by default), and never one commit for each request.
 
@@ -55,7 +58,8 @@ gives the explicit path, on the same mechanisms.
 
 1. The owner signs in, and chooses the agent, the audiences, the permissions, and the deadline on a page of the
    application. Get a fresh user verification with `Fresh::check(&access, max_age, now)`.
-2. Make the `Draft`: its `audiences`, its `permissions`, and its `deadline`. Each `Permission` has a `resource`, an
+2. Make the `Draft`: its `audiences`, its `permissions`, its `deadline`, and its `allowance`, or `None`
+   ([Let an agent enroll child agents](#let-an-agent-enroll-child-agents)). Each `Permission` has a `resource`, an
    `action`, an `approval` (`Approval::NotRequired`, `Approval::Required`, or `Approval::Above(threshold)`), and a
    `budget`, or `None` ([Set a budget](#set-a-budget)). A draft has 1 to `Limits::audiences` (8) audiences and 1 to `Limits::permissions` (32) permissions, each named
    once. A permission is the same as another one when it has the same resource and action. The deadline is the time
@@ -113,6 +117,41 @@ grant.
 In process, call `auth.grant_request(&ask)`, `auth.grant_request_review(&access, &id)`,
 `auth.grant_request_approve(&access, &id, draft)`, `auth.grant_request_status(&id)`, and `auth.approval_deny(&access,
 &[id])`. With the core alone, `approvals.ask` and `approvals.grant_asked` give the proposals to commit.
+
+## Let an agent enroll child agents
+
+An orchestrating agent gives narrower work to child agents with no new prompt of its owner. Each child has its own key,
+identity, and audit, and the audit leads from each child to the person.
+
+1. The owner issues the grant of the orchestrator with an `Allowance` in the draft: the most `children` that live at
+   one time (1 to `CHILDREN_MAX`, 8), the most levels of grants below it (`depth`, 1 to `DEPTH_MAX`, 3), and the least
+   `approval` mark of each permission of a child. `Approval::NotRequired` lets a child act without approval where its
+   parent can, and `Approval::Required` makes the owner approve each operation of a child.
+2. The child makes its own key pair in custody, and gives its public key to its parent.
+3. The parent proves its own key over `agent::child_statement(&authority, &parent, &key, name, &draft)`, with 32 random
+   bytes as the challenge, as for a grant request. It sends `agent::Child { parent, key, name, draft, nonce, proof }`
+   to `agents.child(store, &child, now, &mut driver)`, or to `auth.agent_child(&child)`. Commit the proposal with its
+   plan.
+4. The child asks for a credential with its own key ([Get an agent credential](#get-an-agent-credential)).
+
+The draft of a child must be within the grant of its parent: each audience and each permission of that grant, a
+deadline no later, each approval mark at least as strict as the mark of the parent and of the allowance, each budget in
+the unit of the budget of the parent, and an allowance with fewer levels. A child of the last level has no allowance.
+The owner of the child is the owner of the parent, from the identity of the parent, never from the request.
+
+Each check of a child reads the grant of each ancestor from one store state, and each must have the revision that the
+grant of the child binds. So a change, a revocation, or a stop of an ancestor ends each grant below it in the commit
+that ends the ancestor, and no write goes to each descendant. A child grant never changes. To give other work, the
+parent ends the child with `agents.end_child(store, &end, now)` (`auth.agent_end_child(&end)`), whose proof covers
+`agent::end_statement(&authority, &parent, &child)`, and enrolls a new one. The owner can also revoke a child as each
+agent ([Revoke a grant](#revoke-a-grant)). The end of a child frees its place among the children of its parent, and so
+does the end of its grant at its deadline. After a lost response, send the same enrollment with the same nonce: it is
+the same operation, and it gives the same child.
+
+A charge of a child counts in its own budget, if it has one, and in the budget of each ancestor that has one for the
+permission, in one commit. So a cost over the rest of one refuses before any effect, also within the budget of the
+child. A hold of a child counts in each of these budgets too, and the acknowledgement of the end of an ancestor waits
+for it ([A revocation waits for each open hold](#a-revocation-waits-for-each-open-hold)).
 
 ## Get an agent credential
 
@@ -477,6 +516,9 @@ so the replay knows the grants under it, not the authority of the owner.
 | `Grants::new(authority, limits)` | The grants of the agents of one authority |
 | `grants.issue(store, &fresh, &agent, &draft, &policy, now, random, &mut driver)` | `(Proposal, Plan, Grant)`: an issue, or a change with a new revision |
 | `grants.revoke(store, &access, &agent, now, random)` | `(Proposal, Plan)` of the revocation by the owner |
+| `agents.child(store, &child, now, &mut driver)`, `auth.agent_child(&child)` | `(Proposal, Plan, Identity, Grant)` of the enrollment of a child by its parent, or the committed grant of the child ([Let an agent enroll child agents](#let-an-agent-enroll-child-agents)) |
+| `agents.end_child(store, &end, now)`, `auth.agent_end_child(&end)` | `(Proposal, Plan)` of the end of a child by its parent, or its commit |
+| `agent::child_statement(&authority, &parent, &key, name, &draft)`, `agent::end_statement(&authority, &parent, &child)` | The bytes that the proof of the parent binds |
 | `agents.stop(store, &access, now, random)`, `auth.stop_agents(&access)` | `(Proposal, Plan)` of the one stop of the owner; `Error::NotEnrolled` when the owner has no agent |
 | `grants.list(store, &access, after, now)` | The `Page` of the agents of the owner, each with its grant or none |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
@@ -504,7 +546,9 @@ so the replay knows the grants under it, not the authority of the owner.
 The cost class of each operation that reads the store is `Verify` ([Admit rsauthnz work](admission.md)). An issue
 makes two keyed lookups and one policy decision for each permission of the draft. A credential request makes two
 keyed lookups and checks one composite proof. A check reads two keys in one read, makes one SHA-256 digest, and makes
-one policy decision. Each `enforce` reads two keys in one read, and a charge reads two keys in one read. A hold adds
+one policy decision. Each `enforce` reads two keys in one read, and a charge reads two keys in one read for each budget.
+A check and each `enforce` of a child add one read of the grant of each ancestor, at most `DEPTH_MAX` (3). The
+enrollment of a child checks one composite proof and makes three reads. A hold adds
 one read and one commit, a capture one read and one commit, and a void two reads and one commit. An issue with
 a new budget reads the replay floor too. `usage.note` is one lookup in memory, and a record of
 a last use is one keyed lookup. A revocation makes one keyed lookup, and a listing one range read of at most 64
@@ -517,7 +561,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 
 | Error | Cause | Recovery |
 | --- | --- | --- |
-| `Error::Draft` | The draft has no audience or no permission, or names one twice | Correct the draft |
+| `Error::Draft` | The draft has no audience or no permission, names one twice, or has an allowance with no child, more than `CHILDREN_MAX` children, no level, or more than `DEPTH_MAX` levels | Correct the draft |
 | `Error::Limit(limit)` | The draft has more than `Limits::audiences` audiences or `Limits::permissions` permissions | Correct the draft, or raise the limit |
 | `Error::Deadline` | The deadline is not after the time of the reading | Give a later deadline |
 | `Error::Authority` | The owner holds none of the requested permissions, or does not hold the permission of a use now | Refuse |
@@ -539,7 +583,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Owner` | The credential names another owner than the identity of the agent | Refuse |
 | `Error::Key` | The key of the proof is not the current key of the agent: a rotation replaced it | The agent proves its current key |
 | `Error::Holder` | The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the [bearer bridge](bearer-bridge.md) presents a proof of possession, or a client agent asks for an agent credential | Refuse |
-| `Error::Revision` | The credential names another revision than the current grant: a change replaced it | The agent gets a credential of the current revision |
+| `Error::Revision` | The credential names another revision than the current grant: a change replaced it. For a child, also a change of the grant of an ancestor, which ended the child | The agent gets a credential of the current revision. A child that an ancestor ended stops: its parent enrolls a new one |
 | `Error::Expired` | The deadline of the grant passed, or the deadline of the scope of a request: the end of the permit of the owner or of the credential | The owner can approve a new revision, or the agent gets a new credential |
 | `Error::Audience` | The grant does not name the audience | Refuse |
 | `Error::Permission` | The grant does not name the action on the resource, or the operation of a scope is another action or resource | Refuse |
@@ -557,8 +601,13 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 
 ## Limits
 
-- Grants go directly from a human to an agent. An agent cannot create a grant: `grants.issue` takes the fresh user
-  verification of a passkey session. An agent can only ask for one ([Let an agent ask for a grant](#let-an-agent-ask-for-a-grant)).
+- A grant goes from a human to an agent, or from a parent agent to a child within the grant and the allowance of the
+  parent. Only a human widens access: `grants.issue` takes the fresh user verification of a passkey session. An agent
+  can ask for a grant ([Let an agent ask for a grant](#let-an-agent-ask-for-a-grant)), and give a child only part of
+  its own.
+- A chain has at most `DEPTH_MAX` (3) levels below the grant of the owner, and a grant at most `CHILDREN_MAX` (8) live
+  children. The chain stays in the records of the authority: a verifier with no access to the store cannot check the
+  grant of a child, so a child has no offline grant.
 - One grant has one deadline. Two deadlines for one agent need two grants, so they need two agents.
 - The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
   with the consumption of a one-use approval ([Approve the operations of an agent](operation-approval.md)).

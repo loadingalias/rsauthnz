@@ -11,8 +11,8 @@ use super::documents::Lookup;
 use super::{Auth, Error, issuer, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
-    DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, RedirectCode, Request, Rotation, Started,
-    Status, UserCode,
+    Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, RedirectCode, Request,
+    Rotation, Started, Status, UserCode,
 };
 use crate::authz::{self, Granted};
 use crate::bridge::{self, Authorization, Bridge, Token};
@@ -232,6 +232,48 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (proposal, plan, identity) = self.inner.grants.agents.pair(store, pairing, now, driver).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(identity)
+    }
+
+    /// The enrollment of the child of `child` by its parent ([`Agents::child`](crate::agent::Agents::child)): one commit
+    /// writes the identity of the child, its entry, its grant within the grant of the parent, and its slot. It gives the
+    /// grant of the child after the commit: the child then asks for a credential with its own key. After a lost reply,
+    /// send the same enrollment with the same nonce: it is the same operation.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of
+    /// [`Agents::child`](crate::agent::Agents::child), and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for each refusal of [`Agents::child`](crate::agent::Agents::child), such as
+    /// [`agent::Error::Wider`](crate::agent::Error::Wider) for a grant beyond the grant of the parent or its allowance,
+    /// and [`agent::Error::Children`](crate::agent::Error::Children) for a parent at the most children of its
+    /// allowance. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_child(&self, child: &Child<'_>) -> Result<Grant, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, _) = slot.parts();
+        let (proposal, plan, _, grant) = self.inner.grants.agents.child(store, child, now, driver).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(grant)
+    }
+
+    /// The end of the child of `end` by its parent ([`Agents::end_child`](crate::agent::Agents::end_child)), after its
+    /// commit. Each child of the child ends with it.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of
+    /// [`Agents::end_child`](crate::agent::Agents::end_child), and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for each refusal of [`Agents::end_child`](crate::agent::Agents::end_child). The errors of
+    /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_end_child(&self, end: &ChildEnd<'_>) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, _) = slot.parts();
+        let (proposal, plan) = self.inner.grants.agents.end_child(store, end, now).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
     }
 
     /// The identity that a pairing with the code and the key of `pairing` bound, after a lost reply of

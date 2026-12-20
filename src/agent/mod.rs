@@ -73,7 +73,7 @@ use crate::account::{Fresh, generation::Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
-use crate::grant::{Decided, Draft, Grants, Permission, parse_permissions, permissions_form};
+use crate::grant::{Decided, Draft, Grant, Grants, Permission, parse_permissions, permissions_form};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::session::Access;
@@ -85,9 +85,11 @@ use crate::transition::{
 };
 use crate::{credential, grant, jose, text, trust};
 
+mod child;
 mod hosted;
 mod pairing;
 
+pub use child::{Child, ChildEnd, child_statement, end_statement};
 pub use hosted::{Binding, Bootstrap, Platform, WORKLOAD_BYTES_MAX, Workload};
 pub use pairing::{PAIRING_CODE_BYTES, PAIRING_CODE_CHARS, PAIRING_LIFETIME, Pairing, PairingCode};
 
@@ -150,6 +152,7 @@ const REQUEST: &str = "agent.request";
 const CHECK: &str = "agent.code";
 const APPROVE: &str = "agent.approve";
 const ENROLL: &str = "agent.enroll";
+const CHILD: &str = "agent.child";
 const DECLINE: &str = "agent.decline";
 const ROTATE: &str = "agent.rotate";
 const REVOKE: &str = "agent.revoke";
@@ -369,6 +372,8 @@ pub enum Route {
     ShownCode,
     /// An OAuth client of the bearer bridge ([`crate::bridge`]).
     Client,
+    /// A child of an enrolled agent, which its parent enrolled ([`Agents::child`]).
+    Child,
 }
 
 impl Route {
@@ -390,6 +395,7 @@ impl Route {
             Self::Pairing => 2,
             Self::ShownCode => 3,
             Self::Client => 4,
+            Self::Child => 5,
         }
     }
 
@@ -401,6 +407,7 @@ impl Route {
             2 => Some(Self::Pairing),
             3 => Some(Self::ShownCode),
             4 => Some(Self::Client),
+            5 => Some(Self::Child),
             _ => None,
         }
     }
@@ -674,6 +681,7 @@ impl FirstGrant {
             audiences: &self.audiences,
             permissions: &self.permissions,
             deadline: self.deadline,
+            allowance: None,
         }
     }
 
@@ -1542,6 +1550,21 @@ impl Agents {
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), actor, REVOKE, request, now)?;
         access.gate(&mut proposal).map_err(Error::Transition)?;
+        self.end(store, &identity, record, &mut proposal).await?;
+        Ok((proposal, Plan::default()))
+    }
+
+    /// Adds to `proposal` the end of the agent `identity` at the version of its identity record `record`, of its grant
+    /// and the slot of the grant of a child, and of its entry under its owner, each at the version that it reads.
+    async fn end<S: Store>(
+        &self,
+        store: &mut S,
+        identity: &Identity,
+        record: Record,
+        proposal: &mut Proposal,
+    ) -> Result<(), Failure<S::Error>> {
+        let (owner, agent) = (&identity.owner, &identity.agent);
+        let key = self.agent_key(agent);
         proposal
             .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::Transition)?;
@@ -1549,6 +1572,13 @@ impl Agents {
         let grant = grant::key(&self.authority, owner, agent);
         let entry = grant::entry_key(&self.authority, owner, agent);
         let records = store.read_keys([&grant, &entry]).await.map_err(Failure::Store)?;
+        if let Some(record) = &records[0] {
+            let parsed = Grant::parse(record, self.limits).ok_or(Error::Record)?;
+            self.grants()
+                .free(store, &parsed, proposal)
+                .await
+                .map_err(grant_failure)?;
+        }
         for (key, record) in [grant, entry].into_iter().zip(records) {
             if let Some(record) = record {
                 proposal
@@ -1557,7 +1587,7 @@ impl Agents {
                 proposal.change(Change::End(key)).map_err(Error::Transition)?;
             }
         }
-        Ok((proposal, Plan::default()))
+        Ok(())
     }
 
     /// The key of the identity record of `agent`, which a grant check reads.
@@ -1581,15 +1611,12 @@ impl Agents {
         now: Reading,
         driver: &mut Driver,
         proposal: &mut Proposal,
-    ) -> Result<(), Failure<S::Error>> {
+    ) -> Result<Grant, Failure<S::Error>> {
         let first = self
             .grants()
             .first(store, owner, agent, grant, now, driver, proposal)
             .await;
-        first.map(drop).map_err(|failure| match failure {
-            grant::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
-            grant::Failure::Store(error) => Failure::Store(error),
-        })
+        first.map_err(grant_failure)
     }
 
     pub(crate) fn identity_key(&self, agent: &Id<Agent>) -> Key {
@@ -1902,6 +1929,14 @@ impl Agents {
     }
 }
 
+/// The failure of an agent operation for the failure `failure` of a grant operation.
+fn grant_failure<E>(failure: grant::Failure<E>) -> Failure<E> {
+    match failure {
+        grant::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
+        grant::Failure::Store(error) => Failure::Store(error),
+    }
+}
+
 /// Checks the new name `name` of an agent: its length, and the [text check](crate::text::check). A stored name reads with
 /// no check.
 fn name_valid(name: &str) -> Result<(), Error> {
@@ -1992,8 +2027,12 @@ pub enum Error {
     /// [`TEXT_BYTES_MAX`](crate::approval::TEXT_BYTES_MAX), or fails the [text check](crate::text::check).
     Reason,
     /// The first grant of an approval names an audience or a permission that the request does not name, or a later
-    /// deadline.
+    /// deadline. Or the grant of a child names more than the grant of its parent or its allowance permits, or the parent
+    /// has no allowance.
     Wider,
+    /// The parent holds the most live children of its allowance. A child frees its place at its end, at the end of its
+    /// grant, or when its parent ends it. Then the parent enrolls again.
+    Children,
     /// The first grant refuses. The error gives the cause.
     Grant(grant::Error),
 }
@@ -2026,6 +2065,7 @@ impl Recover for Error {
             | Self::Workload
             | Self::Reason
             | Self::Wider => Recovery::Refuse,
+            Self::Children => Recovery::Restart,
         }
     }
 }
@@ -2059,7 +2099,8 @@ impl fmt::Display for Error {
             Self::Admission => f.write_str("the trust snapshot does not admit the workload credential"),
             Self::Workload => f.write_str("the issuer or the subject of the workload is not valid"),
             Self::Reason => f.write_str("the reason is empty, too long, or fails the text check"),
-            Self::Wider => f.write_str("the grant names more than the request"),
+            Self::Wider => f.write_str("the grant names more than the request or the grant of the parent"),
+            Self::Children => f.write_str("the parent holds the most live children of its allowance"),
             Self::Grant(error) => write!(f, "the first grant refused: {error}"),
         }
     }

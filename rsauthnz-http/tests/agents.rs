@@ -23,7 +23,7 @@ use authenticator::{Get, Passkey, Registration};
 use http::{Request, StatusCode};
 use kept::Kept;
 use rsauthnz::account::Name;
-use rsauthnz::agent::DeviceCode;
+use rsauthnz::agent::{self, DeviceCode};
 use rsauthnz::approval;
 use rsauthnz::auth::{self, Auth, DOCUMENT_FETCHES_MAX, DOCUMENTS_MAX, DocumentBody};
 use rsauthnz::authz::{Permit, Policy, Requirements};
@@ -411,6 +411,43 @@ impl Site {
         )
     }
 
+    /// The proof of the statement `statement` with `key` and a nonce of the byte `nonce`, and the nonce, each in
+    /// base64url.
+    fn proved(&self, key: &AgentKey, statement: &[u8], nonce: u8) -> (String, String) {
+        let nonce = [nonce; 32];
+        let draft =
+            ProofDraft::new(&key.trusted(), statement, &auth::audience(), &nonce, self.now()).expect("a proof draft");
+        let signature = key.sign(&draft.to_be_signed());
+        let proof = draft
+            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
+            .expect("a proof");
+        (base64url(&nonce), base64url(&proof))
+    }
+
+    /// The body of the enrollment of a child with `child` and the read of `test:doc-1` by the agent `parent` of `key`,
+    /// with a nonce of the byte `nonce`.
+    fn child_body(&self, key: &AgentKey, parent: &str, child: &AgentKey, nonce: u8) -> String {
+        let permissions = [grant::Permission {
+            resource: id("test:doc-1"),
+            action: id("test:doc.read"),
+            approval: grant::Approval::NotRequired,
+            budget: None,
+        }];
+        let (audiences, deadline) = ([auth::audience()], START + 3_600);
+        let draft = grant::Draft {
+            audiences: &audiences,
+            permissions: &permissions,
+            deadline: Duration::from_secs(deadline),
+            allowance: None,
+        };
+        let statement = agent::child_statement(&auth::authority(), &id(parent), &child.public, "worker", &draft);
+        let (nonce, proof) = self.proved(key, &statement, nonce);
+        format!(
+            r#"{{"agent":"{parent}","key":"{}","name":"worker","deadline":{deadline},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}],"nonce":"{nonce}","proof":"{proof}"}}"#,
+            base64url(&child.public)
+        )
+    }
+
     /// The body of the grant request of the agent `agent` for the read and the write of `test:doc-1` until an hour after
     /// the start, proved with `key` and a nonce of the byte `nonce`.
     fn ask_body(&self, key: &AgentKey, agent: &str, nonce: u8) -> String {
@@ -428,6 +465,7 @@ impl Site {
             audiences: &audiences,
             permissions: &permissions,
             deadline: Duration::from_secs(START + 3_600),
+            allowance: None,
         };
         let statement = approval::ask_statement(&auth::authority(), &id(agent), &draft, "Triage the docs");
         let nonce = [nonce; 32];
@@ -778,6 +816,51 @@ fn an_agent_with_no_grant_asks_its_owner_and_gets_only_what_the_owner_holds() {
     let (_, done) = site.machine("/grant-requests/status", "application/json", request.as_bytes());
     assert_eq!(member(&done, "status"), "granted");
     assert_eq!(site.credential(&key, agent, 4).0, StatusCode::OK);
+}
+
+/// Contract: through the routes, the owner grants an agent an allowance, and the agent enrolls a child with its own key
+/// and no prompt of the owner. The child gets a credential of its own. A child past the most live children waits, and
+/// the end of a child by its parent frees its place and ends the access of the child.
+#[test]
+fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
+    let site = Site::new("child");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let offered = site.post(&mut browser, "/agents/offer", b"{}");
+    let pair = format!(
+        r#"{{"code":"{}","key":"{}","name":"build-agent"}}"#,
+        member(&offered, "code"),
+        base64url(&key.public)
+    );
+    let (_, paired) = site.machine("/agents/pair", "application/json", pair.as_bytes());
+    let parent = member(&paired, "agent");
+    let draft = format!(
+        r#"{{"agent":"{parent}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}],"allowance":{{"children":1,"depth":1,"approval":false}}}}"#,
+        START + 3_600
+    );
+    site.post(&mut browser, "/grants", draft.as_bytes());
+
+    let worker = AgentKey::new(10);
+    let body = site.child_body(&key, parent, &worker, 1);
+    let (status, enrolled) = site.machine("/agents/child", "application/json", body.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{enrolled}");
+    let child = member(&enrolled, "agent").to_owned();
+    assert_eq!(site.credential(&worker, &child, 2).0, StatusCode::OK);
+    let second = site.child_body(&key, parent, &AgentKey::new(11), 3);
+    let (status, full) = site.machine("/agents/child", "application/json", second.as_bytes());
+    assert_eq!(
+        (status, full.as_str()),
+        (StatusCode::CONFLICT, r#"{"recovery":"restart"}"#)
+    );
+
+    let statement = agent::end_statement(&auth::authority(), &id(parent), &id(&child));
+    let (nonce, proof) = site.proved(&key, &statement, 4);
+    let end = format!(r#"{{"agent":"{parent}","child":"{child}","nonce":"{nonce}","proof":"{proof}"}}"#);
+    let (status, ended) = site.machine("/agents/child/end", "application/json", end.as_bytes());
+    assert_eq!((status, ended.as_str()), (StatusCode::OK, "{}"));
+    assert_ne!(site.credential(&worker, &child, 5).0, StatusCode::OK);
+    let (status, _) = site.machine("/agents/child", "application/json", second.as_bytes());
+    assert_eq!(status, StatusCode::OK, "the end frees the place");
 }
 
 /// Contract: an enrollment request names its first grant with a reason, and one approval of its owner binds the agent

@@ -53,7 +53,9 @@ pub(super) fn member(
 
 impl Draft {
     /// Reads the identity, grant, retired algorithms, and the anchor of the agents of the owner in one store operation.
-    /// Signs the absence of a grant too, and of an identity whose owner stopped its agents.
+    /// Signs the absence of a grant too, and of an identity whose owner stopped its agents. A child has no offline
+    /// grant: the snapshot signs its absence, because a verifier without the store cannot read the grant of each
+    /// ancestor ([`Grant::chain`]).
     /// The caller authorizes disclosure of this owner's grant to the recipient.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
@@ -98,11 +100,15 @@ impl Draft {
                 let grant = Grant::parse(record, grants.limits).ok_or(Error::Form)?;
                 (grant.agent == *agent && grant.owner == *owner && record.version.owner() == &grants.authority)
                     .ok_or(Error::Inconsistent)?;
-                Value::Array(vec![
-                    Value::Bytes(key),
-                    record.version.to_cbor(),
-                    Value::Bytes(&record.data),
-                ])
+                if grant.chain.is_empty() {
+                    Value::Array(vec![
+                        Value::Bytes(key),
+                        record.version.to_cbor(),
+                        Value::Bytes(&record.data),
+                    ])
+                } else {
+                    Value::Null
+                }
             }
             _ => Value::Null,
         };

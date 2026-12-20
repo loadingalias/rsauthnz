@@ -6,11 +6,11 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 
 use http::{Request, Response};
-use rsauthnz::agent::{Enrollment, Finish, FirstGrant, Pairing, Rotation, Route, UserCode};
+use rsauthnz::agent::{Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, UserCode};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
-use rsauthnz::grant::{self, Ack, Approval, Budget, Draft, Permission, Spent, Window};
+use rsauthnz::grant::{self, Ack, Allowance, Approval, Budget, Draft, Permission, Spent, Window};
 use rsauthnz::id::{Action, Id, Kind, Resource};
 use rsauthnz::jose::dpop::{self, Proof};
 use rsauthnz::limits::SignatureBudget;
@@ -19,7 +19,7 @@ use rsauthnz::transition::Recovery;
 use rsauthnz::{cose, credential, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::{BODY_BYTES_MAX, Routes, done, fields, problem, refuse, reply};
+use super::{BODY_BYTES_MAX, Routes, base64url, done, fields, fields_within, problem, refuse, reply};
 use crate::bridge::{
     RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
     token_error,
@@ -52,9 +52,9 @@ const GRANT: json::Limits = json::Limits {
     number_digits_max: 20,
 };
 
-/// The body of a grant, an approval, or a grant request: the agent, the query of the request, or the grant request,
-/// the deadline in seconds since the Unix epoch, the permissions, and for a grant request of an agent the reason, the
-/// nonce, and the proof.
+/// The body of a grant, an approval, a grant request, or the enrollment of a child: the agent, the query of the
+/// request, or the grant request, the deadline in seconds since the Unix epoch, the permissions, the allowance, for a
+/// grant request of an agent the reason, the nonce, and the proof, and for a child its key and its name.
 pub(super) struct GrantBody {
     pub(super) code: Option<Box<str>>,
     pub(super) account: Option<Box<str>>,
@@ -64,8 +64,11 @@ pub(super) struct GrantBody {
     pub(super) reason: Option<Box<str>>,
     pub(super) nonce: Option<Box<str>>,
     pub(super) proof: Option<Box<str>>,
+    pub(super) key: Option<Box<str>>,
+    pub(super) name: Option<Box<str>>,
     pub(super) deadline: Option<Duration>,
     pub(super) permissions: Vec<Permission>,
+    pub(super) allowance: Option<Allowance>,
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
@@ -352,8 +355,59 @@ impl<S: Store + Journal + Clone> Routes<S> {
             audiences: &audiences,
             permissions: &body.permissions,
             deadline: body.deadline.ok_or_else(refuse)?,
+            allowance: body.allowance,
         };
         granted(&self.auth.grant(&access, &agent, &draft).await.map_err(problem)?)
+    }
+
+    /// The enrollment of a child by its parent, `{"agent","key","name","deadline","permissions","allowance","nonce",
+    /// "proof"}` with the parent as `agent`, whose proof covers [`rsauthnz::agent::child_statement`] for the audience of
+    /// the site: the grant of the child after its commit, `{"agent","permissions","deadline"}`.
+    pub(super) async fn agent_child<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant_body(machine_json(request, BODY_BYTES_MAX)?)?;
+        let text = |value: Option<Box<str>>| value.ok_or_else(refuse);
+        let parent = id(&text(body.agent)?)?;
+        let key: [u8; KEY_BYTES] = base64url(&text(body.key)?)?.try_into().map_err(|_| refuse())?;
+        let nonce = base64url(&text(body.nonce)?)?.try_into().map_err(|_| refuse())?;
+        let (proof, name) = (base64url(&text(body.proof)?)?, text(body.name)?);
+        let audiences = [auth::audience()];
+        let child = Child {
+            parent: &parent,
+            key: &key,
+            name: &name,
+            draft: Draft {
+                audiences: &audiences,
+                permissions: &body.permissions,
+                deadline: body.deadline.ok_or_else(refuse)?,
+                allowance: body.allowance,
+            },
+            nonce: &nonce,
+            proof: &proof,
+        };
+        granted(&self.auth.agent_child(&child).await.map_err(problem)?)
+    }
+
+    /// The end of a child by its parent, `{"agent","child","nonce","proof"}` with the parent as `agent`, whose proof
+    /// covers [`rsauthnz::agent::end_statement`] for the audience of the site: `{}` after its commit.
+    pub(super) async fn agent_end_child<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        // A composite proof is longer than the strings of a plain body.
+        let body = machine_json(request, BODY_BYTES_MAX)?;
+        let [parent, child, nonce, proof] =
+            fields_within::<4, BODY_BYTES_MAX>(body, &GRANT, ["agent", "child", "nonce", "proof"])?;
+        let (parent, child) = (id(&parent)?, id(&child)?);
+        let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
+        let proof = base64url(&proof)?;
+        let end = ChildEnd {
+            parent: &parent,
+            child: &child,
+            nonce: &nonce,
+            proof: &proof,
+        };
+        self.auth.agent_end_child(&end).await.map_err(problem)?;
+        Ok(done())
     }
 
     /// The end of the grant of an agent of the account.
@@ -544,6 +598,7 @@ const fn route(route: Route) -> &'static str {
         Route::Pairing => "pairing",
         Route::ShownCode => "code",
         Route::Client => "client",
+        Route::Child => "child",
     }
 }
 
@@ -591,6 +646,7 @@ fn first<'a>(body: &'a GrantBody, audiences: &'a [Id<rsauthnz::id::Audience>]) -
         audiences,
         permissions: &body.permissions,
         deadline,
+        allowance: body.allowance,
     })
 }
 
@@ -638,7 +694,7 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
     let mut scratch = [Slot::EMPTY; 32];
     let read = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
         let mut buffer = [0; GRANT.string_bytes_max as usize];
-        let (mut texts, mut deadline, mut permissions) = ([const { None }; 8], None, Vec::new());
+        let (mut texts, mut deadline, mut permissions, mut allowance) = ([const { None }; 10], None, Vec::new(), None);
         let mut members = reader.value().members()?;
         while let Some((key, value)) = members.next()? {
             let names = [
@@ -650,9 +706,26 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
                 "reason",
                 "nonce",
                 "proof",
+                "key",
+                "name",
             ];
             if let Some(at) = names.iter().position(|name| key == *name) {
                 texts[at] = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
+            } else if key == "allowance" {
+                let (mut children, mut depth, mut approval) = (None, None, false);
+                let mut members = value.members()?;
+                while let Some((key, value)) = members.next()? {
+                    if key == "children" {
+                        children = Some(value.number()?.to_u64()?);
+                    } else if key == "depth" {
+                        depth = Some(value.number()?.to_u64()?);
+                    } else if key == "approval" {
+                        approval = value.bool()?;
+                    } else {
+                        value.skip()?;
+                    }
+                }
+                allowance = Some((children, depth, approval));
             } else if key == "deadline" {
                 deadline = Some(value.number()?.to_u64()?);
             } else if key == "permissions" {
@@ -694,9 +767,22 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
                 value.skip()?;
             }
         }
-        Ok((texts, deadline, permissions))
+        Ok((texts, deadline, permissions, allowance))
     });
-    let ([code, account, agent, query, request, reason, nonce, proof], deadline, read) = read.map_err(|_| refuse())?;
+    let ([code, account, agent, query, request, reason, nonce, proof, key, name], deadline, read, allowance) =
+        read.map_err(|_| refuse())?;
+    let allowance = match allowance {
+        Some((children, depth, approval)) => Some(Allowance {
+            children: u8::try_from(children.ok_or_else(refuse)?).map_err(|_| refuse())?,
+            depth: u8::try_from(depth.ok_or_else(refuse)?).map_err(|_| refuse())?,
+            approval: if approval {
+                Approval::Required
+            } else {
+                Approval::NotRequired
+            },
+        }),
+        None => None,
+    };
     let mut permissions = Vec::with_capacity(read.len());
     for (resource, action, approval, read) in read {
         let threshold = read.as_ref().and_then(|read| read.threshold);
@@ -733,8 +819,11 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
         reason,
         nonce,
         proof,
+        key,
+        name,
         deadline: deadline.map(Duration::from_secs),
         permissions,
+        allowance,
     })
 }
 

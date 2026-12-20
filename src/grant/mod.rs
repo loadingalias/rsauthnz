@@ -12,6 +12,11 @@
 //! until the owner approves a new revision. A key rotation of the agent keeps its grant. A revocation of the grant
 //! ([`Grants::revoke`]) or of the agent ([`crate::agent::Agents::revoke`]) ends it.
 //!
+//! A grant can carry an [`Allowance`]: its agent then enrolls child agents with narrower grants and no prompt of the
+//! owner ([`Agents::child`](crate::agent::Agents::child)). A child grant binds the revision of the grant of each
+//! ancestor ([`Grant::chain`]), so a revocation, a change, or a stop of an ancestor ends each grant below it in the same
+//! commit, and a charge of a child counts in the budget of each ancestor too.
+//!
 //! The active-access page of an owner shows the sessions of [`crate::session::Sessions::list`] and the agents of
 //! [`Grants::list`] together. Each commit that binds an agent identity also writes its entry under its owner, next to
 //! its grant, so the page lists each agent: a new agent with no access, and each agent with its grant. Only a human
@@ -55,8 +60,19 @@ mod history;
 pub mod hold;
 mod usage;
 
-/// The most records of one page of [`Grants::list`]: for each agent, its entry, its grant, and the last use of the grant.
+/// The most records of one page of [`Grants::list`]: for each agent, its entry, its grant, the last use of the grant,
+/// and the slot of each child.
 pub const PAGE_MAX: usize = 64;
+
+/// The most children of one grant that live at one time ([`Allowance::children`]): one read of their slots.
+pub const CHILDREN_MAX: u8 = 8;
+
+/// The most levels of grants below a grant of the owner ([`Allowance::depth`]). A check of a child reads the grant of
+/// each ancestor, so its cost grows with this bound, not with the number of agents.
+pub const DEPTH_MAX: u8 = 3;
+
+// A child enrollment reads the slots of its parent in one call.
+const _: () = assert!(CHILDREN_MAX as usize <= store::READ_KEYS_MAX);
 
 /// The bytes of the key of a grant: its kind, the locator of its owner, and 16 bytes of the digest of its agent.
 const GRANT_KEY_BYTES: usize = 33;
@@ -104,6 +120,97 @@ impl Approval {
             Self::Above(threshold) => cost.is_some_and(|cost| cost > threshold),
         }
     }
+
+    /// Whether this mark needs an approval of each operation that `other` needs one for.
+    pub(crate) const fn covers(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Required, _) | (_, Self::NotRequired) => true,
+            (Self::Above(mine), Self::Above(theirs)) => mine <= theirs,
+            _ => false,
+        }
+    }
+
+    /// The record form: 0 for no mark, 1 for the mark, and `[threshold]` for a threshold.
+    fn form(self) -> Value<'static> {
+        match self {
+            Self::NotRequired => Value::Unsigned(0),
+            Self::Required => Value::Unsigned(1),
+            Self::Above(threshold) => Value::Array(vec![Value::Unsigned(threshold)]),
+        }
+    }
+
+    /// The mark of the record form `value`, or `None` for another form.
+    fn parse(value: &Value<'_>) -> Option<Self> {
+        match value {
+            Value::Unsigned(0) => Some(Self::NotRequired),
+            Value::Unsigned(1) => Some(Self::Required),
+            Value::Array(threshold) => match threshold.as_slice() {
+                [Value::Unsigned(threshold)] => Some(Self::Above(*threshold)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// What the agent of a grant can give child agents ([`Agents::child`](crate::agent::Agents::child)). A grant with no
+/// allowance enrolls no child.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Allowance {
+    /// The most children that live at one time: 1 to [`CHILDREN_MAX`]. The end of a child frees its place.
+    pub children: u8,
+    /// The most levels of grants below this one: 1 to [`DEPTH_MAX`]. A child of this grant has at most one level less.
+    pub depth: u8,
+    /// The least mark of each permission of a child: [`Approval::NotRequired`] lets a child act without approval where
+    /// its parent can, and [`Approval::Required`] makes the owner approve each operation of a child.
+    pub approval: Approval,
+}
+
+impl Allowance {
+    /// Whether the allowance `child` of a child is within this one.
+    const fn admits(self, child: Self) -> bool {
+        child.children <= self.children && child.depth < self.depth && child.approval.covers(self.approval)
+    }
+
+    /// The record form `[children, depth, approval]`.
+    pub(crate) fn form(self) -> Value<'static> {
+        Value::Array(vec![
+            Value::Unsigned(self.children.into()),
+            Value::Unsigned(self.depth.into()),
+            self.approval.form(),
+        ])
+    }
+
+    /// The allowance of the record form `value`, or `None` for another form or out of its bounds.
+    fn parse(value: &Value<'_>) -> Option<Self> {
+        let Value::Array(items) = value else {
+            return None;
+        };
+        let [Value::Unsigned(children), Value::Unsigned(depth), approval] = items.as_slice() else {
+            return None;
+        };
+        let allowance = Self {
+            children: u8::try_from(*children).ok()?,
+            depth: u8::try_from(*depth).ok()?,
+            approval: Approval::parse(approval)?,
+        };
+        allowance.valid().then_some(allowance)
+    }
+
+    /// Whether the counts are within [`CHILDREN_MAX`] and [`DEPTH_MAX`], and not zero.
+    const fn valid(self) -> bool {
+        matches!(self.children, 1..=CHILDREN_MAX) && matches!(self.depth, 1..=DEPTH_MAX)
+    }
+}
+
+/// The grant of an ancestor that a child grant binds: its agent and its revision. A change of that grant gives it
+/// another revision, so it ends the child.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Link {
+    /// The agent of the ancestor.
+    pub agent: Id<Agent>,
+    /// The revision of its grant.
+    pub revision: Stamp,
 }
 
 /// A resource permission of a grant: an action on a resource, both identifiers of the application.
@@ -146,6 +253,8 @@ pub struct Draft<'a> {
     pub permissions: &'a [Permission],
     /// The end of the grant, as the time since the Unix epoch. The issue rounds it down to a whole second.
     pub deadline: Duration,
+    /// What the agent can give child agents, or `None`: it enrolls no child.
+    pub allowance: Option<Allowance>,
 }
 
 /// A revision of the grant of an agent.
@@ -167,6 +276,13 @@ pub struct Grant {
     pub issued: Duration,
     /// The revision number. Each issue and change takes a new one from the counter of the commit driver.
     pub revision: Stamp,
+    /// What the agent can give child agents, or `None`.
+    pub allowance: Option<Allowance>,
+    /// The grant of each ancestor of a child, from the grant of the owner to the parent, or no link for a grant of the
+    /// owner. Each check of the child reads each of them.
+    pub chain: Vec<Link>,
+    /// The slot of a child among the children of its parent.
+    pub(crate) slot: u8,
     /// The version of the grant record.
     pub version: AuthorityVersion,
     /// The start of the window of the last use of this revision that a host recorded ([`Grants::record`]), as the time
@@ -177,12 +293,13 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// The record form: `["rsauthnz.grant.2", owner, agent, audiences, permissions, deadline, policy, issued]`. Each
-    /// permission is `[resource, action, approval, budget]`. The approval is 0 for no mark, 1 for the mark, and
-    /// `[threshold]` for a threshold. The budget is null, or `[unit, limit, window, since]`, with the period of the
-    /// window in seconds, or 0 for the whole grant. Each time is in whole seconds.
+    /// The record form: `["rsauthnz.grant.2", owner, agent, audiences, permissions, deadline, policy, issued]`, and for
+    /// a grant with an allowance or a chain, `[allowance or null, [[agent, revision], ...], slot]` last. Each permission
+    /// is `[resource, action, approval, budget]`. The approval is 0 for no mark, 1 for the mark, and `[threshold]` for a
+    /// threshold. The budget is null, or `[unit, limit, window, since]`, with the period of the window in seconds, or 0
+    /// for the whole grant. Each time is in whole seconds.
     fn form(&self) -> Box<[u8]> {
-        encode(&[
+        let mut items = vec![
             Value::Text(FORM),
             self.owner.to_cbor(),
             self.agent.to_cbor(),
@@ -191,8 +308,45 @@ impl Grant {
             Value::Unsigned(self.deadline.as_secs()),
             self.policy.to_cbor(),
             Value::Unsigned(self.issued.as_secs()),
-        ])
-        .into_boxed_slice()
+        ];
+        if self.allowance.is_some() || !self.chain.is_empty() {
+            let chain = self
+                .chain
+                .iter()
+                .map(|link| Value::Array(vec![link.agent.to_cbor(), link.revision.to_cbor()]));
+            items.push(Value::Array(vec![
+                self.allowance.map_or(Value::Null, Allowance::form),
+                Value::Array(chain.collect()),
+                Value::Unsigned(self.slot.into()),
+            ]));
+        }
+        encode(&items).into_boxed_slice()
+    }
+
+    /// Whether `draft`, the grant of a child of its agent, is within this grant and its allowance: its audiences, its
+    /// deadline, its allowance, and its permissions, each with a mark at least as strict as the mark of this grant and of
+    /// the allowance, and a budget in the unit of the budget of this grant.
+    pub(crate) fn admits(&self, draft: &Draft<'_>) -> bool {
+        let Some(allowance) = self.allowance else {
+            return false;
+        };
+        let permitted = |child: &Permission| {
+            self.permissions.iter().any(|parent| {
+                let units = match (&parent.budget, &child.budget) {
+                    (Some(parent), Some(child)) => parent.unit == child.unit,
+                    _ => true,
+                };
+                parent.resource == child.resource
+                    && parent.action == child.action
+                    && child.approval.covers(parent.approval)
+                    && child.approval.covers(allowance.approval)
+                    && units
+            })
+        };
+        draft.deadline <= self.deadline
+            && draft.audiences.iter().all(|audience| self.audiences.contains(audience))
+            && draft.allowance.is_none_or(|child| allowance.admits(child))
+            && draft.permissions.iter().all(permitted)
     }
 
     /// The grant of the record `record`, or `None` for another form, or for more audiences or permissions than
@@ -206,6 +360,10 @@ impl Grant {
         let Value::Array(items) = &value else {
             return None;
         };
+        let (items, delegation) = match items.as_slice() {
+            [items @ .., delegation] if items.len() == 8 => (items, Some(delegation)),
+            items => (items, None),
+        };
         let [
             Value::Text(FORM),
             owner,
@@ -215,12 +373,37 @@ impl Grant {
             Value::Unsigned(deadline),
             policy,
             Value::Unsigned(issued),
-        ] = items.as_slice()
+        ] = items
         else {
             return None;
         };
         (audiences.len() <= limits.audiences && permissions.len() <= limits.permissions).then_some(())?;
         let permissions = parse_permissions(permissions)?;
+        let (allowance, chain, slot) = match delegation {
+            None => (None, Vec::new(), 0),
+            Some(Value::Array(items)) => {
+                let [allowance, Value::Array(chain), Value::Unsigned(slot)] = items.as_slice() else {
+                    return None;
+                };
+                let allowance = match allowance {
+                    Value::Null => None,
+                    allowance => Some(Allowance::parse(allowance)?),
+                };
+                (chain.len() <= DEPTH_MAX.into()).then_some(())?;
+                let chain = chain.iter().map(|link| {
+                    let Value::Array(link) = link else { return None };
+                    let [agent, revision] = link.as_slice() else {
+                        return None;
+                    };
+                    Some(Link {
+                        agent: Id::from_cbor(agent).ok()?,
+                        revision: Stamp::from_cbor(revision)?,
+                    })
+                });
+                (allowance, chain.collect::<Option<_>>()?, u8::try_from(*slot).ok()?)
+            }
+            Some(_) => return None,
+        };
         Some(Self {
             agent: Id::from_cbor(agent).ok()?,
             owner: Id::from_cbor(owner).ok()?,
@@ -233,6 +416,9 @@ impl Grant {
             policy: AuthorityVersion::from_cbor(policy).ok()?,
             issued: Duration::from_secs(*issued),
             revision: Stamp::from_bytes(version.coordinate())?,
+            allowance,
+            chain,
+            slot,
             version: version.clone(),
             last_use: None,
             spent: Vec::new(),
@@ -247,11 +433,33 @@ pub struct Decided {
     audiences: Vec<Id<Audience>>,
     permissions: Vec<Permission>,
     deadline: Duration,
+    allowance: Option<Allowance>,
     policy: AuthorityVersion,
     reads: authz::Reads,
+    chain: Vec<Link>,
+    slot: u8,
 }
 
 impl Decided {
+    /// The grant `draft`, which ends at `deadline`, of a child of the agent of `parent` in the slot `slot` of its
+    /// children: under the policy version of `parent`, with the chain of `parent` and `parent` last.
+    pub(crate) fn child(draft: &Draft<'_>, deadline: Duration, parent: &Grant, slot: u8) -> Self {
+        let link = Link {
+            agent: parent.agent.clone(),
+            revision: parent.revision,
+        };
+        Self {
+            audiences: draft.audiences.to_vec(),
+            permissions: draft.permissions.to_vec(),
+            deadline,
+            allowance: draft.allowance,
+            policy: parent.policy.clone(),
+            reads: Vec::new(),
+            chain: parent.chain.iter().cloned().chain([link]).collect(),
+            slot,
+        }
+    }
+
     /// The grant as a draft: the permissions that the owner held at the decision.
     #[must_use]
     pub fn draft(&self) -> Draft<'_> {
@@ -259,10 +467,12 @@ impl Decided {
             audiences: &self.audiences,
             permissions: &self.permissions,
             deadline: self.deadline,
+            allowance: self.allowance,
         }
     }
 
-    /// The record form `[audiences, permissions, deadline, policy, reads]`, with each read `[key, version or null]`.
+    /// The record form `[audiences, permissions, deadline, policy, reads, allowance or null]`, with each read `[key,
+    /// version or null]`.
     pub(crate) fn form(&self) -> Value<'_> {
         let reads = self.reads.iter().map(|(key, version)| {
             Value::Array(vec![
@@ -276,6 +486,7 @@ impl Decided {
             Value::Unsigned(self.deadline.as_secs()),
             self.policy.to_cbor(),
             Value::Array(reads.collect()),
+            self.allowance.map_or(Value::Null, Allowance::form),
         ])
     }
 
@@ -290,9 +501,14 @@ impl Decided {
             Value::Unsigned(deadline),
             policy,
             Value::Array(reads),
+            allowance,
         ] = items.as_slice()
         else {
             return None;
+        };
+        let allowance = match allowance {
+            Value::Null => None,
+            allowance => Some(Allowance::parse(allowance)?),
         };
         let reads = reads.iter().map(|read| {
             let Value::Array(read) = read else { return None };
@@ -313,8 +529,11 @@ impl Decided {
                 .collect::<Option<_>>()?,
             permissions: parse_permissions(permissions)?,
             deadline: Duration::from_secs(*deadline),
+            allowance,
             policy: AuthorityVersion::from_cbor(policy).ok()?,
             reads: reads.collect::<Option<_>>()?,
+            chain: Vec::new(),
+            slot: 0,
         })
     }
 }
@@ -337,11 +556,6 @@ pub(crate) fn within(narrower: &Draft<'_>, wider: &Draft<'_>) -> bool {
 /// The CBOR form of `permissions`: one `[resource, action, approval, budget]` for each, as [`Grant`] records them.
 pub(crate) fn permissions_form(permissions: &[Permission]) -> Value<'_> {
     let permissions = permissions.iter().map(|permission| {
-        let approval = match permission.approval {
-            Approval::NotRequired => Value::Unsigned(0),
-            Approval::Required => Value::Unsigned(1),
-            Approval::Above(threshold) => Value::Array(vec![Value::Unsigned(threshold)]),
-        };
         let budget = permission.budget.as_ref().map_or(Value::Null, |budget| {
             Value::Array(vec![
                 budget.unit.to_cbor(),
@@ -353,7 +567,7 @@ pub(crate) fn permissions_form(permissions: &[Permission]) -> Value<'_> {
         Value::Array(vec![
             permission.resource.to_cbor(),
             permission.action.to_cbor(),
-            approval,
+            permission.approval.form(),
             budget,
         ])
     });
@@ -371,15 +585,7 @@ pub(crate) fn parse_permissions(items: &[Value<'_>]) -> Option<Vec<Permission>> 
             let [resource, action, approval, budget] = fields.as_slice() else {
                 return None;
             };
-            let approval = match approval {
-                Value::Unsigned(0) => Approval::NotRequired,
-                Value::Unsigned(1) => Approval::Required,
-                Value::Array(threshold) => match threshold.as_slice() {
-                    [Value::Unsigned(threshold)] => Approval::Above(*threshold),
-                    _ => return None,
-                },
-                _ => return None,
-            };
+            let approval = Approval::parse(approval)?;
             let budget = match budget {
                 Value::Null => None,
                 Value::Array(items) => {
@@ -560,7 +766,7 @@ impl Grants {
             None => driver.allocate(),
         }
         .map_err(Error::Driver)?;
-        let grant = self.revision(
+        let mut grant = self.revision(
             owner,
             agent,
             draft.audiences,
@@ -570,6 +776,7 @@ impl Grants {
             now,
             revision,
         );
+        grant.allowance = draft.allowance;
         self.write(&mut proposal, &grant, record.as_ref())?;
         let plan = Plan {
             replaced: record.map(|_| key).into_iter().collect(),
@@ -605,8 +812,11 @@ impl Grants {
             audiences: draft.audiences.to_vec(),
             permissions,
             deadline,
+            allowance: draft.allowance,
             policy: policy.version().clone(),
             reads,
+            chain: Vec::new(),
+            slot: 0,
         })
     }
 
@@ -637,7 +847,7 @@ impl Grants {
             end.is_some_and(|end| issued > end).ok_or(Error::Floor)?;
         }
         let revision = driver.allocate().map_err(Error::Driver)?;
-        let grant = self.revision(
+        let mut grant = self.revision(
             owner,
             agent,
             &decided.audiences,
@@ -647,6 +857,9 @@ impl Grants {
             now,
             revision,
         );
+        grant.allowance = decided.allowance;
+        grant.chain.clone_from(&decided.chain);
+        grant.slot = decided.slot;
         authz::dependencies(&decided.reads)
             .try_for_each(|read| proposal.read(read))
             .map_err(Error::Transition)?;
@@ -728,7 +941,7 @@ impl Grants {
         let owner = access.session().account();
         let key = key(&self.authority, owner, agent);
         let record = read(store, &key).await?.ok_or(Error::NoGrant)?;
-        Grant::parse(&record, self.limits)
+        let grant = Grant::parse(&record, self.limits)
             .filter(|grant| grant.agent == *agent && grant.owner == *owner)
             .ok_or(Error::Record)?;
         let actor = Principal::Human(owner.clone());
@@ -738,7 +951,32 @@ impl Grants {
             .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        self.free(store, &grant, &mut proposal).await?;
         Ok((proposal, Plan::default()))
+    }
+
+    /// Adds to `proposal` the end of the slot of the child grant `grant` among the children of its parent, when the slot
+    /// still holds it: the parent can then enroll another child.
+    pub(crate) async fn free<S: Store>(
+        &self,
+        store: &mut S,
+        grant: &Grant,
+        proposal: &mut Proposal,
+    ) -> Result<(), Failure<S::Error>> {
+        let Some(parent) = grant.chain.last() else {
+            return Ok(());
+        };
+        let key = slot_key(&self.authority, &grant.owner, &parent.agent, grant.slot);
+        let record = read(store, &key).await?;
+        if let Some(record) =
+            record.filter(|record| slot_parse(&record.data).is_some_and(|(_, child)| child == grant.agent))
+        {
+            proposal
+                .read(Dependency::Version(key.clone(), record.version))
+                .map_err(Error::Transition)?;
+            proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        }
+        Ok(())
     }
 
     /// The acknowledgement at `now` of the end or the change of the grant of `agent` of `owner`, or of the end of each
@@ -774,7 +1012,9 @@ impl Grants {
             .await?
             .and_then(|record| Grant::parse(&record, self.limits));
         let live = live.map(|grant| grant.revision);
-        let covers = |hold: &Hold| live.is_none_or(|live| hold.revision < live);
+        // An entry under the grant is of a hold of its agent, or of a child below it: each names the revision it read.
+        let covers =
+            |held: &hold::Held| live.is_none_or(|live| held.revision(&key).is_none_or(|revision| revision < live));
         hold::ack(store, &hold::prefix(&key.as_bytes()[1..]), covers, now, self.limits).await
     }
 
@@ -812,7 +1052,7 @@ impl Grants {
         let full = records.len() == PAGE_MAX;
         let mut records = &records[..];
         if full && let Some((last, _)) = records.last() {
-            // An agent has at most 3 records, so a full page holds another agent.
+            // An agent has at most 3 records and a slot for each child, so a full page holds another agent.
             let kept = records.iter().rposition(|(key, _)| agent_of(key) != agent_of(last));
             records = &records[..kept.map_or(records.len(), |at| at + 1)];
         }
@@ -825,6 +1065,7 @@ impl Grants {
                     Some([]) => grant = Some(Grant::parse(record, self.limits).ok_or(Error::Record)?),
                     Some(USE) => used = Some(usage::parse_use(record, self.limits).ok_or(Error::Record)?),
                     Some(ENTRY) => entry = Some(entry_parse(record, self.limits).ok_or(Error::Record)?),
+                    Some([SLOT, _]) => {}
                     _ => return Err(Error::Record.into()),
                 }
             }
@@ -953,6 +1194,9 @@ impl Grants {
             policy: policy.clone(),
             issued: Duration::from_secs(now.estimate().as_secs()),
             revision,
+            allowance: None,
+            chain: Vec::new(),
+            slot: 0,
             version: AuthorityVersion::new(self.authority.clone(), &revision.to_bytes())
                 .expect("a coordinate of at most 16 bytes is valid"),
             last_use: None,
@@ -982,12 +1226,17 @@ impl Grants {
             .map_err(Error::Transition)
     }
 
-    /// Refuses a draft with no audience or no permission, one named twice, more than the limits permit, or a budget
-    /// that is not valid: a threshold with no budget, or a period under [`PERIOD_MIN`] or not of whole seconds.
+    /// Refuses a draft with no audience or no permission, one named twice, an allowance out of its bounds, more than the
+    /// limits permit, or a budget that is not valid: a threshold with no budget, or a period under [`PERIOD_MIN`] or not
+    /// of whole seconds.
     fn bounds(&self, draft: &Draft<'_>) -> Result<(), Error> {
         let Draft {
-            audiences, permissions, ..
+            audiences,
+            permissions,
+            allowance,
+            ..
         } = draft;
+        allowance.is_none_or(Allowance::valid).ok_or(Error::Draft)?;
         (audiences.len() <= self.limits.audiences).ok_or(Error::Limit(Limit::Audiences))?;
         (permissions.len() <= self.limits.permissions).ok_or(Error::Limit(Limit::Permissions))?;
         let distinct = |count: usize, same: &dyn Fn(usize, usize) -> bool| {
@@ -1069,6 +1318,36 @@ pub(crate) fn entry_key(authority: &Id<Authority>, owner: &Id<Human>, agent: &Id
     Key::new(&[key(authority, owner, agent).as_bytes(), ENTRY].concat()).expect("a key of 34 bytes is valid")
 }
 
+/// The byte after the key of the grant of a parent that starts the key of the slot of a child.
+const SLOT: u8 = 2;
+
+/// The first item of the record form of the slot of a child.
+const SLOT_FORM: &str = "rsauthnz.grant.slot.1";
+
+/// The key of the slot `slot` of the children of `parent` of `owner`: the key of the grant of the parent, the byte 2,
+/// and the slot, so the slots come after the entry of the parent.
+pub(crate) fn slot_key(authority: &Id<Authority>, owner: &Id<Human>, parent: &Id<Agent>, slot: u8) -> Key {
+    Key::new(&[key(authority, owner, parent).as_bytes(), &[SLOT, slot]].concat()).expect("a key of 35 bytes is valid")
+}
+
+/// The record of the slot of the child `child` of the revision `revision` of the grant of its parent:
+/// `["rsauthnz.grant.slot.1", revision, child]`. A slot of another revision is free: the change of the grant ended
+/// that child.
+pub(crate) fn slot_record(revision: Stamp, child: &Id<Agent>) -> Box<[u8]> {
+    encode(&[Value::Text(SLOT_FORM), revision.to_cbor(), child.to_cbor()]).into_boxed_slice()
+}
+
+/// The revision and the child of the slot record `data`, or `None` for another form.
+pub(crate) fn slot_parse(data: &[u8]) -> Option<(Stamp, Id<Agent>)> {
+    let Ok(Value::Array(items)) = cbor::decode(data, Limits::default()) else {
+        return None;
+    };
+    let [Value::Text(SLOT_FORM), revision, child] = items.as_slice() else {
+        return None;
+    };
+    Some((Stamp::from_cbor(revision)?, Id::from_cbor(child).ok()?))
+}
+
 /// Adds to `proposal` the entry of the new agent `identity` under its owner, which enrolled on `route`, read as absent.
 /// Its form is `["rsauthnz.grant.agent.1", agent, name, created, route]`, with `created` in whole seconds and the number
 /// of the route. A revocation of the agent ends it.
@@ -1147,7 +1426,8 @@ async fn read<S: Store>(store: &mut S, key: &Key) -> Result<Option<Record>, Fail
 /// The cause of a refused grant operation. No error holds a secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The draft has no audience or no permission, or names one twice.
+    /// The draft has no audience or no permission, names one twice, or has an allowance with no child, more than
+    /// [`CHILDREN_MAX`] children, no level, or more than [`DEPTH_MAX`] levels.
     Draft,
     /// The draft has more audiences or permissions than the limits permit.
     Limit(Limit),
