@@ -283,3 +283,35 @@ One replay of that seed on this Mac failed its target in a copy of the crate wit
 no byte bound failed `callback`. A longer bound of the token response failed `token`. A longer bound of a key set
 failed `jose` and `discovery`. No wrong copy ran for the bounds of a token, a discovery document, a logout form, or
 an entity statement.
+
+The campaign of 2026-12-20 ran each of the 22 targets for its budget, with AddressSanitizer, on rsauthnz `1cbc175`.
+Its named risk is the same, also in the targets that no campaign had run: `agent`, `device`, `export`, `httpsig`,
+`recovery`, `text`, and `user_info`. One disposable EC2 c8g.4xlarge (aarch64, Ubuntu 26.04.1, image
+`ami-003f5aed116f315d7`) ran eight targets at a time. Each started from its seeds and from the seeds of [Seed a byte
+limit](#seed-a-byte-limit), with `-max_len=131074` and `-len_control=0`. No target found a crash, a leak, an assertion
+failure, an allocation of more than 16 MB, or an input that ran for 10 seconds:
+
+| Target | Runs | Coverage |
+| --- | --- | --- |
+| `agent` | 7,936,693 | 27 |
+| `bootstrap` | 7,993,707 | 74 |
+| `callback` | 656,455 | 2,882 |
+| `cbor` | 3,979,708 | 410 |
+| `cose` | 3,696,305 | 964 |
+| `credential` | 3,923,452 | 1,082 |
+| `device` | 218,613 | 4,986 |
+| `discovery` | 2,967,687 | 3,867 |
+| `document` | 4,571,290 | 4,370 |
+| `export` | 1,677,272 | 2,301 |
+| `federation` | 246,355 | 6,473 |
+| `httpsig` | 3,623,945 | 1,876 |
+| `jose` | 4,141,853 | 3,104 |
+| `logout` | 795,765 | 2,873 |
+| `passkey` | 4,225,612 | 3,997 |
+| `postgres` | 417,294 | 1,423 |
+| `recovery` | 7,477,372 | 66 |
+| `session` | 7,714,551 | 91 |
+| `text` | 3,313,428 | 216 |
+| `token` | 834,441 | 4,496 |
+| `user_info` | 226,671 | 4,372 |
+| `x509` | 5,042,595 | 2,725 |
