@@ -17,7 +17,7 @@ rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main"
 rscrypto = { version = "=0.15.0", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
 # The base64 of the SCRAM messages. Its `std` detects DIT on aarch64, so the encoding of the proof runs in a `with_dit`
 # scope.
-rscodec = { version = "0.1.0", default-features = false, features = ["base64", "std"] }
+rscodec = { version = "0.2.0", default-features = false, features = ["base64", "std"] }
 # The Tokio binding: a connected Tokio TCP stream, and the transport of rsnetwork on it.
 rsnetwork-tokio = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net"], optional = true }
