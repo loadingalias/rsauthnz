@@ -12,7 +12,7 @@ rsauthnz = { path = "../.." }
 # The memory binding and the conformance suite.
 rsauthnz-conformance = { path = "../../rsauthnz-conformance" }
 # The vector and WebAuthn formats. The core already enables each leaf.
-rscodec = { version = "0.2.0", default-features = false, features = ["base64", "hex", "json", "std"] }
+rscodec = { version = "0.2.2", default-features = false, features = ["base64", "hex", "json", "std"] }
 # The generator of the host seed, and the composite keys that sign in place of custody.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 

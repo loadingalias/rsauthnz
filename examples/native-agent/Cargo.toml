@@ -38,7 +38,7 @@ rsauthnz-rsnetwork = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-rsnetw
 # The TLS stream of the bedside link, from the closure of rsauthnz-rsnetwork.
 rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
 # The JSON of the routes, and the base64url of the keys, the credentials, and the PKCE values.
-rscodec = { version = "0.2.0", default-features = false, features = ["base64", "json", "std"] }
+rscodec = { version = "0.2.2", default-features = false, features = ["base64", "json", "std"] }
 # The random generator that custody takes, and SHA-256 of the PKCE challenge and of the key fingerprint.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng", "sha2"] }
 # The runtime of the site, of the agent, and of the assistant.
