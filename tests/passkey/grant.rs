@@ -28,6 +28,8 @@ use rsauthnz::transition::{self, Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
 use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey};
 
+use rsauthnz::agent::FirstGrant;
+
 use super::agent::{Agent, World, base64url, key, keypair, rotation};
 use super::{START, alice, at, ready};
 
@@ -1148,4 +1150,45 @@ fn a_replay_of_the_audit_stream_gives_the_live_grants_at_each_time() {
     partial.gap();
     assert_eq!(revisions(&partial, 34), Some(changed));
     assert_eq!(revisions(&partial, 35), None, "after the gap");
+}
+
+/// Contract: the one commit of an enrollment finish writes the agent identity and the first grant that the approval of
+/// its owner decided. The grant keeps only what the owner holds, so the agent works with no second approval, and a lost
+/// response cannot leave an agent with no grant.
+#[test]
+fn the_finish_of_an_enrollment_writes_the_identity_and_its_first_grant_in_one_commit() {
+    let mut grantor = Grantor::new();
+    let first = FirstGrant {
+        audiences: vec![audience(API)],
+        permissions: vec![permission("repo-x", "repo.read"), permission("repo-x", "repo.write")],
+        deadline: time(3600),
+        reason: "Triage the open issues".into(),
+    };
+    let agent = grantor.world.asking(4, &first, 40);
+    let (access, fresh) = grantor.world.session();
+    let memory = &mut grantor.world.site.node.memory;
+    let decided = ready(
+        grantor
+            .grants
+            .decide(memory, fresh.account(), &first.draft(), &grantor.policy, at(41)),
+    );
+    let decided = decided.expect("a decision");
+    assert_eq!(decided.draft().permissions, [permission("repo-x", "repo.read")]);
+    assert!(matches!(
+        grantor.world.approve_with(&agent, &fresh, &decided, 42),
+        Outcome::Accepted(_)
+    ));
+    assert!(matches!(grantor.world.enroll(&agent, None, 43), Outcome::Accepted(_)));
+
+    let page = ready(
+        grantor
+            .grants
+            .list(&mut grantor.world.site.node.memory, &access, None, at(44)),
+    );
+    let page = page.expect("the agents of alice");
+    let listed = page.agents.iter().find(|listed| listed.agent == agent.started.agent);
+    let grant = listed
+        .and_then(|listed| listed.grant.as_ref())
+        .expect("the first grant");
+    assert_eq!(grant.permissions, [permission("repo-x", "repo.read")]);
 }

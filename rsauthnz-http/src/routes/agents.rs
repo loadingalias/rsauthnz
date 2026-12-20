@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 
 use http::{Request, Response};
-use rsauthnz::agent::{Enrollment, Finish, Pairing, Rotation, Route, UserCode};
+use rsauthnz::agent::{Enrollment, Finish, FirstGrant, Pairing, Rotation, Route, UserCode};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
@@ -39,12 +39,14 @@ pub const TOKEN: &str = "/oauth/token";
 /// The path of the introspection endpoint of the bearer bridge (RFC 7662): `/oauth/introspect`.
 pub const INTROSPECT: &str = "/oauth/introspect";
 
-/// The limits of the JSON body of a grant or an approval: one object of members, with an array of permission objects,
-/// each with an object of its budget.
+/// The limits of the JSON body of a grant, an approval, or an enrollment request: one object of members, with an array of
+/// permission objects, each with an object of its budget. A string, such as the token of a hosted agent, fills at most
+/// the body.
+#[expect(clippy::cast_possible_truncation, reason = "BODY_BYTES_MAX (16 KiB) fits in a u32")]
 const GRANT: json::Limits = json::Limits {
-    input_bytes_max: 16 * 1024,
+    input_bytes_max: BODY_BYTES_MAX as u32,
     depth_max: 4,
-    string_bytes_max: 8 * 1024,
+    string_bytes_max: BODY_BYTES_MAX as u32,
     members_max: 8,
     elements_max: 64,
     number_digits_max: 20,
@@ -54,6 +56,8 @@ const GRANT: json::Limits = json::Limits {
 /// the deadline in seconds since the Unix epoch, the permissions, and for a grant request of an agent the reason, the
 /// nonce, and the proof.
 pub(super) struct GrantBody {
+    pub(super) code: Option<Box<str>>,
+    pub(super) account: Option<Box<str>>,
     pub(super) agent: Option<Box<str>>,
     pub(super) query: Option<Box<str>>,
     pub(super) request: Option<Box<str>>,
@@ -131,8 +135,21 @@ impl<S: Store + Journal + Clone> Routes<S> {
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
-        let enrollment = Enrollment::parse(machine_json(request, BODY_BYTES_MAX)?)?;
-        let (started, device) = self.auth.agent_enroll(&enrollment).await.map_err(problem)?;
+        let body = machine_json(request, BODY_BYTES_MAX)?;
+        let enrollment = Enrollment::parse(body)?;
+        let asked = grant_body(body)?;
+        let grant = match (asked.deadline, asked.reason) {
+            (None, None) if asked.permissions.is_empty() => None,
+            (Some(deadline), Some(reason)) => Some(FirstGrant {
+                audiences: vec![auth::audience()],
+                permissions: asked.permissions,
+                deadline,
+                reason: reason.into(),
+            }),
+            _ => return Err(refuse()),
+        };
+        let enrolled = self.auth.agent_enroll(&enrollment, grant.as_ref()).await;
+        let (started, device) = enrolled.map_err(problem)?;
         let page = format!("{}{AGENT_PAGE}", self.auth.relying_party().origin());
         Ok(json_reply(started.json(&device, &page)))
     }
@@ -154,11 +171,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(json_reply(identity.json()))
     }
 
-    /// A new pairing code of the account, with a fresh user verification.
-    pub(super) async fn agent_offer<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
-        self.site.check_change(request)?;
+    /// A new pairing code of the account, with a fresh user verification: `{}`, or `{"deadline","permissions"}` for the
+    /// first grant of the agent that pairs with it.
+    pub(super) async fn agent_offer<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let (access, _) = self.session(request).await?;
-        let code = self.auth.agent_offer(&access).await.map_err(problem)?;
+        let audiences = [auth::audience()];
+        let grant = first(&body, &audiences);
+        let code = self.auth.agent_offer(&access, grant.as_ref()).await.map_err(problem)?;
         reply(|place| place.object(|out| out.member("code").str(code.as_str())))
     }
 
@@ -219,7 +239,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 out.member("created").u64(shown.created.as_secs())?;
                 out.member("ends").u64(shown.ends.as_secs())?;
                 out.member("account").str(account.name().as_str())?;
-                out.member("accountId").str(&account.account().to_string())
+                out.member("accountId").str(&account.account().to_string())?;
+                let Some(grant) = &shown.grant else {
+                    return out.member("grant").null();
+                };
+                out.member("grant").object(|out| {
+                    out.member("reason").str(&grant.reason)?;
+                    out.member("deadline").u64(grant.deadline.as_secs())?;
+                    out.member("permissions")
+                        .array(|items| permissions(items, &grant.permissions))
+                })
             })
         })
     }
@@ -241,12 +270,19 @@ impl<S: Store + Journal + Clone> Routes<S> {
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
-        let body = self.site.json_change(request, BODY_BYTES_MAX)?;
-        let [code, reviewed] = fields(body, ["code", "accountId"])?;
-        let code = UserCode::parse(&code)?;
+        let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let code = UserCode::parse(body.code.as_deref().ok_or_else(refuse)?)?;
+        let reviewed = body.account.as_deref().ok_or_else(refuse)?;
         let (access, account) = self.session(request).await?;
-        (account.account().to_string() == *reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
-        match self.auth.agent_approve(&access, &code).await.map_err(problem)? {
+        (account.account().to_string() == reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
+        let audiences = [auth::audience()];
+        let grant = first(&body, &audiences);
+        match self
+            .auth
+            .agent_approve(&access, &code, grant.as_ref())
+            .await
+            .map_err(problem)?
+        {
             None => Ok(done()),
             Some(redirect) => reply(|place| place.object(|out| out.member("redirect").str(&redirect))),
         }
@@ -548,6 +584,16 @@ pub(super) fn permissions(items: &mut json::Array<'_>, permissions: &[Permission
     Ok(())
 }
 
+/// The first grant of the body of an approval or an offer at `audiences`: its deadline and its permissions, or `None`
+/// with no deadline.
+fn first<'a>(body: &'a GrantBody, audiences: &'a [Id<rsauthnz::id::Audience>]) -> Option<Draft<'a>> {
+    body.deadline.map(|deadline| Draft {
+        audiences,
+        permissions: &body.permissions,
+        deadline,
+    })
+}
+
 /// The answer of a grant: `{"agent","permissions","deadline"}`, with the permissions that the grant keeps.
 pub(super) fn granted(grant: &grant::Grant) -> Result<Response<Vec<u8>>, Problem> {
     reply(|place| {
@@ -592,10 +638,19 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
     let mut scratch = [Slot::EMPTY; 32];
     let read = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
         let mut buffer = [0; GRANT.string_bytes_max as usize];
-        let (mut texts, mut deadline, mut permissions) = ([const { None }; 6], None, Vec::new());
+        let (mut texts, mut deadline, mut permissions) = ([const { None }; 8], None, Vec::new());
         let mut members = reader.value().members()?;
         while let Some((key, value)) = members.next()? {
-            let names = ["agent", "query", "request", "reason", "nonce", "proof"];
+            let names = [
+                "code",
+                "accountId",
+                "agent",
+                "query",
+                "request",
+                "reason",
+                "nonce",
+                "proof",
+            ];
             if let Some(at) = names.iter().position(|name| key == *name) {
                 texts[at] = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
             } else if key == "deadline" {
@@ -641,7 +696,7 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
         }
         Ok((texts, deadline, permissions))
     });
-    let ([agent, query, request, reason, nonce, proof], deadline, read) = read.map_err(|_| refuse())?;
+    let ([code, account, agent, query, request, reason, nonce, proof], deadline, read) = read.map_err(|_| refuse())?;
     let mut permissions = Vec::with_capacity(read.len());
     for (resource, action, approval, read) in read {
         let threshold = read.as_ref().and_then(|read| read.threshold);
@@ -670,6 +725,8 @@ pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
         });
     }
     Ok(GrantBody {
+        code,
+        account,
         agent,
         query,
         request,

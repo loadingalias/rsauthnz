@@ -20,6 +20,7 @@ use crate::account::generation::Epoch;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
+use crate::grant::Decided;
 use crate::id::{Agent, Human, Id, Principal};
 use crate::limits::Limits;
 use crate::store::driver::{Driver, Plan};
@@ -42,6 +43,9 @@ const PREFIX: &[u8; 5] = b"pair_";
 
 /// The record form of a pairing offer, and the domain of its key.
 const OFFER_FORM: &str = "rsauthnz.agent.pairing.1";
+
+/// The form of an offer with a first grant, or with null for none.
+const GRANT_OFFER_FORM: &str = "rsauthnz.agent.pairing.2";
 
 /// The domain of the operation identity of a pairing.
 const OPERATION_FORM: &str = "rsauthnz.agent.pairing.operation.1";
@@ -171,7 +175,13 @@ impl Agents {
     /// [`Error::PairingKey`] with no pairing key. [`Error::Time`] if `now` has no bound or the end overflows.
     /// [`Error::Dit`] if this build on this CPU cannot encode the code with data-independent timing.
     /// [`Error::Transition`] for the proposal.
-    pub fn offer(&self, fresh: &Fresh, now: Reading, random: &mut ChaCha20Rng) -> Result<(Proposal, Plan), Error> {
+    pub fn offer(
+        &self,
+        fresh: &Fresh,
+        grant: Option<&Decided>,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<(Proposal, Plan), Error> {
         let secret = self.pairing.as_deref().ok_or(Error::PairingKey)?;
         now.latest().map_err(Error::Time)?;
         let end = now
@@ -193,7 +203,14 @@ impl Agents {
         proposal
             .read(Dependency::Absent(key.clone()))
             .map_err(Error::Transition)?;
-        let data = encode(&[Value::Text(OFFER_FORM), owner.to_cbor(), fresh.epoch.form()]).into_boxed_slice();
+        let grant = grant.map_or(Value::Null, Decided::form);
+        let data = encode(&[
+            Value::Text(GRANT_OFFER_FORM),
+            owner.to_cbor(),
+            fresh.epoch.form(),
+            grant,
+        ]);
+        let data = data.into_boxed_slice();
         let version = self.version(1, &crypto::sha256(&data));
         proposal
             .change(Change::Write {
@@ -245,7 +262,7 @@ impl Agents {
         let record = read(store, &key).await?.ok_or(Error::Offer)?;
         let end = record.end.ok_or(Error::Record)?;
         (latest < end).ok_or(Error::Expired)?;
-        let (owner, epoch) = offer_parse(&record, self.limits).ok_or(Error::Record)?;
+        let (owner, epoch, grant) = offer_parse(&record, self.limits).ok_or(Error::Record)?;
         epoch
             .holds(read(store, &epoch.key()).await?.as_ref())
             .ok_or(Error::Offer)?;
@@ -273,6 +290,18 @@ impl Agents {
         proposal.until(end);
         self.bind(&mut proposal, &identity, Route::Pairing, &anchor)
             .map_err(Error::Transition)?;
+        if let Some(grant) = &grant {
+            self.first(
+                store,
+                &identity.owner,
+                &identity.agent,
+                grant,
+                now,
+                driver,
+                &mut proposal,
+            )
+            .await?;
+        }
         Ok((proposal, Plan::default(), identity))
     }
 
@@ -324,13 +353,16 @@ fn offer_key(secret: &SecretBytes<32>, domain: &[u8], code: &PairingCode) -> Key
 
 /// The owner and the account revision of the offer record `record`, `["rsauthnz.agent.pairing.1", owner, epoch]`, or
 /// `None` for another form within `limits`.
-fn offer_parse(record: &Record, limits: Limits) -> Option<(Id<Human>, Epoch)> {
+fn offer_parse(record: &Record, limits: Limits) -> Option<(Id<Human>, Epoch, Option<Decided>)> {
     let value = cbor::decode(&record.data, limits).ok()?;
     let Value::Array(items) = &value else {
         return None;
     };
-    let [Value::Text(OFFER_FORM), owner, epoch] = items.as_slice() else {
-        return None;
+    let (owner, epoch, grant) = match items.as_slice() {
+        [Value::Text(OFFER_FORM), owner, epoch] => (owner, epoch, None),
+        [Value::Text(GRANT_OFFER_FORM), owner, epoch, Value::Null] => (owner, epoch, None),
+        [Value::Text(GRANT_OFFER_FORM), owner, epoch, grant] => (owner, epoch, Some(Decided::parse(grant, limits)?)),
+        _ => return None,
     };
-    Some((Id::from_cbor(owner).ok()?, Epoch::parse(epoch)?))
+    Some((Id::from_cbor(owner).ok()?, Epoch::parse(epoch)?, grant))
 }

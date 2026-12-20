@@ -359,10 +359,10 @@ impl Bridge {
         let grant = self.grants.revision(
             owner,
             &identity.agent,
-            &draft,
+            draft.audiences,
             permitted,
             deadline,
-            policy,
+            policy.version(),
             now,
             revision,
         );

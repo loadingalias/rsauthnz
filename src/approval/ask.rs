@@ -417,14 +417,7 @@ impl Approvals {
         (asked.owner == *fresh.account()).ok_or(Error::Owner)?;
         let asks = asked.draft();
         let draft = draft.unwrap_or(&asks);
-        let within = draft.deadline <= asks.deadline
-            && draft.audiences.iter().all(|audience| asks.audiences.contains(audience))
-            && draft.permissions.iter().all(|wanted| {
-                asks.permissions
-                    .iter()
-                    .any(|asked| asked.resource == wanted.resource && asked.action == wanted.action)
-            });
-        within.ok_or(Error::Wider)?;
+        grant::within(draft, &asks).ok_or(Error::Wider)?;
         let issue = self
             .grants
             .issue(store, fresh, &asked.agent, draft, policy, now, random, driver);

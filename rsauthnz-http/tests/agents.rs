@@ -780,6 +780,88 @@ fn an_agent_with_no_grant_asks_its_owner_and_gets_only_what_the_owner_holds() {
     assert_eq!(site.credential(&key, agent, 4).0, StatusCode::OK);
 }
 
+/// Contract: an enrollment request names its first grant with a reason, and one approval of its owner binds the agent
+/// and decides the grant. The finish writes both, so the first credential works with no second approval. The grant keeps
+/// only what the owner holds, and an approval that names more than the request refuses. A pairing offer with a grant
+/// gives the agent that pairs access at once.
+#[test]
+fn one_approval_binds_an_agent_and_issues_its_first_grant() {
+    let site = Site::new("first-grant");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let asked =
+        r#"[{"resource":"test:doc-1","action":"test:doc.read"},{"resource":"test:doc-1","action":"test:doc.write"}]"#;
+    let enroll = format!(
+        r#"{{"name":"build-agent","key":"{}","loopback":"{LOOPBACK}","deadline":{},"permissions":{asked},"reason":"Triage the docs"}}"#,
+        base64url(&key.public),
+        START + 3_600
+    );
+    let (status, started) = site.machine("/agents/enroll", "application/json", enroll.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let (agent, code, device) = (
+        member(&started, "agent"),
+        member(&started, "user_code"),
+        member(&started, "device_code"),
+    );
+    let shown = site.post(
+        &mut browser,
+        "/agents/request",
+        format!(r#"{{"code":"{code}"}}"#).as_bytes(),
+    );
+    assert!(
+        shown.contains(r#""reason":"Triage the docs""#) && shown.contains("test:doc.write"),
+        "{shown}"
+    );
+    let account = member(&shown, "accountId");
+    let later = format!(
+        r#"{{"code":"{code}","accountId":"{account}","deadline":{},"permissions":{asked}}}"#,
+        START + 7_200
+    );
+    let (status, _) = site.send(&mut browser, "POST", "/agents/approve", later.as_bytes());
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "an approval names no later deadline than the request"
+    );
+    let approve = format!(
+        r#"{{"code":"{code}","accountId":"{account}","deadline":{},"permissions":{asked}}}"#,
+        START + 3_600
+    );
+    let approved = site.post(&mut browser, "/agents/approve", approve.as_bytes());
+    let redirect = parameter(member(&approved, "redirect"), "code");
+    let finish = format!(r#"{{"user_code":"{code}","device_code":"{device}","redirect_code":"{redirect}"}}"#);
+    let (status, finished) = site.machine("/agents/finish", "application/json", finish.as_bytes());
+    assert_eq!((status, finished.as_str()), (StatusCode::OK, "{}"));
+    assert_eq!(
+        site.credential(&key, agent, 1).0,
+        StatusCode::OK,
+        "the grant came with the identity"
+    );
+    let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
+    assert!(
+        list.contains("test:doc.read") && !list.contains("test:doc.write"),
+        "{list}"
+    );
+
+    let offer = format!(
+        r#"{{"deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+        START + 3_600
+    );
+    let offered = site.post(&mut browser, "/agents/offer", offer.as_bytes());
+    let paired_key = AgentKey::new(10);
+    let pair = format!(
+        r#"{{"code":"{}","key":"{}","name":"docs-agent"}}"#,
+        member(&offered, "code"),
+        base64url(&paired_key.public)
+    );
+    let (status, paired) = site.machine("/agents/pair", "application/json", pair.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{paired}");
+    assert_eq!(
+        site.credential(&paired_key, member(&paired, "agent"), 2).0,
+        StatusCode::OK
+    );
+}
+
 /// Contract: the routes give each new agent name to the text check. An enrollment request and a pairing whose name holds
 /// a right-to-left override refuse and write nothing: the code of the offer then pairs the agent with a valid name.
 #[test]

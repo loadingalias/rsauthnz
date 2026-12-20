@@ -183,7 +183,7 @@ impl Authority {
         )??;
         tick.store(20, Ordering::Relaxed);
         let access = sign_in(&auth)?;
-        let code = ready(auth.agent_offer(&access))??;
+        let code = ready(auth.agent_offer(&access, None))??;
         let holder = custody.new_key(random)?;
         let pairing = Pairing {
             code: PairingCode::parse(code.as_bytes())?,

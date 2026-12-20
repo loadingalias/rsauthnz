@@ -8,11 +8,12 @@ use core::time::Duration;
 use rsauthnz::account::{FRESH_MAX, Fresh};
 use rsauthnz::agent::{
     ATTEMPTS_MAX, Agents, Binding, Bootstrap, Checked, DeviceCode, ENROLLMENT_LIFETIME, Enrollment, Error, Failure,
-    Finish, Identity, KEY_BYTES, Loopback, Platform, RedirectCode, Remote, Request, Rotation, Started, Status,
-    UserCode, Workload,
+    Finish, FirstGrant, Identity, KEY_BYTES, Loopback, Platform, RedirectCode, Remote, Request, Rotation, Started,
+    Status, UserCode, Workload,
 };
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
+use rsauthnz::grant::Decided;
 use rsauthnz::id::{Agent as AgentId, Authority, Id, Principal};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
@@ -77,7 +78,7 @@ impl World {
 
     /// The request of an agent with the key of `seed` and the name `name` at `seconds`.
     pub(super) fn request(&mut self, seed: u8, name: &str, loopback: Option<&Loopback>, seconds: u64) -> Agent {
-        self.hosted(key(seed), name, loopback, None, seconds)
+        self.hosted(key(seed), name, loopback, None, None, seconds)
     }
 
     /// The request of an agent with the key `key`, the name `name`, and the verified workload `workload` at `seconds`.
@@ -87,11 +88,20 @@ impl World {
         name: &str,
         loopback: Option<&Loopback>,
         workload: Option<&Workload>,
+        grant: Option<&FirstGrant>,
         seconds: u64,
     ) -> Agent {
         let (proposal, plan, started) = self
             .agents
-            .enroll(&key, name, loopback, workload, at(seconds), &mut self.site.random)
+            .enroll(
+                &key,
+                name,
+                loopback,
+                workload,
+                grant,
+                at(seconds),
+                &mut self.site.random,
+            )
             .expect("a request");
         let device = DeviceCode::from_bytes(self.artifact((proposal, plan)));
         Agent { key, started, device }
@@ -153,10 +163,31 @@ impl World {
             &mut self.site.node.memory,
             fresh,
             code,
+            None,
             at(seconds),
             &mut self.site.random,
         );
         ready(approve).map_err(refused)
+    }
+
+    /// The request of an agent with the key of `seed` that asks for the first grant `grant` at `seconds`.
+    pub(super) fn asking(&mut self, seed: u8, grant: &FirstGrant, seconds: u64) -> Agent {
+        self.hosted(key(seed), "docs-agent", None, None, Some(grant), seconds)
+    }
+
+    /// Commits the approval of the request of `agent` with `fresh` and the first grant `grant` at `seconds`.
+    pub(super) fn approve_with(&mut self, agent: &Agent, fresh: &Fresh, grant: &Decided, seconds: u64) -> Outcome {
+        let memory = &mut self.site.node.memory;
+        let approve = self.agents.approve(
+            memory,
+            fresh,
+            &agent.started.code,
+            Some(grant),
+            at(seconds),
+            &mut self.site.random,
+        );
+        let (proposal, plan, _) = ready(approve).map_err(refused).expect("an approval");
+        self.commit((proposal, plan))
     }
 
     /// Commits the approval of the request of `agent` with `fresh` at `seconds`, and gives the outcome.
@@ -350,6 +381,7 @@ fn the_messages_of_an_agent_name_no_owner_it_chose_and_hold_no_session_of_its_ow
         .enroll(
             &enrollment.key,
             &enrollment.name,
+            None,
             None,
             None,
             at(20),
@@ -704,7 +736,7 @@ fn a_jwt_svid_of_the_configured_trust_domain_starts_an_enrollment_that_alice_app
     let verified = platform.verify(token, &enrollment.key, at(20)).expect("a workload");
     assert_eq!((verified.issuer(), verified.subject()), (DOMAIN, workload));
 
-    let agent = world.hosted(*enrollment.key, &enrollment.name, None, Some(&verified), 20);
+    let agent = world.hosted(*enrollment.key, &enrollment.name, None, Some(&verified), None, 20);
     assert!(matches!(world.finish(&agent, None, 21), Ok(Status::Waiting)));
     let (access, fresh) = world.session();
     let shown = world.show(&access, &agent.started.code, 21).expect("a request");
@@ -725,7 +757,7 @@ fn an_agent_name_that_fails_the_text_check_refuses() {
     let mut enroll = |name: &str| {
         let started = world
             .agents
-            .enroll(&key(1), name, None, None, at(20), &mut world.site.random);
+            .enroll(&key(1), name, None, None, None, at(20), &mut world.site.random);
         started.map(|_| ())
     };
     for name in [

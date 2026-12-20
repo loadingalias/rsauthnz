@@ -240,6 +240,79 @@ impl Grant {
     }
 }
 
+/// The first grant of an agent as its owner decided it ([`Grants::decide`]): the audiences, the permissions that the
+/// owner held, the deadline, and the policy version of the decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decided {
+    audiences: Vec<Id<Audience>>,
+    permissions: Vec<Permission>,
+    deadline: Duration,
+    policy: AuthorityVersion,
+}
+
+impl Decided {
+    /// The grant as a draft: the permissions that the owner held at the decision.
+    #[must_use]
+    pub fn draft(&self) -> Draft<'_> {
+        Draft {
+            audiences: &self.audiences,
+            permissions: &self.permissions,
+            deadline: self.deadline,
+        }
+    }
+
+    /// The record form `[audiences, permissions, deadline, policy]`.
+    pub(crate) fn form(&self) -> Value<'_> {
+        Value::Array(vec![
+            Value::Array(self.audiences.iter().map(Id::to_cbor).collect()),
+            permissions_form(&self.permissions),
+            Value::Unsigned(self.deadline.as_secs()),
+            self.policy.to_cbor(),
+        ])
+    }
+
+    /// The decision of the record form `value`, or `None` for another form, or for more than `limits` permit.
+    pub(crate) fn parse(value: &Value<'_>, limits: Limits) -> Option<Self> {
+        let Value::Array(items) = value else {
+            return None;
+        };
+        let [
+            Value::Array(audiences),
+            Value::Array(permissions),
+            Value::Unsigned(deadline),
+            policy,
+        ] = items.as_slice()
+        else {
+            return None;
+        };
+        (audiences.len() <= limits.audiences && permissions.len() <= limits.permissions).then_some(())?;
+        Some(Self {
+            audiences: audiences
+                .iter()
+                .map(|audience| Id::from_cbor(audience).ok())
+                .collect::<Option<_>>()?,
+            permissions: parse_permissions(permissions)?,
+            deadline: Duration::from_secs(*deadline),
+            policy: AuthorityVersion::from_cbor(policy).ok()?,
+        })
+    }
+}
+
+/// Whether `narrower` names no audience and no permission that `wider` does not name, and no later deadline.
+pub(crate) fn within(narrower: &Draft<'_>, wider: &Draft<'_>) -> bool {
+    narrower.deadline <= wider.deadline
+        && narrower
+            .audiences
+            .iter()
+            .all(|audience| wider.audiences.contains(audience))
+        && narrower.permissions.iter().all(|wanted| {
+            wider
+                .permissions
+                .iter()
+                .any(|named| named.resource == wanted.resource && named.action == wanted.action)
+        })
+}
+
 /// The CBOR form of `permissions`: one `[resource, action, approval, budget]` for each, as [`Grant`] records them.
 pub(crate) fn permissions_form(permissions: &[Permission]) -> Value<'_> {
     let permissions = permissions.iter().map(|permission| {
@@ -466,13 +539,94 @@ impl Grants {
             None => driver.allocate(),
         }
         .map_err(Error::Driver)?;
-        let grant = self.revision(owner, agent, draft, permissions, deadline, policy, now, revision);
+        let grant = self.revision(
+            owner,
+            agent,
+            draft.audiences,
+            permissions,
+            deadline,
+            policy.version(),
+            now,
+            revision,
+        );
         self.write(&mut proposal, &grant, record.as_ref())?;
         let plan = Plan {
             replaced: record.map(|_| key).into_iter().collect(),
             ..Plan::default()
         };
         Ok((proposal, plan, grant))
+    }
+
+    /// Decides the first grant `draft` of an agent of `owner` at `now`, at the approval of its enrollment or in a
+    /// pairing offer: the permissions of `draft` that `policy` permits the owner now, under the version of `policy`.
+    /// The commit that writes the agent identity writes the grant too ([`Agents::finish`], [`Agents::pair`]), and it
+    /// reads the policy version, so a policy change before it makes it conflict. Each check of the agent decides the
+    /// authority of the owner again.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One policy decision for each permission of `draft`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Deadline`], [`Error::Draft`], [`Error::Budget`], and [`Error::Limit`] as for [`Self::issue`].
+    /// [`Error::Authority`] if the owner holds none of the permissions now, and [`Error::Undecided`] for a decision over
+    /// its bounds. [`Error::Time`] for a reading with no bound, and [`Failure::Store`] if a read fails.
+    pub async fn decide<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        draft: &Draft<'_>,
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+    ) -> Result<Decided, Failure<S::Error>> {
+        let deadline = self.deadline(draft, now)?;
+        let (permissions, _) = self.permitted(store, owner, draft, policy, now).await?;
+        Ok(Decided {
+            audiences: draft.audiences.to_vec(),
+            permissions,
+            deadline,
+            policy: policy.version().clone(),
+        })
+    }
+
+    /// Adds the first grant `decided` of `agent` from `owner` to `proposal`, the commit that writes the identity of the
+    /// agent at `now`. It reads the policy version of the decision and the absence of a grant. A new budget starts at
+    /// the earliest time of `now`, after the replay floor. `driver` gives the revision.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the owner, the agent, the decision, the time, the driver, and the proposal are each one input of one grant"
+    )]
+    pub(crate) async fn first<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        agent: &Id<Agent>,
+        decided: &Decided,
+        now: Reading,
+        driver: &mut Driver,
+        proposal: &mut Proposal,
+    ) -> Result<Grant, Failure<S::Error>> {
+        (now.latest().map_err(Error::Time)? < decided.deadline).ok_or(Error::Deadline)?;
+        let key = key(&self.authority, owner, agent);
+        let mut permissions = decided.permissions.clone();
+        let (issued, _) = self.start(&key, &mut permissions, None, decided.deadline, now)?;
+        if let Some(issued) = issued {
+            let floor = read(store, &store::floor_key()).await?;
+            let end = floor.and_then(|floor| record::floor_end(&floor.data));
+            end.is_some_and(|end| issued > end).ok_or(Error::Floor)?;
+        }
+        let revision = driver.allocate().map_err(Error::Driver)?;
+        let grant = self.revision(
+            owner,
+            agent,
+            &decided.audiences,
+            permissions,
+            decided.deadline,
+            &decided.policy,
+            now,
+            revision,
+        );
+        self.write(proposal, &grant, None)?;
+        Ok(grant)
     }
 
     /// Sets the start of each budget of `permissions`, for a grant at `grant` that ends at `deadline`. A budget with
@@ -758,20 +912,20 @@ impl Grants {
         &self,
         owner: &Id<Human>,
         agent: &Id<Agent>,
-        draft: &Draft<'_>,
+        audiences: &[Id<Audience>],
         permissions: Vec<Permission>,
         deadline: Duration,
-        policy: &(impl Policy + ?Sized),
+        policy: &AuthorityVersion,
         now: Reading,
         revision: Stamp,
     ) -> Grant {
         Grant {
             agent: agent.clone(),
             owner: owner.clone(),
-            audiences: draft.audiences.to_vec(),
+            audiences: audiences.to_vec(),
             permissions,
             deadline,
-            policy: policy.version().clone(),
+            policy: policy.clone(),
             issued: Duration::from_secs(now.estimate().as_secs()),
             revision,
             version: AuthorityVersion::new(self.authority.clone(), &revision.to_bytes())

@@ -530,7 +530,7 @@ fn an_auth_enrolls_a_hosted_agent_with_a_credential_of_its_workload_authority() 
                 proof: proof.clone(),
             }),
         };
-        ready(auth.agent_enroll(&enrollment)).map(|_| ())
+        ready(auth.agent_enroll(&enrollment, None)).map(|_| ())
     };
 
     enroll(agent_key).unwrap();

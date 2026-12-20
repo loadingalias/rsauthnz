@@ -93,8 +93,9 @@ whether the person started the request on another device, and gives decline the 
    ```
 
    The route reads the body with `rsauthnz_http::machine_json(&request, agent::BODY_BYTES_MAX)` and
-   `agent::Enrollment::parse(body)`. It calls `agents.enroll(&enrollment.key, &enrollment.name, None, None, now, random)`,
-   and commits the proposal with its plan. The name has 1 to `NAME_BYTES_MAX` (64) bytes and passes the
+   `agent::Enrollment::parse(body)`. It calls `agents.enroll(&enrollment.key, &enrollment.name, None, None, grant,
+   now, random)`, and commits the proposal with its plan. `grant` is `None`, or the first grant that the agent asks for
+   ([Ask for a first grant](#ask-for-a-first-grant)). The name has 1 to `NAME_BYTES_MAX` (64) bytes and passes the
    [text check](parser-limits.md#text-shown-to-a-person). The approval page shows it next to the key fingerprint, so it cannot hold a
    bidirectional control that reorders the text around it.
 2. The artifact of the accepted commit is the 32 bytes of the device code: `DeviceCode::from_bytes(bytes)`. The route
@@ -117,7 +118,8 @@ whether the person started the request on another device, and gives decline the 
    - `None`: the code is wrong, or the commit did not accept. Show nothing of the request, and ask the human to give
      the code again. A wrong code counts against the bound.
 5. To approve, get a fresh user verification with `Fresh::check(&access, max_age, now)`, and call
-   `agents.approve(store, &fresh, &code, now, random)`. Commit its proposal and plan as in step 4. `checked.release(&outcome)`
+   `agents.approve(store, &fresh, &code, grant, now, random)`. `grant` is `None`, or the first grant that the owner
+   decided ([Ask for a first grant](#ask-for-a-first-grant)). Commit its proposal and plan as in step 4. `checked.release(&outcome)`
    gives `Some(loopback)` when the approval committed, and `None` for a wrong code or another outcome.
 
    To decline, call `agents.decline(store, &access, &code, now, random)`, and commit as in step 4.
@@ -139,6 +141,28 @@ whether the person started the request on another device, and gives decline the 
 
 `agents.identity(store, &agent)` gives the current `Identity`: `agent`, `owner`, `holder`, `name`, `workload`, `created`,
 the `generation` of the key, and the `version` of its record. Each check of a request of the agent reads it, so a key that no enrollment bound refuses.
+
+## Ask for a first grant
+
+An enrollment request can name the first grant of the agent, with a reason. Then one approval binds the agent and
+issues the grant: the finish writes the identity and the grant in one commit, so the first credential works with no
+second approval.
+
+1. The agent adds `"deadline"`, `"permissions"`, and `"reason"` to its enrollment body, in the form of
+   [a grant](grants.md#issue-a-grant). The reason has at most 512 bytes and passes the
+   [text check](parser-limits.md#text-shown-to-a-person). With the route set, the audience is the site.
+2. The review shows `request.grant`: the reason, the deadline, and the permissions. Show the reason as text.
+3. The owner approves the request, or a narrower grant. `grants.decide(store, owner, &draft, &policy, now)` keeps
+   the permissions that the owner holds now, under the current policy version. `agents.approve(store, &fresh, &code,
+   Some(&decided), now, random)` refuses with `Error::Wider` for a grant that names an audience or a permission that the
+   request does not name, or a later deadline. With the route set, `POST /agents/approve` takes `"deadline"` and
+   `"permissions"`.
+4. The finish writes the identity and the grant together. A policy change between the approval and the finish makes
+   the finish conflict, and it writes neither: decline the request, and the agent asks again.
+
+A pairing offer can carry a first grant too: `agents.offer(&fresh, Some(&decided), now, random)`, or
+`POST /agents/offer` with `{"deadline","permissions"}`. The pairing then writes the identity and the grant together.
+An enrolled agent with no grant asks with a [grant request](grants.md#let-an-agent-ask-for-a-grant).
 
 ## Enroll a local agent with a loopback address
 
@@ -279,7 +303,8 @@ workload is the authority of the credential and its workload identifier.
 ## Pair a remote agent
 
 1. On a page of the owner, get a fresh user verification with `Fresh::check(&access, max_age, now)`, and call
-   `agents.offer(&fresh, now, random)`. Commit the proposal and its plan. The artifact of the accepted commit is the
+   `agents.offer(&fresh, grant, now, random)`, with `grant` `None` or a first grant
+   ([Ask for a first grant](#ask-for-a-first-grant)). Commit the proposal and its plan. The artifact of the accepted commit is the
    text of the pairing code, such as `pair_3f9a08c17d2e55b0c4a91e63f0872b5d`: `pair_` and the 32 hexadecimal digits
    of 128 random bits. Show it once, and tell the owner to give it only to their own agent. The offer ends after
    `PAIRING_LIFETIME` (10 minutes).
@@ -432,6 +457,9 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 | Error | Cause | Recovery |
 | --- | --- | --- |
 | `Error::Malformed` | A body is not of its form, or is longer than `BODY_BYTES_MAX` (32,768 bytes). A body with a token and a credential, or with a credential and no proof, is not of its form | Refuse |
+| `Error::Reason` | The reason of the first grant of an enrollment request is empty, longer than 512 bytes, or fails the text check | Correct the reason |
+| `Error::Wider` | The first grant of an approval names an audience or a permission that the request does not name, or a later deadline | Approve the request, or a narrower grant |
+| `Error::Grant(error)` | The first grant refuses: a deadline that passed, a draft that is not valid, a new budget at or before the replay floor, or a policy change | Follow its recovery |
 | `Error::Name` | The name is empty, longer than 64 bytes, or fails the [text check](parser-limits.md#text-shown-to-a-person) | Give the name in NFC, with no control or format character |
 | `Error::Loopback` | The text is not a loopback address | Give a loopback address |
 | `Error::Request` | No open request has the codes: it ended, a finish consumed it, a human declined it, a restore ended it, or a recovery of the account of the approval ended the approval | Make a new request |

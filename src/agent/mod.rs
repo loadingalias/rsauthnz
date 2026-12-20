@@ -73,7 +73,8 @@ use crate::account::{Fresh, generation::Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
-use crate::id::{Agent, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::grant::{Decided, Draft, Grants, Permission, parse_permissions, permissions_form};
+use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::session::Access;
 use crate::store::driver::{self, Driver, Plan};
@@ -126,8 +127,19 @@ pub(crate) const BODY: json::Limits = json::Limits {
 /// The slots of the reader: one object, and each of its keys.
 pub(crate) const SLOTS: usize = 1 + 8;
 
+/// The limits of the JSON body of an enrollment request: the limits of [`BODY`], with room for the members of a first
+/// grant, which the route reads ([`FirstGrant`]). The reader of [`Enrollment`] skips them.
+const ENROLLMENT_BODY: json::Limits = json::Limits {
+    depth_max: 4,
+    elements_max: 64,
+    number_digits_max: 20,
+    ..BODY
+};
+
 /// The first item of each CBOR form of this module. The number changes with the form.
-const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.3";
+const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.4";
+/// The form of a request from before the first grant, which a reader still takes.
+const REQUEST_FORM_3: &str = "rsauthnz.agent.enrollment.3";
 const AGENT_FORM: &str = "rsauthnz.agent.4";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
 const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
@@ -461,8 +473,8 @@ impl Enrollment {
     /// than its bound, or has a token with a credential or a proof, or a credential with no proof or a proof with no
     /// credential. [`Error::Loopback`] if the loopback address is not valid.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
-        let [name, key, loopback, token, credential, proof] =
-            members(json, ["name", "key", "loopback", "token", "credential", "proof"])?;
+        let names = ["name", "key", "loopback", "token", "credential", "proof"];
+        let [name, key, loopback, token, credential, proof] = members_within::<_, 32>(json, &ENROLLMENT_BODY, names)?;
         let key = base64url(&key.ok_or(Error::Malformed)?)?;
         let bootstrap = match (token, credential, proof) {
             (None, None, None) => None,
@@ -578,8 +590,18 @@ impl Rotation {
 
 /// The string members `names` of the JSON object `json`, in order. The reader ignores each other member.
 fn members<const N: usize>(json: &[u8], names: [&str; N]) -> Result<[Option<String>; N], Error> {
+    members_within::<N, SLOTS>(json, &BODY, names)
+}
+
+/// The string members `names` of the JSON object `json` within `limits`, with `SLOTS` slots for the reader. The reader
+/// skips each other member.
+fn members_within<const N: usize, const SLOTS: usize>(
+    json: &[u8],
+    limits: &json::Limits,
+    names: [&str; N],
+) -> Result<[Option<String>; N], Error> {
     let mut scratch = [Slot::EMPTY; SLOTS];
-    json::read(json, &BODY, Rfc8259, &mut scratch, |reader| {
+    json::read(json, limits, Rfc8259, &mut scratch, |reader| {
         let mut found = [const { None }; N];
         let mut members = reader.value().members()?;
         while let Some((name, value)) = members.next()? {
@@ -625,6 +647,71 @@ pub struct Request {
     pub ends: Duration,
     /// Whether an account approved the request.
     pub approved: bool,
+    /// The first grant that the agent asks for, with its reason, or `None`. Show the reason as text. The approval gives
+    /// this grant or a narrower one ([`Agents::approve`]).
+    pub grant: Option<FirstGrant>,
+}
+
+/// The first grant that an agent asks for in its enrollment request, with its reason ([`Agents::enroll`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstGrant {
+    /// The services that the agent asks to reach.
+    pub audiences: Vec<Id<Audience>>,
+    /// The permissions that the agent asks for.
+    pub permissions: Vec<Permission>,
+    /// The end of the grant, as the time since the Unix epoch in whole seconds.
+    pub deadline: Duration,
+    /// Why the agent asks: at most [`TEXT_BYTES_MAX`](crate::approval::TEXT_BYTES_MAX) bytes that pass the
+    /// [text check](crate::text::check).
+    pub reason: String,
+}
+
+impl FirstGrant {
+    /// The grant that the agent asks for.
+    #[must_use]
+    pub fn draft(&self) -> Draft<'_> {
+        Draft {
+            audiences: &self.audiences,
+            permissions: &self.permissions,
+            deadline: self.deadline,
+        }
+    }
+
+    /// The record form `[audiences, permissions, deadline, reason]`.
+    fn form(&self) -> Value<'_> {
+        Value::Array(vec![
+            Value::Array(self.audiences.iter().map(Id::to_cbor).collect()),
+            permissions_form(&self.permissions),
+            Value::Unsigned(self.deadline.as_secs()),
+            Value::Text(&self.reason),
+        ])
+    }
+
+    /// The grant of the record form `value`, or `None` for another form, or for more than `limits` permit.
+    fn parse(value: &Value<'_>, limits: Limits) -> Option<Self> {
+        let Value::Array(items) = value else {
+            return None;
+        };
+        let [
+            Value::Array(audiences),
+            Value::Array(permissions),
+            Value::Unsigned(deadline),
+            Value::Text(reason),
+        ] = items.as_slice()
+        else {
+            return None;
+        };
+        (audiences.len() <= limits.audiences && permissions.len() <= limits.permissions).then_some(())?;
+        Some(Self {
+            audiences: audiences
+                .iter()
+                .map(|audience| Id::from_cbor(audience).ok())
+                .collect::<Option<_>>()?,
+            permissions: parse_permissions(permissions)?,
+            deadline: Duration::from_secs(*deadline),
+            reason: (*reason).into(),
+        })
+    }
 }
 
 impl Request {
@@ -857,6 +944,10 @@ impl Anchor {
 /// device code, `created` the time of the request in whole seconds, `loopback` the loopback address or null,
 /// `attempts` the number of wrong checks, `approved` the account, its revision, and the digest of the redirect code
 /// (or null), or null, and `workload` its issuer and its subject, or null.
+/// The approval of an enrollment request: the owner, the account generation of its verification, the digest of the
+/// redirect code of a loopback request, and the first grant that the owner decided.
+type Approval = (Id<Human>, Epoch, Option<[u8; 32]>, Option<Decided>);
+
 struct Pending {
     check: [u8; 4],
     device: [u8; 32],
@@ -866,20 +957,25 @@ struct Pending {
     created: u64,
     loopback: Option<Loopback>,
     attempts: u64,
-    approved: Option<(Id<Human>, Epoch, Option<[u8; 32]>)>,
+    approved: Option<Approval>,
     workload: Option<Workload>,
+    asked: Option<FirstGrant>,
 }
 
 impl Pending {
     /// The record form.
     fn form(&self) -> Box<[u8]> {
-        let approved = self.approved.as_ref().map_or(Value::Null, |(owner, epoch, redirect)| {
-            Value::Array(vec![
-                owner.to_cbor(),
-                epoch.form(),
-                redirect.as_ref().map_or(Value::Null, |digest| Value::Bytes(digest)),
-            ])
-        });
+        let approved = self
+            .approved
+            .as_ref()
+            .map_or(Value::Null, |(owner, epoch, redirect, decided)| {
+                Value::Array(vec![
+                    owner.to_cbor(),
+                    epoch.form(),
+                    redirect.as_ref().map_or(Value::Null, |digest| Value::Bytes(digest)),
+                    decided.as_ref().map_or(Value::Null, Decided::form),
+                ])
+            });
         encode(&[
             Value::Text(REQUEST_FORM),
             Value::Bytes(&self.check),
@@ -894,18 +990,28 @@ impl Pending {
             Value::Unsigned(self.attempts),
             approved,
             workload_form(self.workload.as_ref()),
+            self.asked.as_ref().map_or(Value::Null, FirstGrant::form),
         ])
         .into_boxed_slice()
     }
 
-    /// The request of the record `record`, or `None` for another form within `limits`.
+    /// The request of the record `record`, or `None` for another form within `limits`. A request of the earlier form
+    /// has no first grant.
     fn parse(record: &Record, limits: Limits) -> Option<Self> {
         let value = cbor::decode(&record.data, limits).ok()?;
         let Value::Array(items) = &value else {
             return None;
         };
+        let (items, asked) = match items.as_slice() {
+            [Value::Text(REQUEST_FORM), rest @ .., asked] => (rest, asked),
+            [Value::Text(REQUEST_FORM_3), rest @ ..] => (rest, &Value::Null),
+            _ => return None,
+        };
+        let asked = match asked {
+            Value::Null => None,
+            asked => Some(FirstGrant::parse(asked, limits)?),
+        };
         let [
-            Value::Text(REQUEST_FORM),
             Value::Bytes(check),
             Value::Bytes(device),
             agent,
@@ -916,7 +1022,7 @@ impl Pending {
             Value::Unsigned(attempts),
             approved,
             workload,
-        ] = items.as_slice()
+        ] = items
         else {
             return None;
         };
@@ -928,15 +1034,21 @@ impl Pending {
         let approved = match approved {
             Value::Null => None,
             Value::Array(items) => {
-                let [owner, epoch, redirect] = items.as_slice() else {
-                    return None;
+                let (owner, epoch, redirect, decided) = match items.as_slice() {
+                    [owner, epoch, redirect] => (owner, epoch, redirect, &Value::Null),
+                    [owner, epoch, redirect, decided] => (owner, epoch, redirect, decided),
+                    _ => return None,
                 };
                 let redirect = match redirect {
                     Value::Null => None,
                     Value::Bytes(digest) => Some((*digest).try_into().ok()?),
                     _ => return None,
                 };
-                Some((Id::from_cbor(owner).ok()?, Epoch::parse(epoch)?, redirect))
+                let decided = match decided {
+                    Value::Null => None,
+                    decided => Some(Decided::parse(decided, limits)?),
+                };
+                Some((Id::from_cbor(owner).ok()?, Epoch::parse(epoch)?, redirect, decided))
             }
             _ => return None,
         };
@@ -951,6 +1063,7 @@ impl Pending {
             attempts: *attempts,
             approved,
             workload: workload_parse(workload)?,
+            asked,
         })
     }
 }
@@ -1027,18 +1140,30 @@ impl Agents {
     /// [`Error::ShownCode`] for a request with no loopback address and no workload under [`Remote::Pairing`].
     /// [`Error::Name`] if `name` is empty, longer than [`NAME_BYTES_MAX`], or fails the [text check](crate::text::check).
     /// [`Error::Time`] if `now` has no bound or the end overflows, and [`Error::Transition`] for the proposal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the key, the name, the loopback address, the workload, the first grant, the time, and the random source are each one input of one request"
+    )]
     pub fn enroll(
         &self,
         key: &[u8; KEY_BYTES],
         name: &str,
         loopback: Option<&Loopback>,
         workload: Option<&Workload>,
+        grant: Option<&FirstGrant>,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, Started), Error> {
         let route = Route::of(loopback.is_some(), workload.is_some());
         (route != Route::ShownCode || self.remote == Remote::ShownCode).ok_or(Error::ShownCode)?;
         name_valid(name)?;
+        if let Some(grant) = grant {
+            let reason = &grant.reason;
+            let valid =
+                !reason.is_empty() && reason.len() <= crate::approval::TEXT_BYTES_MAX && text::check(reason).is_ok();
+            valid.ok_or(Error::Reason)?;
+            self.grants().deadline(&grant.draft(), now).map_err(Error::Grant)?;
+        }
         now.latest().map_err(Error::Time)?;
         let end = now
             .estimate()
@@ -1059,6 +1184,7 @@ impl Agents {
             attempts: 0,
             approved: None,
             workload: workload.cloned(),
+            asked: grant.cloned(),
         };
         let actor = Principal::Agent(agent.clone());
         let mut proposal = self.proposal(
@@ -1118,6 +1244,7 @@ impl Agents {
             created: Duration::from_secs(pending.created),
             ends,
             approved: pending.approved.is_some(),
+            grant: pending.asked.clone(),
         });
         let proposal = self.check(key, &record, pending, access.session().account(), right, now, random)?;
         let checked = Checked::new(&proposal, request);
@@ -1146,6 +1273,7 @@ impl Agents {
         store: &mut S,
         fresh: &Fresh,
         code: &UserCode,
+        grant: Option<&Decided>,
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan, Checked<Option<Loopback>>), Failure<S::Error>> {
@@ -1175,10 +1303,14 @@ impl Agents {
             .loopback
             .is_some()
             .then(|| cleared(|| RedirectCode::from_bytes(draw(random))));
+        if let (Some(grant), Some(asked)) = (grant, &pending.asked) {
+            grant::within(&grant.draft(), &asked.draft()).ok_or(Error::Wider)?;
+        }
         pending.approved = Some((
             owner.clone(),
             fresh.epoch.clone(),
             redirect.as_ref().map(RedirectCode::digest),
+            grant.cloned(),
         ));
         let version = self.rewrite(&mut proposal, key.clone(), &record, &pending, Some(end))?;
         if let Some(redirect) = redirect {
@@ -1231,7 +1363,7 @@ impl Agents {
         let (key, record, pending) = self.open(store, code, now).await?;
         (pending.check == *code.check() && pending.device == device.digest()).ok_or(Error::Request)?;
         (pending.loopback.is_some() == redirect.is_some()).ok_or(Error::Redirect)?;
-        let Some((owner, epoch, expected)) = &pending.approved else {
+        let Some((owner, epoch, expected, grant)) = &pending.approved else {
             return Ok(Status::Waiting);
         };
         (expected.as_ref() == redirect.map(RedirectCode::digest).as_ref()).ok_or(Error::Redirect)?;
@@ -1261,6 +1393,10 @@ impl Agents {
         };
         self.bind(&mut proposal, &enrolled, route, &anchor)
             .map_err(Error::Transition)?;
+        if let Some(grant) = grant {
+            self.first(store, owner, &enrolled.agent, grant, now, driver, &mut proposal)
+                .await?;
+        }
         Ok(Status::Approved(proposal, Plan::default()))
     }
 
@@ -1425,6 +1561,37 @@ impl Agents {
     }
 
     /// The key of the identity record of `agent`, which a grant check reads.
+    /// The grants of the agents of this authority.
+    fn grants(&self) -> Grants {
+        Grants::new(self.authority.clone(), self.limits)
+    }
+
+    /// Adds the first grant `grant` of `agent` from `owner` to `proposal`, the commit that writes its identity
+    /// ([`Grants::decide`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the owner, the agent, the grant, the time, the driver, and the proposal are each one input of one grant"
+    )]
+    async fn first<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        agent: &Id<Agent>,
+        grant: &Decided,
+        now: Reading,
+        driver: &mut Driver,
+        proposal: &mut Proposal,
+    ) -> Result<(), Failure<S::Error>> {
+        let first = self
+            .grants()
+            .first(store, owner, agent, grant, now, driver, proposal)
+            .await;
+        first.map(drop).map_err(|failure| match failure {
+            grant::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
+            grant::Failure::Store(error) => Failure::Store(error),
+        })
+    }
+
     pub(crate) fn identity_key(&self, agent: &Id<Agent>) -> Key {
         self.agent_key(agent)
     }
@@ -1821,6 +1988,14 @@ pub enum Error {
     /// The issuer or the subject of the workload is empty, longer than [`WORKLOAD_BYTES_MAX`], or fails the [text
     /// check](crate::text::check).
     Workload,
+    /// The reason of the first grant of an enrollment request is empty, longer than
+    /// [`TEXT_BYTES_MAX`](crate::approval::TEXT_BYTES_MAX), or fails the [text check](crate::text::check).
+    Reason,
+    /// The first grant of an approval names an audience or a permission that the request does not name, or a later
+    /// deadline.
+    Wider,
+    /// The first grant refuses. The error gives the cause.
+    Grant(grant::Error),
 }
 
 impl Recover for Error {
@@ -1830,6 +2005,7 @@ impl Recover for Error {
             Self::Request | Self::Expired | Self::Locked | Self::Approved | Self::Offer => Recovery::Restart,
             Self::Transition(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
+            Self::Grant(error) => error.recovery(),
             Self::Malformed
             | Self::Name
             | Self::ShownCode
@@ -1847,7 +2023,9 @@ impl Recover for Error {
             | Self::Token(_)
             | Self::Credential(_)
             | Self::Admission
-            | Self::Workload => Recovery::Refuse,
+            | Self::Workload
+            | Self::Reason
+            | Self::Wider => Recovery::Refuse,
         }
     }
 }
@@ -1880,6 +2058,9 @@ impl fmt::Display for Error {
             Self::Credential(error) => write!(f, "the workload credential refused: {error}"),
             Self::Admission => f.write_str("the trust snapshot does not admit the workload credential"),
             Self::Workload => f.write_str("the issuer or the subject of the workload is not valid"),
+            Self::Reason => f.write_str("the reason is empty, too long, or fails the text check"),
+            Self::Wider => f.write_str("the grant names more than the request"),
+            Self::Grant(error) => write!(f, "the first grant refused: {error}"),
         }
     }
 }

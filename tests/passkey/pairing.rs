@@ -23,7 +23,7 @@ use super::{World, base64url, key, refused};
 impl World {
     /// Commits a pairing offer of the human of `fresh` at `seconds`, and gives the text of its code.
     fn offer(&mut self, fresh: &rsauthnz::account::Fresh, seconds: u64) -> Vec<u8> {
-        let offer = self.agents.offer(fresh, at(seconds), &mut self.site.random);
+        let offer = self.agents.offer(fresh, None, at(seconds), &mut self.site.random);
         match self.commit(offer.expect("an offer")) {
             Outcome::Accepted(receipt) => receipt.artifact().expect("the code").to_vec(),
             outcome => panic!("the offer gave {outcome:?}"),
@@ -147,7 +147,7 @@ fn a_lost_pairing_reply_resolves_by_its_operation_and_a_second_submit_refuses() 
 fn an_offer_commits_only_within_the_fresh_user_verification() {
     let mut world = World::new();
     let (_, fresh) = world.session();
-    let offer = world.agents.offer(&fresh, at(20), &mut world.site.random);
+    let offer = world.agents.offer(&fresh, None, at(20), &mut world.site.random);
     // The sign-in of the verification was at 11.
     world.site.node.memory.set_clock(at(12 + FRESH_MAX.as_secs()));
     assert!(matches!(
@@ -201,7 +201,7 @@ fn no_record_debug_output_or_error_holds_a_pairing_code() {
     let (_, fresh) = world.session();
     let offer = world
         .agents
-        .offer(&fresh, at(20), &mut world.site.random)
+        .offer(&fresh, None, at(20), &mut world.site.random)
         .expect("an offer");
     let shown = format!("{offer:?}");
     let code = match world.commit(offer) {
@@ -246,7 +246,7 @@ fn an_agent_shown_code_refuses_unless_the_application_turns_it_on() {
     let mut enroll = |agents: &Agents, loopback: Option<&Loopback>| {
         let random = &mut world.site.random;
         agents
-            .enroll(&key(2), "build-agent", loopback, None, at(20), random)
+            .enroll(&key(2), "build-agent", loopback, None, None, at(20), random)
             .map(|_| ())
     };
     assert_eq!(enroll(&agents, None), Err(Error::ShownCode));

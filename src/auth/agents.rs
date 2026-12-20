@@ -11,14 +11,14 @@ use super::documents::Lookup;
 use super::{Auth, Error, issuer, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
-    DeviceCode, Enrollment, Finish, Identity, Loopback, Pairing, RedirectCode, Request, Rotation, Started, Status,
-    UserCode,
+    DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, RedirectCode, Request, Rotation, Started,
+    Status, UserCode,
 };
 use crate::authz::{self, Granted};
 use crate::bridge::{self, Authorization, Bridge, Token};
 use crate::credential::Released;
 use crate::evidence::Evidence;
-use crate::grant::{self, Ack, Draft, Grant, Page, Permission};
+use crate::grant::{self, Ack, Decided, Draft, Grant, Page, Permission};
 use crate::httpsig;
 use crate::id::{Action, Agent, Id, Resource, Unit};
 use crate::jose::dpop;
@@ -54,6 +54,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent_enroll(
         &self,
         enrollment: &Enrollment,
+        grant: Option<&FirstGrant>,
     ) -> Result<(Started, DeviceCode), Error<<S as Store>::Error>> {
         let workload = match &enrollment.bootstrap {
             Some(bootstrap) => Some(self.workload(bootstrap, &enrollment.key).await?),
@@ -69,6 +70,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             &enrollment.name,
             loopback,
             workload.as_ref(),
+            grant,
             now,
             random,
         )?;
@@ -117,12 +119,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
         &self,
         access: &Access,
         code: &UserCode,
+        grant: Option<&Draft<'_>>,
     ) -> Result<Option<String>, Error<<S as Store>::Error>> {
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
-        let approve = self.inner.grants.agents.approve(store, &fresh, code, now, random);
+        let decided = self.decide(store, &fresh, grant, now).await?;
+        let approve = self
+            .inner
+            .grants
+            .agents
+            .approve(store, &fresh, code, decided.as_ref(), now, random);
         let (proposal, plan, checked) = approve.await?;
         let outcome = Outcome::Accepted(slot.commit(proposal, plan, now).await?);
         let loopback: Option<Loopback> = checked.release(&outcome).ok_or(Error::Outcome(Recovery::Restart))?;
@@ -168,17 +176,43 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Account`] with no fresh user verification. [`Error::Outcome`] with [`Recovery::Restart`] when a lost
     /// reply leaves a receipt with no code: make a new offer. The errors of [`Auth::slot`] and
     /// [`Slot::commit`](super::Slot::commit).
-    pub async fn agent_offer(&self, access: &Access) -> Result<SecretString, Error<<S as Store>::Error>> {
+    pub async fn agent_offer(
+        &self,
+        access: &Access,
+        grant: Option<&Draft<'_>>,
+    ) -> Result<SecretString, Error<<S as Store>::Error>> {
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
-        let (_, _, random) = slot.parts();
-        let proposal = self.inner.grants.agents.offer(&fresh, now, random)?;
+        let (store, _, random) = slot.parts();
+        let decided = self.decide(store, &fresh, grant, now).await?;
+        let proposal = self.inner.grants.agents.offer(&fresh, decided.as_ref(), now, random)?;
         manage::artifact(&mut slot, proposal, now, |bytes| {
             let text = core::str::from_utf8(bytes).ok()?;
             Some(SecretString::from_string(String::from(text)))
         })
         .await
+    }
+
+    /// The first grant `grant` that the owner of `fresh` chooses, as the policy permits it now ([`grant::Grants::decide`]), or
+    /// `None` with no grant.
+    async fn decide(
+        &self,
+        store: &mut S,
+        fresh: &Fresh,
+        grant: Option<&Draft<'_>>,
+        now: crate::time::Reading,
+    ) -> Result<Option<Decided>, Error<<S as Store>::Error>> {
+        let Some(grant) = grant else {
+            return Ok(None);
+        };
+        let policy = self.authorization()?;
+        Ok(Some(
+            self.inner
+                .grants
+                .decide(store, fresh.account(), grant, policy, now)
+                .await?,
+        ))
     }
 
     /// The pairing of the agent of `pairing` with the open offer of its code: one commit consumes the offer and writes
