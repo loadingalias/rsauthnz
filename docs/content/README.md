@@ -1,0 +1,77 @@
+# rsauthnz documentation
+
+Start with the [quickstart](quickstart.md). Each page has one job.
+
+## People
+
+- [Quickstart: passkeys and sessions](quickstart.md)
+- [Register a passkey and sign in](passkeys.md)
+- [Keep a browser session](sessions.md)
+- [Manage accounts](accounts.md)
+- [Recover an account](recovery.md)
+- [Sign in with an identity provider](provider-sign-in.md)
+- [Link provider identities to accounts](account-linking.md)
+- [Extend provider sign-in](provider-extensions.md)
+
+## Agents
+
+- [Enroll an agent](agent-enrollment.md)
+- [Grant an agent access](grants.md)
+- [Approve one operation of an agent](operation-approval.md)
+- [Sign the requests of an agent](http-signatures.md)
+- [Authenticate an agent on a TLS connection](native-sessions.md)
+- [Issue access tokens to an MCP client](bearer-bridge.md)
+
+## CLIs and workloads
+
+- [Open a local authority](local-authority.md)
+- [Call with a CLI credential](cli.md)
+- [Issue and manage workload credentials](workload.md)
+
+## Servers
+
+- [Mount the HTTP binding](http-binding.md)
+- [Use the browser adapter](browser-adapter.md)
+- [Authorize an operation](authorization.md)
+- [Propose a transition](transitions.md)
+- [Admit rsauthnz work](admission.md)
+- [Run several servers on one store](servers.md)
+- [Check a host at its limits](host-limits.md)
+- [Run the core in a browser Worker and on mobile](portable-core.md)
+
+## Storage
+
+- [Storage contract](storage.md)
+- [Store the authority in PostgreSQL](postgresql.md)
+- [Test with the memory binding](memory-binding.md)
+- [Write a storage binding](storage-binding.md)
+- [Walk through a file binding](storage-binding-walkthrough.md)
+- [Run the conformance suite](conformance.md)
+- [Restore journal](restore.md)
+- [Move an authority to another store](export.md)
+
+## Keys and credentials
+
+- [Hold keys in custody](custody.md)
+- [Signature profiles](profiles.md)
+- [Issue and verify credentials](credential-format.md)
+- [Verify COSE and CWT artifacts](verification.md)
+- [Verify and sign JOSE tokens](jose.md)
+- [Issue, read, and check X.509 certificates](certificates.md)
+- [Refresh trust with snapshots](trust-snapshots.md)
+- [Retire a broken algorithm](algorithm-retirement.md)
+
+## Examples
+
+- [Run the web example](web-example.md)
+- [Run the native CLI example](native-cli-example.md)
+- [Run the native agent example](native-agent-example.md)
+- [Run the operation approval example](operation-approval-example.md)
+
+## Reference
+
+- [Problem types](problems.md)
+- [Parser limits](parser-limits.md)
+- [Vocabulary](vocabulary.md)
+- [Check the design models](design-models.md)
+- [Fuzz the parsers](fuzzing.md)
