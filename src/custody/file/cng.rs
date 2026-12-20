@@ -229,7 +229,7 @@ impl CngCustody {
 
 impl Custody for CngCustody {
     fn report(&self) -> Report {
-        Self::REPORT
+        if self.vbs { Self::VBS_REPORT } else { Self::REPORT }
     }
 
     fn enroll<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
