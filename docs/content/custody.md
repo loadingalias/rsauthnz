@@ -270,23 +270,25 @@ Each other algorithm refuses with `Error::Algorithm`.
    account, or a scheduled task with a password. The provider and DPAPI-NG open the keys of the user only there. A
    session of OpenSSH with a public key holds none. There, an enroll of a native key refuses with
    `Error::Vault(-2146893808)` (`NTE_PERM`), and an enroll of each other key with `Error::Vault(-2146893772)`
-   (`NTE_ENCRYPTION_FAILURE`).
+   (`NTE_ENCRYPTION_FAILURE`). `open` can refuse with `NTE_PERM` too, because it makes two keys of the provider.
 
 The provider names the two keys of a native key `rsauthnz-<tag>-ml-dsa-65` and `rsauthnz-<tag>-p-256`. The tag is 16
 random bytes in hexadecimal, which the key file holds, so two custodies of one user never share a key. `certutil -csp
-"Microsoft Software Key Storage Provider" -key` lists them. A crash during an enroll can leave two keys with no key
-file. Delete such a key with `certutil -csp "Microsoft Software Key Storage Provider" -delkey <name>`.
+"Microsoft Software Key Storage Provider" -key` lists them. A crash during an enroll or an `open` can leave two keys
+with no key file. Delete such a key with `certutil -csp "Microsoft Software Key Storage Provider" -delkey <name>`.
 
 Check the custody report for virtualization-based security (VBS). Windows can run VBS without [VBS key protection](https://learn.microsoft.com/en-us/windows/win32/api/ncrypt/nf-ncrypt-ncryptcreatepersistedkey#additional-hardware-requirements-for-vbs-keys).
-`CngCustody::open` asks the provider for one ephemeral ML-DSA-65 key and one ephemeral P-256 key.
+Windows documents no query of the VBS protection of one key. So `CngCustody::open` makes the two keys of an enroll
+with VBS required (`NCRYPT_REQUIRE_VBS_FLAG`), and then deletes them.
 
-- `CngCustody::VBS_REPORT` means VBS isolated both keys. The custody then requires VBS for each new native key or refuses to create it.
-- `CngCustody::REPORT` means the check could not confirm VBS isolation for both keys. New native keys use the provider's isolation process.
+- `CngCustody::VBS_REPORT` means that both creates succeeded. The custody then requires VBS for each new native key or refuses to create it.
+- `CngCustody::REPORT` means that the provider refused a create with `NTE_VBS_UNAVAILABLE` or `NTE_NOT_SUPPORTED`. New native keys use the provider's isolation process.
+- Each other refusal stops `open` with `Error::Vault(code)`. An unknown result never reads as a host without VBS.
 
-An existing key keeps the protection that it had at creation. On EC2, AWS gives
+Both reports describe only a new key. An existing key keeps the protection that it had at creation. On EC2, AWS gives
 VBS only on the instance types of [Credential Guard for Windows
 instances](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/credential-guard.html). A c8i.xlarge host with VBS set
-by policy did not run it, so the custody gave `CngCustody::REPORT` there.
+by policy did not run it.
 
 A native key cannot leave the provider: `seal` of it refuses with `Error::Bound`, and a move leaves it behind ([Keys
 that stay behind](export.md#keys-that-stay-behind)). The custody opens each DPAPI-NG blob into memory of the process
@@ -454,7 +456,7 @@ and the ML-DSA-65 half and each secret in a file, with the values of `FileCustod
 half never leaves the Mac, so a move leaves the key behind. `CngCustody::REPORT` names the two keys of the provider
 for each native key, and DPAPI-NG (`LOCAL=user`) for each other key. It also names the process boundary that Windows
 enforces, and the clear of each buffer of DPAPI-NG before its free. `CngCustody::VBS_REPORT` adds that VBS isolates
-each native key.
+each new native key.
 
 `TpmCustody` has three reports, which differ only in the owner of the P-256 half. The manufacturer ID of the TPM
 selects one:
@@ -509,7 +511,7 @@ Use full-disk encryption on the volume of the key files, because a deleted key f
 | `FileCustody::open(dir, required)` | `External` | The custody of the key files in `dir` | `Isolation`, `Storage` |
 | `KeychainCustody::open(service, required)` | `Parse` | The custody of the keychain items of `service`. It does no keychain work | `Isolation` |
 | `EnclaveCustody::open(dir, required)` | `External` | The custody of the enclave keys and the secrets in `dir` | `Isolation`, `Storage` |
-| `CngCustody::open(dir, required)` | `External` | The custody of the CNG keys and the secrets in `dir`. It makes one ephemeral key of each half to select its report | `Isolation`, `Storage` |
+| `CngCustody::open(dir, required)` | `External` | The custody of the CNG keys and the secrets in `dir`. It makes and deletes the two keys of an enroll, with VBS required, to select its report | `Isolation`, `Storage`, `Vault` |
 | `TpmCustody::open(dir, required)` | `External` | The custody of the TPM keys and the secrets in `dir`. It reads the manufacturer ID of the TPM to select its report | `Isolation`, `Hardware`, `Storage` |
 | `Custody::enroll(id, algorithm, random)` | `External` | The handle of a new key. The key is durable first | `Algorithm`, `Exists`, `Storage`, `Vault`, `Crypto` |
 | `Custody::rotate(from, id, random)` | `External` | The handle of the successor of `from` | The refusals of `sign` for `from`, then those of `enroll` |

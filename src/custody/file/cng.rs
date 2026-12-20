@@ -62,22 +62,24 @@ const TAG: u64 = 16;
 #[derive(Debug)]
 pub struct CngCustody {
     files: FileCustody,
-    /// Whether VBS isolates each new native key, from the provider.
+    /// Whether VBS isolates each new native key: both required-VBS creates of `open` succeeded.
     vbs: bool,
 }
 
 impl CngCustody {
     /// The report of a CNG custody on a host where VBS does not isolate a new native key.
     pub const REPORT: Report = Self::report(
-        "Each key of ML-DSA-65 + ECDSA P-256: in the key isolation process of the provider, never in this process. VBS \
-         does not isolate it. Each other key: in process memory during one operation only. Another process of the \
-         same user can sign with a native key and open a blob. Swap space and a core dump can hold a key of a blob.",
+        "Each new key of ML-DSA-65 + ECDSA P-256: in the key isolation process of the provider, never in this \
+         process. An existing key keeps the isolation of its creation. Each other key: in process memory during one \
+         operation only. Another process of the same user can sign with a native key and open a blob. Swap space and \
+         a core dump can hold a key of a blob.",
     );
     /// The report of a CNG custody on a host where VBS isolates each new native key.
     pub const VBS_REPORT: Report = Self::report(
-        "Each key of ML-DSA-65 + ECDSA P-256: in the VBS isolation of the provider, never in this process or in the \
-         key isolation process. Each other key: in process memory during one operation only. Another process of the \
-         same user can sign with a native key and open a blob. Swap space and a core dump can hold a key of a blob.",
+        "Each new key of ML-DSA-65 + ECDSA P-256: in the VBS isolation of the provider, never in this process or in \
+         the key isolation process. An existing key keeps the isolation of its creation. Each other key: in process \
+         memory during one operation only. Another process of the same user can sign with a native key and open a \
+         blob. Swap space and a core dump can hold a key of a blob.",
     );
 
     /// The report of a CNG custody whose keys have the plaintext lifetime `plaintext`.
@@ -98,26 +100,30 @@ impl CngCustody {
         }
     }
 
-    /// Opens the custody of the key files in `dir`, which the caller selects. The provider makes one ephemeral key of
-    /// each half, and the report states whether VBS isolates both.
+    /// Opens the custody of the key files in `dir`, which the caller selects. The provider makes the two keys of an
+    /// enroll with VBS required, then deletes them. The report states VBS only if both creates succeed.
     ///
     /// Cost class: [`External`](crate::limits::Class::External).
     ///
     /// # Errors
     ///
     /// [`Error::Isolation`] if `required` is stronger than [`Isolation::User`], before the custody reads the storage.
-    /// [`Error::Storage`] if `dir` is not a directory.
+    /// [`Error::Storage`] if `dir` is not a directory. [`Error::Vault`] if the provider refuses a delete, or refuses a
+    /// create with a code other than `NTE_VBS_UNAVAILABLE` or `NTE_NOT_SUPPORTED`.
     pub fn open(dir: impl Into<PathBuf>, required: Isolation) -> Result<Self, Error> {
         Self::REPORT.require(required)?;
         let files = FileCustody::open(dir, required)?;
-        let vbs = Provider::open(ncrypt::SOFTWARE).is_ok_and(|provider| {
-            NATIVE.iter().all(|&kind| {
-                provider
-                    .create(kind, None, ncrypt::PREFER_VBS)
-                    .and_then(|key| key.isolated())
-                    == Ok(true)
-            })
-        });
+        // Windows documents no query of the VBS protection of a key, so only a required-VBS create shows it. An
+        // ephemeral key can have VBS where a persisted key needs a TPM, so the probe makes the keys of an enroll.
+        let provider = Provider::open(ncrypt::SOFTWARE)?;
+        let tag = KeyId::random(&mut crate::random::system());
+        let made = NATIVE.map(|kind| provider.make(kind, tag, ncrypt::REQUIRE_VBS).map(drop));
+        provider.remove(&NATIVE, tag)?;
+        let vbs = made.into_iter().try_fold(true, |vbs, made| match made {
+            Ok(()) => Ok(vbs),
+            Err(Error::Vault(ncrypt::VBS_UNAVAILABLE | ncrypt::NOT_SUPPORTED)) => Ok(false),
+            Err(error) => Err(error),
+        })?;
         Ok(Self { files, vbs })
     }
 

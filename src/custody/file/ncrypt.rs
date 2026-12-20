@@ -22,18 +22,18 @@ type Object = usize;
 pub(super) const SOFTWARE: &str = "Microsoft Software Key Storage Provider";
 /// `MS_PLATFORM_CRYPTO_PROVIDER`: the provider of the TPM.
 pub(super) const PLATFORM: &str = "Microsoft Platform Crypto Provider";
-/// `NCRYPT_PREFER_VBS_FLAG`: prefer VBS if the provider supports it for this key.
-pub(super) const PREFER_VBS: u32 = 0x0001_0000;
 /// `NCRYPT_REQUIRE_VBS_FLAG`: the provider isolates the key with VBS, or refuses to make it.
 pub(super) const REQUIRE_VBS: u32 = 0x0002_0000;
+/// `NTE_VBS_UNAVAILABLE`: VBS does not run.
+pub(super) const VBS_UNAVAILABLE: i32 = 0x8009_0039_u32.cast_signed();
+/// `NTE_NOT_SUPPORTED`: the provider does not support the request, such as VBS for an algorithm.
+pub(super) const NOT_SUPPORTED: i32 = 0x8009_0029_u32.cast_signed();
 /// `NCRYPT_SILENT_FLAG`: the call shows no dialog, and refuses an operation that needs one.
 const SILENT: u32 = 0x40;
 /// `NCRYPT_PAD_PQDSA_FLAG`: the padding information is a `BCRYPT_PQDSA_PADDING_INFO`.
 const PAD_PQDSA: u32 = 0x20;
 /// `NCRYPT_ALLOW_SIGNING_FLAG`, the value of the key usage.
 const SIGNING: u32 = 2;
-/// `NCRYPT_IMPL_VIRTUAL_ISOLATION_FLAG`: VBS isolates the key.
-const VIRTUAL_ISOLATION: u32 = 0x20;
 /// `NTE_BAD_KEYSET`: the provider has no key of the name.
 const BAD_KEYSET: i32 = 0x8009_0016_u32.cast_signed();
 /// `NTE_EXISTS`: the provider has a key of the name.
@@ -146,12 +146,6 @@ impl Owned {
         })?;
         out.get(..usize::try_from(written).map_err(|_| Error::Mismatch)?)
             .ok_or(Error::Mismatch)
-    }
-
-    /// The `DWORD` property `name`.
-    fn word(&self, name: &str) -> Result<u32, Error> {
-        let bytes = self.get(name, &mut [0; 4])?.try_into().map_err(|_| Error::Mismatch)?;
-        Ok(u32::from_le_bytes(bytes))
     }
 }
 
@@ -346,11 +340,6 @@ impl Key {
         })?;
         (written == len).ok_or(Error::Mismatch)?;
         Ok(out)
-    }
-
-    /// Whether VBS isolates the key, from its implementation type.
-    pub(super) fn isolated(&self) -> Result<bool, Error> {
-        Ok(self.key.word("Impl Type")? & VIRTUAL_ISOLATION != 0)
     }
 
     /// Deletes the key from the provider.

@@ -180,9 +180,9 @@ fn native_halves(file: &[u8]) -> [String; 2] {
 }
 
 /// Contract: a native key of ML-DSA-65 + ECDSA P-256 enrolls, signs a composite that its public key verifies, opens in
-/// another custody of the directory, rotates, and deletes. Its key file holds only its tag. The provider holds both
-/// halves with the reported isolation. The export policy and an export give no private key. The key cannot leave
-/// the custody. After its delete, the provider has neither half, and a signature refuses.
+/// another custody of the directory, rotates, and deletes. Its key file holds only its tag. The export policy and an
+/// export give no private key. The key cannot leave the custody. After its delete, the provider has neither half, and
+/// a signature refuses.
 #[test]
 fn a_native_key_signs_a_composite_and_no_private_key_leaves_the_provider() {
     let dir = scratch("native");
@@ -203,8 +203,6 @@ fn a_native_key_signs_a_composite_and_no_private_key_leaves_the_provider() {
     let file = fs::read(dir.join(format!("{id}.cng"))).unwrap();
     assert_eq!(file.len(), 16);
     assert_eq!(native_halves(&file), ["None kept", "None kept"]);
-    let isolation = again.native(id).unwrap().map(|key| key.isolated().unwrap());
-    assert_eq!(isolation, [custody.report() == CngCustody::VBS_REPORT; 2]);
     let recipient = ready(custody.recipient(KeyId::random(&mut random), &mut random)).unwrap();
     assert_eq!(
         ready(custody.seal(id, Item::Key(algorithm), &recipient, &mut random)).err(),
@@ -224,8 +222,8 @@ fn a_native_key_signs_a_composite_and_no_private_key_leaves_the_provider() {
     );
 }
 
-/// Contract: VBS must run and the provider must support VBS for both halves. Require VBS independently of the
-/// preference and implementation flags that the custody reads. An unexpected provider error fails the test.
+/// Contract: VBS must run, and the provider must make a persisted key of each half with VBS required. The test makes
+/// its own keys, as an enroll makes them, and reads the VBS status of Windows. An unexpected provider error fails it.
 #[test]
 fn the_report_states_vbs_only_where_vbs_runs() {
     const NTE_NOT_SUPPORTED: i32 = 0x8009_0029_u32.cast_signed();
@@ -240,8 +238,12 @@ fn the_report_states_vbs_only_where_vbs_runs() {
         "0" | "1" => [false; 2],
         "2" => {
             let provider = Provider::open(ncrypt::SOFTWARE).unwrap();
-            [Kind::MlDsa65, Kind::EcdsaP256].map(|kind| match provider.create(kind, None, ncrypt::REQUIRE_VBS) {
-                Ok(_) => true,
+            let tag = KeyId::random(&mut crate::random::system());
+            [Kind::MlDsa65, Kind::EcdsaP256].map(|kind| match provider.make(kind, tag, ncrypt::REQUIRE_VBS) {
+                Ok(key) => {
+                    key.delete().unwrap();
+                    true
+                }
                 Err(Error::Vault(NTE_VBS_UNAVAILABLE | NTE_NOT_SUPPORTED)) => false,
                 Err(error) => panic!("Windows could not check VBS for {kind:?}: {error:?}"),
             })
