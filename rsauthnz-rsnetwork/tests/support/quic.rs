@@ -10,12 +10,12 @@ use std::sync::Arc;
 use rsnetwork::buffer::Backing;
 use rsnetwork::capacity::Budget;
 use rsnetwork::diagnostic::Sinks;
-use rsnetwork::quic::packet::{Datagrams, Header};
+use rsnetwork::quic::packet::{Datagrams, Header, ProtectionVersion};
 use rsnetwork::quic::{Connection, Limits, Path};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, KeyExchangeProfile, PrivateKeyDer,
-    Resumption, ServerConfig, ServerOptions, TimeProvider, Trust, UnixTime,
+    Profile, Resumption, ServerConfig, ServerOptions, TimeProvider, Trust, UnixTime,
 };
 
 use super::transport::VALID;
@@ -54,37 +54,36 @@ pub(super) struct QuicPair {
 
 impl QuicPair {
     pub(super) fn new(seed: u8) -> Self {
-        let client = ClientConfig::with_key_exchange(
-            ClientOptions {
-                trust: Trust::Roots(&[CertificateDer::from(include_bytes!("ca.der").as_slice())]),
-                identity: None,
-                protocols: &[b"native"],
-                resumption: Resumption::Off,
-                budget: &budget(),
-                clock: Arc::new(Clock),
-                entropy: Entropy::Seeded(ChaCha20Rng::from_seed([seed; 32])),
-                diagnostics: Sinks::default(),
-            },
-            KeyExchangeProfile::Strict,
-        )
+        let profile = Profile {
+            key_exchange: KeyExchangeProfile::Strict,
+            cipher_suites: None,
+        };
+        let client = ClientConfig::new(ClientOptions {
+            profile,
+            trust: Trust::Roots(&[CertificateDer::from(include_bytes!("ca.der").as_slice())]),
+            identity: None,
+            protocols: &[b"native"],
+            resumption: Resumption::Off,
+            budget: &budget(),
+            clock: Arc::new(Clock),
+            entropy: Entropy::Seeded(ChaCha20Rng::from_seed([seed; 32])),
+            diagnostics: Sinks::default(),
+        })
         .expect("client configuration");
-        let config = ServerConfig::with_key_exchange(
-            ServerOptions {
-                identity: Identity {
-                    chain: vec![CertificateDer::from(include_bytes!("server.der").to_vec())],
-                    key: PrivateKeyDer::try_from(include_bytes!("server.key.der").to_vec())
-                        .expect("the public test key"),
-                },
-                client_roots: None,
-                protocols: &[b"native"],
-                resumption: Resumption::Off,
-                budget: &budget(),
-                clock: Arc::new(Clock),
-                entropy: Entropy::Seeded(ChaCha20Rng::from_seed([!seed; 32])),
-                diagnostics: Sinks::default(),
+        let config = ServerConfig::new(ServerOptions {
+            profile,
+            identity: Identity {
+                chain: vec![CertificateDer::from(include_bytes!("server.der").to_vec())],
+                key: PrivateKeyDer::try_from(include_bytes!("server.key.der").to_vec()).expect("the public test key"),
             },
-            KeyExchangeProfile::Strict,
-        )
+            client_roots: None,
+            protocols: &[b"native"],
+            resumption: Resumption::Off,
+            budget: &budget(),
+            clock: Arc::new(Clock),
+            entropy: Entropy::Seeded(ChaCha20Rng::from_seed([!seed; 32])),
+            diagnostics: Sinks::default(),
+        })
         .expect("server configuration");
         let socket = || {
             let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a loopback socket");
@@ -130,7 +129,7 @@ impl QuicPair {
             for _ in 0..to_server {
                 let (datagram, from) = receive(&self.server_socket);
                 let server = self.server.get_or_insert_with(|| {
-                    let header = Header::parse(&datagram, 0).expect("an Initial packet");
+                    let header = Header::parse(ProtectionVersion::V1, &datagram, 0).expect("an Initial packet");
                     let path = Path {
                         local: self.server_socket.local_addr().expect("server address"),
                         peer: from,

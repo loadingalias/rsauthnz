@@ -8,7 +8,8 @@
 //!   TLS with the SSLRequest, and refuses a server that answers no ([`Error::TlsRefused`]). [`Entry::Direct`] starts
 //!   TLS at once, with the ALPN `postgresql`, for PostgreSQL 17 and later. The trust roots of [`Tls`] check the
 //!   certificate of the server and its name.
-//! - **Key exchange.** rsnetwork offers X25519MLKEM768, X25519, and P-256, with a key share for the first two.
+//! - **Key exchange.** The default TLS profile offers X25519MLKEM768, X25519, and P-256.
+//!   The client sends a key share for the first two groups.
 //!   PostgreSQL 19 selects X25519 by default (`ssl_groups`). PostgreSQL 15 has only P-256 (`ssl_ecdh_curve`), so its
 //!   handshake takes one more round trip for the P-256 share.
 //! - **SCRAM-SHA-256 only, with channel binding.** The client refuses each other method, and a server that does not

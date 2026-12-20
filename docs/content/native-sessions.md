@@ -5,7 +5,9 @@ Use `rsauthnz-rsnetwork`: `Tls` wraps a caller-driven `rsnetwork::tls::Stream`, 
 `rsnetwork::quic::Connection`. The steps are the same on each. Browser JavaScript has no access to the TLS exporter.
 
 The client needs an agent credential and its composite signing key. The server needs the trusted issuer key and its own audience.
-Configure both peers with the same application profile name, an `Id<Purpose>`. Configure TLS with `KeyExchangeProfile::Strict`.
+Give both peers the same application profile name, an `Id<Purpose>`.
+For TLS and QUIC, set `profile.key_exchange` to `KeyExchangeProfile::Strict` in both `ClientOptions` and `ServerOptions`.
+Use `profile.cipher_suites = None` to keep the provider's suite list.
 Keep each connection with one principal. [Issue an agent credential](grants.md).
 
 ## Establish the session through `Auth`

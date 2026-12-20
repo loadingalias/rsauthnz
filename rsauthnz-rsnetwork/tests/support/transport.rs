@@ -18,7 +18,8 @@ use rsnetwork::host::Io as _;
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
     CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, Identity, KeyExchangeProfile, Limits,
-    PrivateKeyDer, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Trust, UnixTime,
+    PrivateKeyDer, Profile, Resumption, ServerConfig, ServerOptions, Stream, StreamLimits, TimeProvider, Trust,
+    UnixTime,
 };
 
 const TURN_LIMIT: usize = 32;
@@ -49,21 +50,23 @@ pub(super) struct Pair {
 impl Pair {
     pub(super) fn new(seed: u8, exchange: KeyExchangeProfile) -> Self {
         let budget = Budget::new(NonZeroU64::new(1 << 24).expect("positive budget"));
-        let client = ClientConfig::with_key_exchange(
-            ClientOptions {
-                trust: Trust::Roots(&[CertificateDer::from(include_bytes!("ca.der").as_slice())]),
-                identity: None,
-                protocols: &[b"native"],
-                resumption: Resumption::Off,
-                budget: &budget,
-                clock: Arc::new(Clock),
-                entropy: Entropy::Seeded(ChaCha20Rng::from_seed([seed; 32])),
-                diagnostics: Sinks::default(),
+        let client = ClientConfig::new(ClientOptions {
+            profile: Profile {
+                key_exchange: exchange,
+                cipher_suites: None,
             },
-            exchange,
-        )
+            trust: Trust::Roots(&[CertificateDer::from(include_bytes!("ca.der").as_slice())]),
+            identity: None,
+            protocols: &[b"native"],
+            resumption: Resumption::Off,
+            budget: &budget,
+            clock: Arc::new(Clock),
+            entropy: Entropy::Seeded(ChaCha20Rng::from_seed([seed; 32])),
+            diagnostics: Sinks::default(),
+        })
         .expect("client configuration");
         let server = ServerConfig::new(ServerOptions {
+            profile: Profile::default(),
             identity: Identity {
                 chain: vec![CertificateDer::from(include_bytes!("server.der").to_vec())],
                 key: PrivateKeyDer::try_from(include_bytes!("server.key.der").to_vec()).expect("the public test key"),

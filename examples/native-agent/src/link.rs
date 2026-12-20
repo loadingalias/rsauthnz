@@ -28,8 +28,8 @@ use rsnetwork::drive::{Blocked, Ecn, Endpoint, Received, TurnLimits};
 use rsnetwork::host::{Io as _, Wait};
 use rsnetwork::time::{ClockDomain, Instant, Suspend};
 use rsnetwork::tls::{
-    CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, KeyExchangeProfile, Limits, Resumption, Stream,
-    StreamLimits, TimeProvider, Trust, UnixTime,
+    CertificateDer, ChaCha20Rng, ClientConfig, ClientOptions, Entropy, KeyExchangeProfile, Limits, Profile, Resumption,
+    Stream, StreamLimits, TimeProvider, Trust, UnixTime,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -38,6 +38,11 @@ use super::{Clock, Error};
 
 /// The ALPN protocol of the bedside link.
 pub const PROTOCOL: &[u8] = b"rsauthnz-bedside";
+
+pub(super) const TLS_PROFILE: Profile<'static> = Profile {
+    key_exchange: KeyExchangeProfile::Strict,
+    cipher_suites: None,
+};
 
 /// The most bytes of one frame: a proof frame with the largest credential and signature.
 pub const FRAME_BYTES_MAX: usize = 1 + 4 + credential::MAX_BYTES + PROOF_BYTES_MAX;
@@ -364,6 +369,7 @@ pub fn client(root: Vec<u8>, clock: &Clock, seed: [u8; 32]) -> Result<ClientConf
     let budget = budget();
     let roots = [CertificateDer::from(root)];
     let options = ClientOptions {
+        profile: TLS_PROFILE,
         trust: Trust::Roots(&roots),
         identity: None,
         protocols: &[PROTOCOL],
@@ -373,7 +379,7 @@ pub fn client(root: Vec<u8>, clock: &Clock, seed: [u8; 32]) -> Result<ClientConf
         entropy: Entropy::Seeded(ChaCha20Rng::from_seed(seed)),
         diagnostics: Sinks::default(),
     };
-    Ok(ClientConfig::with_key_exchange(options, KeyExchangeProfile::Strict)?)
+    Ok(ClientConfig::new(options)?)
 }
 
 /// The time provider of the TLS configurations of `clock`.

@@ -12,8 +12,8 @@ use rsauthnz::session_binding::{Challenge, Session};
 use rsauthnz_rsnetwork::Tls;
 use rsnetwork::diagnostic::Sinks;
 use rsnetwork::tls::{
-    CertificateDer, ChaCha20Rng as TlsRng, Entropy, Identity, KeyExchangeProfile, PrivateKeyDer, Resumption,
-    ServerConfig, ServerOptions, Stream,
+    CertificateDer, ChaCha20Rng as TlsRng, Entropy, Identity, PrivateKeyDer, Resumption, ServerConfig, ServerOptions,
+    Stream,
 };
 use tokio::net::{TcpListener, TcpStream};
 
@@ -40,6 +40,7 @@ pub fn config(chain: Vec<Vec<u8>>, key: Vec<u8>, clock: &Clock) -> Result<Server
     rsauthnz::random::system().fill_bytes(&mut seed);
     let budget = link::budget();
     let options = ServerOptions {
+        profile: link::TLS_PROFILE,
         identity: Identity {
             chain: chain.into_iter().map(CertificateDer::from).collect(),
             key: PrivateKeyDer::try_from(key).map_err(|_| "the key file holds no private key in DER")?,
@@ -52,7 +53,7 @@ pub fn config(chain: Vec<Vec<u8>>, key: Vec<u8>, clock: &Clock) -> Result<Server
         entropy: Entropy::Seeded(TlsRng::from_seed(seed)),
         diagnostics: Sinks::default(),
     };
-    Ok(ServerConfig::with_key_exchange(options, KeyExchangeProfile::Strict)?)
+    Ok(ServerConfig::new(options)?)
 }
 
 /// Serves the native sessions of the agents of `record` on `listener` with `config`, until the process ends.
