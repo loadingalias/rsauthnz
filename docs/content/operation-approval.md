@@ -350,6 +350,8 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Type` | No declared type has the identifier and the version, or two declarations of an `Auth` have them | Declare the type, or send a declared version |
 | `Error::Value(index)` | The value at the index is missing, extra, or outside the kind of its field: such as an IBAN with a wrong check digit, an `http` URL, or a text with a bidirectional control or not in NFC | Refuse |
 | `Error::Lifetime` | The lifetime is zero or longer than `LIFETIME_MAX` (5 minutes) | Refuse |
+| `Error::Reason` | The reason of a grant request is empty, longer than `TEXT_BYTES_MAX` (512) bytes, or fails the text check | Correct the reason |
+| `Error::Wider` | The grant of the approval of a grant request names an audience or a permission that the request does not name, or a later deadline | Approve the request, or a narrower grant |
 | `Error::Form` | The bytes are not the canonical form of a request, an operation is longer than `OPERATION_BYTES_MAX`, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
 | `Error::Instance` | No pending instance has the identity: no commit wrote it, its approval consumed it, or a restore ended it. Also a text that is not of its form | The agent asks again |
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
@@ -391,8 +393,10 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
   keeps one slot record of the agent and one of the owner for each instance until its consumption, its denial, or its
   end, and one cool-down record of each denied agent until its end. Expiry removes each.
 - One agent holds at most `PENDING_MAX` (8) pending or approved instances, and one owner at most `OWNER_PENDING_MAX`
-  (16) across its agents. These limits bound the cards that agents can make one owner review. After a denial, the
-  agent waits for `COOL_DOWN` (5 minutes) before it asks again.
+  (16) across its agents. A grant request takes a slot of each too
+  ([Let an agent ask for a grant](grants.md#let-an-agent-ask-for-a-grant)). These limits bound the cards that agents
+  can make one owner review. After a denial of either kind, the agent waits for `COOL_DOWN` (5 minutes) before it
+  asks again.
 - A denial pays for no anchor either. A restore ends each cool-down, as it ends each pending instance: a cool-down is
   flood control, not authority.
 - The nonce is not a secret: it makes each challenge fresh, as WebAuthn requires.

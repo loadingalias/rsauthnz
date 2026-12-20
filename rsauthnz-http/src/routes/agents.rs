@@ -50,13 +50,18 @@ const GRANT: json::Limits = json::Limits {
     number_digits_max: 20,
 };
 
-/// The body of a grant or an approval: the agent or the query of the request, the deadline in seconds since the Unix
-/// epoch, and the permissions.
-struct GrantBody {
-    agent: Option<Box<str>>,
-    query: Option<Box<str>>,
-    deadline: Duration,
-    permissions: Vec<Permission>,
+/// The body of a grant, an approval, or a grant request: the agent, the query of the request, or the grant request,
+/// the deadline in seconds since the Unix epoch, the permissions, and for a grant request of an agent the reason, the
+/// nonce, and the proof.
+pub(super) struct GrantBody {
+    pub(super) agent: Option<Box<str>>,
+    pub(super) query: Option<Box<str>>,
+    pub(super) request: Option<Box<str>>,
+    pub(super) reason: Option<Box<str>>,
+    pub(super) nonce: Option<Box<str>>,
+    pub(super) proof: Option<Box<str>>,
+    pub(super) deadline: Option<Duration>,
+    pub(super) permissions: Vec<Permission>,
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
@@ -310,17 +315,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let draft = Draft {
             audiences: &audiences,
             permissions: &body.permissions,
-            deadline: body.deadline,
+            deadline: body.deadline.ok_or_else(refuse)?,
         };
-        let grant = self.auth.grant(&access, &agent, &draft).await.map_err(problem)?;
-        reply(|place| {
-            place.object(|out| {
-                out.member("agent").str(&grant.agent.to_string())?;
-                out.member("permissions")
-                    .array(|items| permissions(items, &grant.permissions))?;
-                out.member("deadline").u64(grant.deadline.as_secs())
-            })
-        })
+        granted(&self.auth.grant(&access, &agent, &draft).await.map_err(problem)?)
     }
 
     /// The end of the grant of an agent of the account.
@@ -401,9 +398,12 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         let checked = self.auth.authorization_request(query.trim_start_matches('?'));
         let authorization = checked.await.map_err(problem)?.map_err(|_| refuse())?;
-        let approve = self
-            .auth
-            .approve_client(&access, &authorization, &body.permissions, body.deadline);
+        let approve = self.auth.approve_client(
+            &access,
+            &authorization,
+            &body.permissions,
+            body.deadline.ok_or_else(refuse)?,
+        );
         redirect(&approve.await.map_err(problem)?)
     }
 
@@ -520,7 +520,7 @@ pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
 /// The items of `permissions`: `{"resource":…,"action":…,"approval":…,"budget":…}`. The budget is null, or
 /// `{"unit":…,"limit":…,"period":…,"threshold":…,"since":…}` with a null period for the whole grant and a null
 /// threshold for none.
-fn permissions(items: &mut json::Array<'_>, permissions: &[Permission]) -> Result<(), json::Error> {
+pub(super) fn permissions(items: &mut json::Array<'_>, permissions: &[Permission]) -> Result<(), json::Error> {
     for permission in permissions {
         items.item().object(|item| {
             item.member("resource").str(&permission.resource.to_string())?;
@@ -548,6 +548,18 @@ fn permissions(items: &mut json::Array<'_>, permissions: &[Permission]) -> Resul
     Ok(())
 }
 
+/// The answer of a grant: `{"agent","permissions","deadline"}`, with the permissions that the grant keeps.
+pub(super) fn granted(grant: &grant::Grant) -> Result<Response<Vec<u8>>, Problem> {
+    reply(|place| {
+        place.object(|out| {
+            out.member("agent").str(&grant.agent.to_string())?;
+            out.member("permissions")
+                .array(|items| permissions(items, &grant.permissions))?;
+            out.member("deadline").u64(grant.deadline.as_secs())
+        })
+    })
+}
+
 /// The items of `spent`: `{"resource":…,"action":…,"start":…,"end":…,"sum":…}`.
 fn spent(items: &mut json::Array<'_>, spent: &[Spent]) -> Result<(), json::Error> {
     for spent in spent {
@@ -571,21 +583,21 @@ struct BudgetBody {
     threshold: Option<u64>,
 }
 
-/// The body of a grant or an approval: `{"agent" or "query", "deadline", "permissions":[{"resource","action",
-/// "approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}`: no period for the whole
-/// grant, and no threshold for none. A missing deadline, permission, unit, or limit, a threshold with the approval mark,
-/// or a member of another type refuses.
-fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
+/// The body of a grant, an approval, or a grant request: `{"agent", "query", or "request", "deadline",
+/// "permissions":[{"resource","action","approval","budget"}]}`, with the optional budget
+/// `{"unit","limit","period","threshold"}`: no period for the whole grant, and no threshold for none. A grant request of
+/// an agent adds `"reason"`, `"nonce"`, and `"proof"`. A missing permission, unit, or limit, a threshold with the
+/// approval mark, or a member of another type refuses. The route refuses each missing member that it needs.
+pub(super) fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
     let mut scratch = [Slot::EMPTY; 32];
     let read = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
         let mut buffer = [0; GRANT.string_bytes_max as usize];
-        let (mut agent, mut query, mut deadline, mut permissions) = (None, None, None, Vec::new());
+        let (mut texts, mut deadline, mut permissions) = ([const { None }; 6], None, Vec::new());
         let mut members = reader.value().members()?;
         while let Some((key, value)) = members.next()? {
-            if key == "agent" {
-                agent = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
-            } else if key == "query" {
-                query = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
+            let names = ["agent", "query", "request", "reason", "nonce", "proof"];
+            if let Some(at) = names.iter().position(|name| key == *name) {
+                texts[at] = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
             } else if key == "deadline" {
                 deadline = Some(value.number()?.to_u64()?);
             } else if key == "permissions" {
@@ -627,9 +639,9 @@ fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
                 value.skip()?;
             }
         }
-        Ok((agent, query, deadline, permissions))
+        Ok((texts, deadline, permissions))
     });
-    let (agent, query, deadline, read) = read.map_err(|_| refuse())?;
+    let ([agent, query, request, reason, nonce, proof], deadline, read) = read.map_err(|_| refuse())?;
     let mut permissions = Vec::with_capacity(read.len());
     for (resource, action, approval, read) in read {
         let threshold = read.as_ref().and_then(|read| read.threshold);
@@ -660,7 +672,11 @@ fn grant_body(body: &[u8]) -> Result<GrantBody, Problem> {
     Ok(GrantBody {
         agent,
         query,
-        deadline: Duration::from_secs(deadline.ok_or_else(refuse)?),
+        request,
+        reason,
+        nonce,
+        proof,
+        deadline: deadline.map(Duration::from_secs),
         permissions,
     })
 }

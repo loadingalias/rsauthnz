@@ -182,38 +182,12 @@ impl Grant {
     /// `[threshold]` for a threshold. The budget is null, or `[unit, limit, window, since]`, with the period of the
     /// window in seconds, or 0 for the whole grant. Each time is in whole seconds.
     fn form(&self) -> Box<[u8]> {
-        let audiences = self.audiences.iter().map(Id::to_cbor).collect();
-        let permissions = self
-            .permissions
-            .iter()
-            .map(|permission| {
-                let approval = match permission.approval {
-                    Approval::NotRequired => Value::Unsigned(0),
-                    Approval::Required => Value::Unsigned(1),
-                    Approval::Above(threshold) => Value::Array(vec![Value::Unsigned(threshold)]),
-                };
-                let budget = permission.budget.as_ref().map_or(Value::Null, |budget| {
-                    Value::Array(vec![
-                        budget.unit.to_cbor(),
-                        Value::Unsigned(budget.limit.get()),
-                        Value::Unsigned(budget.window.seconds()),
-                        Value::Unsigned(budget.since().as_secs()),
-                    ])
-                });
-                Value::Array(vec![
-                    permission.resource.to_cbor(),
-                    permission.action.to_cbor(),
-                    approval,
-                    budget,
-                ])
-            })
-            .collect();
         encode(&[
             Value::Text(FORM),
             self.owner.to_cbor(),
             self.agent.to_cbor(),
-            Value::Array(audiences),
-            Value::Array(permissions),
+            Value::Array(self.audiences.iter().map(Id::to_cbor).collect()),
+            permissions_form(&self.permissions),
             Value::Unsigned(self.deadline.as_secs()),
             self.policy.to_cbor(),
             Value::Unsigned(self.issued.as_secs()),
@@ -246,55 +220,7 @@ impl Grant {
             return None;
         };
         (audiences.len() <= limits.audiences && permissions.len() <= limits.permissions).then_some(())?;
-        let permissions = permissions
-            .iter()
-            .map(|permission| {
-                let Value::Array(fields) = permission else {
-                    return None;
-                };
-                let [resource, action, approval, budget] = fields.as_slice() else {
-                    return None;
-                };
-                let approval = match approval {
-                    Value::Unsigned(0) => Approval::NotRequired,
-                    Value::Unsigned(1) => Approval::Required,
-                    Value::Array(threshold) => match threshold.as_slice() {
-                        [Value::Unsigned(threshold)] => Approval::Above(*threshold),
-                        _ => return None,
-                    },
-                    _ => return None,
-                };
-                let budget = match budget {
-                    Value::Null => None,
-                    Value::Array(items) => {
-                        let [
-                            unit,
-                            Value::Unsigned(limit),
-                            Value::Unsigned(window),
-                            Value::Unsigned(since),
-                        ] = items.as_slice()
-                        else {
-                            return None;
-                        };
-                        let mut budget = Budget::new(
-                            Id::from_cbor(unit).ok()?,
-                            NonZeroU64::new(*limit)?,
-                            Window::from_seconds(*window),
-                        );
-                        budget.start(Duration::from_secs(*since));
-                        Some(budget)
-                    }
-                    _ => return None,
-                };
-                (budget.is_some() || !matches!(approval, Approval::Above(_))).then_some(())?;
-                Some(Permission {
-                    resource: Id::from_cbor(resource).ok()?,
-                    action: Id::from_cbor(action).ok()?,
-                    approval,
-                    budget,
-                })
-            })
-            .collect::<Option<_>>()?;
+        let permissions = parse_permissions(permissions)?;
         Some(Self {
             agent: Id::from_cbor(agent).ok()?,
             owner: Id::from_cbor(owner).ok()?,
@@ -312,6 +238,85 @@ impl Grant {
             spent: Vec::new(),
         })
     }
+}
+
+/// The CBOR form of `permissions`: one `[resource, action, approval, budget]` for each, as [`Grant`] records them.
+pub(crate) fn permissions_form(permissions: &[Permission]) -> Value<'_> {
+    let permissions = permissions.iter().map(|permission| {
+        let approval = match permission.approval {
+            Approval::NotRequired => Value::Unsigned(0),
+            Approval::Required => Value::Unsigned(1),
+            Approval::Above(threshold) => Value::Array(vec![Value::Unsigned(threshold)]),
+        };
+        let budget = permission.budget.as_ref().map_or(Value::Null, |budget| {
+            Value::Array(vec![
+                budget.unit.to_cbor(),
+                Value::Unsigned(budget.limit.get()),
+                Value::Unsigned(budget.window.seconds()),
+                Value::Unsigned(budget.since().as_secs()),
+            ])
+        });
+        Value::Array(vec![
+            permission.resource.to_cbor(),
+            permission.action.to_cbor(),
+            approval,
+            budget,
+        ])
+    });
+    Value::Array(permissions.collect())
+}
+
+/// The permissions of their CBOR form `items` ([`permissions_form`]), or `None` for another form.
+pub(crate) fn parse_permissions(items: &[Value<'_>]) -> Option<Vec<Permission>> {
+    items
+        .iter()
+        .map(|permission| {
+            let Value::Array(fields) = permission else {
+                return None;
+            };
+            let [resource, action, approval, budget] = fields.as_slice() else {
+                return None;
+            };
+            let approval = match approval {
+                Value::Unsigned(0) => Approval::NotRequired,
+                Value::Unsigned(1) => Approval::Required,
+                Value::Array(threshold) => match threshold.as_slice() {
+                    [Value::Unsigned(threshold)] => Approval::Above(*threshold),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let budget = match budget {
+                Value::Null => None,
+                Value::Array(items) => {
+                    let [
+                        unit,
+                        Value::Unsigned(limit),
+                        Value::Unsigned(window),
+                        Value::Unsigned(since),
+                    ] = items.as_slice()
+                    else {
+                        return None;
+                    };
+                    let mut budget = Budget::new(
+                        Id::from_cbor(unit).ok()?,
+                        NonZeroU64::new(*limit)?,
+                        Window::from_seconds(*window),
+                    );
+                    budget.start(Duration::from_secs(*since));
+                    Some(budget)
+                }
+                _ => return None,
+            };
+            (budget.is_some() || !matches!(approval, Approval::Above(_))).then_some(())?;
+            Some(Permission {
+                resource: Id::from_cbor(resource).ok()?,
+                action: Id::from_cbor(action).ok()?,
+                approval,
+                budget,
+            })
+        })
+        .collect()
 }
 
 /// An agent of an owner on the active-access page ([`Grants::list`]).
@@ -950,7 +955,7 @@ fn locator(authority: &Id<Authority>, owner: &Id<Human>) -> [u8; 16] {
 }
 
 /// The canonical CBOR form of the array `items`.
-fn encode(items: &[Value<'_>]) -> Vec<u8> {
+pub(crate) fn encode(items: &[Value<'_>]) -> Vec<u8> {
     cbor::encode(&Value::Array(items.to_vec()), Limits::FORM)
         .expect("the forms of this module have no map and no simple value")
 }

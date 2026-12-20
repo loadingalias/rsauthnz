@@ -62,7 +62,10 @@ use core::time::Duration;
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
 
+mod ask;
 mod operation;
+
+pub use ask::{ASK_LIFETIME, Ask, Asked, ask_statement};
 
 pub use operation::{
     CHOICES_MAX, DECIMALS_MAX, DESCRIPTOR_BYTES_MAX, Declaration, FIELD_NAME_BYTES_MAX, FIELDS_MAX, Field, FieldKind,
@@ -841,12 +844,21 @@ impl Approvals {
         let key = self.key(id);
         let record = store.read(&key).await.map_err(Failure::Store)?;
         let record = record.ok_or(Error::Instance)?;
-        let instance = pending(&record)?;
-        let request = &instance.request;
-        (instance.id == *id && request.authority == self.grants.authority).ok_or(Error::Record)?;
-        (request.owner == *owner).ok_or(Error::Owner)?;
-        (latest < request.expires).ok_or(Error::Expired)?;
-        let cool_key = self.cool_down_key(&request.agent);
+        let instance;
+        let asked = Asked::parse(&record.data, self.grants.limits);
+        let (agent, pending_owner, slot, owner_slot, expires) = match &asked {
+            Some(asked) => (asked.id == *id).then(|| asked.holder()).ok_or(Error::Record)?,
+            None => {
+                instance = pending(&record)?;
+                let request = &instance.request;
+                (instance.id == *id && request.authority == self.grants.authority).ok_or(Error::Record)?;
+                let held = (&request.agent, &request.owner, instance.slot, instance.owner_slot);
+                (held.0, held.1, held.2, held.3, request.expires)
+            }
+        };
+        (pending_owner == owner).ok_or(Error::Owner)?;
+        (latest < expires).ok_or(Error::Expired)?;
+        let cool_key = self.cool_down_key(agent);
         let cooling = store.read(&cool_key).await.map_err(Failure::Store)?;
         let audit = Audit {
             actor: Principal::Human(owner.clone()),
@@ -857,11 +869,8 @@ impl Approvals {
         let mut proposal =
             Proposal::new(self.denial(id), audit, &value, self.grants.limits).map_err(Error::Transition)?;
         let slots = [
-            (self.slot_key(&request.agent, instance.slot), self.slot_version(id)),
-            (
-                self.owner_slot_key(&request.owner, instance.owner_slot),
-                self.owner_slot_version(id),
-            ),
+            (self.slot_key(agent, slot), self.slot_version(id)),
+            (self.owner_slot_key(owner, owner_slot), self.owner_slot_version(id)),
         ];
         let cooled = match cooling {
             Some(cooling) => Dependency::Version(cool_key.clone(), cooling.version),
@@ -882,7 +891,7 @@ impl Approvals {
             Change::Write {
                 key,
                 version: self.version(3, &denied),
-                end: Some(request.expires),
+                end: Some(expires),
                 data: denied,
             },
             Change::Write {
@@ -898,7 +907,7 @@ impl Approvals {
             .chain(ends)
             .try_for_each(|change| proposal.change(change))
             .map_err(Error::Transition)?;
-        proposal.until(request.expires);
+        proposal.until(expires);
         Ok((proposal, Plan::default()))
     }
 
@@ -1175,6 +1184,8 @@ fn pending(record: &Record) -> Result<Instance, Error> {
             Error::Instance
         } else if denied(&record.data) {
             Error::Denied
+        } else if ask::is_ask(&record.data) {
+            Error::Instance
         } else {
             Error::Record
         }
@@ -1293,6 +1304,11 @@ pub enum Error {
     Value(u8),
     /// The lifetime is zero or longer than [`LIFETIME_MAX`].
     Lifetime,
+    /// The reason of a grant request is empty, longer than [`TEXT_BYTES_MAX`], or fails the
+    /// [text check](crate::text::check).
+    Reason,
+    /// The grant of an approval names an audience or a permission that its request does not name, or a later deadline.
+    Wider,
     /// The bytes are not the canonical form of a request, an operation is longer than [`OPERATION_BYTES_MAX`], or a
     /// request or its record has no form within [`Limits::default`], such as for identifiers that are too long.
     Form,
@@ -1358,6 +1374,8 @@ impl Recover for Error {
             | Self::Type
             | Self::Value(_)
             | Self::Lifetime
+            | Self::Reason
+            | Self::Wider
             | Self::Form
             | Self::Record
             | Self::Time(_) => Recovery::Refuse,
@@ -1383,6 +1401,8 @@ impl fmt::Display for Error {
             Self::Type => f.write_str("no declared type of operation has the identifier and the version"),
             Self::Value(at) => write!(f, "the value at index {at} is missing or outside the kind of its field"),
             Self::Lifetime => f.write_str("the lifetime is zero or too long"),
+            Self::Reason => f.write_str("the reason is empty, too long, or fails the text check"),
+            Self::Wider => f.write_str("the grant names more than its request"),
             Self::Form => f.write_str("the bytes are not the form of an approval request, or a form is too long"),
             Self::Instance => f.write_str("no pending approval instance has the identity"),
             Self::Expired => f.write_str("the approval instance or the scope ended"),

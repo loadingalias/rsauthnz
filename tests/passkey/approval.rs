@@ -4,7 +4,7 @@
 use core::num::NonZeroUsize;
 
 use rsauthnz::approval::{
-    self, Approvals, Approved, Declaration, FIELDS_MAX, Field, FieldKind, FieldValue, Instance, InstanceId,
+    self, Approvals, Approved, Ask, Asked, Declaration, FIELDS_MAX, Field, FieldKind, FieldValue, Instance, InstanceId,
     LIFETIME_MAX, OWNER_PENDING_MAX, Operation, PENDING_MAX, Request, Type,
 };
 use rsauthnz::crypto::Primitive;
@@ -212,6 +212,36 @@ impl Grantor {
     fn denied_by_alice(&mut self, id: &InstanceId, seconds: u64) {
         let denial = self.deny(&super::alice(), id, seconds).expect("a denial");
         assert!(matches!(self.world.commit(denial), Outcome::Accepted(_)));
+    }
+
+    /// The grant request of the agent for the read of `repo-x` until an hour after the start, with a nonce of the
+    /// byte `nonce`, proved by its current key at `seconds`.
+    fn ask_grant(&mut self, nonce: u8, seconds: u64) -> Result<(Proposal, Plan, Asked), approval::Error> {
+        let agent = self.agent.started.agent.clone();
+        let (audiences, permissions) = ([audience(API)], [permission("repo-x", "repo.read")]);
+        let draft = Draft {
+            audiences: &audiences,
+            permissions: &permissions,
+            deadline: time(3600),
+        };
+        let reason = "Triage the open issues";
+        let statement = approval::ask_statement(&authority(), &agent, &draft, reason);
+        // The proof is for the audience with the text of the authority.
+        let nonce = [nonce; 32];
+        let proof = prove(self.holder, &statement, &audience(AUTHORITY), &nonce, seconds);
+        let ask = Ask {
+            agent: &agent,
+            draft,
+            reason,
+            nonce: &nonce,
+            proof: &proof,
+        };
+        let (approvals, site) = (Approvals::new(self.grants.clone()), &mut self.world.site);
+        ready(approvals.ask(&mut site.node.memory, ask, at(seconds), &mut site.random)).map_err(|failure| match failure
+        {
+            approval::Failure::Refused(error) => error,
+            approval::Failure::Store(error) => panic!("the read failed: {error}"),
+        })
     }
 
     /// The scope of a new agent of alice, enrolled with the key of `holder` at `seconds`, whose grant holds the deploy.
@@ -1070,4 +1100,31 @@ fn the_pending_instances_of_one_owner_stop_at_their_limit_and_a_denial_frees_one
 
     grantor.denied_by_alice(&denied.id, 43);
     grantor.committed(&fourth, 44);
+}
+
+/// Contract: a grant request and the approval instances of one agent share its [`PENDING_MAX`] slots, and the denial
+/// of a grant request starts the cool-down of both kinds. So an agent cannot double its share of the attention of its
+/// owner with a second kind of request.
+#[test]
+fn a_grant_request_shares_the_slots_and_the_cool_down_of_approval_instances() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let (proposal, plan, asked) = grantor.ask_grant(1, 31).expect("a grant request");
+    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    for _ in 1..PENDING_MAX {
+        grantor.committed(&scope, 31);
+    }
+    assert_eq!(
+        grantor.ask(&scope, &production(), MINUTE, 32).err(),
+        Some(approval::Error::Pending)
+    );
+    assert_eq!(grantor.ask_grant(2, 32).err(), Some(approval::Error::Pending));
+
+    grantor.denied_by_alice(&asked.id, 33);
+    let until = START + Duration::from_secs(33) + approval::COOL_DOWN;
+    assert_eq!(
+        grantor.ask(&scope, &production(), MINUTE, 34).err(),
+        Some(approval::Error::CoolDown(until))
+    );
+    assert_eq!(grantor.ask_grant(3, 34).err(), Some(approval::Error::CoolDown(until)));
 }

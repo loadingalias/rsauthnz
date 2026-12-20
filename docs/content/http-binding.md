@@ -97,6 +97,11 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /approvals/review` | `{"instance":"…"}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","operation","expires","options"}`, with the card data of the operation, `{"type","version","title","descriptor","fields"}`, each value a string as in `POST /approvals`, and the request options of a passkey assertion over its challenge. A session of another account gets `403` |
 | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval. The passkey is of the owner, with user verification |
 | `POST /approvals/deny` | `{"instance":"…"}` | `{}` after the commit of the denial by the owner. A session of another account gets `403` |
+| `POST /grant-requests` | JSON of an agent with no credential: `{"agent","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires"}` after the commit. The request shares the slots, the denial, and the cool-down of `/approvals` |
+| `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | `{"status":"pending"}`, `{"status":"granted"}`, or `{"status":"denied"}` |
+| `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants |
+| `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
+| `POST /grant-requests/deny` | `{"request":…}` | `{}` after the commit of the denial |
 
 Each other path gets `404` with no body. A browser change passes `site.check_change` with at most `routes::BODY_BYTES_MAX` (16 KiB).
 Back-channel logout uses a signed form of at most `oidc::LOGOUT_BYTES_MAX` (16,397 bytes) and ignores cookies. The cookie is `__Host-session` (`routes::SESSION`). A fresh user verification is

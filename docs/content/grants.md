@@ -76,6 +76,44 @@ verification. The commit writes a new revision and ends the earlier one, also in
 deadline and adding a permission each need this approval: no other operation changes a grant. A change keeps the
 budgets whose unit and window stay the same ([Change a budget](#change-a-budget)).
 
+## Let an agent ask for a grant
+
+An enrolled agent asks its owner for a grant with a reason. It needs no credential, and it gets none before the
+approval. The owner approves the request, or a narrower grant, as each grant is issued.
+
+1. The agent makes 32 random bytes: its nonce. Send the same nonce again after a lost response: it is the same
+   request.
+2. The agent makes the `Draft` that it asks for and a reason of at most `approval::TEXT_BYTES_MAX` (512) bytes, which
+   passes the [text check](parser-limits.md#text-shown-to-a-person). `statement` is `approval::ask_statement(&authority, &agent, &draft, reason)`.
+   The agent proves its current key over it for the audience whose text is the authority, with the nonce as the
+   challenge, as for a credential.
+3. With the route set, the agent sends this body to `POST /grant-requests`. The answer is `{"request","expires"}`.
+
+   ```json
+   {"agent":"rsauthnz:<22 base64url characters>","deadline":1800003600,
+    "permissions":[{"resource":"acme:repo-x","action":"repo.read"}],
+    "reason":"Triage the open issues","nonce":"<base64url of 32 bytes>","proof":"<base64url>"}
+   ```
+
+4. The owner opens the review, `POST /grant-requests/review` with `{"request":…}`. It shows the agent, its name, the
+   reason, the deadline, the permissions, and `"held"`: the permissions that the owner holds now. An approval grants
+   only those.
+5. The owner approves with a fresh user verification: `POST /grant-requests/approve` with `{"request":…}`, or with
+   `"deadline"` and `"permissions"` for a narrower grant. The answer is the grant. A grant that names a permission or an
+   audience outside the request, or a later deadline, refuses with `approval::Error::Wider`.
+6. The agent reads `POST /grant-requests/status`: `pending`, `granted`, or `denied`. After `granted`, it gets a
+   credential.
+
+The owner denies with `POST /grant-requests/deny`. A request ends after `approval::ASK_LIFETIME` (24 hours), or at the
+deadline that it asks for. A grant request takes a slot of the agent and of its owner from the slots of the pending
+approvals ([Approve one operation of an agent](operation-approval.md)), and a denial starts the same cool-down. So an
+agent cannot double its requests with a second kind. An agent with a live grant can ask too: the approval changes the
+grant.
+
+In process, call `auth.grant_request(&ask)`, `auth.grant_request_review(&access, &id)`,
+`auth.grant_request_approve(&access, &id, draft)`, `auth.grant_request_status(&id)`, and `auth.approval_deny(&access,
+&id)`. With the core alone, `approvals.ask` and `approvals.grant_asked` give the proposals to commit.
+
 ## Get an agent credential
 
 A first credential and a refresh are the same request. The agent proves its current key, so it needs no earlier
@@ -520,7 +558,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 ## Limits
 
 - Grants go directly from a human to an agent. An agent cannot create a grant: `grants.issue` takes the fresh user
-  verification of a passkey session.
+  verification of a passkey session. An agent can only ask for one ([Let an agent ask for a grant](#let-an-agent-ask-for-a-grant)).
 - One grant has one deadline. Two deadlines for one agent need two grants, so they need two agents.
 - The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
   with the consumption of a one-use approval ([Approve one operation of an agent](operation-approval.md)).

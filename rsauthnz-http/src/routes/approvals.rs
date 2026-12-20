@@ -1,18 +1,20 @@
 //! The approval routes of the route set ([`rsauthnz::approval`]): the request of an agent for the approval of one
-//! operation and its status, and the review and the passkey approval of the owner of the agent.
+//! operation and its status, and the review and the passkey approval of the owner of the agent. The grant request of
+//! an agent with no credential, its status, and the review, the approval, and the denial of its owner.
 
 use http::{Request, Response};
 use rsauthnz::approval::{
-    self, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, Status, Type,
+    self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, Status, Type,
 };
 use rsauthnz::auth;
+use rsauthnz::grant::Draft;
 use rsauthnz::id::{Action, OperationType, Resource};
 use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::agents::id;
-use super::{BODY_BYTES_MAX, MEMBERS_MAX, Routes, done, fields, problem, refuse, reply};
+use super::agents::{grant_body, granted, id, permissions};
+use super::{BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, problem, refuse, reply};
 use crate::{Problem, machine_json};
 
 /// The path of the approval page of an operation, which the application serves: the owner opens it with the identity
@@ -119,6 +121,113 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ) -> Result<Response<Vec<u8>>, Problem> {
         let [instance] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["instance"])?;
         let id = InstanceId::parse(&instance)?;
+        let (access, _) = self.session(request).await?;
+        self.auth.approval_deny(&access, &id).await.map_err(problem)?;
+        Ok(done())
+    }
+
+    /// The grant request of an agent with no credential, `{"agent","deadline","permissions","reason","nonce","proof"}`,
+    /// whose proof covers [`approval::ask_statement`] for the audience of the site: `{"request","expires"}` after its
+    /// commit.
+    pub(super) async fn grant_request<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant_body(machine_json(request, BODY_BYTES_MAX)?)?;
+        let text = |value: Option<Box<str>>| value.ok_or_else(refuse);
+        let agent = id(&text(body.agent)?)?;
+        let nonce = base64url(&text(body.nonce)?)?.try_into().map_err(|_| refuse())?;
+        let (proof, reason) = (base64url(&text(body.proof)?)?, text(body.reason)?);
+        let audiences = [auth::audience()];
+        let draft = Draft {
+            audiences: &audiences,
+            permissions: &body.permissions,
+            deadline: body.deadline.ok_or_else(refuse)?,
+        };
+        let ask = Ask {
+            agent: &agent,
+            draft,
+            reason: &reason,
+            nonce: &nonce,
+            proof: &proof,
+        };
+        let asked = self.auth.grant_request(&ask).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("request").str(&asked.id.text())?;
+                out.member("expires").u64(asked.expires.as_secs())
+            })
+        })
+    }
+
+    /// The status of a grant request, for its agent: `{"status":"pending"}`, `{"status":"granted"}`, or
+    /// `{"status":"denied"}`.
+    pub(super) async fn grant_request_status<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [id] = fields(machine_json(request, BODY_BYTES_MAX)?, ["request"])?;
+        let status = match self.auth.grant_request_status(&InstanceId::parse(&id)?).await {
+            Ok(Status::Pending) => "pending",
+            Ok(Status::Approved) => "granted",
+            Err(auth::Error::Approval(approval::Error::Denied)) => "denied",
+            Err(error) => return Err(problem(error)),
+        };
+        reply(|place| place.object(|out| out.member("status").str(status)))
+    }
+
+    /// The pending grant request for the review of its owner: the agent, its name, the reason, the deadline, the end of
+    /// the request, the permissions that the agent asks for, and those that the owner holds now (`"held"`).
+    pub(super) async fn grant_request_review<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
+        let id = InstanceId::parse(&id)?;
+        let (access, _) = self.session(request).await?;
+        let (asked, held) = self.auth.grant_request_review(&access, &id).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("request").str(&asked.id.text())?;
+                out.member("agent").str(&asked.agent.to_string())?;
+                out.member("name").str(&asked.name)?;
+                out.member("reason").str(&asked.reason)?;
+                out.member("deadline").u64(asked.deadline.as_secs())?;
+                out.member("expires").u64(asked.expires.as_secs())?;
+                out.member("permissions")
+                    .array(|items| permissions(items, &asked.permissions))?;
+                out.member("held").array(|items| permissions(items, &held))
+            })
+        })
+    }
+
+    /// The approval of a grant request by its owner with a fresh user verification: `{"request"}` for the request, or
+    /// `{"request","deadline","permissions"}` for a narrower grant. It gives the grant after its commit.
+    pub(super) async fn grant_request_approve<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
+        let id = InstanceId::parse(&body.request.ok_or_else(refuse)?)?;
+        let (access, _) = self.session(request).await?;
+        let audiences = [auth::audience()];
+        let narrower = body.deadline.map(|deadline| Draft {
+            audiences: &audiences,
+            permissions: &body.permissions,
+            deadline,
+        });
+        let grant = self.auth.grant_request_approve(&access, &id, narrower.as_ref()).await;
+        granted(&grant.map_err(problem)?)
+    }
+
+    /// The denial of a grant request by its owner, `{"request"}`: `{}` after its commit. The agent waits for the
+    /// cool-down before its next request.
+    pub(super) async fn grant_request_deny<B: AsRef<[u8]>>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<Response<Vec<u8>>, Problem> {
+        let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
+        let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
         self.auth.approval_deny(&access, &id).await.map_err(problem)?;
         Ok(done())

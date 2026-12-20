@@ -1,10 +1,16 @@
 //! The operation approvals of an [`Auth`] ([`crate::approval`]): the request of an agent for the approval of one
 //! operation, the review, the passkey approval, and the denial of its owner, the status of an instance, and the
-//! consumption of the approval with the operation.
+//! consumption of the approval with the operation. The grant requests of agents share the slots and the denial.
+
+use alloc::vec::Vec;
 
 use super::{Auth, Error};
-use crate::approval::{self, Approvals, Approved, Instance, InstanceId, LIFETIME_MAX, Operation, Status, Type};
+use crate::account::{FRESH_MAX, Fresh};
+use crate::approval::{
+    self, Approvals, Approved, Ask, Asked, Instance, InstanceId, LIFETIME_MAX, Operation, Status, Type,
+};
 use crate::authz::Granted;
+use crate::grant::{self, Draft, Grant, Permission};
 use crate::id::{Id, OperationType};
 use crate::passkey::Assertion;
 use crate::session::Access;
@@ -113,8 +119,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(approved)
     }
 
-    /// The denial of the pending instance `id` by its owner, the account of `access`. It ends the instance and frees its
-    /// slots, and each new request of its agent refuses until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next
+    /// The denial of the pending instance or grant request `id` by its owner, the account of `access`. It ends it and
+    /// frees its slots, and each new request of its agent refuses until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next
     /// status read of the agent gives [`approval::Error::Denied`].
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Approvals::deny`] and one commit.
@@ -132,6 +138,101 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (proposal, plan) = self.approvals().deny(store, owner, id, now).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(())
+    }
+
+    /// The grant request `ask` of an agent with no credential ([`Approvals::ask`]), after its commit. Send its owner to
+    /// the review with `asked.id.text()`. The agent reads the outcome with [`Auth::grant_request_status`].
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of [`Approvals::ask`] and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Approval`] for each refusal of [`Approvals::ask`], such as [`approval::Error::Reason`] for a reason that
+    /// fails the text check, [`approval::Error::Pending`] for an agent that holds each slot, and
+    /// [`approval::Error::CoolDown`] after a denial. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn grant_request(&self, ask: &Ask<'_>) -> Result<Asked, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let (proposal, plan, asked) = self.approvals().ask(store, *ask, now, random).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(asked)
+    }
+
+    /// The pending grant request `id` for the review of its owner, the account of `access`, and the permissions of the
+    /// request that the owner holds now. An approval grants only those. Show the others as the part that the owner
+    /// cannot grant.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read, and one policy decision for each permission.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Approval`] with [`approval::Error::Owner`] for a session
+    /// of another account, and each refusal of [`Approvals::asked`]. [`Error::Grant`] for a decision over its bounds.
+    /// [`Error::Store`] if a read fails.
+    pub async fn grant_request_review(
+        &self,
+        access: &Access,
+        id: &InstanceId,
+    ) -> Result<(Asked, Vec<Permission>), Error<<S as Store>::Error>> {
+        let policy = self.authorization()?;
+        let (now, mut store) = (self.now(), self.store());
+        let asked = self.approvals().asked(&mut store, id, now).await?;
+        let owner = asked.owner == *access.session().account();
+        owner.ok_or(Error::Approval(approval::Error::Owner))?;
+        let held = self
+            .inner
+            .grants
+            .permitted(&mut store, &asked.owner, &asked.draft(), policy, now)
+            .await;
+        let held = match held {
+            Ok((held, _)) => held,
+            Err(grant::Failure::Refused(grant::Error::Authority)) => Vec::new(),
+            Err(failure) => return Err(failure.into()),
+        };
+        Ok((asked, held))
+    }
+
+    /// The approval of the grant request `id` by its owner, the account of `access`, with a fresh user verification:
+    /// the grant `draft`, or the request with no `draft`. It gives the grant after its commit
+    /// ([`Approvals::grant_asked`]).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Approvals::grant_asked`] and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Account`] with no fresh user verification.
+    /// [`Error::Approval`] for each refusal of [`Approvals::grant_asked`], such as [`approval::Error::Wider`] for a grant
+    /// that names more than the request. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn grant_request_approve(
+        &self,
+        access: &Access,
+        id: &InstanceId,
+        draft: Option<&Draft<'_>>,
+    ) -> Result<Grant, Error<<S as Store>::Error>> {
+        let policy = self.authorization()?;
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let approvals = self.approvals();
+        let approve = approvals.grant_asked(store, &fresh, id, draft, policy, now, random, driver);
+        let (proposal, plan, grant) = approve.await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(grant)
+    }
+
+    /// The status of the grant request `id`, for the agent that waits ([`Approvals::ask_status`]):
+    /// [`Status::Approved`] after the approval of its owner. Then ask for a credential.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Approval`] for each refusal of [`Approvals::ask_status`], such as [`approval::Error::Denied`].
+    /// [`Error::Store`] if the read fails.
+    pub async fn grant_request_status(&self, id: &InstanceId) -> Result<Status, Error<<S as Store>::Error>> {
+        Ok(self.approvals().ask_status(&mut self.store(), id, self.now()).await?)
     }
 
     /// The status of the instance `id`, for the agent that waits for the approval of its owner

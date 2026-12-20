@@ -24,6 +24,7 @@ use http::{Request, StatusCode};
 use kept::Kept;
 use rsauthnz::account::Name;
 use rsauthnz::agent::DeviceCode;
+use rsauthnz::approval;
 use rsauthnz::auth::{self, Auth, DOCUMENT_FETCHES_MAX, DOCUMENTS_MAX, DocumentBody};
 use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource as BridgeResource, Scope};
@@ -410,6 +411,40 @@ impl Site {
         )
     }
 
+    /// The body of the grant request of the agent `agent` for the read and the write of `test:doc-1` until an hour after
+    /// the start, proved with `key` and a nonce of the byte `nonce`.
+    fn ask_body(&self, key: &AgentKey, agent: &str, nonce: u8) -> String {
+        let permission = |action: &str| grant::Permission {
+            resource: id("test:doc-1"),
+            action: id(action),
+            approval: grant::Approval::NotRequired,
+            budget: None,
+        };
+        let (audiences, permissions) = (
+            [auth::audience()],
+            [permission("test:doc.read"), permission("test:doc.write")],
+        );
+        let draft = grant::Draft {
+            audiences: &audiences,
+            permissions: &permissions,
+            deadline: Duration::from_secs(START + 3_600),
+        };
+        let statement = approval::ask_statement(&auth::authority(), &id(agent), &draft, "Triage the docs");
+        let nonce = [nonce; 32];
+        let draft =
+            ProofDraft::new(&key.trusted(), &statement, &auth::audience(), &nonce, self.now()).expect("a proof draft");
+        let signature = key.sign(&draft.to_be_signed());
+        let proof = draft
+            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
+            .expect("a proof");
+        format!(
+            r#"{{"agent":"{agent}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}},{{"resource":"test:doc-1","action":"test:doc.write"}}],"reason":"Triage the docs","nonce":"{}","proof":"{}"}}"#,
+            START + 3_600,
+            base64url(&nonce),
+            base64url(&proof)
+        )
+    }
+
     /// The agent of `key`, which the owner of `browser` approves on the loopback route and grants the permission items
     /// `permissions` until an hour after the start, and the bytes of its credential.
     fn granted(&self, browser: &mut Browser, key: &AgentKey, permissions: &str) -> (String, Vec<u8>) {
@@ -677,6 +712,72 @@ fn a_remote_agent_pairs_with_the_code_of_its_owner_and_has_no_access_until_a_gra
     );
     site.post(&mut browser, "/grants", draft.as_bytes());
     assert_eq!(site.credential(&key, agent, 2).0, StatusCode::OK);
+}
+
+/// Contract: an agent with no grant asks its owner for a grant with a reason, and it gets no credential before the
+/// approval. A second send of the request after a lost response is the same request, and a proof of another key
+/// refuses. The review shows what the owner holds, and the approval grants only that, and nothing outside the request.
+/// Then the agent gets a credential.
+#[test]
+fn an_agent_with_no_grant_asks_its_owner_and_gets_only_what_the_owner_holds() {
+    let site = Site::new("ask");
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let key = AgentKey::new(9);
+    let offered = site.post(&mut browser, "/agents/offer", b"{}");
+    let code = member(&offered, "code");
+    let pair = format!(
+        r#"{{"code":"{code}","key":"{}","name":"build-agent"}}"#,
+        base64url(&key.public)
+    );
+    let (status, paired) = site.machine("/agents/pair", "application/json", pair.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{paired}");
+    let agent = member(&paired, "agent");
+
+    let ask = site.ask_body(&key, agent, 1);
+    let (status, asked) = site.machine("/grant-requests", "application/json", ask.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    let request = format!(r#"{{"request":"{}"}}"#, member(&asked, "request"));
+    let (status, again) = site.machine("/grant-requests", "application/json", ask.as_bytes());
+    assert_eq!(
+        (status, member(&again, "request")),
+        (StatusCode::OK, member(&asked, "request"))
+    );
+    let forged = site.ask_body(&AgentKey::new(10), agent, 2);
+    let (status, _) = site.machine("/grant-requests", "application/json", forged.as_bytes());
+    assert_ne!(status, StatusCode::OK, "a proof of another key refuses");
+    assert_eq!(
+        site.credential(&key, agent, 3).0,
+        StatusCode::FORBIDDEN,
+        "no credential before the approval"
+    );
+    let (_, waiting) = site.machine("/grant-requests/status", "application/json", request.as_bytes());
+    assert_eq!(member(&waiting, "status"), "pending");
+
+    let review = site.post(&mut browser, "/grant-requests/review", request.as_bytes());
+    assert_eq!(
+        (member(&review, "name"), member(&review, "reason")),
+        ("build-agent", "Triage the docs")
+    );
+    let (_, held) = review.split_once(r#""held":"#).expect("the held permissions");
+    assert!(
+        held.contains("test:doc.read") && !held.contains("test:doc.write"),
+        "{review}"
+    );
+    let wider = format!(
+        r#"{{"request":"{}","deadline":{},"permissions":[{{"resource":"test:doc-2","action":"test:doc.read"}}]}}"#,
+        member(&asked, "request"),
+        START + 3_600
+    );
+    let (status, _) = site.send(&mut browser, "POST", "/grant-requests/approve", wider.as_bytes());
+    assert_ne!(status, StatusCode::OK, "an approval names nothing outside its request");
+    let granted = site.post(&mut browser, "/grant-requests/approve", request.as_bytes());
+    assert!(
+        granted.contains("test:doc.read") && !granted.contains("test:doc.write"),
+        "{granted}"
+    );
+    let (_, done) = site.machine("/grant-requests/status", "application/json", request.as_bytes());
+    assert_eq!(member(&done, "status"), "granted");
+    assert_eq!(site.credential(&key, agent, 4).0, StatusCode::OK);
 }
 
 /// Contract: the routes give each new agent name to the text check. An enrollment request and a pairing whose name holds

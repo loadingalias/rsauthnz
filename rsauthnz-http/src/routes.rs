@@ -76,6 +76,11 @@
 //! | `POST /approvals/review` | `{"instance":…}` | The pending instance for its owner: `{"instance","agent","audience","action","resource","operation","expires","options"}`, with the card data of the operation and the request options of the passkey assertion over its challenge |
 //! | `POST /approvals/approve?instance=…` | `credential.toJSON()` | `{}` after the commit of the approval by the owner, with user verification |
 //! | `POST /approvals/deny` | `{"instance":…}` | `{}` after the commit of the denial by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
+//! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires"}` after the commit. The request shares the slots, the denial, and the cool-down of `/approvals` |
+//! | `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | `{"status":"pending"}`, `{"status":"granted"}`, or `{"status":"denied"}` |
+//! | `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants |
+//! | `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
+//! | `POST /grant-requests/deny` | `{"request":…}` | `{}` after the commit of the denial |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //!
 //! Each other path gets `404`. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
@@ -258,6 +263,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/approvals/review" => self.approval_review(&request).await,
             "/approvals/approve" => self.approval_approve(&request).await,
             "/approvals/deny" => self.approval_deny(&request).await,
+            "/grant-requests" => self.grant_request(&request).await,
+            "/grant-requests/status" => self.grant_request_status(&request).await,
+            "/grant-requests/review" => self.grant_request_review(&request).await,
+            "/grant-requests/approve" => self.grant_request_approve(&request).await,
+            "/grant-requests/deny" => self.grant_request_deny(&request).await,
             TOKEN => return self.token(&request).await,
             INTROSPECT => return self.introspect(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
