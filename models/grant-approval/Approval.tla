@@ -1,26 +1,32 @@
 ------------------------------- MODULE Approval -------------------------------
 (***************************************************************************)
 (* Design model of task A400, part 2: one-use operation approval with the  *)
-(* operation commit. Task A443 adds the threshold of a budget.             *)
+(* operation commit. Task A443 adds the threshold of a budget. Task A739   *)
+(* adds the approval of a set: one assertion approves a listed set of      *)
+(* pending instances of one agent.                                         *)
 (*                                                                         *)
-(* Promise: one human assertion pays for at most one effect, of the exact  *)
-(* approved request, by the approved instance, under the current grant     *)
-(* revision. A lost response, a lost request, a retry, or a restore gives  *)
-(* no second effect, and a restore leaves no old approval pending. An      *)
-(* operation whose cost is over the threshold commits only with a consumed *)
-(* approval of that exact operation. Task A514 adds the denial: no denied  *)
-(* instance is approved, and its assertion pays for no effect.             *)
+(* Promise: one human assertion pays for at most one effect for each       *)
+(* instance that it lists, of the exact approved request of that instance, *)
+(* under the current grant revision. A lost response, a lost request, a    *)
+(* retry, or a restore gives no second effect, and a restore leaves no old *)
+(* approval pending. An operation whose cost is over the threshold commits *)
+(* only with a consumed approval of that exact operation. Task A514 adds   *)
+(* the denial: no denied instance is approved, and its assertion pays for  *)
+(* no effect.                                                              *)
 (*                                                                         *)
-(* Failure: one passkey assertion approves two operations.                 *)
+(* Failure: one passkey assertion approves an operation that it does not   *)
+(* list, or one listed operation twice.                                    *)
 (*                                                                         *)
 (* The access check of GrantAccess.tla is an environment choice here: each *)
 (* check can pass or refuse, and the grant revision can change at any      *)
 (* step. That holds every behavior of the grant side, and more.            *)
 (*                                                                         *)
-(* Cryptographic verification is an assumption. A challenge is the tuple   *)
-(* of the instance identity, the nonce, and the request, so two different  *)
-(* tuples never collide. A description stands for its digest, which binds  *)
-(* the cost of the operation. A nonce is fresh: no two instances in the    *)
+(* Cryptographic verification is an assumption. The digest of an instance  *)
+(* is the tuple of its identity, its nonce, and its request, and the       *)
+(* challenge of a set is the set of the digests of its instances, so two   *)
+(* different sets never collide. A set of one instance is the challenge of *)
+(* that instance. A description stands for its digest, which binds the     *)
+(* cost of the operation. A nonce is fresh: no two instances in the        *)
 (* history get the same nonce.                                             *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
@@ -34,11 +40,13 @@ CONSTANTS
   MaxRev,      \* grant revisions 1..MaxRev
   MaxRestore,  \* restores
   Over,        \* the descriptions whose cost is over the threshold of the budget
+  MaxSet,      \* the most instances of a set that one assertion approves (A739)
   Bad,         \* the known-bad variant, or "none"
   None         \* a model value that differs from every other value
 
-Req   == [ag : Agents, desc : Descs]       \* the request that a digest covers
-Chals == Insts \X Nonces \X Req            \* WebAuthn challenges
+Req     == [ag : Agents, desc : Descs]     \* the request that a digest covers
+Digests == Insts \X Nonces \X Req          \* the digests of one instance
+Chals   == SUBSET Digests                  \* WebAuthn challenges: the digests of a set
 
 InstSt  == {"free", "pending", "approved", "consumed", "ended", "denied"}
 InstRec == [st : InstSt, req : Req \cup {None}, nonce : Nonces \cup {None},
@@ -61,10 +69,12 @@ VARIABLES
   rec,     \* identities with a committed outcome record (store)
   ep,      \* the store instance number; each restore raises it
   op,      \* each submitted operation
-  signed,  \* challenges that the human signed; an attacker can replay each
+  signed,  \* the sets that the human signed, each as its card listed it; an
+           \* attacker can replay each assertion
   used,    \* nonces in use; fresh randomness never repeats one (history)
   done,    \* identities that have an effect (history)
-  paid,    \* assertions that paid for an effect (history)
+  paid,    \* each assertion with the listed instance through which it paid
+           \* for an effect (history)
   held     \* the facts of Facts, over every commit and approval so far (history)
 
 vars == <<grev, inst, rec, ep, op, signed, used, done, paid, held>>
@@ -84,7 +94,7 @@ TypeOK ==
   /\ signed \in SUBSET Chals
   /\ used \in SUBSET Nonces
   /\ done \in SUBSET Ops
-  /\ paid \in SUBSET Chals
+  /\ paid \in SUBSET (Chals \X Digests)
   /\ held \in Facts
 
 Init ==
@@ -103,19 +113,32 @@ Init ==
 -----------------------------------------------------------------------------
 (* Checks of the design.                                                   *)
 
-Chal(i) == <<i, inst[i].nonce, inst[i].req>>
+\* The digest of instance i, and the challenge of the set S of instances.
+Member(i) == <<i, inst[i].nonce, inst[i].req>>
+SetOf(S)  == {Member(i) : i \in S}
+
+\* The instances of S are requested, all by one agent.
+OneAgent(S) == \E g \in Agents : \A i \in S : inst[i].req # None /\ inst[i].req.ag = g
+
+\* What the approval compares of a challenge. Known-bad "otherInst": the
+\* requests alone, without the identity and the nonce of each instance (the
+\* wrong implementation that A739 names). So it accepts the assertion of
+\* other instances whose requests are equal.
+Covered(c) == IF Bad = "otherInst" THEN {m[3] : m \in c} ELSE c
 
 \* An unconsumed approval of this exact request under the current grant
-\* revision.
+\* revision. Known-bad "setMember": the request of any instance that the
+\* assertion of the approval lists, not the request of this instance.
 ApprovalOK(r, a) ==
   /\ inst[a].st = "approved"
-  /\ inst[a].req = r
+  /\ IF Bad = "setMember" THEN r \in {m[3] : m \in inst[a].asr} ELSE inst[a].req = r
   /\ Bad = "staleApproval" \/ inst[a].rev = grev
 
-\* The facts that ApprovalBinding compares at a commit: the human signed the
-\* challenge of this instance, for this request, under the current revision.
+\* The facts that ApprovalBinding compares at a commit: the human signed a
+\* card that lists this instance with its nonce, for this request, under the
+\* current revision.
 BoundNow(r, a) ==
-  /\ inst[a].asr = Chal(a)
+  /\ Member(a) \in inst[a].asr
   /\ inst[a].req = r
   /\ inst[a].rev = grev
 
@@ -150,25 +173,39 @@ Request(i) ==
        /\ used' = used \cup {n}
   /\ UNCHANGED <<grev, rec, ep, op, signed, done, paid, held>>
 
-\* The human signs the challenge of a pending instance with a passkey
-\* assertion with user verification.
-Sign(i) ==
-  /\ inst[i].st = "pending"
-  /\ Chal(i) \notin signed
-  /\ signed' = signed \cup {Chal(i)}
+\* The human reads the card of a set of pending instances of one agent, and
+\* signs the challenge of the set with a passkey assertion with user
+\* verification. A set of one instance is the approval of one operation.
+\* The design bounds a set by the pending instances of one agent
+\* (README, Reductions). With MaxSet = 1, the model is the model of one
+\* instance for each assertion.
+Sign(S) ==
+  /\ S # {} /\ Cardinality(S) <= MaxSet
+  /\ \A i \in S : inst[i].st = "pending"
+  /\ OneAgent(S)
+  /\ SetOf(S) \notin signed
+  /\ signed' = signed \cup {SetOf(S)}
   /\ UNCHANGED <<grev, inst, rec, ep, op, used, done, paid, held>>
 
-\* The approval transition checks the assertion against the challenge of this
-\* instance, and the access check passes. One commit consumes the pending
-\* instance and records the one-use approval under the current revision.
-Approve(i) ==
-  /\ IF Bad = "approveDenied" THEN inst[i].st \in {"pending", "denied"} ELSE inst[i].st = "pending"
-  /\ \E c \in signed :
-       /\ IF Bad = "otherInst" THEN c[3] = inst[i].req ELSE c = Chal(i)
-       /\ inst' = [inst EXCEPT ![i].st = "approved", ![i].asr = c,
-                               ![i].rev = grev]
-  /\ held' = [held EXCEPT !.denial = @ /\ inst[i].st # "denied"]
-  /\ UNCHANGED <<grev, rec, ep, op, signed, used, done, paid>>
+\* The approval transition checks the assertion against the challenge of the
+\* set S, and the access check passes. One commit consumes each instance of
+\* S that is still pending and records its one-use approval under the
+\* current revision. An instance that ended or was denied gets none, and the
+\* others still do. Known-bad "approveDenied": the approval does not read the
+\* state of each instance.
+Approve(S) ==
+  LET open == IF Bad = "approveDenied" THEN {"pending", "denied"} ELSE {"pending"}
+      T    == {i \in S : inst[i].st \in open}
+  IN /\ T # {}
+     /\ OneAgent(S)
+     /\ \E c \in signed :
+          /\ Covered(c) = Covered(SetOf(S))
+          /\ inst' = [i \in Insts |->
+                        IF i \in T
+                        THEN [inst[i] EXCEPT !.st = "approved", !.asr = c, !.rev = grev]
+                        ELSE inst[i]]
+     /\ held' = [held EXCEPT !.denial = @ /\ \A i \in T : inst[i].st # "denied"]
+     /\ UNCHANGED <<grev, rec, ep, op, signed, used, done, paid>>
 
 \* The owner denies a pending instance. One commit ends it and frees its place,
 \* and the cool-down of its agent starts; the cool-down is flood control, not
@@ -214,7 +251,7 @@ Commit(o) ==
                /\ OverThreshold(o) => a # None
                /\ a = None \/ ApprovalOK(r, a)
      IN IF ok
-        THEN /\ LET c == IF a = None THEN None ELSE inst[a].asr IN
+        THEN /\ LET c == IF a = None THEN None ELSE <<inst[a].asr, Member(a)>> IN
                   /\ held' = [bound   |-> held.bound /\ (a # None => BoundNow(r, a)),
                               once    |-> held.once /\ c \notin paid,
                               outcome |-> held.outcome /\ o \notin done,
@@ -309,7 +346,8 @@ Restore ==
 
 Next ==
   \/ GrantChange
-  \/ \E i \in Insts : Request(i) \/ Sign(i) \/ Approve(i) \/ Deny(i) \/ EndInst(i)
+  \/ \E i \in Insts : Request(i) \/ Deny(i) \/ EndInst(i)
+  \/ \E S \in SUBSET Insts : Sign(S) \/ Approve(S)
   \/ \E o \in Ops : \/ Submit(o) \/ Commit(o) \/ Retry(o) \/ CancelOp(o)
                     \/ LoseRequest(o) \/ ConsumeLate(o)
   \/ Restore
@@ -332,7 +370,9 @@ Symmetry ==
 ApprovalBinding == held.bound
 
 \* Consumption and the operation commit together, at most once: one human
-\* assertion pays for at most one effect, across request loss and restore.
+\* assertion pays for at most one effect through each instance that it
+\* lists, across request loss and restore. With ApprovalBinding, it pays
+\* for no effect through an instance that it does not list.
 ApprovalOnce == held.once
 
 \* Restore rejects old pending approvals: no instance of an earlier store
@@ -359,6 +399,16 @@ DenialFinal == held.denial
 
 \* An operation commits with the human's approval.
 NotApprovedWork == paid = {}
+
+\* A739: one assertion pays for the effects of two listed instances.
+NotSetWork == \A p, q \in paid : p[1] = q[1] => p = q
+
+\* A739: an instance of a set ended or was denied before the approval of
+\* the set, and another instance of the set pays for an effect.
+NotSetPartial ==
+  ~\E p \in paid, i \in Insts :
+     /\ Member(i) \in p[1] /\ Member(i) # p[2]
+     /\ inst[i].st \in {"ended", "denied"} /\ inst[i].asr # p[1]
 
 \* The owner denies an instance.
 NotDenied == \A i \in Insts : inst[i].st # "denied"

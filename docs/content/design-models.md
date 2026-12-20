@@ -51,18 +51,20 @@ its [Limits](../../models/authority-restore/README.md#limits) name the open pair
 
 The grant models check that an agent acts only within its grant, within its owner's current
 authority under the current policy version, and before the grant deadline, and that a revoked
-agent has no access. They check that one passkey assertion pays for at most one effect of the
-exact approved operation, also after a lost response, a lost request, a retry, or a restore.
+agent has no access. A child agent that a parent agent enrolls also acts only within each grant
+above it, and an end of a grant above it ends it. They check that one passkey assertion pays for
+at most one effect for each operation that its card lists, of the exact approved operation, also
+after a lost response, a lost request, a retry, or a restore.
 In each window of a budget, the committed charges never pass its limit, also with concurrent
-operations and a restore (`BudgetHolds`). An operation over the threshold of its budget commits
+operations, the charges of child agents, and a restore (`BudgetHolds`). An operation over the threshold of its budget commits
 only with an approval of that exact operation (`ThresholdHolds`). After the acknowledgement of a
 revocation, a grant change, or a policy change, the application commits the effect of no hold that
 the change covers (`AckHolds`).
 
 | Module | Checker | Check |
 | --- | --- | --- |
-| `GrantAccess.tla` | TLC | A complete search of grant authority and the request check and commit, at the declared bounds and with each bound raised by one. The budget profiles `GrantAccess.Budget*.cfg` search the budget of each permission with concurrent operations, windows, and a restore, also with each bound raised by one. The hold profiles `GrantAccess.Holds*.cfg` search the holds of a budget and the acknowledgements that wait for them, also with the windows, the limit, and the restores raised by one. With holds, the raise to three operations runs with no acknowledgement, and a written proof gives the bound of operations for `AckHolds` |
-| `Approval.tla` | TLC | A complete search of one-use approval with the operation commit, request loss, and restore, at the declared bounds. `Approval.Threshold.cfg` adds the threshold of a budget |
+| `GrantAccess.tla` | TLC | A complete search of grant authority and the request check and commit, at the declared bounds and with each bound raised by one. The budget profiles `GrantAccess.Budget*.cfg` search the budget of each permission with concurrent operations, windows, and a restore, also with each bound raised by one. The hold profiles `GrantAccess.Holds*.cfg` search the holds of a budget and the acknowledgements that wait for them, also with the windows, the limit, and the restores raised by one. With holds, the raise to three operations runs with no acknowledgement, and a written proof gives the bound of operations for `AckHolds`. The chain profiles `GrantAccess.Chain*.cfg` search the child grants of a parent agent: the chain that each check reads, the budgets of a chain, and the acknowledgements that wait for the holds of a child |
+| `Approval.tla` | TLC | A complete search of one-use approval with the operation commit, request loss, and restore, at the declared bounds, for one instance and for a set of instances that one assertion approves. A written proof shows that two instances check sets of each size. `Approval.Threshold.cfg` adds the threshold of a budget |
 | `ApprovalSnapshotNumber.tla` | TLC | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot. It must fail with two restores and pass with one |
 
 The grant models assume that cryptographic verification is correct: two different challenges or
@@ -155,8 +157,8 @@ memory. The evidence host EC2 r8g.4xlarge is such a host. No setting changes the
 ## Large profiles
 
 Most profiles take seconds to minutes. `Authority.TwoOps.cfg` is the local bound for an edit loop.
-Each `GrantAccess` profile with no hold and each known-bad variant of the grant models finishes in
-seconds. These profiles need a large host (16 vCPUs). Each Apalache job uses one core.
+Each `GrantAccess` profile with no hold and no child grant, and each known-bad variant of the grant
+models, finishes in seconds. These profiles need a large host (16 vCPUs). Each Apalache job uses one core.
 
 | Profile | Size | Time |
 | --- | --- | --- |
@@ -165,13 +167,16 @@ seconds. These profiles need a large host (16 vCPUs). Each Apalache job uses one
 | `AuthorityInd.Step.apalache` | 67 jobs | 11 minutes on r8g.4xlarge (128 GiB), 16 jobs at a time |
 | `AuthorityIndAnchors.Step.apalache` | 67 jobs | 47 minutes on r8g.4xlarge, 16 jobs at a time |
 | `AuthorityIndProcess.Step.apalache` | 75 jobs | Incomplete at the 60-minute cap on r8g.4xlarge, with 74 of 75 jobs complete |
-| `GrantAccess.Holds.cfg` | 19,698,040 distinct states | 77 seconds on c8g.4xlarge |
-| `GrantAccess.HoldsOps3.cfg` | 14,529,309 distinct states | 2 minutes on c8g.4xlarge |
+| `GrantAccess.Holds.cfg` | 19,698,040 distinct states | 2 minutes on c8g.4xlarge |
+| `GrantAccess.HoldsOps3.cfg` | 14,529,309 distinct states | 3 minutes on c8g.4xlarge |
 | `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, `GrantAccess.HoldsRestore2.cfg` | 39.7 to 53.8 million distinct states | 4 to 5 minutes each on c8g.4xlarge |
-| `Approval.cfg` | 11.2 million distinct states | 5 minutes (measured at the A400 files) |
-| `Approval.Rev3.cfg` | 23.4 million distinct states | 12 minutes (measured at the A400 files) |
-| `ApprovalSnapshotNumber.cfg` | 11.2 million distinct states, as `Approval.cfg` | 5 minutes (measured at the A400 files) |
-| `Approval.Threshold.cfg` | 22.4 million distinct states | 15 minutes on an Apple M1 Pro with 10 cores, where `Approval.cfg` takes 14.5 minutes (measured at the A443 files) |
+| `GrantAccess.Chain4.cfg` | 20,984,150 distinct states | 17 minutes on c8g.4xlarge |
+| `GrantAccess.ChainOps2.cfg` | 14,756,584 distinct states | 5 minutes on c8g.4xlarge |
+| `GrantAccess.ChainActs2.cfg`, `GrantAccess.ChainAuds3.cfg`, `GrantAccess.ChainRev3.cfg`, `GrantAccess.ChainPerms2.cfg` | 8.0 to 13.5 million distinct states | 2 to 4 minutes each on c8g.4xlarge |
+| `Approval.cfg` | 13,720,168 distinct states | 6 minutes on m8g.4xlarge (64 GiB) |
+| `Approval.Rev3.cfg` | 33,810,105 distinct states | 27 minutes on m8g.4xlarge |
+| `ApprovalSnapshotNumber.cfg` | 17,223,996 distinct states | 13 minutes on m8g.4xlarge |
+| `Approval.Threshold.cfg` | 34,427,864 distinct states | 14 minutes on m8g.4xlarge |
 
 A large TLC search writes its state queue under `target/model/`, so it also needs free disk.
 Each profile must finish within one hour on a 16-vCPU host, so that a run of every profile after a
