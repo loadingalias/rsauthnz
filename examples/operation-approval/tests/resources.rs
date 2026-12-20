@@ -38,7 +38,7 @@ use rsauthnz::approval::{OWNER_PENDING_MAX, PENDING_MAX};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
-use support::{Owner, WEEK};
+use support::{Owner, WEEK, member};
 
 /// The most time of the 99th percentile of a refusal over the share, and of an approval of another owner during a
 /// flood. Each run declares its bound before it starts.
@@ -133,12 +133,12 @@ struct Approval {
 }
 
 impl Approval {
-    /// The approval of the instance `instance` with `body`, from the browser of `owner`.
-    fn new(owner: &Owner, instance: &str, body: Vec<u8>) -> Self {
+    /// The approval of the set of `review` with `body`, from the browser of `owner`.
+    fn new(owner: &Owner, review: &str, body: Vec<u8>) -> Self {
         let session = owner.browser.0.as_deref().expect("a session");
         Self {
             cookie: format!("__Host-session={session}").into(),
-            path: format!("/approvals/approve?instance={instance}").into(),
+            path: format!("/approvals/approve?set={}", member(review, "set")).into(),
             body: body.into(),
         }
     }
@@ -209,8 +209,8 @@ impl World {
         let review = attacker.review(&router, &instance).await;
         let mut forger = Passkey::new(Algorithm::Es256, -7, 200);
         forger.id.clone_from(&attacker.passkey.id);
-        let forged = Approval::new(&attacker, &instance, attacker.approval(&review, &forger));
-        let real = Approval::new(&attacker, &instance, attacker.approval(&review, &attacker.passkey));
+        let forged = Approval::new(&attacker, &review, attacker.approval(&review, &forger));
+        let real = Approval::new(&attacker, &review, attacker.approval(&review, &attacker.passkey));
         let mut approvals = Vec::with_capacity(instances);
         for index in 0..instances {
             let agent = &mut tenant_agents[index / PENDING_MAX];
@@ -219,7 +219,7 @@ impl World {
             let review = tenant.review(&router, &instance).await;
             approvals.push(Approval::new(
                 tenant,
-                &instance,
+                &review,
                 tenant.approval(&review, &tenant.passkey),
             ));
         }

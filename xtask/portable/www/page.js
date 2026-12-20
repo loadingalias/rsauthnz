@@ -15,7 +15,7 @@ const worker = new Promise((resolve) => {
 // The element of the review `instance`, after its `reviewed` or `failed` event.
 const outcome = (instance) =>
   new Promise((resolve) => {
-    const element = document.querySelector(`rsauthnz-approval[instance="${instance}"]`);
+    const element = document.querySelector(`rsauthnz-approval[query="?instance=${instance}"]`);
     element.addEventListener("reviewed", () => resolve({ element, shown: true }));
     element.addEventListener("failed", () => resolve({ element, shown: false }));
   });
@@ -35,6 +35,11 @@ function card({ element, shown }) {
   }
   const only = section.textContent === text ? "ok" : `FAIL ${section.textContent}`;
   lines.push(`approval card text: ${only} only the title, the labels, and the values`);
+  const titles = [...root.querySelectorAll("section")].map((card) => {
+    const title = card.querySelector("h2");
+    return card.getAttribute("aria-labelledby") === title.id ? title.textContent : "FAIL";
+  });
+  lines.push(`approval set: ${titles.join(", ")}, each card labelled by its own title`);
   lines.push(`approval status: ${root.querySelector("p").textContent}`);
   lines.push(`approval buttons: ${[...root.querySelectorAll("button")].map((button) => button.textContent).join(", ")}`);
   return lines;
@@ -42,7 +47,7 @@ function card({ element, shown }) {
 
 // A refused value must leave the card and the button absent.
 function refusal({ element, shown }) {
-  const instance = element.getAttribute("instance");
+  const instance = element.getAttribute("query").slice("?instance=".length);
   const empty = !shown && !element.shadowRoot.querySelector("section, button");
   return `approval card refusal ${instance}: ${empty ? "ok no card and no button" : "FAIL"}`;
 }

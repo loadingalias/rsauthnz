@@ -1,10 +1,12 @@
 //! The approval routes of the route set ([`rsauthnz::approval`]): the request of an agent for the approval of one
-//! operation and its status, and the review and the passkey approval of the owner of the agent. The grant request of
-//! an agent with no credential, its status, and the review, the approval, and the denial of its owner.
+//! operation and its status, and the review, the passkey approval, and the denial of a set of operations by the owner
+//! of the agent. The grant request of an agent with no credential, its status, and the review, the approval, and the
+//! denial of its owner.
 
 use http::{Request, Response};
 use rsauthnz::approval::{
-    self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, Status, Type,
+    self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, PENDING_MAX, Set, Status,
+    Type,
 };
 use rsauthnz::auth;
 use rsauthnz::grant::Draft;
@@ -17,8 +19,8 @@ use super::agents::{grant_body, granted, id, permissions};
 use super::{BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, problem, refuse, reply};
 use crate::{Problem, machine_json};
 
-/// The path of the approval page of an operation, which the application serves: the owner opens it with the identity
-/// of the instance in the query, `?instance=…`.
+/// The path of the approval page of a set of operations, which the application serves: the owner opens it with the
+/// identity of each instance in the query, `?instance=…&instance=…`, at most [`PENDING_MAX`] of one agent.
 pub const APPROVAL_PAGE: &str = "/approve";
 
 /// The limits of the JSON body of an approval request: one object of members within [`BODY_BYTES_MAX`], whose member
@@ -82,27 +84,40 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| place.object(|out| out.member("status").str(status)))
     }
 
-    /// The pending instance for the review of its owner, with the options of the passkey assertion over its challenge.
+    /// The pending instances of the query of an approval page, `{"query":"?instance=…&instance=…"}`, for the review of
+    /// their owner: each one that is still pending, its set, and the options of the passkey assertion over the challenge
+    /// of the set.
     pub(super) async fn approval_review<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
-        let [instance] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["instance"])?;
-        let id = InstanceId::parse(&instance)?;
+        let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
+        let ids = instances(&query)?;
         let (access, _) = self.session(request).await?;
-        let instance = self.auth.approval_review(&access, &id).await.map_err(problem)?;
-        let challenge = instance.challenge()?;
-        let request = &instance.request;
-        let timeout = request.expires.saturating_sub(self.auth.now().estimate());
+        let (instances, set) = self.auth.approval_review(&access, &ids).await.map_err(problem)?;
+        let challenge = set.challenge();
+        let first = &instances.first().expect("a review holds a pending instance").request;
+        let ends = instances.iter().map(|instance| instance.request.expires);
+        let expires = ends.min().unwrap_or(first.expires);
+        let timeout = expires.saturating_sub(self.auth.now().estimate());
         reply(|place| {
             place.object(|out| {
-                out.member("instance").str(&instance.id.text())?;
-                out.member("agent").str(&request.agent.to_string())?;
-                out.member("audience").str(&request.audience.to_string())?;
-                out.member("action").str(&request.action.to_string())?;
-                out.member("resource").str(&request.resource.to_string())?;
-                out.member("operation").object(|out| card(out, &request.operation))?;
-                out.member("expires").u64(request.expires.as_secs())?;
+                out.member("agent").str(&first.agent.to_string())?;
+                out.member("expires").u64(expires.as_secs())?;
+                out.member("set").str(&set.text())?;
+                out.member("operations").array(|items| {
+                    instances.iter().try_for_each(|instance| {
+                        let request = &instance.request;
+                        items.item().object(|out| {
+                            out.member("instance").str(&instance.id.text())?;
+                            out.member("audience").str(&request.audience.to_string())?;
+                            out.member("action").str(&request.action.to_string())?;
+                            out.member("resource").str(&request.resource.to_string())?;
+                            out.member("operation").object(|out| card(out, &request.operation))?;
+                            out.member("expires").u64(request.expires.as_secs())
+                        })
+                    })
+                })?;
                 out.member("options").object(|options| {
                     options.member("challenge").base64url(&challenge)?;
                     let timeout = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
@@ -114,15 +129,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    /// The denial of an instance by its owner: `{}` after its commit.
+    /// The denial of the set of a review by its owner, `{"set"}`: `{}` after its commit.
     pub(super) async fn approval_deny<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
-        let [instance] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["instance"])?;
-        let id = InstanceId::parse(&instance)?;
+        let [set] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["set"])?;
+        let set = Set::parse(&set)?;
         let (access, _) = self.session(request).await?;
-        self.auth.approval_deny(&access, &id).await.map_err(problem)?;
+        self.auth.approval_deny(&access, set.ids()).await.map_err(problem)?;
         Ok(done())
     }
 
@@ -229,25 +244,45 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
-        self.auth.approval_deny(&access, &id).await.map_err(problem)?;
+        self.auth.approval_deny(&access, &[id]).await.map_err(problem)?;
         Ok(done())
     }
 
-    /// The approval of the instance of the query `?instance=…` by its owner, with the passkey assertion of the body:
-    /// `{}` after its commit.
+    /// The approval of the set of the query `?set=…` by its owner, with the passkey assertion of the body:
+    /// `{"instances":[…]}` after its commit, with each approved instance.
     pub(super) async fn approval_approve<B: AsRef<[u8]>>(
         &self,
         request: &Request<B>,
     ) -> Result<Response<Vec<u8>>, Problem> {
         let query = request.uri().query().unwrap_or_default();
-        let instance = query.split('&').find_map(|pair| pair.strip_prefix("instance="));
-        let id = InstanceId::parse(instance.ok_or_else(refuse)?)?;
+        let set = query.split('&').find_map(|pair| pair.strip_prefix("set="));
+        let set = Set::parse(set.ok_or_else(refuse)?)?;
         let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let (access, _) = self.session(request).await?;
-        let approved = self.auth.approval_approve(&access, &id, &assertion).await;
-        approved.map_err(problem)?;
-        Ok(done())
+        let approved = self.auth.approval_approve(&access, &set, &assertion).await;
+        let approved = approved.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("instances").array(|items| {
+                    approved
+                        .iter()
+                        .try_for_each(|receipt| items.item().str(&receipt.instance.id.text()))
+                })
+            })
+        })
     }
+}
+
+/// The identities of the instances of the query `query` of an approval page, `?instance=…` once for each. Another
+/// parameter does not count. More than [`PENDING_MAX`] refuses before any parse of an identity.
+fn instances(query: &str) -> Result<Vec<InstanceId>, Problem> {
+    let query = query.strip_prefix('?').unwrap_or(query);
+    let ids: Vec<&str> = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("instance="))
+        .collect();
+    (ids.len() <= PENDING_MAX).ok_or(approval::Error::Set)?;
+    Ok(ids.into_iter().map(InstanceId::parse).collect::<Result<_, _>>()?)
 }
 
 /// The card data of `operation`: `{"type","version","title","descriptor","fields"}`, with the descriptor digest in

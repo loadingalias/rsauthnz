@@ -1,6 +1,7 @@
-// The approval component of rsauthnz: the element `<rsauthnz-approval>`, the card of one pending operation and its
-// approval with a passkey, with no dependency. Each kind of field has one renderer, which gives text, never markup. A
-// card with a value that its kind cannot render shows nothing, so the element approves nothing that it did not show.
+// The approval component of rsauthnz: the element `<rsauthnz-approval>`, the cards of a set of pending operations of
+// one agent and their approval with one passkey assertion, with no dependency. Each kind of field has one renderer,
+// which gives text, never markup. A card with a value that its kind cannot render shows nothing, so the element
+// approves nothing that it did not show.
 import { approvalApprove, approvalDeny, approvalReview } from "./rsauthnz.js";
 
 // A constructed style sheet, which a Content Security Policy with no inline style admits. Color and font come from
@@ -35,12 +36,12 @@ const FAILED = {
   verify: "Sign in again, then load this page again.",
 };
 
-/** `<rsauthnz-approval>`: the card of the pending approval `instance` (attribute; default `?instance=` of the page),
- * a button that approves it with a passkey and user verification, and a button that denies it. The card shows the title of the type, and each
- * field with its label and its value, formatted for the `lang` of the page. A time shows in the zone of the device, or
- * in the IANA zone of the attribute `time-zone`, such as the zone of the account. Events: `reviewed` after the card
- * shows (`detail`: the answer of `approvalReview`), `approved` and `denied` after the commit, and `failed` (`detail`: the
- * error). */
+/** `<rsauthnz-approval>`: the cards of the pending approvals of the query `query` (attribute; default the query of
+ * the page, `?instance=` once for each), a button that approves them with one passkey assertion and user verification,
+ * and a button that denies them. Each card shows the title of the type, and each field with its label and its value,
+ * formatted for the `lang` of the page. A time shows in the zone of the device, or in the IANA zone of the attribute
+ * `time-zone`, such as the zone of the account. Events: `reviewed` after the cards show (`detail`: the answer of
+ * `approvalReview`), `approved` and `denied` after the commit, and `failed` (`detail`: the error). */
 export class Approval extends HTMLElement {
   #started = false;
 
@@ -57,10 +58,10 @@ export class Approval extends HTMLElement {
       status.textContent = FAILED[error.recovery] ?? "This request cannot be approved.";
       this.dispatchEvent(new CustomEvent("failed", { bubbles: true, detail: error }));
     };
-    approvalReview(this.getAttribute("instance") ?? undefined).then((review) => {
-      // The card is complete before it reaches the page, and the button approves only this review.
+    approvalReview(this.getAttribute("query") ?? undefined).then((review) => {
+      // Each card is complete before it reaches the page, and the button approves only this review.
       const time = new Intl.DateTimeFormat(lang, { ...TIME, timeZone: this.getAttribute("time-zone") ?? undefined });
-      const shown = card(review.operation, lang, time);
+      const shown = review.operations.map((item, at) => card(item.operation, lang, time, `title-${at}`));
       const ends = time.format(new Date(review.expires * 1000));
       const approve = element("button", "Approve with a passkey");
       const deny = element("button", "Deny");
@@ -75,7 +76,11 @@ export class Approval extends HTMLElement {
       approve.onclick = () => {
         settle(true);
         approvalApprove(review).then(
-          () => done("Approved.", "approved"),
+          // An instance that ended before the approval gets none.
+          ({ instances }) => {
+            const [count, all] = [instances.length, review.operations.length];
+            done(count === all ? "Approved." : `Approved ${count} of ${all}. The others ended.`, "approved");
+          },
           (error) => {
             // The passkey step sent nothing, so the person can try again. After a request, the outcome is the server's.
             if (error instanceof DOMException) settle(false);
@@ -95,24 +100,24 @@ export class Approval extends HTMLElement {
         );
       };
       status.textContent = `This request ends at ${ends}.`;
-      root.prepend(shown);
+      root.prepend(...shown);
       root.append(...buttons);
       this.dispatchEvent(new CustomEvent("reviewed", { bubbles: true, detail: review }));
     }).catch(failed);
   }
 }
 
-// The card of `operation`: its title, and each field with its label and its value. It throws for a value that its kind
-// cannot render, before any node of it reaches the page.
-function card(operation, lang, time) {
+// The card of `operation`: its title with the identity `id`, and each field with its label and its value. It throws for
+// a value that its kind cannot render, before any node of it reaches the page.
+function card(operation, lang, time, id) {
   const title = element("h2", form(operation.title, ANY));
-  title.id = "title";
+  title.id = id;
   const list = element("dl");
   for (const field of operation.fields) {
     list.append(element("div", element("dt", form(field.label, ANY)), element("dd", ...value(field, lang, time))));
   }
   const section = element("section", title, list);
-  section.setAttribute("aria-labelledby", "title");
+  section.setAttribute("aria-labelledby", id);
   return section;
 }
 

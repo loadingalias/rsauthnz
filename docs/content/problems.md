@@ -17,7 +17,7 @@ account exists. A type never changes after the first release.
 
 The scope needs a one-use approval of its owner, and holds none. The recovery is `refuse`. The agent requests an
 approval of the operation, and sends the request again after the owner approves it
-([Approve one operation](operation-approval.md)).
+([Approve the operations of an agent](operation-approval.md)).
 
 ## approval-denied
 

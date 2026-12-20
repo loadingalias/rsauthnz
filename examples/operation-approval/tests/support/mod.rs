@@ -161,9 +161,10 @@ impl Owner {
         digits.parse().expect("a sum")
     }
 
-    /// The review of the instance `instance`: the payment, and the options of the passkey assertion over its challenge.
+    /// The review of the instance `instance` alone: the payment, its set, and the options of the passkey assertion over
+    /// the challenge of the set.
     pub(crate) async fn review(&mut self, router: &Router, instance: &str) -> String {
-        let body = format!(r#"{{"instance":"{instance}"}}"#);
+        let body = format!(r#"{{"query":"?instance={instance}"}}"#);
         self.browser
             .accepted(router, "/approvals/review", body.as_bytes())
             .await

@@ -606,8 +606,9 @@ fn respond(mut stream: TcpStream, wasm: &[u8], reports: &Reports) -> io::Result<
         ("GET", "/portable.wasm") => ("200 OK", "application/wasm", wasm),
         ("POST", "/sessions/assertion") => ("200 OK", "application/json", b"{}"),
         ("POST", "/approvals/review") => {
-            let instance = json_string(&String::from_utf8_lossy(body), "instance").map(str::to_owned);
-            match REVIEWS.iter().find(|(name, _)| Some(*name) == instance.as_deref()) {
+            let query = json_string(&String::from_utf8_lossy(body), "query").map(str::to_owned);
+            let instance = query.as_deref().and_then(|query| query.strip_prefix("?instance="));
+            match REVIEWS.iter().find(|(name, _)| Some(*name) == instance) {
                 Some((_, review)) => ("200 OK", "application/json", review.as_bytes()),
                 None => ("404 Not Found", "text/plain", b"no review"),
             }

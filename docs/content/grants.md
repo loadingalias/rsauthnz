@@ -24,7 +24,7 @@ gives the explicit path, on the same mechanisms.
 - A grant binds the policy version of its issue. A relevant policy change raises the version, and each grant of the
   earlier version then refuses until its owner approves a new revision.
 - A permission can carry an **approval mark** (`Approval::Required`). The check gives the mark, and an operation of
-  the permission then also needs a one-use approval of the owner ([Approve one operation of an
+  the permission then also needs a one-use approval of the owner ([Approve the operations of an
   agent](operation-approval.md)).
 - A permission can carry a **budget**: the most that its committed operations cost in each window of time. Within the
   budget, the agent acts with no prompt. A **threshold** (`Approval::Above(threshold)`) asks the owner to approve each
@@ -106,13 +106,13 @@ approval. The owner approves the request, or a narrower grant, as each grant is 
 
 The owner denies with `POST /grant-requests/deny`. A request ends after `approval::ASK_LIFETIME` (24 hours), or at the
 deadline that it asks for. A grant request takes a slot of the agent and of its owner from the slots of the pending
-approvals ([Approve one operation of an agent](operation-approval.md)), and a denial starts the same cool-down. So an
+approvals ([Approve the operations of an agent](operation-approval.md)), and a denial starts the same cool-down. So an
 agent cannot double its requests with a second kind. An agent with a live grant can ask too: the approval changes the
 grant.
 
 In process, call `auth.grant_request(&ask)`, `auth.grant_request_review(&access, &id)`,
 `auth.grant_request_approve(&access, &id, draft)`, `auth.grant_request_status(&id)`, and `auth.approval_deny(&access,
-&id)`. With the core alone, `approvals.ask` and `approvals.grant_asked` give the proposals to commit.
+&[id])`. With the core alone, `approvals.ask` and `approvals.grant_asked` give the proposals to commit.
 
 ## Get an agent credential
 
@@ -561,7 +561,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
   verification of a passkey session. An agent can only ask for one ([Let an agent ask for a grant](#let-an-agent-ask-for-a-grant)).
 - One grant has one deadline. Two deadlines for one agent need two grants, so they need two agents.
 - The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
-  with the consumption of a one-use approval ([Approve one operation of an agent](operation-approval.md)).
+  with the consumption of a one-use approval ([Approve the operations of an agent](operation-approval.md)).
 - A permission has at most one budget, in one unit. A budget limits what commits, not the rate of requests.
 - A hold lasts at most `DEADLINE_MAX` (300 seconds), the longest lifetime of a session assertion. Take it right
   before your commit: no operation renews a hold.

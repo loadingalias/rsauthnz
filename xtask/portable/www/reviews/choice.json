@@ -1,2 +1,2 @@
-{"instance":"choice","expires":1796222100,"operation":{"title":"Payment","fields":[
-  {"name":"speed","label":"Speed","choices":["Standard","Instant"],"kind":"choice","value":"2"}]}}
+{"expires":1796222100,"operations":[{"instance":"choice","expires":1796222100,"operation":{"title":"Payment","fields":[
+  {"name":"speed","label":"Speed","choices":["Standard","Instant"],"kind":"choice","value":"2"}]}}]}

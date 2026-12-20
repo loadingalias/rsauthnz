@@ -1,9 +1,10 @@
-//! Operation approval through the route set: an agent asks for the approval of one operation, its owner reviews it and
-//! approves it with a passkey, and the operation of the application consumes it in its own commit.
+//! Operation approval through the route set: an agent asks for the approval of each operation, its owner reviews a set
+//! of them and approves the set with one passkey assertion, and each operation of the application consumes its own
+//! approval in its own commit.
 
 use core::pin::Pin;
 
-use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, PENDING_MAX, Type};
 use rsauthnz::cbor::Value;
 use rsauthnz::id::{OperationType, Unit};
 use rsauthnz::store::driver::Plan;
@@ -65,11 +66,13 @@ pub(super) fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
     }
 }
 
-/// Contract: through the routes, an agent asks for the approval of one typed operation, its owner reviews its card and
-/// approves it with a passkey, the agent reads the status `approved`, and the operation of the application consumes the
-/// approval in its own commit. A value outside its kind, a number that is not a string of its digits, and a type that
-/// the site does not declare refuse before any commit. A session of another account cannot review or approve the instance, a second approval refuses, a changed
-/// operation refuses, and the status of an unknown or consumed instance refuses with `restart`.
+/// Contract: through the routes, an agent asks for the approval of two typed operations, its owner reviews their cards
+/// from one page link and approves the set with one passkey assertion, the agent reads the status `approved` of each,
+/// and each operation of the application consumes its own approval in its own commit. A value outside its kind, a
+/// number that is not a string of its digits, and a type that the site does not declare refuse before any commit. A
+/// page link of more than [`PENDING_MAX`] instances refuses. A session of another account cannot review or approve the
+/// set, a second approval refuses, a changed operation refuses, and the status of an unknown or consumed instance
+/// refuses with `restart`.
 #[test]
 fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consumes_the_approval() {
     let site = publishing("approvals");
@@ -107,17 +110,26 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         format!("https://app.example/approve?instance={instance}"),
         "{asked}"
     );
-    let status = |site: &Site| {
+    let (_, asked) = ask(publish("9", 0), 5);
+    let second = member(&asked, "instance").to_owned();
+    let status = |site: &Site, instance: &str| {
         let body = format!(r#"{{"instance":"{instance}"}}"#);
         site.machine("/approvals/status", "application/json", body.as_bytes())
     };
-    assert_eq!(status(&site).1, r#"{"status":"pending"}"#);
+    assert_eq!(status(&site, &instance).1, r#"{"status":"pending"}"#);
 
     let other = Passkey::new(Algorithm::Ed25519, -8, 2);
     let (mut bob, bob_handle) = site.signed_in("bob", &other);
-    let review = format!(r#"{{"instance":"{instance}"}}"#);
+    let review = format!(r#"{{"query":"?instance={instance}&instance={second}"}}"#);
     let (refused, _) = site.send(&mut bob, "POST", "/approvals/review", review.as_bytes());
     assert_eq!(refused, StatusCode::FORBIDDEN, "another account reviews nothing");
+    let over = vec![format!("instance={instance}"); PENDING_MAX + 1].join("&");
+    let over = format!(r#"{{"query":"?{over}"}}"#);
+    let (refused, answer) = site.send(&mut alice, "POST", "/approvals/review", over.as_bytes());
+    assert_eq!(
+        (refused, answer.as_str()),
+        (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#)
+    );
 
     let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
     let shown = [
@@ -134,6 +146,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     for field in [
         r#"{"name":"doc","label":"Document","kind":"resource","value":"test:doc-1"}"#,
         r#"{"name":"release","label":"Release","max":32,"kind":"text","value":"7"}"#,
+        r#"{"name":"release","label":"Release","max":32,"kind":"text","value":"9"}"#,
         r#"{"name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"0"}"#,
     ] {
         assert!(reviewed.contains(field), "{reviewed}");
@@ -142,7 +155,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     let mut challenge_bytes = [0; 32];
     Url.decode(challenge.as_bytes(), &mut challenge_bytes)
         .expect("base64url");
-    let approve = format!("/approvals/approve?instance={instance}");
+    let approve = format!("/approvals/approve?set={}", member(&reviewed, "set"));
     let by_bob = Get::new(&other, RP_ID, ORIGIN, challenge_bytes.to_vec(), bob_handle).json();
     let (refused, _) = site.send(&mut bob, "POST", &approve, &by_bob);
     assert_eq!(
@@ -151,10 +164,15 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         "a passkey of another account approves nothing"
     );
     let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge_bytes.to_vec(), handle).json();
-    assert_eq!(site.post(&mut alice, &approve, &by_alice), "{}");
+    assert_eq!(
+        site.post(&mut alice, &approve, &by_alice),
+        format!(r#"{{"instances":["{instance}","{second}"]}}"#)
+    );
     let (again, _) = site.send(&mut alice, "POST", &approve, &by_alice);
     assert_ne!(again, StatusCode::OK, "a second approval refuses");
-    assert_eq!(status(&site).1, r#"{"status":"approved"}"#);
+    for instance in [&instance, &second] {
+        assert_eq!(status(&site, instance).1, r#"{"status":"approved"}"#);
+    }
 
     // The route of the application: the check of the request of the agent, the consumption, and the commit.
     let request = Request::post("https://app.example/docs/doc-1/publish")
@@ -181,7 +199,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     ready(slot.commit(proposal, Plan::default(), now)).expect("the commit of the operation");
     drop(slot);
 
-    let (ended, answer) = status(&site);
+    let (ended, answer) = status(&site, &instance);
     assert_eq!(
         (ended, answer.as_str()),
         (StatusCode::CONFLICT, r#"{"recovery":"restart"}"#),
@@ -219,13 +237,17 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
         let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 1)));
         let asked = String::from_utf8(asked.into_body()).expect("text");
         let instance = member(&asked, "instance").to_owned();
-        let review = format!(r#"{{"instance":"{instance}"}}"#);
+        let review = format!(r#"{{"query":"?instance={instance}"}}"#);
         let reviewed = site.post(&mut browser, "/approvals/review", review.as_bytes());
         let mut challenge = [0; 32];
         Url.decode(member(&reviewed, "challenge").as_bytes(), &mut challenge)
             .expect("base64url");
         let body = Get::new(&passkey, RP_ID, ORIGIN, challenge.to_vec(), handle).json();
-        (browser, format!("/approvals/approve?instance={instance}"), body)
+        (
+            browser,
+            format!("/approvals/approve?set={}", member(&reviewed, "set")),
+            body,
+        )
     });
     let approve = |(browser, path, body): &(Browser, String, Vec<u8>)| {
         Box::pin(site.routes.serve(page(browser, "POST", path, body)))
@@ -302,7 +324,7 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
     let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 3)));
     let asked = String::from_utf8(asked.into_body()).expect("text");
     let instance = member(&asked, "instance").to_owned();
-    let review = format!(r#"{{"instance":"{instance}"}}"#);
+    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
     let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
     assert!(
         reviewed.contains(
@@ -317,10 +339,10 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
     assert_eq!(
         site.post(
             &mut alice,
-            &format!("/approvals/approve?instance={instance}"),
+            &format!("/approvals/approve?set={}", member(&reviewed, "set")),
             &by_alice
         ),
-        "{}"
+        format!(r#"{{"instances":["{instance}"]}}"#)
     );
     let id = InstanceId::parse(&instance).expect("an identity");
     ready(auth.approval_consume(&mut large, &id, &published(auth, "7", 60))).expect("a consumption");

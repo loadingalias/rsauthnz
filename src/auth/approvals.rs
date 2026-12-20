@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use super::{Auth, Error};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::approval::{
-    self, Approvals, Approved, Ask, Asked, Instance, InstanceId, LIFETIME_MAX, Operation, Status, Type,
+    self, Approvals, Approved, Ask, Asked, Instance, InstanceId, LIFETIME_MAX, Operation, Set, Status, Type,
 };
 use crate::authz::Granted;
 use crate::grant::{self, Draft, Grant, Permission};
@@ -67,29 +67,33 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(instance)
     }
 
-    /// The pending instance `id` for the review of its owner, the account of `access`. Show the card of its operation:
-    /// the title of its type, and each field with its label and its value. Then ask for a passkey assertion with user
-    /// verification over `instance.challenge()`.
+    /// The pending instances `ids` of one agent for the review of their owner, the account of `access`, and their set
+    /// ([`Approvals::review`]). Show the card of each operation: the title of its type, and each field with its label
+    /// and its value. Then ask for a passkey assertion with user verification over `set.challenge()`, and give
+    /// `set.text()` to the approval.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read of each instance.
     ///
     /// # Errors
     ///
     /// [`Error::Approval`] with [`approval::Error::Owner`] for a session of another account, and each refusal of
-    /// [`Approvals::instance`]. [`Error::Store`] if the read fails.
+    /// [`Approvals::review`], such as [`approval::Error::Set`] for more than [`PENDING_MAX`](approval::PENDING_MAX)
+    /// instances. [`Error::Store`] if a read fails.
     pub async fn approval_review(
         &self,
         access: &Access,
-        id: &InstanceId,
-    ) -> Result<Instance, Error<<S as Store>::Error>> {
-        let instance = self.approvals().instance(&mut self.store(), id, self.now()).await?;
-        let owner = instance.request.owner == *access.session().account();
+        ids: &[InstanceId],
+    ) -> Result<(Vec<Instance>, Set), Error<<S as Store>::Error>> {
+        let (instances, set) = self.approvals().review(&mut self.store(), ids, self.now()).await?;
+        let account = access.session().account();
+        let owner = instances.iter().all(|instance| instance.request.owner == *account);
         owner.ok_or(Error::Approval(approval::Error::Owner))?;
-        Ok(instance)
+        Ok((instances, set))
     }
 
-    /// The approval of the pending instance `id` by its owner, the account of `access`, with the passkey assertion
-    /// `assertion` over its challenge, with user verification. It gives the receipt after its commit.
+    /// The approval of the set `set` of pending instances of one agent by its owner, the account of `access`, with the
+    /// passkey assertion `assertion` over its challenge, with user verification. It gives the receipt of each approved
+    /// instance after its commit. An instance of the set that ended gets none.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks of [`Approvals::approve`] and one commit.
     ///
@@ -102,26 +106,30 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn approval_approve(
         &self,
         access: &Access,
-        id: &InstanceId,
+        set: &Set,
         assertion: &Assertion,
-    ) -> Result<Approved, Error<<S as Store>::Error>> {
+    ) -> Result<Vec<Approved>, Error<<S as Store>::Error>> {
         let policy = self.authorization()?;
         let now = self.now();
         // The verification takes a place of its passkey, so a flood of one passkey leaves places for each other one.
         let mut slot = self.take(Some(assertion.id()), now).await?;
         let (store, driver, _) = slot.parts();
         let approvals = self.approvals();
-        let approve = approvals.approve(store, &self.inner.rp, id, assertion, policy, now, driver);
+        let approve = approvals.approve(store, &self.inner.rp, set, assertion, policy, now, driver);
         let (proposal, plan, approved) = approve.await?;
-        let owner = approved.instance.request.owner == *access.session().account();
+        let account = access.session().account();
+        let owner = approved
+            .iter()
+            .all(|receipt| receipt.instance.request.owner == *account);
         owner.ok_or(Error::Approval(approval::Error::Owner))?;
         slot.commit(proposal, plan, now).await?;
         Ok(approved)
     }
 
-    /// The denial of the pending instance or grant request `id` by its owner, the account of `access`. It ends it and
-    /// frees its slots, and each new request of its agent refuses until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next
-    /// status read of the agent gives [`approval::Error::Denied`].
+    /// The denial of the pending instances or grant requests `ids` of one agent by their owner, the account of
+    /// `access`. It ends each one that is still pending and frees its slots, and each new request of the agent refuses
+    /// until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next status read of the agent gives
+    /// [`approval::Error::Denied`].
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Approvals::deny`] and one commit.
     ///
@@ -130,12 +138,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Approval`] for each refusal of [`Approvals::deny`], such as [`approval::Error::Owner`] for a session of
     /// another account than the owner, and [`approval::Error::Instance`] for an instance that an approval ended. The
     /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
-    pub async fn approval_deny(&self, access: &Access, id: &InstanceId) -> Result<(), Error<<S as Store>::Error>> {
+    pub async fn approval_deny(&self, access: &Access, ids: &[InstanceId]) -> Result<(), Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, _) = slot.parts();
         let owner = access.session().account();
-        let (proposal, plan) = self.approvals().deny(store, owner, id, now).await?;
+        let (proposal, plan) = self.approvals().deny(store, owner, ids, now).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(())
     }

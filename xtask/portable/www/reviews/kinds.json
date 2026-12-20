@@ -1,4 +1,5 @@
-{"instance":"kinds","agent":"agent:test-1","audience":"https://bank.example","action":"bank:payments.send","resource":"bank:account-1",
+{"agent":"agent:test-1","expires":1796222100,"set":"AAAA","operations":[
+ {"instance":"kinds","audience":"https://bank.example","action":"bank:payments.send","resource":"bank:account-1","expires":1796222100,
  "operation":{"type":"test:each-kind","version":1,"title":"Payment","descriptor":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","fields":[
   {"name":"amount","label":"Amount","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"123456"},
   {"name":"deposit","label":"Deposit","unit":"test:ETH","decimals":18,"kind":"amount","value":"18446744073709551615"},
@@ -9,6 +10,8 @@
   {"name":"account","label":"Account","kind":"resource","value":"bank:account-1"},
   {"name":"settles","label":"Settles","kind":"time","value":"1796221805"},
   {"name":"reference","label":"Reference","max":64,"kind":"text","value":"Rent for December"},
-  {"name":"note","label":"Note","max":128,"kind":"text","value":"<img src=x onerror=\"alert(1)\"><b>bold</b> & more"}]},
- "expires":1796222100,
+  {"name":"note","label":"Note","max":128,"kind":"text","value":"<img src=x onerror=\"alert(1)\"><b>bold</b> & more"}]}},
+ {"instance":"transfer","audience":"https://bank.example","action":"bank:transfers.send","resource":"bank:account-1","expires":1796222160,
+ "operation":{"type":"test:transfer","version":1,"title":"Transfer","descriptor":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","fields":[
+  {"name":"speed","label":"Speed","choices":["Standard","Instant"],"kind":"choice","value":"0"}]}}],
  "options":{"challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","timeout":300000,"rpId":"127.0.0.1","userVerification":"required"}}

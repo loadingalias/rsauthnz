@@ -5,7 +5,7 @@ use core::num::NonZeroUsize;
 
 use rsauthnz::approval::{
     self, Approvals, Approved, Ask, Asked, Declaration, FIELDS_MAX, Field, FieldKind, FieldValue, Instance, InstanceId,
-    LIFETIME_MAX, OWNER_PENDING_MAX, Operation, PENDING_MAX, Request, Type,
+    LIFETIME_MAX, OWNER_PENDING_MAX, Operation, PENDING_MAX, Request, Set, Type,
 };
 use rsauthnz::crypto::Primitive;
 use rsauthnz::grant::Window;
@@ -15,6 +15,7 @@ use rsauthnz::retire::Retirement;
 use rsauthnz::store::{self, Progress};
 use rsauthnz::transition::{Recover as _, Recovery};
 use rsauthnz_conformance::suite::Fault;
+use rscodec::base64::Profile::Url;
 
 use super::super::authenticator::{BACKUP_ELIGIBLE, BACKUP_STATE, Get, Passkey, USER_PRESENT};
 use super::super::session::BOB;
@@ -66,6 +67,11 @@ fn payment(cents: u64) -> Operation {
     );
     let declared = Type::new(id, 1, "Payment", vec![amount], Some("amount")).expect("a type");
     Operation::new(&declared, vec![FieldValue::Number(cents)]).expect("an operation")
+}
+
+/// The set of `instance` alone: the approval of one operation.
+fn one(instance: &Instance) -> Set {
+    Set::new(core::slice::from_ref(instance)).expect("a set of one")
 }
 
 /// A pending instance lasts one minute in these tests.
@@ -156,19 +162,19 @@ impl Grantor {
         self.assertion(&self.world.passkey, HANDLE, challenge, None)
     }
 
-    /// The proposal of the approval of the instance `id` with `assertion` at `seconds`.
+    /// The proposal of the approval of the set `set` with `assertion` at `seconds`.
     fn approve(
         &mut self,
-        id: &InstanceId,
+        set: &Set,
         assertion: &Assertion,
         seconds: u64,
-    ) -> Result<(Proposal, Plan, Approved), approval::Error> {
+    ) -> Result<(Proposal, Plan, Vec<Approved>), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
         let node = &mut self.world.site.node;
         let approve = approvals.approve(
             &mut node.memory,
             &self.world.site.rp,
-            id,
+            set,
             assertion,
             &self.policy,
             at(seconds),
@@ -182,8 +188,14 @@ impl Grantor {
 
     /// Commits the approval of `instance` by alice at `seconds`, and gives its receipt.
     fn approved_by_alice(&mut self, instance: &Instance, seconds: u64) -> Approved {
-        let assertion = self.alice(instance.challenge().expect("a challenge"));
-        let (proposal, plan, approved) = self.approve(&instance.id, &assertion, seconds).expect("an approval");
+        let [approved] = <[Approved; 1]>::try_from(self.set_approved_by_alice(&one(instance), seconds)).expect("one");
+        approved
+    }
+
+    /// Commits the approval of the set `set` by alice at `seconds`, and gives the receipt of each approved instance.
+    fn set_approved_by_alice(&mut self, set: &Set, seconds: u64) -> Vec<Approved> {
+        let assertion = self.alice(set.challenge());
+        let (proposal, plan, approved) = self.approve(set, &assertion, seconds).expect("an approval");
         assert!(matches!(self.world.commit((proposal, plan)), Outcome::Accepted(_)));
         approved
     }
@@ -198,10 +210,15 @@ impl Grantor {
         })
     }
 
-    /// The proposal of the denial of the instance `id` by `owner` at `seconds`.
-    fn deny(&mut self, owner: &Id<Human>, id: &InstanceId, seconds: u64) -> Result<(Proposal, Plan), approval::Error> {
+    /// The proposal of the denial of the instances `ids` by `owner` at `seconds`.
+    fn deny(
+        &mut self,
+        owner: &Id<Human>,
+        ids: &[InstanceId],
+        seconds: u64,
+    ) -> Result<(Proposal, Plan), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
-        let deny = approvals.deny(&mut self.world.site.node.memory, owner, id, at(seconds));
+        let deny = approvals.deny(&mut self.world.site.node.memory, owner, ids, at(seconds));
         ready(deny).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),
@@ -210,7 +227,7 @@ impl Grantor {
 
     /// Commits the denial of the instance `id` by alice at `seconds`.
     fn denied_by_alice(&mut self, id: &InstanceId, seconds: u64) {
-        let denial = self.deny(&super::alice(), id, seconds).expect("a denial");
+        let denial = self.deny(&super::alice(), &[*id], seconds).expect("a denial");
         assert!(matches!(self.world.commit(denial), Outcome::Accepted(_)));
     }
 
@@ -253,6 +270,25 @@ impl Grantor {
         self.check(API, "repo-x", "repo.deploy", seconds + 2).expect("a use")
     }
 
+    /// The review of the instances `ids` at `seconds`: each pending one, and their set.
+    fn review(&mut self, ids: &[InstanceId], seconds: u64) -> Result<(Vec<Instance>, Set), approval::Error> {
+        let approvals = Approvals::new(self.grants.clone());
+        let read = approvals.review(&mut self.world.site.node.memory, ids, at(seconds));
+        ready(read).map_err(|failure| match failure {
+            approval::Failure::Refused(error) => error,
+            approval::Failure::Store(error) => panic!("the read failed: {error}"),
+        })
+    }
+
+    /// Restores the store from a snapshot of itself at `seconds`: each pending instance and each approval ends.
+    fn restore(&mut self, seconds: u64) {
+        let node = &mut self.world.site.node;
+        let snapshot = node.memory.snapshot();
+        node.memory.restore(&snapshot);
+        node.driver.restore(at(seconds)).expect("a restore");
+        node.run();
+    }
+
     /// The pending instance `id` at `seconds`.
     fn pending(&mut self, id: &InstanceId, seconds: u64) -> Result<Instance, approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
@@ -277,10 +313,7 @@ fn two_requests_for_identical_operations_get_different_instances_and_challenges(
     assert_eq!(first.request, second.request);
     assert_ne!(first.id, second.id);
     assert_ne!(first.nonce, second.nonce);
-    assert_ne!(
-        first.challenge().expect("a challenge"),
-        second.challenge().expect("a challenge")
-    );
+    assert_ne!(one(&first).challenge(), one(&second).challenge());
 
     for (proposal, plan, instance) in [
         (first_proposal, first_plan, &first),
@@ -289,10 +322,7 @@ fn two_requests_for_identical_operations_get_different_instances_and_challenges(
         assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
         let pending = grantor.pending(&instance.id, 32).expect("the pending instance");
         assert_eq!(pending, *instance);
-        assert_eq!(
-            pending.challenge().expect("a challenge"),
-            instance.challenge().expect("a challenge")
-        );
+        assert_eq!(one(&pending).challenge(), one(instance).challenge());
     }
     assert_eq!(
         grantor.pending(&first.id, 31 + 60).err(),
@@ -301,17 +331,25 @@ fn two_requests_for_identical_operations_get_different_instances_and_challenges(
     );
 }
 
-/// Contract: the challenge is the SHA-256 digest of the canonical form `["rsauthnz.approval.challenge.1", id, nonce,
-/// request]`. The request names the grant, the audience, the action on the resource, the end, and the canonical form
-/// of the operation `["rsauthnz.operation.1", type, version, descriptor digest, values]`, whose descriptor digest is
-/// the SHA-256 of the documented descriptor. So an auditor with the receipt and the descriptor calculates the
-/// challenge again, and the receipt gives the same canonical form.
+/// Contract: the digest of an instance is the SHA-256 digest of the canonical form `["rsauthnz.approval.instance.1",
+/// id, nonce, request]`, and the challenge of a set is the SHA-256 digest of `["rsauthnz.approval.challenge.2",
+/// [digest, …]]` with the digests in ascending byte order, whatever the order of the card. The request names the grant,
+/// the audience, the action on the resource, the end, and the canonical form of the operation
+/// `["rsauthnz.operation.1", type, version, descriptor digest, values]`, whose descriptor digest is the SHA-256 of the
+/// documented descriptor. So an auditor with one receipt and the descriptor calculates the challenge again, and the
+/// receipt gives the same canonical form.
 #[test]
 fn the_receipt_and_the_descriptor_give_the_challenge_and_the_canonical_form_again() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let instance = grantor.committed(&scope, 31);
-    let approved = grantor.approved_by_alice(&instance, 32);
+    let other = grantor.committed(&scope, 31);
+    let set = Set::new(&[other.clone(), instance.clone()]).expect("a set");
+    let receipts = grantor.set_approved_by_alice(&set, 32);
+    let approved = receipts
+        .iter()
+        .find(|receipt| receipt.instance.id == instance.id)
+        .expect("the receipt of the instance");
     let request = &approved.instance.request;
     let declared = request.operation.operation_type();
 
@@ -367,27 +405,48 @@ fn the_receipt_and_the_descriptor_give_the_challenge_and_the_canonical_form_agai
     let form = cbor::encode(&form, Limits::default()).expect("a request form");
     assert_eq!(request.form(), Ok(form.clone()));
     assert_eq!(Request::parse(&form, &descriptor).as_ref(), Ok(request));
+    // The other instance has the same request, with its own identity and nonce.
+    let [digest, other] = [&instance, &other].map(|of| {
+        let form = Value::Array(vec![
+            Value::Text("rsauthnz.approval.instance.1"),
+            Value::Bytes(of.id.as_bytes()),
+            Value::Bytes(&of.nonce),
+            Value::Bytes(&form),
+        ]);
+        let form = cbor::encode(&form, Limits::default()).expect("a digest form");
+        rscrypto::Sha256::digest(&form)
+    });
+    assert_eq!(approved.digest, digest);
+    assert_eq!(approval::digest(&instance.id, &instance.nonce, &form), Ok(digest));
+    let ascending = if digest < other {
+        [digest, other]
+    } else {
+        [other, digest]
+    };
+    assert_eq!(*approved.set, ascending);
     let signed = Value::Array(vec![
-        Value::Text("rsauthnz.approval.challenge.1"),
-        Value::Bytes(approved.instance.id.as_bytes()),
-        Value::Bytes(&approved.instance.nonce),
-        Value::Bytes(&form),
+        Value::Text("rsauthnz.approval.challenge.2"),
+        Value::Array(ascending.iter().map(|digest| Value::Bytes(digest)).collect()),
     ]);
     let signed = cbor::encode(&signed, Limits::default()).expect("a challenge form");
-    let expected: [u8; 32] = rscrypto::Sha256::digest(&signed);
-    assert_eq!(approved.digest, expected);
-    assert_eq!(approval::challenge(&instance.id, &instance.nonce, &form), Ok(expected));
+    let challenge: [u8; 32] = rscrypto::Sha256::digest(&signed);
+    assert_eq!(approval::challenge(&approved.set), Ok(challenge));
+    assert_eq!(set.challenge(), challenge);
 }
 
-/// Contract: a form longer than any request form refuses with a typed error, never a panic, so an auditor can calculate
-/// the challenge of bytes that nobody checked. An operation longer than [`OPERATION_BYTES_MAX`] refuses at its build.
+/// Contract: a form longer than any request form, and a challenge of no digest or of more than [`PENDING_MAX`] digests,
+/// refuse with a typed error, never a panic, so an auditor can calculate the digest and the challenge of bytes that
+/// nobody checked. An operation longer than [`OPERATION_BYTES_MAX`] refuses at its build.
 #[test]
 fn a_form_or_an_operation_over_its_bound_refuses_with_a_typed_error() {
     let id = InstanceId::from_bytes([0; 16]);
     assert_eq!(
-        approval::challenge(&id, &[0; 32], &vec![0; 20_000]),
+        approval::digest(&id, &[0; 32], &vec![0; 20_000]),
         Err(approval::Error::Form)
     );
+    for digests in [&[][..], &[[0; 32]; PENDING_MAX + 1]] {
+        assert_eq!(approval::challenge(digests), Err(approval::Error::Set));
+    }
     let links: Vec<Field> = (0..FIELDS_MAX)
         .map(|at| Field::new(&format!("link_{at}"), "Link", FieldKind::Https))
         .collect();
@@ -530,25 +589,26 @@ fn an_assertion_for_one_instance_cannot_approve_another_with_an_identical_operat
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let first = grantor.committed(&scope, 31);
     let second = grantor.committed(&scope, 31);
-    let signed = grantor.alice(first.challenge().expect("a challenge"));
+    let signed = grantor.alice(one(&first).challenge());
 
     assert_eq!(
-        grantor.approve(&second.id, &signed, 33).err(),
+        grantor.approve(&one(&second), &signed, 33).err(),
         Some(approval::Error::Passkey(passkey::Error::Challenge))
     );
-    let (proposal, plan, approved) = grantor.approve(&first.id, &signed, 33).expect("an approval");
+    let (proposal, plan, approved) = grantor.approve(&one(&first), &signed, 33).expect("an approval");
+    let [approved] = <[Approved; 1]>::try_from(approved).expect("one receipt");
     assert_eq!(
         (&approved.instance, approved.digest),
-        (&first, first.challenge().expect("a challenge"))
+        (&first, first.digest().expect("a digest"))
     );
     assert_eq!(approved.approved, time(33));
     assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     assert_eq!(grantor.approval(&first.id, 34), Ok(approved));
     assert_eq!(grantor.approval(&second.id, 34).err(), Some(approval::Error::Approval));
 
-    let again = grantor.alice(first.challenge().expect("a challenge"));
+    let again = grantor.alice(one(&first).challenge());
     assert_eq!(
-        grantor.approve(&first.id, &again, 34).err(),
+        grantor.approve(&one(&first), &again, 34).err(),
         Some(approval::Error::Instance)
     );
     assert_eq!(grantor.pending(&first.id, 34).err(), Some(approval::Error::Instance));
@@ -563,13 +623,14 @@ fn an_approval_with_a_counter_that_did_not_advance_records_the_possible_clone_si
     let mut signals = Vec::new();
     for seconds in [31, 34] {
         let instance = grantor.committed(&scope, seconds);
-        let challenge = instance.challenge().expect("a challenge").to_vec();
+        let challenge = one(&instance).challenge().to_vec();
         let mut get = Get::new(&grantor.world.passkey, RP_ID, ORIGIN, challenge, HANDLE);
         get.sign_count = 5;
         let assertion = Assertion::parse(&get.json()).expect("an assertion");
         let (proposal, plan, approved) = grantor
-            .approve(&instance.id, &assertion, seconds + 1)
+            .approve(&one(&instance), &assertion, seconds + 1)
             .expect("an approval");
+        let [approved] = <[Approved; 1]>::try_from(approved).expect("one receipt");
         let action = proposal.audit().action.value().to_owned();
         assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
         assert_eq!(grantor.approval(&instance.id, seconds + 2), Ok(approved.clone()));
@@ -591,26 +652,26 @@ fn an_approval_needs_user_verification_a_passkey_of_its_owner_and_an_open_instan
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let instance = grantor.committed(&scope, 31);
-    let challenge = instance.challenge().expect("a challenge");
+    let challenge = one(&instance).challenge();
 
     let present = USER_PRESENT | BACKUP_ELIGIBLE | BACKUP_STATE;
     let unverified = grantor.assertion(&grantor.world.passkey, HANDLE, challenge, Some(present));
     assert_eq!(
-        grantor.approve(&instance.id, &unverified, 33).err(),
+        grantor.approve(&one(&instance), &unverified, 33).err(),
         Some(approval::Error::Passkey(passkey::Error::UserVerification))
     );
     let bob = grantor.world.site.register_bob();
     let of_bob = grantor.assertion(&bob, BOB, challenge, None);
     assert_eq!(
-        grantor.approve(&instance.id, &of_bob, 33).err(),
+        grantor.approve(&one(&instance), &of_bob, 33).err(),
         Some(approval::Error::Owner)
     );
     let signed = grantor.alice(challenge);
     assert_eq!(
-        grantor.approve(&instance.id, &signed, 31 + 60).err(),
+        grantor.approve(&one(&instance), &signed, 31 + 60).err(),
         Some(approval::Error::Expired)
     );
-    grantor.approve(&instance.id, &signed, 33).expect("an approval");
+    grantor.approve(&one(&instance), &signed, 33).expect("an approval");
 }
 
 /// Contract: a revocation of the grant refuses the approval of its pending instance, and a restore ends each pending
@@ -626,19 +687,15 @@ fn a_revoked_grant_or_a_restore_refuses_a_pending_instance() {
     let (access, _) = grantor.world.session();
     let revocation = grantor.revocation(&access, 33).expect("a revocation");
     assert!(matches!(grantor.world.commit(revocation), Outcome::Accepted(_)));
-    let signed = grantor.alice(restored.challenge().expect("a challenge"));
+    let signed = grantor.alice(one(&restored).challenge());
     assert_eq!(
-        grantor.approve(&restored.id, &signed, 34).err(),
+        grantor.approve(&one(&restored), &signed, 34).err(),
         Some(approval::Error::Grant(Error::NoGrant))
     );
 
-    let node = &mut grantor.world.site.node;
-    let snapshot = node.memory.snapshot();
-    node.memory.restore(&snapshot);
-    node.driver.restore(at(35)).expect("a restore");
-    node.run();
+    grantor.restore(35);
     assert_eq!(
-        grantor.approve(&restored.id, &signed, 36).err(),
+        grantor.approve(&one(&restored), &signed, 36).err(),
         Some(approval::Error::Instance)
     );
     assert_eq!(
@@ -654,12 +711,12 @@ fn a_new_policy_version_refuses_the_approval_of_a_pending_instance() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let instance = grantor.committed(&scope, 31);
-    let signed = grantor.alice(instance.challenge().expect("a challenge"));
+    let signed = grantor.alice(one(&instance).challenge());
 
     let earlier = grantor.policy.version.clone();
     grantor.policy.version = grantor.world.site.node.policy(Some(&earlier), 2);
     assert_eq!(
-        grantor.approve(&instance.id, &signed, 32).err(),
+        grantor.approve(&one(&instance), &signed, 32).err(),
         Some(approval::Error::Grant(Error::Policy))
     );
 }
@@ -839,11 +896,7 @@ fn another_agent_an_ended_approval_or_a_restore_refuses_the_consumption() {
 
     let restored = grantor.committed(&other, 47);
     grantor.approved_by_alice(&restored, 48);
-    let node = &mut grantor.world.site.node;
-    let snapshot = node.memory.snapshot();
-    node.memory.restore(&snapshot);
-    node.driver.restore(at(49)).expect("a restore");
-    node.run();
+    grantor.restore(49);
     assert_eq!(
         grantor.consume(&mut other, &restored.id, &production(), 50),
         Err(approval::Error::Approval)
@@ -951,11 +1004,7 @@ fn after_a_restore_the_agent_asks_again() {
     for _ in 0..PENDING_MAX {
         grantor.committed(&scope, 31);
     }
-    let node = &mut grantor.world.site.node;
-    let snapshot = node.memory.snapshot();
-    node.memory.restore(&snapshot);
-    node.driver.restore(at(35)).expect("a restore");
-    node.run();
+    grantor.restore(35);
     grantor.committed(&scope, 36);
 }
 
@@ -1018,44 +1067,46 @@ fn a_denied_instance_cannot_be_approved_and_one_of_an_approval_and_a_denial_comm
     let (first, second) = (grantor.committed(&scope, 31), grantor.committed(&scope, 31));
     let mallory = Id::new("acme", "mallory").expect("an identifier");
     assert_eq!(
-        grantor.deny(&mallory, &first.id, 32).err(),
+        grantor.deny(&mallory, &[first.id], 32).err(),
         Some(approval::Error::Owner)
     );
 
     // The denial commits first, so the approval that read the same instance conflicts.
-    let assertion = grantor.alice(first.challenge().expect("a challenge"));
-    let (approval, plan, _) = grantor.approve(&first.id, &assertion, 32).expect("an approval");
+    let assertion = grantor.alice(one(&first).challenge());
+    let (approval, plan, _) = grantor.approve(&one(&first), &assertion, 32).expect("an approval");
     grantor.denied_by_alice(&first.id, 32);
     assert!(matches!(grantor.world.commit((approval, plan)), Outcome::Conflict));
     assert_eq!(
-        grantor.approve(&first.id, &assertion, 33).err(),
+        grantor.approve(&one(&first), &assertion, 33).err(),
         Some(approval::Error::Denied)
     );
     assert_eq!(grantor.approval(&first.id, 33).err(), Some(approval::Error::Denied));
     assert_eq!(grantor.pending(&first.id, 33).err(), Some(approval::Error::Denied));
     assert_eq!(
-        grantor.deny(&super::alice(), &first.id, 33).err(),
+        grantor.deny(&super::alice(), &[first.id], 33).err(),
         Some(approval::Error::Denied)
     );
     assert_eq!(approval::Error::Denied.recovery(), Recovery::Refuse);
 
     // The approval commits first, so a denial finds no pending instance.
-    let denial = grantor.deny(&super::alice(), &second.id, 33).expect("a denial");
+    let denial = grantor.deny(&super::alice(), &[second.id], 33).expect("a denial");
     grantor.approved_by_alice(&second, 33);
     assert!(matches!(grantor.world.commit(denial), Outcome::Conflict));
     assert_eq!(
-        grantor.deny(&super::alice(), &second.id, 34).err(),
+        grantor.deny(&super::alice(), &[second.id], 34).err(),
         Some(approval::Error::Instance)
     );
 }
 
 /// Contract: after a denial, each new request of the agent refuses with the end of the cool-down until that end, and
-/// the first request after it commits. A denial that commits during a request makes the request conflict.
+/// the first request after it commits. A denial that commits during a request makes the request conflict. Each later
+/// denial of a pending instance of the agent commits and starts the cool-down again.
 #[test]
 fn a_denial_starts_the_cool_down_of_its_agent() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let (first, second) = (grantor.committed(&scope, 31), grantor.committed(&scope, 31));
+    let others: Vec<Instance> = (0..4).map(|_| grantor.committed(&scope, 31)).collect();
     let (request, plan, _) = grantor.ask(&scope, &production(), MINUTE, 32).expect("a request");
     grantor.denied_by_alice(&first.id, 32);
     assert!(matches!(grantor.world.commit((request, plan)), Outcome::Conflict));
@@ -1063,8 +1114,11 @@ fn a_denial_starts_the_cool_down_of_its_agent() {
     let refused = grantor.ask(&scope, &production(), MINUTE, 33).err();
     assert_eq!(refused, Some(approval::Error::CoolDown(until)));
     assert_eq!(refused.map(|error| error.recovery()), Some(Recovery::Restart));
-    // A second denial in the cool-down starts it again.
+    // Each later denial in the cool-down starts it again, whatever the order of the digests of the records.
     grantor.denied_by_alice(&second.id, 34);
+    for other in &others {
+        grantor.denied_by_alice(&other.id, 34);
+    }
     let until = START + Duration::from_secs(34) + approval::COOL_DOWN;
     assert_eq!(
         grantor.ask(&scope, &production(), MINUTE, 300).err(),
@@ -1127,4 +1181,179 @@ fn a_grant_request_shares_the_slots_and_the_cool_down_of_approval_instances() {
         Some(approval::Error::CoolDown(until))
     );
     assert_eq!(grantor.ask_grant(3, 34).err(), Some(approval::Error::CoolDown(until)));
+}
+
+/// The deploys of `repo-x` at the references `references`, to production.
+fn deploys<const N: usize>(references: [&str; N]) -> [Operation; N] {
+    references.map(|reference| deploy_of(&deploy_type(1, "Environment"), reference, 1))
+}
+
+/// Contract: one assertion approves each instance of a set of three in one commit, and each operation consumes its own
+/// approval in its own commit, once. An approval serves only the operation of its own instance, and an instance outside
+/// the set has no approval. A restore between the approval and the last operation ends the approvals that remain.
+#[test]
+fn one_assertion_approves_a_set_of_three_and_each_operation_commits_once() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let operations = deploys(["v1", "v2", "v3", "v4"]);
+    let instances = operations
+        .each_ref()
+        .map(|operation| grantor.committed_of(&scope, operation, 31));
+    let (set, outside) = instances.split_at(3);
+    let receipts = grantor.set_approved_by_alice(&Set::new(set).expect("a set"), 32);
+    let approved: Vec<InstanceId> = receipts.iter().map(|receipt| receipt.instance.id).collect();
+    assert_eq!(approved, set.iter().map(|instance| instance.id).collect::<Vec<_>>());
+
+    let mut wrong = grantor.check(API, "repo-x", "repo.deploy", 33).expect("a use");
+    assert_eq!(
+        grantor.consume(&mut wrong, &set[0].id, &operations[1], 33),
+        Err(approval::Error::Operation)
+    );
+    assert_eq!(
+        grantor.consume(&mut wrong, &outside[0].id, &operations[3], 33),
+        Err(approval::Error::Approval)
+    );
+    for (at, (instance, operation)) in set.iter().zip(&operations).enumerate() {
+        let mut scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
+        grantor
+            .consume(&mut scope, &instance.id, operation, 34)
+            .expect("a consumption");
+        let name = format!("deploy-{at}");
+        assert!(matches!(grantor.deploy(&scope, &name, 34), Outcome::Accepted(_)));
+        assert!(grantor.deployed(&name));
+        let mut again = grantor.check(API, "repo-x", "repo.deploy", 35).expect("a use");
+        assert_eq!(
+            grantor.consume(&mut again, &instance.id, operation, 35),
+            Err(approval::Error::Approval)
+        );
+    }
+
+    let operations = deploys(["v5", "v6"]);
+    let instances = operations
+        .each_ref()
+        .map(|operation| grantor.committed_of(&scope, operation, 36));
+    grantor.set_approved_by_alice(&Set::new(&instances).expect("a set"), 37);
+    let mut first = grantor.check(API, "repo-x", "repo.deploy", 38).expect("a use");
+    grantor
+        .consume(&mut first, &instances[0].id, &operations[0], 38)
+        .expect("a consumption");
+    assert!(matches!(grantor.deploy(&first, "deploy-5", 38), Outcome::Accepted(_)));
+    grantor.restore(39);
+    let mut last = grantor.check(API, "repo-x", "repo.deploy", 40).expect("a use");
+    assert_eq!(
+        grantor.consume(&mut last, &instances[1].id, &operations[1], 40),
+        Err(approval::Error::Approval)
+    );
+}
+
+/// Contract: the challenge binds the identity and the nonce of each instance of a set, so an assertion for one set
+/// cannot approve another set of identical operations, or a set with one more instance.
+#[test]
+fn an_assertion_for_one_set_cannot_approve_another_set_of_identical_operations() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let operations = deploys(["v1", "v2"]);
+    let signed_set = operations
+        .each_ref()
+        .map(|operation| grantor.committed_of(&scope, operation, 31));
+    let equal_set = operations
+        .each_ref()
+        .map(|operation| grantor.committed_of(&scope, operation, 31));
+    let extra = grantor.committed(&scope, 31);
+    let signed = grantor.alice(Set::new(&signed_set).expect("a set").challenge());
+
+    let larger = [signed_set[0].clone(), signed_set[1].clone(), extra];
+    for other in [&equal_set[..], &larger] {
+        assert_eq!(
+            grantor.approve(&Set::new(other).expect("a set"), &signed, 32).err(),
+            Some(approval::Error::Passkey(passkey::Error::Challenge))
+        );
+    }
+    let (proposal, plan, _) = grantor
+        .approve(&Set::new(&signed_set).expect("a set"), &signed, 32)
+        .expect("an approval");
+    assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
+    for instance in &equal_set {
+        assert_eq!(
+            grantor.approval(&instance.id, 33).err(),
+            Some(approval::Error::Approval)
+        );
+    }
+}
+
+/// Contract: an instance of a set that its owner denied before the approval refuses its own operation and no other: the
+/// approval approves each instance that is still pending. The denial of a set ends each of its instances in one commit.
+#[test]
+fn an_instance_that_ended_before_the_approval_refuses_its_own_operation_and_no_other() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let operations = deploys(["v1", "v2", "v3", "v4", "v5"]);
+    let instances = operations
+        .each_ref()
+        .map(|operation| grantor.committed_of(&scope, operation, 31));
+    let ids = instances.each_ref().map(|instance| instance.id);
+    let (reviewed, set) = grantor.review(&ids[..3], 32).expect("a review");
+    assert_eq!(reviewed, instances[..3]);
+
+    grantor.denied_by_alice(&ids[1], 33);
+    let receipts = grantor.set_approved_by_alice(&set, 33);
+    let approved: Vec<InstanceId> = receipts.iter().map(|receipt| receipt.instance.id).collect();
+    assert_eq!(approved, [ids[0], ids[2]]);
+    assert_eq!(grantor.approval(&ids[1], 34).err(), Some(approval::Error::Denied));
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
+    grantor
+        .consume(&mut scope, &ids[2], &operations[2], 34)
+        .expect("a consumption");
+
+    let denial = grantor.deny(&super::alice(), &ids[3..], 35).expect("a denial");
+    assert!(matches!(grantor.world.commit(denial), Outcome::Accepted(_)));
+    for id in &ids[3..] {
+        assert_eq!(grantor.pending(id, 36).err(), Some(approval::Error::Denied));
+    }
+}
+
+/// Contract: a page link of more than [`PENDING_MAX`] instances, or of one instance twice, refuses before any read, so
+/// before the ceremony, and so does a set text of more than [`PENDING_MAX`] items. A set of instances of two agents
+/// refuses, and so does a set whose digest is not the digest of its pending instance: the assertion over that digest
+/// approves no other instance.
+#[test]
+fn a_set_over_its_bound_or_of_two_agents_or_with_another_digest_refuses() {
+    let mut grantor = Grantor::deployer();
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let [first, second] = deploys(["v1", "v2"])
+        .each_ref()
+        .map(|operation| grantor.committed_of(&scope, operation, 31));
+    // No commit wrote these instances, so only the bound refuses before the read of each.
+    let unknown: Vec<InstanceId> = (0..=PENDING_MAX)
+        .map(|at| InstanceId::from_bytes([u8::try_from(at).expect("a byte"); 16]))
+        .collect();
+    assert_eq!(grantor.review(&unknown, 32).err(), Some(approval::Error::Set));
+    assert_eq!(
+        grantor.review(&[first.id, first.id], 32).err(),
+        Some(approval::Error::Set)
+    );
+    let text = one(&first).text();
+    for text in [text.repeat(2), text.repeat(PENDING_MAX + 1), format!("{text}A")] {
+        assert_eq!(Set::parse(&text).err(), Some(approval::Error::Set));
+    }
+
+    // The identity of the first with the digest of the second, which the owner signed alone.
+    let mut forged = first.id.as_bytes().to_vec();
+    forged.extend_from_slice(&second.digest().expect("a digest"));
+    let mut text = [0; 64];
+    let forged = Set::parse(core::str::from_utf8(Url.encode(&forged, &mut text).expect("text")).expect("ASCII"));
+    let forged = forged.expect("a set text");
+    let signed = grantor.alice(one(&second).challenge());
+    assert_eq!(grantor.approve(&forged, &signed, 32).err(), Some(approval::Error::Set));
+
+    let other = grantor.deploying_agent(4, 40);
+    let other = grantor.committed(&other, 43);
+    assert_eq!(
+        Set::new(&[first.clone(), other.clone()]).err(),
+        Some(approval::Error::Set)
+    );
+    assert_eq!(
+        grantor.review(&[first.id, other.id], 43).err(),
+        Some(approval::Error::Set)
+    );
 }

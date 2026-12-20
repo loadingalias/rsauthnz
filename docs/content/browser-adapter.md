@@ -73,9 +73,9 @@ With the route set, each journey is one call:
 | `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`, with `client` `{ id, name, described }`. Show the host `described` beside the name of a client of a metadata document. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |
 | `approveClient(permissions, deadline, query)` | `/oauth/approve` | The approval with the permissions that the person chose, then the browser goes to the client. Needs a fresh user verification |
 | `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |
-| `approvalReview(instance)` | `/approvals/review` | On the approval page: the pending instance for its owner, `{ instance, agent, audience, action, resource, operation, expires, options }`. `instance` defaults to `?instance=` of the page. The [approval component](#show-an-approval-with-the-component) renders the card of `operation`. A page that renders its own card shows the title, and each field with its label and its value, as text |
-| `approvalApprove(review)` | `/approvals/approve` | The approval of the instance of `review` with a passkey and user verification, then `{}` |
-| `approvalDeny(review)` | `/approvals/deny` | The denial of the instance of `review`, then `{}`. Each new request of its agent refuses until the end of its cool-down |
+| `approvalReview(query)` | `/approvals/review` | On the approval page: the pending instances of `query`, `?instance=` once for each, for their owner: `{ agent, expires, set, operations, options }`, with each operation `{ instance, audience, action, resource, operation, expires }`. `query` defaults to `location.search`. The [approval component](#show-an-approval-with-the-component) renders the card of each `operation`. A page that renders its own cards shows the title, and each field with its label and its value, as text |
+| `approvalApprove(review)` | `/approvals/approve` | The approval of the set of `review` with one passkey assertion and user verification, then `{ instances }`, each approved instance. An instance that ended before the approval gets none |
+| `approvalDeny(review)` | `/approvals/deny` | The denial of the set of `review`, then `{}`. Each new request of its agent refuses until the end of its cool-down |
 
 `addPasskey`, `activate`, and `recover` take the `{ signal, consent }` of [Register](#register).
 [Quickstart: passkeys and sessions](quickstart.md) gives a complete page with these calls.
@@ -137,8 +137,9 @@ that commits nothing, such as the options of a conditional sign-in, stays an `Ab
 ## Show an approval with the component
 
 The approval component is a second module, `rsauthnz-http/browser/approval.js`, with no build step. It defines the
-element `<rsauthnz-approval>`. The element shows the card of one pending [operation approval](operation-approval.md)
-and approves it with a passkey and user verification. It imports `./rsauthnz.js` and nothing else.
+element `<rsauthnz-approval>`. The element shows the card of each pending [operation approval](operation-approval.md) of
+a set of one agent, and approves the set with one passkey assertion and user verification. It imports `./rsauthnz.js`
+and nothing else.
 
 The route set serves it at `/rsauthnz-approval.js`. Without the route set, serve `rsauthnz_http::approval_component()`
 in the same directory as `browser_module()`. The approval page needs no script of its own:
@@ -151,21 +152,23 @@ in the same directory as `browser_module()`. The approval page needs no script o
 
 | Attribute | Use |
 | --- | --- |
-| `instance` | The identity of the pending instance. The default is `?instance=` of the page |
+| `query` | The query that names the pending instances, `?instance=…&instance=…`, at most 8 of one agent. The default is the query of the page |
 | `time-zone` | An IANA zone, such as `Europe/Berlin`, for each time on the card. The default is the zone of the device. A zone that the browser does not know refuses the card |
 
-The card shows the title of the type, and each field with its label and its value. The element formats numbers and
-times for the `lang` of the element or of its nearest ancestor. Give the page the language of the labels of the type.
-An amount shows its exact digits, also above 2^53 − 1. A text field shows as quoted text, followed by "from the
-request". [Declare a type of operation](operation-approval.md#declare-a-type-of-operation) gives the card of each
-kind. Below the card, the element shows two buttons: **Approve with a passkey** and **Deny**. A card with a value that
-its kind cannot render shows nothing and no button.
+Each card shows the title of the type, and each field with its label and its value. The title of each card labels it.
+The element formats numbers and times for the `lang` of the element or of its nearest ancestor. Give the page the
+language of the labels of the type. An amount shows its exact digits, also above 2^53 − 1. A text field shows as quoted
+text, followed by "from the request". [Declare a type of operation](operation-approval.md#declare-a-type-of-operation)
+gives the card of each kind. Below the cards, the element shows two buttons: **Approve with a passkey** and **Deny**.
+Each button acts on each card. A card with a value that its kind cannot render shows nothing and no button. After an
+approval in which an instance ended, the status gives the number of approved cards, such as "Approved 2 of 3. The others
+ended.".
 
 Each event bubbles:
 
 | Event | When | `detail` |
 | --- | --- | --- |
-| `reviewed` | The card and its buttons show | The answer of `approvalReview`. Show the context of the request beside the card, such as the agent |
+| `reviewed` | The cards and their buttons show | The answer of `approvalReview`. Show the context of the request beside the card, such as the agent |
 | `approved` | The approval committed | None |
 | `denied` | The denial committed | None |
 | `failed` | The review, the approval, or the denial failed, or the card cannot render | The error: a `Problem` of the routes, a `DOMException` of the passkey step, or another `Error` for a card that the element cannot render |

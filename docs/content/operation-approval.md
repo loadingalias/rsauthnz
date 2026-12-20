@@ -1,10 +1,11 @@
-# Approve one operation of an agent
+# Approve the operations of an agent
 
 A permission of a grant can require approval of each operation ([the approval mark](grants.md)), or of each operation
 whose cost is over the threshold of its budget ([Set a budget](grants.md#set-a-budget)). Then the agent asks its owner
-to approve one exact operation, and the owner approves it with a passkey. Module `rsauthnz::approval` gives the
-operations: the declared types of operation, the request, its pending instance, the approval with a passkey, and the
-consumption of the approval in the commit of the operation.
+to approve each exact operation. The owner approves a set of at most 8 operations of one agent with one passkey touch,
+and each operation still takes effect at most once. Module `rsauthnz::approval` gives the operations: the declared
+types of operation, the request, its pending instance, the approval of a set with a passkey, and the consumption of
+each approval in the commit of its operation.
 [Run the operation approval example](operation-approval-example.md) shows the journey in a bank: an agent pays within a
 weekly budget with no prompt, its owner approves each payment over the threshold, and a changed amount or payee
 refuses.
@@ -21,15 +22,20 @@ refuses.
    each value against its kind before any commit. Then it makes a **pending instance**: a random identity of 16
    bytes, a random nonce of 32 bytes, and the complete request. One commit writes it. The instance takes one of the
    `PENDING_MAX` (8) slots of its agent until its consumption or its end.
-4. The **challenge** of the WebAuthn assertion of the owner is a SHA-256 digest of the instance identity, the nonce,
-   and the complete request. So two requests for identical operations get different challenges, and an assertion for
-   one instance cannot approve another.
-5. The owner reads the **card** of the operation: the title of its type, and each field with its label and its value.
-   The owner approves with a passkey assertion with user verification over the challenge. One commit consumes the
-   pending instance and records a one-use **approval** of its digest, with the algorithm of the passkey and the time
-   of the approval. The receipt (`Approved`) binds the instance identity, the nonce, and the digest, and names the
-   type, its version, and the digest of its descriptor.
-6. The route that executes the operation builds the typed operation from its own inputs, and **consumes** the approval
+4. The **digest** of an instance is a SHA-256 digest of the instance identity, the nonce, and the complete request.
+   So two requests for identical operations get different digests.
+5. The owner reviews a **set**: at most `PENDING_MAX` (8) pending instances of one agent, which the agent lists in one
+   page link. The **challenge** of the WebAuthn assertion of the owner is a SHA-256 digest of the digests of the set,
+   in ascending byte order. The approval of one operation is a set of one. So an assertion for one set cannot approve
+   another, also a set of identical operations.
+6. The owner reads the **card** of each operation: the title of its type, and each field with its label and its
+   value. The owner approves with one passkey assertion with user verification over the challenge. One commit
+   consumes each instance of the set that is still pending and records a one-use **approval** of its digest, with
+   the algorithm of the passkey and the time of the approval. An instance that ended or changed before the approval
+   gets no approval, and the others still do. The receipt (`Approved`) of each instance binds the instance identity,
+   the nonce, the digest, and the digests of the set, and names the type, its version, and the digest of its
+   descriptor.
+7. The route that executes the operation builds the typed operation from its own inputs, and **consumes** the approval
    in its own commit. The check compares the digest of that operation with the approved digest. A changed value, type,
    version, or label refuses. The approval and the operation commit together or not at all.
 
@@ -113,6 +119,15 @@ of the operation. The routes need the issuer key and the authorization policy of
    The route checks each value against its kind before any commit. Then it checks the request for the action on the
    resource, as `routes.agent` does, and commits a pending instance that ends after 5 minutes. The answer is
    `{"instance","expires","page"}`. The agent gives `page` to its owner, for example as a link in a notification.
+   To ask for one touch for several operations, the agent asks for each one, and then gives one link with the
+   identity of each instance, at most `PENDING_MAX` (8):
+
+   ```text
+   https://app.example/approve?instance=<first>&instance=<second>&instance=<third>
+   ```
+
+   A link with more than 8 instances, one instance twice, or instances of two agents gets `403` at the review, before
+   the passkey ceremony.
 2. Serve your approval page at `routes::APPROVAL_PAGE` (`/approve`). The owner signs in, and the page holds the
    [approval component](browser-adapter.md#show-an-approval-with-the-component), which the route set serves:
 
@@ -122,25 +137,30 @@ of the operation. The routes need the issuer key and the authorization policy of
    <script type="module" src="/rsauthnz-approval.js"></script>
    ```
 
-   The element reads the instance of `?instance=` of the page, shows its card, and has two buttons: **Approve with a
-   passkey**, which approves with a passkey and user verification, and **Deny**. Its events are `reviewed`,
-   `approved`, `denied`, and `failed`. Each kind has one renderer in the element, and no value becomes markup. A card with a value that its
-   kind cannot render shows nothing, so the element approves nothing that it did not show.
+   The element reads the instances of the query of the page, shows the card of each one that is still pending, and
+   has two buttons: **Approve with a passkey**, which approves each card with one passkey assertion and user
+   verification, and **Deny**, which denies each card. Its events are `reviewed`, `approved`, `denied`, and `failed`.
+   Each kind has one renderer in the element, and no value becomes markup. A card with a value that its kind cannot
+   render shows nothing, so the element approves nothing that it did not show.
 
-   The review gives `operation` as `{"type","version","title","descriptor","fields"}`. Each field is
+   The review gives `operations`, with the card data of each one in `operation` as
+   `{"type","version","title","descriptor","fields"}`. Each field is
    `{"name","label","kind",…,"value"}`: an amount adds `unit` and `decimals`, a count `unit` and `unit_label`, a
    choice `choices`, and a text `max`. Each value is a string, as in the request. A page that renders its own card
    calls `approvalReview()`, `approvalApprove(review)`, and `approvalDeny(review)` of the browser adapter, and renders
    each value as text.
 
-   A session of another account than the owner gets `403`. A second approval refuses. An approval takes a place of
+   The approval answers `{"instances":[…]}` with each approved instance. An instance that ended between the review
+   and the approval, for example at its denial or its end, gets no approval, and the others still do. A session of
+   another account than the owner gets `403`. A second approval refuses. An approval takes a place of
    its passkey in the admission of `Auth`, as a sign-in does ([Admit rsauthnz work](admission.md#admit-the-commits-of-an-auth)):
    when 8 approvals and sign-ins of one passkey wait or run (`share_max`), the next one gets `503`. A flood with one
    passkey thus leaves places for the approvals of each other owner.
 
-   The denial is `POST /approvals/deny` with `{"instance"}`, by the owner. One commit ends the instance and frees its
-   slots. Then each new `POST /approvals` of that agent answers `409` until the end of `approval::COOL_DOWN` (5
-   minutes). An approval and a denial of one instance read it at one version, so one of them commits.
+   The denial is `POST /approvals/deny` with `{"set"}` of the review, by the owner. One commit ends each instance of
+   the set that is still pending and frees its slots. Then each new `POST /approvals` of that agent answers `409`
+   until the end of `approval::COOL_DOWN` (5 minutes). An approval and a denial of one instance read it at one
+   version, so one of them commits.
 3. The agent asks `POST /approvals/status` with `{"instance"}` until the answer is `{"status":"approved"}`, or
    `{"status":"denied"}`: then it stops the operation. The identity of the instance is a capability for its status: 16
    random bytes that only the agent and the owner know, and the status tells nothing else. An instance that ended
@@ -197,16 +217,20 @@ The sections below give the same steps on the explicit path, with the store and 
    before the commit refuses it. It reads the absence of the slot, so of two concurrent requests for one free slot, one
    commits and the other conflicts. Its audit names the agent as the actor, its owner, and the action
    `rsauthnz:approval.request`.
-4. Send the owner to your approval page with the text of the instance identity, `instance.id.text()`.
+4. Send the owner to your approval page with the text of each instance identity, `instance.id.text()`. One page can
+   hold at most `PENDING_MAX` (8) instances of one agent.
 
 ## Approve with a passkey
 
-1. Read the instance on the approval page: `approvals.instance(store, &InstanceId::parse(text)?, now).await?`.
-2. Show the card of `instance.request.operation`, with the agent and the action on the resource:
+1. Read the set on the approval page: `let (instances, set) = approvals.review(store, &ids, now).await?`, with the
+   identities `InstanceId::parse(text)?` of the page. The set holds each instance that is still pending, in the order
+   of `ids`. More than `PENDING_MAX` identities, one identity twice, or instances of two agents refuse with
+   `Error::Set`. When no instance is pending, the review refuses with the error of the first one.
+2. Show the card of each `instance.request.operation`, with the agent and the action on the resource:
    `operation.operation_type()` gives the title and the fields, and `operation.values()` the values in field order.
    The record of the instance keeps the descriptor, so the card is the card that the request bound, also after a
-   change of the declared types. Use `instance.challenge()?` as the challenge of the WebAuthn assertion of the owner,
-   with `userVerification` set to `required`:
+   change of the declared types. Use `set.challenge()` as the challenge of the WebAuthn assertion of the owner, with
+   `userVerification` set to `required`, and keep `set.text()` for the approval:
 
    ```js
    const assertion = await navigator.credentials.get({
@@ -214,25 +238,36 @@ The sections below give the same steps on the explicit path, with the store and 
    });
    ```
 
-3. Read the response with `passkey::Assertion::parse(json)`, and propose the approval:
+3. Read the response with `passkey::Assertion::parse(json)` and the set with `Set::parse(text)?`, and propose the
+   approval:
 
    ```rust
    let (proposal, plan, approved) = approvals
-       .approve(store, &rp, &id, &assertion, &policy, now, &mut driver)
+       .approve(store, &rp, &set, &assertion, &policy, now, &mut driver)
        .await?;
-   // Commit the proposal with the plan. The receipt `approved` is valid only after the accepted commit.
+   // Commit the proposal with the plan. Each receipt of `approved` is valid only after the accepted commit.
    ```
 
-The check takes, in order: the pending instance that did not end, the assertion over its challenge from the origin of
-the relying party, a passkey of the owner of the instance with user verification and an algorithm that is not retired,
-and the current grant of the request. The grant must have the revision of the request, a deadline that did not pass,
-the audience, and the permission with the approval mark. The policy must be at the version of the grant and permit the
-owner the action on the resource now.
+   The page gives the set back because an instance that ended has no record from which to calculate its digest, and
+   the challenge covers it.
 
-The commit reads the instance, the identity of the agent, the grant, the policy version, the account revision of the
-owner, the credential record, and the retired set. A change of each before the commit refuses it. The operation
-identity is a digest of the instance identity, so two approvals of one instance commit at most once, and the server
-looks up a lost reply by it. The audit names the owner and the request `[id, nonce, digest]`.
+The check takes, in order: each instance of the set that is still pending, with the digest that the set names; the
+assertion over the challenge of the set from the origin of the relying party; a passkey of the owner with user
+verification and an algorithm that is not retired; and the current identity and grant of the agent. For each pending
+instance, the grant must have the revision of its request, a deadline that did not pass, the audience, and the
+permission with the approval mark. The policy must be at the version of the grant and permit the owner the action on
+the resource now. An instance that ended, or that fails its own checks, gets no approval, and the others still do.
+When each instance refuses, the approval refuses with the error of the first one. A pending instance with another
+digest than the set names refuses the whole set with `Error::Set`.
+
+The commit reads each approved instance, the identity of the agent, the grant, the policy version, the account
+revision of the owner, the credential record, and the retired set. A change of each before the commit refuses it. The
+operation identity is a digest of the challenge, so two approvals of one set commit at most once, and the server looks
+up a lost reply by it. Two sets that hold one instance read it at one version, so it gets one approval. The audit
+names the owner and the request `[challenge, [[id, nonce, digest], …]]` of the approved instances.
+
+To deny a set instead, propose `approvals.deny(store, &owner, set.ids(), now).await?`. One commit ends each instance
+that is still pending, frees its slots, and starts the cool-down of the agent.
 
 A passkey whose signature counter did not advance gives the possible-clone signal, as at a sign-in
 ([Sign in](passkeys.md#sign-in)). The approval still commits. Its audit action is `rsauthnz:approval.approve.possible-clone`,
@@ -273,7 +308,8 @@ at its version, ends it, and ends at the end of the approval. So:
 
 To read an approval without a consumption, such as for a page of the owner, call `approvals.approved(store, &id,
 now).await?`. It gives the `Approved` receipt: `approved.instance` with the complete request, `approved.digest`,
-`approved.algorithm`, `approved.approved`, the time of the approval, and `approved.possible_clone`.
+`approved.set`, the digests of its set, `approved.algorithm`, `approved.approved`, the time of the approval, and
+`approved.possible_clone`.
 
 Each check of an approval reads the retired set of the authority in the same store call. An approval whose passkey has
 a retired algorithm refuses with `Error::Retired`, unless the retirement names a time of compromise after the approval
@@ -281,14 +317,16 @@ a retired algorithm refuses with `Error::Retired`, unless the retirement names a
 
 ## Calculate a challenge again
 
-An auditor with the receipt of an approval and the descriptor of its type calculates the challenge again, and renders
-the same card:
+An auditor with the receipt of one approval and the descriptor of its type calculates the digest and the challenge
+again, and renders the same card:
 
 ```rust
 use rsauthnz::approval::{self, Request};
 
 let request = Request::parse(&form, &descriptor)?;
-let challenge = approval::challenge(&id, &nonce, &request.form()?)?;
+let digest = approval::digest(&id, &nonce, &request.form()?)?;
+assert!(approved.set.contains(&digest));
+let challenge = approval::challenge(&approved.set)?;
 ```
 
 The canonical forms, each in deterministic CBOR:
@@ -300,11 +338,13 @@ The canonical forms, each in deterministic CBOR:
   number as an unsigned integer and a text as a text string.
 - A request: `["rsauthnz.approval.request.3", authority, agent, owner, revision, audience, action, resource, expires,
   operation]`, with `expires` in whole seconds since the Unix epoch and the operation as a byte string.
-- The challenge: the SHA-256 digest of `["rsauthnz.approval.challenge.1", id, nonce, request]`.
+- The digest of an instance: the SHA-256 digest of `["rsauthnz.approval.instance.1", id, nonce, request]`.
+- The challenge of a set: the SHA-256 digest of `["rsauthnz.approval.challenge.2", [digest, ...]]`, with the digests
+  in ascending byte order. The order of the cards does not change it.
 
 Each of these functions refuses with a typed error, never a panic: a form that is too long, or bytes that are not a
-request with a valid operation of a type with that descriptor, give `Error::Form`. So you can calculate the challenge
-of bytes that nobody checked.
+request with a valid operation of a type with that descriptor, give `Error::Form`. No digest, or more than
+`PENDING_MAX` digests, give `Error::Set`. So you can calculate the challenge of bytes that nobody checked.
 
 ## Operations
 
@@ -317,17 +357,20 @@ of bytes that nobody checked.
 | `operation.form()`, `operation.cost()`, `operation.values()` | The canonical form, the unit and the value of the cost field, and the values |
 | `declared.descriptor()`, `declared.digest()` | The canonical descriptor and its SHA-256 digest |
 | `auth.approval_request(&scope, &operation).await` | The pending `Instance` after its commit, on the short path |
-| `auth.approval_review(&access, &id).await` | The pending `Instance` for its owner, the account of the session |
-| `auth.approval_approve(&access, &id, &assertion).await` | The `Approved` receipt after the commit of the approval by the owner |
-| `auth.approval_deny(&access, &id).await` | The denial by the owner, the account of the session, after its commit |
-| `approvals.deny(store, &owner, &id, now).await` | `(Proposal, Plan)`: the proposal that denies the instance, ends its slots, and starts the cool-down of its agent |
+| `auth.approval_review(&access, &ids).await` | `(Vec<Instance>, Set)`: each pending instance for its owner, the account of the session, and their set |
+| `auth.approval_approve(&access, &set, &assertion).await` | The `Approved` receipt of each approved instance after the commit of the approval by the owner |
+| `auth.approval_deny(&access, &ids).await` | The denial of each pending instance by the owner, the account of the session, after its commit |
+| `approvals.deny(store, &owner, &ids, now).await` | `(Proposal, Plan)`: the proposal that denies each pending instance, ends its slots, and starts the cool-down of its agent |
 | `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved`, or `Error::Denied` |
 | `auth.approval_consume(&mut scope, &id, &operation).await` | The consumption of [`approvals.consume`](#run-the-approved-operation) with the store of `Auth` |
 | `Approvals::new(grants)` | The approvals of the grants of one authority |
 | `approvals.request(&mut store, &scope, &operation, lifetime, now, random).await` | `(Proposal, Plan, Instance)`: the pending instance and the proposal that writes it and its slot |
-| `approvals.instance(store, &id, now)` | The pending `Instance` of the identity, for the approval page. One keyed read |
-| `instance.challenge()`, `approval::challenge(&id, &nonce, &form)` | The 32 bytes of the WebAuthn challenge, or `Error::Form` |
-| `approvals.approve(store, &rp, &id, &assertion, &policy, now, &mut driver)` | `(Proposal, Plan, Approved)`: the approval and the proposal that consumes the instance |
+| `approvals.instance(store, &id, now)` | The pending `Instance` of the identity. One keyed read |
+| `approvals.review(store, &ids, now)` | `(Vec<Instance>, Set)`: each pending instance of `ids`, for the approval page. One keyed read of each, at most `PENDING_MAX` |
+| `Set::new(&instances)`, `Set::parse(text)`, `set.text()`, `set.ids()` | The set of at most `PENDING_MAX` instances of one agent, its base64url text, and its identities, or `Error::Set` |
+| `set.challenge()`, `approval::challenge(&digests)` | The 32 bytes of the WebAuthn challenge of a set, or `Error::Set` |
+| `instance.digest()`, `approval::digest(&id, &nonce, &form)` | The 32 bytes of the digest of an instance, or `Error::Form` |
+| `approvals.approve(store, &rp, &set, &assertion, &policy, now, &mut driver)` | `(Proposal, Plan, Vec<Approved>)`: the approval of each instance that passes its checks, and the proposal that consumes them |
 | `approvals.approved(store, &id, now)` | The `Approved` receipt of the instance, after the check of the retired set. One read of two keys |
 | `approvals.consume(store, &mut scope, &id, &operation, now)` | Puts the consumption of the approval into the scope after its checks. One read of two keys and one digest |
 | `scope.needs_approval()` | Whether the operation needs an approval: the mark, or a charged cost over the threshold |
@@ -354,13 +397,14 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `Error::Wider` | The grant of the approval of a grant request names an audience or a permission that the request does not name, or a later deadline | Approve the request, or a narrower grant |
 | `Error::Form` | The bytes are not the canonical form of a request, an operation is longer than `OPERATION_BYTES_MAX`, or a request or its record has no form within `Limits::default()`, such as for identifiers that are too long | Refuse |
 | `Error::Instance` | No pending instance has the identity: no commit wrote it, its approval consumed it, or a restore ended it. Also a text that is not of its form | The agent asks again |
+| `Error::Set` | A set names no instance, more than `PENDING_MAX` (8), or one instance twice, its instances are of two agents, or its text is not of its form. Or the digest of a set is not the digest of its pending instance | The agent gives a page link with at most 8 instances of one agent, each once |
 | `Error::Expired` | The end of the instance, of the approval, or of the scope passed | The agent asks again |
 | `Error::Pending` | The agent holds `PENDING_MAX` (8) instances. Each ends at its consumption, its denial, or its end | The agent asks again after one ends |
 | `Error::OwnerPending` | The owner holds `OWNER_PENDING_MAX` (16) instances across its agents | The agent asks again after one ends |
 | `Error::Denied` | The owner denied the instance | Stop the operation |
 | `Error::CoolDown(until)` | The owner denied an instance of the agent, and each new request refuses until `until`, in seconds since the Unix epoch | The agent asks again after `until` |
 | `Error::Approval` | The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended it | The agent asks again |
-| `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another instance with an identical operation, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
+| `Error::Passkey` | The assertion refuses: `passkey::Error::Challenge` for an assertion over another challenge, also of another set of identical operations, and `passkey::Error::UserVerification` with no user verification | Follow its recovery |
 | `Error::Owner` | The passkey, or on the short path the session, is of another account than the owner of the instance | Refuse |
 | `Error::Operation` | The operation is not the approved one: another agent, owner, audience, action, resource, type, version, label, or value | Refuse |
 | `transition::Error::Approval` | `scope.propose` of an operation that needs an approval, with no consumption | Consume the approval first |
@@ -393,7 +437,7 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
   keeps one slot record of the agent and one of the owner for each instance until its consumption, its denial, or its
   end, and one cool-down record of each denied agent until its end. Expiry removes each.
 - One agent holds at most `PENDING_MAX` (8) pending or approved instances, and one owner at most `OWNER_PENDING_MAX`
-  (16) across its agents. A grant request takes a slot of each too
+  (16) across its agents. So one set holds at most 8 instances, and one approval commit writes at most 8 approvals. A grant request takes a slot of each too
   ([Let an agent ask for a grant](grants.md#let-an-agent-ask-for-a-grant)). These limits bound the cards that agents
   can make one owner review. After a denial of either kind, the agent waits for `COOL_DOWN` (5 minutes) before it
   asks again.
@@ -415,12 +459,18 @@ expiry pass, two concurrent requests for the last free slot, and a request after
 assertion for another instance with an identical operation, a second approval, an assertion with no user
 verification, a passkey of another account, an instance past its end, a revoked grant, a new policy version, an
 approval over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a
-time of compromise. The consumption cases are a proposal with no consumption, a changed value, type, version, and
+time of compromise. The set cases are one assertion for a set of three whose operations commit once each, an
+operation outside the set, an assertion for another set of identical operations or for a set with one more instance,
+an instance denied before the approval of its set, the denial of a set, a restore between the approval and the last
+operation, a page link over `PENDING_MAX` or with one instance twice, a set of two agents, and a set with the digest of
+another instance. The consumption cases are a proposal with no consumption, a changed value, type, version, and
 label, a replay, another agent, an approval past its end, a restore, a crash before the commit, a revocation, and a
 change of the mark before the commit. The threshold cases are a cost at the threshold with no approval, a type with no
 cost field, a cost over the threshold with no consumption, an approval of one cost for an operation of another cost,
 and a charge that is not the cost of the operation. A test of the route set runs the same journey through
-`POST /approvals` with a declared type, a value outside its kind, and a version that the site does not declare.
+`POST /approvals` with a declared type, a value outside its kind, and a version that the site does not declare, and
+approves a set of two from one page link. The approval component shows a set of two cards in Chrome, Firefox, and
+Safari ([portable page cases](portable-core.md#the-page-cases)).
 
 On 2026-12-01, before typed operations, a person ran the [operation approval
 example](operation-approval-example.md) on this Mac (macOS 27.2.1) with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127. The Chrome bundle

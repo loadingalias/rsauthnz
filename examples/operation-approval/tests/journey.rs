@@ -25,7 +25,7 @@ use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
-use support::{Owner, WEEK};
+use support::{Owner, WEEK, member};
 
 const START: u64 = 1_800_000_000;
 
@@ -149,10 +149,10 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
         assert!(review.contains(shown), "{review}");
     }
     let approval = site.owner.approval(&review, &site.owner.passkey);
-    let approve = format!("/approvals/approve?instance={instance}");
+    let approve = format!("/approvals/approve?set={}", member(&review, "set"));
     assert_eq!(
         site.owner.browser.accepted(&site.router, &approve, &approval).await,
-        "{}"
+        format!(r#"{{"instances":["{instance}"]}}"#)
     );
     agent.wait(instance).await.expect("the approval");
 
@@ -243,7 +243,8 @@ async fn the_owner_denies_a_payment_and_the_agent_stops() {
         panic!("the bank asks the owner to approve a payment over the threshold");
     };
     let instance = asked.instance.as_str();
-    let body = format!(r#"{{"instance":"{instance}"}}"#);
+    let review = site.owner.review(&site.router, instance).await;
+    let body = format!(r#"{{"set":"{}"}}"#, member(&review, "set"));
     let denied = site
         .owner
         .browser

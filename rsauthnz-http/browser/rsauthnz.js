@@ -243,23 +243,22 @@ export const denyClient = async (query = location.search) =>
 
 const seconds = (date) => Math.floor(date.getTime() / 1000);
 
-/** The pending operation approval `instance` (from `?instance=` of this page) for its owner: `{ instance, agent,
- * audience, action, resource, operation, expires, options }`. Render each field of `operation` with its label, as
- * text, before the approval. */
-export const approvalReview = (instance = new URLSearchParams(location.search).get("instance")) =>
-  post("/approvals/review", { instance }, undefined, "restart");
+/** The pending operation approvals of the query of this page, `?instance=` once for each, for their owner: `{ agent,
+ * expires, set, operations, options }`. Render each field of each `operation` with its label, as text, before the
+ * approval. */
+export const approvalReview = (query = location.search) => post("/approvals/review", { query }, undefined, "restart");
 
-/** Approves the operation of `review`, the answer of `approvalReview`, with a passkey and user verification. */
+/** Approves the operations of `review`, the answer of `approvalReview`, with one passkey assertion and user
+ * verification: `{ instances }`, each approved one. */
 export async function approvalApprove(review, { signal } = {}) {
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(review.options);
   const credential = await navigator.credentials.get({ publicKey, signal });
-  return change(`/approvals/approve?instance=${review.instance}`, credential.toJSON(), { signal });
+  return change(`/approvals/approve?set=${review.set}`, credential.toJSON(), { signal });
 }
 
-/** Denies the operation of `review`, the answer of `approvalReview`. The agent gets no approval, and each new request
- * of the agent refuses until the end of its cool-down. */
-export const approvalDeny = (review, { signal } = {}) =>
-  change("/approvals/deny", { instance: review.instance }, { signal });
+/** Denies the operations of `review`, the answer of `approvalReview`. The agent gets no approval, and each new
+ * request of the agent refuses until the end of its cool-down. */
+export const approvalDeny = (review, { signal } = {}) => change("/approvals/deny", { set: review.set }, { signal });
 
 /** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
  * session of the account ends, and the code too: give the person a new one. */

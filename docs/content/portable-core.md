@@ -226,6 +226,7 @@ set does. The command expects these lines in `xtask/portable/page.txt`:
 | --- | --- |
 | `approval card` | The title, then each label with the HTML of its value: a field of each kind, an amount and a count above 2^53 − 1 in exact digits, and a text with markup as escaped text. The card sets `time-zone="UTC"`, because Safari under `safaridriver` takes the zone of the Mac |
 | `approval card text` | The card holds only the title, the labels, and the values |
+| `approval set` | A review of a set of two operations shows two cards. Each card has its own title, and the title labels the card |
 | `approval status`, `approval button` | The end of the request, and the button of the approval |
 | `approval card refusal` | No card and no button for an amount as a JSON number, a choice past its labels, a time past the range of a JavaScript `Date`, and an unknown kind |
 | `logout` | The [provider sign-out](provider-sign-in.md#send-the-person-to-the-provider) adapter submits one POST. The page checks all four fields and the action URL before navigation. |

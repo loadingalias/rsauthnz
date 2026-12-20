@@ -17,7 +17,7 @@ Start with the [quickstart](quickstart.md). Each page has one job.
 
 - [Enroll an agent](agent-enrollment.md)
 - [Grant an agent access](grants.md)
-- [Approve one operation of an agent](operation-approval.md)
+- [Approve the operations of an agent](operation-approval.md)
 - [Sign the requests of an agent](http-signatures.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
 - [Issue access tokens to an MCP client](bearer-bridge.md)

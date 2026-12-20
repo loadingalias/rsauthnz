@@ -10,6 +10,7 @@ approval card: Settles = December 2, 2026 at 2:30:05 PM UTC
 approval card: Reference = <q>Rent for December</q> <small>from the request</small>
 approval card: Note = <q>&lt;img src=x onerror="alert(1)"&gt;&lt;b&gt;bold&lt;/b&gt; &amp; more</q> <small>from the request</small>
 approval card text: ok only the title, the labels, and the values
+approval set: Payment, Transfer, each card labelled by its own title
 approval status: This request ends at December 2, 2026 at 2:35:00 PM UTC.
 approval buttons: Approve with a passkey, Deny
 approval card refusal number: ok no card and no button
