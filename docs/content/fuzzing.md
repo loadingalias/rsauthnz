@@ -14,6 +14,7 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `passkey` | `passkey::Response::parse`, `RelyingParty::verify`, `passkey::Assertion::parse` | A response over 64 KiB refuses |
 | `jose` | `jose::Profile::verify_jwt`, `jose::Profile::with_key_set` | A token over `jose::TOKEN_BYTES_MAX` refuses with `Error::Limit`. A key set over 128 KiB refuses |
 | `document` | `bridge::Document::parse` | A client metadata document over `bridge::DOCUMENT_BYTES_MAX` refuses with `DocumentError::Size`. Each input is also a client identifier |
+| `cache_control` | The `max_age` reader of the [HTTPS fetch](bearer-bridge.md#use-the-https-fetch) | A quoted extension cannot change the lifetime of a document. The reader also gets each input as a field value |
 | `federation` | `oidc::RelyingParty::install` | A statement over `jose::TOKEN_BYTES_MAX` refuses. The target signs JSON inputs at each position in a direct chain. |
 | `user_info` | `oidc::UserInfo::finish` | A body over `oidc::USER_INFO_BYTES_MAX` gives `Error::Claims`. A successful response gives only `Assertion::UserInfo` and no authentication time. |
 | `device` | `oidc::DeviceRequest::finish` | A device authorization reply over `oidc::DEVICE_RESPONSE_BYTES_MAX` refuses with `Error::Malformed`. Each input gets a committed device start. |
@@ -159,6 +160,7 @@ approval of the owner.
 | `cose`, `credential` | A credential of the credential format, from `credential::Draft` and its commit, and a `COSE_Key`. The Ed25519 key of the secret `[1; 32]` signed the credential; `fuzz/src/lib.rs` holds its public key |
 | `jose` | A JWT from `jose::signing_input` and `jose::compact`, signed by the same key, and a JWK set of the key |
 | `document` | A client metadata document with no client authentication, and one of `private_key_jwt` with an Ed25519 key in `jwks` |
+| `cache_control` | A quoted extension with an escaped quote, commas and a second `max-age` inside the quotes |
 | `federation` | A provider configuration, anchor configuration and delegation with [federation policy](provider-sign-in.md#use-federation-trust) |
 | `user_info` | An [OAuth user response](provider-sign-in.md#get-the-oauth-user) with a numeric ID, a login name and an email address |
 | `device` | A [device authorization reply](provider-sign-in.md#sign-in-without-a-browser-on-the-device) with a verification address, two codes, lifetime and polling interval |

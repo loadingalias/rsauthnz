@@ -148,31 +148,58 @@ authentication:
 {"client_id":"https://agent.example/oauth/client.json","client_name":"Build agent","redirect_uris":["http://127.0.0.1:33418/callback"]}
 ```
 
-On the short path, give `Auth` a fetch of your host:
+### Use the HTTPS fetch
+
+Enable the `tokio` feature of `rsauthnz-rsnetwork` for a Tokio runtime with I/O and time enabled.
+Create one fetch at startup and give it to the builder that has your bridge configuration.
 
 ```rust
-use rsauthnz::auth::DocumentBody;
+use rsauthnz_rsnetwork::documents::Fetch;
 
-let builder = builder.documents(|url| {
-    let url = url.to_owned();
-    async move {
-        // Your HTTP client, under your egress policy. `None` for each failure.
-        let answer = fetch_json(&url).await.ok()?;
-        Some(DocumentBody { bytes: answer.body, max_age: answer.max_age })
-    }
-});
+let fetch = Fetch::new()?;
+let builder = builder.documents(move |url| fetch.tokio(url));
 ```
 
-The fetch is your I/O, so your host owns its egress policy. Give the bridge a body only after the fetch completes:
+For movable rsasync on Linux or macOS, enable the `rsasync` feature. Configure receive buffers and the blocking service.
+Get the service from your runtime handle.
 
-- Follow no redirect, and reach no special-use address ([RFC 6890](https://www.rfc-editor.org/rfc/rfc6890)), such as a
-  loopback or private address of your network.
+```rust
+use rsauthnz_rsnetwork::documents::Fetch;
+
+let service = handle.blocking().ok_or("enable the rsasync blocking service")?.clone();
+let fetch = Fetch::new()?;
+let builder = builder.documents(move |url| fetch.rsasync(&service, url));
+```
+
+`Fetch::new()` reads the system roots once. To replace them, use
+`Fetch::with_trust(rsnetwork::tls::Trust::Roots(&roots))` with your DER certificates. Rebuild the fetch when the roots change.
+If construction fails, check the roots before you start the site.
+
+The default mode, `Egress::Public`, rejects the whole DNS answer if any address is special or outside public unicast.
+The fetch checks up to 16 addresses. A longer list fails before the connection.
+For local development only, declare `let mut fetch` and set `fetch.egress` to `rsauthnz_rsnetwork::documents::Egress::Loopback`.
+Then every address must be a loopback address. Both modes check the certificate against the original host name.
+
+The fetch sends one HTTPS GET over HTTP/1.1 and accepts only an uncompressed body.
+`fetch.timeout` defaults to five seconds for DNS, TCP, TLS, and the complete response together.
+The deadline stops the wait. A system lookup that still runs keeps its place until it ends.
+
+### Supply your own fetch
+
+Give `builder.documents` a `Send + Sync + 'static` function from `&str` to a `Send + 'static` future.
+The future gives `Option<rsauthnz::auth::DocumentBody>`. Apply the same rules as the public fetch.
+
+- Reject the [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/) and
+  [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/) special-purpose addresses of
+  [RFC 6890](https://www.rfc-editor.org/rfc/rfc6890). Check all addresses of the name.
+  Connect only to a checked address from that lookup. Follow no redirect.
 - Send `Accept: application/json` and no cookie.
 - Read at most 5 KiB (`bridge::DOCUMENT_BYTES_MAX`), and end at a deadline that covers the body and its decoding.
 - Give `Some(DocumentBody)` only for a `200` answer whose framing, content decoding, and integrity checks passed. Give
-  the `max-age` of its `Cache-Control` field. A truncated body is `None`, also when it starts with complete JSON.
+  the [`max-age`](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.1) of its `Cache-Control` field.
+  Return `None` for each failure, including a truncated body that starts with complete JSON.
 
-`Auth` keeps the checked documents:
+### How the bridge caches documents
 
 | Rule | Value |
 | --- | --- |

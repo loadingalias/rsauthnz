@@ -706,10 +706,14 @@ dependencies = [
 name = "rsauthnz-rsnetwork"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "rsasync",
  "rsauthnz",
  "rsauthnz-conformance",
  "rscrypto",
  "rsnetwork",
+ "rsnetwork-rsasync",
+ "rsnetwork-tokio",
+ "tokio",
 ]
 
 [[package]]

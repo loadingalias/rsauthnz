@@ -75,3 +75,11 @@ Start with the [quickstart](quickstart.md). Each page has one job.
 - [Vocabulary](vocabulary.md)
 - [Check the design models](design-models.md)
 - [Fuzz the parsers](fuzzing.md)
+
+## Nightly features
+
+Use the toolchain in `rust-toolchain.toml`.
+
+- `random` gives the core and the [native CLI](native-cli-example.md) the system source of randomness.
+- `allocator_ext` lets the [HTTPS fetch](bearer-bridge.md#use-the-https-fetch) use `Box::try_new` for each pending TCP connection.
+  If allocation fails, the fetch returns `None`.

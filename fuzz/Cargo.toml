@@ -71,6 +71,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "cache_control"
+path = "fuzz_targets/cache_control.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "x509"
 path = "fuzz_targets/x509.rs"
 test = false
