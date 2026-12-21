@@ -1,28 +1,17 @@
 # rsauthnz
 
-**DO NOT USE IN PRODUCTION.**
+**Do not use in production.** The API can change before release.
 
-rsauthnz is authentication and authorization for Rust services: for people, and for the agents
-that they own. People sign in with passkeys. A person grants an agent named actions on named
-resources until a set time, and can revoke the grant at once. All cryptography comes from rscrypto,
-with post-quantum signatures by default. It needs no specific web framework, runtime, or database.
+rsauthnz gives Rust services passkey sign-in, sessions, account recovery, and access control for agents.
+Each person chooses what their agents can do, on which resources, and for how long. They can revoke access at any time.
 
-rsauthnz is in development. Each release can change the API.
+Start with [Passkeys and sessions](docs/content/quickstart.md) or browse the [guides](docs/content/README.md).
 
-Start with [Quickstart: passkeys and sessions](docs/content/quickstart.md).
-
-rsauthnz is one part of a family of Rust libraries:
-[rscrypto](https://github.com/loadingalias/rscrypto) (cryptography),
-[rsasync](https://github.com/loadingalias/rsasync) (runtime),
-[rsnetwork](https://github.com/loadingalias/rsnetwork) (networking),
-rsauthnz (auth), and
-[rscodec](https://github.com/loadingalias/rscodec) (codecs).
+The core leaves the web framework, runtime, and database to your application.
+It uses [rscrypto](https://github.com/loadingalias/rscrypto) and defaults to
+[hybrid signatures](docs/content/profiles.md) for credentials it issues.
 
 ## License
 
-We license the code in this repository under [Apache-2.0](LICENSE).
-This includes the core library and the PostgreSQL binding.
-You can use the library in a commercial service.
-
-We license our multi-tenant server and management console separately.
-This repository contains neither product.
+[Apache-2.0](LICENSE) covers this repository, including the PostgreSQL binding, and permits commercial use.
+The multi-tenant server and management console have separate licenses and live outside this repository.

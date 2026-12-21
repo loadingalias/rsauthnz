@@ -150,8 +150,8 @@ authentication:
 
 ### Use the HTTPS fetch
 
-Enable the `tokio` feature of `rsauthnz-rsnetwork` for a Tokio runtime with I/O and time enabled.
-Create one fetch at startup and give it to the builder that has your bridge configuration.
+Create one `rsauthnz-rsnetwork` fetch per bridge at startup. It shares the trust roots and memory budget across requests.
+Use the `tokio` feature with I/O and time enabled. We tested Tokio on Linux x86_64, macOS arm64, and Windows x86_64.
 
 ```rust
 use rsauthnz_rsnetwork::documents::Fetch;
@@ -160,8 +160,8 @@ let fetch = Fetch::new()?;
 let builder = builder.documents(move |url| fetch.tokio(url));
 ```
 
-For movable rsasync on Linux or macOS, enable the `rsasync` feature. Configure receive buffers and the blocking service.
-Get the service from your runtime handle.
+For the movable pool, enable the `rsasync` feature, receive buffers, and the blocking service.
+We tested this path on Linux x86_64 and macOS arm64.
 
 ```rust
 use rsauthnz_rsnetwork::documents::Fetch;
@@ -171,18 +171,18 @@ let fetch = Fetch::new()?;
 let builder = builder.documents(move |url| fetch.rsasync(&service, url));
 ```
 
-`Fetch::new()` reads the system roots once. To replace them, use
-`Fetch::with_trust(rsnetwork::tls::Trust::Roots(&roots))` with your DER certificates. Rebuild the fetch when the roots change.
+`Fetch::new()` reads the system roots once. To replace them, pass your DER certificates to
+`Fetch::with_trust(rsnetwork::tls::Trust::Roots(&roots))`. Rebuild the fetch when the roots change.
 If construction fails, check the roots before you start the site.
 
-The default mode, `Egress::Public`, rejects the whole DNS answer if any address is special or outside public unicast.
-The fetch checks up to 16 addresses. A longer list fails before the connection.
-For local development only, declare `let mut fetch` and set `fetch.egress` to `rsauthnz_rsnetwork::documents::Egress::Loopback`.
-Then every address must be a loopback address. Both modes check the certificate against the original host name.
-
-The fetch sends one HTTPS GET over HTTP/1.1 and accepts only an uncompressed body.
-`fetch.timeout` defaults to five seconds for DNS, TCP, TLS, and the complete response together.
-The deadline stops the wait. A system lookup that still runs keeps its place until it ends.
+- **Destination.** `Egress::Public` accepts only public unicast addresses outside the special-purpose ranges.
+  One refused address or more than 16 addresses stops the request. The fetch connects directly to a checked address.
+- **Local development.** Declare `let mut fetch` and set `fetch.egress` to `rsauthnz_rsnetwork::documents::Egress::Loopback`.
+  Every address must then be loopback. Both modes check the certificate against the original host name.
+- **Request.** The fetch sends one HTTP/1.1 GET over TLS without cookies. It follows no redirect.
+  Only a complete, uncompressed `200` response of at most 5 KiB gives a body and its optional `max-age`.
+- **Deadline.** `fetch.timeout` defaults to five seconds for DNS, TCP, TLS, and the entire response.
+  At the deadline the wait ends. A pending system lookup keeps its place until it ends.
 
 ### Supply your own fetch
 

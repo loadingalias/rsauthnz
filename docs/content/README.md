@@ -1,10 +1,9 @@
 # rsauthnz documentation
 
-Start with the [quickstart](quickstart.md). Each page has one job.
+**Do not use in production.** Start with [Passkeys and sessions](quickstart.md) to run a local site.
 
 ## People
 
-- [Quickstart: passkeys and sessions](quickstart.md)
 - [Register a passkey and sign in](passkeys.md)
 - [Keep a browser session](sessions.md)
 - [Manage accounts](accounts.md)
@@ -21,6 +20,7 @@ Start with the [quickstart](quickstart.md). Each page has one job.
 - [Sign the requests of an agent](http-signatures.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
 - [Issue access tokens to an MCP client](bearer-bridge.md)
+- [Fetch client metadata over HTTPS](bearer-bridge.md#use-the-https-fetch)
 
 ## CLIs and workloads
 
@@ -78,7 +78,7 @@ Start with the [quickstart](quickstart.md). Each page has one job.
 
 ## Nightly features
 
-Use the toolchain in `rust-toolchain.toml`.
+Use the toolchain in [rust-toolchain.toml](../../rust-toolchain.toml).
 
 - `random` gives the core and the [native CLI](native-cli-example.md) the system source of randomness.
 - `allocator_ext` lets the [HTTPS fetch](bearer-bridge.md#use-the-https-fetch) use `Box::try_new` for each pending TCP connection.

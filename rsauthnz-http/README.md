@@ -1,14 +1,9 @@
 # rsauthnz-http
 
-**DO NOT USE IN PRODUCTION.**
+**Do not use in production.** The API can change before release.
 
-rsauthnz-http is the HTTP binding of rsauthnz on the values of the `http` crate: origin and CSRF
-checks, cookies, JSON bodies, redirects, safe error responses, and the HTTP message signatures of
-an agent. It needs no web framework,
-server, or runtime.
+`rsauthnz-http` serves [rsauthnz](../README.md) routes with `http` requests and responses.
+For [browser state changes](../docs/content/http-binding.md#the-state-change-check), it checks `Origin` and `Sec-Fetch-Site`.
+It also manages cookies and redirects and verifies agent request signatures. Use your own framework and runtime.
 
-rsauthnz-http is in development. Each release can change the API.
-
-rsauthnz-http is a crate of [rsauthnz](https://github.com/loadingalias/rsauthnz).
-
-License: Apache-2.0.
+[Quickstart](../docs/content/quickstart.md) · [HTTP routes](../docs/content/http-binding.md) · [Apache-2.0](../LICENSE)

@@ -1,49 +1,42 @@
 # Quickstart: passkeys and sessions
 
-This page gives the shortest path to a site where a person signs up with a passkey, signs in, sees the session, and
-signs out. The server is one `Auth` value and the route set of `rsauthnz-http`, mounted on axum. The page is one HTML
-file that calls the browser adapter. The code is the package `examples/quickstart` of the repository.
-
-`Auth` keeps the ceremony state for one use, requires user verification at registration, writes each change and its
-audit record in one commit, and sets the session cookie only after that commit. Its parts are explained in
-[What `Auth` does](#what-auth-does).
+Run a local site, register a passkey, sign in, and sign out.
+The [example](../../examples/quickstart) uses one `Auth` instance, the HTTP routes on axum, and one HTML page.
+The server keeps accounts in memory. A restart removes them.
 
 ## Before you start
 
-- A checkout of the repository, and the nightly toolchain that its `rust-toolchain.toml` pins. rsauthnz has no
-  crates.io release yet.
-- A browser with a passkey provider, such as Chrome with a platform authenticator. Safari omits the `__Host-` session
-  cookie on `http://localhost` ([Run the web example](web-example.md#use-https-on-localhost) gives the HTTPS setup).
-- A new, empty directory to run the server in. The server keeps its site secret there.
+- Use a checkout and the Rust nightly in [rust-toolchain.toml](../../rust-toolchain.toml).
+- Use a browser with a passkey provider, such as Chrome with a platform authenticator.
+  For Safari, [use HTTPS on localhost](web-example.md#use-https-on-localhost). Safari omits the `__Host-` session cookie over HTTP.
 
 ## Run it
 
-1. In the new directory, make the directory of the site secret. Only your user can read it:
+1. In a Unix shell, build from the checkout root so rustup selects the pinned nightly.
+   These commands use Cargo's default target directory.
 
    ```sh
-   mkdir -m 700 secrets
+   cargo build --locked -p quickstart
+   server="$PWD/target/debug/quickstart"
    ```
 
-2. From the same directory, start the server. Replace `<checkout>` with the path of the repository:
+2. In the same shell, start the server with a private directory for the site secret.
 
    ```sh
-   cargo run --locked --manifest-path <checkout>/Cargo.toml -p quickstart
+   site=$(mktemp -d)
+   mkdir -m 700 "$site/secrets"
+   (cd "$site" && "$server")
    ```
 
-3. Open `http://localhost:8080`. Enter a name, such as `alice`, and select **Sign up**. Make the passkey in the
-   provider. The page still shows `Signed out`: a sign-up opens no session.
-4. Select **Sign in with a passkey**, and pick the passkey. The page shows `Signed in as alice`.
+3. Open `http://localhost:8080`. Enter `alice`, select **Sign up**, and create a passkey.
+   The page still shows `Signed out`. Registration opens no session.
+4. Select **Sign in with a passkey** and choose the passkey. The page shows `Signed in as alice`.
 5. Select **Sign out**. The page shows `Signed out`.
+6. Press Ctrl+C to stop the server. Delete the directory that `echo "$site"` shows.
+   Remove the test passkey from the provider.
 
-The store is in memory, so a restart of the server loses each account. The site secret stays in `secrets`. Delete the
-directory when you finish.
-
-After a restart, a sign-in with an earlier passkey refuses, and the page shows `rsauthnz: refuse (403)`. The provider
-keeps the passkey, because the server cannot prove that it never had it. Delete the passkey in the provider, and sign
-up again.
-
-For two to three seconds after the server starts, a sign-in waits: the store accepts no sign-in challenge from before
-its start. The browser adapter asks again after each `Retry-After`, so the person sees only a short wait.
+Sign-in can take two to three seconds just after startup. The browser adapter waits for `Retry-After`.
+If an old passkey gives `rsauthnz: refuse (403)` after a restart, delete that passkey and sign up again.
 
 ## The server
 
@@ -136,12 +129,11 @@ recovery of a refusal ([Use the browser adapter](browser-adapter.md)).
 
 ## Use it in your own project
 
-rsauthnz has no crates.io release yet, so a project takes it from a checkout of the repository.
+Use a local checkout until the first crates.io release. Start with a new Rust binary project.
 
-1. Copy `rust-toolchain.toml` and `Cargo.lock` of the checkout into the project. The toolchain file selects the
-   nightly that rsauthnz needs. The lock holds the tested commits of rsasync and the other Git dependencies: without
-   it, Cargo takes their current `main`.
-2. Give the project the dependencies of the quickstart. Replace `<checkout>` with the path of the repository:
+1. Copy `rust-toolchain.toml` and `Cargo.lock` from the checkout into the new project.
+   They select the tested nightly and Git revisions. Keep the lockfile of an existing application.
+2. Set these dependencies in `Cargo.toml`. Replace `<checkout>` with the absolute path of the checkout.
 
    ```toml
    [dependencies]
@@ -153,7 +145,8 @@ rsauthnz has no crates.io release yet, so a project takes it from a checkout of 
    tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
    ```
 
-3. Copy `src/main.rs` and `index.html` of `examples/quickstart`, and run `cargo run` in the project.
+3. Copy `examples/quickstart/src/main.rs` to `src/main.rs` and `examples/quickstart/index.html` to the project root.
+4. From the project root, run `mkdir -m 700 secrets` and then `cargo run`. Keep `secrets/` out of Git.
 
 ## Manage the sessions
 
