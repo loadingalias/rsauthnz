@@ -72,7 +72,7 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
     );
 }
 
-/// Contract (`Ack_bad` of the publication model of Station): the revocation of a grant with an open hold replies
+/// Contract (`Ack_bad` of a publication model): the revocation of a grant with an open hold replies
 /// `Pending` with that hold and its deadline, so the human does not see the revocation as complete while the
 /// application can still commit the effect. After the capture, and after the deadline of an unsettled hold, the lookup
 /// replies `Done`. A new memory store loses its records at each start, so its acknowledgements wait 300 s after the
@@ -122,7 +122,7 @@ fn a_revocation_waits_for_each_open_hold_of_the_grant() {
     assert_eq!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Done));
 }
 
-/// Contract (`Policy_bad` of the publication model of Station): after a policy change, the acknowledgement names each
+/// Contract (`Policy_bad` of a publication model): after a policy change, the acknowledgement names each
 /// open hold that checked the earlier version, so the administrator does not see the change as complete while the
 /// application can still commit such an effect. A hold of the current version does not hold it up. The change is a
 /// server of the same store that starts with the next version.

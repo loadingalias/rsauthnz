@@ -1,5 +1,5 @@
 //! The holds of a budget for an operation whose effect commits in a store of the application, such as a release of a
-//! package registry: the histories of the publication model of Station on the memory binding. A hold counts against
+//! package registry: the histories of a publication model on the memory binding. A hold counts against
 //! the budget, the application commits or refuses before its deadline, and then it captures or voids the hold.
 
 use rsauthnz::grant::hold::{self, Settle};
