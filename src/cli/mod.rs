@@ -305,26 +305,18 @@ pub async fn prove(
 /// digest of the canonical CBOR form `["rsauthnz.cli.challenge.1", issuer, subject]`. A restore ends each record of the
 /// kind, so a challenge from before a restore refuses after it.
 pub(crate) fn key(issuer: &Id<Authority>, subject: &Id<Human>) -> Key {
-    let form = Value::Array(vec![Value::Text(CHALLENGE_FORM), issuer.to_cbor(), subject.to_cbor()]);
-    let form = cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value");
-    Kind::SignIn
-        .key(&crypto::sha256(&form))
-        .expect("a key of 33 bytes is valid")
+    Kind::SignIn.form_key(&[Value::Text(CHALLENGE_FORM), issuer.to_cbor(), subject.to_cbor()])
 }
 
 /// The key of the challenge record of the CLI binding `binding` of an account from `issuer`: [`Kind::SignIn`] with the
 /// SHA-256 digest of the canonical CBOR form `["rsauthnz.cli.challenge.1", issuer, binding]`. An account can have
 /// several CLIs, so each binding has its own record.
 pub(crate) fn binding_key(issuer: &Id<Authority>, binding: &Key) -> Key {
-    let form = Value::Array(vec![
+    Kind::SignIn.form_key(&[
         Value::Text(CHALLENGE_FORM),
         issuer.to_cbor(),
         Value::Bytes(binding.as_bytes()),
-    ]);
-    let form = cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value");
-    Kind::SignIn
-        .key(&crypto::sha256(&form))
-        .expect("a key of 33 bytes is valid")
+    ])
 }
 
 /// The form of a challenge record: `["rsauthnz.cli.challenge.1", challenge]`. The end of the record is the end of the

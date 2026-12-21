@@ -1620,23 +1620,13 @@ impl Reference {
 /// The key of the reference token with the handle `handle` of `authority`: [`Kind::BridgeToken`] with the SHA-256
 /// digest of `["rsauthnz.bridge.reference.1", authority, handle]`. The store holds no handle at this key.
 fn reference_key(authority: &Id<Authority>, handle: &[u8; HANDLE_BYTES]) -> Key {
-    let digest = crypto::sha256(&encode(&[
-        Value::Text(REFERENCE_FORM),
-        authority.to_cbor(),
-        Value::Bytes(handle),
-    ]));
-    Kind::BridgeToken.key(&digest).expect("a key of 33 bytes is valid")
+    Kind::BridgeToken.form_key(&[Value::Text(REFERENCE_FORM), authority.to_cbor(), Value::Bytes(handle)])
 }
 
 /// The key of the refresh family `family` of `authority`: [`Kind::BridgeRefresh`] with the SHA-256 digest of
 /// `["rsauthnz.bridge.refresh.1", authority, family]`.
 fn family_key(authority: &Id<Authority>, family: &[u8; FAMILY_BYTES]) -> Key {
-    let digest = crypto::sha256(&encode(&[
-        Value::Text(FAMILY_FORM),
-        authority.to_cbor(),
-        Value::Bytes(family),
-    ]));
-    Kind::BridgeRefresh.key(&digest).expect("a key of 33 bytes is valid")
+    Kind::BridgeRefresh.form_key(&[Value::Text(FAMILY_FORM), authority.to_cbor(), Value::Bytes(family)])
 }
 
 impl Bridge {

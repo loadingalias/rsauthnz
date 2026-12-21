@@ -1954,15 +1954,7 @@ impl RelyingParty {
     /// The key of the transaction of `state`: [`Kind::Login`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.oidc.login.3", authority, state]`.
     fn login_key(&self, state: &[u8; 43]) -> Key {
-        let form = Value::Array(vec![
-            Value::Text(LOGIN_FORM),
-            self.authority.to_cbor(),
-            Value::Bytes(state),
-        ]);
-        let form = cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value");
-        Kind::Login
-            .key(&crypto::sha256(&form))
-            .expect("a key of 33 bytes is valid")
+        Kind::Login.form_key(&[Value::Text(LOGIN_FORM), self.authority.to_cbor(), Value::Bytes(state)])
     }
 }
 

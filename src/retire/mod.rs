@@ -33,7 +33,7 @@ use rscrypto::ChaCha20Rng;
 
 use crate::authz;
 use crate::cbor::{self, Value};
-use crate::crypto::{self, Algorithm, Authentication, Primitive};
+use crate::crypto::{Algorithm, Authentication, Primitive};
 use crate::id::{Action, Authority, AuthorityVersion, Id};
 use crate::limits::Limits;
 use crate::store::driver::{self, Driver, Plan};
@@ -288,14 +288,7 @@ impl Retired {
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn key(authority: &Id<Authority>) -> Key {
-    let form = cbor::encode(
-        &Value::Array(vec![Value::Text(FORM), authority.to_cbor()]),
-        Limits::FORM,
-    )
-    .expect("the form of an identifier has no map and no simple value");
-    Kind::Retired
-        .key(&crypto::sha256(&form))
-        .expect("a key of 33 bytes is valid")
+    Kind::Retired.form_key(&[Value::Text(FORM), authority.to_cbor()])
 }
 
 /// The retired set of the record `record` of the key of [`key`], as a read gives it: the empty set for no record.

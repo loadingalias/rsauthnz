@@ -500,6 +500,12 @@ impl Kind {
         Ok(self.key(&crypto::sha256(&form)).expect("a key of 33 bytes is valid"))
     }
 
+    /// The key of [`Self::digest`] for a record form of this crate, which holds typed values only.
+    pub(crate) fn form_key(self, form: &[Value<'_>]) -> Key {
+        self.digest(form)
+            .expect("a record form of this crate has no map and no simple value")
+    }
+
     /// The kind of the record `key`, or `None` for a key that [`Kind::key`] did not make.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).

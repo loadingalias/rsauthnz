@@ -633,18 +633,11 @@ impl fmt::Debug for Draft {
 
 /// The key of the issuance record of `serial` under the key `issuer`.
 fn record_key(issuer: &PublicKey, serial: &[u8]) -> Key {
-    let form = cbor::encode(
-        &Value::Array(vec![
-            Value::Text(RECORD_FORM),
-            Value::Bytes(&issuer.to_bytes()),
-            Value::Bytes(serial),
-        ]),
-        Limits::FORM,
-    )
-    .expect("the form has no map and no simple value");
-    Kind::Credential
-        .key(&crypto::sha256(&form))
-        .expect("a key of 33 bytes is valid")
+    Kind::Credential.form_key(&[
+        Value::Text(RECORD_FORM),
+        Value::Bytes(&issuer.to_bytes()),
+        Value::Bytes(serial),
+    ])
 }
 
 /// Verifies `signature` over `message` with `key`.

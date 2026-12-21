@@ -1761,12 +1761,11 @@ impl Agents {
     /// The key of the request of `code`: [`Kind::AgentEnrollment`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.agent.enrollment.2", authority, locator]`, where `locator` is the first 4 letters of the code.
     fn request_key(&self, code: &UserCode) -> Key {
-        let digest = crypto::sha256(&encode(&[
+        Kind::AgentEnrollment.form_key(&[
             Value::Text(REQUEST_FORM),
             self.authority.to_cbor(),
             Value::Bytes(code.locator()),
-        ]));
-        Kind::AgentEnrollment.key(&digest).expect("a key of 33 bytes is valid")
+        ])
     }
 
     /// A new agent identifier of the authority from 16 random bytes of `random`.
@@ -1924,12 +1923,7 @@ impl Agents {
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.agent.4", authority, agent]`.
     fn agent_key(&self, agent: &Id<Agent>) -> Key {
-        let digest = crypto::sha256(&encode(&[
-            Value::Text(AGENT_FORM),
-            self.authority.to_cbor(),
-            agent.to_cbor(),
-        ]));
-        Kind::Agent.key(&digest).expect("a key of 33 bytes is valid")
+        Kind::Agent.form_key(&[Value::Text(AGENT_FORM), self.authority.to_cbor(), agent.to_cbor()])
     }
 
     /// The version of a record of the authority: a counter, then the identity of the new state. The identity makes each
@@ -2154,10 +2148,5 @@ pub type Failure<E> = crate::store::Failure<Error, E>;
 /// The key of the anchor record of the agents of `owner` under `authority`: [`Kind::Agent`] with the SHA-256 digest of
 /// the canonical CBOR form `["rsauthnz.agent.anchor.1", authority, owner]`. A one stop of the owner writes it.
 pub(crate) fn anchor_key(authority: &Id<Authority>, owner: &Id<Human>) -> Key {
-    let digest = crypto::sha256(&encode(&[
-        Value::Text(ANCHOR_FORM),
-        authority.to_cbor(),
-        owner.to_cbor(),
-    ]));
-    Kind::Agent.key(&digest).expect("a key of 33 bytes is valid")
+    Kind::Agent.form_key(&[Value::Text(ANCHOR_FORM), authority.to_cbor(), owner.to_cbor()])
 }

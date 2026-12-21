@@ -653,12 +653,11 @@ impl Authority {
     /// The key of the request of `code`: [`Kind::CliEnrollment`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.local.enrollment.3", authority, locator]`, where `locator` is the first 4 letters of the code.
     fn request_key(&self, code: &UserCode) -> Key {
-        let digest = crypto::sha256(&encode(&[
+        Kind::CliEnrollment.form_key(&[
             Value::Text(REQUEST_FORM),
             self.id.to_cbor(),
             Value::Bytes(code.locator()),
-        ]));
-        Kind::CliEnrollment.key(&digest).expect("a key of 33 bytes is valid")
+        ])
     }
 
     /// The proposal of a check of the user code of the open request `pending` at `key` by the human `actor`, with one
@@ -793,12 +792,7 @@ impl Authority {
     /// The prefix of the CLI bindings of `account`: [`Kind::Credential`] with the SHA-256 digest of the canonical
     /// CBOR form `["rsauthnz.local.cli.2", authority, account]`.
     fn account_prefix(&self, account: &Id<Human>) -> Key {
-        let digest = crypto::sha256(&encode(&[
-            Value::Text(ACCOUNT_FORM),
-            self.id.to_cbor(),
-            account.to_cbor(),
-        ]));
-        Kind::Credential.key(&digest).expect("a key of 33 bytes is valid")
+        Kind::Credential.form_key(&[Value::Text(ACCOUNT_FORM), self.id.to_cbor(), account.to_cbor()])
     }
 
     /// The key of the CLI binding of `account` whose credential has the serial `serial`: the prefix of the account,

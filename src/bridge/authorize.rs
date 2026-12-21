@@ -581,12 +581,7 @@ impl Code {
 /// The key of the record of the code `value` under `authority`: [`Kind::BridgeCode`] with the SHA-256 digest of
 /// `["rsauthnz.bridge.code.1", authority, value]`.
 pub(super) fn code_key(authority: &Id<Authority>, value: &[u8; 32]) -> Key {
-    let digest = crypto::sha256(&encode(&[
-        Value::Text(CODE_FORM),
-        authority.to_cbor(),
-        Value::Bytes(value),
-    ]));
-    Kind::BridgeCode.key(&digest).expect("a key of 33 bytes is valid")
+    Kind::BridgeCode.form_key(&[Value::Text(CODE_FORM), authority.to_cbor(), Value::Bytes(value)])
 }
 
 /// The 32 bytes of the base64url text `text` of 43 characters, or `None`.
