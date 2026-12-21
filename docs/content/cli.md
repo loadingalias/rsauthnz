@@ -117,7 +117,7 @@ A disconnect needs fresh user verification. Without it, the route answers `{"rec
 With a local authority, call `authority.account_clis(store, &access, now)`. To disconnect, submit the proposal and plan
 from `authority.disconnect(store, &fresh, serial, now, operation)`.
 After it commits, the selected CLI cannot receive a challenge, reissue its credential, or complete a pending call.
-Either account recovery policy disconnects all earlier CLIs and ends their unfinished approvals. Each CLI needs a new browser approval after an upgrade from A208.
+Either account recovery policy disconnects all earlier CLIs and ends their unfinished approvals.
 
 ## Make a call
 
