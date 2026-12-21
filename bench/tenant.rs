@@ -101,6 +101,7 @@ pub(crate) fn configured(vault: &Arc<Vault>, clients: usize) -> Builder {
             id: format!("client-{index:02}"),
             name: "Example".into(),
             redirects: vec!["https://client.example/callback".into()],
+            jwks: None,
         })
         .collect();
     let resource = Resource {

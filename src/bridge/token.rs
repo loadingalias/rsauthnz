@@ -29,26 +29,27 @@ use rscodec::base64::Profile::{Standard, Url};
 use rscodec::json;
 use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 
-use super::authorize::{Code, code_key, digest};
+use super::authorize::{Code, code_key, digest, grant_failure};
 use super::{
-    ASSERTION_TYPE, Authentication, Bridge, Client, Document, Error, Failure, Format, REQUEST_BYTES_MAX, Resource,
-    URI_BYTES_MAX, details, details_bytes, encode, named, purpose, write_details,
+    ASSERTION_TYPE, Bridge, CLIENT_NAMESPACE, Client, Document, Error, Failure, Format, JWT_BEARER, PREAPPROVE,
+    REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, encode, named, purpose, write_details,
 };
-use crate::agent::{self, Identity};
-use crate::authz::Policy;
+use crate::agent::{self, Anchor, Identity};
+use crate::authz::{self, Policy};
 use crate::cbor::Value;
 use crate::clear::cleared;
 use crate::cose::TrustedKey;
 use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
 use crate::custody::Handle;
 use crate::form;
-use crate::grant::{self, Grant};
-use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::grant::{self, Grant, Permission};
+use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource as ResourceId};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
+use crate::oidc::{CLOCK_SKEW_MAX, IdJag};
 use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::{Insert, Kind, Store};
-use crate::time::Reading;
+use crate::time::{Reading, TimeError};
 use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use crate::{crypto, jose};
 
@@ -59,6 +60,8 @@ const REUSE: &str = "bridge.reuse";
 
 /// The domains of the operation identities of an exchange and of a second use of a code or a refresh token.
 const TOKEN_FORM: &str = "rsauthnz.bridge.token.1";
+/// The domain of the operation identity of a token from an ID-JAG, and of the share of its replay record.
+const ID_JAG_FORM: &str = "rsauthnz.bridge.id-jag.1";
 const REUSE_FORM: &str = "rsauthnz.bridge.reuse.1";
 
 /// The name of the form of a refresh family record, and the domain of its key.
@@ -133,8 +136,9 @@ pub struct Pending {
     format: Format,
     scope: String,
     details: Vec<(String, Vec<String>)>,
-    refresh: RefreshToken,
+    refresh: Option<RefreshToken>,
     bound: bool,
+    plan: Plan,
 }
 
 impl Pending {
@@ -172,6 +176,7 @@ impl Pending {
             details,
             refresh,
             bound,
+            plan,
         } = self;
         let prepared = match unsigned {
             Unsigned::Native(draft) => draft.finish(signature, budget).map_err(Error::Credential)?,
@@ -192,7 +197,7 @@ impl Pending {
             refresh,
             bound,
         };
-        Ok((proposal, Plan::default(), awaiting))
+        Ok((proposal, plan, awaiting))
     }
 }
 
@@ -216,7 +221,7 @@ pub struct Awaiting {
     issued: Duration,
     scope: String,
     details: Vec<(String, Vec<String>)>,
-    refresh: RefreshToken,
+    refresh: Option<RefreshToken>,
     bound: bool,
 }
 
@@ -272,7 +277,7 @@ pub struct Token {
     expires: Duration,
     scope: String,
     details: Vec<(String, Vec<String>)>,
-    refresh: RefreshToken,
+    refresh: Option<RefreshToken>,
     /// Whether a DPoP key binds the token (RFC 9449), so its type is `DPoP`.
     bound: bool,
 }
@@ -292,8 +297,8 @@ impl Token {
 
     /// The JSON body of the token response (RFC 6749, section 5.1): `access_token`, `token_type` `Bearer`, or `DPoP`
     /// for a token that a DPoP key binds (RFC 9449),
-    /// `expires_in` in whole seconds from the issue, `refresh_token`, `scope` when a scope value names a granted
-    /// action, and the granted `authorization_details` (RFC 9396). Send it with `Cache-Control: no-store`. The
+    /// `expires_in` in whole seconds from the issue, `refresh_token` when the grant gives one, `scope` when a scope
+    /// value names a granted action, and the granted `authorization_details` (RFC 9396). Send it with `Cache-Control: no-store`. The
     /// refresh token is written with the secret kernels of rscodec, with data-independent timing.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -312,8 +317,9 @@ impl Token {
                         .str(if self.bound { "DPoP" } else { "Bearer" })?;
                     body.member("expires_in")
                         .u64(self.expires.saturating_sub(self.issued).as_secs())?;
-                    body.member("refresh_token")
-                        .base64url_secret(dit, self.refresh.as_bytes())?;
+                    if let Some(refresh) = &self.refresh {
+                        body.member("refresh_token").base64url_secret(dit, refresh.as_bytes())?;
+                    }
                     if !self.scope.is_empty() {
                         body.member("scope").str(&self.scope)?;
                     }
@@ -422,6 +428,18 @@ impl Family {
     }
 }
 
+/// The inputs of a pre-approval ([`Bridge::preapproved`]): the client, the owner, the ID-JAG, the ceiling of the
+/// permissions that its issuer can pre-approve, the resource, and the anchor of the agents of the owner.
+#[derive(Clone, Copy)]
+struct Preapproval<'a> {
+    client: &'a Client,
+    owner: &'a Id<Human>,
+    id_jag: &'a IdJag,
+    ceiling: &'a [Permission],
+    resource: &'a Resource,
+    anchor: &'a Anchor,
+}
+
 impl Bridge {
     /// Answers the token request `body`, the form body of a `POST` to the token endpoint, with an access token that the
     /// issuer key `issuer` signs in custody, and a new refresh token. The body is form encoding within
@@ -468,11 +486,11 @@ impl Bridge {
     /// `DPoP`), and for a code, the refresh family too: each refresh of that family needs a proof of the same key. The
     /// commit inserts the record of the proof, so a proof serves one token request.
     ///
-    /// `document` is the metadata document of a client that is not configured ([`Self::document_url`]). A client of
-    /// [`Authentication::PrivateKeyJwt`] sends `client_assertion_type` [`ASSERTION_TYPE`] and a `client_assertion` in
-    /// each request, which its document checks ([`Error::Assertion`]) before any other check of the request. The commit
-    /// inserts the record of the assertion too, so an assertion serves one token request. Another client sends no
-    /// assertion.
+    /// `document` is the metadata document of a client that is not configured ([`Self::document_url`]). A client with
+    /// keys, of [`Authentication::PrivateKeyJwt`](super::Authentication::PrivateKeyJwt) or a configured client with [`Client::jwks`], sends
+    /// `client_assertion_type` [`ASSERTION_TYPE`] and a `client_assertion` in each request, which its keys check
+    /// ([`Error::Assertion`]) before any other check of the request. The commit inserts the record of the assertion
+    /// too, so an assertion serves one token request. Another client sends no assertion.
     #[expect(
         clippy::too_many_arguments,
         reason = "the store, the body, the DPoP proof, the document, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
@@ -519,13 +537,12 @@ impl Bridge {
         let (client, document) = form::text(&client)
             .and_then(|id| self.resolve(id, document))
             .ok_or(Error::Client)?;
-        let private = document.filter(|document| document.authentication() == Authentication::PrivateKeyJwt);
-        let asserted = match private {
-            Some(document) => {
+        let asserted = match self.assertion_keys(&client.id, document) {
+            Some(keys) => {
                 let malformed = Error::Assertion(jose::Error::Malformed);
                 (form::text(&assertion_type) == Some(ASSERTION_TYPE)).ok_or(malformed)?;
                 let assertion = form::text(&assertion).ok_or(malformed)?;
-                Some(document.asserted(assertion, &self.issuer, now)?)
+                Some(keys.asserted(assertion, &self.issuer, now)?)
             }
             None => {
                 (assertion_type.is_none() && assertion.is_none()).ok_or(Error::Client)?;
@@ -642,8 +659,265 @@ impl Bridge {
         };
         let bound = bound.as_ref();
         Ok(self.issue(
-            proposal, holder, &grant, resource, issuer, now, random, driver, bound, refresh,
+            proposal,
+            Plan::default(),
+            holder,
+            &grant,
+            resource,
+            issuer,
+            now,
+            random,
+            driver,
+            bound,
+            Some(refresh),
         )?)
+    }
+
+    /// Answers the token request `body` of the JWT bearer grant (RFC 7523) with the ID-JAG `id_jag` of a trusted issuer,
+    /// which the caller checked ([`crate::oidc::Issuer::verify_id_jag`]), for `owner`, the account that the provider
+    /// link of its issuer and subject names (draft-ietf-oauth-identity-assertion-authz-grant-06, section 4.4). `linked`
+    /// are the reads of that link, so an unlink before the commit makes it conflict. The token is an access token that
+    /// the issuer key `issuer` signs, with no refresh token (section 4.4.4).
+    ///
+    /// The client is the `client_id` of the ID-JAG, a client with keys: it sends `client_assertion_type`
+    /// [`ASSERTION_TYPE`] and a `client_assertion`. A `client_id` in the request must name the same client. The resource
+    /// of the ID-JAG is a resource of the bridge. A `cnf` of the ID-JAG needs the DPoP proof `proof` of that key, and
+    /// the key of a proof binds the token. Each owner has one client agent for each client: when its live grant covers
+    /// the resource, the token is within it. With no live
+    /// grant, an issuer with a pre-approval ([`super::Enterprise::preapproval`]) lets the policy decide: it must
+    /// permit [`PREAPPROVE`] for the owner on the client, and the grant takes the permissions of the pre-approval whose
+    /// action a scope of the ID-JAG names, and that the owner holds now, until the end of the permit. That commit
+    /// writes the client agent under `anchor`, the anchor of the agents of the owner, and its grant, with the token.
+    ///
+    /// Each commit inserts the replay records of the ID-JAG, of the client assertion, and of the proof, so each serves
+    /// one token request. Its operation identity is a digest of the `jti`.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the grant, and of a policy decision for each
+    /// permission of a pre-approval.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] and [`Error::GrantType`] for the request. [`Error::Client`] for a client that is not a
+    /// client with keys, and [`Error::Assertion`] for its assertion. [`Error::IdJag`] for an issuer that the bridge does
+    /// not trust, a resource that it does not serve, or another `client_id`. [`Error::Binding`] for a `cnf` that the
+    /// proof does not prove. [`Error::Denied`] with no live grant of the resource and no pre-approval that applies.
+    /// [`Error::IdJagUsed`], [`Error::AssertionUsed`], and [`Error::ProofUsed`] for a spent value. The errors of the
+    /// grant, the time, the driver, the proposal, and the store, as for [`Self::exchange`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the body, the ID-JAG, the owner, its link, its anchor, the proof, the document, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
+    )]
+    pub async fn assert<S: Store>(
+        &self,
+        store: &mut S,
+        body: &[u8],
+        id_jag: &IdJag,
+        owner: &Id<Human>,
+        linked: &[Dependency; 2],
+        anchor: &Anchor,
+        proof: Option<&dpop::Proof>,
+        document: Option<&Document>,
+        issuer: &Handle,
+        policy: &(impl Policy + ?Sized),
+        now: Reading,
+        random: &mut ChaCha20Rng,
+        driver: &mut Driver,
+    ) -> Result<Exchange, Failure<S::Error>> {
+        let latest = now.latest().map_err(Error::Time)?;
+        let names = ["grant_type", "client_id", "client_assertion_type", "client_assertion"];
+        let [grant_type, named, assertion_type, assertion] =
+            form::parameters(body, names, REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
+        (form::text(&grant_type) == Some(JWT_BEARER)).ok_or(Error::GrantType)?;
+        let enterprise = self
+            .enterprise(&id_jag.issuer)
+            .ok_or(Error::IdJag(jose::Error::Issuer))?;
+        let client_id = &*id_jag.client;
+        let named_valid = named.is_none() || form::text(&named) == Some(client_id);
+        named_valid.ok_or(Error::IdJag(jose::Error::Claims))?;
+        // The client authenticates (section 4.4): the bridge takes no ID-JAG from a public client.
+        let (client, document) = self.resolve(client_id, document).ok_or(Error::Client)?;
+        let keys = self.assertion_keys(client_id, document).ok_or(Error::Client)?;
+        let malformed = Error::Assertion(jose::Error::Malformed);
+        (form::text(&assertion_type) == Some(ASSERTION_TYPE)).ok_or(malformed)?;
+        let asserted = keys.asserted(form::text(&assertion).ok_or(malformed)?, &self.issuer, now)?;
+        let resource = self
+            .resource(&id_jag.resource)
+            .ok_or(Error::IdJag(jose::Error::Audience))?;
+        let bound = proof.map(|proof| *proof.thumbprint());
+        if let Some(jkt) = &id_jag.jkt {
+            (bound.as_ref() == Some(jkt)).ok_or(Error::Binding)?;
+        }
+        let authority = &self.grants.authority;
+        let agent = self.grants.agents.client_agent(owner, client_id);
+        let holder = Party {
+            client: client_id,
+            agent: &agent,
+            owner,
+        };
+        let operation = operation(ID_JAG_FORM, authority, &id_jag.jti);
+        let request = Value::Array(vec![
+            authority.to_cbor(),
+            Value::Bytes(&id_jag.jti),
+            Value::Text(&resource.uri),
+        ]);
+        let (grant, plan, mut proposal) = match self.granted(store, client_id, holder, policy, latest).await {
+            Ok((grant, reads)) => {
+                // Only the owner widens a live grant to another resource.
+                self.target(Some(&resource.uri), &grant).ok_or(Error::Denied)?;
+                let mut proposal = self.proposal(operation, TOKEN, &request, holder, now)?;
+                reads
+                    .into_iter()
+                    .try_for_each(|read| proposal.read(read))
+                    .map_err(Error::Transition)?;
+                (grant, Plan::default(), proposal)
+            }
+            Err(Failure::Refused(Error::Grant(
+                grant::Error::NotEnrolled | grant::Error::NoGrant | grant::Error::Expired | grant::Error::Policy,
+            ))) => {
+                let ceiling = enterprise.preapproval.as_deref().ok_or(Error::Denied)?;
+                let preapproval = Preapproval {
+                    client,
+                    owner,
+                    id_jag,
+                    ceiling,
+                    resource,
+                    anchor,
+                };
+                self.preapproved(store, &preapproval, policy, operation, &request, now, driver)
+                    .await?
+            }
+            Err(failure) => return Err(failure),
+        };
+        linked
+            .iter()
+            .try_for_each(|read| proposal.read(read.clone()))
+            .map_err(Error::Transition)?;
+        proposal.until(id_jag.end.min(grant.deadline));
+        let bound_time = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
+        let share = crypto::sha256(&[ID_JAG_FORM.as_bytes(), id_jag.issuer.as_bytes()].concat());
+        let spent = Insert::new(
+            &share,
+            &id_jag.jti,
+            id_jag.end.saturating_add(bound_time.saturating_mul(2)),
+            id_jag.end,
+            id_jag.issued.saturating_sub(CLOCK_SKEW_MAX),
+        );
+        super::join(store, &mut proposal, &spent, Error::IdJagUsed).await?;
+        super::join(store, &mut proposal, &asserted, Error::AssertionUsed).await?;
+        if let Some(proof) = proof {
+            super::join(store, &mut proposal, &super::insert(proof, now)?, Error::ProofUsed).await?;
+        }
+        let holder = Party {
+            client: client_id,
+            agent: &grant.agent,
+            owner,
+        };
+        Ok(self.issue(
+            proposal,
+            plan,
+            holder,
+            &grant,
+            resource,
+            issuer,
+            now,
+            random,
+            driver,
+            bound.as_ref(),
+            None,
+        )?)
+    }
+
+    /// The pre-approval of `preapproval` ([`Self::assert`]): the policy decision of [`PREAPPROVE`], the grant of the
+    /// permissions of the ceiling whose action a scope of the ID-JAG names and that the owner holds now, and the proposal
+    /// that writes the client agent and that grant. Its audit names the owner as the actor and the action
+    /// `rsauthnz:bridge.preapprove`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the pre-approval, the policy, the operation, the request, the time, and the driver are each one input of one pre-approval"
+    )]
+    async fn preapproved<S: Store>(
+        &self,
+        store: &mut S,
+        preapproval: &Preapproval<'_>,
+        policy: &(impl Policy + ?Sized),
+        operation: OperationId,
+        request: &Value<'_>,
+        now: Reading,
+        driver: &mut Driver,
+    ) -> Result<(Grant, Plan, Proposal), Failure<S::Error>> {
+        let Preapproval {
+            client,
+            owner,
+            id_jag,
+            ceiling,
+            resource,
+            anchor,
+        } = *preapproval;
+        let latest = now.latest().map_err(Error::Time)?;
+        let principal = Principal::Human(owner.clone());
+        let action = Id::<Action>::new("rsauthnz", PREAPPROVE).expect("the action is a valid identifier");
+        let target = Id::<ResourceId>::new(CLIENT_NAMESPACE, &client.id).map_err(|_| Error::Denied)?;
+        let decided = authz::Request {
+            principal: &principal,
+            action: &action,
+            resource: &target,
+        };
+        let decision = authz::decide::<_, grant::Error, 0>(store, policy, &decided, []).await;
+        let ([], decision) = decision.map_err(grant_failure)?;
+        let deadline = decision.expires(&decided, latest).ok_or(Error::Denied)?;
+        let actions: Vec<&Id<Action>> = id_jag
+            .scope
+            .iter()
+            .flat_map(|scope| scope.split(' '))
+            .filter_map(|name| self.scopes.iter().find(|scope| scope.name == name))
+            .map(|scope| &scope.action)
+            .collect();
+        let permissions: Vec<Permission> = ceiling
+            .iter()
+            .filter(|permission| actions.contains(&&permission.action))
+            .cloned()
+            .collect();
+        (!permissions.is_empty()).ok_or(Error::Denied)?;
+        let audiences = [resource.audience.clone()];
+        let draft = grant::Draft {
+            audiences: &audiences,
+            permissions: &permissions,
+            deadline,
+            allowance: None,
+        };
+        let deadline = self.grants.deadline(&draft, now).map_err(Error::Grant)?;
+        let permitted = self.grants.permitted(store, owner, &draft, policy, now).await;
+        let (permitted, reads) = permitted.map_err(grant_failure)?;
+        let held = self.client_agent(store, owner, client, anchor, now, driver).await?;
+        let agent = &held.identity().agent;
+        let revising = self
+            .grants
+            .revising(store, owner, agent, permitted, deadline, now, driver);
+        let revising = revising.await.map_err(grant_failure)?;
+        let audit = Audit {
+            actor: principal,
+            action: action.clone(),
+            time: now,
+        };
+        let mut proposal = Proposal::start(operation, audit, request, self.grants.limits).map_err(Error::Transition)?;
+        authz::dependencies(&decision.reads)
+            .chain(authz::dependencies(&reads))
+            .try_for_each(|read| proposal.read(read))
+            .map_err(Error::Transition)?;
+        held.bind(&self.grants.agents, &mut proposal, anchor)
+            .map_err(Error::Transition)?;
+        let revised = self.grants.revise(
+            store,
+            &mut proposal,
+            revising,
+            &draft,
+            deadline,
+            policy.version(),
+            now,
+            driver,
+        );
+        let (grant, plan) = revised.await.map_err(grant_failure)?;
+        Ok((grant, plan, proposal))
     }
 
     /// The refresh with the refresh token `presented` of `client`, the DPoP proof `proof`, and the replay insert
@@ -737,6 +1011,7 @@ impl Bridge {
         let bound = bound.as_ref();
         Ok(self.issue(
             proposal,
+            Plan::default(),
             next.holder(),
             &grant,
             resource,
@@ -745,7 +1020,7 @@ impl Bridge {
             random,
             driver,
             bound,
-            refresh,
+            Some(refresh),
         )?)
     }
 
@@ -790,15 +1065,17 @@ impl Bridge {
     }
 
     /// The access token of `proposal` for the client agent of `holder` under `grant` at `resource`, which the issuer
-    /// key `issuer` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh`. A
-    /// reference token takes its handle from `random`, and custody signs nothing.
+    /// key `issuer` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh` if the
+    /// grant gives one. The commit of `proposal` takes `plan`. A reference token takes its handle from `random`, and
+    /// custody signs nothing.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the proposal, the client agent, the grant, the resource, the issuer key, the time, the generator, the driver, the DPoP key, and the refresh token are each one input of one token"
+        reason = "the proposal, the plan, the client agent, the grant, the resource, the issuer key, the time, the generator, the driver, the DPoP key, and the refresh token are each one input of one token"
     )]
     fn issue(
         &self,
         mut proposal: Proposal,
+        plan: Plan,
         holder: Party<'_>,
         grant: &Grant,
         resource: &Resource,
@@ -807,7 +1084,7 @@ impl Bridge {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
         bound: Option<&[u8; 32]>,
-        refresh: RefreshToken,
+        refresh: Option<RefreshToken>,
     ) -> Result<Exchange, Error> {
         let issued = Duration::from_secs(now.estimate().as_secs());
         let expires = issued.saturating_add(grant::LIFETIME_DEFAULT).min(grant.deadline);
@@ -889,11 +1166,7 @@ impl Bridge {
                     refresh,
                     bound: bound.is_some(),
                 };
-                return Ok(Exchange::Reference(
-                    Box::new(proposal),
-                    Plan::default(),
-                    Box::new(awaiting),
-                ));
+                return Ok(Exchange::Reference(Box::new(proposal), plan, Box::new(awaiting)));
             }
         };
         Ok(Exchange::Issue(Box::new(Pending {
@@ -907,6 +1180,7 @@ impl Bridge {
             details,
             refresh,
             bound: bound.is_some(),
+            plan,
         })))
     }
 

@@ -68,14 +68,95 @@ pub enum Authentication {
     PrivateKeyJwt,
 }
 
+/// The keys of the client assertions of one client (`private_key_jwt`, RFC 7523): one profile for each algorithm of
+/// [`ASSERTION_ALGORITHMS`] with a key. A configured client takes them from its JWK set, and a document from its inline
+/// `jwks`.
+#[derive(Clone, Debug)]
+pub(super) struct Keys {
+    client: Box<str>,
+    profiles: Box<[jose::Profile]>,
+}
+
+impl Keys {
+    /// The keys of the client `client` that `add` gives to the profile of each algorithm, or `None` if no key fits an
+    /// algorithm of [`ASSERTION_ALGORITHMS`].
+    pub(super) fn new(
+        client: &str,
+        add: impl Fn(jose::Profile) -> Result<jose::Profile, jose::Error>,
+        limits: Limits,
+    ) -> Result<Option<Self>, jose::Error> {
+        let mut profiles = Vec::new();
+        for algorithm in ASSERTION_ALGORITHMS {
+            let profile = add(jose::Profile::new(algorithm, Kind::Jwt, client, client, limits)?)?;
+            if profile.has_keys() {
+                profiles.push(profile);
+            }
+        }
+        Ok((!profiles.is_empty()).then(|| Self {
+            client: client.into(),
+            profiles: profiles.into_boxed_slice(),
+        }))
+    }
+
+    /// The replay insert of the client assertion `assertion` of a token request to the bridge of `issuer`, at `now`.
+    /// The assertion is a JWT that a key of the client signs with an algorithm of [`ASSERTION_ALGORITHMS`]. Its `iss`
+    /// and `sub` are the client, its `aud` is `issuer` alone (RFC 7523bis), its `typ`, if present, is `JWT` or
+    /// `client-authentication+jwt`, its `iat` is at most [`SKEW`](jose::dpop::SKEW) after the latest time of `now`, and
+    /// its `exp` is later than `now` and at most [`ASSERTION_LIFETIME_MAX`] after its `iat`. It has a `jti`. The commit
+    /// of the request inserts the record, so an assertion serves one request. The record covers each time from the
+    /// `iat`, less the skew, to the `exp`.
+    pub(super) fn asserted(&self, assertion: &str, issuer: &str, now: Reading) -> Result<Insert, Error> {
+        let mut refusal = jose::Error::Algorithm;
+        let jwt = self.profiles.iter().find_map(|profile| {
+            profile
+                .verify_jwt_to(assertion, issuer, now)
+                .inspect_err(|error| {
+                    if *error != jose::Error::Algorithm {
+                        refusal = *error;
+                    }
+                })
+                .ok()
+        });
+        let jwt = jwt.ok_or(Error::Assertion(refusal))?;
+        let claims = jwt.claims();
+        (claims.sub.as_deref() == Some(&*self.client)).ok_or(Error::Assertion(jose::Error::Issuer))?;
+        (claims.aud.len() == 1).ok_or(Error::Assertion(jose::Error::Audience))?;
+        let typ = jwt.jws().typ().map(str::to_ascii_lowercase);
+        let typ_valid = typ
+            .as_deref()
+            .is_none_or(|typ| typ == "jwt" || typ == "client-authentication+jwt");
+        typ_valid.ok_or(Error::Assertion(jose::Error::Type))?;
+        let jti = claims
+            .jti
+            .as_deref()
+            .filter(|jti| (1..=JTI_BYTES_MAX).contains(&jti.len()));
+        let jti = jti.ok_or(Error::Assertion(jose::Error::Claims))?;
+        let seconds = |claim: Option<u64>| {
+            claim
+                .map(Duration::from_secs)
+                .ok_or(Error::Assertion(jose::Error::Claims))
+        };
+        let (iat, exp) = (seconds(claims.iat)?, seconds(claims.exp)?);
+        let latest = now.latest().map_err(Error::Time)?;
+        let life_valid =
+            iat <= latest.saturating_add(jose::dpop::SKEW) && exp <= iat.saturating_add(ASSERTION_LIFETIME_MAX);
+        life_valid.ok_or(Error::Assertion(jose::Error::Claims))?;
+        let bound = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
+        let share = crypto::sha256(&[ASSERTION_FORM.as_bytes(), self.client.as_bytes()].concat());
+        let origin = iat.saturating_sub(jose::dpop::SKEW);
+        let end = exp.saturating_add(bound.saturating_mul(2));
+        Ok(Insert::new(&share, &crypto::sha256(jti.as_bytes()), end, exp, origin))
+    }
+}
+
 /// A checked client metadata document: the client that it describes, the host of its URL, and the keys of its client
 /// assertions.
 #[derive(Clone)]
 pub struct Document {
     client: Client,
     host: Box<str>,
-    /// One profile for each algorithm of [`ASSERTION_ALGORITHMS`] with a key, for [`Authentication::PrivateKeyJwt`].
-    keys: Option<Box<[jose::Profile]>>,
+    /// The keys of [`Authentication::PrivateKeyJwt`].
+    keys: Option<Keys>,
 }
 
 impl fmt::Debug for Document {
@@ -136,8 +217,8 @@ impl fmt::Display for DocumentError {
 
 impl core::error::Error for DocumentError {}
 
-/// The client of a checked document, and the profiles of its keys for [`Authentication::PrivateKeyJwt`].
-type Checked = (Client, Option<Box<[jose::Profile]>>);
+/// The client of a checked document, and its keys for [`Authentication::PrivateKeyJwt`].
+type Checked = (Client, Option<Keys>);
 
 /// The members of a document that the bridge reads.
 #[derive(Default)]
@@ -248,20 +329,12 @@ impl Document {
             .all(|shared| !named(shared))
             .ok_or(DocumentError::Method)?;
         let keys = if named("private_key_jwt") {
-            let mut profiles = Vec::new();
-            for algorithm in ASSERTION_ALGORITHMS {
-                let profile = jose::Profile::new(algorithm, Kind::Jwt, url, url, limits);
-                let profile = profile.and_then(|profile| profile.with_jwks(&members.jwks));
-                let profile = profile.map_err(|error| match error {
-                    jose::Error::Key => DocumentError::Secret,
-                    _ => DocumentError::Method,
-                })?;
-                if profile.has_keys() {
-                    profiles.push(profile);
-                }
-            }
-            (!profiles.is_empty()).ok_or(DocumentError::Method)?;
-            Some(profiles.into_boxed_slice())
+            let keys = Keys::new(url, |profile| profile.with_jwks(&members.jwks), limits);
+            let keys = keys.map_err(|error| match error {
+                jose::Error::Key => DocumentError::Secret,
+                _ => DocumentError::Method,
+            })?;
+            Some(keys.ok_or(DocumentError::Method)?)
         } else {
             named("none").ok_or(DocumentError::Method)?;
             None
@@ -270,6 +343,7 @@ impl Document {
             id: url.into(),
             name,
             redirects: members.redirects,
+            jwks: None,
         };
         Ok((client, keys))
     }
@@ -296,55 +370,9 @@ impl Document {
         }
     }
 
-    /// The replay insert of the client assertion `assertion` of a token request to the bridge of `issuer`, at `now`.
-    /// The assertion is a JWT that a key of the document signs with an algorithm of [`ASSERTION_ALGORITHMS`]. Its `iss`
-    /// and `sub` are the client, its `aud` is `issuer` alone (RFC 7523bis), its `typ`, if present, is `JWT` or
-    /// `client-authentication+jwt`, its `iat` is at most [`SKEW`](jose::dpop::SKEW) after the latest time of `now`, and
-    /// its `exp` is later than `now` and at most [`ASSERTION_LIFETIME_MAX`] after its `iat`. It has a `jti`. The commit
-    /// of the request inserts the record, so an assertion serves one request. The record covers each time from the
-    /// `iat`, less the skew, to the `exp`.
-    pub(super) fn asserted(&self, assertion: &str, issuer: &str, now: Reading) -> Result<Insert, Error> {
-        let profiles = self.keys.as_deref().ok_or(Error::Client)?;
-        let mut refusal = jose::Error::Algorithm;
-        let jwt = profiles.iter().find_map(|profile| {
-            profile
-                .verify_jwt_to(assertion, issuer, now)
-                .inspect_err(|error| {
-                    if *error != jose::Error::Algorithm {
-                        refusal = *error;
-                    }
-                })
-                .ok()
-        });
-        let jwt = jwt.ok_or(Error::Assertion(refusal))?;
-        let claims = jwt.claims();
-        (claims.sub.as_deref() == Some(&*self.client.id)).ok_or(Error::Assertion(jose::Error::Issuer))?;
-        (claims.aud.len() == 1).ok_or(Error::Assertion(jose::Error::Audience))?;
-        let typ = jwt.jws().typ().map(str::to_ascii_lowercase);
-        let typ_valid = typ
-            .as_deref()
-            .is_none_or(|typ| typ == "jwt" || typ == "client-authentication+jwt");
-        typ_valid.ok_or(Error::Assertion(jose::Error::Type))?;
-        let jti = claims
-            .jti
-            .as_deref()
-            .filter(|jti| (1..=JTI_BYTES_MAX).contains(&jti.len()));
-        let jti = jti.ok_or(Error::Assertion(jose::Error::Claims))?;
-        let seconds = |claim: Option<u64>| {
-            claim
-                .map(Duration::from_secs)
-                .ok_or(Error::Assertion(jose::Error::Claims))
-        };
-        let (iat, exp) = (seconds(claims.iat)?, seconds(claims.exp)?);
-        let latest = now.latest().map_err(Error::Time)?;
-        let life_valid =
-            iat <= latest.saturating_add(jose::dpop::SKEW) && exp <= iat.saturating_add(ASSERTION_LIFETIME_MAX);
-        life_valid.ok_or(Error::Assertion(jose::Error::Claims))?;
-        let bound = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
-        let share = crypto::sha256(&[ASSERTION_FORM.as_bytes(), self.client.id.as_bytes()].concat());
-        let origin = iat.saturating_sub(jose::dpop::SKEW);
-        let end = exp.saturating_add(bound.saturating_mul(2));
-        Ok(Insert::new(&share, &crypto::sha256(jti.as_bytes()), end, exp, origin))
+    /// The keys of the client assertions of the client, for [`Authentication::PrivateKeyJwt`].
+    pub(super) const fn keys(&self) -> Option<&Keys> {
+        self.keys.as_ref()
     }
 }
 

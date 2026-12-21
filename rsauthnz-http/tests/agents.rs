@@ -215,6 +215,7 @@ fn builder(seed: u8, issuer: impl Custody + 'static) -> auth::Builder {
         id: CLIENT.into(),
         name: "An MCP client".into(),
         redirects: vec![REDIRECT.into()],
+        jwks: None,
     };
     let resource = BridgeResource {
         uri: MCP.into(),

@@ -1,6 +1,7 @@
 //! Two OpenID providers. The first uses discovery, PAR and DPoP. The second uses static keys and form_post.
 
 mod api;
+mod enterprise;
 mod keycloak;
 mod logout;
 

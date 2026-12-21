@@ -56,6 +56,8 @@ mod authorize;
 mod document;
 mod token;
 
+use self::document::Keys;
+
 pub use authorize::{Approved, Authorization, Refusal, Requested};
 pub use document::{
     ASSERTION_ALGORITHMS, ASSERTION_LIFETIME_MAX, ASSERTION_TYPE, Authentication, DOCUMENT_BYTES_MAX, Document,
@@ -83,6 +85,20 @@ pub const CONFIGURED_MAX: usize = 32;
 /// text form `namespace:value` of each identifier.
 pub const DETAILS_TYPE: &str = "resource_actions";
 
+/// The grant type of an ID-JAG: the JWT bearer grant of RFC 7523 ([`Bridge::assert`]).
+pub const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
+
+/// The grant profile of an ID-JAG in the server metadata (draft-ietf-oauth-identity-assertion-authz-grant-06, section
+/// 7.2).
+const ID_JAG_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:id-jag";
+
+/// The action, in the namespace `rsauthnz`, that the policy permits for an owner on a client ([`CLIENT_NAMESPACE`])
+/// to pre-approve a grant from an ID-JAG ([`Enterprise::preapproval`]). The end of the permit is the grant deadline.
+pub const PREAPPROVE: &str = "bridge.preapprove";
+
+/// The namespace of the resource of a client in the policy request of [`PREAPPROVE`]: its value is the `client_id`.
+pub const CLIENT_NAMESPACE: &str = "rsauthnz.client";
+
 /// The most bytes of the base64url text of a native access token.
 const TOKEN_TEXT_BYTES_MAX: usize = 4 * credential::MAX_BYTES.div_ceil(3);
 
@@ -108,8 +124,12 @@ pub struct Client {
     pub name: String,
     /// The redirect URIs of the client. A request names one of them exactly, except for the port of a loopback IP
     /// literal. Each is `https://`, or `http://` on a loopback address for a native application (RFC 8252, section
-    /// 7.3).
+    /// 7.3). A client with keys can have none: it then uses no authorization code.
     pub redirects: Vec<String>,
+    /// The JWK set (RFC 7517) of the keys of the client assertions of a configured client (`private_key_jwt`,
+    /// RFC 7523), with a key of [`ASSERTION_ALGORITHMS`]. With it, the client sends an assertion in each token request.
+    /// A client of a document gives its keys in its document, so its value is `None`.
+    pub jwks: Option<String>,
 }
 
 /// Whether a bridge serves the clients of metadata documents ([`Document`]), beside its configured clients.
@@ -160,6 +180,20 @@ pub struct Scope {
     pub action: Id<Action>,
 }
 
+/// An identity provider whose ID-JAGs the bridge takes (the JWT bearer grant of RFC 7523, under
+/// draft-ietf-oauth-identity-assertion-authz-grant-06), and what a pre-approval of an ID-JAG of it can grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enterprise {
+    /// The identifier of the issuer, as the configuration of provider sign-in names it. The issuer and the subject of
+    /// an ID-JAG find the account of the owner through its provider link.
+    pub issuer: String,
+    /// The permissions, each with its resource, that a pre-approval of an ID-JAG of the issuer can grant, or `None` for
+    /// no pre-approval: a token then comes only from a live grant that the owner approved. The scopes of the ID-JAG
+    /// select from them by action, and the grant keeps only what the owner holds. The policy must also permit
+    /// [`PREAPPROVE`] for the owner on the client.
+    pub preapproval: Option<Vec<Permission>>,
+}
+
 /// The bearer bridge of one authority: the grants of its agents, its issuer URI, the key of its refresh tokens, and
 /// its clients, resources, and scopes.
 #[derive(Clone, Debug)]
@@ -169,9 +203,12 @@ pub struct Bridge {
     /// The HMAC-SHA256 key of the tags of the refresh tokens. Each clone shares it.
     refresh: Arc<SecretBytes<32>>,
     clients: Vec<Client>,
+    /// The keys of the client assertions of each configured client, in the order of `clients`.
+    keys: Box<[Option<Keys>]>,
     resources: Vec<Resource>,
     scopes: Vec<Scope>,
     documents: Documents,
+    enterprise: Vec<Enterprise>,
 }
 
 impl Bridge {
@@ -186,7 +223,9 @@ impl Bridge {
     ///
     /// [`Error::Issuer`] for an issuer that is not of its form. [`Error::Config`] for no client with
     /// [`Documents::Off`], no resource, more than [`CONFIGURED_MAX`] of a kind, a client, a resource, or a scope that
-    /// is not of its form, or a client identifier, a resource URI, or a scope value that is there twice.
+    /// is not of its form, or a client identifier, a resource URI, or a scope value that is there twice. A client is
+    /// not of its form with no redirect URI and no keys, or with a JWK set that is not one, that holds a private key,
+    /// or that has no key of [`ASSERTION_ALGORITHMS`].
     pub fn new(
         grants: Grants,
         issuer: &str,
@@ -203,7 +242,8 @@ impl Bridge {
         let clients_valid = clients.iter().all(|client| {
             printable(&client.id)
                 && name(&client.name)
-                && (1..=CONFIGURED_MAX).contains(&client.redirects.len())
+                && client.redirects.len() <= CONFIGURED_MAX
+                && (!client.redirects.is_empty() || client.jwks.is_some())
                 && client.redirects.iter().all(|redirect| redirect_uri(redirect))
         });
         let resources_valid = resources.iter().all(|resource| https(&resource.uri));
@@ -219,15 +259,76 @@ impl Bridge {
             && distinct(&resources, |resource| &resource.uri)
             && distinct(&scopes, |scope| &scope.name);
         valid.ok_or(Error::Config)?;
+        let keys = clients
+            .iter()
+            .map(|client| match &client.jwks {
+                Some(set) => Keys::new(
+                    &client.id,
+                    |profile| profile.with_key_set(set.as_bytes()),
+                    grants.limits,
+                )
+                .ok()
+                .flatten()
+                .map(Some)
+                .ok_or(Error::Config),
+                None => Ok(None),
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             grants,
             issuer: issuer.into(),
             refresh: Arc::new(SecretBytes::new(refresh)),
             clients,
+            keys,
             resources,
             scopes,
             documents,
+            enterprise: Vec::new(),
         })
+    }
+
+    /// The bridge that also takes the ID-JAGs of each identity provider of `enterprise` ([`Self::assert`]). Its server
+    /// metadata then names the JWT bearer grant and the ID-JAG profile.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] for more than [`CONFIGURED_MAX`] providers, an issuer that is not printable or is there twice,
+    /// or a pre-approval with no permission, with more than [`CONFIGURED_MAX`], or with one there twice.
+    pub fn with_enterprise(mut self, enterprise: Vec<Enterprise>) -> Result<Self, Error> {
+        let valid = enterprise.len() <= CONFIGURED_MAX
+            && distinct(&enterprise, |provider| &provider.issuer)
+            && enterprise.iter().all(|provider| {
+                printable(&provider.issuer)
+                    && provider.preapproval.as_ref().is_none_or(|permissions| {
+                        let pair = |permission: &Permission| (permission.resource.clone(), permission.action.clone());
+                        (1..=CONFIGURED_MAX).contains(&permissions.len())
+                            && permissions
+                                .iter()
+                                .enumerate()
+                                .all(|(at, item)| permissions[at + 1..].iter().all(|other| pair(other) != pair(item)))
+                    })
+            });
+        valid.ok_or(Error::Config)?;
+        self.enterprise = enterprise;
+        Ok(self)
+    }
+
+    /// The identity provider of `issuer` whose ID-JAGs the bridge takes, or `None`.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn enterprise(&self, issuer: &str) -> Option<&Enterprise> {
+        self.enterprise.iter().find(|provider| provider.issuer == issuer)
+    }
+
+    /// The issuer URI of the bridge: the audience of each ID-JAG for it.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
     }
 
     /// The configured resource with the URI `uri`, or `None`.
@@ -259,8 +360,9 @@ impl Bridge {
 
     /// The authorization server metadata of RFC 8414, with the addresses of the authorization endpoint `authorize` and
     /// of the token endpoint `token`, and the DPoP algorithms ([`dpop::ALGORITHMS`], RFC 9449). With
-    /// [`Documents::On`], it names `client_id_metadata_document_supported`, and `private_key_jwt` with the algorithms of
-    /// [`ASSERTION_ALGORITHMS`]. Serve it at `/.well-known/oauth-authorization-server` of the issuer.
+    /// [`Documents::On`], it names `client_id_metadata_document_supported`. With documents or a configured client with
+    /// keys, it names `private_key_jwt` with the algorithms of [`ASSERTION_ALGORITHMS`], and with documents or a
+    /// configured client with no keys, `none`. Serve it at `/.well-known/oauth-authorization-server` of the issuer.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -273,23 +375,30 @@ impl Bridge {
                 body.member("authorization_endpoint").str(authorize)?;
                 body.member("token_endpoint").str(token)?;
                 strings(body.member("response_types_supported"), &["code"])?;
-                strings(
-                    body.member("grant_types_supported"),
-                    &["authorization_code", "refresh_token"],
-                )?;
+                let types: &[&str] = if self.enterprise.is_empty() {
+                    &["authorization_code", "refresh_token"]
+                } else {
+                    &["authorization_code", "refresh_token", JWT_BEARER]
+                };
+                strings(body.member("grant_types_supported"), types)?;
+                if !self.enterprise.is_empty() {
+                    strings(body.member("authorization_grant_profiles_supported"), &[ID_JAG_PROFILE])?;
+                }
                 strings(body.member("code_challenge_methods_supported"), &["S256"])?;
-                if self.documents == Documents::On {
-                    strings(
-                        body.member("token_endpoint_auth_methods_supported"),
-                        &["none", "private_key_jwt"],
-                    )?;
+                let documents = self.documents == Documents::On;
+                let public = documents || self.keys.iter().any(Option::is_none);
+                let private = documents || self.keys.iter().any(Option::is_some);
+                let methods = [(public, "none"), (private, "private_key_jwt")];
+                let methods: Vec<&str> = methods.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
+                strings(body.member("token_endpoint_auth_methods_supported"), &methods)?;
+                if private {
                     strings(
                         body.member("token_endpoint_auth_signing_alg_values_supported"),
                         &dpop::ALGORITHMS,
                     )?;
+                }
+                if documents {
                     body.member("client_id_metadata_document_supported").bool(true)?;
-                } else {
-                    strings(body.member("token_endpoint_auth_methods_supported"), &["none"])?;
                 }
                 body.member("scopes_supported")
                     .array(|items| self.scopes.iter().try_for_each(|scope| items.item().str(&scope.name)))?;
@@ -331,6 +440,19 @@ impl Bridge {
         self.clients.iter().find(|client| client.id == id)
     }
 
+    /// The keys of the client assertions of the client `id`, which [`Self::resolve`] gives with `document`: the keys of
+    /// the document, or of the configured client.
+    fn assertion_keys<'a>(&'a self, id: &str, document: Option<&'a Document>) -> Option<&'a Keys> {
+        match document {
+            Some(document) => document.keys(),
+            None => self
+                .clients
+                .iter()
+                .position(|client| client.id == id)
+                .and_then(|at| self.keys.get(at)?.as_ref()),
+        }
+    }
+
     /// The client with the identifier `id`: a configured client, or the client of `document` when the bridge serves
     /// documents and `document` is the document of `id`.
     fn resolve<'a>(&'a self, id: &str, document: Option<&'a Document>) -> Option<(&'a Client, Option<&'a Document>)> {
@@ -358,9 +480,29 @@ impl Bridge {
     #[must_use]
     pub fn document_url(&self, form: &[u8]) -> Option<String> {
         let [client] = form::parameters(form, ["client_id"], REQUEST_BYTES_MAX)?;
-        let id = form::text(&client)?;
+        self.document_url_of(form::text(&client)?)
+    }
+
+    /// The URL of the metadata document of the client `id`, as [`Self::document_url`] gives it, or `None` for a
+    /// configured client. An ID-JAG names its client in its `client_id` claim ([`Self::assert`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn document_url_of(&self, id: &str) -> Option<String> {
         let named = self.documents == Documents::On && self.client(id).is_none() && document::url(id).is_some();
         named.then(|| id.into())
+    }
+
+    /// Whether the token request `body` names the JWT bearer grant ([`JWT_BEARER`]) of an ID-JAG ([`Self::assert`]).
+    pub(crate) fn asserts(body: &[u8]) -> bool {
+        let named = form::parameters(body, ["grant_type"], REQUEST_BYTES_MAX);
+        named.is_some_and(|[grant_type]| form::text(&grant_type) == Some(JWT_BEARER))
+    }
+
+    /// The `assertion` of the token request `body` of the JWT bearer grant, or `None` with no single `assertion`.
+    pub(crate) fn assertion(body: &[u8]) -> Option<String> {
+        let [assertion] = form::parameters(body, ["assertion"], REQUEST_BYTES_MAX)?;
+        form::text(&assertion).map(Into::into)
     }
 
     /// The scope values of the actions of `permissions`, separated by spaces, in the order of the configuration.
@@ -492,7 +634,13 @@ async fn join<S: Store>(
     insert: &Insert,
     used: Error,
 ) -> Result<(), Failure<S::Error>> {
-    let floor = store.read(&store::floor_key()).await.map_err(Failure::Store)?;
+    let [floor, spent] = store
+        .read_keys([&store::floor_key(), insert.key()])
+        .await
+        .map_err(Failure::Store)?;
+    // A spent value refuses here: the commit of a request with the operation identity of an earlier one gives its
+    // earlier outcome, which releases nothing.
+    spent.is_none().ok_or(used)?;
     let floor = floor.ok_or(used)?;
     let end = store::driver::record::floor_end(&floor.data).ok_or(used)?;
     (insert.origin() > end).ok_or(used)?;
@@ -708,6 +856,19 @@ pub enum Error {
     Unauthorized,
     /// The grant refused: its deadline passed, the policy changed, or a revocation ended it. The human approves again.
     Grant(grant::Error),
+    /// The ID-JAG refused: a check of [`crate::oidc::Issuer::verify_id_jag`], an issuer that the bridge does not trust,
+    /// a resource that it does not serve, or a `client_id` other than the client of the request. The client gets a new
+    /// ID-JAG from its identity provider.
+    IdJag(jose::Error),
+    /// An earlier token request spent the ID-JAG, or it is from before the replay floor of the store. The client gets a
+    /// new ID-JAG from its identity provider.
+    IdJagUsed,
+    /// The issuer and the subject of the ID-JAG link no account. The person signs in with the identity provider once
+    /// and links it to the account.
+    Unlinked,
+    /// The ID-JAG is valid, but the client agent of the owner has no live grant of the resource, and no pre-approval
+    /// applies. The owner approves the client once with the authorization code flow.
+    Denied,
     /// The credential format refused the access token, or the signature of custody.
     Credential(credential::Error),
     /// The JWT format refused the access token.
@@ -737,7 +898,10 @@ impl Error {
             Self::Target => "invalid_target",
             Self::Scope => "invalid_scope",
             Self::Details => "invalid_authorization_details",
-            Self::Code | Self::Verifier | Self::Refresh | Self::Grant(_) => "invalid_grant",
+            Self::Code | Self::Verifier | Self::Refresh | Self::Grant(_) | Self::IdJag(_) | Self::IdJagUsed => {
+                "invalid_grant"
+            }
+            Self::Unlinked | Self::Denied => "access_denied",
             Self::Token | Self::Credential(_) | Self::Jwt(_) => "invalid_token",
             Self::Dpop(_) | Self::ProofUsed | Self::ProofBusy | Self::Binding => "invalid_dpop_proof",
             Self::Issuer
@@ -759,7 +923,7 @@ impl Recover for Error {
             Self::Transition(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
-            Self::ProofBusy => Recovery::Restart,
+            Self::ProofBusy | Self::IdJag(_) | Self::IdJagUsed => Recovery::Restart,
             _ => Recovery::Refuse,
         }
     }
@@ -777,12 +941,18 @@ impl fmt::Display for Error {
             Self::AssertionUsed => f.write_str("the client assertion was used before, or serves no more"),
             Self::Redirect => f.write_str("the redirect URI is not the redirect URI of the client or of the code"),
             Self::ResponseType => f.write_str("the response type is not code"),
-            Self::GrantType => f.write_str("the grant type is not authorization_code or refresh_token"),
+            Self::GrantType => f.write_str("the grant type is not a grant type of the bridge"),
             Self::Challenge => f.write_str("the code challenge is missing, or its method is not S256"),
             Self::Target => f.write_str("the resource is not a resource of the request or of the grant"),
             Self::Scope => f.write_str("a scope value is not a scope of the bridge"),
             Self::Details => f.write_str("the authorization details are not of their form"),
             Self::Code => f.write_str("the code is unknown, ended, or used"),
+            Self::IdJag(error) => write!(f, "the ID-JAG refused: {error}"),
+            Self::IdJagUsed => f.write_str("the ID-JAG was used before, or serves no more"),
+            Self::Unlinked => f.write_str("the identity of the ID-JAG links no account: link the identity provider first"),
+            Self::Denied => f.write_str(
+                "the client has no grant of the owner for the resource: the owner approves the client with the authorization code flow",
+            ),
             Self::Verifier => f.write_str("the code verifier does not match the code challenge"),
             Self::Refresh => {
                 f.write_str("the refresh token has no valid tag, or is unknown, ended, used, or of another client")

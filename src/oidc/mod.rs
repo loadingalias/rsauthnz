@@ -127,6 +127,7 @@
 mod api;
 mod device;
 mod federation;
+mod id_jag;
 mod logout;
 mod profiles;
 mod user_info;
@@ -137,6 +138,8 @@ pub use api::ApiRequest;
 pub(crate) use api::Tokens;
 pub use device::{DEVICE_RESPONSE_BYTES_MAX, Device, DevicePoll, DeviceRequest};
 pub use federation::{FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
+pub(crate) use id_jag::named_issuer;
+pub use id_jag::{ID_JAG_LIFETIME_MAX, IdJag};
 pub use logout::{LOGOUT_BYTES_MAX, Logout, LogoutRequest};
 pub(crate) use logout::{Target, session_digest, subject_digest};
 pub use tls::{Presented, TlsIdentity, TlsMethod};
@@ -2907,16 +2910,18 @@ impl Transaction {
     }
 }
 
-enum Token {
+enum Token<'a> {
     Id,
     Response,
     Logout,
+    /// An ID-JAG to the bridge with this issuer URI.
+    IdJag(&'a str),
 }
 
 /// The JWT `token` of `issuer` under the profile of its algorithm at
 /// `now`, or the refusal of the first profile that took its algorithm. Each other profile refuses before signature
 /// work. A token that no key of a fetched key set verifies refuses with [`Error::UnknownKey`].
-fn verify(issuer: &Issuer, token: &str, kind: Token, now: Reading) -> Result<jose::Jwt, Error> {
+fn verify(issuer: &Issuer, token: &str, kind: Token<'_>, now: Reading) -> Result<jose::Jwt, Error> {
     // Use one read of discovery for both the allowed algorithms and their current keys.
     let view;
     let (endpoints, profiles, fetched) = match &issuer.source {
@@ -2929,11 +2934,15 @@ fn verify(issuer: &Issuer, token: &str, kind: Token, now: Reading) -> Result<jos
     let allowed = match kind {
         Token::Response => &endpoints.jarm,
         Token::Logout if !endpoints.backchannel => return Err(Error::LogoutUnavailable),
-        Token::Id | Token::Logout => &endpoints.algorithms,
+        Token::Id | Token::Logout | Token::IdJag(_) => &endpoints.algorithms,
     };
     let mut refusal = jose::Error::Algorithm;
     for profile in profiles.iter().filter(|p| allowed.contains(&p.algorithm())) {
-        match profile.verify_jwt(token, now) {
+        let checked = match kind {
+            Token::IdJag(audience) => profile.verify_jwt_to(token, audience, now),
+            Token::Id | Token::Response | Token::Logout => profile.verify_jwt(token, now),
+        };
+        match checked {
             Ok(jwt) => return Ok(jwt),
             Err(jose::Error::Algorithm) => {}
             Err(jose::Error::Key) if fetched => return Err(Error::UnknownKey),
@@ -3375,6 +3384,9 @@ pub enum Error {
     Token,
     /// The ID token refuses. The error gives the cause.
     IdToken(jose::Error),
+    /// The ID-JAG refuses: its type, signature, issuer, audience, client, resource, tenant, key binding, or lifetime.
+    /// The error gives the cause. The client gets a new ID-JAG from its identity provider.
+    IdJag(jose::Error),
     /// The ID token names an audience or an `azp` other than the client ID.
     AuthorizedParty,
     /// The `nonce` of the ID token is missing, or is not the nonce of the transaction.
@@ -3435,6 +3447,7 @@ impl Recover for Error {
             | Self::UnknownKey
             | Self::Token
             | Self::IdToken(_)
+            | Self::IdJag(_)
             | Self::AuthorizedParty
             | Self::Nonce
             | Self::IssuedAt
@@ -3489,6 +3502,7 @@ impl fmt::Display for Error {
             Self::UnknownKey => f.write_str("no key of the key set of the issuer verifies the ID token"),
             Self::Token => f.write_str("the token response is not valid"),
             Self::IdToken(error) => write!(f, "the ID token refused: {error}"),
+            Self::IdJag(error) => write!(f, "the ID-JAG refused: {error}"),
             Self::AuthorizedParty => f.write_str("the authorized party of the ID token is not the client"),
             Self::Nonce => f.write_str("the nonce of the ID token is not the nonce of the transaction"),
             Self::IssuedAt => f.write_str("the ID token was issued outside the transaction"),

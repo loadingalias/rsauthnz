@@ -653,6 +653,18 @@ pub struct Grants {
     pub(crate) limits: Limits,
 }
 
+/// The current grant of an agent before a new revision ([`Grants::revising`]): its key and record, the parsed
+/// revision, the permissions with the start of each budget, and the window records whose end moves.
+pub(crate) struct Revising {
+    key: Key,
+    record: Option<Record>,
+    previous: Option<Grant>,
+    owner: Id<Human>,
+    agent: Id<Agent>,
+    permissions: Vec<Permission>,
+    moved: Vec<Key>,
+}
+
 impl Grants {
     /// The grants of the agents of `authority`, whose records and forms are within `limits`.
     ///
@@ -711,8 +723,58 @@ impl Grants {
         let deadline = self.deadline(draft, now)?;
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
-        let (mut permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
+        let (permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
         let principal = Principal::Human(owner.clone());
+        let revising = self
+            .revising(store, owner, agent, permissions, deadline, now, driver)
+            .await?;
+        let action = if revising.record.is_some() { CHANGE } else { ISSUE };
+        let mut proposal = self.proposal(OperationId::random(random), principal, action, &revising.key, now)?;
+        fresh.gate(&mut proposal).map_err(Error::Transition)?;
+        proposal
+            .read(Dependency::Version(self.agents.identity_key(agent), identity.version))
+            .map_err(Error::Transition)?;
+        authz::dependencies(&reads)
+            .try_for_each(|read| proposal.read(read))
+            .map_err(Error::Transition)?;
+        let (grant, plan) = self
+            .revise(
+                store,
+                &mut proposal,
+                revising,
+                draft,
+                deadline,
+                policy.version(),
+                now,
+                driver,
+            )
+            .await?;
+        Ok((proposal, plan, grant))
+    }
+
+    /// Reads the current grant of `agent` by `owner`, or its absence, before a new revision with the checked
+    /// `permissions` that ends at `deadline` ([`Self::issue`]). The dead version of a grant that a peer ended raises
+    /// `driver`, so the revision never refuses it. Sets the start of each budget of `permissions`, and refuses a new
+    /// budget that starts at or before the replay floor of the store.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a record with no valid form, [`Error::Budget`] and [`Error::Time`] as for [`Self::start`],
+    /// [`Error::Floor`] for a new budget at or before the floor, and [`Failure::Store`] if a read fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the owner, the agent, the permissions, the deadline, the time, and the counter are each one input of one revision"
+    )]
+    pub(crate) async fn revising<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        agent: &Id<Agent>,
+        mut permissions: Vec<Permission>,
+        deadline: Duration,
+        now: Reading,
+        driver: &mut Driver,
+    ) -> Result<Revising, Failure<S::Error>> {
         let key = key(&self.authority, owner, agent);
         // A grant that a peer ended has a dead version, which the next stamp observes, so the issue never refuses it.
         let [record, dead] = store
@@ -737,15 +799,49 @@ impl Grants {
             // Each window that starts at or before the floor refuses each charge, so a new budget starts after it.
             end.is_some_and(|end| issued > end).ok_or(Error::Floor)?;
         }
-        let action = if record.is_some() { CHANGE } else { ISSUE };
-        let mut proposal = self.proposal(OperationId::random(random), principal, action, &key, now)?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(self.agents.identity_key(agent), identity.version))
-            .map_err(Error::Transition)?;
-        authz::dependencies(&reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        Ok(Revising {
+            key,
+            record,
+            previous,
+            owner: owner.clone(),
+            agent: agent.clone(),
+            permissions,
+            moved,
+        })
+    }
+
+    /// Adds to `proposal` the revision of `revising` for the audiences and the allowance of `draft`, which ends at
+    /// `deadline` under the policy version `policy`: the move of each kept budget of the whole grant, the new revision
+    /// with a number from `driver`, and its write. Gives the grant and the plan that ends the replaced revision.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a budget record with no valid form, [`Error::Driver`] if the driver does not serve,
+    /// [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the store, the proposal, the revision, the draft, the deadline, the policy, the time, and the counter are each one input of one revision"
+    )]
+    pub(crate) async fn revise<S: Store>(
+        &self,
+        store: &mut S,
+        proposal: &mut Proposal,
+        revising: Revising,
+        draft: &Draft<'_>,
+        deadline: Duration,
+        policy: &AuthorityVersion,
+        now: Reading,
+        driver: &mut Driver,
+    ) -> Result<(Grant, Plan), Failure<S::Error>> {
+        let Revising {
+            key,
+            record,
+            previous,
+            owner,
+            agent,
+            permissions,
+            moved,
+        } = revising;
         if let Some(previous) = previous.as_ref().filter(|_| !moved.is_empty()) {
             let records = budget::records(store, &moved).await?;
             for (key, record) in moved.into_iter().zip(records) {
@@ -767,22 +863,22 @@ impl Grants {
         }
         .map_err(Error::Driver)?;
         let mut grant = self.revision(
-            owner,
-            agent,
+            &owner,
+            &agent,
             draft.audiences,
             permissions,
             deadline,
-            policy.version(),
+            policy,
             now,
             revision,
         );
         grant.allowance = draft.allowance;
-        self.write(&mut proposal, &grant, record.as_ref())?;
+        self.write(proposal, &grant, record.as_ref())?;
         let plan = Plan {
             replaced: record.map(|_| key).into_iter().collect(),
             ..Plan::default()
         };
-        Ok((proposal, plan, grant))
+        Ok((grant, plan))
     }
 
     /// Decides the first grant `draft` of an agent of `owner` at `now`, at the approval of its enrollment or in a
@@ -1348,17 +1444,21 @@ pub(crate) fn slot_parse(data: &[u8]) -> Option<(Stamp, Id<Agent>)> {
     Some((Stamp::from_cbor(revision)?, Id::from_cbor(child).ok()?))
 }
 
-/// Adds to `proposal` the entry of the new agent `identity` under its owner, which enrolled on `route`, read as absent.
-/// Its form is `["rsauthnz.grant.agent.1", agent, name, created, route]`, with `created` in whole seconds and the number
+/// Adds to `proposal` the entry of the new agent `identity` under its owner, which enrolled on `route`, read as absent,
+/// or at the version `previous` of an entry that a stop of the owner left. Its form is `["rsauthnz.grant.agent.1", agent, name, created, route]`, with `created` in whole seconds and the number
 /// of the route. A revocation of the agent ends it.
 pub(crate) fn enter(
     proposal: &mut Proposal,
     authority: &Id<Authority>,
     identity: &agent::Identity,
     route: agent::Route,
+    previous: Option<&AuthorityVersion>,
 ) -> Result<(), transition::Error> {
     let key = entry_key(authority, &identity.owner, &identity.agent);
-    proposal.read(Dependency::Absent(key.clone()))?;
+    proposal.read(match previous {
+        Some(version) => Dependency::Version(key.clone(), version.clone()),
+        None => Dependency::Absent(key.clone()),
+    })?;
     let data = encode(&[
         Value::Text(ENTRY_FORM),
         identity.agent.to_cbor(),

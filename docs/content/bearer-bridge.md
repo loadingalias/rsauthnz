@@ -17,9 +17,10 @@ This page gives the explicit path, on the same mechanisms.
 
 ## How the bridge works
 
-Each approval makes one **client agent**: an agent identity with no key, named by the client identifier
-(`agent::Holder::Client`), and owned by the human who approves. The approval also writes the grant of the client
-agent. So the active-access page lists each connection apart, and a revocation of one leaves the others.
+Each owner has one **client agent** for each client: an agent identity with no key, named by the client identifier
+(`agent::Holder::Client`), with an identifier derived from the owner and the client. The first approval writes it and
+its grant. Each later approval of the same client writes a new revision of that grant. So the active-access page
+lists one entry for each client, and a revocation ends the client on each device.
 
 1. The client sends the human to the authorization endpoint. The bridge checks the request.
 2. The consent page shows the client, the resource, and the actions that the client asks for. The human chooses the
@@ -40,9 +41,10 @@ agent. So the active-access page lists each connection apart, and a revocation o
 | Token lifetime | 15 minutes (`grant::LIFETIME_DEFAULT`), and never past the grant deadline |
 | Code challenge | `S256` only ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)) |
 | Resources of one request | One `resource` ([RFC 8707](https://www.rfc-editor.org/rfc/rfc8707)); a token has one audience |
-| Client authentication | None: PKCE binds the code to the client. A client of a metadata document can use `private_key_jwt` too |
+| Client authentication | None: PKCE binds the code to the client. A configured client with `jwks`, or a client of a metadata document, can use `private_key_jwt` |
+| Grant types | `authorization_code` and `refresh_token`. With `Builder::enterprise`, also the JWT bearer grant of an ID-JAG ([Accept an ID-JAG](#accept-an-id-jag-from-an-enterprise-identity-provider)) |
 | Clients | Configured clients, and with `Documents::On`, each client whose `client_id` is the URL of its metadata document |
-| Refresh tokens | One for each token response. Each refresh replaces it, and it ends at the grant deadline |
+| Refresh tokens | One for each token response of a code or a refresh token. Each refresh replaces it, and it ends at the grant deadline. An ID-JAG gives none |
 
 ## Formats and the revocation window
 
@@ -105,6 +107,7 @@ let client = Client {
     id: "https://claude.example/oauth/client.json".into(),
     name: "Claude".into(),
     redirects: vec!["http://127.0.0.1:33418/callback".into()],
+    jwks: None,
 };
 let mcp = Resource {
     uri: "https://mcp.acme.example/mcp".into(),
@@ -123,6 +126,11 @@ refuses with `Error::Config` for no resource, no client with `Documents::Off`, m
 (`CONFIGURED_MAX`), or a value that is not of its form or is there twice. A redirect URI is `https://`, or `http://` on
 a loopback address for a native application ([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252), section 7.3). A
 resource URI is `https://`.
+
+A configured client can hold `jwks`: the JWK set of the keys of its client assertions. It then authenticates with
+`private_key_jwt` in each token request ([Authenticate with `private_key_jwt`](#authenticate-with-private_key_jwt)),
+and it needs no redirect URI. A JWK set that does not parse, holds a private key, or has no key of
+`bridge::ASSERTION_ALGORITHMS` refuses with `Error::Config`.
 
 A request names a redirect URI of its client exactly. The one exception is the port of a loopback IP literal. A native
 client picks a free port at each start, so `http://127.0.0.1:50123/callback` matches `http://127.0.0.1:33418/callback`
@@ -202,8 +210,8 @@ The name of a document is the claim of the client. `authorization.described()` g
 
 ### Authenticate with `private_key_jwt`
 
-A document whose `token_endpoint_auth_methods_supported` names `private_key_jwt` has a key in `jwks`. Its client then
-sends a new client assertion ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)) in each token request, also in each
+A client with keys sends a new client assertion: a configured client with `jwks`, or a client whose document names
+`private_key_jwt` in `token_endpoint_auth_methods_supported` and has a key in `jwks`. It sends a new client assertion ([RFC 7523](https://www.rfc-editor.org/rfc/rfc7523)) in each token request, also in each
 refresh: `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer` (`bridge::ASSERTION_TYPE`) and
 `client_assertion=<JWT>`. The bridge checks the assertion before any other check of the request:
 
@@ -214,10 +222,10 @@ refresh: `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-
 | `iss`, `sub` | The `client_id` |
 | `aud` | The issuer of the bridge, as its only value. The URL of the token endpoint refuses |
 | `iat`, `exp` | `iat` at most 30 seconds ahead, and `exp` later than now and at most 300 seconds after `iat` (`bridge::ASSERTION_LIFETIME_MAX`) |
-| `jti` | 1 to 256 bytes. The commit of the token inserts its record, so an assertion serves one request |
+| `jti` | 1 to 256 bytes. The commit of the token inserts its record, so an assertion serves one request. A second use refuses with `AssertionUsed` |
 
-The server metadata names `private_key_jwt` and these algorithms when the bridge has `Documents::On`. A client of a
-document with no `private_key_jwt` sends no assertion. A configured client sends none either.
+The server metadata names `private_key_jwt` and these algorithms when the bridge has `Documents::On` or a configured
+client with `jwks`. A client with no keys sends no assertion.
 
 ## Serve the metadata
 
@@ -228,9 +236,11 @@ An MCP client finds the bridge from the resource. Serve these documents with `rs
 | `/.well-known/oauth-authorization-server` at the issuer (`rsauthnz_http::bridge::SERVER_METADATA`) | `bridge.server_metadata(authorize_url, token_url)` ([RFC 8414](https://www.rfc-editor.org/rfc/rfc8414)) |
 | `/.well-known/oauth-protected-resource` and the path of the resource (`rsauthnz_http::bridge::RESOURCE_METADATA`) | `bridge.resource_metadata(resource)` ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)) |
 
-The server metadata advertises the `S256` code challenge, the `iss` parameter, no client authentication, the scopes,
-and the type of the authorization details. With `Documents::On`, it also names `private_key_jwt` with its algorithms
-and `client_id_metadata_document_supported`. The resource metadata names the issuer as its authorization server.
+The server metadata advertises the `S256` code challenge, the `iss` parameter, the client authentication of its
+clients, the scopes, and the type of the authorization details. With `Documents::On`, it names
+`client_id_metadata_document_supported`. With a provider of `Builder::enterprise`, it names the JWT bearer grant in
+`grant_types_supported` and `urn:ietf:params:oauth:grant-profile:id-jag` in `authorization_grant_profiles_supported`.
+The resource metadata names the issuer as its authorization server.
 
 A resource answers a request with no valid token with `rsauthnz_http::bridge::unauthorized(metadata_url, had_token)`:
 `401 Unauthorized` and `WWW-Authenticate: Bearer resource_metadata="<metadata_url>"`, with `error="invalid_token"`
@@ -286,7 +296,8 @@ no redirect is safe. Each later refusal goes to the redirect URI of the client w
    `application/x-www-form-urlencoded` of at most 8 KiB (`bridge::REQUEST_BYTES_MAX`).
 2. Call `bridge.exchange(store, body, proof, document, &issuer_handle, &policy, now, &mut random, &mut driver).await`,
    with the DPoP proof or `None`, and the document of the client or `None`. It gives a `bridge::Exchange`. The grant
-   type of the body is `authorization_code` or `refresh_token`.
+   type of the body is `authorization_code` or `refresh_token`. `Auth::token` also takes the JWT bearer grant of an
+   ID-JAG ([Accept an ID-JAG](#accept-an-id-jag-from-an-enterprise-identity-provider)).
 3. For `Exchange::Issue(pending)`, sign `pending.to_be_signed()` with the issuer key in custody, call
    `pending.finish(&signature, &mut budget)`, and commit the proposal. `awaiting.release(outcome)` gives the
    `Token`. Answer with `rsauthnz_http::bridge::token(&token)`.
@@ -333,6 +344,66 @@ the token, so only a real token of an earlier generation revokes a grant. A text
 read, and revokes nothing. The bridge reads and writes a token with the secret kernels of rscodec, which have
 data-independent timing, and keeps it in memory that clears. A refresh costs one HMAC-SHA256 tag, one keyed read of
 the family, one read of two keys, and its commit.
+
+## Accept an ID-JAG from an enterprise identity provider
+
+An ID-JAG ([draft-ietf-oauth-identity-assertion-authz-grant-06](https://datatracker.ietf.org/doc/draft-ietf-oauth-identity-assertion-authz-grant/06/))
+is a JWT that an enterprise identity provider signs for the bridge. With it, a client of the enterprise gets a token
+with no redirect. The ID-JAG authenticates the owner. It does not approve a grant.
+
+Before you start:
+
+- The provider is a provider of `Builder::identity_providers`, and the person signed in with it once, so a provider
+  link names the account.
+- The client is a configured client with `jwks`, or a client of a metadata document with `private_key_jwt`. The bridge
+  takes no ID-JAG from a public client.
+
+1. Name the provider: `Builder::enterprise(Enterprise { issuer, preapproval })`. `issuer` is the identifier of the
+   provider in its `oidc::Config`.
+2. Serve the token endpoint with `Auth::token`, as for a code.
+3. The client sends `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` (`bridge::JWT_BEARER`),
+   `assertion=<ID-JAG>`, and its client assertion. A `client_id`, if present, names the client of the ID-JAG.
+
+`Auth::token` checks the ID-JAG (`oidc::Issuer::verify_id_jag`):
+
+| Part | Rule |
+| --- | --- |
+| `typ` | `oauth-id-jag+jwt` |
+| Signature | A key of the provider, with an algorithm of its ID-token list. An unknown key takes one refresh of the key set |
+| `iss` | A provider of `Builder::enterprise` |
+| `aud` | The issuer of the bridge, as its only value |
+| `client_id` | The client of the request |
+| `resource` | One configured resource |
+| `iat`, `exp` | `iat` at most 60 seconds ahead, and `exp` later than now and at most 300 seconds after `iat` (`oidc::ID_JAG_LIFETIME_MAX`) |
+| `jti` | One token request. A second use refuses with `IdJagUsed` |
+| `tenant` | The tenant of a provider of one tenant of shared discovery |
+| `cnf` | A `jkt` that the DPoP proof of the request proves |
+
+Then the issuer and the subject find the account through its provider link. The token comes from one of these:
+
+- **A live grant.** The live grant of the client agent of the owner and the client covers the resource.
+- **A pre-approval.** With no live grant, a provider with a `preapproval` lets the policy decide. The policy must permit
+  `rsauthnz:bridge.preapprove` (`bridge::PREAPPROVE`) for the owner on `rsauthnz.client:<client_id>`. The grant takes
+  the permissions of the pre-approval whose action a `scope` of the ID-JAG names, and keeps only what the owner holds
+  now. It ends at the end of the permit. One commit writes the client agent, the grant, and the token. Its audit names
+  the owner and `rsauthnz:bridge.preapprove`.
+- **Neither.** The request refuses with `access_denied` (`Error::Denied`). The owner approves the client once with the
+  authorization code flow.
+
+The response has no refresh token (draft section 4.4.4). For the next token, the client gets a new ID-JAG. After a lost
+response, the ID-JAG is spent: the client gets a new one.
+
+This configuration names an Okta authorization server. It has not run against Okta. The checks ran against a test
+provider that signs with Ed25519.
+
+```rust
+use rsauthnz::bridge::Enterprise;
+
+let builder = builder.enterprise(Enterprise {
+    issuer: "https://example.okta.com/oauth2/default".into(),
+    preapproval: None,
+});
+```
 
 ## Check a request at the resource
 
@@ -421,7 +492,7 @@ token, or a byte of the request.
 | `Unauthorized` | `invalid_client` | The caller of introspection gave no HTTP Basic credentials of a resource of reference tokens, or a wrong secret. The endpoint answers `401` with `WWW-Authenticate: Basic` |
 | `Redirect` | `invalid_request` | The redirect URI is not a redirect URI of the client, or not the redirect URI of the code |
 | `ResponseType` | `unsupported_response_type` | The response type is not `code` |
-| `GrantType` | `unsupported_grant_type` | The grant type is not `authorization_code` or `refresh_token` |
+| `GrantType` | `unsupported_grant_type` | The grant type is not a grant type of the bridge |
 | `Challenge` | `invalid_request` | The code challenge is missing, or its method is not `S256` |
 | `Target` | `invalid_target` | The resource is missing, or is not a resource of the request or of the grant |
 | `Scope` | `invalid_scope` | A scope value is not a configured scope |
@@ -434,6 +505,10 @@ token, or a byte of the request.
 | `Binding` | `invalid_dpop_proof` | The token or the refresh token binds a DPoP key, and the request proves another key or none, or the token binds no key |
 | `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: its tag does not verify, or it is unknown, ended, used, or of another client. A token of an earlier generation revokes the grant |
 | `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |
+| `IdJag(error)` | `invalid_grant` | The ID-JAG refused, or names an issuer that the bridge does not trust, a resource that it does not serve, or another client. Get a new ID-JAG |
+| `IdJagUsed` | `invalid_grant` | The ID-JAG was used before, or is from before the replay floor of the store. Get a new ID-JAG |
+| `Unlinked` | `access_denied` | The issuer and the subject of the ID-JAG link no account. The person signs in with the provider once |
+| `Denied` | `access_denied` | The client agent of the owner has no live grant of the resource, and no pre-approval applies. The owner approves the client with the authorization code flow |
 | `Token`, `Credential(error)`, `Jwt(error)` | `invalid_token` | The token is not of its form, or its credential or JWT refused |
 | `Time`, `Record`, `Driver`, `Transition` | `server_error` | The reading, a record, the commit driver, or the proposal refused. `error.recovery()` gives the recovery |
 | `Dit` | `server_error` | This build on this CPU cannot handle a refresh token with data-independent timing |
@@ -443,7 +518,8 @@ token, or a byte of the request.
 | Operation | Gives |
 | --- | --- |
 | `Bridge::new(grants, issuer, refresh_key, clients, resources, scopes, documents)` | The bridge, with `Documents::On` or `Documents::Off` |
-| `bridge.document_url(form)` | The `client_id` of a query or a token request that names a metadata document, or `None` |
+| `bridge.with_enterprise(providers)` | The bridge that also takes the ID-JAGs of each `Enterprise` provider |
+| `bridge.document_url(form)`, `bridge.document_url_of(client_id)` | The URL of the metadata document of the client of a query or a token request, or of `client_id`, or `None` |
 | `Document::parse(url, body, limits)` | The checked `Document`, or a `DocumentError` |
 | `bridge.authorization(query, document)` | The checked `Authorization`, or a `Refusal` |
 | `auth.authorization_request(query).await` | On the short path: the document first when it is due, then the `Authorization` or the `Refusal` |
@@ -451,10 +527,12 @@ token, or a byte of the request.
 | `approved.release(outcome)` | The redirect to the client |
 | `authorization.deny()` | The redirect with `access_denied` |
 | `bridge.exchange(store, body, proof, document, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of a code or of a refresh token, with the DPoP proof `proof` or `None`, and the document of the client or `None` |
+| `issuer.verify_id_jag(token, bridge.issuer(), now)` | The checked `oidc::IdJag` of a provider |
+| `bridge.assert(store, body, &id_jag, &owner, &linked, &anchor, proof, document, &issuer, &policy, now, &mut random, &mut driver).await` | An `Exchange` of an ID-JAG, with no refresh token. `Auth::token` gives `owner`, `linked`, and `anchor` from the provider link |
 | `jose::dpop::Proof::check(proof, method, uri, token, now, &mut budget)` | The checked DPoP `Proof` of a request, with the thumbprint of its key |
 | `pending.finish(&signature, &mut budget)` | The proposal of the exchange and its `Awaiting` |
 | `awaiting.release(outcome)` | The `Token` |
-| `token.json()` | The body of the token response, with the refresh token. `Error::Dit` with no data-independent timing |
+| `token.json()` | The body of the token response, with the refresh token when the grant gives one. `Error::Dit` with no data-independent timing |
 | `bridge::introspection_secret(&mut random)` | The introspection secret of a resource of reference tokens, and its digest |
 | `bridge.introspect(store, authorization, body, &policy, now).await` | The introspection answer for a reference token, or `Error::Unauthorized` |
 | `bridge.profile(issuer_key, resource)` | The profile that verifies the native tokens of the resource |

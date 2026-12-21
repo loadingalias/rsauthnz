@@ -252,6 +252,7 @@ pub struct Builder {
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
     documents: Option<DocumentFetch>,
+    enterprise: Vec<crate::bridge::Enterprise>,
     identity: Option<Box<providers::Providers>>,
     remote: crate::agent::Remote,
     platforms: Vec<Fetched<crate::agent::Platform>>,
@@ -390,6 +391,18 @@ impl Builder {
         R: Future<Output = Option<DocumentBody>> + Send + 'static,
     {
         self.documents = Some(DocumentFetch(Box::new(move |url| Box::pin(fetch(url)))));
+        self
+    }
+
+    /// An identity provider whose ID-JAGs the bearer bridge takes ([`Auth::token`] with the JWT bearer grant), and what
+    /// a pre-approval of it can grant ([`bridge::Enterprise`](crate::bridge::Enterprise)). The issuer must be an issuer
+    /// of [`Builder::identity_providers`]: the issuer and the subject of an ID-JAG find the account of the owner through
+    /// its provider link. It needs [`Builder::bridge`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn enterprise(mut self, provider: crate::bridge::Enterprise) -> Self {
+        self.enterprise.push(provider);
         self
     }
 
@@ -637,6 +650,12 @@ impl Builder {
                     Some(_) => crate::bridge::Documents::On,
                     None => crate::bridge::Documents::Off,
                 };
+                let configured = |issuer: &str| {
+                    let issuers = self.identity.as_ref().map(|providers| providers.rp.issuers());
+                    issuers.is_some_and(|issuers| issuers.iter().any(|known| known.id() == issuer))
+                };
+                let trusted = self.enterprise.iter().all(|provider| configured(&provider.issuer));
+                trusted.ok_or(Error::Bridge(crate::bridge::Error::Config))?;
                 let bridge = crate::bridge::Bridge::new(
                     grants.clone(),
                     &self.origin,
@@ -646,10 +665,14 @@ impl Builder {
                     config.scopes,
                     documents,
                 )
+                .and_then(|bridge| bridge.with_enterprise(self.enterprise))
                 .map_err(Error::Bridge)?;
                 (Some(bridge), site)
             }
-            None => (None, None),
+            None => {
+                self.enterprise.is_empty().ok_or(Error::NoBridge)?;
+                (None, None)
+            }
         };
         let issuer = match (self.issuer, keys) {
             (Some(IssuerCustody(custody)), Some(keys)) => {
@@ -979,6 +1002,7 @@ impl Auth<()> {
             issuer: None,
             bridge: None,
             documents: None,
+            enterprise: Vec::new(),
             identity: None,
             remote: crate::agent::Remote::Pairing,
             platforms: Vec::new(),

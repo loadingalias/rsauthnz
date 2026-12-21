@@ -62,6 +62,7 @@ fn bridge(grants: &Grants, documents: Documents) -> Bridge {
         id: CLIENT.into(),
         name: "Claude".into(),
         redirects: vec![REDIRECT.into()],
+        jwks: None,
     };
     let resources = vec![
         Resource {
@@ -875,6 +876,48 @@ fn the_one_stop_ends_each_client_agent_of_its_owner() {
     );
 }
 
+/// Contract: an owner has one client agent for each client. A second approval keeps the agent and revises its grant,
+/// and an approval after the revocation of the agent, or after the one stop of its owner, binds the same agent again, so
+/// its code still gives a token that the resource takes.
+#[test]
+fn each_approval_of_a_client_by_its_owner_serves_one_client_agent() {
+    let mut mcp = Mcp::new();
+    let (_, agent) = mcp.connect(MCP, time(3600), 30);
+    let (second, again) = mcp.connect(MCP, time(7200), 40);
+    assert_eq!(again, agent, "a second approval keeps the client agent");
+    mcp.check(second.access_token(), MCP, 41).unwrap();
+
+    let (access, _) = mcp.grantor.world.session();
+    let world = &mut mcp.grantor.world;
+    let revoke = world.agents.revoke(
+        &mut world.site.node.memory,
+        &access,
+        &agent,
+        at(42),
+        &mut world.site.random,
+    );
+    let revocation = ready(revoke).expect("a revocation");
+    assert!(matches!(mcp.grantor.world.commit(revocation), Outcome::Accepted(_)));
+    assert_eq!(
+        mcp.check(second.access_token(), MCP, 43).err(),
+        Some(Refused::Grant(Error::NotEnrolled))
+    );
+    let (third, after) = mcp.connect(MCP, time(7200), 44);
+    assert_eq!(after, agent, "an approval after a revocation binds the same agent");
+    mcp.check(third.access_token(), MCP, 45).unwrap();
+
+    let (access, _) = mcp.grantor.world.session();
+    let world = &mut mcp.grantor.world;
+    let stop = world
+        .agents
+        .stop(&mut world.site.node.memory, &access, at(46), &mut world.site.random);
+    let stop = ready(stop).expect("a stop");
+    assert!(matches!(mcp.grantor.world.commit(stop), Outcome::Accepted(_)));
+    let (fourth, last) = mcp.connect(MCP, time(7200), 47);
+    assert_eq!(last, agent, "an approval after a stop binds the same agent");
+    mcp.check(fourth.access_token(), MCP, 48).unwrap();
+}
+
 /// Contract: two refreshes with one refresh token at one time commit at most once, so at most one of them releases a
 /// token, and only the token that it releases refreshes again.
 #[test]
@@ -1146,14 +1189,10 @@ fn a_refresh_family_that_a_dpop_key_binds_refreshes_only_with_a_proof_of_that_ke
         "grant_type=refresh_token&refresh_token={next}&client_id={}",
         encode(CLIENT)
     );
-    let Exchange::Issue(pending) = mcp.post_with(&body, Some(&proof), 111).expect("an exchange") else {
-        panic!("an exchange that issues a token");
-    };
-    let signature = mcp.grantor.issuer.sign(&pending.to_be_signed());
-    let (proposal, plan, _) = pending.finish(&signature, &mut budget()).expect("a signed token");
-    assert!(
-        matches!(mcp.grantor.world.commit((proposal, plan)), Outcome::Conflict),
-        "the commit of a second use of a proof conflicts"
+    assert_eq!(
+        mcp.post_with(&body, Some(&proof), 111).err(),
+        Some(BridgeError::ProofUsed),
+        "a second use of a proof refuses"
     );
 }
 

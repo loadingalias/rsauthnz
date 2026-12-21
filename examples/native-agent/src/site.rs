@@ -172,6 +172,7 @@ impl HealthRecord {
             id: ASSISTANT.into(),
             name: "Clinical assistant".into(),
             redirects: vec![ASSISTANT_REDIRECT.into()],
+            jwks: None,
         };
         let chart = BridgeResource {
             uri: format!("{origin}{CHART}"),

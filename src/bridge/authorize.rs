@@ -16,7 +16,7 @@ use super::{
     redirect_of, release,
 };
 use crate::account::Fresh;
-use crate::agent::{Anchor, Route};
+use crate::agent::{Agents, Anchor, Holder, Identity, Route};
 use crate::authz::{self, Policy};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
@@ -27,9 +27,9 @@ use crate::grant::{self, Permission};
 use crate::id::{Action, Agent, Authority, AuthorityVersion, Human, Id, Principal, Resource as ResourceId};
 use crate::limits::Limits;
 use crate::store::driver::{Driver, Plan};
-use crate::store::{Kind, Store};
+use crate::store::{self, Kind, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal};
+use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal};
 
 /// The first item of the record form of an authorization code, and the domain of its key.
 pub(super) const CODE_FORM: &str = "rsauthnz.bridge.code.1";
@@ -327,15 +327,15 @@ impl Bridge {
         };
         let deadline = self.grants.deadline(&draft, now).map_err(Error::Grant)?;
         let permitted = self.grants.permitted(store, owner, &draft, policy, now).await;
-        let (permitted, reads) = permitted.map_err(|failure| match failure {
-            crate::store::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
-            crate::store::Failure::Store(error) => Failure::Store(error),
-        })?;
+        let (permitted, reads) = permitted.map_err(grant_failure)?;
         let client = &authorization.client;
-        let (identity, _) = self
+        let held = self.client_agent(store, owner, client, anchor, now, driver).await?;
+        let identity = held.identity();
+        let revising = self
             .grants
-            .agents
-            .client(owner, &client.id, &client.name, anchor, now, random);
+            .revising(store, owner, &identity.agent, permitted, deadline, now, driver)
+            .await
+            .map_err(grant_failure)?;
         let audit = Audit {
             actor: Principal::Human(owner.clone()),
             action: Id::new("rsauthnz", APPROVE).expect("the action is a valid identifier"),
@@ -354,20 +354,19 @@ impl Bridge {
         authz::dependencies(&reads)
             .try_for_each(|read| proposal.read(read))
             .map_err(Error::Transition)?;
-        let bound = self.grants.agents.bind(&mut proposal, &identity, Route::Client, anchor);
-        bound.map_err(Error::Transition)?;
-        let revision = driver.allocate().map_err(Error::Driver)?;
-        let grant = self.grants.revision(
-            owner,
-            &identity.agent,
-            draft.audiences,
-            permitted,
+        held.bind(&self.grants.agents, &mut proposal, anchor)
+            .map_err(Error::Transition)?;
+        let revised = self.grants.revise(
+            store,
+            &mut proposal,
+            revising,
+            &draft,
             deadline,
             policy.version(),
             now,
-            revision,
+            driver,
         );
-        self.grants.write(&mut proposal, &grant, None).map_err(Error::Grant)?;
+        let (_, plan) = revised.await.map_err(grant_failure)?;
         // The code: 32 random bytes, its text in an allocation of its exact length that the artifact keeps and clears,
         // the key of its record, and the digest that releases it.
         let (key, text, digest) = cleared(|| {
@@ -409,12 +408,110 @@ impl Bridge {
         let approved = Approved {
             operation,
             digest,
-            agent: identity.agent,
+            agent: identity.agent.clone(),
             redirect: authorization.redirect.clone(),
             state: authorization.state.clone(),
             issuer: self.issuer.clone(),
         };
-        Ok((proposal, Plan::default(), approved))
+        Ok((proposal, plan, approved))
+    }
+
+    /// The client agent of `client` for `owner` before an approval under `anchor` ([`Agents::client_agent`]): its live
+    /// identity, or a new identity whose stamp from `driver` is above each version of its identity and its entry. A
+    /// revocation ends both records, and a stop of the owner leaves them under the ended anchor.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a record with no valid form, or an identity without its entry. [`Error::Driver`] if the
+    /// driver gives no stamp, and [`Failure::Store`] if the read fails.
+    pub(super) async fn client_agent<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        client: &Client,
+        anchor: &Anchor,
+        now: Reading,
+        driver: &mut Driver,
+    ) -> Result<ClientAgent, Failure<S::Error>> {
+        let agents = &self.grants.agents;
+        let agent = agents.client_agent(owner, &client.id);
+        let identity_key = agents.identity_key(&agent);
+        let entry_key = grant::entry_key(&self.grants.authority, owner, &agent);
+        let keys = [
+            &identity_key,
+            &store::ended_key(&identity_key),
+            &entry_key,
+            &store::ended_key(&entry_key),
+        ];
+        let [identity, identity_dead, entry, entry_dead] = store.read_keys(keys).await.map_err(Failure::Store)?;
+        if let Some(record) = &identity {
+            let current = Identity::parse(&agent, record, self.grants.limits).ok_or(Error::Record)?;
+            let holder = Holder::Client(client.id.as_str().into());
+            let live = matches!(anchor, Anchor::Current(version) if current.anchor == *version);
+            if live && current.holder == holder && current.owner == *owner {
+                return Ok(ClientAgent::Live(current, record.version.clone()));
+            }
+        }
+        for record in [&identity, &identity_dead, &entry, &entry_dead].into_iter().flatten() {
+            driver.observe(&record.version);
+        }
+        let stamp = driver.allocate().map_err(Error::Driver)?;
+        let created = agents.client(owner, &client.id, &client.name, anchor, now, stamp);
+        let previous = match (identity, entry) {
+            (Some(identity), Some(entry)) => Some([identity.version, entry.version]),
+            (None, None) => None,
+            _ => return Err(Error::Record.into()),
+        };
+        Ok(ClientAgent::New(created, previous))
+    }
+}
+
+/// The client agent of an owner and a client before an approval ([`Bridge::client_agent`]).
+pub(super) enum ClientAgent {
+    /// The identity is live under the current anchor, at the version of its record.
+    Live(Identity, AuthorityVersion),
+    /// A new identity, over the versions of the identity record and the entry record that a stop left, or over none.
+    New(Identity, Option<[AuthorityVersion; 2]>),
+}
+
+impl ClientAgent {
+    /// The identity of the client agent.
+    pub(super) const fn identity(&self) -> &Identity {
+        match self {
+            Self::Live(identity, _) | Self::New(identity, _) => identity,
+        }
+    }
+
+    /// Adds to `proposal` the identity under `anchor`: the read of a live identity and of its anchor at their versions,
+    /// or the bind of a new one ([`Agents::bind_over`]).
+    pub(super) fn bind(
+        &self,
+        agents: &Agents,
+        proposal: &mut Proposal,
+        anchor: &Anchor,
+    ) -> Result<(), transition::Error> {
+        match self {
+            Self::Live(identity, version) => {
+                proposal.read(Dependency::Version(
+                    agents.identity_key(&identity.agent),
+                    version.clone(),
+                ))?;
+                let anchor_key = agents.anchor_key(&identity.owner);
+                proposal.read(Dependency::Version(anchor_key, anchor.version().clone()))
+            }
+            Self::New(identity, previous) => {
+                let previous = previous.as_ref().map(|[identity, entry]| [identity, entry]);
+                agents.bind_over(proposal, identity, Route::Client, anchor, previous)
+            }
+        }
+    }
+}
+
+/// The failure of a grant step as a failure of the bridge.
+pub(super) fn grant_failure<E>(failure: crate::store::Failure<grant::Error, E>) -> Failure<E> {
+    match failure {
+        crate::store::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
+        crate::store::Failure::Store(error) => Failure::Store(error),
     }
 }
 

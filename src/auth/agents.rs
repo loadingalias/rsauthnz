@@ -729,7 +729,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         bridge: &Bridge,
         form: &[u8],
     ) -> Result<Result<Option<Arc<bridge::Document>>, bridge::Error>, Error<<S as Store>::Error>> {
-        let (Some(url), Some(documents)) = (bridge.document_url(form), self.inner.documents.as_deref()) else {
+        self.document_at(bridge.document_url(form)).await
+    }
+
+    /// The metadata document at `url`, or `None` with no URL or no fetch of documents ([`Self::document`]).
+    async fn document_at(
+        &self,
+        url: Option<String>,
+    ) -> Result<Result<Option<Arc<bridge::Document>>, bridge::Error>, Error<<S as Store>::Error>> {
+        let (Some(url), Some(documents)) = (url, self.inner.documents.as_deref()) else {
             return Ok(Ok(None));
         };
         match documents.get(&url, || self.now()).await {
@@ -800,7 +808,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The token response of the form `body` of the token endpoint, for an authorization code or a refresh token: an
-    /// access token and a new refresh token after their commit. A second use of a code, or of a refresh token of an
+    /// access token and a new refresh token after their commit. For the JWT bearer grant with an ID-JAG of a provider
+    /// of [`Builder::enterprise`](super::Builder::enterprise), an access token with no refresh token
+    /// ([`Bridge::assert`]): the ID-JAG names the client, which authenticates with an assertion, and the provider link
+    /// of its issuer and subject names the owner. A second use of a code, or of a refresh token of an
     /// earlier generation, commits the revocation of its client agent and its grant, and refuses. `proof` is the DPoP
     /// proof of the request, checked for `POST` to the token endpoint ([`dpop::Proof::check`]): its key then binds the
     /// token, and a refresh family that a key binds needs a proof of that key ([`Bridge::exchange`]).
@@ -811,12 +822,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`Error::NoBridge`], [`Error::NoIssuer`], and [`Error::NoPolicy`] for a missing part. [`Error::Bridge`] for each
-    /// refusal of the request, with the code of the token endpoint. [`Error::Custody`] if the custody refuses the
+    /// refusal of the request, with the code of the token endpoint: for an ID-JAG also [`bridge::Error::Unlinked`]
+    /// when its subject links no account. [`Error::Provider`] when the metadata or the keys of the issuer of an ID-JAG
+    /// cannot be fetched. [`Error::Custody`] if the custody refuses the
     /// signature. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn token(&self, body: &[u8], proof: Option<&dpop::Proof>) -> Result<Token, Error<<S as Store>::Error>> {
         let bridge = self.bridge()?;
         self.issuer()?;
         let policy = self.authorization()?;
+        if Bridge::asserts(body) {
+            return self.asserted(bridge, body, proof).await;
+        }
         // The document comes before the driver: a fetch holds no place of the pool.
         let document = self.document(bridge, body).await?.map_err(Error::Bridge)?;
         let now = self.now();
@@ -836,11 +852,69 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 driver,
             )
             .await?;
+        self.token_of(exchange, slot, &loaded.signer, now).await
+    }
+
+    /// The token response of the form `body` of the JWT bearer grant with an ID-JAG ([`Bridge::assert`]): the ID-JAG
+    /// of a trusted issuer ([`Auth::id_jag`]) finds the owner through its provider link, and the commit issues an
+    /// access token with no refresh token.
+    async fn asserted(
+        &self,
+        bridge: &Bridge,
+        body: &[u8],
+        proof: Option<&dpop::Proof>,
+    ) -> Result<Token, Error<<S as Store>::Error>> {
+        let policy = self.authorization()?;
+        let id_jag = self.id_jag(bridge, body).await?;
+        // The fetches come before the driver: a fetch holds no place of the pool.
+        let url = bridge.document_url_of(id_jag.client());
+        let document = self.document_at(url).await?.map_err(Error::Bridge)?;
+        let now = self.now();
+        let loaded = self.signing(now).await?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let linked = self
+            .inner
+            .rp
+            .provider_account(store, id_jag.issuer(), &id_jag.subject)
+            .await?;
+        let (owner, linked) = linked.ok_or(Error::Bridge(bridge::Error::Unlinked))?;
+        let anchor = self.inner.grants.agents.anchor(store, &owner, driver).await?;
+        let exchange = bridge
+            .assert(
+                store,
+                body,
+                &id_jag,
+                &owner,
+                &linked,
+                &anchor,
+                proof,
+                document.as_deref(),
+                &loaded.signer,
+                policy,
+                now,
+                random,
+                driver,
+            )
+            .await?;
+        self.token_of(exchange, slot, &loaded.signer, now).await
+    }
+
+    /// The token of `exchange` after its commit in `slot`: custody signs the token of [`bridge::Exchange::Issue`] with
+    /// `signer`, and holds no driver of the pool while it signs. A second use commits its revocation and refuses.
+    async fn token_of(
+        &self,
+        exchange: bridge::Exchange,
+        slot: super::Slot<'_, S>,
+        signer: &crate::custody::Handle,
+        now: crate::time::Reading,
+    ) -> Result<Token, Error<<S as Store>::Error>> {
+        let mut slot = slot;
         match exchange {
             bridge::Exchange::Issue(pending) => {
                 // The signature holds no driver of the pool: a custody that waits delays no other commit of the site.
                 drop(slot);
-                let signature = self.sign(&loaded.signer, &pending.to_be_signed()).await?;
+                let signature = self.sign(signer, &pending.to_be_signed()).await?;
                 let mut budget = SignatureBudget::new(&self.inner.limits);
                 let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget).map_err(Error::Bridge)?;
                 let mut slot = self.take(None, now).await?;

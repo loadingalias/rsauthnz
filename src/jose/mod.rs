@@ -430,10 +430,7 @@ impl Profile {
     /// Whether the claims of the token `token`, before a check of its signature, name the issuer of the profile. It
     /// only selects one profile of the host from several: [`Self::verify_jwt`] checks the token.
     pub(crate) fn is_issuer_of(&self, token: &str) -> bool {
-        let payload = token.split('.').nth(1).filter(|_| token.len() <= TOKEN_BYTES_MAX);
-        let payload = payload.and_then(|payload| base64url(payload.as_bytes()).ok());
-        let claims = payload.and_then(|payload| Claims::parse(&payload).ok());
-        claims.is_some_and(|claims| self.issued(&claims).is_ok())
+        unverified(token).is_some_and(|claims| self.issued(&claims).is_ok())
     }
 
     /// Checks that `claims` name the issuer of the profile: `iss`, or for [`Kind::Svid`] the trust domain of `sub`.
@@ -447,6 +444,13 @@ impl Profile {
             (claims.iss.as_deref() == Some(&*self.issuer)).ok_or(Error::Issuer)
         }
     }
+}
+
+/// The claims of the JWT `token` of at most [`TOKEN_BYTES_MAX`] bytes before a check of its signature, or `None`. They
+/// only select a profile or an issuer: a check of the token follows.
+pub(crate) fn unverified(token: &str) -> Option<Claims> {
+    let payload = token.split('.').nth(1).filter(|_| token.len() <= TOKEN_BYTES_MAX)?;
+    Claims::parse(&base64url(payload.as_bytes()).ok()?).ok()
 }
 
 /// A key of a profile: its key ID, and the trusted key.

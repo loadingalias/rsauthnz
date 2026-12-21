@@ -77,7 +77,7 @@ use crate::grant::{Decided, Draft, Grant, Grants, Permission, parse_permissions,
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::session::Access;
-use crate::store::driver::{self, Driver, Plan};
+use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{
@@ -145,6 +145,8 @@ const REQUEST_FORM_3: &str = "rsauthnz.agent.enrollment.3";
 const AGENT_FORM: &str = "rsauthnz.agent.4";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
 const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
+/// The domain of the identifier of the client agent of an owner and a client.
+const CLIENT_AGENT_FORM: &str = "rsauthnz.agent.client-agent.1";
 const ROTATION_FORM: &str = "rsauthnz.agent.rotation.2";
 
 /// The actions of the audit records.
@@ -1623,9 +1625,25 @@ impl Agents {
         self.agent_key(agent)
     }
 
-    /// A new client agent of the bearer bridge for the OAuth client `client` with the name `name`, owned by `owner`,
-    /// with a new random agent identifier, and the key of its identity record. The caller writes the record with
-    /// [`Identity::form`] after it reads the key as absent.
+    /// The client agent of the OAuth client `client` for `owner`. Its identifier derives from the authority, the owner,
+    /// and the client, so each owner has one client agent for each client, and a token request finds it with one
+    /// keyed read.
+    pub(crate) fn client_agent(&self, owner: &Id<Human>, client: &str) -> Id<Agent> {
+        let form = encode(&[
+            Value::Text(CLIENT_AGENT_FORM),
+            self.authority.to_cbor(),
+            owner.to_cbor(),
+            Value::Text(client),
+        ]);
+        let digest = crypto::sha256(&form);
+        let bytes = digest.first_chunk().expect("a digest has 32 bytes");
+        self.agent_id(bytes)
+    }
+
+    /// The identity of the client agent of the bearer bridge for the OAuth client `client` with the name `name`, owned
+    /// by `owner` under `anchor` ([`Self::client_agent`]). Its version holds the stamp `stamp` from the driver, so an
+    /// identity after a revocation or a stop is above each earlier version of its key. The caller writes the record
+    /// with [`Self::bind`] or [`Self::bind_over`].
     pub(crate) fn client(
         &self,
         owner: &Id<Human>,
@@ -1633,22 +1651,21 @@ impl Agents {
         name: &str,
         anchor: &Anchor,
         now: Reading,
-        random: &mut ChaCha20Rng,
-    ) -> (Identity, Key) {
-        let agent = self.new_agent(random);
-        let key = self.agent_key(&agent);
-        let identity = Identity {
-            agent,
+        stamp: Stamp,
+    ) -> Identity {
+        let coordinate = [&*stamp.to_bytes(), crypto::sha256(client.as_bytes()).as_slice()].concat();
+        Identity {
+            agent: self.client_agent(owner, client),
             owner: owner.clone(),
             holder: Holder::Client(client.into()),
             name: name.into(),
             workload: None,
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
-            version: self.version(1, &crypto::sha256(client.as_bytes())),
+            version: AuthorityVersion::new(self.authority.clone(), &coordinate)
+                .expect("a coordinate of 48 bytes is valid"),
             anchor: anchor.version().clone(),
-        };
-        (identity, key)
+        }
     }
 
     /// The current identity of `agent`: its owner, its key, and the generation of its key. Each check of a request of
@@ -1778,6 +1795,20 @@ impl Agents {
         route: Route,
         anchor: &Anchor,
     ) -> Result<(), transition::Error> {
+        self.bind_over(proposal, identity, route, anchor, None)
+    }
+
+    /// Adds to `proposal` the new identity `identity` as [`Self::bind`] does. With `previous`, the versions of the
+    /// identity record and the entry record of the agent that a stop of the owner left, the proposal reads each record
+    /// at its version in place of its absence, and replaces it.
+    pub(crate) fn bind_over(
+        &self,
+        proposal: &mut Proposal,
+        identity: &Identity,
+        route: Route,
+        anchor: &Anchor,
+        previous: Option<[&AuthorityVersion; 2]>,
+    ) -> Result<(), transition::Error> {
         let anchor_key = self.anchor_key(&identity.owner);
         match anchor {
             Anchor::Current(version) => proposal.read(Dependency::Version(anchor_key, version.clone()))?,
@@ -1794,14 +1825,23 @@ impl Agents {
             }
         }
         let key = self.agent_key(&identity.agent);
-        proposal.read(Dependency::Absent(key.clone()))?;
+        proposal.read(match previous {
+            Some([version, _]) => Dependency::Version(key.clone(), version.clone()),
+            None => Dependency::Absent(key.clone()),
+        })?;
         proposal.change(Change::Write {
             key,
             version: identity.version.clone(),
             end: None,
             data: identity.form(),
         })?;
-        grant::enter(proposal, &self.authority, identity, route)
+        grant::enter(
+            proposal,
+            &self.authority,
+            identity,
+            route,
+            previous.map(|[_, entry]| entry),
+        )
     }
 
     /// The key of the anchor record of the agents of `owner` ([`anchor_key`]).

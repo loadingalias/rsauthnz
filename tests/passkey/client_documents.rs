@@ -2,16 +2,13 @@
 //! a document, a client of a document with no secret, a client that authenticates with `private_key_jwt`
 //! (RFC 7523), and the redirect URIs of loopback IP literals (RFC 8252, section 7.3).
 
-use rsauthnz::bridge::{
-    self, ASSERTION_TYPE, Document, DocumentError, Documents, Error as BridgeError, Exchange, Refusal,
-};
+use rsauthnz::bridge::{self, ASSERTION_TYPE, Document, DocumentError, Documents, Error as BridgeError, Refusal};
 use rsauthnz::jose;
 use rsauthnz::limits::Limits;
-use rsauthnz::transition::Outcome;
 
 use super::{
-    CLIENT, DpopKey, Grantor, ISSUER, MCP, Mcp, REDIRECT, TOKEN_URI, VERIFIER, budget, encode, member, parameter,
-    query_of, time,
+    CLIENT, DpopKey, Grantor, ISSUER, MCP, Mcp, REDIRECT, TOKEN_URI, VERIFIER, encode, member, parameter, query_of,
+    time,
 };
 
 /// The client identifier of the document: its URL.
@@ -246,13 +243,9 @@ fn a_private_key_jwt_client_needs_a_new_assertion_in_each_token_request() {
         member(&json, "refresh_token"),
         encode(URL)
     );
-    let Ok(Exchange::Issue(pending)) = mcp.post(&format!("{refresh}{first}"), 102) else {
-        panic!("a refresh that waits for its commit");
-    };
-    let signature = mcp.grantor.issuer.sign(&pending.to_be_signed());
-    let (proposal, plan, _) = pending.finish(&signature, &mut budget()).expect("a token");
-    assert!(
-        matches!(mcp.grantor.world.commit((proposal, plan)), Outcome::Conflict),
+    assert_eq!(
+        mcp.post(&format!("{refresh}{first}"), 102).err(),
+        Some(BridgeError::AssertionUsed),
         "the record of the first assertion stops its second use"
     );
     let second = asserted(&assertion(&key, &claims("a-2", 103, ISSUER, URL, 60)));

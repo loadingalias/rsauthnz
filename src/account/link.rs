@@ -182,7 +182,8 @@ impl RelyingParty {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Opening), Failure<S::Error>> {
-        let pair = self.pair(store, sign_in.evidence()).await?;
+        let evidence = sign_in.evidence();
+        let pair = self.pair(store, &evidence.issuer, &evidence.subject).await?;
         let federated = sign_in.evidence();
         let request = Value::Array(vec![Value::Text(&federated.issuer), Value::Text(&federated.subject)]);
         let operation = OperationId::random(random);
@@ -340,7 +341,8 @@ impl RelyingParty {
             return Err(Error::Purpose.into());
         };
         (account == fresh.account()).ok_or(Error::Fresh)?;
-        let pair = self.pair(store, sign_in.evidence()).await?;
+        let evidence = sign_in.evidence();
+        let pair = self.pair(store, &evidence.issuer, &evidence.subject).await?;
         let links = self.linked(store, &fresh.epoch).await?;
         (links.len() < LINKS_MAX).ok_or(Error::Full)?;
         let federated = sign_in.evidence();
@@ -364,6 +366,40 @@ impl RelyingParty {
     pub async fn links<S: Store>(&self, store: &mut S, handle: &UserHandle) -> Result<Vec<Link>, Failure<S::Error>> {
         let epoch = self.epoch(store, handle).await?;
         self.linked(store, &epoch).await
+    }
+
+    /// The account that the identity `subject` of the issuer `issuer` signs in to, and the reads that keep its link
+    /// in a commit: the pair record and the account link, each at its version. So an unlink or a recovery before the
+    /// commit makes it conflict. `None` if no link names an account.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). At most three keyed reads.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a record with no valid form, and [`Failure::Store`] if a read fails.
+    pub(crate) async fn provider_account<S: Store>(
+        &self,
+        store: &mut S,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<(Id<Human>, [Dependency; 2])>, Failure<S::Error>> {
+        let pair = self.pair(store, issuer, subject).await?;
+        Ok(match pair.state {
+            State::Linked {
+                record,
+                account,
+                link,
+                link_record,
+                ..
+            } => Some((
+                account,
+                [
+                    Dependency::Version(pair.key, record.version),
+                    Dependency::Version(link, link_record.version),
+                ],
+            )),
+            State::Free | State::Stale { .. } => None,
+        })
     }
 
     /// Proposes the end of `link`, a listed link of the account of `fresh` ([`Self::links`]), after a fresh user
@@ -497,8 +533,8 @@ impl RelyingParty {
     }
 
     /// The pair record of the provider identity of `federated`, and what it names.
-    async fn pair<S: Store>(&self, store: &mut S, federated: &oidc::Federated) -> Result<Pair, Failure<S::Error>> {
-        let digest = self.pair_digest(&federated.issuer, &federated.subject);
+    async fn pair<S: Store>(&self, store: &mut S, issuer: &str, subject: &str) -> Result<Pair, Failure<S::Error>> {
+        let digest = self.pair_digest(issuer, subject);
         let key = Kind::ProviderLink.key(&digest).expect("a key of 33 bytes is valid");
         let Some(record) = passkey::read(store, &key).await? else {
             return Ok(Pair {

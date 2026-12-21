@@ -241,6 +241,37 @@ impl Providers {
 }
 
 impl<S: Store + Journal + Clone> Auth<S> {
+    /// The checked ID-JAG of the token request `body` of the JWT bearer grant ([`bridge::JWT_BEARER`]). Its `iss`
+    /// before the check selects an issuer of [`Builder::enterprise`], and [`Issuer::verify_id_jag`] checks it for
+    /// `bridge`. A key that the key set of the issuer lacks, or a stale key set, takes one refresh through the host
+    /// and one more check.
+    pub(super) async fn id_jag(
+        &self,
+        bridge: &crate::bridge::Bridge,
+        body: &[u8],
+    ) -> Result<oidc::IdJag, Error<<S as Store>::Error>> {
+        let refused = |cause| Error::Bridge(crate::bridge::Error::IdJag(cause));
+        let assertion = crate::bridge::Bridge::assertion(body).ok_or(Error::Bridge(crate::bridge::Error::Malformed))?;
+        let providers = self.identity().map_err(|_| refused(crate::jose::Error::Issuer))?;
+        let named = oidc::named_issuer(&assertion).ok_or_else(|| refused(crate::jose::Error::Claims))?;
+        bridge
+            .enterprise(&named)
+            .ok_or_else(|| refused(crate::jose::Error::Issuer))?;
+        let issuer = providers.rp.issuers().iter().find(|issuer| issuer.id() == &*named);
+        let issuer = issuer.ok_or_else(|| refused(crate::jose::Error::Issuer))?;
+        let checked = match issuer.verify_id_jag(&assertion, bridge.issuer(), self.now()) {
+            Err(oidc::Error::UnknownKey | oidc::Error::Trust(_)) => {
+                providers.refresh(issuer.id(), &*self.inner.clock).await?;
+                issuer.verify_id_jag(&assertion, bridge.issuer(), self.now())
+            }
+            checked => checked,
+        };
+        checked.map_err(|error| match error {
+            oidc::Error::IdJag(cause) => refused(cause),
+            other => Error::from(other),
+        })
+    }
+
     fn identity(&self) -> Result<&Providers, oidc::Error> {
         self.inner.identity.as_deref().ok_or(oidc::Error::Issuer)
     }
