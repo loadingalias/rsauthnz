@@ -614,7 +614,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// compromise in the future. [`Error::Custody`] if the custody refuses the new key. The errors of [`Auth::slot`] and
     /// [`Slot::commit`](super::Slot::commit).
     pub async fn rotate_issuer(&self, access: &Access, rotation: Rotation) -> Result<(), Error<<S as Store>::Error>> {
-        let (issuer, policy) = (self.issuer()?, self.authorization()?);
+        let (issuer, policy) = (self.issuer()?, &*self.authorization().await?);
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let (evidence, resource) = (access.session().evidence(), invite_resource());

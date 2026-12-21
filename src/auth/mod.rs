@@ -87,6 +87,7 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
+use std::sync::{PoisonError, RwLock};
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
@@ -204,6 +205,8 @@ struct Inner<S> {
     sign_up: SignUp,
     /// The authorization policy of the application ([`Builder::authorization`]).
     authorization: Option<Authorization>,
+    /// The digest of the secret of each enforcement point ([`Builder::enforcement`]).
+    enforcement: Box<[[u8; 32]]>,
     /// The issuer key ([`Builder::issuer`]), with the verifiers of its keys.
     issuer: Option<issuer::Issuer>,
     /// The agents of the site and their grants.
@@ -249,6 +252,7 @@ pub struct Builder {
     policy: Policy,
     sign_up: SignUp,
     authorization: Option<Authorization>,
+    enforcement: Vec<[u8; 32]>,
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
     documents: Option<DocumentFetch>,
@@ -326,7 +330,43 @@ impl Builder {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn authorization(mut self, policy: impl crate::authz::Policy + Send + Sync + 'static) -> Self {
-        self.authorization = Some(Authorization(Arc::new(policy)));
+        self.authorization = Some(Authorization {
+            current: RwLock::new(Some(Arc::new(policy))),
+            load: None,
+        });
+        self
+    }
+
+    /// The authorization policy of the application as data of the store, in place of [`Self::authorization`]: `load`
+    /// gives the policy of the policy record of the site ([`store::policy_key`]), such as `Stored::load` of
+    /// `rsauthnz-policy`, or `None` for a record with no valid form. The `Auth` loads the policy at its first use, and
+    /// again after a decision read a later version of the record
+    /// ([`Policy::superseded`](crate::authz::Policy::superseded)), so a rule change needs no new `Auth`. With no policy
+    /// record, each operation that needs the policy refuses with [`Error::NoPolicy`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn stored<P, F>(mut self, load: F) -> Self
+    where
+        P: crate::authz::Policy + Send + Sync + 'static,
+        F: Fn(&store::Record) -> Option<P> + Send + Sync + 'static,
+    {
+        self.authorization = Some(Authorization {
+            current: RwLock::new(None),
+            load: Some(Box::new(move |record| Some(Arc::new(load(record)?)))),
+        });
+        self
+    }
+
+    /// The enforcement points that can ask a decision of the authorization policy ([`Auth::evaluate`]), such as a
+    /// service of the application in another language at the evaluation endpoints of AuthZEN: the SHA-256 digest of
+    /// the secret of each one. Make each secret with
+    /// [`introspection_secret`](crate::bridge::introspection_secret). The default is none.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn enforcement(mut self, digests: Vec<[u8; 32]>) -> Self {
+        self.enforcement = digests;
         self
     }
 
@@ -629,7 +669,7 @@ impl Builder {
             &mut random,
         )
         .await?;
-        if let Some(Authorization(rules)) = &self.authorization {
+        if let Some(rules) = self.authorization.as_ref().and_then(Authorization::compiled) {
             policy(first, &authority, rules.version(), self.limits, now).await?;
         }
         let not_before = rp.sign_in_not_before(&mut store.clone()).await?;
@@ -711,6 +751,7 @@ impl Builder {
                 sessions,
                 sign_up: self.sign_up,
                 authorization: self.authorization,
+                enforcement: self.enforcement.into_boxed_slice(),
                 issuer,
                 grants,
                 bridge: bridge.map(Box::new),
@@ -741,13 +782,35 @@ fn system() -> Option<ChaCha20Rng> {
     }
 }
 
-/// The authorization policy of the application ([`Builder::authorization`]).
-#[derive(Clone)]
-struct Authorization(Arc<dyn crate::authz::Policy + Send + Sync>);
+/// A policy that the requests of an [`Auth`] share.
+type Shared = Arc<dyn crate::authz::Policy + Send + Sync>;
+
+/// The loader of a stored policy from its policy record ([`Builder::stored`]).
+type Load = Box<dyn Fn(&store::Record) -> Option<Shared> + Send + Sync>;
+
+/// The authorization policy of the application: a compiled policy ([`Builder::authorization`]), or the loader of a
+/// stored policy and the policy of its last load ([`Builder::stored`]).
+struct Authorization {
+    current: RwLock<Option<Shared>>,
+    load: Option<Load>,
+}
+
+impl Authorization {
+    /// The policy that serves now.
+    fn current(&self) -> Option<Shared> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The policy of [`Builder::authorization`], or `None` for a stored policy.
+    fn compiled(&self) -> Option<Shared> {
+        self.current().filter(|_| self.load.is_none())
+    }
+}
 
 impl fmt::Debug for Authorization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Authorization").field(self.0.version()).finish()
+        let version = self.current().map(|policy| policy.version().clone());
+        f.debug_tuple("Authorization").field(&version).finish()
     }
 }
 
@@ -999,6 +1062,7 @@ impl Auth<()> {
             policy: Policy::AAL2,
             sign_up: SignUp::Open,
             authorization: None,
+            enforcement: Vec::new(),
             issuer: None,
             bridge: None,
             documents: None,
@@ -1019,9 +1083,17 @@ impl Auth<()> {
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The authorization policy of the application, or [`Error::NoPolicy`].
-    fn authorization(&self) -> Result<&(dyn crate::authz::Policy + Send + Sync), Error<<S as Store>::Error>> {
-        let Authorization(policy) = self.inner.authorization.as_ref().ok_or(Error::NoPolicy)?;
-        Ok(&**policy)
+    async fn authorization(&self) -> Result<Shared, Error<<S as Store>::Error>> {
+        let held = self.inner.authorization.as_ref().ok_or(Error::NoPolicy)?;
+        let current = held.current();
+        let (Some(load), true) = (&held.load, current.as_ref().is_none_or(|policy| policy.superseded())) else {
+            return current.ok_or(Error::NoPolicy);
+        };
+        let key = store::policy_key(self.authority());
+        let record = Store::read(&mut self.store(), &key).await.map_err(Error::Store)?;
+        let loaded = record.as_ref().and_then(load);
+        *held.current.write().unwrap_or_else(PoisonError::into_inner) = loaded.clone();
+        loaded.ok_or(Error::NoPolicy)
     }
 
     /// The issuer key, or [`Error::NoIssuer`].

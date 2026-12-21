@@ -104,7 +104,7 @@ impl Site {
 
 /// Serves the one HTTP/1.1 request of `stream`: the minimal MCP resource at `/mcp`, and the route set at each other
 /// path. Gives `false` for a connection with no request, which ends the host.
-fn serve(site: &Site, mut stream: TcpStream) -> bool {
+pub(super) fn serve(site: &Site, mut stream: TcpStream) -> bool {
     let mut reader = BufReader::new(stream.try_clone().expect("the stream"));
     let mut line = String::new();
     if reader.read_line(&mut line).expect("the request line") == 0 {

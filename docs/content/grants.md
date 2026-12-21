@@ -488,7 +488,8 @@ records
 
 `grants(at)` gives `None` when the history does not know: before its start, after a gap, or when no policy record of
 an owner is in the history. A missing record never counts as no change. A compiled `Policy` records only its version,
-so the replay knows the grants under it, not the authority of the owner.
+so the replay knows the grants under it, not the authority of the owner. A [stored policy](policy.md#record-forms)
+records each rule, tuple, and link change with its data.
 
 ## Lost responses and restore
 

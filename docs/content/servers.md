@@ -64,6 +64,9 @@ instance fences the other servers: their next commit gives `Outcome::Unknown`, a
   (`Kind::Ended`). A new record of the key reads that record, and its commit compares it, so it needs a version above
   the dead version also when a peer ends the key in between. A lower version gives `Outcome::Conflict`, and the next
   allocation is above it.
+- **A rule change of a stored policy.** Each decision of a [stored policy](policy.md#change-the-rules) reads the
+  policy record. After a rule change on one server, the first decision of each other server refuses, and its next
+  operation loads the new rules. No server decides by rules that a change replaced.
 - **The mark.** A move of the mark passes no entry of an operation that holds a turn. An end entry of a peer that
   holds the mark at two moves of the mark, at least `TURN_PATIENCE` apart, belongs to a server that stopped: that
   move closes the operation and voids its entry.

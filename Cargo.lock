@@ -109,6 +109,7 @@ dependencies = [
  "criterion",
  "rsauthnz",
  "rsauthnz-conformance",
+ "rsauthnz-policy",
  "rscodec",
  "rscrypto",
 ]
@@ -676,8 +677,17 @@ dependencies = [
  "http",
  "rsauthnz",
  "rsauthnz-conformance",
+ "rsauthnz-policy",
  "rscodec",
  "rscrypto",
+]
+
+[[package]]
+name = "rsauthnz-policy"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "rsauthnz",
+ "rsauthnz-conformance",
 ]
 
 [[package]]

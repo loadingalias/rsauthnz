@@ -202,6 +202,8 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](grants.md#set-a-budget)) | `None` |
 | `Hold` | The hold of the budget of one operation whose effect commits in a store of the application: its facts, the key of its window record, and its settlement. Its key holds a digest of the operation identity. It ends with its window, and it is not an anchor, so a restore can lose it or give an earlier settlement: the replay floor then refuses each charge of its window ([Hold a budget for an effect in your store](grants.md#hold-a-budget-for-an-effect-in-your-store)) | `None` |
 
+| `Tuple` | A record of a stored policy, such as a tuple or a link of [`rsauthnz-policy`](policy.md#record-forms). A decision reads it by its key. Its key can name a record again after a removal. It is not an anchor: a restore keeps no record of the kind from after its snapshot, and brings back no removed one | `None` |
+
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
 consumption that pays for an anchor, and a restore completes it when it is in doubt. A consumption that pays for
 nothing has no journal entry, and a restore ends each pending record of its kind.
@@ -216,6 +218,9 @@ because an owner identifier can be longer than a key.
 A policy change is a commit like each other transition. Its proposal reads the policy record at its current version,
 or as absent for the first policy of the owner. Then it writes the record at the new version, which is later. After
 that commit, each proposal that read the earlier policy version conflicts.
+
+The record of a compiled policy holds only its version. The record of a [stored policy](policy.md#record-forms) holds
+its rules, and it is an anchor of the authority, so a restore keeps the current rules.
 
 ## Audit and outcome records
 
@@ -240,7 +245,7 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `keys` is the key of each change of the proposal, in order.
 - `cost` is `[unit, cost]` of an operation that charges a budget (`proposal.cost()`), with the canonical CBOR form of
   the unit. It is null for each other operation.
-- `state` is the changed authority, in order: `[key, version, data]` for each write of a grant or policy record,
+- `state` is the changed authority, in order: `[key, version, data]` for each write of a grant, policy, or tuple record,
   `[key, version, null]` for each write of an agent record, whose data can name a person, and `[key, null, null]` for
   each end of one. `store::audit_state(&record, limits)` reads the audit time and
   this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).

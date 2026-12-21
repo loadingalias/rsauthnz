@@ -121,7 +121,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::NoPolicy`] with no authorization policy, [`Error::Grant`] for a record with no valid form, and
     /// [`Error::Store`] if a read fails.
     pub async fn policy_pending(&self) -> Result<Ack, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?.version().clone();
+        let policy = self.authorization().await?.version().clone();
         let covers = |held: &hold::Held| held.hold.policy != policy;
         Ok(hold::ack(&mut self.store(), &hold::prefix(&[]), covers, self.now(), self.limits()).await?)
     }

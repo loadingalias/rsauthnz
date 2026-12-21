@@ -23,6 +23,8 @@ rsauthnz = { version = "=0.1.0-alpha.1", path = "..", features = ["native-custod
 # The memory binding and the effect executor commit the issue of the credential of the signature tests: only the
 # receipt of an accepted transition gives its bytes.
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
+# The stored policy of the decision tests.
+rsauthnz-policy = { version = "=0.1.0-alpha.1", path = "../rsauthnz-policy" }
 # The composite keys of the issuer and of the agent, which sign in place of custody in the signature tests, and the keys
 # of the test authenticator of the route tests.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }

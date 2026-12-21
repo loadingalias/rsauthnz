@@ -15,7 +15,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, Handle};
 use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{self, Approval, Budget, Grant, Grants, Permission, Window};
-use rsauthnz::id::{self, Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource};
+use rsauthnz::id::{Action, Agent, Audience, AuthorityVersion, Human, Id, Principal, Resource};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::passkey;
 use rsauthnz::session::Access;
@@ -59,9 +59,9 @@ struct Rules {
     stored: bool,
 }
 
-/// The key of the tuple record that gives the owner the action on the resource: a policy record of an owner of its own.
+/// The key of the tuple record that gives the owner the action on the resource.
 fn tuple(action: &Id<Action>) -> Key {
-    store::policy_key(&Id::<id::Authority>::new("acme.tuple", action.value()).expect("an identifier"))
+    store::Kind::Tuple.key(action.value().as_bytes()).expect("a short key")
 }
 
 /// Commits the tuple record of `action` at `version`, or its end, through the store of `auth` at `now`.

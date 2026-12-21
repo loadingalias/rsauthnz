@@ -109,7 +109,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         set: &Set,
         assertion: &Assertion,
     ) -> Result<Vec<Approved>, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let now = self.now();
         // The verification takes a place of its passkey, so a flood of one passkey leaves places for each other one.
         let mut slot = self.take(Some(assertion.id()), now).await?;
@@ -183,7 +183,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         access: &Access,
         id: &InstanceId,
     ) -> Result<(Asked, Vec<Permission>), Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let (now, mut store) = (self.now(), self.store());
         let asked = self.approvals().asked(&mut store, id, now).await?;
         let owner = asked.owner == *access.session().account();
@@ -218,7 +218,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         id: &InstanceId,
         draft: Option<&Draft<'_>>,
     ) -> Result<Grant, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;

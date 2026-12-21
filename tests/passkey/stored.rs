@@ -1,6 +1,5 @@
 //! A policy that decides from records of the store (A722): alice holds the read of `repo-x` while the store holds its
-//! tuple record. A710 gives each tuple a kind of its own. These tests keep a tuple in the policy record of an owner of
-//! its own, which no check reads as a policy version.
+//! tuple record ([`store::Kind::Tuple`]).
 
 use rsauthnz::authz::{Refusal, STEP_KEYS_MAX, STEPS_MAX, Undecided};
 use rsauthnz::store::{self, Failure as StoreFailure};
@@ -12,7 +11,7 @@ use super::*;
 /// The key of the tuple record that gives `human` the action `action` on `resource`.
 pub(super) fn tuple(human: &Id<Human>, resource: &Id<Resource>, action: &Id<Action>) -> transition::Key {
     let value = format!("{}/{}/{}", human.value(), resource.value(), action.value());
-    store::policy_key(&Id::<Authority>::new("acme.tuple", &value).expect("an identifier"))
+    store::Kind::Tuple.key(value.as_bytes()).expect("a key")
 }
 
 /// The refusal of a failure of the memory binding, which reads with no failure.

@@ -207,7 +207,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// account holds `name`, and [`Error::Authorization`] if the policy refuses. The errors of
     /// [`Auth::slot`] and [`Slot::commit`].
     pub async fn invite(&self, access: &Access, name: &Name) -> Result<SecretVec, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         // The activation claims the name. This read only refuses a name that an account holds already.
         let held = self.inner.rp.find(&mut self.store(), name).await?;
         held.is_none().ok_or(passkey::Error::Taken)?;
@@ -246,7 +246,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Authorization`] if the policy does not permit the person. [`Error::Retire`] for a primitive that the
     /// site retired already, or a time of compromise in the future. The errors of [`Auth::slot`] and [`Slot::commit`].
     pub async fn retire(&self, access: &Access, retirement: Retirement) -> Result<(), Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let evidence = access.session().evidence();
@@ -308,7 +308,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`RelyingParty::activate`](crate::passkey::RelyingParty::activate), such as [`passkey::Error::Issuer`] when the
     /// policy no longer permits it. The errors of [`Auth::slot`] and [`Slot::commit`].
     pub async fn activate(&self, response: &Response) -> Result<(), Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();

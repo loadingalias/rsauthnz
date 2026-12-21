@@ -14,7 +14,9 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{Auth, Error};
 use crate::agent::{self, Bootstrap, KEY_BYTES, Platform, Workload};
-use crate::id::{Audience, Authority, Id};
+use crate::authz::{self, Checked, Stated};
+use crate::evidence::Evidence;
+use crate::id::{Action, Audience, Authority, Id, Principal, Resource};
 use crate::limits::SignatureBudget;
 use crate::session::{self, assertion};
 use crate::store::{Journal, Store};
@@ -191,6 +193,84 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .fresh_possession(proof, challenge, now, &mut SignatureBudget::new(&limits))
             .map_err(Error::Credential)?;
         Ok(())
+    }
+
+    /// Whether `secret` is the secret of an enforcement point of the site
+    /// ([`Builder::enforcement`](super::Builder::enforcement)), or `None` for a site with no enforcement point.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest.
+    #[must_use]
+    pub fn enforcement_point(&self, secret: &[u8]) -> Option<bool> {
+        let held = &self.inner.enforcement;
+        (!held.is_empty()).then(|| {
+            let digest = crate::clear::cleared(|| crate::crypto::sha256(secret));
+            held.iter().any(|held| crate::crypto::digest_eq(held, &digest))
+        })
+    }
+
+    /// The decision of the authorization policy for an enforcement point in another process, such as the evaluation
+    /// endpoints of AuthZEN: whether the policy permits `principal` the `action` on `resource` now, under the
+    /// authentication that the enforcement point states ([`authz::evaluate`]). Authenticate the enforcement point
+    /// first ([`Self::enforcement_point`]).
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of the decision.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Authorization`] if the policy refuses.
+    pub async fn evaluate(
+        &self,
+        principal: &Principal,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+        stated: Stated,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let policy = &*self.authorization().await?;
+        let request = authz::Request {
+            principal,
+            action,
+            resource,
+        };
+        Ok(authz::evaluate(&mut self.store(), &request, stated, policy, self.now()).await?)
+    }
+
+    /// The check of the subject of `evidence`, a person or a workload, for `action` on `resource` under the
+    /// authorization policy ([`authz::check_stored`]). An operation of the application enforces the scope with
+    /// [`Self::enforce`], and gates its proposal with [`Checked::gate`].
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of the decision.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Authorization`] if the check refuses.
+    pub async fn check(
+        &self,
+        evidence: &Evidence,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Checked, Error<<S as Store>::Error>> {
+        let policy = &*self.authorization().await?;
+        Ok(authz::check_stored(&mut self.store(), evidence, action, resource, policy, self.now()).await?)
+    }
+
+    /// The use of `scope` for `action` on `resource` now ([`Checked::enforce_stored`]). Call it at each use: a rule
+    /// change, or a change of a record that the decision read, refuses the next use.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). At most one read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Authorization`] if the use refuses.
+    pub async fn enforce(
+        &self,
+        scope: &Checked,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let policy = &*self.authorization().await?;
+        Ok(scope
+            .enforce_stored(&mut self.store(), action, resource, policy, self.now())
+            .await?)
     }
 
     /// The verified workload of the bootstrap `bootstrap` of the agent key `key`: a token of the platform of its

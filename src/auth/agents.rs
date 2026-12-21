@@ -206,7 +206,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let Some(grant) = grant else {
             return Ok(None);
         };
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         Ok(Some(
             self.inner
                 .grants
@@ -404,7 +404,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         agent: &Id<Agent>,
         draft: &Draft<'_>,
     ) -> Result<Grant, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
@@ -468,7 +468,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// when the commit gives no credential. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn agent_credential(&self, body: &grant::Body) -> Result<Released, Error<<S as Store>::Error>> {
         self.issuer()?;
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let now = self.now();
         let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
@@ -769,7 +769,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         permissions: &[Permission],
         deadline: Duration,
     ) -> Result<String, Error<<S as Store>::Error>> {
-        let (bridge, policy) = (self.bridge()?, self.authorization()?);
+        let (bridge, policy) = (self.bridge()?, &*self.authorization().await?);
         let requested = |permission: &Permission| {
             authorization.requested().iter().any(|requested| {
                 requested.action == permission.action
@@ -829,7 +829,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn token(&self, body: &[u8], proof: Option<&dpop::Proof>) -> Result<Token, Error<<S as Store>::Error>> {
         let bridge = self.bridge()?;
         self.issuer()?;
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         if Bridge::asserts(body) {
             return self.asserted(bridge, body, proof).await;
         }
@@ -864,7 +864,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         body: &[u8],
         proof: Option<&dpop::Proof>,
     ) -> Result<Token, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let id_jag = self.id_jag(bridge, body).await?;
         // The fetches come before the driver: a fetch holds no place of the pool.
         let url = bridge.document_url_of(id_jag.client());
@@ -952,7 +952,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         authorization: Option<&str>,
         body: &[u8],
     ) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        let (bridge, policy) = (self.bridge()?, self.authorization()?);
+        let (bridge, policy) = (self.bridge()?, &*self.authorization().await?);
         let mut store = self.store();
         Ok(bridge
             .introspect(&mut store, authorization, body, policy, self.now())
@@ -966,7 +966,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         action: &Id<Action>,
         resource: &Id<Resource>,
     ) -> Result<Granted, Error<<S as Store>::Error>> {
-        let policy = self.authorization()?;
+        let policy = &*self.authorization().await?;
         let mut store = self.store();
         let check = authz::check_agent(
             &self.inner.grants,

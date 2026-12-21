@@ -95,7 +95,10 @@ impl OperationId {
     }
 
     /// A new operation identity: 32 bytes from `random`.
-    pub(crate) fn random(random: &mut ChaCha20Rng) -> Self {
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn random(random: &mut ChaCha20Rng) -> Self {
         let mut id = [0; 32];
         random.fill_bytes(&mut id);
         Self(id.into())

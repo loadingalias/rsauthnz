@@ -234,6 +234,11 @@ pub enum Kind {
     /// A provider session entry has the version and deadline of its family. Its key ends in the family key bytes.
     /// A logout in progress has no family suffix. Its record holds the token digest until completion or expiry.
     ProviderSession = 43,
+    /// A record of a stored policy, such as a relation tuple of `rsauthnz-policy`: a relation of one principal to one
+    /// resource, or the resources that one resource names under one relation. A decision reads it by its key
+    /// ([`Policy::step`](crate::authz::Policy::step)). Its key can name a record again after a removal. It is not an
+    /// anchor, so a restore keeps no record of the kind from after its snapshot, and brings back no removed one.
+    Tuple = 44,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -248,7 +253,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 44] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -292,6 +297,7 @@ impl Kind {
         Self::OpenHold,
         Self::ProviderTokens,
         Self::ProviderSession,
+        Self::Tuple,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -338,7 +344,8 @@ impl Kind {
             | Self::Hold
             | Self::OpenHold
             | Self::ProviderTokens
-            | Self::ProviderSession => None,
+            | Self::ProviderSession
+            | Self::Tuple => None,
         }
     }
 
@@ -350,7 +357,7 @@ impl Kind {
     pub const fn repeats(&self) -> bool {
         matches!(
             self,
-            Self::Grant | Self::Agent | Self::Name | Self::Account | Self::ProviderTokens
+            Self::Grant | Self::Agent | Self::Name | Self::Account | Self::ProviderTokens | Self::Tuple
         )
     }
 
@@ -458,7 +465,8 @@ impl Kind {
             | Self::Account
             | Self::Site
             | Self::Retired
-            | Self::Hold => None,
+            | Self::Hold
+            | Self::Tuple => None,
         }
     }
 
@@ -476,6 +484,20 @@ impl Kind {
         bytes.push(self as u8);
         bytes.extend_from_slice(id);
         Key::new(&bytes)
+    }
+
+    /// The key of this kind with the SHA-256 digest of the canonical CBOR form of the array `form`: 33 bytes. The
+    /// digest keeps the key short, because a part of the form, such as an identifier, can be longer than a key. Start
+    /// `form` with the name of the record form, so the records of two forms never share a key.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). One encode and one SHA-256 digest.
+    ///
+    /// # Errors
+    ///
+    /// The error of the encoder for a form with no encoding: a map with two equal keys, or a simple value with none.
+    pub fn digest(self, form: &[Value<'_>]) -> Result<Key, cbor::Error> {
+        let form = cbor::encode(&Value::Array(form.to_vec()), Limits::FORM)?;
+        Ok(self.key(&crypto::sha256(&form)).expect("a key of 33 bytes is valid"))
     }
 
     /// The kind of the record `key`, or `None` for a key that [`Kind::key`] did not make.
@@ -1328,7 +1350,7 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 /// - `keys` is the key of each change of the proposal, in order.
 /// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
 /// - `state` is the changed authority of the proposal, in order: `[key, version, data]` for each write of a
-///   [`Kind::Grant`] or [`Kind::Policy`] record, `[key, version, null]` for each write of a [`Kind::Agent`] record, whose
+///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a [`Kind::Agent`] record, whose
 ///   data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of
 ///   the audit stream gives the authority at each time ([`crate::grant::History`]).
 ///
@@ -1383,7 +1405,7 @@ pub fn audit_record(proposal: &Proposal) -> (Key, Record) {
                         Change::Write { version, .. } => (version.to_cbor(), Value::Null),
                         Change::End(_) => (Value::Null, Value::Null),
                     };
-                    matches!(kind, Kind::Grant | Kind::Policy | Kind::Agent)
+                    matches!(kind, Kind::Grant | Kind::Policy | Kind::Agent | Kind::Tuple)
                         .then(|| Value::Array(vec![Value::Bytes(change.key().as_bytes()), version, data]))
                 })
                 .collect(),

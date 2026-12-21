@@ -1235,6 +1235,11 @@ mod dpop;
 #[path = "agents/custody.rs"]
 mod custody;
 
+// `cfg(test)` marks the helpers of the policy tests as test code for Clippy.
+#[cfg(test)]
+#[path = "agents/policy.rs"]
+mod policy;
+
 /// The URL of the metadata document of a client that the site does not configure.
 const DOCUMENT: &str = "https://agent.example/client.json";
 

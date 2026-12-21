@@ -84,6 +84,8 @@
 //! | `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
 //! | `POST /grant-requests/deny` | `{"request":…}` | `{}` after the commit of the denial |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
+//! | `POST /access/v1/evaluation` and `POST /access/v1/evaluations` | The evaluation request of AuthZEN 1.0, with the secret of an enforcement point as a bearer token | `{"decision":…}`, or `{"evaluations":[{"decision":…}]}`: the decision of the authorization policy for each evaluation, at most [`EVALUATIONS_MAX`]. Needs [`Builder::enforcement`](rsauthnz::auth::Builder::enforcement) |
+//! | `GET /.well-known/authzen-configuration` | | The metadata of the decision point of AuthZEN 1.0 |
 //!
 //! Each other path gets `404`. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
 //! Back-channel logout needs a signed token and at most [`rsauthnz::oidc::LOGOUT_BYTES_MAX`] bytes. It ignores cookies.
@@ -118,9 +120,11 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 mod agents;
 mod approvals;
 mod cli;
+mod decisions;
 mod holds;
 mod providers;
 
+pub use self::decisions::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
 pub use self::holds::HOLD_BYTES_MAX;
 
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
@@ -274,6 +278,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/grant-requests/deny" => self.grant_request_deny(&request).await,
             TOKEN => return self.token(&request).await,
             INTROSPECT => return self.introspect(&request).await,
+            EVALUATION | EVALUATIONS => return self.evaluate(&request).await,
+            DECISION_METADATA if get => return self.decision_metadata(),
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
             path if get && agents::metadata_path(path) => self.resource_metadata(path),
             _ => {

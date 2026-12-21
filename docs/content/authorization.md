@@ -16,7 +16,8 @@ Implement `rsauthnz::authz::Policy` for the policy of the application. A policy 
 - A **compiled policy** decides in Rust from the request alone. It implements `version()` and `resolve(&Request)`.
   The check calls it once and reads no record.
 - A **stored policy** decides from records of the store, such as relation tuples. It implements `version()` and
-  `step(&Request, Records)` ([Decide from records of the store](#decide-from-records-of-the-store)).
+  `step(&Request, Records)` ([Decide from records of the store](#decide-from-records-of-the-store)). The crate
+  `rsauthnz-policy` is one ([Store the policy as data](policy.md)).
 
 `version()` gives the current policy version, an `AuthorityVersion`. A permit of another version is stale.
 `resolve(&Request)` gives the `Permit` of the request, or `None` when the policy does not permit it. The default of
@@ -216,8 +217,26 @@ version, so it stops no grant: each check of a grant asks the policy again ([Che
 agent](#check-the-request-of-an-agent)).
 
 `check_stored` is in the `Verify` cost class: one read for each step that reads, at most four. `enforce_stored` is at
-most one read. A record of a stored policy needs a record kind of the storage contract (`store::Kind`), which has no
-kind for the records of an application policy yet.
+most one read. A record of a stored policy has the kind `Kind::Tuple` of the [storage contract](storage.md#record-kinds).
+`Kind::Tuple.digest(&form)` gives its key from the SHA-256 digest of a CBOR form.
+
+A stored policy can keep its own rules in the policy record of its owner. `superseded()` then gives `true` after a
+decision read a later version of that record, and the policy permits nothing. An `Auth` with
+`Builder::stored(load)` loads the policy again before its next operation. The default of `superseded()` is `false`.
+
+With an `Auth`, `auth.check(&evidence, &action, &resource).await` runs `check_stored` with the policy of the `Auth`,
+and `auth.enforce(&scope, &action, &resource).await` runs `enforce_stored`.
+
+## Decide for an enforcement point in another process
+
+A decision point that holds no evidence, such as the [evaluation endpoints of
+AuthZEN](http-binding.md#answer-the-decisions-of-another-service), decides with
+`authz::evaluate(store, &request, stated, policy, now).await`. `stated` is the authentication of the principal as the
+enforcement point verified it: `Stated { user_verified, phishing_resistant, authenticated }`. The default states
+nothing, so a permit that requires user verification, phishing resistance, or a maximum age then refuses with
+`Refusal::Requirements`. The call gives `Ok(())` or the refusal of `check_stored`, and no scope: the enforcement
+point asks again at each use. An agent refuses with `Refusal::Agent`. `auth.evaluate(&principal, &action, &resource,
+stated).await` runs it with the policy of the `Auth`.
 
 ## Check the request of an agent
 

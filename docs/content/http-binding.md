@@ -94,6 +94,8 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /oauth/token` | The form of a token request: `authorization_code`, `refresh_token`, or the JWT bearer grant of an ID-JAG, with an optional `DPoP` field | The token response with a new refresh token, or the OAuth error with its code ([Refresh a token](bearer-bridge.md#refresh-a-token)). With a DPoP proof, the token has the type `DPoP` and the key binds it ([Bind a token to a key of the client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)) |
 | `POST /oauth/introspect` | The form `token=…` of a resource server of reference tokens, with its HTTP Basic credentials | The introspection answer of RFC 7662: `{"active":true,…}` or `{"active":false}`. Wrong or missing credentials get `401` with `WWW-Authenticate: Basic` ([Introspect a reference token](bearer-bridge.md#introspect-a-reference-token)) |
 | `GET /.well-known/oauth-authorization-server`, `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge (RFC 8414 and RFC 9728) |
+| `POST /access/v1/evaluation`, `POST /access/v1/evaluations` | The evaluation request of AuthZEN 1.0, with the secret of an enforcement point as a bearer token | The decisions of the authorization policy ([Answer the decisions of another service](#answer-the-decisions-of-another-service)) |
+| `GET /.well-known/authzen-configuration` | | The metadata of the decision point of AuthZEN 1.0 |
 | `POST /approvals` | JSON of an agent, signed or with a bearer token: `{"resource","action","type","version","values"}`, with each value of a [declared type](operation-approval.md#declare-a-type-of-operation) under the name of its field. Each value is a string, and a number is its decimal digits: a JSON number refuses | `{"instance","expires","page"}` after the commit of a pending instance. A type that the site does not declare, or a value outside its kind, gets `403` before any commit. `page` is the address of the approval page of the application (`routes::APPROVAL_PAGE`) with `?instance=` ([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)). An agent that holds `approval::PENDING_MAX` (8) instances, an agent whose owner holds `approval::OWNER_PENDING_MAX` (16), and an agent in the cool-down after a denial (`approval::COOL_DOWN`, 5 minutes) each get `409` with `{"recovery":"restart"}`, and ask again later |
 | `POST /approvals/status` | JSON of an agent: `{"instance":"…"}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`: the agent stops the operation. An instance that ended answers `409` with `{"recovery":"restart"}` |
 | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most `approval::PENDING_MAX` (8): `{"agent","expires","set","operations","options"}`. Each operation is `{"instance","audience","action","resource","operation","expires"}`, with the card data of the operation, `{"type","version","title","descriptor","fields"}`, each value a string as in `POST /approvals`. `expires` is the earliest end, `set` is the text of the set for the approval and the denial, and `options` are the request options of one passkey assertion over the challenge of the set. An instance that ended is not in the set. A query with more than 8 instances, one instance twice, or instances of two agents gets `403` before any read. A session of another account gets `403` |
@@ -270,6 +272,66 @@ such as an MCP client ([Issue access tokens to an MCP client](bearer-bridge.md))
 | `unauthorized(metadata_url, had_token)` | The resource server: `401 Unauthorized` with the challenge of RFC 9728 |
 
 `SERVER_METADATA` and `RESOURCE_METADATA` give the paths of the metadata documents.
+
+## Answer the decisions of another service
+
+A service in another process or language is an enforcement point: it authenticates its caller, and it asks the site
+for the decision. The route set serves the evaluation endpoints of the [OpenID AuthZEN Authorization API
+1.0](https://openid.net/specs/authorization-api-1_0.html) for it. The answer comes from the authorization policy of
+the `Auth`, compiled or [stored](policy.md), through `auth.evaluate`.
+
+1. Make one secret for each enforcement point with `rsauthnz::bridge::introspection_secret(&mut random)`. It gives the
+   text of the secret and its SHA-256 digest.
+2. Give the digests to the builder: `.enforcement(vec![digest])`. With none, each path below answers `404`.
+3. Give the text to the service. It sends `Authorization: Bearer <secret>` with each request, over TLS.
+
+A request names a subject, an action, and a resource:
+
+| Member | Value |
+| --- | --- |
+| `subject.type` | `human` or `workload` |
+| `subject.id` | The text form `namespace:value` of the principal |
+| `subject.properties` | The authentication that the enforcement point verified: `user_verified` and `phishing_resistant`, each `true` or `false`, and `auth_time` in seconds since the Unix epoch. A missing property states nothing |
+| `action.name` | The text form `namespace:value` of the action |
+| `resource.type`, `resource.id` | The namespace and the value of the resource |
+
+```json
+{
+  "subject": {
+    "type": "human",
+    "id": "app.example:alice",
+    "properties": { "user_verified": true, "phishing_resistant": true, "auth_time": 1800000000 }
+  },
+  "action": { "name": "acme.doc:read" },
+  "resource": { "type": "acme.doc", "id": "1" }
+}
+```
+
+`POST /access/v1/evaluation` answers `{"decision":true}` or `{"decision":false}`. The decision is `true` only when
+the policy permits the principal the action on the resource now, and the stated authentication meets the requirements
+of the permit. A part that names no identifier of the site gives `false`, such as a subject of the type `agent`: the
+access of an agent needs its credential ([Signed requests of an agent](#signed-requests-of-an-agent)). The route
+ignores `context` and each other property, because a claim of the caller is not evidence.
+
+`POST /access/v1/evaluations` takes `"evaluations":[…]`, at most 64. Each evaluation takes each part that it does
+not have from the top level of the body. The answer is `{"evaluations":[{"decision":…},…]}` in the order of the
+request. `options.evaluations_semantic` is `execute_all` (the default), `deny_on_first_deny`, or
+`permit_on_first_permit`: the last two stop at the first decision that they name. A body with no evaluation is one
+evaluation.
+
+| Answer | Cause |
+| --- | --- |
+| `200` | The decisions |
+| `400` | A body that is not valid JSON within the limits, an evaluation with no subject, action, or resource, a part with no `type`, `id`, or `name`, or another semantic |
+| `401` with `WWW-Authenticate: Bearer` | No secret of an enforcement point |
+| `403`, `413`, `415` | The [check of a client that is no browser](#the-check-of-a-client-that-is-no-browser) refuses the request |
+| `404` | The site has no enforcement point |
+| `409`, `503` | A read of the store failed, or the host is busy. Send the request again |
+
+The body has at most 16 KiB, six levels of nesting, eight members in one object, and 2,176 bytes in one string. The
+answer has the `X-Request-ID` of the request. `GET /.well-known/authzen-configuration` gives `policy_decision_point`,
+`access_evaluation_endpoint`, and `access_evaluations_endpoint` at the origin of the site. The search endpoints of
+AuthZEN are not served.
 
 ## Cookies
 

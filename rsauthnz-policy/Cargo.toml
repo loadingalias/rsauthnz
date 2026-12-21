@@ -1,0 +1,22 @@
+[package]
+name = "rsauthnz-policy"
+version = "0.1.0-alpha.1"
+description = "Policy as data for rsauthnz: relation tuples and rules in the store of the application, with bounded checks."
+repository = "https://github.com/loadingalias/rsauthnz"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The policy boundary, the storage contract, and the transitions.
+rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
+
+[dev-dependencies]
+# The file custody of the site secret of the example.
+rsauthnz = { version = "=0.1.0-alpha.1", path = "..", features = ["native-custody"] }
+# The memory binding of the example.
+rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
+
+[lints]
+workspace = true

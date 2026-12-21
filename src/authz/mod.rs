@@ -218,6 +218,13 @@ pub trait Policy {
     fn step(&self, request: &Request<'_>, _records: Records<'_>) -> Step {
         Step::Decide(self.resolve(request))
     }
+
+    /// Whether a decision of this policy read a later version of its own record, such as the rules of a stored policy
+    /// after a rule change. The policy then permits nothing, and its holder loads it again
+    /// ([`Builder::stored`](crate::auth::Builder::stored)). The default is `false`: a compiled policy has no record.
+    fn superseded(&self) -> bool {
+        false
+    }
 }
 
 /// The decision of the policy for one request. The application makes it in [`Policy::resolve`].
@@ -302,6 +309,87 @@ pub async fn check_stored<S: Store>(
     Ok(Checked::new(evidence, &request, decision, now)?)
 }
 
+/// The authentication of a principal as an enforcement point in another process states it ([`evaluate`]). The
+/// enforcement point verified it, and the decision trusts it. The default states nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stated {
+    /// The authenticator verified its user.
+    pub user_verified: bool,
+    /// The proof binds the origin.
+    pub phishing_resistant: bool,
+    /// The time of the authentication, as the time since the Unix epoch.
+    pub authenticated: Option<Duration>,
+}
+
+impl Stated {
+    /// The deadline of a scope of `permit` under this authentication: the earlier of the end of the permit and the end
+    /// of its maximum age. With no time of the authentication, only a permit with no maximum age has one.
+    fn deadline(self, permit: &Permit) -> Result<Duration, Refusal> {
+        let requires = permit.requires;
+        let met = (self.user_verified || !requires.user_verified)
+            && (self.phishing_resistant || !requires.phishing_resistant)
+            && (self.authenticated.is_some() || requires.max_age == Duration::MAX);
+        met.ok_or(Refusal::Requirements)?;
+        // A sum past the last representable time is no bound, so the end of the permit is the deadline.
+        let aged = self.authenticated.and_then(|at| at.checked_add(requires.max_age));
+        Ok(aged.map_or(permit.expires, |end| end.min(permit.expires)))
+    }
+}
+
+/// The decision of [`check_stored`] for a decision point that holds no evidence, such as the evaluation endpoints of
+/// AuthZEN: whether `policy` permits `request` at `now` under the authentication that the enforcement point states.
+/// It gives no scope, so the enforcement point asks again at each use.
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify). As for [`check_stored`].
+///
+/// # Errors
+///
+/// The refusals of [`check_stored`]: [`Refusal::Agent`] for an agent, which has access only through its grant.
+/// [`Failure::Store`](crate::store::Failure::Store) if a read fails.
+pub async fn evaluate<S: Store>(
+    store: &mut S,
+    request: &Request<'_>,
+    stated: Stated,
+    policy: &(impl Policy + ?Sized),
+    now: Reading,
+) -> Result<(), Failure<S::Error>> {
+    if let Principal::Agent(_) = request.principal {
+        return Err(Refusal::Agent.into());
+    }
+    let ([], decision) = step::decide(store, policy, request, []).await?;
+    let version = decision.version;
+    let (permit, deadline) = permitted(request, decision.permit, stated)?;
+    Ok(current(&permit.version, version, deadline, now)?)
+}
+
+/// The permit of a decision for `request`, and its deadline under `stated`.
+fn permitted(request: &Request<'_>, permit: Option<Permit>, stated: Stated) -> Result<(Permit, Duration), Refusal> {
+    let permit = permit.ok_or(Refusal::Denied)?;
+    let scope = (&permit.principal, &permit.action, &permit.resource);
+    if scope != (request.principal, request.action, request.resource) {
+        return Err(Refusal::Scope);
+    }
+    let deadline = stated.deadline(&permit)?;
+    Ok((permit, deadline))
+}
+
+/// Checks that a permit of the version `permit` is of the policy version `version`, and that `now` is before
+/// `deadline`.
+fn current(
+    permit: &AuthorityVersion,
+    version: &AuthorityVersion,
+    deadline: Duration,
+    now: Reading,
+) -> Result<(), Refusal> {
+    if permit != version {
+        return Err(Refusal::Stale);
+    }
+    if now.latest()? >= deadline {
+        return Err(Refusal::Expired);
+    }
+    Ok(())
+}
+
 impl<'a> Request<'a> {
     /// The request of the subject of `evidence`, which must not be an agent.
     const fn of(evidence: &'a Evidence, action: &'a Id<Action>, resource: &'a Id<Resource>) -> Result<Self, Refusal> {
@@ -329,24 +417,13 @@ pub struct Checked {
 impl Checked {
     /// The scope of `decision` for `request` of the subject of `evidence` at `now`.
     fn new(evidence: &Evidence, request: &Request<'_>, decision: Decision<'_>, now: Reading) -> Result<Self, Refusal> {
-        let permit = decision.permit.ok_or(Refusal::Denied)?;
-        let scope = (&permit.principal, &permit.action, &permit.resource);
-        if scope != (request.principal, request.action, request.resource) {
-            return Err(Refusal::Scope);
-        }
-        let requires = permit.requires;
-        if (requires.user_verified && !evidence.user_verified())
-            || (requires.phishing_resistant && !evidence.phishing_resistant())
-        {
-            return Err(Refusal::Requirements);
-        }
-        // A sum past the last representable time is no bound, so the end of the permit is the deadline. The evidence
-        // of a credential gives no authority after the credential ends.
-        let deadline = evidence
-            .time()
-            .earliest()?
-            .checked_add(requires.max_age)
-            .map_or(permit.expires, |end| end.min(permit.expires));
+        let stated = Stated {
+            user_verified: evidence.user_verified(),
+            phishing_resistant: evidence.phishing_resistant(),
+            authenticated: Some(evidence.time().earliest()?),
+        };
+        let (permit, deadline) = permitted(request, decision.permit, stated)?;
+        // The evidence of a credential gives no authority after the credential ends.
         let deadline = evidence.expires().map_or(deadline, |end| end.min(deadline));
         let checked = Self {
             evidence: evidence.clone(),
@@ -354,7 +431,7 @@ impl Checked {
             deadline,
             reads: decision.reads,
         };
-        checked.current(decision.version, now)?;
+        current(&checked.permit.version, decision.version, deadline, now)?;
         Ok(checked)
     }
 
@@ -433,7 +510,7 @@ impl Checked {
         if *action != self.permit.action || *resource != self.permit.resource {
             return Err(Refusal::Scope);
         }
-        self.current(policy.version(), now)
+        current(&self.permit.version, policy.version(), self.deadline, now)
     }
 
     /// The evidence of the caller.
@@ -454,16 +531,6 @@ impl Checked {
     #[must_use]
     pub const fn deadline(&self) -> Duration {
         self.deadline
-    }
-
-    fn current(&self, version: &AuthorityVersion, now: Reading) -> Result<(), Refusal> {
-        if self.permit.version != *version {
-            return Err(Refusal::Stale);
-        }
-        if now.latest()? >= self.deadline {
-            return Err(Refusal::Expired);
-        }
-        Ok(())
     }
 }
 

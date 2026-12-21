@@ -217,8 +217,11 @@ change it either.
   snapshot ([AUTH Storage Contract and Bindings], restore). After a restore, a missing outcome
   record of an identity from an earlier store instance is unknown, as `authority-restore` checks
   with `MissingOutcomeUnknown`.
-- The policy version and the owner's authority are application inputs. A restore of the auth store
-  does not change them.
+- The policy version and the owner's authority are inputs of the model. With a compiled policy, a
+  restore of the auth store does not change them. With a stored policy, both are records of the auth
+  store. The policy record is an anchor of the authority, so a restore keeps the policy version. A
+  restore brings back no removed tuple. It can lose a tuple from after its snapshot, which is an
+  `OwnerChange`.
 - The binding's clock never goes back, and an honest reading holds the true time within its bound.
   `store-clock` checks the clock record of a store with conditional writes. A restore reads a clock,
   so its budget floor is at or after the true time of the restore.
