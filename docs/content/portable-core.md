@@ -158,6 +158,7 @@ Before the first run:
    driver.
 2. Run `sudo safaridriver --enable` once. Safari has no headless mode, so the command opens one session of the system
    `safaridriver`, and Safari shows one automation window.
+   Quit Safari before each run. The command starts Safari, and quits it after the report.
 3. Give the pinned toolchain the targets `wasm32-unknown-unknown`, `aarch64-apple-ios`, and `aarch64-linux-android`.
 
 The command:
@@ -176,9 +177,7 @@ the command fails. A trap in the Worker gives `trap: <error>` as the report. A b
 seconds fails its cell. Each run owns its temporary profiles. The command stops its browser processes before it removes those profiles.
 A Safari error at `POST /session` occurs before the Worker starts.
 If WebDriver times out during launch, make sure that the Mac is unlocked. Check the Safari automation settings.
-If Safari reports "Safari was not launched for automation", save your work and quit Safari.
-If Safari is closed and WebDriver cannot connect, open Safari once and quit it.
-Run `cargo xtask portable` and let WebDriver start Safari.
+If WebDriver still cannot connect, open Safari once, quit it, and run the command again.
 
 ## The cases
 
@@ -252,7 +251,7 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 
 | Target | Evidence |
 | --- | --- |
-| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 159.0.8154.108, Firefox 162.0.1 and Safari 27.2, on macOS 27.2.1 aarch64 |
+| `wasm32-unknown-unknown` in a dedicated Worker | The report of each case passes in Chrome 159.0.8154.113, Firefox 162.0.2 and Safari 27.2, on macOS 27.2.1 aarch64 |
 | The approval component on the page | The approval cases pass in the same browsers under `Content-Security-Policy: default-src 'self'`. No passkey approval or accessibility check ran |
 | The FedCM and provider logout adapters on the page | Both passed in the same browsers with controlled replies. The page captured the logout POST before navigation. No live provider ran. |
 | `aarch64-apple-ios`, `aarch64-linux-android` | The consumer compiles as an rlib. No device run, custody, or mobile binding is claimed |

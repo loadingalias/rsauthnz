@@ -385,10 +385,16 @@ impl Browser {
                 with_child(command, |_| wait_report(reports, self.name())).map(|report| (report, version))
             }
             Self::Safari => {
+                // The driver starts Safari outside its process group, and Safari outlives the session.
+                if safari("-0")? {
+                    return Err(Failure::new(
+                        "Safari is open; save your work, quit Safari, and run the command again".to_owned(),
+                    ));
+                }
                 let port = free_port()?;
                 let mut command = Command::new("/usr/bin/safaridriver");
                 command.args(["--port", &port.to_string()]);
-                with_child(command, |_| {
+                let result = with_child(command, |_| {
                     wait_port(port)?;
                     let created = webdriver(
                         port,
@@ -409,7 +415,9 @@ impl Browser {
                     let report = report?;
                     closed?;
                     Ok((report, version))
-                })
+                });
+                safari("-TERM")?;
+                result
             }
         }
     }
@@ -503,6 +511,15 @@ fn wait_report(reports: &Reports, browser: &str) -> Result<String, Failure> {
             .unwrap_or_else(PoisonError::into_inner)
             .0;
     }
+}
+
+/// Sends `signal` to Safari, and tells if a Safari runs.
+fn safari(signal: &str) -> Result<bool, Failure> {
+    Command::new("/usr/bin/pkill")
+        .args([signal, "-x", "Safari"])
+        .status()
+        .map(|status| status.success())
+        .map_err(|error| Failure::new(format!("cannot signal Safari: {error}")))
 }
 
 /// A free loopback port.
