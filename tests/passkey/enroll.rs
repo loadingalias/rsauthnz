@@ -523,6 +523,32 @@ fn disconnect_needs_fresh_verification_and_ends_only_the_selected_cli() {
     assert_eq!(world.call(&other, &kept, 27).unwrap().holder(), Holder::Account);
 }
 
+/// A start moves the mark of the journal past the sign-up, so the journal after it holds no sign-in method. A CLI is no
+/// sign-in method, so after the start alice connects two of them and disconnects one.
+#[test]
+fn after_a_start_an_account_connects_two_clis_and_disconnects_one() {
+    let mut world = World::new();
+    world.site.node.start();
+    let fresh = world.fresh();
+    let [first, second] = [2, 3].map(|seed| world.request(seed, 20));
+    for cli in [&first, &second] {
+        world.approve(cli, &fresh, 21).unwrap();
+        let (proposal, plan) = world.finish(cli, &alice(), 22).unwrap();
+        let outcome = world.site.node.commit(proposal, plan);
+        assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+    }
+    let disconnect = world.authority.disconnect(
+        &mut world.site.node.memory,
+        &fresh,
+        first.serial,
+        at(26),
+        OperationId::new(b"disconnect").unwrap(),
+    );
+    let (proposal, plan) = ready(disconnect).map_err(refused_local).unwrap();
+    let outcome = world.site.node.commit(proposal, plan);
+    assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+}
+
 #[test]
 fn two_finishes_cannot_claim_the_last_place_and_a_disconnect_frees_it() {
     let mut world = World::new();

@@ -137,8 +137,9 @@ pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -
     })
 }
 
-/// The last-anchor check of `change`: whether each account whose anchor the change ends keeps a sign-in method, and
-/// the authority an administrator binding. A name of the directory is no owner of either, so the check passes it.
+/// The last-anchor check of `change`: whether each account whose sign-in method or recovery value the change ends
+/// keeps a sign-in method, and the authority whose administrator binding it ends keeps another one. The end of any
+/// other anchor takes no way in, so the check passes it.
 ///
 /// It counts the anchors that the journal records as live and that the change does not end: each one of `held`, and
 /// each one of a creation entry of `state`, that no fact of `state` ends. It also counts each anchor that the change
@@ -161,10 +162,10 @@ pub fn keeps_anchor(change: &Entries, held: &[Anchor], state: &State) -> Result<
         if !state.ends(&anchor.key, &anchor.version)? {
             journaled.insert(&anchor.key, &anchor.role);
         }
-        // A name of the directory, an issuer-subject pair, and a record of an authority hold no sign-in method, so
-        // the check protects nothing of them.
-        let guarded = !matches!(anchor.role.owner(), Owner::Name(_) | Owner::Provider(_))
-            && !matches!(anchor.role, Role::Authority(_));
+        let guarded = matches!(
+            anchor.role,
+            Role::SignIn(_) | Role::Recovery(_) | Role::Administrator(_)
+        );
         if guarded && ends(&anchor.key) && !owners.contains(&anchor.role.owner()) {
             owners.push(anchor.role.owner());
         }

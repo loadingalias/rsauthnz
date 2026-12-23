@@ -175,6 +175,20 @@ fn a_rename_frees_the_earlier_name_for_another_account() {
     assert_eq!(Name::new("\u{430}nn@app.example").err(), Some(Error::Name));
 }
 
+/// A start moves the mark of the journal past the sign-up, so the journal after it holds no sign-in method. A rename
+/// ends none, so each rename after the start commits, also when it replaces the account record of an earlier rename.
+#[test]
+fn a_second_rename_after_a_start_commits() {
+    let mut site = Site::new();
+    let passkey = site.sign_up(&alice(), HANDLE, "ann@app.example", 1);
+    site.node.start();
+    for text in ["alice@app.example", "ally@app.example"] {
+        let outcome = site.rename_alice(&passkey, text);
+        assert!(matches!(outcome, Outcome::Accepted(_)), "{text}: {outcome:?}");
+    }
+    assert_eq!(site.named("ally@app.example"), Some(alice()));
+}
+
 /// A rename toward a name that another account took after the proposal conflicts before its journal entry. Thus a
 /// crash at its commit cannot leave it in doubt, and a restore leaves the account with its earlier name.
 #[test]

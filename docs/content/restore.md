@@ -48,7 +48,8 @@ Without progress, the new replay floor applies.
 An anchor has a `journal::Role`: a sign-in method, a CLI credential, a recovery value, the account state, or the
 account record of an account (`Id<Human>`), an administrator binding of the authority (`Id<Authority>`), or the name
 record of a name of the directory, at the digest of its key ([Manage accounts](accounts.md#the-model)). The owner of
-the role is the owner of its turn. A name is no owner of the last-anchor check.
+the role is the owner of its turn. The last-anchor check guards only a sign-in method, a recovery value, and an
+administrator binding.
 
 ## Stored form and chain
 
@@ -118,7 +119,7 @@ whether each operation has an outcome record. Read each key of `history.keys()` 
 | --- | --- | --- |
 | `journal::entries(&proposal, replaced, anchors)` | The proposal, the keys of the writes that replace a dead version, and the role of each anchor that it creates | `Entries`: the end entry, or `None`, and the anchors of the creation entry. `Error::Proposal` for a declaration that names no write, a new provider link, recovery value, or administrator binding with no role, or a commit that consumes two values that pay for an anchor |
 | `Floor::reserve(kind, durable, value, block)` | The durable floor of a counter, the value that a commit allocates, and the block size | The floor entry that must be durable before the commit, or `None` when the floor covers the value. One floor entry covers each block |
-| `journal::keeps_anchor(&change, held, &state)` | The entries of an anchor change, the anchors of its owners that the store holds, and the state of the journal | `true` when each owner keeps a sign-in method, or the authority an administrator binding. It counts the anchors that no fact of the journal ends, and the sign-in methods that the same consuming commit creates. A recovery value and a CLI credential do not count |
+| `journal::keeps_anchor(&change, held, &state)` | The entries of an anchor change, the anchors of its owners that the store holds, and the state of the journal | `true` when each account whose sign-in method or recovery value the change ends keeps a sign-in method, and the authority whose administrator binding it ends keeps another one. It counts the anchors that no fact of the journal ends, and the sign-in methods that the same consuming commit creates. A recovery value and a CLI credential do not count |
 | `state.acknowledges(anchor_commits)` | Each commit of the owner that created an anchor | `true` when each one has its creation entry. Only then is an anchor change of the owner, or a lookup that reports it, acknowledged |
 | `journal::reconcile(&history, &reads, candidates)` | The history after the mark of the current store, its reads, and each anchor commit that has no end entry | `Reconciliation`: the missing creation entries, and a void for each end entry whose fact does not hold. A missing outcome record gives no void |
 | `journal::low_water(&history, &reads)` | The history after an earlier mark, and the reads of the captured state | The low-water mark of the snapshot, across all owners, with its link. The newest floor of each counter stays after the mark |
