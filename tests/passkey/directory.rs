@@ -258,6 +258,29 @@ fn an_in_doubt_sign_up_completes_once_at_restore_with_its_name() {
     ));
 }
 
+/// A rename whose response a crash lost completes once at a restore from a snapshot before it. The account keeps its
+/// record and gets the new name, also when an earlier rename in the journal wrote the record.
+#[test]
+fn an_in_doubt_rename_completes_once_at_restore() {
+    for earlier in [None, Some("ally@app.example")] {
+        let mut site = Site::new();
+        let passkey = site.sign_up(&alice(), HANDLE, "ann@app.example", 1);
+        let snapshot = site.node.memory.snapshot();
+        if let Some(text) = earlier {
+            assert!(matches!(site.rename_alice(&passkey, text), Outcome::Accepted(_)));
+        }
+        let (proposal, plan) = site.propose_rename(&passkey, "alice@app.example");
+        site.node.memory.inject_application(Fault::LostResponse);
+        assert!(matches!(site.node.commit(proposal, plan), Outcome::Unknown(_)));
+        site.node.memory.restore(&snapshot);
+        site.node.driver.restore(at(0)).expect("a restore");
+        site.node.run();
+        assert_eq!(site.named("alice@app.example"), Some(alice()), "after {earlier:?}");
+        assert_eq!(site.name_of(&alice()).as_deref(), Some("alice@app.example"));
+        assert_eq!(site.named("ann@app.example"), None);
+    }
+}
+
 /// A display name with a right-to-left override: on a page, the text after it shows reversed.
 const SPOOFED: &str = "Alice\u{202E}nimda";
 

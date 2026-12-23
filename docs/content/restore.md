@@ -145,11 +145,12 @@ applies an entry. The activation states what the restored store applies before i
 
 A consumption entry is in doubt when the snapshot has no outcome record of its operation, and the history has no
 creation entry of it. A known commit of the same value excludes it. A candidate completes when no earlier completion
-spent its value, and each anchor that it creates is absent. A bootstrap value must also be in the snapshot, and no
-re-bootstrap entry may end it. Otherwise the value stays consumed. A completion does not compare the versions or
-the policy that the first attempt read. The known commits are the outcome records of the snapshot and the creation
-entries after the mark. Thus the expiry of an outcome record is outside the checked rules: the design model does not
-check it. After a restore, an outcome lookup that finds no record gives an unknown outcome.
+spent its value, and each anchor that it creates is absent. A record that a fact ends is absent, so a rename, which
+replaces the account record, completes too. A bootstrap value must also be in the snapshot, and no re-bootstrap entry
+may end it. Otherwise the value stays consumed. A completion does not compare the versions or the policy that the
+first attempt read. The known commits are the outcome records of the snapshot and the creation entries after the
+mark. Thus the expiry of an outcome record is outside the checked rules: the design model does not check it. After a
+restore, an outcome lookup that finds no record gives an unknown outcome.
 
 The history holds each entry after the mark in memory, so the cost of a restore is linear in those entries.
 

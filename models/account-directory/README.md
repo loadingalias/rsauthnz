@@ -82,11 +82,12 @@ restore then saw such a commit in doubt again, after a rename of its account had
 earlier name record in `Plan::held`, so it takes that turn too. `Kind::Name` repeats, and its consumption pays for an
 anchor. In the check of a commit, under the held turns and before the end entry, the driver reads each record that
 the change creates, and a present one gives `Outcome::Conflict` (`src/store/driver/commit.rs`). The driver gives each
-completion the absence of each anchor of its transition, so the absence of the account record is the owner check.
-The last-anchor check protects accounts and the authority, so it passes a name.
+completion the absence of each anchor of its transition, so the absence of the account record is the owner check. The
+facts apply first, so the account record that an in-doubt rename replaces is absent at its completion
+(`journal::restore`). A rename ends no sign-in method, so the last-anchor check passes it.
 
 `tests/passkey/directory.rs` runs the claim race on two servers, the held turn of a name, a rename toward a taken name
-before a crash, the rename that frees a name, the restore, and the in-doubt sign-up.
+before a crash, the rename that frees a name, the restore, and the in-doubt sign-up and rename.
 
 ## Evidence record
 

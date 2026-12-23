@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use super::{
     Anchor, Body, Consumption, End, Entry, Error, Fact, Floor, History, Mark, Owner, Reads, Role, State, replay, voids,
 };
+use crate::id::AuthorityVersion;
 use crate::store::{Kind, Pays, Sequence};
 use crate::transition::{Change, Dependency, Key, OperationId, Proposal};
 
@@ -379,8 +380,12 @@ pub fn restore(history: &History, snapshot: &Reads) -> Result<Activation, Error>
             continue;
         }
         let absent = all(&consumption.anchors, |anchor| {
-            Ok(snapshot.version(&anchor.key)?.is_none()
-                && !state.anchors.contains_key(&anchor.key)
+            // A fact of the journal ends a record, so a change of a record finds its earlier version absent.
+            let ended = |version: Option<&AuthorityVersion>| {
+                version.map_or(Ok(true), |version| state.ends(&anchor.key, version))
+            };
+            Ok(ended(snapshot.version(&anchor.key)?)?
+                && ended(state.anchors.get(&anchor.key).map(|held| &held.version))?
                 && !state.ends(&anchor.key, &anchor.version)?
                 && !made.contains(&&anchor.key))
         })?;
