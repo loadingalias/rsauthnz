@@ -47,7 +47,8 @@ use core::time::Duration;
 
 use crate::cbor::{self, Value};
 use crate::crypto;
-use crate::id::{Authority, AuthorityVersion, Id};
+use crate::event::Event;
+use crate::id::{Action, Authority, AuthorityVersion, Id};
 use crate::limits::Limits;
 use crate::time::{Reading, ReadingSource, TimeError};
 use crate::transition::{self, Cause, Change, Key, Operation, OperationId, Proposal, Recover, Recovery};
@@ -100,7 +101,7 @@ impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
 impl<R: core::error::Error, S: core::error::Error> core::error::Error for Failure<R, S> {}
 
 /// The first item of the CBOR form of an audit record. Its number changes with the form.
-const AUDIT_FORM: &str = "rsauthnz.store.audit.4";
+const AUDIT_FORM: &str = "rsauthnz.store.audit.5";
 
 /// The kind of a record in the store. The first byte of the key of a record names its kind ([`Kind::key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -195,9 +196,10 @@ pub enum Kind {
     /// its display name. It is an
     /// anchor of the account, and its absence shows that the account has no name.
     Account = 33,
-    /// A site key record of a relying party ([`crate::auth`]): the check value of the site secret, a key that the secret
-    /// derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret or
-    /// issuer key differs refuses to start.
+    /// A record of a site ([`crate::auth`]). The key record has the check value of the site secret, a key that the
+    /// secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret
+    /// or issuer key differs refuses to start. The stream record of a receiver of security events ([`crate::event`]) has
+    /// its configuration and its place in the audit log.
     Site = 34,
     /// The retired set of an authority ([`crate::retire`]): each retired signature primitive and its time of
     /// compromise. It is an anchor of the authority, so a restore keeps it, and it has no end.
@@ -1364,8 +1366,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
     })
 }
 
-/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.4",
-/// actor, owner, action, time, keys, cost, state]`:
+/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.5",
+/// actor, owner, action, time, keys, cost, state, events]`:
 ///
 /// - `actor` and `action` are the canonical forms of [`Audit::actor`](transition::Audit::actor) and
 ///   [`Audit::action`](transition::Audit::action).
@@ -1380,6 +1382,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 ///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a [`Kind::Agent`] record, whose
 ///   data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of
 ///   the audit log gives the authority at each time ([`crate::grant::History`]).
+/// - `events` is each security event of the proposal ([`crate::event`]): the number of its type, then the name and the
+///   text of each member.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -1435,6 +1439,7 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
                 })
                 .collect(),
         ),
+        Value::Array(proposal.events.iter().map(Event::to_cbor).collect()),
     ]);
     cbor::encode(&form, Limits::FORM).expect("the audit form has no map and no simple value")
 }
@@ -1518,26 +1523,13 @@ pub async fn settled<S: Store>(store: &mut S, cursor: Option<&Key>, limit: NonZe
 /// [`Kind::Agent`] record, or `None` for its end.
 pub type Changed = (Key, Option<Record>);
 
-/// The audit time of an audit record of [`audit_record`] and its changed authority. `None` for a record of another
-/// form.
-///
-/// Cost class: [`Parse`](crate::limits::Class::Parse).
-#[must_use]
-pub fn audit_state(record: &Record, limits: Limits) -> Option<(Duration, Vec<Changed>)> {
+/// The audit time and each item of an audit record of [`audit_record`], or `None` for a record of another form.
+fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>; 9])> {
     let Ok(Value::Array(items)) = cbor::decode(&record.data, limits) else {
         return None;
     };
-    let [
-        Value::Text(AUDIT_FORM),
-        _,
-        _,
-        _,
-        Value::Array(time),
-        _,
-        _,
-        Value::Array(state),
-    ] = items.as_slice()
-    else {
+    let items: [Value<'_>; 9] = items.try_into().ok()?;
+    let [Value::Text(AUDIT_FORM), _, _, _, Value::Array(time), ..] = &items else {
         return None;
     };
     let [Value::Array(estimate), ..] = time.as_slice() else {
@@ -1546,7 +1538,27 @@ pub fn audit_state(record: &Record, limits: Limits) -> Option<(Duration, Vec<Cha
     let [Value::Unsigned(secs), Value::Unsigned(nanos)] = estimate.as_slice() else {
         return None;
     };
-    let time = Duration::new(*secs, u32::try_from(*nanos).ok()?);
+    Some((Duration::new(*secs, u32::try_from(*nanos).ok()?), items))
+}
+
+/// The audit time, the action, and the security events of an audit record, or `None` for a record of another form.
+pub(crate) fn audit_events(record: &Record, limits: Limits) -> Option<(Duration, Id<Action>, Vec<Event>)> {
+    let (time, [_, _, _, action, _, _, _, _, Value::Array(events)]) = audit_items(record, limits)? else {
+        return None;
+    };
+    let events = events.iter().map(Event::from_cbor).collect::<Option<_>>()?;
+    Some((time, Id::from_cbor(&action).ok()?, events))
+}
+
+/// The audit time of an audit record of [`audit_record`] and its changed authority. `None` for a record of another
+/// form.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn audit_state(record: &Record, limits: Limits) -> Option<(Duration, Vec<Changed>)> {
+    let (time, [_, _, _, _, _, _, _, Value::Array(state), _]) = audit_items(record, limits)? else {
+        return None;
+    };
     let changes = state.iter().map(|change| {
         let Value::Array(change) = change else { return None };
         match change.as_slice() {
@@ -1652,9 +1664,9 @@ pub fn commit_size(proposal: &Proposal) -> Size {
 /// earliest time of `now` ([`Store::candidates`]), and removes them in one checked call ([`Store::remove`]). A record
 /// that a check can still accept at `now` stays, and so does a candidate that a commit extended after its selection.
 ///
-/// The audit log ([`Kind::Audit`]) ends in its order: the pass removes the ended records at its start, and keeps each
-/// record after the first one that has not ended. Thus a cursor whose record is there missed none. The newest record
-/// always stays, so the next commit takes the next number.
+/// The audit log ([`Kind::Audit`]) ends in its order: the pass removes a record at its start when that record and the
+/// next one ended. Thus a cursor whose record is there missed none, and a reader has the whole retention of the next
+/// record to move its cursor. The newest record always stays, so the next commit takes the next number.
 ///
 /// A binding with a clock record ([`Clock::Record`]) gets a raise of the record to `now` first
 /// ([`Store::raise_clock`]).
@@ -1699,17 +1711,11 @@ pub async fn expire<S: Store>(
     let mut progress = Progress::Done;
     for kind in Kind::ALL.into_iter().filter(Kind::ends) {
         let keys = if kind == Kind::Audit {
-            let log = store.range(&prefix(kind, &[]), None, limit.saturating_add(1)).await;
-            let mut log = log.map_err(ExpiryError::Store)?;
-            log.pop();
-            log.into_iter()
-                .take_while(|(_, record)| record.end.is_some_and(|end| end < before))
-                .map(|(key, _)| key)
-                .collect()
+            ended_log(store, before, limit).await
         } else {
-            let candidates = store.candidates(kind, before, limit).await;
-            candidates.map_err(ExpiryError::Store)?
+            store.candidates(kind, before, limit).await
         };
+        let keys = keys.map_err(ExpiryError::Store)?;
         if keys.is_empty() {
             continue;
         }
@@ -1725,6 +1731,22 @@ pub async fn expire<S: Store>(
         }
     }
     Ok(progress)
+}
+
+/// At most `limit` records at the start of the audit log that ended before `before`, each with a next record that also
+/// ended. Most passes find none, so the first read is short.
+async fn ended_log<S: Store>(store: &mut S, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, S::Error> {
+    let (prefix, mut keys) = (prefix(Kind::Audit, &[]), Vec::new());
+    for records in [NonZeroUsize::MIN, limit] {
+        let log = store.range(&prefix, None, records.saturating_add(1)).await?;
+        let ended = |(_, record): &(Key, Record)| record.end.is_some_and(|end| end < before);
+        keys = log.into_iter().take_while(ended).map(|(key, _)| key).collect();
+        keys.pop();
+        if keys.is_empty() {
+            break;
+        }
+    }
+    Ok(keys)
 }
 
 #[cfg(test)]

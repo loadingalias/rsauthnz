@@ -6,6 +6,8 @@
 
 #![cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]
 
+#[path = "support/events.rs"]
+mod events;
 #[path = "support/moved.rs"]
 mod moved;
 
@@ -55,6 +57,16 @@ fn ready<F: Future>(future: F) -> F::Output {
 
 fn op(name: &str) -> OperationId {
     OperationId::new(name.as_bytes()).unwrap()
+}
+
+/// The event of the change `change` of the CLI of `administrator`.
+fn changed(proposal: &Proposal, administrator: &str, change: &str) {
+    let user = format!("acme:{administrator}");
+    events::states(
+        proposal,
+        4,
+        &["user", &user, "credential_type", "cli", "change_type", change],
+    );
 }
 
 /// The call `name` over `challenge` with the request `request`.
@@ -244,7 +256,9 @@ impl<'c> World<'c> {
         let serial = Serial(self.driver.allocate().unwrap());
         let pending = ready(auth.bootstrap(&mut self.memory, &value, &holder(key), serial, at)).unwrap();
         let signature = self.sign(&pending.to_be_signed());
-        pending.finish(&signature, self.operation()).unwrap()
+        let (proposal, plan) = pending.finish(&signature, self.operation()).unwrap();
+        changed(&proposal, administrator, "create");
+        (proposal, plan)
     }
 
     /// The proposal of the bootstrap of a value that the owner issued for `administrator`, with the CLI key `key`.
@@ -293,12 +307,13 @@ impl<'c> World<'c> {
         )
         .unwrap();
         let proof = self.prove(key, credential, unlink.call());
-        ready(auth.unlink(&mut self.memory, credential, &proof, &unlink, at, &mut self.random)).map_err(|failure| {
-            match failure {
-                Failure::Refused(error) => error,
-                Failure::Store(error) => panic!("a read failed: {error}"),
-            }
-        })
+        let unlinked = ready(auth.unlink(&mut self.memory, credential, &proof, &unlink, at, &mut self.random));
+        let unlinked = unlinked.map_err(|failure| match failure {
+            Failure::Refused(error) => error,
+            Failure::Store(error) => panic!("a read failed: {error}"),
+        })?;
+        changed(&unlinked.0, target, "revoke");
+        Ok(unlinked)
     }
 
     /// The challenge of the binding of `administrator` at `at`: the open challenge, or the one that the commit of a

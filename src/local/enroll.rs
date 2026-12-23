@@ -179,6 +179,7 @@ impl Finish<'_> {
             .finish(signature, &mut SignatureBudget::new(&authority.limits))
             .map_err(Error::Credential)?;
         proposal.prepare(credential).map_err(Error::Transition)?;
+        proposal.credential(("user", &self.account), "cli", "create");
         let mut plan = Plan {
             anchors: vec![(key, Role::Cli(self.account.clone()))],
             ..Plan::default()
@@ -949,6 +950,7 @@ impl Authority {
                 .map_err(Error::Transition)?;
             proposal.change(Change::End(key)).map_err(Error::Transition)?;
         }
+        proposal.credential(("user", fresh.account()), "cli", "revoke");
         Ok((proposal, Plan::default()))
     }
 

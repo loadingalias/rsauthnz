@@ -6,10 +6,8 @@ use rsauthnz::auth::issuer::Rotation;
 use rsauthnz::id::Purpose;
 use rsauthnz::local::CLI_LIFETIME;
 use rsauthnz::session_binding::{self, Challenge, Connection, KeyExchange, Material, Negotiated, to_be_signed};
-use rsauthnz::store::driver::Driver;
-use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::transition::Recovery;
-use rsauthnz_conformance::suite::{Fault, Subject as _};
+use rsauthnz_conformance::suite::Fault;
 
 use super::*;
 
@@ -32,13 +30,7 @@ struct World {
 impl World {
     fn new(name: &str) -> Self {
         let site = Site::new(name);
-        let custody = Arc::new(FileCustody::open(&site.dir, Isolation::User).expect("the custody of the site"));
-        let build = builder(2, Arc::clone(&custody)).build(site.routes.auth().store(), &*custody, clock(&site.seconds));
-        let peer = Site {
-            routes: Routes::new(ready(build).expect("the peer")).expect("the routes"),
-            seconds: Arc::clone(&site.seconds),
-            dir: site.dir.clone(),
-        };
+        let peer = site.peer(2, |build| build);
         // Each signature of an agent comes after the replay floor of the start of the peer.
         site.advance(60);
         let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
@@ -224,28 +216,14 @@ fn an_emergency_rotation_refuses_each_unpinned_artifact_of_the_replaced_key_at_e
 #[test]
 fn a_restore_from_before_an_emergency_rotation_keeps_the_new_key() {
     let world = World::new("rotation-restore");
-    let store = world.site.routes.auth().store();
-    let snapshot = store.snapshot();
+    let snapshot = world.site.routes.auth().store().snapshot();
     world.site.advance(1);
     let compromise = world.site.now().estimate().as_secs();
     let body = format!(r#"{{"rotation":"emergency","compromise":"{compromise}"}}"#);
     let mut browser = Browser(world.browser.0.clone());
     world.site.post(&mut browser, "/issuer/rotate", body.as_bytes());
 
-    store.restore(&snapshot);
-    // The operator activates the restore with one driver, and then each server starts.
-    let mut activation = store.clone();
-    let profile = Profile::new(activation.declaration()).expect("a profile");
-    let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32])).expect("a driver");
-    driver.restore(world.site.now()).expect("a restore");
-    ready(driver.run(&mut activation)).expect("the activation");
-    let custody = Arc::new(FileCustody::open(&world.site.dir, Isolation::User).expect("the custody of the site"));
-    let build = builder(3, Arc::clone(&custody)).build(store, &*custody, clock(&world.site.seconds));
-    let restored = Site {
-        routes: Routes::new(ready(build).expect("a server on the restored store")).expect("the routes"),
-        seconds: Arc::clone(&world.site.seconds),
-        dir: world.site.dir.clone(),
-    };
+    let restored = world.site.restored(&snapshot, |build| build);
     // Each signature of an agent comes after the replay floor of the start of the restored server.
     world.site.advance(60);
     assert_eq!(

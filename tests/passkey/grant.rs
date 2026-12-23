@@ -792,7 +792,7 @@ fn the_audit_of_an_operation_of_an_agent_names_the_agent_and_its_owner() {
     assert_eq!(
         items[..4],
         [
-            Value::Text("rsauthnz.store.audit.4"),
+            Value::Text("rsauthnz.store.audit.5"),
             agent.to_cbor(),
             alice().to_cbor(),
             read.to_cbor()

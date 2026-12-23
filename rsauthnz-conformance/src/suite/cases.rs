@@ -1267,6 +1267,7 @@ pub(super) async fn audit_log<S: Subject>(mut binding: S) -> Checked {
     let mut instance = start(&mut binding).await?;
     let mut log: Vec<Key> = Vec::new();
     for (name, time, source) in [
+        ("o-7", time, None),
         ("o-6", time, None),
         ("o-5", late, None),
         ("o-4", time, Some(Instance(0))),
@@ -1317,12 +1318,13 @@ pub(super) async fn audit_log<S: Subject>(mut binding: S) -> Checked {
     let Some(end) = now().estimate().checked_add(binding.declaration().retention.audit) else {
         return Ok(());
     };
-    // Each pass gives the cursor of a read, whether the store lost its record, and the first record that it gives.
+    // Each pass gives the cursor of a read, whether the store lost its record, and the first record that it gives. The
+    // last ended record stays until the next one ends.
     for (elapsed, cursor, gap, from) in [
         (None, 1, false, 2),
         (Some(Duration::ZERO), 1, false, 2),
         (Some(Duration::ZERO), 0, true, 1),
-        (Some(ahead), 1, true, log.len() - 1),
+        (Some(ahead), 2, true, log.len() - 1),
     ] {
         if let Some(elapsed) = elapsed {
             let latest = end.saturating_add(elapsed + 3 * PRECISION_MAX);

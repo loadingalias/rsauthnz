@@ -462,6 +462,7 @@ impl RelyingParty {
         }
         proposal.change(Change::End(link.key.clone())).map_err(Error::from)?;
         proposal.change(Change::End(pair_key.clone())).map_err(Error::from)?;
+        proposal.credential(("user", &link.account), "provider-link", "revoke");
         let mut plan = Plan {
             held,
             ..Plan::default()
@@ -620,6 +621,7 @@ impl RelyingParty {
             })?;
             plan.anchors.push((key, role));
         }
+        proposal.credential(("user", account), "provider-link", "create");
         Ok(version)
     }
 

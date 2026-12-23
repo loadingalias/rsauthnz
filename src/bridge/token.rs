@@ -41,6 +41,7 @@ use crate::clear::cleared;
 use crate::cose::TrustedKey;
 use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
 use crate::custody::Handle;
+use crate::event::Type;
 use crate::form;
 use crate::grant::{self, Grant, Permission};
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource as ResourceId};
@@ -1231,6 +1232,10 @@ impl Bridge {
                 proposal.change(Change::End(key)).map_err(Error::Transition)?;
             }
         }
+        proposal.event(
+            Type::AgentRevoked,
+            &[("user", holder.owner), ("application", holder.agent)],
+        );
         proposal.until(end);
         Ok(Exchange::Reused(Box::new(proposal), Plan::default(), error))
     }

@@ -16,14 +16,14 @@
 
 use core::time::Duration;
 
-use http::header::{AUTHORIZATION, HeaderValue, WWW_AUTHENTICATE};
 use http::{Request, Response, StatusCode};
 use rsauthnz::authz::Stated;
 use rsauthnz::id::{Action, Id, Kind, Principal, Resource};
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot, Str, Value};
 
-use super::{BODY_BYTES_MAX, Routes, reply};
+use super::{BODY_BYTES_MAX, Routes, reply, status, texts};
+use crate::bridge::bearer_token;
 use crate::{Problem, json as json_reply, machine_json};
 
 /// The path of one evaluation.
@@ -38,16 +38,13 @@ pub const DECISION_METADATA: &str = "/.well-known/authzen-configuration";
 /// The most evaluations of one request of [`EVALUATIONS`].
 pub const EVALUATIONS_MAX: usize = 64;
 
-/// The most bytes of one string of a request: an identifier in its text form.
-const TEXT_BYTES: usize = 2 * 1024 + 128;
-
 /// The limits of the JSON body of an evaluation request: the evaluations, each with its three parts, and the properties
-/// of a part, with one level of values inside.
+/// of a part, with one level of values inside. The longest string is the text form of an identifier.
 #[expect(clippy::cast_possible_truncation, reason = "each bound fits in a u32")]
 const REQUEST: json::Limits = json::Limits {
     input_bytes_max: BODY_BYTES_MAX as u32,
     depth_max: 6,
-    string_bytes_max: TEXT_BYTES as u32,
+    string_bytes_max: 2 * 1024 + 128,
     members_max: 8,
     elements_max: EVALUATIONS_MAX as u32,
     number_digits_max: 20,
@@ -77,23 +74,6 @@ enum Semantic {
 fn id<K: Kind>(text: &str) -> Option<Id<K>> {
     let (namespace, value) = text.split_once(':')?;
     Id::new(namespace, value).ok()
-}
-
-/// The text members `names` of the object `value`, in their order. `other` reads each other member.
-fn texts<'a, const N: usize>(
-    value: Value<'_, 'a, '_>,
-    names: [&str; N],
-    mut other: impl FnMut(&Str<'a>, Value<'_, 'a, '_>) -> Result<(), json::Error>,
-) -> Result<[Option<String>; N], json::Error> {
-    let (mut found, mut buffer) = ([const { None }; N], [0; TEXT_BYTES]);
-    let mut members = value.members()?;
-    while let Some((key, value)) = members.next()? {
-        match names.iter().position(|name| key == *name) {
-            Some(at) => found[at] = Some(value.str()?.decode(&mut buffer)?.into()),
-            None => other(&key, value)?,
-        }
-    }
-    Ok(found)
 }
 
 /// The evaluation of the object `value`. `other` reads each member that is no part of an evaluation. `whole` becomes
@@ -152,13 +132,6 @@ fn asked<'a>(
     Ok(asked)
 }
 
-/// A response of `status` with no body.
-fn status(status: StatusCode) -> Response<Vec<u8>> {
-    let mut response = Response::new(Vec::new());
-    *response.status_mut() = status;
-    response
-}
-
 impl<S: Store + Journal + Clone> Routes<S> {
     /// `POST /access/v1/evaluation` and `POST /access/v1/evaluations`: the decision of the authorization policy for
     /// each evaluation of the JSON body, at most [`EVALUATIONS_MAX`]. The caller gives the secret of an enforcement
@@ -176,16 +149,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// `permit_on_first_permit`: the last two stop at the first decision that they name. The answer has the
     /// `X-Request-ID` of the request.
     pub(super) async fn evaluate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Response<Vec<u8>> {
-        let secret = request.headers().get(AUTHORIZATION);
-        let secret = secret.and_then(|field| field.as_bytes().strip_prefix(b"Bearer "));
-        let mut response = match self.auth.enforcement_point(secret.unwrap_or_default()) {
+        let secret = bearer_token(request).unwrap_or_default();
+        let mut response = match self.auth.enforcement_point(secret.as_bytes()) {
             None => status(StatusCode::NOT_FOUND),
-            Some(false) => {
-                let mut response = status(StatusCode::UNAUTHORIZED);
-                let challenge = HeaderValue::from_static("Bearer");
-                response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
-                response
-            }
+            Some(false) => status(StatusCode::UNAUTHORIZED),
             Some(true) => {
                 let single = request.uri().path() == EVALUATION;
                 let decided = self.decisions(request, single).await;

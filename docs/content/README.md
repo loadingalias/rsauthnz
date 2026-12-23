@@ -35,6 +35,7 @@
 - [Authorize an operation](authorization.md)
 - [Store the policy as data](policy.md)
 - [Answer the decisions of another service](http-binding.md#answer-the-decisions-of-another-service)
+- [Send security events to other services](events.md)
 - [Propose a transition](transitions.md)
 - [Admit rsauthnz work](admission.md)
 - [Run several servers on one store](servers.md)

@@ -85,8 +85,10 @@ use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::client::Client;
 use crate::crypto::{self, Primitive};
+use crate::event::Type;
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::jose;
 use crate::limits::Limits;
 use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{self, Kind, Record, Store};
@@ -479,7 +481,9 @@ impl Sessions {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<Opening, Error> {
-        matches!(evidence.subject(), Principal::Human(_)).ok_or(Error::Principal)?;
+        let Principal::Human(account) = evidence.subject() else {
+            return Err(Error::Principal);
+        };
         if let Some(replaced) = replaces {
             let session = &replaced.session;
             (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
@@ -516,6 +520,8 @@ impl Sessions {
                 random,
             )?;
         }
+        let name = jose::encode(key.as_bytes());
+        proposal.event(Type::SessionEstablished, &[("user", account), ("session", &name)]);
         proposal.change(Change::Write {
             key,
             version,
@@ -713,6 +719,8 @@ fn end_family(proposal: &mut Proposal, session: &Session) -> Result<(), Error> {
             remove(index)?;
         }
     }
+    let name = jose::encode(session.key.as_bytes());
+    proposal.event(Type::SessionRevoked, &[("user", session.account()), ("session", &name)]);
     Ok(())
 }
 

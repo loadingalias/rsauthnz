@@ -223,6 +223,9 @@ pub(crate) const CREDENTIALS: NonZeroUsize = NonZeroUsize::new(CREDENTIALS_MAX).
 /// The transports that this crate knows, in the order of their bits.
 const TRANSPORTS: [&str; 6] = ["usb", "nfc", "ble", "smart-card", "hybrid", "internal"];
 
+/// The bit of the transport `internal`, which a passkey of the platform has.
+const INTERNAL: u8 = 1 << 5;
+
 /// The algorithms that the options offer, in the order of preference.
 pub const ALGORITHMS: [Algorithm; 4] = [
     Algorithm::MlDsa65,
@@ -297,7 +300,7 @@ pub struct RelyingParty {
     name: String,
     /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges.
     pub(crate) key: SecretBytes<32>,
-    /// The site key for sealed records when the site configures identity providers.
+    /// The key of the sealed records of a site ([`crate::auth`]).
     pub(crate) seal: Option<alloc::sync::Arc<crate::seal::SiteSeal>>,
     /// Only sites with provider API access read grants during full recovery.
     pub(crate) provider_api: bool,
@@ -766,25 +769,10 @@ impl RelyingParty {
             .read(Dependency::Version(ceremony.clone(), pending.version))
             .map_err(Error::from)?;
         proposal.change(Change::End(ceremony)).map_err(Error::from)?;
-        self.accept(&retired, credential.algorithm, &mut proposal)?;
-        proposal.read(Dependency::Absent(key.clone())).map_err(Error::from)?;
-        proposal
-            .read(Dependency::Absent(self.removal_key(&handle, &credential.id)))
-            .map_err(Error::from)?;
-        let version = self.version(driver.allocate().map_err(Error::from)?);
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: None,
-                data,
-            })
-            .map_err(Error::from)?;
         proposal.until(end);
-        let mut plan = Plan {
-            anchors: vec![(key, Role::SignIn(account.clone()))],
-            ..Plan::default()
-        };
+        let mut plan = Plan::default();
+        let passkey = (&account, &handle, &credential);
+        let version = self.enroll(passkey, (key, data), &retired, &mut proposal, &mut plan, driver)?;
         if let Some((name, display_name)) = &names {
             let user = User {
                 account: &account,
@@ -1148,6 +1136,33 @@ impl RelyingParty {
             .ok_or(Error::Retired(algorithm.primitives()[0]))?;
         proposal.read(retired.dependency(retire::key(&self.authority)))?;
         Ok(())
+    }
+
+    /// Adds a new passkey to `proposal`: the credential of the account with the user handle, as the record `data` at
+    /// `key`. The commit reads that no record has the key, that no removal ended the passkey, and that `retired` is the
+    /// current set. The passkey is a sign-in method of `plan`. Gives the version of the record.
+    pub(crate) fn enroll(
+        &self,
+        (account, handle, credential): (&Id<Human>, &UserHandle, &Credential),
+        (key, data): (transition::Key, Box<[u8]>),
+        retired: &Retired,
+        proposal: &mut Proposal,
+        plan: &mut Plan,
+        driver: &mut Driver,
+    ) -> Result<AuthorityVersion, Error> {
+        self.accept(retired, credential.algorithm, proposal)?;
+        proposal.read(Dependency::Absent(key.clone()))?;
+        proposal.read(Dependency::Absent(self.removal_key(handle, &credential.id)))?;
+        let version = self.version(driver.allocate()?);
+        proposal.change(Change::Write {
+            key: key.clone(),
+            version: version.clone(),
+            end: None,
+            data,
+        })?;
+        proposal.credential(("user", account), credential.kind(), "create");
+        plan.anchors.push((key, Role::SignIn(account.clone())));
+        Ok(version)
     }
 
     /// The key of the pending record of the registration challenge `challenge`: [`Kind::Registration`] with the
@@ -1611,6 +1626,15 @@ impl Credential {
     #[must_use]
     pub const fn used(&self) -> Duration {
         self.used
+    }
+
+    /// Its type in a security event (CAEP 1.0, `credential_type`).
+    pub(crate) const fn kind(&self) -> &'static str {
+        if self.transports & INTERNAL == 0 {
+            "fido2-roaming"
+        } else {
+            "fido2-platform"
+        }
     }
 
     /// The credential registered at `now`: its creation time and the day of its use.

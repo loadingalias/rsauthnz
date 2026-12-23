@@ -196,7 +196,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Name` | The name record of an account name: the account that the name finds. Its key holds a digest of the relying party and the name, so it can name a record again for another account. A rename consumes it ([Manage accounts](accounts.md#the-model)) | `Pays::Anchor` |
 | `Account` | The account record of an account: its user handle, its name, and its display name. It has no end | `None` |
 | `Retired` | The retired set of an authority: each retired signature primitive and its time of compromise. It is an anchor of the authority, so a restore keeps it, and it has no end ([Retire a broken algorithm](algorithm-retirement.md)) | `None` |
-| `Site` | A site key record of a relying party: the check value of the site secret, a key that the secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret or issuer key differs refuses to start. It has no end | `None` |
+| `Site` | A site key record of a relying party: the check value of the site secret, a key that the secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret or issuer key differs refuses to start. Also the [event stream](events.md) of a receiver: its configuration and its place in the audit log. It has no end | `None` |
 | `BridgeRefresh` | The refresh family of a client agent of the bearer bridge: the generation of its current refresh token. It ends at the grant deadline ([Refresh a token](bearer-bridge.md#refresh-a-token)) | `Pays::Nothing` |
 | `BridgeToken` | A reference access token of the bearer bridge: the claims of the token at the digest of its handle, until its end. A restore keeps it, and introspection reads the current grant ([Introspect a reference token](bearer-bridge.md#introspect-a-reference-token)) | `None` |
 | `ProviderSession` | A [provider session](provider-sign-in.md#sign-out-with-a-provider) entry under the subject and, when present, the session ID. Both end with the family. A logout in progress uses a separate key without a family suffix. It ends at completion or token expiry. | `None` |
@@ -236,7 +236,7 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 `store::outcome_of(&id, &record)` gives its `transition::Operation`. A record in another form gives `None`.
 
 `store::audit_record(&proposal)` gives the audit record: the CBOR array
-`["rsauthnz.store.audit.4", actor, owner, action, time, keys, cost, state]`:
+`["rsauthnz.store.audit.5", actor, owner, action, time, keys, cost, state, events]`:
 
 - `actor` and `action` are the canonical CBOR forms of `audit.actor` and `audit.action`.
 - `owner` is the canonical CBOR form of the human owner of an agent actor (`proposal.owner()`). It is null for a
@@ -252,6 +252,8 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
   `[key, version, null]` for each write of an agent record, whose data can name a person, and `[key, null, null]` for
   each end of one. `store::audit_state(&record, limits)` reads the audit time and
   this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
+- `events` is each [security event](events.md) of the commit: the number of its type, then the name and the text of each
+  member. The number is the place of the type in `event::TYPES`, from 1, or 0 for a verification.
 
 The binding writes both records with `store::retained`, which sets the end of each one to the estimate of `audit.time`
 plus its retention, or to `Duration::MAX` when the sum is past it. A store that keeps coarser times rounds the end up,
@@ -394,9 +396,9 @@ One pass of `store::expire(binding, now, limit, instance)` reads the candidates 
 intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
 registrations, the account states, the owner turns, the dead-version records, or the name and account records, because their records have no end. Each pass removes
 at most `limit` records of each kind whose end is before the earliest time of `now`, so a record that a check can still
-accept stays. The audit log ends in its order: the pass removes the ended records at its start, and keeps each record
-after the first one that has not ended. The newest record always stays, so the next commit takes the next number. The
-pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
+accept stays. The audit log ends in its order: the pass removes a record at its start when that record and the next one
+ended. Thus a reader has the whole retention of the next record to move its cursor. The newest record always stays, so
+the next commit takes the next number. The pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
 of them. A page of candidates that commits extended removes nothing and ends the pass, so a lagging index does not keep
 the loop of the host running. A reading with no known bound
 gives `ExpiryError::Time` and removes nothing. The host chooses when to run each pass, and its cost class is

@@ -92,6 +92,7 @@ use crate::account::Fresh;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
+use crate::event::Type;
 use crate::evidence::{Evidence, Method};
 use crate::id::{Human, Id, Principal};
 use crate::passkey::{self, CREDENTIALS_MAX, Credential, Error, Failure, RelyingParty, Response, User, UserHandle};
@@ -315,6 +316,7 @@ impl RelyingParty {
         proposal
             .prepare(Prepared::new(text(&code)?, key.clone(), version))
             .map_err(Error::from)?;
+        proposal.event(Type::RecoveryChanged, &[("user", account)]);
         let plan = Plan {
             held,
             replaced,
@@ -450,22 +452,13 @@ impl RelyingParty {
             .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::from)?;
         proposal.change(Change::End(key)).map_err(Error::from)?;
-        self.accept(&retired, credential.algorithm(), &mut proposal)?;
-        proposal
-            .read(Dependency::Absent(credential_key.clone()))
-            .map_err(Error::from)?;
-        proposal
-            .read(Dependency::Absent(self.removal_key(&handle, credential.id())))
-            .map_err(Error::from)?;
-        let version = self.version(driver.allocate().map_err(Error::from)?);
-        proposal
-            .change(Change::Write {
-                key: credential_key.clone(),
-                version,
-                end: None,
-                data,
-            })
-            .map_err(Error::from)?;
+        // The new recovery number ends each session of the account.
+        for event in [Type::Recovered, Type::SessionRevoked] {
+            proposal.event(event, &[("user", &account)]);
+        }
+        let passkey = (&account, &handle, &credential);
+        let record = (credential_key, data);
+        self.enroll(passkey, record, &retired, &mut proposal, &mut plan, driver)?;
         proposal.until(expires);
         // The registration of the new passkey required user verification. No signature of the account proved it, so the
         // evidence has no authentication, and a recovery is never phishing resistant.
@@ -490,7 +483,6 @@ impl RelyingParty {
                 driver,
             )
             .map_err(Error::Session)?;
-        plan.anchors.push((credential_key, Role::SignIn(account.clone())));
         Ok(Attempt {
             account,
             credential,

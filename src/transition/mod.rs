@@ -63,9 +63,10 @@ use rscrypto::{ChaCha20Rng, SecretVec};
 
 use crate::cbor::{self, Value};
 use crate::crypto;
+use crate::event::{Event, Type};
 use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::{Limit, Limits};
-use crate::store::Kind;
+use crate::store::{Kind, Record};
 use crate::time::Reading;
 
 /// The first item of the CBOR form that a request binding digests. Its number changes with the form.
@@ -210,6 +211,19 @@ pub enum Dependency {
 }
 
 impl Dependency {
+    /// The read of the record at `key` at `version`, or of its absence.
+    pub(crate) fn at(key: Key, version: Option<&AuthorityVersion>) -> Self {
+        match version {
+            Some(version) => Self::Version(key, version.clone()),
+            None => Self::Absent(key),
+        }
+    }
+
+    /// The read of the record at `key`, which gave `record`.
+    pub(crate) fn of(key: Key, record: Option<&Record>) -> Self {
+        Self::at(key, record.map(|record| &record.version))
+    }
+
     /// Whether `self` and `other` read the same policy or the same record.
     fn reads_same(&self, other: &Self) -> bool {
         match (self, other) {
@@ -473,6 +487,8 @@ pub struct Proposal {
     cost: Option<(Id<Unit>, u64)>,
     dependencies: Vec<Dependency>,
     changes: Vec<Change>,
+    /// The security events of the transition, which the audit record keeps ([`crate::event`]).
+    pub(crate) events: Vec<Event>,
     intents: Vec<Intent>,
     artifact: Option<Prepared>,
     deadline: Option<Duration>,
@@ -514,6 +530,7 @@ impl Proposal {
             cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
+            events: Vec::new(),
             intents: Vec::new(),
             artifact: None,
             deadline: None,
@@ -541,7 +558,8 @@ impl Proposal {
     /// Adds a state change. A read of the proposal must allow it: a write of a record that the proposal read as
     /// absent, a write at a later version than the version that the proposal read, or an end of a record that the
     /// proposal read at a version. Thus the changes are at most [`Limits::dependencies`]. Only the commit writes an
-    /// audit or an outcome record ([`Kind::Audit`], [`Kind::Outcome`]), so no change can name one.
+    /// audit or an outcome record ([`Kind::Audit`], [`Kind::Outcome`]), so no change can name one. A change of a
+    /// [`Kind::Policy`] or a [`Kind::Tuple`] record states its security event ([`crate::event`]).
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -562,8 +580,29 @@ impl Proposal {
         let kind = Kind::of(change.key());
         let committed = matches!(kind, Some(Kind::Audit | Kind::AuditUnordered | Kind::Outcome));
         (allowed && !again && !committed).ok_or(Error::Change)?;
+        let event = match kind {
+            Some(Kind::Policy) => Some(Type::PolicyChanged),
+            Some(Kind::Tuple) => Some(Type::RelationChanged),
+            _ => None,
+        };
+        // One event tells each change of its type.
+        if let Some(event) = event.filter(|event| !self.events.iter().any(|stated| stated.is(*event))) {
+            self.event(event, &[]);
+        }
         self.changes.push(change);
         Ok(())
+    }
+
+    /// States a security event of the transition with the members `members` ([`crate::event`]).
+    pub(crate) fn event(&mut self, kind: Type, members: &[(&str, &dyn fmt::Display)]) {
+        self.events.push(Event::new(kind, members));
+    }
+
+    /// States the change `change` of a credential of the type `credential` of the principal `subject`.
+    pub(crate) fn credential(&mut self, subject: (&str, &dyn fmt::Display), credential: &str, change: &str) {
+        let claims: [(&str, &dyn fmt::Display); 3] =
+            [subject, ("credential_type", &credential), ("change_type", &change)];
+        self.event(Type::CredentialChange, &claims);
     }
 
     /// Adds an effect intent.
@@ -686,6 +725,7 @@ impl Proposal {
             cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
+            events: Vec::new(),
             intents: Vec::new(),
             artifact: None,
             deadline: None,

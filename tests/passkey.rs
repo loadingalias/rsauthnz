@@ -14,6 +14,8 @@ mod directory;
 mod ecdsa;
 #[path = "passkey/enroll.rs"]
 mod enroll;
+#[path = "support/events.rs"]
+mod events;
 #[path = "passkey/export.rs"]
 mod export;
 #[cfg(all(feature = "native-custody", any(target_os = "linux", target_os = "macos", windows)))]

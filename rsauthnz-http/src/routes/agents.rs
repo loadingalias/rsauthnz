@@ -395,8 +395,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ) -> Result<Response<Vec<u8>>, Problem> {
         // A composite proof is longer than the strings of a plain body.
         let body = machine_json(request, BODY_BYTES_MAX)?;
-        let [parent, child, nonce, proof] =
-            fields_within::<4, BODY_BYTES_MAX>(body, &GRANT, ["agent", "child", "nonce", "proof"])?;
+        let [parent, child, nonce, proof] = fields_within(body, &GRANT, ["agent", "child", "nonce", "proof"])?;
         let (parent, child) = (id(&parent)?, id(&child)?);
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let proof = base64url(&proof)?;

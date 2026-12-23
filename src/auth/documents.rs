@@ -57,7 +57,7 @@ impl fmt::Debug for DocumentBody {
 }
 
 /// A fetch of the host: the body of the document at the URL, or `None` for a failure.
-pub(super) type Fetch = Box<dyn Fn(&str) -> Pin<Box<dyn Future<Output = Option<DocumentBody>> + Send>> + Send + Sync>;
+pub(super) type Fetch = dyn Fn(&str) -> Pin<Box<dyn Future<Output = Option<DocumentBody>> + Send>> + Send + Sync;
 
 /// Why no document serves a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +86,7 @@ struct State {
 /// The documents of an [`Auth`](super::Auth), and the fetch of the host.
 pub(super) struct Documents {
     state: Mutex<State>,
-    fetch: Fetch,
+    fetch: Box<Fetch>,
     limits: Limits,
 }
 
@@ -101,7 +101,7 @@ impl fmt::Debug for Documents {
 impl Documents {
     /// The documents from `fetch`, in tables whose hasher has the secret key `hasher`. `limits` bound the signature
     /// checks of each client assertion.
-    pub(super) fn new(fetch: Fetch, hasher: SipRandomState, limits: Limits) -> Self {
+    pub(super) fn new(fetch: Box<Fetch>, hasher: SipRandomState, limits: Limits) -> Self {
         Self {
             state: Mutex::new(State {
                 entries: HashMap::with_capacity_and_hasher(0, hasher.clone()),

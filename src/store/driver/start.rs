@@ -12,6 +12,7 @@ use super::{
     AlphaSource, Committing, Core, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing, Scanning,
     Settled, Status, Writing, release, written,
 };
+use crate::event::Type;
 use crate::store::journal::{self, Body, History, Mark, Reads};
 use crate::store::{Commit, Expiry, Instance, Kind, Sequence, ended_key};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
@@ -659,7 +660,11 @@ impl Start {
             instance: core.instance,
         };
         let id = core.operation();
-        let proposal = record::replay_floor(id, core.now, floor, core.limits, version).ok_or(Error::Record)?;
+        let mut proposal = record::replay_floor(id, core.now, floor, core.limits, version).ok_or(Error::Record)?;
+        // A restore loses each commit after its snapshot. An import has each commit of its source.
+        if self.activation.is_some() && !matches!(self.begin, Begin::Import { .. }) {
+            proposal.event(Type::Lost, &[]);
+        }
         Ok(StartPhase::Open(Committing::new([proposal])))
     }
 }

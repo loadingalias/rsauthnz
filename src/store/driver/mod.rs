@@ -1012,6 +1012,11 @@ impl Driver {
         self.above(clock(previous))
     }
 
+    /// [`Self::allocate_after`] the version `previous` of a record, or [`Self::allocate`] for a new record.
+    pub(crate) fn allocate_next(&mut self, previous: Option<&AuthorityVersion>) -> Result<Stamp, Error> {
+        self.above(previous.map_or(0, clock))
+    }
+
     /// Raises the clock of the driver above the clock of `version`, which a proposal read, so each later stamp is above
     /// it. Observe the dead version of a key ([`ended_key`](super::ended_key)) before the stamp of a new record of it.
     ///

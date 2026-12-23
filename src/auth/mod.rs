@@ -21,8 +21,8 @@
 //!   no bound ([`Error::Clock`]).
 //! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`site_secret`] of the site, and makes it at
 //!   the first build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the pairing codes of agents,
-//!   the key of the refresh tokens of the bridge, the keys of the session assertions, and a check value from it, each
-//!   with its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so
+//!   the key of the refresh tokens of the bridge, the keys of the session assertions, the key of the sealed records, and
+//!   a check value from it, each with its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so
 //!   a server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
 //!   the challenges of the others. No session and no recovery code needs the secret.
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps the issuer key, which signs the credentials
@@ -30,6 +30,8 @@
 //!   custody ID comes from the relying-party ID, so two sites on one custody never share a key. The issuer record
 //!   ([`Kind::Site`]) names each key, so a server whose custody does not hold the key that signs refuses at build
 //!   ([`Error::Issuer`]). One audited commit rotates the key, and no server stops ([`issuer`]).
+//! - **Events.** A site can tell other services of each change of access ([`Builder::events`], [`crate::event`]). The
+//!   audit log is the queue, so a commit writes no more for its events.
 //! - **Moves.** A site moves to another store with [`Auth::export`] and [`Builder::import`]. A site key that cannot
 //!   leave its custody stays behind, and the destination makes a new one with no person.
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
@@ -68,6 +70,7 @@ mod agents;
 mod approvals;
 mod cli;
 mod documents;
+mod events;
 mod holds;
 mod hosted;
 pub use self::hosted::call_challenge;
@@ -106,6 +109,7 @@ use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::custody::{self, Custody, KeyId};
+use crate::event::Receiver;
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, Decision, RelyingParty, User};
@@ -207,6 +211,10 @@ struct Inner<S> {
     authorization: Option<Authorization>,
     /// The digest of the secret of each enforcement point ([`Builder::enforcement`]).
     enforcement: Box<[[u8; 32]]>,
+    /// The receivers of security events ([`Builder::events`]).
+    receivers: Box<[Receiver]>,
+    /// The push of the host ([`Builder::push_events`]).
+    pushing: Option<Box<events::Pushing>>,
     /// The issuer key ([`Builder::issuer`]), with the verifiers of its keys.
     issuer: Option<issuer::Issuer>,
     /// The agents of the site and their grants.
@@ -253,9 +261,11 @@ pub struct Builder {
     sign_up: SignUp,
     authorization: Option<Authorization>,
     enforcement: Vec<[u8; 32]>,
+    receivers: Vec<Receiver>,
+    pushing: Option<Effect<events::Pushing>>,
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
-    documents: Option<DocumentFetch>,
+    documents: Option<Effect<documents::Fetch>>,
     enterprise: Vec<crate::bridge::Enterprise>,
     identity: Option<Box<providers::Providers>>,
     remote: crate::agent::Remote,
@@ -370,6 +380,34 @@ impl Builder {
         self
     }
 
+    /// The receivers of the security events of the site ([`crate::event`]): services outside the site, such as a
+    /// resource server that ends its own sessions. Each one makes its stream with its secret, and polls
+    /// ([`Auth::poll_events`]) or gets each event from [`Self::push_events`]. It needs [`Builder::issuer`], whose
+    /// custody makes the key of each algorithm of a receiver at the build. The default is none.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn events(mut self, receivers: Vec<Receiver>) -> Self {
+        self.receivers = receivers;
+        self
+    }
+
+    /// The push of security events to each receiver with [`Receiver::push`]: [`Auth::push_events`] calls `send` for
+    /// each event. `send` makes one HTTPS POST with the values of [`Push`](crate::event::Push), and gives the status and
+    /// the complete body of the answer, or `None` for each failure. The host owns its egress policy: it follows no
+    /// redirect, sends no cookie, retries nothing, reads a bounded body, and ends at a deadline.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn push_events<F, R>(mut self, send: F) -> Self
+    where
+        F: Fn(crate::event::Push) -> R + Send + Sync + 'static,
+        R: Future<Output = Option<(u16, Vec<u8>)>> + Send + 'static,
+    {
+        self.pushing = Some(Effect(Box::new(move |push| Box::pin(send(push)))));
+        self
+    }
+
     /// A type of operation that an agent can ask its owner to approve ([`crate::approval::Type`]). Declare each version
     /// that a route of the site executes: a request names the type and the version, and the route builds the operation
     /// with [`Auth::operation_type`]. Two declarations of one type and version refuse at the build.
@@ -430,7 +468,7 @@ impl Builder {
         F: Fn(&str) -> R + Send + Sync + 'static,
         R: Future<Output = Option<DocumentBody>> + Send + 'static,
     {
-        self.documents = Some(DocumentFetch(Box::new(move |url| Box::pin(fetch(url)))));
+        self.documents = Some(Effect(Box::new(move |url| Box::pin(fetch(url)))));
         self
     }
 
@@ -568,6 +606,8 @@ impl Builder {
     ///   does not start. [`Error::Store`] if a read fails.
     /// - [`Error::Approval`] with [`approval::Error::Type`](crate::approval::Error::Type) for two declarations of one
     ///   type and version ([`Builder::operation`]).
+    /// - [`Error::Event`] with [`event::Error::Receiver`](crate::event::Error::Receiver) for a receiver whose values are
+    ///   not valid ([`Builder::events`]), or with a push address and no [`Builder::push_events`].
     pub async fn build<S, C>(
         self,
         store: S,
@@ -586,6 +626,13 @@ impl Builder {
                 .any(|other| other.id() == declared.id() && other.version() == declared.version())
         });
         unique.ok_or(Error::Approval(crate::approval::Error::Type))?;
+        for (at, receiver) in self.receivers.iter().enumerate() {
+            receiver.check().map_err(Error::Event)?;
+            let mut others = self.receivers[..at].iter();
+            let unique = others.all(|other| other.audience != receiver.audience);
+            let pushed = receiver.push.is_none() || self.pushing.is_some();
+            (unique && pushed).ok_or(Error::Event(crate::event::Error::Receiver))?;
+        }
         let root = match self.random {
             Some(random) => random,
             None => system().ok_or(Error::Random)?,
@@ -616,10 +663,9 @@ impl Builder {
                 self.limits,
             );
             rp.and_then(|rp| rp.with_providers(self.providers)).map(|mut rp| {
-                if let Some(providers) = &self.identity {
-                    rp.provider_api = providers.rp.keeps_provider_tokens();
-                    rp.seal = Some(Arc::new(crate::seal::SiteSeal::new(key(b"site-seal.1"))));
-                }
+                let providers = self.identity.as_ref();
+                rp.provider_api = providers.is_some_and(|providers| providers.rp.keeps_provider_tokens());
+                rp.seal = Some(Arc::new(crate::seal::SiteSeal::new(key(b"site-seal.1"))));
                 (
                     rp,
                     key(b"check"),
@@ -734,7 +780,7 @@ impl Builder {
         };
         // A document fetch serves only the bridge, and its tables key by URLs that clients choose.
         let documents = match self.documents {
-            Some(DocumentFetch(fetch)) => {
+            Some(Effect(fetch)) => {
                 bridge.as_ref().ok_or(Error::NoBridge)?;
                 let Ok(key) = rscrypto::SipHashKey::try_generate_with(|key| {
                     root.child(b"document", 0).fill_bytes(key);
@@ -745,13 +791,15 @@ impl Builder {
             }
             None => None,
         };
-        Ok(Auth {
+        let auth = Auth {
             inner: Arc::new(Inner {
                 rp,
                 sessions,
                 sign_up: self.sign_up,
                 authorization: self.authorization,
                 enforcement: self.enforcement.into_boxed_slice(),
+                receivers: self.receivers.into_boxed_slice(),
+                pushing: self.pushing.map(|Effect(send)| send),
                 issuer,
                 grants,
                 bridge: bridge.map(Box::new),
@@ -770,7 +818,11 @@ impl Builder {
                 expiry_next: AtomicU64::new(0),
                 pool: Pool::new(free, self.admission),
             }),
-        })
+        };
+        if !auth.inner.receivers.is_empty() {
+            auth.event_signing(now).await?;
+        }
+        Ok(auth)
     }
 }
 
@@ -823,12 +875,12 @@ impl fmt::Debug for IssuerCustody {
     }
 }
 
-/// The fetch of the client metadata documents before the build ([`Builder::documents`]).
-struct DocumentFetch(documents::Fetch);
+/// An effect of the host before the build ([`Builder::documents`], [`Builder::push_events`]).
+struct Effect<F: ?Sized>(Box<F>);
 
-impl fmt::Debug for DocumentFetch {
+impl<F: ?Sized> fmt::Debug for Effect<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DocumentFetch")
+        f.write_str("Effect")
     }
 }
 
@@ -1063,6 +1115,8 @@ impl Auth<()> {
             sign_up: SignUp::Open,
             authorization: None,
             enforcement: Vec::new(),
+            receivers: Vec::new(),
+            pushing: None,
             issuer: None,
             bridge: None,
             documents: None,
@@ -1636,6 +1690,8 @@ pub enum Error<E> {
     Approval(crate::approval::Error),
     /// A retirement of an algorithm refused.
     Retire(crate::retire::Error),
+    /// An operation of an event stream refused ([`crate::event`]).
+    Event(crate::event::Error),
     /// The authorization policy refused the request of the person.
     Authorization(crate::authz::Refusal),
     /// An operation of the bearer bridge refused. A route of the token endpoint answers with its code.
@@ -1687,6 +1743,7 @@ impl<E> Recover for Error<E> {
             Self::Grant(error) => error.recovery(),
             Self::Approval(error) => error.recovery(),
             Self::Retire(error) => error.recovery(),
+            Self::Event(error) => error.recovery(),
             Self::Authorization(_) => Recovery::Refuse,
             Self::Bridge(error) => error.recovery(),
             Self::Signature(error) => error.recovery(),
@@ -1743,6 +1800,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Grant(error) => error.fmt(f),
             Self::Approval(error) => error.fmt(f),
             Self::Retire(error) => error.fmt(f),
+            Self::Event(error) => error.fmt(f),
             Self::Authorization(refusal) => write!(f, "the authorization policy refused: {refusal}"),
             Self::Bridge(error) => error.fmt(f),
             Self::Signature(error) => error.fmt(f),

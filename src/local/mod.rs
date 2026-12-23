@@ -808,6 +808,7 @@ impl Authority {
         proposal
             .change(Change::End(target.clone()))
             .map_err(Error::Transition)?;
+        proposal.credential(("user", &unlink.administrator), "cli", "revoke");
         let held = live
             .into_iter()
             .map(|(key, record, _)| Anchor {
@@ -1337,6 +1338,7 @@ impl Pending<'_> {
             .finish(signature, &mut SignatureBudget::new(&authority.limits))
             .map_err(Error::Credential)?;
         proposal.prepare(credential).map_err(Error::Transition)?;
+        proposal.credential(("user", &self.issue.administrator), "cli", "create");
         let plan = Plan {
             anchors: vec![(key, Role::Administrator(authority.id.clone()))],
             ..Plan::default()

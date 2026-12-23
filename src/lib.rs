@@ -23,6 +23,7 @@ pub mod cose;
 pub mod credential;
 pub mod crypto;
 pub mod custody;
+pub mod event;
 pub mod evidence;
 pub mod export;
 mod form;

@@ -10,15 +10,19 @@
 //!   each [`RELOAD_INTERVAL`], and checks once more.
 //! - **Rotation.** A routine rotation makes a new key sign after a lead, and an emergency rotation makes it sign at
 //!   once and adds the replaced key to the retired set ([`Rotation`]). One audited commit writes both records.
+//! - **Events.** The key signs the security events of a receiver of the composite ([`crate::event`]). For a receiver of
+//!   another algorithm, the custody makes one more key, whose custody ID comes from the ID of the issuer key and the
+//!   algorithm. Thus each event key starts, rotates, and ends with its issuer key, and no record names it.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 use rscrypto::ChaCha20Rng;
 
@@ -30,7 +34,9 @@ use crate::cose::TrustedKey;
 use crate::credential;
 use crate::crypto::Algorithm;
 use crate::custody::{Custody, Handle, KeyId};
+use crate::event::Type;
 use crate::id::{Action, Authority, AuthorityVersion, Id};
+use crate::jose;
 use crate::limits::Limits;
 use crate::local::CLI_LIFETIME;
 use crate::retire::{self, Retired};
@@ -236,6 +242,24 @@ impl Keys {
         self.signer(now)?.handle()
     }
 
+    /// The key that signs at `now`, the key before it, and the next key. A key signs nothing more after a key with the
+    /// same start replaced it, so it is not one of them.
+    fn near(&self, now: Reading) -> impl Iterator<Item = &Entry> {
+        let kept = |at: usize| {
+            self.entries
+                .get(at + 1)
+                .is_none_or(|next| next.from != self.entries[at].from)
+        };
+        let kept: Vec<&Entry> = (0..self.entries.len())
+            .filter(|at| kept(*at))
+            .map(|at| &self.entries[at])
+            .collect();
+        let started = kept.iter().filter(|entry| entry.from <= now.estimate()).count();
+        kept.into_iter()
+            .skip(started.saturating_sub(2))
+            .take(started.min(2) + 1)
+    }
+
     /// The custody ID of the key of the next rotation: the ID of the newest key with its last byte one higher, or `None`
     /// for a record with no key. The record holds fewer than 256 keys, so no two keys of the record share an ID.
     pub(super) fn next_id(&self) -> Option<KeyId> {
@@ -380,11 +404,36 @@ fn retired_after(mut retired: Retired, rotation: Rotation, replaced: &[[u8; 32]]
     retired
 }
 
+/// The algorithms of an event key that is not the issuer key.
+const EVENT_ALGORITHMS: [Algorithm; 3] = [Algorithm::MlDsa65, Algorithm::Es256, Algorithm::Ed25519];
+
+/// The custody ID of the event key of `algorithm` that rotates with the issuer key `issuer`: the first 16 bytes of the
+/// SHA-256 digest of `rsauthnz.custody.event-key.1`, one zero byte, the ID of the issuer key, and the JOSE name.
+fn event_key(issuer: KeyId, algorithm: Algorithm) -> KeyId {
+    let name = jose::alg(algorithm).unwrap_or_default();
+    let digest = crate::crypto::sha256_parts(&[b"rsauthnz.custody.event-key.1\0", &issuer.to_bytes(), name.as_bytes()]);
+    KeyId::from_bytes(*digest.first_chunk().expect("a digest has 32 bytes"))
+}
+
+/// A key of the security events of a site.
+#[derive(Debug)]
+pub(super) struct EventKey {
+    pub(super) handle: Handle,
+    /// Its JWK SHA-256 thumbprint.
+    pub(super) kid: String,
+    /// Whether it signs, or signed before, or will sign.
+    pub(super) signs: bool,
+    /// The end of its trust.
+    pub(super) until: Option<Duration>,
+}
+
 /// The verifiers of the keys of one issuer record: the CLI authority, the profiles of the agent credentials and of the
 /// HTTP message signatures of agents, and the profile of the bearer tokens of the site.
 #[derive(Debug)]
 pub(super) struct Loaded {
     pub(super) keys: Keys,
+    /// The keys of the security events, from the first use after the load.
+    pub(super) events: OnceLock<Vec<EventKey>>,
     /// The handle of the key that signed at the load.
     pub(super) signer: Handle,
     pub(super) cli: crate::local::Authority,
@@ -439,6 +488,7 @@ impl Loaded {
             .transpose()?;
         Ok(Self {
             keys,
+            events: OnceLock::new(),
             signer,
             cli,
             signatures: Arc::new(crate::httpsig::Profile::new(agents.clone())),
@@ -541,6 +591,43 @@ impl<S: Store + Journal + Clone> Auth<S> {
             return Ok(last);
         }
         Ok(issuer.install(self.load(issuer, keys, now)?))
+    }
+
+    /// The load of [`Self::signing`] with the event keys of each algorithm of the receivers. The first use after a load
+    /// opens them in the custody.
+    pub(super) async fn event_signing(&self, now: Reading) -> Result<Arc<Loaded>, Error<<S as Store>::Error>> {
+        let loaded = self.signing(now).await?;
+        if loaded.events.get().is_some() {
+            return Ok(loaded);
+        }
+        let (custody, mut random) = (&self.issuer()?.custody, self.random()?);
+        let mut algorithms: Vec<Algorithm> = Vec::new();
+        for receiver in &self.inner.receivers {
+            if !algorithms.contains(&receiver.algorithm) {
+                algorithms.push(receiver.algorithm);
+            }
+        }
+        let mut keys = Vec::new();
+        for entry in loaded.keys.near(now) {
+            for algorithm in &algorithms {
+                let handle = if EVENT_ALGORITHMS.contains(algorithm) {
+                    let key = custody.key(event_key(entry.id, *algorithm), *algorithm, &mut random);
+                    key.await.map_err(Error::Custody)?
+                } else {
+                    entry.handle().ok_or(Error::Issuer)?
+                };
+                let jwk = jose::required(handle.algorithm(), &handle.public_key()).ok_or(Error::Issuer)?;
+                keys.push(EventKey {
+                    kid: jose::thumbprint(&jwk),
+                    handle,
+                    signs: entry.id == loaded.signer.id(),
+                    until: entry.until,
+                });
+            }
+        }
+        // Another request that opened them at this time found the same keys.
+        let _same = loaded.events.set(keys);
+        Ok(loaded)
     }
 
     /// The keys of the issuer record, in the order of their start: each public key with its start and the end of its
@@ -653,6 +740,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut plan = Plan::default();
         let authority = &self.inner.rp.authority;
         rotated.write(issuer.record.clone(), authority, &mut proposal, &mut plan, driver)?;
+        let kind = match rotation {
+            Rotation::Routine { .. } => "routine",
+            Rotation::Emergency { .. } => "emergency",
+        };
+        proposal.event(Type::IssuerRotated, &[("authority", authority), ("rotation", &kind)]);
         let after = retired_after(retired.clone(), rotation, &replaced, &rotated);
         if after != retired {
             proposal.read(retired.dependency(retired_key.clone()))?;
@@ -665,7 +757,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
         for id in gone.into_iter().chain(replaced_ids(rotation, &keys, now)) {
             // The rotation committed, so its result stands. The record decides which key signs, so a key that the
             // custody keeps after a refused delete signs nothing more.
-            let _kept = issuer.custody.delete(id).await;
+            let events = EVENT_ALGORITHMS.map(|algorithm| event_key(id, algorithm));
+            for id in [id].into_iter().chain(events) {
+                let _kept = issuer.custody.delete(id).await;
+            }
         }
         self.signing(now).await.map(|_| ())
     }

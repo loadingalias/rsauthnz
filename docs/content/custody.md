@@ -39,8 +39,9 @@ A custody also holds the keys of a client of another service, such as the client
 provider ([Choose the client protections](provider-sign-in.md#choose-the-client-protections)). Such a service verifies
 no composite, so these keys are `MlDsa65` ([RFC 9964](https://www.rfc-editor.org/info/rfc9964)), and the classical
 `Es256` and `Ed25519`. Use `MlDsa65` where the service takes it. The library never selects a classical key: only your
-call names its algorithm. A client key signs no credential of this library: as an issuer key, it refuses with
-`credential::Error::Profile`. Each random value comes from the seeded `rscrypto::ChaCha20Rng` of the
+call names its algorithm. A key of one of these algorithms also signs the [security
+events](events.md#choose-the-algorithm) for a receiver that needs it. No such key signs a credential of this library: as
+an issuer key, it refuses with `credential::Error::Profile`. Each random value comes from the seeded `rscrypto::ChaCha20Rng` of the
 caller: the key ID, each key, and the randomness of each signature. The signing is hedged: rscrypto takes fresh
 randomness from the generator for each signature.
 
@@ -342,7 +343,7 @@ time get the same secret. A repeat after a lost response opens that secret.
 
 ## The keys of a site
 
-An [`Auth`](quickstart.md) keeps two items in custody, and it derives the ID of each one from its relying-party ID,
+An [`Auth`](quickstart.md) keeps these items in custody, and it derives the ID of each one from its relying-party ID,
 such as `app.example`:
 
 | Item | Custody ID | Custody |
@@ -350,6 +351,7 @@ such as `app.example`:
 | The site secret | `auth::site_secret(rp_id)`: the first 16 bytes of the SHA-256 digest of `rsauthnz.custody.site-secret.1`, one zero byte, and the relying-party ID | The custody of `Builder::build` |
 | The first issuer key | `auth::issuer_key(rp_id)`: the first 15 bytes of the SHA-256 digest of `rsauthnz.custody.issuer-key.1`, one zero byte, and the relying-party ID, then the byte 1 | The custody of `Builder::issuer` |
 | The issuer key of each rotation | The ID of the key before it, with its last byte one higher | The custody of `Builder::issuer` |
+| For each issuer key, the key of each other algorithm that a [receiver of security events](events.md) names | The first 16 bytes of the SHA-256 digest of `rsauthnz.custody.event-key.1`, one zero byte, the ID of the issuer key, and the `alg` of the algorithm, such as `ES256` | The custody of `Builder::issuer` |
 
 - Two sites with different relying-party IDs can use one custody: one directory of `FileCustody`, or one service name
   of `KeychainCustody`. Each site has its own secret and its own issuer keys.
@@ -398,7 +400,7 @@ The record holds at most 7 keys (`retire::KEYS_MAX`): the bound of one record of
 until one CLI lifetime (one year) after it stops signing. A routine rotation keeps one place free for an emergency
 rotation. A rotation with no place refuses with `Error::Rotation(time)`, the earliest time of a new attempt: the start of
 a next key that waits, or the end of the oldest key. After the commit, the custody deletes each key that left the
-record and the key that an emergency rotation replaced.
+record and the key that an emergency rotation replaced, each with its keys of the security events.
 
 A lost response of the commit is an unknown outcome, and the commit driver looks it up: one rotation writes one key.
 After a lost response of the route, read `auth.issuer_keys()` before you rotate again.

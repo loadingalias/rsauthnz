@@ -71,12 +71,12 @@ fn login_binding<B>(request: &Request<B>) -> Result<Binding, Problem> {
         .ok_or_else(refuse)
 }
 
-fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[Box<str>; N], Problem> {
+fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[String; N], Problem> {
     let limits = rscodec::json::Limits {
         string_bytes_max: u32::try_from(oidc::CONFIG_BYTES_MAX).expect("the address limit fits u32"),
         ..FIELDS
     };
-    fields_within::<N, { oidc::CONFIG_BYTES_MAX }>(body, &limits, names)
+    fields_within(body, &limits, names)
 }
 
 fn fedcm_options(options: &oidc::FedCm) -> Result<Response<Vec<u8>>, Problem> {

@@ -231,8 +231,9 @@ pub enum Case {
     /// The audit log ([`Kind::Audit`]) has the order of the commits. The audit record of a commit comes after each one
     /// that landed before, also after a start, and a start gives an instance number above the one of its source
     /// ([`Store::start`]). Two concurrent commits with no common record both land. A read after a cursor
-    /// ([`rsauthnz::store::settled`]) gives each later record. Expiry removes the log from its start and keeps the
-    /// newest record, and a cursor whose record it removed gets a gap. Model: `models/audit-order`.
+    /// ([`rsauthnz::store::settled`]) gives each later record. Expiry removes the log from its start, and
+    /// keeps the last ended record until the next one ends. A cursor whose record it removed gets a gap. Model:
+    /// `models/audit-order`.
     AuditLog,
     /// Audit and outcome records last through the audit time plus their [`Declaration::retention`], rounded up by at most
     /// one second.

@@ -86,7 +86,6 @@ use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
 use crate::session::{Access, Generation};
 use crate::store::driver::{Driver, Plan};
-use crate::store::journal::Role;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Change, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
@@ -496,29 +495,11 @@ impl RelyingParty {
         authz::dependencies(&decision.reads)
             .try_for_each(|read| proposal.read(read))
             .map_err(passkey::Error::from)?;
-        self.accept(&retired, credential.algorithm(), &mut proposal)?;
-        proposal
-            .read(Dependency::Absent(credential_key.clone()))
-            .map_err(passkey::Error::from)?;
-        proposal
-            .read(Dependency::Absent(
-                self.removal_key(&invitation.handle, credential.id()),
-            ))
-            .map_err(passkey::Error::from)?;
-        let version = self.version(driver.allocate().map_err(passkey::Error::from)?);
-        proposal
-            .change(Change::Write {
-                key: credential_key.clone(),
-                version: version.clone(),
-                end: None,
-                data,
-            })
-            .map_err(passkey::Error::from)?;
         proposal.until(expires.min(end).min(permitted));
-        let mut plan = Plan {
-            anchors: vec![(credential_key, Role::SignIn(recipient.clone()))],
-            ..Plan::default()
-        };
+        let mut plan = Plan::default();
+        let passkey = (recipient, &invitation.handle, &credential);
+        let record = (credential_key, data);
+        let version = self.enroll(passkey, record, &retired, &mut proposal, &mut plan, driver)?;
         self.claim(&invitation.user(), &version, &mut proposal, &mut plan)?;
         enrollments
             .write(recipient, version, Box::default(), &mut proposal, &mut plan)
@@ -645,6 +626,7 @@ impl RelyingParty {
         proposal
             .change(Change::End(passkey.key.clone()))
             .map_err(passkey::Error::from)?;
+        proposal.credential(("user", &fresh.account), passkey.credential.kind(), "revoke");
         let mark = self.removal_key(&passkey.handle, passkey.credential.id());
         let end = now
             .estimate()

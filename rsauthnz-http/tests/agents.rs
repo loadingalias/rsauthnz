@@ -41,10 +41,12 @@ use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::local::enroll::CliId;
 use rsauthnz::retire::{self, Retirement};
 use rsauthnz::session::Access;
-use rsauthnz::store::Capacity;
+use rsauthnz::store::driver::Driver;
+use rsauthnz::store::{Capacity, Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::OperationId;
 use rsauthnz_conformance::memory::{self, Memory, Schedule};
+use rsauthnz_conformance::suite::Subject as _;
 use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
@@ -256,16 +258,45 @@ impl Site {
 
     /// The site, with the values of `more` in its builder.
     fn with(name: &str, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
+        Self::on(Memory::new(Schedule::None), name, more)
+    }
+
+    /// The site of [`Self::with`] on the empty store `store`.
+    fn on(store: Memory, name: &str, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
         let dir = directory(name);
         std::fs::create_dir(&dir).expect("a directory");
         let seconds = Arc::new(AtomicU64::new(START));
         let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
-        let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&seconds)));
+        let store = store.with_clock(Arc::new(clock(&seconds)));
         let build = more(builder(1, Arc::clone(&custody))).build(store, &*custody, clock(&seconds));
         let routes = Routes::new(ready(build).expect("an auth")).expect("the routes");
         // The first sign-in challenge comes after the replay floor of the start.
         seconds.fetch_add(10, Ordering::SeqCst);
         Self { routes, seconds, dir }
+    }
+
+    /// Another server of the site, on its store and its custody, with the root generator of `seed`.
+    fn peer(&self, seed: u8, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
+        let custody = Arc::new(FileCustody::open(&self.dir, Isolation::User).expect("the custody of the site"));
+        let build = more(builder(seed, Arc::clone(&custody)));
+        let build = build.build(self.routes.auth().store(), &*custody, clock(&self.seconds));
+        Self {
+            routes: Routes::new(ready(build).expect("a server")).expect("the routes"),
+            seconds: Arc::clone(&self.seconds),
+            dir: self.dir.clone(),
+        }
+    }
+
+    /// A server of the site after a restore of its store from `snapshot`, which the operator activates with one driver.
+    fn restored(&self, snapshot: &memory::Snapshot, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
+        let mut store = self.routes.auth().store();
+        store.restore(snapshot);
+        let profile = Profile::new(store.declaration()).expect("a profile");
+        let driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32]));
+        let mut driver = driver.expect("a driver");
+        driver.restore(self.now()).expect("a restore");
+        ready(driver.run(&mut store)).expect("the activation");
+        self.peer(3, more)
     }
 
     /// The site of a move of this site to a new store, whose custody keeps the site secret in the directory of `name`,
@@ -274,6 +305,7 @@ impl Site {
         &self,
         name: &str,
         issuer: impl FnOnce(&std::path::Path) -> C,
+        more: impl FnOnce(auth::Builder) -> auth::Builder,
     ) -> Self {
         let dir = directory(name);
         std::fs::create_dir(&dir).expect("a directory");
@@ -290,7 +322,7 @@ impl Site {
         drop(export);
         self.advance(10);
         let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&self.seconds)));
-        let mut import = builder(2, issuer(&dir)).import(store, &*custody, with, pin);
+        let mut import = more(builder(2, issuer(&dir))).import(store, &*custody, with, pin);
         ready(import.read(&stream)).expect("the import takes the stream");
         let auth = ready(import.finish(clock(&self.seconds))).expect("the destination");
         let routes = Routes::new(auth).expect("the routes");
@@ -376,17 +408,16 @@ impl Site {
                 .find(&mut auth.store(), &Name::new(name).expect("a name")),
         );
         let handle = account.expect("a read").expect("the account").handle().to_bytes();
-        let options = self.post(&mut browser, "/sign-in/options", b"{}");
-        let json = Get::new(
-            passkey,
-            RP_ID,
-            ORIGIN,
-            authenticator::challenge(options.as_bytes()),
-            handle,
-        )
-        .json();
-        self.post(&mut browser, "/sign-in/finish", &json);
+        self.sign_in(&mut browser, passkey, handle);
         (browser, handle)
+    }
+
+    /// Signs in with `passkey` of the account with the user handle `handle`.
+    fn sign_in(&self, browser: &mut Browser, passkey: &Passkey, handle: [u8; 32]) {
+        let options = self.post(browser, "/sign-in/options", b"{}");
+        let challenge = authenticator::challenge(options.as_bytes());
+        let json = Get::new(passkey, RP_ID, ORIGIN, challenge, handle).json();
+        self.post(browser, "/sign-in/finish", &json);
     }
 
     /// The answer to the credential request of the agent `agent` with the key `key` and a nonce of the byte `nonce`.
@@ -1148,9 +1179,8 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
     site.advance(60);
     assert_eq!(site.agent(&bearer), Ok(()), "the token serves at the source");
 
-    let moved = site.moved("issuer-destination", |dir| {
-        FileCustody::open(dir, Isolation::User).expect("a custody")
-    });
+    let custody = |dir: &std::path::Path| FileCustody::open(dir, Isolation::User).expect("a custody");
+    let moved = site.moved("issuer-destination", custody, |build| build);
     let signed = |credential: &[u8], nonce: u8| {
         let request = Request::get("https://app.example/docs/doc-1")
             .body(Vec::new())
@@ -1179,9 +1209,10 @@ fn a_site_moves_its_issuer_key_into_the_secure_enclave() {
     let key = AgentKey::new(9);
     let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
     let (agent, credential) = site.granted(&mut browser, &key, permissions);
-    let moved = site.moved("enclave-destination", |dir| {
+    let custody = |dir: &std::path::Path| {
         rsauthnz::custody::EnclaveCustody::open(dir, Isolation::User).expect("a custody of the enclave")
-    });
+    };
+    let moved = site.moved("enclave-destination", custody, |build| build);
     let signed = |credential: &[u8], nonce: u8| {
         let request = Request::get("https://app.example/docs/doc-1")
             .body(Vec::new())
@@ -1239,6 +1270,11 @@ mod custody;
 #[cfg(test)]
 #[path = "agents/policy.rs"]
 mod policy;
+
+// `cfg(test)` marks the helpers of the event tests as test code for Clippy.
+#[cfg(test)]
+#[path = "agents/events.rs"]
+mod events;
 
 /// The URL of the metadata document of a client that the site does not configure.
 const DOCUMENT: &str = "https://agent.example/client.json";

@@ -747,6 +747,7 @@ fn a_refresh_rotates_its_token_and_a_reuse_of_the_previous_token_revokes_the_fam
     let Exchange::Reused(proposal, plan, BridgeError::Refresh) = mcp.refresh(&first, 42).expect("a reuse") else {
         panic!("a reuse revokes the family");
     };
+    crate::events::states(&proposal, 8, &["user", "acme:alice", "application", &agent.to_string()]);
     assert!(matches!(
         mcp.grantor.world.commit((*proposal, plan)),
         Outcome::Accepted(_)

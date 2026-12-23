@@ -319,6 +319,7 @@ impl World {
         let (proposal, plan) = self
             .propose_link(access, fresh, issuer, subject, seconds)
             .expect("a link");
+        changed(&proposal, fresh, "create");
         self.site.node.commit(proposal, plan)
     }
 
@@ -341,6 +342,7 @@ impl World {
             .rp
             .unlink(&mut site.node.memory, fresh, &link, at(seconds), &mut site.random);
         let (proposal, plan) = ready(unlink).map_err(refused)?;
+        changed(&proposal, fresh, "revoke");
         Ok(site.node.commit(proposal, plan))
     }
 
@@ -363,6 +365,13 @@ impl World {
         let fresh = Fresh::check(&access, FRESH_MAX, at(12)).expect("a fresh verification");
         (access, fresh)
     }
+}
+
+/// The event of the change `change` of a provider link of the account of `fresh`.
+fn changed(proposal: &Proposal, fresh: &Fresh, change: &str) {
+    let user = fresh.account().to_string();
+    let members = ["user", &user, "credential_type", "provider-link", "change_type", change];
+    crate::events::states(proposal, 4, &members);
 }
 
 /// The workload of the site, which the audit of a sign-in start names.

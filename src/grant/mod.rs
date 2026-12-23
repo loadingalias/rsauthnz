@@ -37,6 +37,7 @@ use crate::agent::{self, Agents};
 use crate::authz::{self, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto;
+use crate::event::Type;
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::{Limit, Limits};
 use crate::session::Access;
@@ -1047,6 +1048,7 @@ impl Grants {
             .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        proposal.event(Type::GrantRevoked, &[("user", owner), ("application", agent)]);
         self.free(store, &grant, &mut proposal).await?;
         Ok((proposal, Plan::default()))
     }
@@ -1304,14 +1306,19 @@ impl Grants {
     /// the absence of a grant, and the write of `grant`, which ends at its deadline.
     pub(crate) fn write(&self, proposal: &mut Proposal, grant: &Grant, previous: Option<&Record>) -> Result<(), Error> {
         let key = key(&self.authority, &grant.owner, &grant.agent);
-        let previous = match previous {
-            Some(record) => Dependency::Version(key.clone(), record.version.clone()),
-            None => Dependency::Absent(key.clone()),
+        let event = if previous.is_some() {
+            Type::GrantChanged
+        } else {
+            Type::GrantIssued
         };
-        [Dependency::Policy(grant.policy.clone()), previous]
-            .into_iter()
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        proposal.event(event, &[("user", &grant.owner), ("application", &grant.agent)]);
+        [
+            Dependency::Policy(grant.policy.clone()),
+            Dependency::of(key.clone(), previous),
+        ]
+        .into_iter()
+        .try_for_each(|read| proposal.read(read))
+        .map_err(Error::Transition)?;
         proposal
             .change(Change::Write {
                 key,

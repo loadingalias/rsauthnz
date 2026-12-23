@@ -803,7 +803,8 @@ pub fn signing_input(
 
 /// The JWK of the public key `public` of `algorithm`, in the encoding of [`Handle::public_key`], with only its required
 /// members, in lexicographic order and with no space (RFC 7638, section 3, and RFC 9964, section 6). It is the input of
-/// the JWK SHA-256 thumbprint. `None` for a key of another algorithm than ML-DSA-65, ES256, or Ed25519.
+/// the JWK SHA-256 thumbprint. `None` for a key of another algorithm than ML-DSA-65 + ECDSA P-256, ML-DSA-65, ES256, or
+/// Ed25519.
 pub(crate) fn required(algorithm: Algorithm, public: &[u8]) -> Option<String> {
     Some(match algorithm {
         Algorithm::Ed25519 => format!(r#"{{"crv":"Ed25519","kty":"OKP","x":"{}"}}"#, encode(public)),
@@ -815,7 +816,13 @@ pub(crate) fn required(algorithm: Algorithm, public: &[u8]) -> Option<String> {
                 encode(y)
             )
         }
-        Algorithm::MlDsa65 => format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{}"}}"#, encode(public)),
+        Algorithm::MlDsa65 | Algorithm::MlDsa65EcdsaP256 => {
+            format!(
+                r#"{{"alg":"{}","kty":"AKP","pub":"{}"}}"#,
+                alg(algorithm)?,
+                encode(public)
+            )
+        }
         _ => return None,
     })
 }
@@ -825,7 +832,7 @@ pub(crate) fn thumbprint(required: &str) -> String {
     encode(&crypto::sha256(required.as_bytes()))
 }
 
-/// The JWK set of the client keys `keys` in custody, for the registration of the client at a provider, or for its
+/// The JWK set of the keys `keys` in custody, such as the client keys for the registration at a provider, or for a
 /// `jwks_uri`. Each key has its JWK SHA-256 thumbprint as its `kid`, which each JWT that it signs names, and the `use`
 /// `sig`. Give the current key and, during a rotation, the next one.
 ///
@@ -833,8 +840,8 @@ pub(crate) fn thumbprint(required: &str) -> String {
 ///
 /// # Errors
 ///
-/// [`Error::Algorithm`] for a key of another algorithm than ML-DSA-65, ES256, or Ed25519. [`Error::Limit`] for more
-/// than [`KEYS_MAX`] keys.
+/// [`Error::Algorithm`] for a key of another algorithm than ML-DSA-65 + ECDSA P-256, ML-DSA-65, ES256, or Ed25519.
+/// [`Error::Limit`] for more than [`KEYS_MAX`] keys.
 pub fn key_set(keys: &[&Handle]) -> Result<String, Error> {
     (keys.len() <= KEYS_MAX).ok_or(Error::Limit)?;
     let mut set = String::from(r#"{"keys":["#);
@@ -916,7 +923,7 @@ pub fn compact(input: &str, signature: &[u8]) -> String {
 }
 
 /// The base64url text of `bytes`, with no padding.
-fn encode(bytes: &[u8]) -> String {
+pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut out = vec![0; Url.encoded_len(bytes.len()).expect("a length of a token encodes")];
     let len = Url
         .encode(bytes, &mut out)

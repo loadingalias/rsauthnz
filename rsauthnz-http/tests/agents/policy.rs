@@ -10,7 +10,6 @@
 //! ```
 
 use std::io::Write as _;
-use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 
 use rsauthnz::authz::{Checked, Refusal, Undecided};
@@ -28,7 +27,7 @@ use super::*;
 /// The secret of the enforcement point of the site.
 const SECRET: &str = "the-secret-of-the-enforcement-point-of-tests";
 
-fn relation(name: &str) -> Relation {
+pub(super) fn relation(name: &str) -> Relation {
     Relation::new(name).expect("a relation")
 }
 
@@ -53,7 +52,7 @@ fn rule(action: &str, path: &[&str], verified: bool) -> Rule {
 /// The rules of the site: a viewer of a document or of its parent folder reads it, a viewer lists it with no
 /// requirement, a viewer three folders above audits it, an owner of a document changes its viewers, and an
 /// administrator of the site changes the rules.
-fn rules() -> Vec<Rule> {
+pub(super) fn rules() -> Vec<Rule> {
     vec![
         rule("test:doc.read", &["viewer"], true),
         rule("test:doc.read", &["parent", "viewer"], true),
@@ -70,7 +69,7 @@ fn console() -> Principal {
 }
 
 /// `build` with the stored policy and one enforcement point.
-fn stored(build: auth::Builder) -> auth::Builder {
+pub(super) fn stored(build: auth::Builder) -> auth::Builder {
     let digest = rscrypto::Sha256::digest(SECRET.as_bytes());
     build.stored(Stored::load).enforcement(vec![digest])
 }
@@ -103,13 +102,13 @@ impl Site {
     }
 
     /// Commits `change` by the console.
-    fn changed(&self, change: Change<'_>) {
+    pub(super) fn changed(&self, change: Change<'_>) {
         let proposed = self.proposed(By::Host(&console()), change).expect("a proposal");
         self.commit(proposed).expect("a commit");
     }
 
     /// The person of the session of `browser`.
-    fn person(&self, browser: &Browser) -> Principal {
+    pub(super) fn person(&self, browser: &Browser) -> Principal {
         access(self, browser).session().evidence().subject().clone()
     }
 
@@ -628,33 +627,18 @@ fn go_authzen_gets_the_answer_of_the_check_for_each_case() {
     assert!(decisions.contains(&"true".to_owned()) && decisions.contains(&"false".to_owned()));
     expected.extend(decisions);
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-    let port = listener.local_addr().expect("an address").port();
-    let mut client = Command::new("go")
-        .args(["run", "client.go", &port.to_string(), SECRET])
-        .current_dir(&dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("go");
-    client
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(input.as_bytes())
-        .expect("the cases");
-    let output = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for stream in listener.incoming() {
-                if !mcp::serve(&site, stream.expect("a connection")) {
-                    return;
-                }
-            }
-        });
-        let output = client.wait_with_output().expect("the client ends");
-        // The last connection ends the host.
-        TcpStream::connect(("127.0.0.1", port)).expect("the last connection");
-        output
+    let output = mcp::host(&site, |port| {
+        let mut client = Command::new("go")
+            .args(["run", "client.go", port, SECRET])
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("go");
+        let mut cases = client.stdin.take().expect("stdin");
+        cases.write_all(input.as_bytes()).expect("the cases");
+        drop(cases);
+        client.wait_with_output().expect("the client ends")
     });
     let answers = String::from_utf8(output.stdout).expect("text");
     println!("{answers}");

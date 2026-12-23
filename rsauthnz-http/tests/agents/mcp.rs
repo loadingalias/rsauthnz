@@ -8,6 +8,7 @@
 //! RSAUTHNZ_MCP_CLIENT=<dir> cargo xtask test -p rsauthnz-http --run-ignored only --no-capture -E 'test(mcp)'
 //! ```
 
+use core::mem::DropGuard;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
@@ -47,26 +48,16 @@ fn the_mcp_typescript_sdk_gets_a_token_and_calls_the_resource() {
     assert!(certificate.status.success(), "{certificate:?}");
     std::fs::write(dir.join("client.mjs"), include_str!("mcp_client.mjs")).expect("the client script");
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-    let port = listener.local_addr().expect("an address").port().to_string();
-    let mut node = Command::new("node")
-        .args(["client.mjs", &port, ".", "client.json"])
-        .current_dir(&dir)
-        .env("NODE_EXTRA_CA_CERTS", dir.join("cert.pem"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("node");
-    let (mut input, output) = (node.stdin.take().expect("stdin"), node.stdout.take().expect("stdout"));
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for stream in listener.incoming() {
-                let stream = stream.expect("a connection");
-                if !serve(&site, stream) {
-                    return;
-                }
-            }
-        });
+    host(&site, |port| {
+        let mut node = Command::new("node")
+            .args(["client.mjs", port, ".", "client.json"])
+            .current_dir(&dir)
+            .env("NODE_EXTRA_CA_CERTS", dir.join("cert.pem"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("node");
+        let (mut input, output) = (node.stdin.take().expect("stdin"), node.stdout.take().expect("stdout"));
         let mut lines = BufReader::new(output)
             .lines()
             .map(|line| line.expect("a line of the client"));
@@ -89,8 +80,6 @@ fn the_mcp_typescript_sdk_gets_a_token_and_calls_the_resource() {
         assert!(node.wait().expect("the client ends").success(), "{rest:?}");
         assert_eq!(rest.first().map(String::as_str), Some(r#"TOOLS ["read"]"#));
         assert!(rest.iter().any(|line| line.contains("test:doc-1")), "{rest:?}");
-        // The last connection ends the host.
-        TcpStream::connect(("127.0.0.1", port.parse::<u16>().expect("a port"))).expect("the last connection");
     });
 }
 
@@ -102,9 +91,27 @@ impl Site {
     }
 }
 
+/// Runs `client` with the port of a host of `site` on this machine ([`serve`]).
+pub(super) fn host<T>(site: &Site, client: impl FnOnce(&str) -> T) -> T {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let address = listener.local_addr().expect("an address");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for stream in listener.incoming() {
+                if !serve(site, stream.expect("a connection")) {
+                    return;
+                }
+            }
+        });
+        // The last connection ends the host, also after a panic of the client.
+        let _last = DropGuard::new(address, |address| drop(TcpStream::connect(address)));
+        client(&address.port().to_string())
+    })
+}
+
 /// Serves the one HTTP/1.1 request of `stream`: the minimal MCP resource at `/mcp`, and the route set at each other
-/// path. Gives `false` for a connection with no request, which ends the host.
-pub(super) fn serve(site: &Site, mut stream: TcpStream) -> bool {
+/// path. Gives `false` for a connection with no request.
+fn serve(site: &Site, mut stream: TcpStream) -> bool {
     let mut reader = BufReader::new(stream.try_clone().expect("the stream"));
     let mut line = String::new();
     if reader.read_line(&mut line).expect("the request line") == 0 {

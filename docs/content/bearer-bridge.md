@@ -53,7 +53,7 @@ The configuration of each resource selects the format of its tokens (`bridge::Fo
 | Format | For | A revocation takes effect |
 | --- | --- | --- |
 | `Native` | A resource server that verifies with rsauthnz and reads the store | At the next request: the check reads the current grant |
-| `Jwt` | A resource server outside the family, with a JWT library | When the token ends: its verifier has no store. This is the residual revocation window, at most 15 minutes |
+| `Jwt` | A resource server outside the family, with a JWT library | When the token ends: its verifier has no store. This is the residual revocation window, at most 15 minutes. A resource server that gets the [security events](events.md) of the site ends the token earlier |
 | `Reference { introspection }` | A resource server that cannot read the store and needs a small token, with an OAuth library that supports introspection | At the next introspection: the answer reads the current grant |
 
 A reference token is the base64url text of a random handle of 32 bytes: 43 characters. The bridge records the claims of

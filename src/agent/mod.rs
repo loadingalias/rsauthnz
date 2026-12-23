@@ -73,6 +73,7 @@ use crate::account::{Fresh, generation::Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
+use crate::event::Type;
 use crate::grant::{Decided, Draft, Grant, Grants, Permission, parse_permissions, permissions_form};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
@@ -1514,6 +1515,15 @@ impl Agents {
                 data: identity.form(),
             })
             .map_err(Error::Transition)?;
+        proposal.event(
+            Type::CredentialChange,
+            &[
+                ("user", &identity.owner),
+                ("application", &identity.agent),
+                ("credential_type", &"agent-key"),
+                ("change_type", &"update"),
+            ],
+        );
         let plan = Plan {
             replaced: vec![key],
             ..Plan::default()
@@ -1589,6 +1599,7 @@ impl Agents {
                 proposal.change(Change::End(key)).map_err(Error::Transition)?;
             }
         }
+        proposal.event(Type::AgentRevoked, &[("user", owner), ("application", agent)]);
         Ok(())
     }
 
@@ -1834,6 +1845,19 @@ impl Agents {
             end: None,
             data: identity.form(),
         })?;
+        // The end or a change of the grant of a parent ends its children, so a receiver of events must know the parent.
+        let parent = match &proposal.audit().actor {
+            Principal::Agent(parent) if route == Route::Child => parent.to_string(),
+            _ => String::new(),
+        };
+        proposal.event(
+            Type::AgentEnrolled,
+            &[
+                ("user", &identity.owner),
+                ("application", &identity.agent),
+                ("parent", &parent),
+            ],
+        );
         grant::enter(
             proposal,
             &self.authority,
@@ -1917,6 +1941,7 @@ impl Agents {
             .read(Dependency::Version(key.clone(), record.version))
             .map_err(Error::Transition)?;
         proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        proposal.event(Type::AgentsStopped, &[("user", owner)]);
         Ok((proposal, Plan::default()))
     }
 

@@ -2782,7 +2782,7 @@ impl Exchange {
         Presented::check(self.expected, issuer.client.tls().map(TlsIdentity::hash)).map_err(Error::Fetch)?;
         issuer.user_endpoint.is_none().ok_or(Error::Token)?;
         let bound = self.transaction.ran & Protection::Dpop.bit() != 0;
-        if bound && fetched.status == 400 && refusal(fetched.body).as_deref() == Some("use_dpop_nonce") {
+        if bound && fetched.status == 400 && refusal(fetched.body, "error").as_deref() == Some("use_dpop_nonce") {
             if self.sent == Sent::Once {
                 self.sent = Sent::Nonce;
             }
@@ -2986,14 +2986,15 @@ impl Signed {
     }
 }
 
-/// The `error` of the refusal `body` of a token endpoint (RFC 6749, section 5.2), or `None` if it is not a refusal.
-fn refusal(body: &[u8]) -> Option<String> {
+/// The error code of the refusal `body`, whose member `code` holds it: `error` for a token endpoint (RFC 6749, section
+/// 5.2), and `err` for a receiver of events (RFC 8935, section 2.3). `None` if it is not a refusal.
+pub(crate) fn refusal(body: &[u8], code: &str) -> Option<String> {
     let mut scratch = [Slot::EMPTY; SLOTS];
     json::read(body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
         let mut error = None;
         let mut members = reader.value().members()?;
         while let Some((name, value)) = members.next()? {
-            if name == "error" {
+            if name == code {
                 error = Some(text(value.str()?)?);
             }
         }

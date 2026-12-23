@@ -365,7 +365,7 @@ impl DevicePoll<'_> {
         device.grant.check(fetched.presented)?;
         (now.latest().map_err(Error::Time)? < device.end).ok_or(Error::Expired)?;
         if fetched.status == 400 {
-            match refusal(fetched.body).as_deref() {
+            match refusal(fetched.body, "error").as_deref() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => device.interval = device.interval.checked_add(STEP).ok_or(Error::Expired)?,
                 Some("expired_token") => return Err(Error::Expired),

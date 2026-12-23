@@ -34,6 +34,7 @@ use rscrypto::ChaCha20Rng;
 use crate::authz;
 use crate::cbor::{self, Value};
 use crate::crypto::{Algorithm, Authentication, Primitive};
+use crate::event::Type;
 use crate::id::{Action, Authority, AuthorityVersion, Id};
 use crate::limits::Limits;
 use crate::store::driver::{self, Driver, Plan};
@@ -392,6 +393,13 @@ impl Retirements {
         operator.gate(&mut proposal).map_err(Error::Transition)?;
         let mut plan = Plan::default();
         retired.retirements.insert(at, retirement);
+        proposal.event(
+            Type::AlgorithmRetired,
+            &[
+                ("authority", &self.authority),
+                ("algorithm", &retirement.primitive.name()),
+            ],
+        );
         retired.write(key, &self.authority, &mut proposal, &mut plan, driver)?;
         Ok((proposal, plan))
     }

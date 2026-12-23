@@ -681,7 +681,7 @@ fn printable(text: &str) -> bool {
 }
 
 /// Whether `text` is a printable `https://` URI with a host and no fragment.
-fn https(text: &str) -> bool {
+pub(crate) fn https(text: &str) -> bool {
     printable(text) && !text.contains('#') && text.strip_prefix("https://").is_some_and(|rest| !rest.is_empty())
 }
 

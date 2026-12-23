@@ -5,6 +5,8 @@
 //! an issuance or a restore follows them. An issuer-key rotation keeps the credentials of the old key until they end,
 //! unless it retires the old key at once.
 
+#[path = "support/events.rs"]
+mod events;
 #[path = "workload/trust.rs"]
 mod trust;
 
@@ -146,6 +148,19 @@ fn runner_id() -> Id<Workload> {
 
 fn audience(name: &str) -> Id<Audience> {
     Id::new("acme", name).unwrap()
+}
+
+/// The event of the change `change` of the credential of the runner.
+fn changed(proposal: &Proposal, change: &str) {
+    let members = [
+        "application",
+        "acme:runner-7",
+        "credential_type",
+        "workload",
+        "change_type",
+        change,
+    ];
+    events::states(proposal, 4, &members);
 }
 
 fn version(n: u8) -> AuthorityVersion {
@@ -402,6 +417,7 @@ impl Host {
         let (proposal, plan) = revocation
             .proposal(&registration, &Permits, &mut self.node.driver, now, Limits::default())
             .unwrap();
+        changed(&proposal, "revoke");
         self.node.commit(proposal, plan)
     }
 
@@ -428,6 +444,8 @@ impl Host {
         };
         let issuer = self.node.read(&Issuer::store_key(&authority())).unwrap();
         let (proposal, plan) = rotation.proposal(&issuer, &Permits, &mut self.node.driver, now, Limits::default())?;
+        let kind = if retire == Retire::Now { "emergency" } else { "routine" };
+        events::states(&proposal, 16, &["authority", "acme:workload-issuer", "rotation", kind]);
         Ok(self.node.commit(proposal, plan))
     }
 
@@ -576,6 +594,7 @@ fn a_credential_is_released_only_by_the_accepted_commit_of_its_own_operation() {
 
     // The commit lands, and its response is lost: the release gives no credential.
     let (proposal, plan, awaiting, signature) = host.signed(issuance("i-lost", &operator, &build), at(0));
+    changed(&proposal, "create");
     let serial = awaiting.serial();
     host.node.memory.inject_application(Fault::LostResponse);
     let outcome = host.node.commit(proposal, plan);
@@ -898,6 +917,7 @@ fn a_replacement_host_gets_a_credential_and_the_old_hosts_credential_refuses() {
         recovery("rec-1", &operator, &build, new_host.public(), &proof, b"rec-1"),
         at(10),
     );
+    changed(&proposal, "update");
     let renewed = host.renew("r-1", &old, &old_host, None, at(10)).unwrap();
     assert_eq!(
         awaiting.release(host.node.commit(proposal, plan)).err(),

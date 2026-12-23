@@ -257,6 +257,7 @@ use crate::cbor::{self, Value};
 use crate::cose::{self, Key, PublicKey, TrustedKey};
 use crate::credential::{self, Awaiting, Claims, Draft, Serial, Subject};
 use crate::crypto;
+use crate::event::Type;
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, AuthorityVersion, Id, Principal, Purpose, Resource, Workload};
 use crate::limits::{Limits, SignatureBudget};
@@ -1241,6 +1242,11 @@ impl Pending {
             issuer_record.version.clone(),
         ))?;
         registration.rewrite(&mut proposal, registration_record, serial.0, now)?;
+        // A renewal changes no access.
+        if mode != Mode::Renew {
+            let change = if mode == Mode::Issue { "create" } else { "update" };
+            proposal.credential(("application", &registration.workload), "workload", change);
+        }
         draft.record(&mut proposal)?;
         Ok(Self {
             draft,
@@ -1382,6 +1388,7 @@ impl Revocation<'_> {
             }
         }
         revoked.rewrite(&mut proposal, registration, value, now)?;
+        proposal.credential(("application", &workload), "workload", "revoke");
         let plan = Plan {
             replaced: vec![Registration::store_key(&workload)],
             ..Plan::default()
@@ -1498,6 +1505,14 @@ impl IssuerRotation<'_> {
             end: None,
             data: rotated.to_record(),
         })?;
+        let kind = match self.retire {
+            Retire::AfterLifetime => "routine",
+            Retire::Now => "emergency",
+        };
+        proposal.event(
+            Type::IssuerRotated,
+            &[("authority", &rotated.authority), ("rotation", &kind)],
+        );
         let plan = Plan {
             replaced: vec![store_key],
             ..Plan::default()

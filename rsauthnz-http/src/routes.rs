@@ -86,6 +86,12 @@
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //! | `POST /access/v1/evaluation` and `POST /access/v1/evaluations` | The evaluation request of AuthZEN 1.0, with the secret of an enforcement point as a bearer token | `{"decision":…}`, or `{"evaluations":[{"decision":…}]}`: the decision of the authorization policy for each evaluation, at most [`EVALUATIONS_MAX`]. Needs [`Builder::enforcement`](rsauthnz::auth::Builder::enforcement) |
 //! | `GET /.well-known/authzen-configuration` | | The metadata of the decision point of AuthZEN 1.0 |
+//! | `GET /.well-known/ssf-configuration` | | The metadata of the transmitter of security events of the Shared Signals Framework 1.0. Needs [`Builder::events`](rsauthnz::auth::Builder::events) |
+//! | `GET /ssf/keys` | | The JWK set of the keys that sign the events ([`Auth::event_keys`]) |
+//! | `GET`, `POST`, `PATCH`, `PUT`, or `DELETE /ssf/stream` | The configuration of the framework, with the secret of a receiver as a bearer token | The stream of the receiver |
+//! | `GET` or `POST /ssf/status` | `{"stream_id","status"}` with that secret | The status of the stream |
+//! | `POST /ssf/verify` | `{"stream_id","state"}` with that secret | `204`. The stream gives a verification event |
+//! | `POST /ssf/poll` | The poll request of RFC 8936 with that secret | `{"sets":{…},"moreAvailable":…}` at once ([`Auth::poll_events`]) |
 //!
 //! Each other path gets `404`. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
 //! Back-channel logout needs a signed token and at most [`rsauthnz::oidc::LOGOUT_BYTES_MAX`] bytes. It ignores cookies.
@@ -100,6 +106,7 @@
 //! [`AGENT_PAGE`], [`CONSENT_PAGE`], and [`APPROVAL_PAGE`].
 
 use core::time::Duration;
+use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{Account, Name};
 use rsauthnz::agent;
@@ -121,15 +128,18 @@ mod agents;
 mod approvals;
 mod cli;
 mod decisions;
+mod events;
 mod holds;
 mod providers;
 
 pub use self::decisions::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
+pub use self::events::TRANSMITTER_METADATA;
 pub use self::holds::HOLD_BYTES_MAX;
 
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 pub use approvals::APPROVAL_PAGE;
 
+use crate::response::NO_STORE;
 use crate::{CookieName, Error, Problem, Site, approval_component, browser_module, json as json_reply};
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
@@ -280,13 +290,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
             INTROSPECT => return self.introspect(&request).await,
             EVALUATION | EVALUATIONS => return self.evaluate(&request).await,
             DECISION_METADATA if get => return self.decision_metadata(),
+            TRANSMITTER_METADATA if get => self.transmitter_metadata(),
+            path if path.starts_with(events::ENDPOINTS) => self.transmit(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
             path if get && agents::metadata_path(path) => self.resource_metadata(path),
-            _ => {
-                let mut response = Response::new(Vec::new());
-                *response.status_mut() = StatusCode::NOT_FOUND;
-                return response;
-            }
+            _ => return status(StatusCode::NOT_FOUND),
         };
         served.unwrap_or_else(|problem| problem.response(&self.site))
     }
@@ -610,34 +618,43 @@ const fn refuse() -> Problem {
 }
 
 /// The string members `names` of the JSON object `body`, in their order. A missing member refuses.
-fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[Box<str>; N], Problem> {
-    fields_within::<N, { FIELDS.string_bytes_max as usize }>(body, &FIELDS, names)
+fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[String; N], Problem> {
+    fields_within(body, &FIELDS, names)
 }
 
 /// The string members `names` of the JSON object `body` within `limits`, whose `members_max` is at most
-/// [`MEMBERS_MAX`], in their order. Each decodes into at most `BYTES` bytes. A missing member or a longer string
-/// refuses.
-fn fields_within<const N: usize, const BYTES: usize>(
-    body: &[u8],
-    limits: &json::Limits,
-    names: [&str; N],
-) -> Result<[Box<str>; N], Problem> {
+/// [`MEMBERS_MAX`], in their order. A missing member refuses.
+fn fields_within<const N: usize>(body: &[u8], limits: &json::Limits, names: [&str; N]) -> Result<[String; N], Problem> {
     assert!(limits.members_max <= MEMBERS_MAX, "the scratch holds each member");
     let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
     let found = json::read(body, limits, Rfc8259, &mut scratch, |reader| {
-        let mut found: [Option<Box<str>>; N] = [const { None }; N];
-        let mut members = reader.value().members()?;
-        while let Some((key, value)) = members.next()? {
-            if let Some(at) = names.iter().position(|name| key == *name) {
-                let mut buffer = [0; BYTES];
-                found[at] = Some(Box::from(value.str()?.decode(&mut buffer)?));
-            }
-        }
-        Ok(found)
+        texts(reader.value(), names, |_, value| value.skip())
     });
     let found = found.map_err(|_| refuse())?;
     found.iter().all(Option::is_some).ok_or_else(refuse)?;
     Ok(found.map(Option::unwrap_or_default))
+}
+
+/// The string members `names` of the object `value`, in their order. `other` reads each other member.
+fn texts<'a, const N: usize>(
+    value: json::Value<'_, 'a, '_>,
+    names: [&str; N],
+    mut other: impl FnMut(&json::Str<'a>, json::Value<'_, 'a, '_>) -> Result<(), json::Error>,
+) -> Result<[Option<String>; N], json::Error> {
+    let mut found = [const { None }; N];
+    let mut members = value.members()?;
+    while let Some((key, value)) = members.next()? {
+        match names.iter().position(|name| key == *name) {
+            Some(at) => found[at] = Some(text(&value.str()?)?),
+            None => other(&key, value)?,
+        }
+    }
+    Ok(found)
+}
+
+/// The string `text` with no escape.
+fn text(text: &json::Str<'_>) -> Result<String, json::Error> {
+    Ok(text.decode(&mut vec![0; text.len()])?.into())
 }
 
 /// The bytes of the base64url text `text`. Text that is not base64url refuses.
@@ -668,6 +685,18 @@ fn client<B>(request: &Request<B>) -> Client {
         .headers()
         .get(http::header::USER_AGENT)
         .map_or(Client::UNKNOWN, |field| Client::from_user_agent(field.as_bytes()))
+}
+
+/// A response of `status` with no body. `401` asks for a bearer token.
+fn status(status: StatusCode) -> Response<Vec<u8>> {
+    let mut response = Response::new(Vec::new());
+    *response.status_mut() = status;
+    response.headers_mut().insert(CACHE_CONTROL, NO_STORE);
+    if status == StatusCode::UNAUTHORIZED {
+        let challenge = HeaderValue::from_static("Bearer");
+        response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
+    }
+    response
 }
 
 /// The answer `{}` of a change.
