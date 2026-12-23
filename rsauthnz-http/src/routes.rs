@@ -64,7 +64,7 @@
 //! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
 //! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end. `202` with the answer of `GET /grants/pending` while an open hold of a grant can still commit its effect |
 //! | `POST /agents/stop` | `{}` | `{}`: each agent of the account and each of their grants end in one commit, or `202` as `POST /agents/revoke`. `403` with `{"recovery":"refuse"}` when the account has no agent |
-//! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: `grant` is `{"permissions","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
+//! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: the first page of the agents ([`Auth::agents`]). `grant` is `{"permissions","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
 //! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}` | The grant after the commit. Needs a fresh user verification |
 //! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends, or `202` as `POST /agents/revoke` |
 //! | `GET /grants/pending?agent=…` | | `{}` when no effect that the end or the change of the grant of the agent covers can commit, or `202` with `{"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]}`: at most 64 open holds, each operation in base64url, and each time in seconds since the Unix epoch. After `until`, no covered effect commits. With no query, of the stop of each agent of the account |
@@ -164,6 +164,10 @@ const FIELDS: json::Limits = json::Limits {
     elements_max: 0,
     number_digits_max: 1,
 };
+
+/// The most bytes of a JSON answer. The longest one is a page of 32 agents with 32 permissions each. With the longest
+/// identifiers and units, it has about 11 MiB.
+const REPLY_BYTES_MAX: usize = 16 * 1024 * 1024;
 
 /// The answer of a route.
 type Answer = Result<Response<Vec<u8>>, Problem>;
@@ -726,11 +730,20 @@ fn done() -> Response<Vec<u8>> {
     json_reply(b"{}".to_vec())
 }
 
-/// A JSON answer that `value` writes. A route writes it after its commit, so a refused write gives
-/// [`Recovery::Lookup`].
-fn reply(value: impl FnOnce(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
+/// A JSON answer that `value` writes. It writes again into a buffer of twice the size until the answer fits
+/// [`REPLY_BYTES_MAX`]. A route writes it after its commit, so a refused write gives [`Recovery::Lookup`].
+fn reply(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
     let mut out = vec![0; 64 * 1024];
-    let len = json::write(&mut out, value).map_err(|_| Problem::Recovery(Recovery::Lookup))?;
-    out.truncate(len);
-    Ok(json_reply(out))
+    loop {
+        match json::write(&mut out, &value) {
+            Ok(len) => {
+                out.truncate(len);
+                return Ok(json_reply(out));
+            }
+            Err(error) if error.kind() == json::ErrorKind::Full && out.len() < REPLY_BYTES_MAX => {
+                out = vec![0; 2 * out.len()];
+            }
+            Err(_) => return Err(Problem::Recovery(Recovery::Lookup)),
+        }
+    }
 }

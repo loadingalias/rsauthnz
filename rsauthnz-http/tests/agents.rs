@@ -742,6 +742,54 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     );
 }
 
+/// A policy under which each human holds each action on each resource for a year.
+struct Everything(AuthorityVersion);
+
+impl Policy for Everything {
+    fn version(&self) -> &AuthorityVersion {
+        &self.0
+    }
+
+    fn resolve(&self, request: &rsauthnz::authz::Request<'_>) -> Option<Permit> {
+        Some(Permit {
+            principal: request.principal.clone(),
+            action: request.action.clone(),
+            resource: request.resource.clone(),
+            version: self.0.clone(),
+            requires: Requirements {
+                user_verified: true,
+                phishing_resistant: true,
+                max_age: Duration::from_secs(24 * 60 * 60),
+            },
+            expires: Duration::from_secs(START + 365 * 24 * 60 * 60),
+        })
+    }
+}
+
+/// Contract: the page gives each agent of its owner, also when each grant has the most permissions of a grant and a
+/// budget on each one.
+#[test]
+fn an_owner_sees_each_agent_when_the_grants_are_large() {
+    let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");
+    let site = Site::with("large-grants", |build| build.authorization(Everything(version)));
+    let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let permissions: Vec<String> = (0..Limits::default().permissions)
+        .map(|at| {
+            format!(
+                r#"{{"resource":"test:project-{at}/documents","action":"test:doc.read","budget":{{"unit":"iso4217:EUR","limit":100000}}}}"#
+            )
+        })
+        .collect();
+    let permissions = permissions.join(",");
+    let agents: Vec<String> = (10..18)
+        .map(|seed| site.granted(&mut alice, &AgentKey::new(seed), &permissions).0)
+        .collect();
+
+    let (status, listed) = site.send(&mut alice, "GET", "/agents", b"");
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(agents.iter().all(|agent| listed.contains(agent)), "{listed}");
+}
+
 /// Contract: a remote agent pairs with a code that its owner makes on the page, once. The page lists the new agent with
 /// no access, and its credential request refuses until its owner grants it. An agent-shown code refuses, because the
 /// site did not turn it on.
