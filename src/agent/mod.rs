@@ -579,7 +579,7 @@ impl Rotation {
     }
 
     /// The statement that the current key `old` and the new key `new` of `agent` each sign for the rotation from the
-    /// key generation `generation` ([`Identity::generation`]): the canonical CBOR form `["rsauthnz.agent.rotation.1",
+    /// key generation `generation` ([`Identity::generation`]): the canonical CBOR form `["rsauthnz.agent.rotation.2",
     /// agent, old, new, generation]`, with the SHA-256 digest of each key. Each rotation raises the generation, so a
     /// statement of an earlier generation never matches again, also after a rotation back to an earlier key.
     ///
@@ -948,15 +948,15 @@ impl Anchor {
     }
 }
 
-/// An enrollment request record: `["rsauthnz.agent.enrollment.2", check, device, agent, key, name, created, loopback,
-/// attempts, approved, workload]`. `check` is the last 4 letters of the user code, `device` the SHA-256 digest of the
-/// device code, `created` the time of the request in whole seconds, `loopback` the loopback address or null,
-/// `attempts` the number of wrong checks, `approved` the account, its revision, and the digest of the redirect code
-/// (or null), or null, and `workload` its issuer and its subject, or null.
 /// The approval of an enrollment request: the owner, the account generation of its verification, the digest of the
 /// redirect code of a loopback request, and the first grant that the owner decided.
 type Approval = (Id<Human>, Epoch, Option<[u8; 32]>, Option<Decided>);
 
+/// An enrollment request record: `[REQUEST_FORM, check, device, agent, key, name, created, loopback, attempts,
+/// approved, workload, asked]`. `check` is the last 4 letters of the user code, `device` the SHA-256 digest of the
+/// device code, `created` the time of the request in whole seconds, `loopback` the loopback address or null,
+/// `attempts` the number of wrong checks, `approved` the [`Approval`] or null, `workload` its issuer and its subject,
+/// or null, and `asked` the first grant that the agent asks for, or null.
 struct Pending {
     check: [u8; 4],
     device: [u8; 32],
@@ -1715,7 +1715,7 @@ impl Agents {
     }
 
     /// The key of the request of `code`: [`Kind::AgentEnrollment`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.agent.enrollment.2", authority, locator]`, where `locator` is the first 4 letters of the code.
+    /// `[REQUEST_FORM, authority, locator]`, where `locator` is the first 4 letters of the code.
     fn request_key(&self, code: &UserCode) -> Key {
         Kind::AgentEnrollment.form_key([
             Value::Text(REQUEST_FORM),

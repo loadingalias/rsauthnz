@@ -1329,8 +1329,7 @@ impl Approvals {
         OperationId::of([Value::Text(OPERATION_FORM), authority, Value::Bytes(challenge)])
     }
 
-    /// The key of the instance `id`: [`Kind::Approval`] with the SHA-256 digest of `["rsauthnz.approval.pending.3",
-    /// authority, id]`.
+    /// The key of the instance `id`: [`Kind::Approval`] with the SHA-256 digest of `[PENDING_FORM, authority, id]`.
     fn key(&self, id: &InstanceId) -> Key {
         let authority = self.grants.authority.to_cbor();
         Kind::Approval.form_key([Value::Text(PENDING_FORM), authority, Value::Bytes(id.as_bytes())])

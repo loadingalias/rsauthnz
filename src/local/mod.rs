@@ -1031,10 +1031,10 @@ impl Authority {
         })
     }
 
-    /// The record form of a binding: `["rsauthnz.local.administrator.3", issue, owner, origin, issuer, kid, expires,
-    /// holder, protected, payload]`. `issuer` is the custody ID of the issuer key and `kid` its COSE Key Thumbprint,
-    /// `expires` the end of the CLI credential in whole seconds, `holder` the SHA-256 digest of its `cnf` key, and
-    /// `protected` and `payload` the credential without its signature.
+    /// The record form of a binding: `[BINDING_FORM, issue, owner, origin, issuer, kid, expires, holder, protected,
+    /// payload]`. `issuer` is the custody ID of the issuer key and `kid` its COSE Key Thumbprint, `expires` the end of
+    /// the CLI credential in whole seconds, `holder` the SHA-256 digest of its `cnf` key, and `protected` and `payload`
+    /// the credential without its signature.
     fn binding_form(&self, issue: &Entry, expires: u64, holder: &[u8; 32], unsigned: &Unsigned) -> Box<[u8]> {
         cbor::form([
             Value::Text(BINDING_FORM),

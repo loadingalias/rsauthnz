@@ -1419,8 +1419,9 @@ pub(crate) fn slot_parse(data: &[u8]) -> Option<(Stamp, Id<Agent>)> {
 }
 
 /// Adds to `proposal` the entry of the new agent `identity` under its owner, which enrolled on `route`, read as absent,
-/// or at the version `previous` of an entry that a stop of the owner left. Its form is `["rsauthnz.grant.agent.1", agent, name, created, route]`, with `created` in whole seconds and the number
-/// of the route. A revocation of the agent ends it.
+/// or at the version `previous` of an entry that a stop of the owner left. Its form is `[ENTRY_FORM, agent, name,
+/// created, route, anchor]`, with `created` in whole seconds, the number of the route, and the version of the agent
+/// anchor of the owner. A revocation of the agent ends it.
 pub(crate) fn enter(
     proposal: &mut Proposal,
     authority: &Id<Authority>,

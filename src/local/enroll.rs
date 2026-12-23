@@ -206,11 +206,10 @@ impl Finish<'_> {
     }
 }
 
-/// An enrollment request record: `["rsauthnz.local.enrollment.4", check, device, holder, name, created, loopback,
-/// attempts, approved]`. `check` is the last 4 letters of the user code, `device` the SHA-256 digest of the device
-/// code, `holder` the public key of the CLI, `created` the time of the request in whole seconds, `loopback` the loopback
-/// address or null, `attempts` the number of wrong checks, and `approved` the account, reserved serial, account
-/// revision, and SHA-256 digest of the redirect code (or null), or null.
+/// An enrollment request record: `[REQUEST_FORM, check, device, holder, name, created, loopback, attempts, approved]`.
+/// `check` is the last 4 letters of the user code, `device` the SHA-256 digest of the device code, `holder` the public
+/// key of the CLI, `created` the time of the request in whole seconds, `loopback` the loopback address or null,
+/// `attempts` the number of wrong checks, and `approved` the [`Approval`] or null.
 struct Pending {
     check: [u8; 4],
     device: [u8; 32],
@@ -615,7 +614,7 @@ impl Authority {
     }
 
     /// The key of the request of `code`: [`Kind::CliEnrollment`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.local.enrollment.3", authority, locator]`, where `locator` is the first 4 letters of the code.
+    /// `[REQUEST_FORM, authority, locator]`, where `locator` is the first 4 letters of the code.
     fn request_key(&self, code: &UserCode) -> Key {
         Kind::CliEnrollment.form_key([
             Value::Text(REQUEST_FORM),
@@ -744,7 +743,7 @@ impl Authority {
     }
 
     /// The prefix of the CLI bindings of `account`: [`Kind::Credential`] with the SHA-256 digest of the canonical
-    /// CBOR form `["rsauthnz.local.cli.2", authority, account]`.
+    /// CBOR form `[ACCOUNT_FORM, authority, account]`.
     fn account_prefix(&self, account: &Id<Human>) -> Key {
         Kind::Credential.form_key([Value::Text(ACCOUNT_FORM), self.id.to_cbor(), account.to_cbor()])
     }
@@ -929,8 +928,8 @@ impl Authority {
         Ok(())
     }
 
-    /// The record form of a CLI binding of an account: `["rsauthnz.local.cli.2", owner, origin, issuer, kid,
-    /// expires, holder, epoch, protected, payload]`, as the form of an administrator binding names them.
+    /// The record form of a CLI binding of an account: `[ACCOUNT_FORM, owner, origin, issuer, kid, expires, holder,
+    /// epoch, protected, payload]`, as the form of an administrator binding names them.
     pub(super) fn account_form(
         &self,
         epoch: &Epoch,

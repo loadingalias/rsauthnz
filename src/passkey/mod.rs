@@ -1503,7 +1503,6 @@ impl ClientData {
         })
     }
 
-    /// Checks the origin and the frame.
     /// Checks the origin of the site of `rp`, or one of its related origins, and no frame of another origin.
     fn check(&self, rp: &RelyingParty) -> Result<(), Error> {
         let origin = self.origin.as_str();
