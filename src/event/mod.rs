@@ -78,7 +78,6 @@ pub(crate) use stream::Cursor;
 pub use stream::{Change, Config, Delivery, EVENTS_MAX, Error, Push, Receiver, Sets, Status, Stream, VERIFY_INTERVAL};
 
 use crate::cbor::Value;
-use crate::crypto;
 use crate::id::{Action, Id};
 use crate::jose;
 use crate::transition::Key;
@@ -229,17 +228,6 @@ impl Owed {
             place: (key.clone(), 0),
             audit: None,
         }
-    }
-
-    /// The name of the commit of the audit record `key`, for the `txn` and each `jti` of its events. Its order is the
-    /// order of the log, and it shows no operation identity.
-    pub(crate) fn commit(key: &Key) -> String {
-        let key = key.as_bytes();
-        let position = key.get(1..17).and_then(|position| position.try_into().ok());
-        let digest = crypto::sha256(key);
-        let tail = digest.first_chunk().expect("a digest has 32 bytes");
-        let position = position.map_or(0, u128::from_be_bytes);
-        format!("{position:032x}{:016x}", u64::from_be_bytes(*tail))
     }
 
     /// The claims of the Security Event Token from the site at `origin` to `audience`, issued at `now`.

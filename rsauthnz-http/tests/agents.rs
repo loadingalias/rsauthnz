@@ -1276,6 +1276,11 @@ mod policy;
 #[path = "agents/events.rs"]
 mod events;
 
+// `cfg(test)` marks the helpers of the receipt tests as test code for Clippy.
+#[cfg(test)]
+#[path = "agents/receipts.rs"]
+mod receipts;
+
 /// The URL of the metadata document of a client that the site does not configure.
 const DOCUMENT: &str = "https://agent.example/client.json";
 

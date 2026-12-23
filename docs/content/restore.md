@@ -246,7 +246,8 @@ the recovery of a lost reply, and the cost of each shared operation.
    The driver records the restore instance before it applies the journal or deletes pending challenges and approvals.
    After that record is durable, an ordinary start resumes an interrupted restore, even when zero consumptions need completion.
    A matching replay floor confirms that recovery finished. A later start keeps challenges issued after recovery.
-   Each receiver of security events gets [`events-lost-1`](events.md#events-lost-1) after a restore.
+   Each receiver of security events gets [`events-lost-1`](events.md#events-lost-1) after a restore, and the log of the
+   [receipts](receipts.md) gets another name.
 3. Submit a commit with `driver.submit(proposal, plan)`. The `Plan` gives the anchors of the owners that the store
    holds, the writes that replace a dead version, and the role of each new anchor. Take the answer with
    `driver.take(ticket)`. A proposal with a record longer than `record_bytes_max` refuses with

@@ -11,7 +11,7 @@ use super::*;
 
 /// What the key service of a test does with a signature.
 #[derive(Clone, Copy)]
-enum Service {
+pub(super) enum Service {
     Serves,
     Waits,
     Down,
@@ -19,9 +19,9 @@ enum Service {
 
 /// A custody that does I/O: its signature waits while the service waits, and refuses while the service is down. Each
 /// other operation is the one of the file custody of the site.
-struct Remote {
-    files: FileCustody,
-    service: Arc<Mutex<Service>>,
+pub(super) struct Remote {
+    pub(super) files: FileCustody,
+    pub(super) service: Arc<Mutex<Service>>,
 }
 
 impl Custody for Remote {

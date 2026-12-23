@@ -207,6 +207,19 @@ impl<'a> PublicKey<'a> {
     }
 }
 
+/// The `COSE_KeySet` of `keys` (RFC 9052, section 7). The `kid` (2) of each key is its thumbprint.
+pub(crate) fn key_set(keys: &[PublicKey<'_>]) -> Vec<u8> {
+    let kids: Vec<[u8; 32]> = keys.iter().map(PublicKey::thumbprint).collect();
+    let keys = keys.iter().zip(&kids).map(|(key, kid)| match key.to_cbor() {
+        Value::Map(mut entries) => {
+            entries.push((label(2), Value::Bytes(kid)));
+            Value::Map(entries)
+        }
+        key => key,
+    });
+    cbor::form(keys.collect::<Vec<_>>()).into_vec()
+}
+
 /// The `kty` of an `AKP` key (RFC 9964): ML-DSA-65 and the composites.
 const AKP: u64 = 7;
 

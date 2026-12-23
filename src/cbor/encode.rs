@@ -48,10 +48,10 @@ pub(crate) fn form<'a>(items: impl Into<Vec<Value<'a>>>) -> Box<[u8]> {
 ///
 /// # Panics
 ///
-/// As for [`form`].
+/// If `value` has no encoding: each caller gives typed values with distinct map keys and no simple value.
 pub(crate) fn encoded(value: &Value<'_>) -> Box<[u8]> {
     encode(value, Limits::FORM)
-        .expect("a form of this crate has no map and no simple value")
+        .expect("a form of this crate has distinct map keys and no simple value")
         .into_boxed_slice()
 }
 

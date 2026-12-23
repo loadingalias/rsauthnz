@@ -364,10 +364,10 @@ such as `app.example`:
 
 ## Rotate the issuer key
 
-The issuer key of a site signs the credentials of CLIs and agents and the tokens of the bridge. Rotate it with one
-audited commit. No server stops. The issuer record (`Kind::Site`) names each key: its public key, the time from which it
-signs, and the end of the trust of its artifacts. It is an anchor of the site, so a restore never brings back a
-replaced key. Each server of the site shares the custody of the issuer.
+The issuer key of a site signs the credentials of CLIs and agents, the tokens of the bridge, and the checkpoints of the
+[receipts](receipts.md). Rotate it with one audited commit. No server stops. The issuer record (`Kind::Site`) names each
+key: its public key, the time from which it signs, and the end of the trust of its artifacts. It is an anchor of the
+site, so a restore never brings back a replaced key. Each server of the site shares the custody of the issuer.
 
 | Kind | Use | Result |
 | --- | --- | --- |
@@ -388,7 +388,7 @@ After an emergency rotation, each server refuses each artifact of the old key at
 reads the retired set. A bearer token of the old key refuses, and the client refreshes it. An agent credential of the
 old key refuses, and the agent gets a new credential with its key. A CLI binding holds its exact credential, so a CLI
 credential from before the time of compromise serves until its end. A verifier outside the site gets the retired set
-in its next trust snapshot.
+in its next trust snapshot. An auditor [drops the old key itself](receipts.md#check-the-log).
 
 Each issuance reads the issuer record and signs with the key whose start is at or before the time now. An issuance
 holds no commit driver while the custody signs, so a custody that waits delays no other commit of the site. A check

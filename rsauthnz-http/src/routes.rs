@@ -92,6 +92,9 @@
 //! | `GET` or `POST /ssf/status` | `{"stream_id","status"}` with that secret | The status of the stream |
 //! | `POST /ssf/verify` | `{"stream_id","state"}` with that secret | `204`. The stream gives a verification event |
 //! | `POST /ssf/poll` | The poll request of RFC 8936 with that secret | `{"sets":{…},"moreAvailable":…}` at once ([`Auth::poll_events`]) |
+//! | `GET /audit/receipt?txn=…` | | The receipt of the commit of a security event, as `application/cbor` ([`Auth::receipt`]), or `204` with `Retry-After` before the first checkpoint that covers it. Needs [`Builder::receipts`](rsauthnz::auth::Builder::receipts) and the secret of an auditor as a bearer token |
+//! | `GET /audit/checkpoint` or `GET /audit/checkpoint?size=…` | | The last checkpoint, with the proof that it extends the one of the size ([`Auth::checkpoint`]), with that secret |
+//! | `GET /audit/keys` | | The `COSE_KeySet` of the keys that sign the checkpoints ([`Auth::receipt_keys`]) |
 //!
 //! Each other path gets `404`. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
 //! Back-channel logout needs a signed token and at most [`rsauthnz::oidc::LOGOUT_BYTES_MAX`] bytes. It ignores cookies.
@@ -126,6 +129,7 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 mod agents;
 mod approvals;
+mod audit;
 mod cli;
 mod decisions;
 mod events;
@@ -295,6 +299,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             DECISION_METADATA if get => return self.decision_metadata(),
             TRANSMITTER_METADATA if get => self.transmitter_metadata(),
             path if path.starts_with(events::ENDPOINTS) => self.transmit(&request).await,
+            path if get && path.starts_with(audit::AUDIT) => self.audit(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
             path if get && agents::metadata_path(path) => self.resource_metadata(path),
             _ => return status(StatusCode::NOT_FOUND),

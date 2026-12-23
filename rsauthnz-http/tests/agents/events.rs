@@ -46,7 +46,7 @@ fn receiver(name: &str, algorithm: Algorithm, push: Option<&str>) -> Receiver {
 }
 
 /// `build` with the receivers of [`RECEIVERS`].
-fn receivers(build: auth::Builder) -> auth::Builder {
+pub(super) fn receivers(build: auth::Builder) -> auth::Builder {
     let receivers = RECEIVERS.map(|(name, algorithm)| receiver(name, algorithm, None));
     build.events(receivers.into())
 }
@@ -67,7 +67,7 @@ impl Site {
     }
 
     /// Commits one event: a new recovery code of the account of `browser`. Gives the code.
-    fn recovery_code(&self, browser: &mut Browser) -> String {
+    pub(super) fn recovery_code(&self, browser: &mut Browser) -> String {
         member(&self.post(browser, "/recovery-code", b"{}"), "code").to_owned()
     }
 
@@ -78,7 +78,7 @@ impl Site {
 }
 
 /// A receiver with a stream. It checks each event with the keys that it last read.
-struct Feed {
+pub(super) struct Feed {
     name: &'static str,
     stream: String,
     keys: String,
@@ -88,7 +88,7 @@ struct Feed {
 
 impl Feed {
     /// The receiver `name` of [`RECEIVERS`] with a new stream of the configuration `config`.
-    fn new(site: &Site, name: &'static str, config: &str) -> Self {
+    pub(super) fn new(site: &Site, name: &'static str, config: &str) -> Self {
         let (status, stream) = site.signal(name, "POST", "/ssf/stream", config);
         assert_eq!(status, 201, "{stream}");
         Self {
@@ -101,7 +101,7 @@ impl Feed {
 
     /// The answer to the poll `body`: the `jti` of each event and its claims from the subject on, and whether the stream
     /// has more events.
-    fn poll(&self, site: &Site, body: &str) -> (Vec<(String, String)>, bool) {
+    pub(super) fn poll(&self, site: &Site, body: &str) -> (Vec<(String, String)>, bool) {
         let (status, answer) = site.signal(self.name, "POST", "/ssf/poll", body);
         assert_eq!(status, 200, "{answer}");
         let answer = answer.strip_prefix(r#"{"sets":{"#);

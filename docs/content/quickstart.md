@@ -362,7 +362,7 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | `Error::Custody` | The custody refused the secret or the issuer key, for example a directory that another account can read | Correct the custody ([Errors](custody.md#errors)) |
 | `Error::Passkey` | The origin is not `https://` and a domain name, or `http://localhost` | Correct the origin |
 | `Error::Fork` | The process is a copy that a fork made | Build the `Auth` in the child |
-| `Error::NoIssuer` | A bearer bridge or a receiver of security events with no issuer | Give the custody of the issuer: `.issuer(custody)` |
+| `Error::NoIssuer` | A bearer bridge, a receiver of security events, or receipts with no issuer | Give the custody of the issuer: `.issuer(custody)` |
 | `Error::Event` | A receiver of security events has a value that is not valid | Correct the receiver ([Add a receiver](events.md#add-a-receiver)) |
 | `Error::Bridge` | A client, a resource, or a scope of the bridge is not of its form, or the origin is not `https://` | Correct the configuration of the bridge ([Configure the bridge](bearer-bridge.md#configure-the-bridge)) |
 

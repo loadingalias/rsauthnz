@@ -26,12 +26,14 @@
 //!   a server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
 //!   the challenges of the others. No session and no recovery code needs the secret.
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps the issuer key, which signs the credentials
-//!   of CLIs and agents and the tokens of the bridge. The first build makes the key [`issuer_key`] of the site. Each
-//!   custody ID comes from the relying-party ID, so two sites on one custody never share a key. The issuer record
-//!   ([`Kind::Site`]) names each key, so a server whose custody does not hold the key that signs refuses at build
-//!   ([`Error::Issuer`]). One audited commit rotates the key, and no server stops ([`issuer`]).
+//!   of CLIs and agents, the tokens of the bridge, and the checkpoints of the receipts. The first build makes the key
+//!   [`issuer_key`] of the site. Each custody ID comes from the relying-party ID, so two sites on one custody never share
+//!   a key. The issuer record ([`Kind::Site`]) names each key, so a server whose custody does not hold the key that signs
+//!   refuses at build ([`Error::Issuer`]). One audited commit rotates the key, and no server stops ([`issuer`]).
 //! - **Events.** A site can tell other services of each change of access ([`Builder::events`], [`crate::event`]). The
 //!   audit log is the queue, so a commit writes no more for its events.
+//! - **Receipts.** An auditor can check the audit log with public keys alone ([`Builder::receipts`], [`crate::receipt`]).
+//!   One signature covers many commits, and no commit waits for it.
 //! - **Moves.** A site moves to another store with [`Auth::export`] and [`Builder::import`]. A site key that cannot
 //!   leave its custody stays behind, and the destination makes a new one with no person.
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
@@ -75,6 +77,7 @@ mod holds;
 mod hosted;
 pub use self::hosted::call_challenge;
 pub mod issuer;
+mod log;
 mod manage;
 mod moves;
 mod pool;
@@ -213,6 +216,8 @@ struct Inner<S> {
     receivers: Box<[Receiver]>,
     /// The push of the host ([`Builder::push_events`]).
     pushing: Option<Box<events::Pushing>>,
+    /// The log of receipts ([`Builder::receipts`]).
+    receipts: Option<log::Receipts>,
     /// The issuer key ([`Builder::issuer`]), with the verifiers of its keys.
     issuer: Option<issuer::Issuer>,
     /// The agents of the site and their grants.
@@ -261,6 +266,7 @@ pub struct Builder {
     enforcement: Vec<[u8; 32]>,
     receivers: Vec<Receiver>,
     pushing: Option<Effect<events::Pushing>>,
+    receipts: Option<log::Receipts>,
     issuer: Option<IssuerCustody>,
     bridge: Option<BridgeConfig>,
     documents: Option<Effect<documents::Fetch>>,
@@ -406,6 +412,19 @@ impl Builder {
         self
     }
 
+    /// The receipts of the audit log ([`crate::receipt`]). [`Auth::append_log`] appends each audit record to the log and
+    /// signs at most one checkpoint in each `interval`, such as one minute, with the issuer key. `auditors` has the
+    /// SHA-256 digest of the secret of each auditor that can ask for a receipt over HTTP. Make each secret with
+    /// [`introspection_secret`](crate::bridge::introspection_secret). A receipt gives its auditor the whole audit record.
+    /// It needs [`Builder::issuer`]. The default is no log.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn receipts(mut self, interval: Duration, auditors: Vec<[u8; 32]>) -> Self {
+        self.receipts = Some(log::Receipts { interval, auditors });
+        self
+    }
+
     /// A type of operation that an agent can ask its owner to approve ([`crate::approval::Type`]). Declare each version
     /// that a route of the site executes: a request names the type and the version, and the route builds the operation
     /// with [`Auth::operation_type`]. Two declarations of one type and version refuse at the build.
@@ -418,10 +437,10 @@ impl Builder {
     }
 
     /// The custody of the issuer key. The build opens the key [`issuer_key`] of the site there, or makes it at the first build, so
-    /// the application keeps no handle. The key signs the credentials of CLIs and agents and the tokens of the bearer
-    /// bridge, and each binds its own purpose. The custody can be the one of the site secret, shared through an `Arc`,
-    /// or another one, such as a custody of the OS vault. The build also opens the CLI authority `rsauthnz:cli`. With
-    /// no issuer, each of these operations refuses with [`Error::NoIssuer`].
+    /// the application keeps no handle. The key signs the credentials of CLIs and agents, the tokens of the bearer bridge,
+    /// and the checkpoints of the receipts, and each binds its own purpose. The custody can be the one of the site
+    /// secret, shared through an `Arc`, or another one, such as a custody of the OS vault. The build also opens the CLI
+    /// authority `rsauthnz:cli`. With no issuer, each of these operations refuses with [`Error::NoIssuer`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -606,6 +625,7 @@ impl Builder {
     ///   type and version ([`Builder::operation`]).
     /// - [`Error::Event`] with [`event::Error::Receiver`](crate::event::Error::Receiver) for a receiver whose values are
     ///   not valid ([`Builder::events`]), or with a push address and no [`Builder::push_events`].
+    /// - [`Error::NoIssuer`] for a bearer bridge, a receiver, or receipts with no [`Builder::issuer`].
     pub async fn build<S, C>(
         self,
         store: S,
@@ -631,6 +651,7 @@ impl Builder {
             let pushed = receiver.push.is_none() || self.pushing.is_some();
             (unique && pushed).ok_or(Error::Event(crate::event::Error::Receiver))?;
         }
+        (self.receipts.is_none() || self.issuer.is_some()).ok_or(Error::NoIssuer)?;
         let root = match self.random {
             Some(random) => random,
             None => system().ok_or(Error::Random)?,
@@ -796,6 +817,7 @@ impl Builder {
                 enforcement: self.enforcement.into_boxed_slice(),
                 receivers: self.receivers.into_boxed_slice(),
                 pushing: self.pushing.map(|Effect(send)| send),
+                receipts: self.receipts,
                 issuer,
                 grants,
                 bridge: bridge.map(Box::new),
@@ -910,6 +932,12 @@ pub fn authority() -> Id<Authority> {
 /// the audience of its sessions, and the actor of the write of its check value.
 fn site_id<K: crate::id::Kind>() -> Id<K> {
     Id::new("rsauthnz", "site").expect("a valid identifier")
+}
+
+/// Whether one of `digests` is the SHA-256 digest of `secret`.
+fn holds(digests: &[[u8; 32]], secret: &[u8]) -> bool {
+    let digest = cleared(|| crate::crypto::sha256(secret));
+    digests.iter().any(|held| crate::crypto::digest_eq(held, &digest))
 }
 
 /// The host of the origin `origin`: the text after the scheme, without a port.
@@ -1078,6 +1106,7 @@ impl Auth<()> {
             enforcement: Vec::new(),
             receivers: Vec::new(),
             pushing: None,
+            receipts: None,
             issuer: None,
             bridge: None,
             documents: None,
@@ -1606,7 +1635,7 @@ pub enum Error<E> {
     Closed,
     /// The `Auth` has no authorization policy ([`Builder::authorization`]), so it makes no invitation and no grant.
     NoPolicy,
-    /// The `Auth` has no issuer key ([`Builder::issuer`]), so it issues no credential of a CLI or an agent and no token.
+    /// The `Auth` has no issuer key ([`Builder::issuer`]), so it signs no credential, token, event, or checkpoint.
     NoIssuer,
     /// The `Auth` has no bearer bridge, or no resource of the bridge has the audience of the site
     /// ([`Builder::bridge`]).
@@ -1649,6 +1678,8 @@ pub enum Error<E> {
     Retire(crate::retire::Error),
     /// An operation of an event stream refused ([`crate::event`]).
     Event(crate::event::Error),
+    /// A receipt or a checkpoint refused ([`crate::receipt`]).
+    Receipt(crate::receipt::Error),
     /// The authorization policy refused the request of the person.
     Authorization(crate::authz::Refusal),
     /// An operation of the bearer bridge refused. A route of the token endpoint answers with its code.
@@ -1682,6 +1713,7 @@ crate::store::converts! {
         Approval(crate::approval::Error),
         Retire(crate::retire::Error),
         Event(crate::event::Error),
+        Receipt(crate::receipt::Error),
         Authorization(crate::authz::Refusal),
         Credential(crate::credential::Error),
         Bridge(crate::bridge::Error),
@@ -1721,6 +1753,7 @@ impl<E> Recover for Error<E> {
             Self::Approval(error) => error.recovery(),
             Self::Retire(error) => error.recovery(),
             Self::Event(error) => error.recovery(),
+            Self::Receipt(error) => error.recovery(),
             Self::Authorization(_) => Recovery::Refuse,
             Self::Bridge(error) => error.recovery(),
             Self::Signature(error) => error.recovery(),
@@ -1778,6 +1811,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Approval(error) => error.fmt(f),
             Self::Retire(error) => error.fmt(f),
             Self::Event(error) => error.fmt(f),
+            Self::Receipt(error) => error.fmt(f),
             Self::Authorization(refusal) => write!(f, "the authorization policy refused: {refusal}"),
             Self::Bridge(error) => error.fmt(f),
             Self::Signature(error) => error.fmt(f),

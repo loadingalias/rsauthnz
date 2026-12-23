@@ -236,7 +236,8 @@ pub enum Kind {
     /// A record of a site ([`crate::auth`]). The key record has the check value of the site secret, a key that the
     /// secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret
     /// or issuer key differs refuses to start. The stream record of a receiver of security events ([`crate::event`]) has
-    /// its configuration and its place in the audit log.
+    /// its configuration and its place in the audit log. The head of the log of receipts ([`crate::receipt`]) has the
+    /// place of the last append in the audit log, the hashes of the tiles that are not complete, and the last checkpoint.
     Site = 34,
     /// The retired set of an authority ([`crate::retire`]): each retired signature primitive and its time of
     /// compromise. It is an anchor of the authority, so a restore keeps it, and it has no end.
@@ -281,6 +282,10 @@ pub enum Kind {
     /// The audit record of a commit ([`audit_record`]). Its key is the position of the commit in the audit log: the
     /// store instance number and a number, eight big-endian bytes each, then the operation identity ([`audit_key`]).
     Audit = 45,
+    /// A complete tile of the log of receipts ([`crate::receipt`]): 256 hashes of its tree side by side. Its key holds
+    /// the level and the index of the tile, four and eight big-endian bytes. An append writes it once, and it ends
+    /// after each audit record that it covers. The head of the log is a [`Kind::Site`] record.
+    Tile = 46,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -295,7 +300,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -341,6 +346,7 @@ impl Kind {
         Self::ProviderSession,
         Self::Tuple,
         Self::Audit,
+        Self::Tile,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -389,7 +395,8 @@ impl Kind {
             | Self::ProviderTokens
             | Self::ProviderSession
             | Self::Tuple
-            | Self::Audit => None,
+            | Self::Audit
+            | Self::Tile => None,
         }
     }
 
@@ -465,7 +472,8 @@ impl Kind {
     ///   These reads are rare, so a binding can also serve them from each place in turn. The open holds of the site
     ///   ([`Kind::OpenHold`]) at a policy lookup: each entry ends within [`DEADLINE_MAX`](crate::grant::DEADLINE_MAX),
     ///   so the kind is small, and a revocation reads the longer prefix of an owner (17 bytes) or a grant (33 bytes).
-    ///   The audit log ([`Kind::Audit`]), in the order of its commits ([`settled`], [`expire`]).
+    ///   The audit log ([`Kind::Audit`]), in the order of its commits ([`settled`], [`expire`]). A receipt
+    ///   ([`crate::receipt`]) reads the longer prefix of one position (17 bytes).
     ///
     /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
     /// the intents of one operation. An authority export ([`crate::export::Exporter`]) reads each kind whole, with
@@ -511,7 +519,8 @@ impl Kind {
             | Self::Site
             | Self::Retired
             | Self::Hold
-            | Self::Tuple => None,
+            | Self::Tuple
+            | Self::Tile => None,
         }
     }
 

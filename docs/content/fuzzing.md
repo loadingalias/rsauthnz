@@ -30,6 +30,7 @@ lock file. libFuzzer holds C++, so it stays out of each library closure.
 | `text` | `text::check` | No text panics: each run of the NFD form of a text that the check admits fits its fixed buffer |
 | `export` | `export::Importer::read`, `Importer::finish` | With drawn limits: no item past `Limits::bytes` and 16 KiB more reads. Each write that the import waits for lands. The import pins the key of the seed, so the seed reaches the check of its manifest |
 | `httpsig` | `httpsig::Profile::verify` | With drawn limits: a `Signature-Input` over `Limits::bytes` refuses with `Error::Field`, and no request verifies. The input gives the values of `Signature-Input`, `Signature`, `Content-Digest`, and `Agent-Credential`, and then the body, with a zero byte after each value |
+| `receipt` | `receipt::Verifier::receipt`, `Verifier::checkpoint` | No input gives another record, place, or checkpoint than the stored ones of `tests/receipt/` |
 | `postgres` | `rspostgres::Engine::receive` | The first byte selects the start and the split of the rest: the messages of the startup, or the replies to queries after a valid SCRAM exchange. No input panics, and a result holds at most `Limits::rows_max` rows |
 
 A signature check charges its `SignatureBudget` before its work ([Bound the signature
@@ -176,6 +177,7 @@ approval of the owner.
 | `text` | Text in NFC of several scripts, and "ᾂ" with 27 combining acute accents: a run of 30 non-starters in the NFKD form, which fills the fixed buffer |
 | `export` | One export stream of a site with one passkey and one session, two sealed custody keys, and a key that stays behind, and the default drawn limits. `rsauthnz_fuzz::EXPORT` is the fingerprint of the key that signed its manifest |
 | `httpsig` | One signed request of the profile with the credential of `credential` and the body `{}`, and the default drawn limits. Its signature is 64 zero bytes, so it does not verify |
+| `receipt` | The receipt and the checkpoint of `tests/receipt/` |
 | `postgres` | The replies to a query with one row and a conflict after a valid SCRAM exchange, the SCRAM messages of a server, and a FATAL error of the startup |
 
 ## Campaign record
@@ -317,3 +319,5 @@ failure, an allocation of more than 16 MB, or an input that ran for 10 seconds:
 | `token` | 834,441 | 4,496 |
 | `user_info` | 226,671 | 4,372 |
 | `x509` | 5,042,595 | 2,725 |
+
+No campaign has run `receipt`.

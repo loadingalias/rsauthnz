@@ -240,7 +240,8 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::OpenHold
         | Kind::ProviderTokens
         | Kind::ProviderSession
-        | Kind::Tuple => Form::Record,
+        | Kind::Tuple
+        | Kind::Tile => Form::Record,
     }
 }
 

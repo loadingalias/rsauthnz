@@ -90,7 +90,7 @@ impl<'a> Sign1<'a> {
     }
 
     /// Reads a `COSE_Sign1` from its decoded CBOR value, which has the tag 18 or no tag.
-    pub(super) fn from_value(value: Value<'a>, limits: Limits) -> Result<Self, Error> {
+    pub(crate) fn from_value(value: Value<'a>, limits: Limits) -> Result<Self, Error> {
         let value = match value {
             Value::Tag(SIGN1_TAG, item) => *item,
             value => value,

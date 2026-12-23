@@ -191,6 +191,7 @@ the seed or the time of the host.
 | `cbor limits` | 8 limits |
 | `cose rfc9052 c.2.1` | verifies, and a changed payload refuses |
 | `cwt rfc8392 a.3` | verifies with the claims of A.1 |
+| `receipt and later checkpoint` | A stored [receipt](receipts.md) verifies, and the log grows to a later checkpoint. A changed record and another earlier root refuse |
 | `text check` | one text passes, and 3 refuse |
 | `credential issue, verify, and possession` | ML-DSA-65 + ECDSA P-256 |
 | `credential refusals` | a changed byte and another audience refuse |
@@ -256,5 +257,5 @@ On `wasm32-unknown-unknown`, the consumer has exactly these crates. The core has
 | The FedCM and provider logout adapters on the page | Both passed in the same browsers with controlled replies. The page captured the logout POST before navigation. No live provider ran. |
 | `aarch64-apple-ios`, `aarch64-linux-android` | The consumer compiles as an rlib. No device run, custody, or mobile binding is claimed |
 
-The browser runs cover the codecs, credential proofs, policy, transitions, the memory binding, local authority, and offline agent grants.
+The browser runs cover the codecs, receipts, credential proofs, policy, transitions, the memory binding, local authority, and offline agent grants.
 The qualification uses a software authenticator and host-supplied restart records. The host supplies persistent custody and storage.

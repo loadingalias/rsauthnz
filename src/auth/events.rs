@@ -20,14 +20,15 @@ use crate::event::{
 use crate::id::{AuthorityVersion, Principal};
 use crate::jose;
 use crate::oidc;
+use crate::receipt::commit;
 use crate::seal::SiteSeal;
 use crate::store::driver::Plan;
 use crate::store::{self, Journal, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Key, OperationId, Proposal};
 
-/// The most audit records that one delivery reads.
-const PAGE: NonZeroUsize = NonZeroUsize::new(256).expect("256 is not zero");
+/// The most audit records that one delivery of events, or one append to the log of receipts, reads.
+pub(super) const PAGE: NonZeroUsize = NonZeroUsize::new(256).expect("256 is not zero");
 
 /// The most bytes of the `state` of a verification event.
 const STATE_BYTES_MAX: usize = 1024;
@@ -337,14 +338,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 None => gap = true,
             }
         }
-        let half = store.declaration().retention.audit / 2;
-        let first = records.first().and_then(|(_, record)| record.end);
+        let due = more || self.due(&records, now);
         let mut owed = Vec::new();
         if let (true, Some((key, _))) = (gap, records.first()) {
-            owed.push(Owed::lost(format!("{}-gap", Owed::commit(&cursor.record)), key));
+            owed.push(Owed::lost(format!("{}-gap", commit(&cursor.record)), key));
         }
         for (key, record) in &records {
-            let commit = Owed::commit(key);
+            let commit = commit(key);
             // Such as the form of a peer with a later version.
             let Some((time, action, events)) = store::audit_events(record, self.inner.limits) else {
                 owed.push(Owed::lost(format!("{commit}-lost"), key));
@@ -372,9 +372,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
             gap,
             end: records.pop().map(|(key, _)| key),
             more,
-            due: more || first.is_some_and(|end| end <= now.estimate().saturating_add(half)),
+            due,
             keys,
         })
+    }
+
+    /// Whether the first of the audit records `records` after the place of a reader is in the last half of its retention.
+    /// The reader then moves its place, so a site with no change does not lose it.
+    pub(super) fn due(&self, records: &[(Key, store::Record)], now: Reading) -> bool {
+        let half = self.inner.store.declaration().retention.audit / 2;
+        let end = records.first().and_then(|(_, record)| record.end);
+        end.is_some_and(|end| end <= now.estimate().saturating_add(half))
     }
 
     /// Moves the place of `stream` past the first `answered` events of `page`.

@@ -1,12 +1,12 @@
 //! The portable consumer of rsauthnz: the cases of the A0 core and of the local authority through the public API, with
 //! the entropy, the time, and the custody of a host.
 //!
-//! [`report`] runs each case and gives one line for each one: the CBOR vectors and limits, the COSE and CWT vectors, the
-//! check of text shown to a person, a credential that one commit issues and its proof of possession, the refusals of the policy check, the refusals of a
-//! proposal, the storage conformance suite on the memory binding, and a local authority of the host with its
-//! refusals. Two bindings with a defect that a public wrapper can make are the positive control of the suite: each one
-//! must fail the case that names its defect. `HostCustody` is the custody of the host: it holds each key in the
-//! memory of the Worker.
+//! [`report`] runs each case and gives one line for each one: the CBOR vectors and limits, the COSE and CWT vectors, a
+//! stored receipt, the check of text shown to a person, a credential that one commit issues and its proof of possession,
+//! the refusals of the policy check, the refusals of a proposal, the storage conformance suite on the memory binding, and
+//! a local authority of the host with its refusals. Two bindings with a defect that a public wrapper can make are the
+//! positive control of the suite: each one must fail the case that names its defect. `HostCustody` is the custody of the
+//! host: it holds each key in the memory of the Worker.
 //!
 //! A dedicated browser Worker runs the report through the raw WebAssembly exports [`rsauthnz_portable_run`] and
 //! [`rsauthnz_portable_report`]. `cargo xtask portable` compares the report of each browser with `report.txt`, and the
@@ -31,6 +31,7 @@ use rsauthnz::evidence::{Evidence, Method};
 use rsauthnz::id::{Action, AuthorityVersion, Id, Principal, Resource};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
 use rsauthnz::local::{self, Admitted, Authority, Bootstrap, Failure, HostGrant, Offer, Status};
+use rsauthnz::receipt::{self, Checkpoint, Verifier};
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::journal::Append;
@@ -72,6 +73,7 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
         ("cbor limits", cbor_limits()),
         ("cose rfc9052 c.2.1", cose_sign1()),
         ("cwt rfc8392 a.3", cwt()),
+        ("receipt and later checkpoint", receipt()),
         ("text check", text_check()),
         (
             "credential issue, verify, and possession",
@@ -310,6 +312,40 @@ fn cwt() -> Verdict {
         format!("the subject of A.1 is {:?}", claims.sub)
     })?;
     Ok("verifies with the claims of A.1".to_owned())
+}
+
+/// The receipt and the later checkpoint of `tests/receipt/` verify with the keys of their site. A changed record, and a
+/// checkpoint of the auditor with another root, refuse.
+fn receipt() -> Verdict {
+    const RECEIPT: &[u8] = include_bytes!("../../../tests/receipt/receipt.cbor");
+    const CHECKPOINT: &[u8] = include_bytes!("../../../tests/receipt/checkpoint.cbor");
+    const KEYS: &[u8] = include_bytes!("../../../tests/receipt/keys.cbor");
+    let verifier = Verifier::new("https://app.example", KEYS, Limits::default()).map_err(|error| error.to_string())?;
+    let receipt = verifier.receipt(RECEIPT).map_err(|error| error.to_string())?;
+    let (index, earlier) = (receipt.index, receipt.checkpoint);
+    let later = verifier.checkpoint(CHECKPOINT, Some(&earlier));
+    let later = later.map_err(|error| error.to_string())?;
+    let mut changed = RECEIPT.to_vec();
+    let mut places = RECEIPT.windows(receipt.record.len());
+    let place = places.position(|bytes| bytes == receipt.record);
+    *place.and_then(|place| changed.get_mut(place)).ok_or("no record")? ^= 1;
+    let refused = verifier.receipt(&changed).err();
+    expect(refused == Some(receipt::Error::Cose(cose::Error::Signature)), || {
+        format!("a changed record gives {refused:?}")
+    })?;
+    let size = earlier.size;
+    let other = Checkpoint {
+        root: later.root,
+        ..earlier
+    };
+    let refused = verifier.checkpoint(CHECKPOINT, Some(&other)).err();
+    expect(refused == Some(receipt::Error::Proof), || {
+        format!("another earlier root gives {refused:?}")
+    })?;
+    Ok(format!(
+        "the record {index} of {size} verifies, and the log grows to {}; a changed record and another earlier root refuse",
+        later.size
+    ))
 }
 
 /// An identifier of the namespace `acme`.

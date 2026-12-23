@@ -199,10 +199,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     #[must_use]
     pub fn enforcement_point(&self, secret: &[u8]) -> Option<bool> {
         let held = &self.inner.enforcement;
-        (!held.is_empty()).then(|| {
-            let digest = crate::clear::cleared(|| crate::crypto::sha256(secret));
-            held.iter().any(|held| crate::crypto::digest_eq(held, &digest))
-        })
+        (!held.is_empty()).then(|| super::holds(held, secret))
     }
 
     /// The decision of the authorization policy for an enforcement point in another process, such as the evaluation

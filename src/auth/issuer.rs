@@ -239,7 +239,7 @@ impl Keys {
 
     /// The key that signs at `now`, the key before it, and the next key. A key signs nothing more after a key with the
     /// same start replaced it, so it is not one of them.
-    fn near(&self, now: Reading) -> impl Iterator<Item = &Entry> {
+    pub(super) fn near(&self, now: Reading) -> impl Iterator<Item = &Entry> {
         let kept = |at: usize| {
             self.entries
                 .get(at + 1)

@@ -36,6 +36,7 @@ pub mod local;
 pub mod oidc;
 pub mod passkey;
 pub mod random;
+pub mod receipt;
 pub mod recovery;
 pub mod retire;
 mod seal;
