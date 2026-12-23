@@ -228,13 +228,16 @@ more. [`settled`] reads the log to this mark, so a reader skips no commit that w
 
 1. Read the last key of the log. When it is not after `after`, give it at once. A reader with nothing to read then
    costs one read and no lock.
-2. Make each commit step in flight end:
+2. Make each commit step in flight end. A step that begins later can go on:
 
    | The store | The commit step | The settled mark |
    | --- | --- | --- |
-   | Transactional database | Takes one shared lock of the store before its reads, and holds it until its writes are visible | Takes the lock exclusive, and releases it |
+   | Transactional database | Takes a new lock of its own before its reads, and holds it until its writes are visible | Lists the locks after step 1, and waits for each one |
    | Single writer | Runs alone | Nothing: no step is in flight |
    | Atomic conditional write | Reads one number, then the last key of the log, and puts a condition for the number in its write. When only this condition fails, the write wrote nothing: read both again, and write again | Raises the number |
+
+   A database that cannot list its locks can use one lock: each step takes it shared, and the settled mark takes it
+   exclusive and releases it. But each new commit then waits behind the reader.
 
 3. Give the key of step 1, not a later one. Give `None` for an empty log, and when the store confirms that contention
    stopped the call. The reader then asks again later.

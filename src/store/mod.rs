@@ -946,7 +946,7 @@ pub trait Store {
 
     /// Gives the settled mark of the audit log: the last key of [`Kind::Audit`], after no commit can land at or before
     /// it any more. First read the last key. When it is not after `after`, give it at once. Otherwise make each commit
-    /// step in flight end: take the lock that each step shares, or raise a number that each step reads first and
+    /// step that is in flight then end: wait for the lock of each one, or raise a number that each step reads first and
     /// compares in its write. A binding that runs one step at a time gives the last key. Give `None` for an empty log,
     /// and when the store confirms that contention stopped the call: the reader then asks again later.
     ///

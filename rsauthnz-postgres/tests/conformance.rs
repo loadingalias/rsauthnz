@@ -427,8 +427,9 @@ fn postgresql_19_passes_the_conformance_suite() {
     conformance(19);
 }
 
-/// Contract: a commit on one server that took its position in the audit log and has not landed holds back a reader, and
-/// no other commit. The reader then gives its record and the later one, so no cursor passes a record that lands late.
+/// Contract: a commit on one server that took its position in the audit log and has not landed holds back a reader. No
+/// other commit waits, also not while the reader waits. The reader then gives its record and the later one, so no cursor
+/// passes a record that lands late.
 #[test]
 fn a_commit_in_flight_holds_back_the_reader_of_the_audit_log() {
     const WAIT: Duration = Duration::from_millis(100);
@@ -436,7 +437,7 @@ fn a_commit_in_flight_holds_back_the_reader_of_the_audit_log() {
         let mut held = make();
         let instance = held.start(Instance(0)).await.expect("a start");
         let (mut peer, mut reader) = (held.clone(), held.clone());
-        let [(late, _), (early, _)] = [b"a", b"b"].map(|name| {
+        let [(late, _), (early, _), (next, _)] = [b"a", b"b", b"c"].map(|name| {
             let registration = durability::key(Kind::Registration, name);
             durability::enrollment(name, registration, Some(name))
         });
@@ -474,6 +475,10 @@ fn a_commit_in_flight_holds_back_the_reader_of_the_audit_log() {
         assert!(
             timeout(WAIT, &mut read).await.is_err(),
             "the reader passed the commit in flight"
+        );
+        assert_eq!(
+            timeout(10 * WAIT, peer.commit(&next, instance)).await,
+            Ok(Ok(Commit::Accepted))
         );
         open.rollback().await.expect("the end of the open write");
         assert_eq!(in_flight.await, Ok(Commit::Accepted));

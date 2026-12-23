@@ -11,7 +11,7 @@
 //!   reads each key, and one statement writes each change. Two steps of disjoint keys never conflict. SERIALIZABLE
 //!   would abort one of two such steps when their keys share an index page, which the contract forbids.
 //! - **Audit log.** A commit reads the last key of the log with its other keys, so its position costs no round trip.
-//!   [`Store::settle`] waits for each commit in flight, and only for a new record.
+//!   [`Store::settle`] waits for the commits in flight, and only for a new record. No commit waits for it.
 //! - **Clock.** A commit with a deadline reads `clock_timestamp()` of the store database in its transaction, after its
 //!   dependencies ([`Clock::Step`]), with the bound that the operator states ([`Settings::clock_bound`]).
 //!
@@ -314,9 +314,9 @@ fn count(limit: NonZeroUsize) -> Param<'static> {
 }
 
 /// Locks each key of `keys` in the transaction `t`, in one statement in a fixed order: the store instance number first
-/// and shared, so a start and a settled mark wait for each step, then each key in the order of its hash, so two steps
-/// never deadlock. PostgreSQL ends the transaction of a client that sends no statement for 5 seconds, so a client that
-/// is gone holds no lock longer.
+/// and shared, so a start waits for each step, then each key in the order of its hash, so two steps never deadlock.
+/// Before them, a lock on a random number lets a settled mark wait for this step alone. PostgreSQL ends the transaction
+/// of a client that sends no statement for 5 seconds, so a client that is gone holds no lock longer.
 async fn lock(t: &mut impl Query, store: &str, keys: &[&[u8]]) -> Result<(), Error> {
     let mut params = vec![Param::Text(store), Param::Bytes(&[])];
     params.extend(keys.iter().map(|key| Param::Bytes(key)));
@@ -325,6 +325,7 @@ async fn lock(t: &mut impl Query, store: &str, keys: &[&[u8]]) -> Result<(), Err
     let sql = format!(
         "SELECT CASE WHEN k = ''::bytea THEN pg_advisory_xact_lock_shared(h) ELSE pg_advisory_xact_lock(h) END \
          FROM set_config('idle_in_transaction_session_timeout', '5s', true), \
+         pg_advisory_xact_lock(hashtext($1), (random() * 2147483647)::int4), \
          (SELECT k, hashtextextended($1 || ':' || encode(k, 'hex'), 0) AS h FROM (VALUES {}) AS v (k)) AS l \
          ORDER BY k <> ''::bytea, h",
         values.join(", ")
@@ -883,8 +884,9 @@ impl<C: Connect> Store for Postgres<C> {
         self.checked(result)
     }
 
-    /// Each step holds the shared lock of the store until its writes are visible, and reads the last key
-    /// after it takes that lock. The exclusive lock thus waits for each step that can have read an earlier key.
+    /// Each step holds a lock of its own until its writes are visible, and reads the last key after it takes that lock.
+    /// Thus each step that can have read an earlier key holds its lock after the first read here, and this waits for each
+    /// of them. A later step takes another lock, so no step waits for a reader.
     async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, Error> {
         self.serving()?;
         let result = async {
@@ -894,7 +896,12 @@ impl<C: Connect> Store for Postgres<C> {
             let last = rows.get(0).map(|row| parsed(row.get(0)?)).transpose()?;
             if last.as_ref() > after {
                 connection
-                    .execute("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':', 0))", &store)
+                    .execute(
+                        "SELECT pg_advisory_xact_lock_shared(hashtext($1), objid::int4) FROM pg_locks \
+                         WHERE locktype = 'advisory' AND mode = 'ExclusiveLock' AND classid = hashtext($1)::oid AND \
+                         objsubid = 2",
+                        &store,
+                    )
                     .await?;
             }
             Ok(last)
