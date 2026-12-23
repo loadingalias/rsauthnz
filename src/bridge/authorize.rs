@@ -12,7 +12,7 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
 
 use super::{
-    Bridge, Client, DETAILS_TYPE, Document, Error, Failure, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, encode, id,
+    Bridge, Client, DETAILS_TYPE, Document, Error, Failure, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, id,
     redirect_of, release,
 };
 use crate::account::Fresh;
@@ -29,7 +29,7 @@ use crate::limits::Limits;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{self, Kind, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal};
+use crate::transition::{self, Audit, Dependency, Key, OperationId, Outcome, Prepared, Proposal};
 
 /// The first item of the record form of an authorization code, and the domain of its key.
 pub(super) const CODE_FORM: &str = "rsauthnz.bridge.code.1";
@@ -325,22 +325,16 @@ impl Bridge {
             deadline,
             allowance: None,
         };
-        let deadline = self.grants.deadline(&draft, now).map_err(Error::Grant)?;
-        let permitted = self.grants.permitted(store, owner, &draft, policy, now).await;
-        let (permitted, reads) = permitted.map_err(grant_failure)?;
+        let deadline = self.grants.deadline(&draft, now)?;
+        let (permitted, reads) = self.grants.permitted(store, owner, &draft, policy, now).await?;
         let client = &authorization.client;
         let held = self.client_agent(store, owner, client, anchor, now, driver).await?;
         let identity = held.identity();
         let revising = self
             .grants
             .revising(store, owner, &identity.agent, permitted, deadline, now, driver)
-            .await
-            .map_err(grant_failure)?;
-        let audit = Audit {
-            actor: Principal::Human(owner.clone()),
-            action: Id::new("rsauthnz", APPROVE).expect("the action is a valid identifier"),
-            time: now,
-        };
+            .await?;
+        let audit = Audit::of(Principal::Human(owner.clone()), APPROVE, now);
         let request = Value::Array(vec![
             self.grants.authority.to_cbor(),
             identity.agent.to_cbor(),
@@ -348,14 +342,10 @@ impl Bridge {
             Value::Text(&authorization.resource.uri),
         ]);
         let operation = OperationId::random(random);
-        let mut proposal =
-            Proposal::new(operation.clone(), audit, &request, self.grants.limits).map_err(Error::Transition)?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
-        authz::dependencies(&reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
-        held.bind(&self.grants.agents, &mut proposal, anchor)
-            .map_err(Error::Transition)?;
+        let mut proposal = Proposal::new(operation.clone(), audit, &request, self.grants.limits)?;
+        fresh.gate(&mut proposal)?;
+        authz::dependencies(&reads).try_for_each(|read| proposal.read(read))?;
+        held.bind(&self.grants.agents, &mut proposal, anchor)?;
         let revised = self.grants.revise(
             store,
             &mut proposal,
@@ -366,7 +356,7 @@ impl Bridge {
             now,
             driver,
         );
-        let (_, plan) = revised.await.map_err(grant_failure)?;
+        let (_, plan) = revised.await?;
         // The code: 32 random bytes, its text in an allocation of its exact length that the artifact keeps and clears,
         // the key of its record, and the digest that releases it.
         let (key, text, digest) = cleared(|| {
@@ -389,22 +379,10 @@ impl Bridge {
         let end = now
             .estimate()
             .checked_add(super::CODE_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let version = code.version(&self.grants.authority, 1);
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: Some(end),
-                data: code.form(),
-            })
-            .map_err(Error::Transition)?;
-        proposal
-            .prepare(Prepared::new(text, key, version))
-            .map_err(Error::Transition)?;
+        proposal.write(key.clone(), None, version.clone(), Some(end), code.form())?;
+        proposal.prepare(Prepared::new(text, key, version))?;
         let approved = Approved {
             operation,
             digest,
@@ -435,7 +413,7 @@ impl Bridge {
     ) -> Result<ClientAgent, Failure<S::Error>> {
         let agents = &self.grants.agents;
         let agent = agents.client_agent(owner, &client.id);
-        let identity_key = agents.identity_key(&agent);
+        let identity_key = agents.agent_key(&agent);
         let entry_key = grant::entry_key(&self.grants.authority, owner, &agent);
         let keys = [
             &identity_key,
@@ -455,7 +433,7 @@ impl Bridge {
         for record in [&identity, &identity_dead, &entry, &entry_dead].into_iter().flatten() {
             driver.observe(&record.version);
         }
-        let stamp = driver.allocate().map_err(Error::Driver)?;
+        let stamp = driver.allocate()?;
         let created = agents.client(owner, &client.id, &client.name, anchor, now, stamp);
         let previous = match (identity, entry) {
             (Some(identity), Some(entry)) => Some([identity.version, entry.version]),
@@ -492,10 +470,7 @@ impl ClientAgent {
     ) -> Result<(), transition::Error> {
         match self {
             Self::Live(identity, version) => {
-                proposal.read(Dependency::Version(
-                    agents.identity_key(&identity.agent),
-                    version.clone(),
-                ))?;
+                proposal.read(Dependency::Version(agents.agent_key(&identity.agent), version.clone()))?;
                 let anchor_key = agents.anchor_key(&identity.owner);
                 proposal.read(Dependency::Version(anchor_key, anchor.version().clone()))
             }
@@ -504,14 +479,6 @@ impl ClientAgent {
                 agents.bind_over(proposal, identity, Route::Client, anchor, previous)
             }
         }
-    }
-}
-
-/// The failure of a grant step as a failure of the bridge.
-pub(super) fn grant_failure<E>(failure: crate::store::Failure<grant::Error, E>) -> Failure<E> {
-    match failure {
-        crate::store::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
-        crate::store::Failure::Store(error) => Failure::Store(error),
     }
 }
 
@@ -529,7 +496,7 @@ pub(super) struct Code {
 impl Code {
     /// The record form.
     pub(super) fn form(&self) -> Box<[u8]> {
-        encode(&[
+        cbor::form([
             Value::Text(CODE_FORM),
             Value::Text(&self.client),
             Value::Text(&self.redirect),
@@ -538,7 +505,6 @@ impl Code {
             self.owner.to_cbor(),
             Value::Bool(self.used),
         ])
-        .into_boxed_slice()
     }
 
     /// The code of the record form `data` within `limits`, or `None` for another form.
@@ -569,19 +535,16 @@ impl Code {
         })
     }
 
-    /// The version `count` of the record under `authority`: the count, then the digest of the form. Thus each version
-    /// is unique.
+    /// The version `count` of the record under `authority`.
     pub(super) fn version(&self, authority: &Id<Authority>, count: u64) -> AuthorityVersion {
-        let digest = crypto::sha256(&self.form());
-        AuthorityVersion::new(authority.clone(), &[count.to_be_bytes().as_slice(), &digest].concat())
-            .expect("a coordinate of 40 bytes is valid")
+        AuthorityVersion::counted(authority.clone(), count, &crypto::sha256(&self.form()))
     }
 }
 
 /// The key of the record of the code `value` under `authority`: [`Kind::BridgeCode`] with the SHA-256 digest of
 /// `["rsauthnz.bridge.code.1", authority, value]`.
 pub(super) fn code_key(authority: &Id<Authority>, value: &[u8; 32]) -> Key {
-    Kind::BridgeCode.form_key(&[Value::Text(CODE_FORM), authority.to_cbor(), Value::Bytes(value)])
+    Kind::BridgeCode.form_key([Value::Text(CODE_FORM), authority.to_cbor(), Value::Bytes(value)])
 }
 
 /// The 32 bytes of the base64url text `text` of 43 characters, or `None`.

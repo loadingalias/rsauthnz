@@ -41,7 +41,7 @@ use crate::store::driver::{Driver, Plan};
 use crate::store::journal::{Anchor, Role};
 use crate::store::{Kind, Record, Store};
 use crate::time::Reading;
-use crate::transition::{self, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{self, Dependency, Key, OperationId, Proposal};
 
 /// The most provider links of one account.
 pub const LINKS_MAX: usize = 16;
@@ -118,7 +118,7 @@ impl Link {
 
 /// A new link of the same pair never inherits a grant, even after a restore.
 fn token_key(link: &Key, version: &AuthorityVersion) -> Key {
-    let form = passkey::encode(&Value::Array(vec![Value::Bytes(link.as_bytes()), version.to_cbor()]));
+    let form = cbor::form([Value::Bytes(link.as_bytes()), version.to_cbor()]);
     // Each account link starts with its kind and the 32-byte method generation.
     Kind::ProviderTokens
         .key(&[&link.as_bytes()[1..33], &crate::crypto::sha256(&form)].concat())
@@ -200,10 +200,8 @@ impl RelyingParty {
                 _,
             ) => {
                 let mut proposal = self.proposal(operation, &account, SIGN_IN, &request, federated.time)?;
-                proposal.read(epoch.dependency()).map_err(Error::from)?;
-                proposal
-                    .read(Dependency::Version(pair.key, record.version))
-                    .map_err(Error::from)?;
+                proposal.read(epoch.dependency())?;
+                proposal.read(Dependency::Version(pair.key, record.version))?;
                 let mut plan = Plan::default();
                 if let Some(tokens) = &sign_in.tokens {
                     let key = token_key(&link, &link_record.version);
@@ -223,9 +221,7 @@ impl RelyingParty {
                         &mut proposal,
                     )?;
                 }
-                proposal
-                    .read(Dependency::Version(link, link_record.version))
-                    .map_err(Error::from)?;
+                proposal.read(Dependency::Version(link, link_record.version))?;
                 (proposal, plan, account, epoch)
             }
             (_, Purpose::SignIn | Purpose::Api { .. }) => return Err(Error::Unlinked.into()),
@@ -243,7 +239,7 @@ impl RelyingParty {
                 }
                 let epoch = self.epoch(store, handle).await?;
                 let mut proposal = self.proposal(operation, account, SIGN_UP, &request, federated.time)?;
-                proposal.read(epoch.dependency()).map_err(Error::from)?;
+                proposal.read(epoch.dependency())?;
                 let pair = Pair { state, ..pair };
                 let mut plan = Plan::default();
                 let version = self.link_pair(pair, account, &epoch, federated, &mut proposal, &mut plan, driver)?;
@@ -257,19 +253,17 @@ impl RelyingParty {
                 (proposal, plan, account.clone(), epoch)
             }
         };
-        sign_in.consume(&mut proposal).map_err(Error::from)?;
-        let opening = sessions
-            .open(
-                &mut proposal,
-                sign_in.evidence_of(&account),
-                sign_in.client(),
-                Some(sign_in),
-                &epoch,
-                replaces,
-                random,
-                driver,
-            )
-            .map_err(Error::Session)?;
+        sign_in.consume(&mut proposal)?;
+        let opening = sessions.open(
+            &mut proposal,
+            sign_in.evidence_of(&account),
+            sign_in.client(),
+            Some(sign_in),
+            &epoch,
+            replaces,
+            random,
+            driver,
+        )?;
         Ok((proposal, plan, opening))
     }
 
@@ -283,20 +277,7 @@ impl RelyingParty {
         random: &mut ChaCha20Rng,
         proposal: &mut Proposal,
     ) -> Result<(AuthorityVersion, Plan), Error> {
-        let mut plan = Plan::default();
-        let stamp = match previous {
-            Some(version) => {
-                // A restore must never bring back a spent refresh token.
-                plan.replaced.push(key.clone());
-                proposal.read(Dependency::Version(key.clone(), version.clone()))?;
-                driver.allocate_after(version)?
-            }
-            None => {
-                proposal.read(Dependency::Absent(key.clone()))?;
-                driver.allocate()?
-            }
-        };
-        let version = self.version(stamp);
+        let version = self.version(driver.allocate_after(previous)?);
         let data = match tokens {
             Some(tokens) => self
                 .seal
@@ -305,12 +286,12 @@ impl RelyingParty {
                 .ok_or(Error::Record)?,
             None => Box::default(),
         };
-        proposal.change(Change::Write {
-            key,
-            version: version.clone(),
-            end: None,
-            data,
-        })?;
+        proposal.write(key.clone(), previous, version.clone(), None, data)?;
+        let plan = Plan {
+            // A restore must never bring back a spent refresh token.
+            replaced: previous.map(|_| key).into_iter().collect(),
+            ..Plan::default()
+        };
         Ok((version, plan))
     }
 
@@ -348,10 +329,10 @@ impl RelyingParty {
         let federated = sign_in.evidence();
         let request = Value::Array(vec![Value::Text(&federated.issuer), Value::Text(&federated.subject)]);
         let mut proposal = self.proposal(OperationId::random(random), account, LINK, &request, federated.time)?;
-        fresh.gate(&mut proposal).map_err(Error::from)?;
+        fresh.gate(&mut proposal)?;
         let mut plan = Plan::default();
         self.link_pair(pair, account, &fresh.epoch, federated, &mut proposal, &mut plan, driver)?;
-        sign_in.consume(&mut proposal).map_err(Error::from)?;
+        sign_in.consume(&mut proposal)?;
         Ok((proposal, plan))
     }
 
@@ -437,31 +418,21 @@ impl RelyingParty {
             .find(|anchor| anchor.key != link.key)
             .ok_or(Error::Transition(transition::Error::LastAnchor))?;
         let digest = self.pair_digest(&link.issuer, &link.subject);
-        let pair_key = Kind::ProviderLink.key(&digest).expect("a key of 33 bytes is valid");
+        let pair_key = Kind::ProviderLink.hash_key(&digest);
         let pair = passkey::read(store, &pair_key).await?.ok_or(Error::Record)?;
         (self.pair_form(&pair.data)?.0 == link.account).ok_or(Error::Record)?;
         let request = Value::Bytes(link.key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), fresh.account(), UNLINK, &request, now)?;
-        fresh.gate(&mut proposal).map_err(Error::from)?;
-        for kept in [survivor, target] {
-            proposal
-                .read(Dependency::Version(kept.key.clone(), kept.version.clone()))
-                .map_err(Error::from)?;
-        }
-        proposal
-            .read(Dependency::Version(pair_key.clone(), pair.version.clone()))
-            .map_err(Error::from)?;
+        fresh.gate(&mut proposal)?;
+        proposal.read(Dependency::Version(survivor.key.clone(), survivor.version.clone()))?;
+        proposal.end(target.key.clone(), target.version.clone())?;
         let tokens = token_key(&target.key, &target.version);
         if let Some(record) = passkey::read(store, &tokens).await? {
-            proposal
-                .read(Dependency::Version(tokens.clone(), record.version))
-                .map_err(Error::from)?;
-            proposal.change(Change::End(tokens)).map_err(Error::from)?;
+            proposal.end(tokens, record.version)?;
         } else {
-            proposal.read(Dependency::Absent(tokens)).map_err(Error::from)?;
+            proposal.read(Dependency::Absent(tokens))?;
         }
-        proposal.change(Change::End(link.key.clone())).map_err(Error::from)?;
-        proposal.change(Change::End(pair_key.clone())).map_err(Error::from)?;
+        proposal.end(pair_key.clone(), pair.version.clone())?;
         proposal.credential(("user", &link.account), "provider-link", "revoke");
         let mut plan = Plan {
             held,
@@ -512,10 +483,7 @@ impl RelyingParty {
             .await
             .map_err(Failure::Store)?;
         for (key, record) in grants {
-            proposal
-                .read(Dependency::Version(key.clone(), record.version))
-                .map_err(Error::from)?;
-            proposal.change(Change::End(key)).map_err(Error::from)?;
+            proposal.end(key, record.version)?;
         }
         Ok(())
     }
@@ -536,7 +504,7 @@ impl RelyingParty {
     /// The pair record of the provider identity of `federated`, and what it names.
     async fn pair<S: Store>(&self, store: &mut S, issuer: &str, subject: &str) -> Result<Pair, Failure<S::Error>> {
         let digest = self.pair_digest(issuer, subject);
-        let key = Kind::ProviderLink.key(&digest).expect("a key of 33 bytes is valid");
+        let key = Kind::ProviderLink.hash_key(&digest);
         let Some(record) = passkey::read(store, &key).await? else {
             return Ok(Pair {
                 digest,
@@ -578,47 +546,34 @@ impl RelyingParty {
         plan: &mut Plan,
         driver: &mut Driver,
     ) -> Result<AuthorityVersion, Error> {
-        let version = match pair.state {
-            State::Free => {
-                proposal.read(Dependency::Absent(pair.key.clone()))?;
-                self.version(driver.allocate()?)
-            }
+        let previous = match pair.state {
+            State::Free => None,
             State::Stale {
                 record,
                 epoch: ended,
                 link,
             } => {
-                proposal.read(Dependency::Version(pair.key.clone(), record.version.clone()))?;
                 proposal.read(ended.dependency())?;
                 proposal.read(Dependency::Absent(link))?;
                 plan.replaced.push(pair.key.clone());
-                self.version(driver.allocate_after(&record.version)?)
+                Some(record.version)
             }
             State::Linked { .. } => return Err(Error::Linked),
         };
+        let version = self.version(driver.allocate_after(previous.as_ref())?);
         let link = epoch.link(&pair.digest);
-        proposal.read(Dependency::Absent(link.clone()))?;
-        let pair_data = passkey::encode(&Value::Array(vec![
-            Value::Text(PAIR_FORM),
-            account.to_cbor(),
-            Value::Bytes(&epoch.scope),
-        ]));
-        let link_data = passkey::encode(&Value::Array(vec![
+        let pair_data = cbor::form([Value::Text(PAIR_FORM), account.to_cbor(), Value::Bytes(&epoch.scope)]);
+        let link_data = cbor::form([
             Value::Text(LINK_FORM),
             account.to_cbor(),
             Value::Text(&federated.issuer),
             Value::Text(&federated.subject),
-        ]));
-        for (key, data, role) in [
-            (pair.key, pair_data, Role::Provider(pair.digest)),
-            (link, link_data, Role::SignIn(account.clone())),
+        ]);
+        for (key, previous, data, role) in [
+            (pair.key, previous.as_ref(), pair_data, Role::Provider(pair.digest)),
+            (link, None, link_data, Role::SignIn(account.clone())),
         ] {
-            proposal.change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: None,
-                data,
-            })?;
+            proposal.write(key.clone(), previous, version.clone(), None, data)?;
             plan.anchors.push((key, role));
         }
         proposal.credential(("user", account), "provider-link", "create");
@@ -627,7 +582,7 @@ impl RelyingParty {
 
     /// The digest of the key of the pair record of `issuer` and `subject`.
     fn pair_digest(&self, issuer: &str, subject: &str) -> [u8; 32] {
-        let pair = passkey::encode(&Value::Array(vec![Value::Text(issuer), Value::Text(subject)]));
+        let pair = cbor::form([Value::Text(issuer), Value::Text(subject)]);
         self.digest(PAIR_FORM, &pair)
     }
 

@@ -12,7 +12,6 @@ use rsauthnz::store::{
     commit_size, intent_records, outcome_record, policy_key, settled,
 };
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::Change;
 
 use super::{
     Answer, Build, Checked, DATA, EFFECTS_MAX, Effect, Fault, Journal, Key, Kind, Lookup, Next, Outcome, PAGE, Plan,
@@ -661,20 +660,11 @@ pub(super) async fn budget_charge<S: Subject>(mut binding: S) -> Checked {
         committed(&mut binding, &seed, instance).await? == Commit::Accepted,
         "a commit whose dependencies hold refused",
     )?;
-    // A charge reads the floor at its version and the window record at `from`, or its absence, and writes `to`.
+    // A charge reads the floor at its version and the window record at `from`, or its absence, and writes the record.
     let charge = |name: &str, window: &Key, from: Option<u64>, end: Duration| {
         let build = Build::new(name).reads(&floor, 1);
-        let build = match from {
-            Some(from) => build.reads(window, from),
-            None => build.lacks(window),
-        };
-        let write = Change::Write {
-            key: window.clone(),
-            version: version(from.map_or(1, |from| from + 1)),
-            end: Some(end),
-            data: DATA.into(),
-        };
-        build.change(write).until(end).done()
+        let build = build.write(window, from, from.map_or(1, |from| from + 1), Some(end));
+        build.until(end).done()
     };
     let (first, second) = (key(Kind::Budget, "w-1"), key(Kind::Budget, "w-2"));
     let last = ["w-1", "w-2"].map(|name| charge(name, &first, None, end));
@@ -2334,17 +2324,12 @@ pub(super) async fn alpha_upgrade<S: Subject>(make: &mut impl FnMut() -> S) -> C
     let bytes = cbor::encode(&form, Limits::default()).map_err(failed("alpha mark"))?;
     let owner = Id::new("rsauthnz", "driver").map_err(failed("mark owner"))?;
     let first = AuthorityVersion::new(owner, &1u64.to_be_bytes()).map_err(failed("mark version"))?;
-    let seed = Build::new("alpha-seed")
-        .lacks(&mark)
-        .change(Change::Write {
-            key: mark.clone(),
-            version: first,
-            end: None,
-            data: bytes.into_boxed_slice(),
-        })
+    let mut seed = Build::new("alpha-seed")
         .writes(&passkey, 1)
         .writes_until(&approval, 1, Some(super::LATER))
         .done();
+    seed.write(mark.clone(), None, first, None, bytes.into_boxed_slice())
+        .map_err(failed("alpha mark"))?;
     let unlink = Build::new("alpha-unlink").ends(&passkey, 1).done();
     let end = journal::entries(&unlink, &[], &[])
         .map_err(failed("unlink entry"))?

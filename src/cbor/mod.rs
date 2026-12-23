@@ -42,7 +42,7 @@ use crate::limits::Limit;
 
 pub use decode::{decode, decode_prefix};
 pub use encode::encode;
-pub(crate) use encode::{head, head_len, prefix};
+pub(crate) use encode::{encoded, form, head, head_len, prefix};
 
 /// A CBOR data item. Byte and text strings borrow the decoded input.
 ///

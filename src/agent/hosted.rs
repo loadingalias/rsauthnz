@@ -8,8 +8,8 @@ use core::fmt;
 
 use rscodec::base64::Profile::Url;
 
-use super::{Error, KEY_BYTES, encode};
-use crate::cbor::Value;
+use super::{Error, KEY_BYTES};
+use crate::cbor::{self, Value};
 use crate::credential::{self, Subject};
 use crate::crypto;
 use crate::jose;
@@ -86,9 +86,9 @@ impl Platform {
     /// domain, and [`jose::Error::Audience`] for a token of another key. [`Error::Workload`] if the issuer or `sub` is
     /// longer than [`WORKLOAD_BYTES_MAX`] or fails the [text check](crate::text::check).
     pub fn verify(&self, token: &str, key: &[u8; KEY_BYTES], now: Reading) -> Result<Workload, Error> {
-        let profile = self.keys.view(now).map_err(Error::Trust)?;
+        let profile = self.keys.view(now)?;
         let audience = self.binding.audience(profile.audience(), key);
-        let jwt = profile.verify_jwt_to(token, &audience, now).map_err(Error::Token)?;
+        let jwt = profile.verify_jwt_to(token, &audience, now)?;
         let subject = jwt.claims().sub.as_deref().ok_or(Error::Token(jose::Error::Claims))?;
         Workload::new(profile.issuer(), subject)
     }
@@ -131,13 +131,9 @@ impl Workload {
         now: Reading,
     ) -> Result<Self, Error> {
         let limits = profile.limits();
-        let verified = profile
-            .verify(credential, now, &mut SignatureBudget::new(&limits))
-            .map_err(Error::Credential)?;
+        let verified = profile.verify(credential, now, &mut SignatureBudget::new(&limits))?;
         view.admits(&verified).map_err(|_| Error::Admission)?;
-        verified
-            .possession(proof, &Self::challenge(key), now, &mut SignatureBudget::new(&limits))
-            .map_err(Error::Credential)?;
+        verified.possession(proof, &Self::challenge(key), now, &mut SignatureBudget::new(&limits))?;
         let claims = verified.claims();
         let Subject::Workload(workload) = &claims.subject else {
             return Err(Error::Admission);
@@ -152,7 +148,7 @@ impl Workload {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn challenge(key: &[u8; KEY_BYTES]) -> Vec<u8> {
-        encode(&[Value::Text(CHALLENGE_FORM), Value::Bytes(&crypto::sha256(key))])
+        cbor::form([Value::Text(CHALLENGE_FORM), Value::Bytes(&crypto::sha256(key))]).into_vec()
     }
 
     /// The issuer: the SPIFFE ID of a trust domain, the `iss` of a token, or the authority of a workload credential.

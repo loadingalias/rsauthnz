@@ -3,7 +3,7 @@
 //! of the agent. The grant request of an agent with no credential, its status, and the review, the approval, and the
 //! denial of its owner.
 
-use http::{Request, Response};
+use http::Request;
 use rsauthnz::approval::{
     self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, PENDING_MAX, Set, Status,
     Type,
@@ -16,7 +16,9 @@ use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::agents::{grant_body, granted, id, permissions};
-use super::{BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, problem, refuse, reply};
+use super::{
+    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, problem, refuse, reply, required, text, texts,
+};
 use crate::{Problem, machine_json};
 
 /// The path of the approval page of a set of operations, which the application serves: the owner opens it with the
@@ -44,10 +46,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// field, and a number in its decimal digits: the check of each value against its kind ([`Operation::new`]), the
     /// checks of [`Routes::agent`] for the action on the resource of the body, then the instance after its commit, with
     /// the address of the approval page.
-    pub(super) async fn approval_request<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn approval_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = ApprovalBody::read(machine_json(request, BODY_BYTES_MAX)?)?;
         let (resource, action) = (id::<Resource>(&body.resource)?, id::<Action>(&body.action)?);
         let declared = self
@@ -55,8 +54,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             .operation_type(&id::<OperationType>(&body.kind)?, body.version)?;
         let operation = body.operation(declared)?;
         let scope = self.agent(request, &action, &resource).await?;
-        let instance = self.auth.approval_request(&scope, &operation).await;
-        let instance = instance.map_err(problem)?;
+        let instance = self.auth.approval_request(&scope, &operation).await.map_err(problem)?;
         let id = instance.id.text();
         let page = format!("{}{APPROVAL_PAGE}?instance={id}", self.auth.relying_party().origin());
         reply(|place| {
@@ -70,10 +68,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The status of an instance, for its agent: `{"status":"pending"}`, `{"status":"approved"}`, or
     /// `{"status":"denied"}`.
-    pub(super) async fn approval_status<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn approval_status<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [instance] = fields(machine_json(request, BODY_BYTES_MAX)?, ["instance"])?;
         let status = match self.auth.approval_status(&InstanceId::parse(&instance)?).await {
             Ok(Status::Pending) => "pending",
@@ -87,10 +82,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The pending instances of the query of an approval page, `{"query":"?instance=…&instance=…"}`, for the review of
     /// their owner: each one that is still pending, its set, and the options of the passkey assertion over the challenge
     /// of the set.
-    pub(super) async fn approval_review<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn approval_review<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
         let ids = instances(&query)?;
         let (access, _) = self.session(request).await?;
@@ -130,10 +122,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The denial of the set of a review by its owner, `{"set"}`: `{}` after its commit.
-    pub(super) async fn approval_deny<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn approval_deny<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [set] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["set"])?;
         let set = Set::parse(&set)?;
         let (access, _) = self.session(request).await?;
@@ -144,25 +133,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The grant request of an agent with no credential, `{"agent","deadline","permissions","reason","nonce","proof"}`,
     /// whose proof covers [`approval::ask_statement`] for the audience of the site: `{"request","expires"}` after its
     /// commit.
-    pub(super) async fn grant_request<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
-        let body = grant_body(machine_json(request, BODY_BYTES_MAX)?)?;
-        let text = |value: Option<Box<str>>| value.ok_or_else(refuse);
-        let agent = id(&text(body.agent)?)?;
-        let nonce = base64url(&text(body.nonce)?)?.try_into().map_err(|_| refuse())?;
-        let (proof, reason) = (base64url(&text(body.proof)?)?, text(body.reason)?);
+    pub(super) async fn grant_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let names = ["agent", "nonce", "proof", "reason"];
+        let ([agent, nonce, proof, reason], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
+        let (agent, proof) = (id(&agent)?, base64url(&proof)?);
+        let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let audiences = [auth::audience()];
-        let draft = Draft {
-            audiences: &audiences,
-            permissions: &body.permissions,
-            deadline: body.deadline.ok_or_else(refuse)?,
-            allowance: None,
-        };
         let ask = Ask {
             agent: &agent,
-            draft,
+            draft: Draft {
+                allowance: None,
+                ..body.draft(&audiences).ok_or_else(refuse)?
+            },
             reason: &reason,
             nonce: &nonce,
             proof: &proof,
@@ -178,10 +160,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The status of a grant request, for its agent: `{"status":"pending"}`, `{"status":"granted"}`, or
     /// `{"status":"denied"}`.
-    pub(super) async fn grant_request_status<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn grant_request_status<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [id] = fields(machine_json(request, BODY_BYTES_MAX)?, ["request"])?;
         let status = match self.auth.grant_request_status(&InstanceId::parse(&id)?).await {
             Ok(Status::Pending) => "pending",
@@ -194,10 +173,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The pending grant request for the review of its owner: the agent, its name, the reason, the deadline, the end of
     /// the request, the permissions that the agent asks for, and those that the owner holds now (`"held"`).
-    pub(super) async fn grant_request_review<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn grant_request_review<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
@@ -219,30 +195,19 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The approval of a grant request by its owner with a fresh user verification: `{"request"}` for the request, or
     /// `{"request","deadline","permissions"}` for a narrower grant. It gives the grant after its commit.
-    pub(super) async fn grant_request_approve<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
-        let body = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?)?;
-        let id = InstanceId::parse(&body.request.ok_or_else(refuse)?)?;
+    pub(super) async fn grant_request_approve<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let ([id], body) = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
+        let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
         let audiences = [auth::audience()];
-        let narrower = body.deadline.map(|deadline| Draft {
-            audiences: &audiences,
-            permissions: &body.permissions,
-            deadline,
-            allowance: body.allowance,
-        });
+        let narrower = body.draft(&audiences);
         let grant = self.auth.grant_request_approve(&access, &id, narrower.as_ref()).await;
         granted(&grant.map_err(problem)?)
     }
 
     /// The denial of a grant request by its owner, `{"request"}`: `{}` after its commit. The agent waits for the
     /// cool-down before its next request.
-    pub(super) async fn grant_request_deny<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn grant_request_deny<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
@@ -252,10 +217,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The approval of the set of the query `?set=…` by its owner, with the passkey assertion of the body:
     /// `{"instances":[…]}` after its commit, with each approved instance.
-    pub(super) async fn approval_approve<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn approval_approve<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let query = request.uri().query().unwrap_or_default();
         let set = query.split('&').find_map(|pair| pair.strip_prefix("set="));
         let set = Set::parse(set.ok_or_else(refuse)?)?;
@@ -341,11 +303,11 @@ fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::E
 /// The body of an approval request: the resource, the action, the type and its version, and the text of each value
 /// under the name of its field.
 struct ApprovalBody {
-    resource: Box<str>,
-    action: Box<str>,
-    kind: Box<str>,
+    resource: String,
+    action: String,
+    kind: String,
     version: u64,
-    values: Vec<(Box<str>, Box<str>)>,
+    values: Vec<(String, String)>,
 }
 
 impl ApprovalBody {
@@ -354,41 +316,31 @@ impl ApprovalBody {
     fn read(body: &[u8]) -> Result<Self, Problem> {
         let mut scratch = [Slot::EMPTY; 2 + MEMBERS_MAX as usize + FIELDS_MAX];
         let read = json::read(body, &REQUEST, Rfc8259, &mut scratch, |reader| {
-            let mut buffer = [0; HTTPS_BYTES_MAX];
-            let (mut resource, mut action, mut kind, mut version) = (None, None, None, None);
-            let mut values = Vec::new();
-            let mut members = reader.value().members()?;
-            while let Some((key, value)) = members.next()? {
-                if key == "resource" {
-                    resource = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
-                } else if key == "action" {
-                    action = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
-                } else if key == "type" {
-                    kind = Some(Box::<str>::from(value.str()?.decode(&mut buffer)?));
-                } else if key == "version" {
+            let (mut version, mut values) = (None, Vec::new());
+            let found = texts(reader.value(), ["resource", "action", "type"], |key, value| {
+                if *key == "version" {
                     version = Some(value.number()?.to_u64()?);
-                } else if key == "values" {
+                } else if *key == "values" {
                     let mut fields = value.members()?;
                     while let Some((name, value)) = fields.next()? {
-                        let name = Box::<str>::from(name.decode(&mut buffer)?);
-                        values.push((name, value.str()?.decode(&mut buffer)?.into()));
+                        values.push((text(&name)?, text(&value.str()?)?));
                     }
                 } else {
                     value.skip()?;
                 }
-            }
-            Ok((resource, action, kind, version, values))
+                Ok(())
+            })?;
+            Ok((found, version, values))
         });
-        match read.map_err(|_| refuse())? {
-            (Some(resource), Some(action), Some(kind), Some(version), values) => Ok(Self {
-                resource,
-                action,
-                kind,
-                version,
-                values,
-            }),
-            _ => Err(refuse()),
-        }
+        let (found, version, values) = read.map_err(|_| refuse())?;
+        let [resource, action, kind] = required(found)?;
+        Ok(Self {
+            resource,
+            action,
+            kind,
+            version: version.ok_or_else(refuse)?,
+            values,
+        })
     }
 
     /// The operation of the type `declared` with the values of the body in the order of its fields. The value of an
@@ -397,14 +349,14 @@ impl ApprovalBody {
         let index = |at: usize| approval::Error::Value(u8::try_from(at).unwrap_or(u8::MAX));
         let mut ordered = Vec::with_capacity(declared.fields().len());
         for (at, field) in declared.fields().iter().enumerate() {
-            let found = self.values.iter().position(|(name, _)| *name == field.name);
+            let found = self.values.iter().position(|(name, _)| **name == *field.name);
             let text = self.values.swap_remove(found.ok_or_else(|| index(at))?).1;
             ordered.push(match field.kind {
                 FieldKind::Amount { .. } | FieldKind::Count { .. } | FieldKind::Choice(_) | FieldKind::Time => {
                     FieldValue::Number(decimal(&text).ok_or_else(|| index(at))?)
                 }
                 FieldKind::Iban | FieldKind::Https | FieldKind::Resource | FieldKind::Text { .. } => {
-                    FieldValue::Text(text)
+                    FieldValue::Text(text.into())
                 }
             });
         }

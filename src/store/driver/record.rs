@@ -13,7 +13,7 @@ use crate::limits::Limits;
 use crate::store::journal::{Link, Mark};
 use crate::store::{Instance, Kind, Record, Sequence, audit_record, floor_key};
 use crate::time::{Reading, ReadingSource};
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, Key, OperationId, Proposal};
 
 /// The first item of the CBOR form of the mark record. Its number changes with the form.
 const FORM: &str = "rsauthnz.store.mark.3";
@@ -274,12 +274,12 @@ impl Floor {
                 Value::Unsigned(u64::from(duration.subsec_nanos())),
             ])
         };
-        let form = Value::Array(vec![
+        cbor::form([
             duration(self.estimate),
             self.bound.map_or(Value::Null, duration),
             Value::Unsigned(self.instance.0),
-        ]);
-        cbor::encode(&form, Limits::FORM).expect("the floor form has no map and no simple value")
+        ])
+        .into_vec()
     }
 }
 
@@ -313,11 +313,8 @@ pub(super) fn replay_floor(
 
 /// The audit of the driver's own commit of the action `action` at `now`.
 pub(super) fn audit(action: &str, now: Reading) -> Audit {
-    Audit {
-        actor: Principal::Workload(Id::new("rsauthnz", "driver").expect("the driver identifier is valid")),
-        action: Id::new("rsauthnz", action).expect("each action of the driver is a valid identifier"),
-        time: now,
-    }
+    let driver = Id::new("rsauthnz", "driver").expect("the driver identifier is valid");
+    Audit::of(Principal::Workload(driver), action, now)
 }
 
 /// The proposal of the driver's own commit `id` of the action `action` at `now`, with no change yet.
@@ -342,19 +339,7 @@ fn replace(
     };
     let next = AuthorityVersion::new(owner(), &counter.checked_add(1)?.to_be_bytes()).ok()?;
     let mut proposal = proposal(id, action, now, limits);
-    let read = match version {
-        Some(version) => Dependency::Version(key.clone(), version.clone()),
-        None => Dependency::Absent(key.clone()),
-    };
-    proposal.read(read).ok()?;
-    proposal
-        .change(Change::Write {
-            key: key.clone(),
-            version: next.clone(),
-            end: None,
-            data,
-        })
-        .ok()?;
+    proposal.write(key.clone(), version, next.clone(), None, data).ok()?;
     Some((proposal, next))
 }
 

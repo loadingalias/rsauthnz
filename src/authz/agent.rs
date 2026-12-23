@@ -77,7 +77,7 @@ pub async fn check_agent<S: Store>(
     policy: &(impl Policy + ?Sized),
     now: Reading,
 ) -> Result<Granted, Failure<S::Error>> {
-    let latest = now.latest().map_err(Error::Time)?;
+    let latest = now.latest()?;
     let artifact = evidence.artifact().ok_or(Error::Principal)?;
     let claims = artifact.claims();
     let Subject::Agent { agent, owner, .. } = &claims.subject else {
@@ -85,7 +85,7 @@ pub async fn check_agent<S: Store>(
     };
     (claims.purpose == grant::purpose() || claims.purpose == bridge::purpose()).ok_or(Error::Principal)?;
     (claims.issuer == grants.authority).ok_or(Error::Issuer)?;
-    let identity_key = grants.agents.identity_key(agent);
+    let identity_key = grants.agents.agent_key(agent);
     let grant_key = grant::key(&grants.authority, owner, agent);
     let retired_key = crate::retire::key(&grants.authority);
     let anchor_key = grants.agents.anchor_key(owner);
@@ -313,7 +313,7 @@ impl Granted {
     ) -> Result<(), Failure<S::Error>> {
         (*action == self.action && *resource == self.resource).ok_or(Error::Permission)?;
         (*policy.version() == self.policy).ok_or(Error::Policy)?;
-        (now.latest().map_err(Error::Time)? < self.deadline).ok_or(Error::Expired)?;
+        (now.latest()? < self.deadline).ok_or(Error::Expired)?;
         let joined = [&self.identity.0, &self.grant.0, &self.retired.0, &self.anchor.0];
         let ([identity, grant, retired, anchor], held) =
             step::reread(store, joined, &self.reads).await.map_err(Failure::Store)?;
@@ -378,7 +378,7 @@ impl Granted {
         cost: u64,
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
-        let earliest = now.earliest().map_err(Error::Time)?;
+        let earliest = now.earliest()?;
         let permission = (&self.resource, &self.action);
         let own = self
             .budget
@@ -468,12 +468,10 @@ impl Granted {
         (deadline <= grant::DEADLINE_MAX).ok_or(Error::HoldDeadline)?;
         let charge = self.charges.first().ok_or(Error::Transition(transition::Error::Cost))?;
         let end = self.charges.iter().map(|charge| charge.end).min().unwrap_or(charge.end);
-        let asked = now.earliest().map_err(Error::Time)?.saturating_add(deadline);
+        let asked = now.earliest()?.saturating_add(deadline);
         let deadline = Duration::from_secs(asked.min(end).min(self.deadline).as_secs());
-        (deadline > now.latest().map_err(Error::Time)?).ok_or(Error::HoldDeadline)?;
-        let mut proposal = self
-            .propose(operation.clone(), request, now)
-            .map_err(Error::Transition)?;
+        (deadline > now.latest()?).ok_or(Error::HoldDeadline)?;
+        let mut proposal = self.propose(operation.clone(), request, now)?;
         let hold = Hold {
             operation,
             agent: self.agent.clone(),

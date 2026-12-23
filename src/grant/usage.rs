@@ -7,16 +7,15 @@ use core::cmp::Ordering;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use super::{Error, Failure, Grants, encode, read};
+use super::{Error, Failure, Grants, read};
 use crate::authz::Granted;
 use crate::cbor::{self, Value};
-use crate::crypto;
 use crate::id::{Agent, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
 use crate::store::driver::{Plan, Stamp};
 use crate::store::{Record, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, Dependency, Key, OperationId, Proposal};
 
 /// The granularity of last use of [`Usage::default`]: 5 minutes.
 pub const GRANULARITY_DEFAULT: Duration = Duration::from_secs(300);
@@ -156,41 +155,24 @@ impl Grants {
         let version = AuthorityVersion::new(self.authority.clone(), &coordinate)
             .expect("a coordinate of at most 24 bytes is valid");
         let current = read(store, &key).await?;
-        let read = match &current {
-            None => Dependency::Absent(key.clone()),
-            Some(record) => match record.version.compare(&version) {
-                Ok(Ordering::Less) => Dependency::Version(key.clone(), record.version.clone()),
-                Ok(_) => return Ok(None),
-                Err(_) => return Err(Error::Record.into()),
-            },
-        };
+        let previous = current.as_ref().map(|record| &record.version);
+        if let Some(previous) = previous
+            && previous.compare(&version).map_err(|_| Error::Record)? != Ordering::Less
+        {
+            return Ok(None);
+        }
         let request = Value::Array(vec![
             Value::Bytes(grant.as_bytes()),
             last_use.revision.to_cbor(),
             Value::Unsigned(window),
         ]);
-        let form = encode(&[Value::Text(FORM), request.clone()]);
-        let operation = OperationId::new(&crypto::sha256(&form)).expect("a digest of 32 bytes is a valid identity");
-        let audit = Audit {
-            actor: Principal::Agent(last_use.agent.clone()),
-            action: Id::new("rsauthnz", USE).expect("the action is a valid identifier"),
-            time: now,
-        };
-        let mut proposal = Proposal::start(operation, audit, &request, self.limits).map_err(Error::Transition)?;
+        let operation = OperationId::of([Value::Text(FORM), request.clone()]);
+        let audit = Audit::of(Principal::Agent(last_use.agent.clone()), USE, now);
+        let mut proposal = Proposal::start(operation, audit, &request, self.limits)?;
         proposal.attribute(last_use.owner.clone());
-        [Dependency::Version(grant.clone(), at.clone()), read]
-            .into_iter()
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
-        let data = encode(&[Value::Text(FORM), last_use.revision.to_cbor(), Value::Unsigned(window)]);
-        proposal
-            .change(Change::Write {
-                key,
-                version,
-                end: Some(last_use.ends),
-                data: data.into_boxed_slice(),
-            })
-            .map_err(Error::Transition)?;
+        proposal.read(Dependency::Version(grant.clone(), at.clone()))?;
+        let data = cbor::form([Value::Text(FORM), last_use.revision.to_cbor(), Value::Unsigned(window)]);
+        proposal.write(key, previous, version, Some(last_use.ends), data)?;
         Ok(Some((proposal, Plan::default())))
     }
 }

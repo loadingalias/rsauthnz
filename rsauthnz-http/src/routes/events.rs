@@ -13,7 +13,7 @@
 //! | `409` | A second stream |
 //! | `429` | A verification less than [`VERIFY_INTERVAL`] after the last one |
 
-use http::{Method, Request, Response, StatusCode, Uri};
+use http::{Method, Request, StatusCode, Uri};
 use rsauthnz::auth;
 use rsauthnz::event::{
     Change, Config, Delivery, EVENTS_MAX, Error, Receiver, SUBJECT_MEMBERS, Status, Stream, TYPES, VERIFY_INTERVAL,
@@ -21,9 +21,9 @@ use rsauthnz::event::{
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Kind, Profile::Rfc8259, Slot, Value};
 
-use super::{BODY_BYTES_MAX, Routes, problem, reply, status, text, texts};
+use super::{Answer, BODY_BYTES_MAX, Routes, problem, reply, status, text, texts};
 use crate::bridge::bearer_token;
-use crate::{Problem, json as json_reply, machine_json};
+use crate::{json as json_reply, machine_json};
 
 /// The path of the metadata of the transmitter, which names each other path.
 pub const TRANSMITTER_METADATA: &str = "/.well-known/ssf-configuration";
@@ -136,7 +136,7 @@ fn asked(body: &[u8]) -> Result<Asked, json::Error> {
 }
 
 /// The answer to a request that an [`Auth`](rsauthnz::auth::Auth) refused.
-fn refused<E>(error: auth::Error<E>) -> Result<Response<Vec<u8>>, Problem> {
+fn refused<E>(error: auth::Error<E>) -> Answer {
     let auth::Error::Event(error) = error else {
         return Err(problem(error));
     };
@@ -152,7 +152,7 @@ fn refused<E>(error: auth::Error<E>) -> Result<Response<Vec<u8>>, Problem> {
 
 impl<S: Store + Journal + Clone> Routes<S> {
     /// `GET /.well-known/ssf-configuration`: the metadata of the transmitter, or `404` for a site with no receiver.
-    pub(super) fn transmitter_metadata(&self) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) fn transmitter_metadata(&self) -> Answer {
         if let Err(error @ auth::Error::Event(Error::Off)) = self.auth.event_receiver(&[]) {
             return refused(error);
         }
@@ -169,7 +169,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The answer of the endpoint of `request`, or `GET /ssf/keys`: the JWK set of the keys that sign the events.
-    pub(super) async fn transmit<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn transmit<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let (method, uri) = (request.method(), request.uri());
         if (uri.path(), method) == (KEYS, &Method::GET) {
             let keys = self.auth.event_keys().await;
@@ -195,7 +195,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         method: &Method,
         uri: &Uri,
         body: &[u8],
-    ) -> Result<Result<Response<Vec<u8>>, Problem>, auth::Error<<S as Store>::Error>> {
+    ) -> Result<Answer, auth::Error<<S as Store>::Error>> {
         let bad = || auth::Error::Event(Error::Config);
         let unknown = || auth::Error::Event(Error::Unknown);
         let (path, asked) = (uri.path(), asked(body).map_err(|_| bad())?);

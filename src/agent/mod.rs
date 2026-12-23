@@ -81,9 +81,7 @@ use crate::session::Access;
 use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{
-    self, Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery,
-};
+use crate::transition::{self, Audit, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery};
 use crate::{credential, grant, jose, text, trust};
 
 mod child;
@@ -588,13 +586,14 @@ impl Rotation {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn statement(agent: &Id<Agent>, old: &[u8; KEY_BYTES], new: &[u8; KEY_BYTES], generation: u64) -> Vec<u8> {
-        encode(&[
+        cbor::form([
             Value::Text(ROTATION_FORM),
             agent.to_cbor(),
             Value::Bytes(&crypto::sha256(old)),
             Value::Bytes(&crypto::sha256(new)),
             Value::Unsigned(generation),
         ])
+        .into_vec()
     }
 }
 
@@ -855,7 +854,7 @@ impl Identity {
     /// name, created, anchor]`.
     pub(crate) fn form(&self) -> Box<[u8]> {
         match &self.holder {
-            Holder::Key(key) => encode(&[
+            Holder::Key(key) => cbor::form([
                 Value::Text(AGENT_FORM),
                 self.owner.to_cbor(),
                 Value::Bytes(&**key),
@@ -864,7 +863,7 @@ impl Identity {
                 workload_form(self.workload.as_ref()),
                 self.anchor.to_cbor(),
             ]),
-            Holder::Client(client) => encode(&[
+            Holder::Client(client) => cbor::form([
                 Value::Text(CLIENT_FORM),
                 self.owner.to_cbor(),
                 Value::Text(client),
@@ -873,7 +872,6 @@ impl Identity {
                 self.anchor.to_cbor(),
             ]),
         }
-        .into_boxed_slice()
     }
 
     /// The identity of `agent` in the record `record`, or `None` for another form within `limits`. The generation is
@@ -917,7 +915,7 @@ impl Identity {
             name: (*name).into(),
             workload,
             created: Duration::from_secs(*created),
-            generation: u64::from_be_bytes(*record.version.coordinate().first_chunk::<8>()?),
+            generation: record.version.count()?,
             version: record.version.clone(),
             anchor: AuthorityVersion::from_cbor(anchor).ok()?,
         })
@@ -987,7 +985,7 @@ impl Pending {
                     decided.as_ref().map_or(Value::Null, Decided::form),
                 ])
             });
-        encode(&[
+        cbor::form([
             Value::Text(REQUEST_FORM),
             Value::Bytes(&self.check),
             Value::Bytes(&self.device),
@@ -1003,7 +1001,6 @@ impl Pending {
             workload_form(self.workload.as_ref()),
             self.asked.as_ref().map_or(Value::Null, FirstGrant::form),
         ])
-        .into_boxed_slice()
     }
 
     /// The request of the record `record`, or `None` for another form within `limits`. A request of the earlier form
@@ -1173,13 +1170,13 @@ impl Agents {
             let valid =
                 !reason.is_empty() && reason.len() <= crate::approval::TEXT_BYTES_MAX && text::check(reason).is_ok();
             valid.ok_or(Error::Reason)?;
-            self.grants().deadline(&grant.draft(), now).map_err(Error::Grant)?;
+            self.grants().deadline(&grant.draft(), now)?;
         }
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let end = now
             .estimate()
             .checked_add(ENROLLMENT_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let code = UserCode::random(random);
         let device = cleared(|| DeviceCode::from_bytes(draw(random)));
         let agent = self.new_agent(random);
@@ -1205,21 +1202,9 @@ impl Agents {
             Value::Bytes(request.as_bytes()),
             now,
         )?;
-        proposal
-            .read(Dependency::Absent(request.clone()))
-            .map_err(Error::Transition)?;
         let version = self.version(1, &device.digest());
-        proposal
-            .change(Change::Write {
-                key: request.clone(),
-                version: version.clone(),
-                end: Some(end),
-                data: pending.form(),
-            })
-            .map_err(Error::Transition)?;
-        proposal
-            .prepare(Prepared::new(device.as_bytes().to_vec(), request, version))
-            .map_err(Error::Transition)?;
+        proposal.write(request.clone(), None, version.clone(), Some(end), pending.form())?;
+        proposal.prepare(Prepared::new(device.as_bytes().to_vec(), request, version))?;
         Ok((proposal, Plan::default(), Started { code, agent }))
     }
 
@@ -1304,12 +1289,12 @@ impl Agents {
             Value::Bytes(key.as_bytes()),
             now,
         )?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
+        fresh.gate(&mut proposal)?;
         proposal.until(record.end.ok_or(Error::Record)?);
         let end = now
             .estimate()
             .checked_add(ENROLLMENT_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let redirect = pending
             .loopback
             .is_some()
@@ -1325,9 +1310,7 @@ impl Agents {
         ));
         let version = self.rewrite(&mut proposal, key.clone(), &record, &pending, Some(end))?;
         if let Some(redirect) = redirect {
-            proposal
-                .prepare(Prepared::new(redirect.as_bytes().to_vec(), key, version))
-                .map_err(Error::Transition)?;
+            proposal.prepare(Prepared::new(redirect.as_bytes().to_vec(), key, version))?;
         }
         let checked = Checked::new(&proposal, Some(pending.loopback));
         Ok((proposal, Plan::default(), checked))
@@ -1384,11 +1367,8 @@ impl Agents {
         let route = Route::of(pending.loopback.is_some(), pending.workload.is_some());
         let request = Value::Array(vec![Value::Bytes(key.as_bytes()), pending.agent.to_cbor()]);
         let mut proposal = self.proposal(operation, Principal::Human(owner.clone()), ENROLL, request, now)?;
-        proposal.read(epoch.dependency()).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        proposal.read(epoch.dependency())?;
+        proposal.end(key, record.version)?;
         proposal.until(record.end.ok_or(Error::Record)?);
         let anchor = self.anchor(store, owner, driver).await?;
         let enrolled = Identity {
@@ -1402,8 +1382,7 @@ impl Agents {
             version: self.version(1, &crypto::sha256(&*pending.key)),
             anchor: anchor.version().clone(),
         };
-        self.bind(&mut proposal, &enrolled, route, &anchor)
-            .map_err(Error::Transition)?;
+        self.bind(&mut proposal, &enrolled, route, &anchor)?;
         if let Some(grant) = grant {
             self.first(store, owner, &enrolled.agent, grant, now, driver, &mut proposal)
                 .await?;
@@ -1441,11 +1420,8 @@ impl Agents {
         let request = Value::Bytes(key.as_bytes());
         let actor = Principal::Human(actor.clone());
         let mut proposal = self.proposal(OperationId::random(random), actor, DECLINE, request, now)?;
-        access.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        access.gate(&mut proposal)?;
+        proposal.end(key, record.version)?;
         let checked = Checked::new(&proposal, Some(()));
         Ok((proposal, Plan::default(), checked))
     }
@@ -1499,22 +1475,16 @@ impl Agents {
         let actor = Principal::Agent(rotation.agent.clone());
         let mut proposal = self.proposal(operation, actor, ROTATE, request, now)?;
         proposal.attribute(identity.owner.clone());
-        for read in [
-            Dependency::Version(key.clone(), record.version.clone()),
-            Dependency::Version(anchor_key, anchor.version),
-        ] {
-            proposal.read(read).map_err(Error::Transition)?;
-        }
+        proposal.read(Dependency::Version(anchor_key, anchor.version))?;
         identity.version = self.next(&record.version, &crypto::sha256(&*rotation.key))?;
         identity.holder = Holder::Key(rotation.key.clone());
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: identity.version.clone(),
-                end: None,
-                data: identity.form(),
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(
+            key.clone(),
+            Some(&record.version),
+            identity.version.clone(),
+            None,
+            identity.form(),
+        )?;
         proposal.event(
             Type::CredentialChange,
             &[
@@ -1561,7 +1531,7 @@ impl Agents {
         let actor = Principal::Human(owner.clone());
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), actor, REVOKE, request, now)?;
-        access.gate(&mut proposal).map_err(Error::Transition)?;
+        access.gate(&mut proposal)?;
         self.end(store, &identity, record, &mut proposal).await?;
         Ok((proposal, Plan::default()))
     }
@@ -1577,33 +1547,23 @@ impl Agents {
     ) -> Result<(), Failure<S::Error>> {
         let (owner, agent) = (&identity.owner, &identity.agent);
         let key = self.agent_key(agent);
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        proposal.end(key, record.version)?;
         let grant = grant::key(&self.authority, owner, agent);
         let entry = grant::entry_key(&self.authority, owner, agent);
         let records = store.read_keys([&grant, &entry]).await.map_err(Failure::Store)?;
         if let Some(record) = &records[0] {
             let parsed = Grant::parse(record, self.limits).ok_or(Error::Record)?;
-            self.grants()
-                .free(store, &parsed, proposal)
-                .await
-                .map_err(grant_failure)?;
+            self.grants().free(store, &parsed, proposal).await?;
         }
         for (key, record) in [grant, entry].into_iter().zip(records) {
             if let Some(record) = record {
-                proposal
-                    .read(Dependency::Version(key.clone(), record.version))
-                    .map_err(Error::Transition)?;
-                proposal.change(Change::End(key)).map_err(Error::Transition)?;
+                proposal.end(key, record.version)?;
             }
         }
         proposal.event(Type::AgentRevoked, &[("user", owner), ("application", agent)]);
         Ok(())
     }
 
-    /// The key of the identity record of `agent`, which a grant check reads.
     /// The grants of the agents of this authority.
     fn grants(&self) -> Grants {
         Grants::new(self.authority.clone(), self.limits)
@@ -1625,22 +1585,17 @@ impl Agents {
         driver: &mut Driver,
         proposal: &mut Proposal,
     ) -> Result<Grant, Failure<S::Error>> {
-        let first = self
+        Ok(self
             .grants()
             .first(store, owner, agent, grant, now, driver, proposal)
-            .await;
-        first.map_err(grant_failure)
-    }
-
-    pub(crate) fn identity_key(&self, agent: &Id<Agent>) -> Key {
-        self.agent_key(agent)
+            .await?)
     }
 
     /// The client agent of the OAuth client `client` for `owner`. Its identifier derives from the authority, the owner,
     /// and the client, so each owner has one client agent for each client, and a token request finds it with one
     /// keyed read.
     pub(crate) fn client_agent(&self, owner: &Id<Human>, client: &str) -> Id<Agent> {
-        let form = encode(&[
+        let form = cbor::form([
             Value::Text(CLIENT_AGENT_FORM),
             self.authority.to_cbor(),
             owner.to_cbor(),
@@ -1707,7 +1662,7 @@ impl Agents {
         code: &UserCode,
         now: Reading,
     ) -> Result<(Key, Record, Pending), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let key = self.request_key(code);
         let record = read(store, &key).await?.ok_or(Error::Request)?;
         (latest < record.end.ok_or(Error::Record)?).ok_or(Error::Expired)?;
@@ -1755,24 +1710,14 @@ impl Agents {
     ) -> Result<AuthorityVersion, Error> {
         let data = pending.form();
         let version = self.next(&record.version, &crypto::sha256(&data))?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key,
-                version: version.clone(),
-                end,
-                data,
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(key, Some(&record.version), version.clone(), end, data)?;
         Ok(version)
     }
 
     /// The key of the request of `code`: [`Kind::AgentEnrollment`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.agent.enrollment.2", authority, locator]`, where `locator` is the first 4 letters of the code.
     fn request_key(&self, code: &UserCode) -> Key {
-        Kind::AgentEnrollment.form_key(&[
+        Kind::AgentEnrollment.form_key([
             Value::Text(REQUEST_FORM),
             self.authority.to_cbor(),
             Value::Bytes(code.locator()),
@@ -1823,28 +1768,17 @@ impl Agents {
         match anchor {
             Anchor::Current(version) => proposal.read(Dependency::Version(anchor_key, version.clone()))?,
             Anchor::New(version) => {
-                proposal.read(Dependency::Absent(anchor_key.clone()))?;
-                let data = encode(&[Value::Text(ANCHOR_FORM), identity.owner.to_cbor()]).into_boxed_slice();
-                let write = Change::Write {
-                    key: anchor_key,
-                    version: version.clone(),
-                    end: None,
-                    data,
-                };
-                proposal.change(write)?;
+                let data = cbor::form([Value::Text(ANCHOR_FORM), identity.owner.to_cbor()]);
+                proposal.write(anchor_key, None, version.clone(), None, data)?;
             }
         }
-        let key = self.agent_key(&identity.agent);
-        proposal.read(match previous {
-            Some([version, _]) => Dependency::Version(key.clone(), version.clone()),
-            None => Dependency::Absent(key.clone()),
-        })?;
-        proposal.change(Change::Write {
-            key,
-            version: identity.version.clone(),
-            end: None,
-            data: identity.form(),
-        })?;
+        proposal.write(
+            self.agent_key(&identity.agent),
+            previous.map(|[version, _]| version),
+            identity.version.clone(),
+            None,
+            identity.form(),
+        )?;
         // The end or a change of the grant of a parent ends its children, so a receiver of events must know the parent.
         let parent = match &proposal.audit().actor {
             Principal::Agent(parent) if route == Route::Child => parent.to_string(),
@@ -1899,8 +1833,8 @@ impl Agents {
                 if let Some(dead) = &dead {
                     driver.observe(&dead.version);
                 }
-                let stamp = driver.allocate().map_err(Error::Driver)?;
-                let owner = crypto::sha256(&encode(&[Value::Text(ANCHOR_FORM), owner.to_cbor()]));
+                let stamp = driver.allocate()?;
+                let owner = crypto::sha256(&cbor::form([Value::Text(ANCHOR_FORM), owner.to_cbor()]));
                 let coordinate = [&*stamp.to_bytes(), owner.as_slice()].concat();
                 Anchor::New(
                     AuthorityVersion::new(self.authority.clone(), &coordinate)
@@ -1936,36 +1870,27 @@ impl Agents {
         let actor = Principal::Human(owner.clone());
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), actor, STOP, request, now)?;
-        access.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        access.gate(&mut proposal)?;
+        proposal.end(key, record.version)?;
         proposal.event(Type::AgentsStopped, &[("user", owner)]);
         Ok((proposal, Plan::default()))
     }
 
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.agent.4", authority, agent]`.
-    fn agent_key(&self, agent: &Id<Agent>) -> Key {
-        Kind::Agent.form_key(&[Value::Text(AGENT_FORM), self.authority.to_cbor(), agent.to_cbor()])
+    pub(crate) fn agent_key(&self, agent: &Id<Agent>) -> Key {
+        Kind::Agent.form_key([Value::Text(AGENT_FORM), self.authority.to_cbor(), agent.to_cbor()])
     }
 
-    /// The version of a record of the authority: a counter, then the identity of the new state. The identity makes each
-    /// version unique, so a proposal from before a restore never finds an equal version of another state.
+    /// The version `count` of a record of the authority, with the identity `identity` of the new state.
     fn version(&self, count: u64, identity: &[u8; 32]) -> AuthorityVersion {
-        AuthorityVersion::new(
-            self.authority.clone(),
-            &[count.to_be_bytes().as_slice(), identity].concat(),
-        )
-        .expect("a coordinate of 40 bytes is valid")
+        AuthorityVersion::counted(self.authority.clone(), count, identity)
     }
 
     /// The version after `read`, with the identity `identity`.
     fn next(&self, read: &AuthorityVersion, identity: &[u8; 32]) -> Result<AuthorityVersion, Error> {
-        let count = read.coordinate().first_chunk::<8>().ok_or(Error::Record)?;
-        let count = u64::from_be_bytes(*count).checked_add(1).ok_or(Error::Record)?;
-        Ok(self.version(count, identity))
+        let count = read.count().and_then(|count| count.checked_add(1));
+        Ok(self.version(count.ok_or(Error::Record)?, identity))
     }
 
     /// A proposal of `actor` for `action` on `request`. Its request is `[authority, request]`, so one operation identity
@@ -1978,21 +1903,9 @@ impl Agents {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, Error> {
-        let audit = Audit {
-            actor,
-            action: Id::new("rsauthnz", action).expect("each action of this module is a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(actor, action, now);
         let request = Value::Array(vec![self.authority.to_cbor(), request]);
         Proposal::start(operation, audit, &request, self.limits).map_err(Error::Transition)
-    }
-}
-
-/// The failure of an agent operation for the failure `failure` of a grant operation.
-fn grant_failure<E>(failure: grant::Failure<E>) -> Failure<E> {
-    match failure {
-        grant::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
-        grant::Failure::Store(error) => Failure::Store(error),
     }
 }
 
@@ -2008,12 +1921,6 @@ fn draw<const N: usize>(random: &mut ChaCha20Rng) -> [u8; N] {
     let mut bytes = [0; N];
     random.fill_bytes(&mut bytes);
     bytes
-}
-
-/// The canonical CBOR form of the array `items`.
-fn encode(items: &[Value<'_>]) -> Vec<u8> {
-    cbor::encode(&Value::Array(items.to_vec()), Limits::FORM)
-        .expect("the forms of this module have no map and no simple value")
 }
 
 /// The keyed read of `key`.
@@ -2096,6 +2003,17 @@ pub enum Error {
     Grant(grant::Error),
 }
 
+crate::store::converts! {
+    Error:
+        Time(TimeError),
+        Transition(transition::Error),
+        Driver(driver::Error),
+        Trust(trust::Error),
+        Token(jose::Error),
+        Credential(credential::Error),
+        Grant(grant::Error),
+}
+
 impl Recover for Error {
     /// Make a new request, or read the current state again, when the enrollment request changes.
     fn recovery(&self) -> Recovery {
@@ -2173,5 +2091,5 @@ pub type Failure<E> = crate::store::Failure<Error, E>;
 /// The key of the anchor record of the agents of `owner` under `authority`: [`Kind::Agent`] with the SHA-256 digest of
 /// the canonical CBOR form `["rsauthnz.agent.anchor.1", authority, owner]`. A one stop of the owner writes it.
 pub(crate) fn anchor_key(authority: &Id<Authority>, owner: &Id<Human>) -> Key {
-    Kind::Agent.form_key(&[Value::Text(ANCHOR_FORM), authority.to_cbor(), owner.to_cbor()])
+    Kind::Agent.form_key([Value::Text(ANCHOR_FORM), authority.to_cbor(), owner.to_cbor()])
 }

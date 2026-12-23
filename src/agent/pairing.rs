@@ -14,7 +14,7 @@ use core::time::Duration;
 use rscodec::hex;
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use super::{Agents, Error, Failure, Holder, Identity, KEY_BYTES, Route, base64url, encode, members, name_valid, read};
+use super::{Agents, Error, Failure, Holder, Identity, KEY_BYTES, Route, base64url, members, name_valid, read};
 use crate::account::Fresh;
 use crate::account::generation::Epoch;
 use crate::cbor::{self, Value};
@@ -26,7 +26,7 @@ use crate::limits::Limits;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{Change, Dependency, Key, OperationId, Prepared, Proposal};
+use crate::transition::{Key, OperationId, Prepared, Proposal};
 
 /// The random bytes of a pairing code: 128 bits.
 pub const PAIRING_CODE_BYTES: usize = 16;
@@ -183,11 +183,11 @@ impl Agents {
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan), Error> {
         let secret = self.pairing.as_deref().ok_or(Error::PairingKey)?;
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let end = now
             .estimate()
             .checked_add(PAIRING_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let owner = fresh.account();
         let domain = self.domain(OFFER_FORM);
         let (code, key) = cleared(|| {
@@ -199,30 +199,17 @@ impl Agents {
         let actor = Principal::Human(owner.clone());
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), actor, OFFER, request, now)?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
+        fresh.gate(&mut proposal)?;
         let grant = grant.map_or(Value::Null, Decided::form);
-        let data = encode(&[
+        let data = cbor::form([
             Value::Text(GRANT_OFFER_FORM),
             owner.to_cbor(),
             fresh.epoch.form(),
             grant,
         ]);
-        let data = data.into_boxed_slice();
         let version = self.version(1, &crypto::sha256(&data));
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: Some(end),
-                data,
-            })
-            .map_err(Error::Transition)?;
-        proposal
-            .prepare(Prepared::new(text, key, version))
-            .map_err(Error::Transition)?;
+        proposal.write(key.clone(), None, version.clone(), Some(end), data)?;
+        proposal.prepare(Prepared::new(text, key, version))?;
         Ok((proposal, Plan::default()))
     }
 
@@ -256,7 +243,7 @@ impl Agents {
     ) -> Result<(Proposal, Plan, Identity), Failure<S::Error>> {
         let secret = self.pairing.as_deref().ok_or(Error::PairingKey)?;
         name_valid(&pairing.name)?;
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let domain = self.domain(OFFER_FORM);
         let key = cleared(|| offer_key(secret, &domain, &pairing.code));
         let record = read(store, &key).await?.ok_or(Error::Offer)?;
@@ -282,14 +269,10 @@ impl Agents {
         let request = Value::Array(vec![Value::Bytes(key.as_bytes()), identity.agent.to_cbor()]);
         let actor = Principal::Human(identity.owner.clone());
         let mut proposal = self.proposal(operation, actor, PAIR, request, now)?;
-        proposal.read(epoch.dependency()).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        proposal.read(epoch.dependency())?;
+        proposal.end(key, record.version)?;
         proposal.until(end);
-        self.bind(&mut proposal, &identity, Route::Pairing, &anchor)
-            .map_err(Error::Transition)?;
+        self.bind(&mut proposal, &identity, Route::Pairing, &anchor)?;
         if let Some(grant) = &grant {
             self.first(
                 store,
@@ -339,16 +322,15 @@ impl Agents {
     }
 
     /// The domain `["form", authority]` of a keyed digest of this module.
-    fn domain(&self, form: &str) -> Vec<u8> {
-        encode(&[Value::Text(form), self.authority.to_cbor()])
+    fn domain(&self, form: &str) -> Box<[u8]> {
+        cbor::form([Value::Text(form), self.authority.to_cbor()])
     }
 }
 
 /// The key of the offer of `code`: [`Kind::AgentEnrollment`] with the keyed digest under `secret` of the offer domain
 /// `domain` and the code. Only a holder of the secret finds an offer, or makes one whose code it knows.
 fn offer_key(secret: &SecretBytes<32>, domain: &[u8], code: &PairingCode) -> Key {
-    let digest = crypto::blake3_keyed(secret.as_bytes(), &[domain, code.0.as_bytes()]);
-    Kind::AgentEnrollment.key(&digest).expect("a key of 33 bytes is valid")
+    Kind::AgentEnrollment.hash_key(&crypto::blake3_keyed(secret.as_bytes(), &[domain, code.0.as_bytes()]))
 }
 
 /// The owner and the account revision of the offer record `record`, `["rsauthnz.agent.pairing.1", owner, epoch]`, or

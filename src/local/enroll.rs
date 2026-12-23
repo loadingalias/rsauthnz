@@ -29,7 +29,7 @@ use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
 
-use super::{Authority, CLI_LIFETIME, Error, Failure, Offer, Reissue, cli, encode, read};
+use super::{Authority, CLI_LIFETIME, Error, Failure, Offer, Reissue, cli, read};
 use crate::account::{
     Fresh,
     generation::{Epoch, Revision},
@@ -49,7 +49,7 @@ use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
 use crate::text;
 use crate::time::{Reading, TimeError};
-use crate::transition::{Change, Dependency, Key, OperationId, Prepared, Proposal};
+use crate::transition::{Key, OperationId, Prepared, Proposal};
 use core::num::NonZeroUsize;
 
 /// The lifetime of an enrollment request: 10 minutes. An approval gives the CLI the same time again to finish.
@@ -154,31 +154,23 @@ impl Finish<'_> {
         let end = record.end.ok_or(Error::Record)?;
         let form = Value::Array(vec![Value::Bytes(request.as_bytes()), Value::Bytes(&self.holder)]);
         let mut proposal = authority.proposal(operation, &self.account, BIND, form, self.now)?;
-        proposal.read(self.epoch.dependency()).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(request.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(request)).map_err(Error::Transition)?;
+        proposal.read(self.epoch.dependency())?;
+        proposal.end(request, record.version)?;
         proposal.until(end);
-        self.draft.record(&mut proposal).map_err(Error::Transition)?;
+        self.draft.record(&mut proposal)?;
         let key = authority.account_binding(&self.account, self.serial);
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
         let data = authority.account_form(&self.epoch, self.expires, &self.holder, self.draft.unsigned());
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: authority.version(&self.serial.0.to_bytes()),
-                end: Some(Duration::from_secs(self.expires)),
-                data,
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(
+            key.clone(),
+            None,
+            authority.version(&self.serial.0.to_bytes()),
+            Some(Duration::from_secs(self.expires)),
+            data,
+        )?;
         let credential = self
             .draft
-            .finish(signature, &mut SignatureBudget::new(&authority.limits))
-            .map_err(Error::Credential)?;
-        proposal.prepare(credential).map_err(Error::Transition)?;
+            .finish(signature, &mut SignatureBudget::new(&authority.limits))?;
+        proposal.prepare(credential)?;
         proposal.credential(("user", &self.account), "cli", "create");
         let mut plan = Plan {
             anchors: vec![(key, Role::Cli(self.account.clone()))],
@@ -192,34 +184,24 @@ impl Finish<'_> {
             expires: Duration::from_secs(self.expires),
         };
         let key = device_key(&prefix, device.serial);
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: authority.version(&self.serial.0.to_bytes()),
-                end: Some(device.expires),
-                data: encode(&[Value::Text(&device.name), Value::Bytes(&device.fingerprint)]).into_boxed_slice(),
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(
+            key.clone(),
+            None,
+            authority.version(&self.serial.0.to_bytes()),
+            Some(device.expires),
+            cbor::form([Value::Text(&device.name), Value::Bytes(&device.fingerprint)]),
+        )?;
         plan.anchors.push((key, Role::AccountState(self.account.clone())));
         if let Some((key, version)) = self.capacity.expired {
-            proposal
-                .read(Dependency::Version(key.clone(), version))
-                .map_err(Error::Transition)?;
-            proposal.change(Change::End(key)).map_err(Error::Transition)?;
+            proposal.end(key, version)?;
         }
-        self.capacity
-            .revision
-            .write(
-                &self.account,
-                authority.version(&self.serial.0.to_bytes()),
-                Box::default(),
-                &mut proposal,
-                &mut plan,
-            )
-            .map_err(Error::Transition)?;
+        self.capacity.revision.write(
+            &self.account,
+            authority.version(&self.serial.0.to_bytes()),
+            Box::default(),
+            &mut proposal,
+            &mut plan,
+        )?;
         Ok((proposal, plan))
     }
 }
@@ -263,7 +245,7 @@ impl Pending {
                     .map_or(Value::Null, |digest| Value::Bytes(digest)),
             ])
         });
-        encode(&[
+        cbor::form([
             Value::Text(REQUEST_FORM),
             Value::Bytes(&self.check),
             Value::Bytes(&self.device),
@@ -276,7 +258,6 @@ impl Pending {
             Value::Unsigned(self.attempts),
             approved,
         ])
-        .into_boxed_slice()
     }
 
     /// Checks that `code`, `device`, and `redirect` are the codes of this request, for its CLI. A loopback request
@@ -354,7 +335,7 @@ impl Authority {
     ) -> Result<(Proposal, Plan, UserCode), Error> {
         let valid = (1..=CLI_NAME_BYTES_MAX).contains(&name.len()) && text::check(name).is_ok();
         valid.ok_or(Error::Name)?;
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let (code, device) = cleared(|| {
             let mut device = [0; 32];
             random.fill_bytes(&mut device);
@@ -364,13 +345,10 @@ impl Authority {
         let end = now
             .estimate()
             .checked_add(ENROLLMENT_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let owner = self.grant.owner.clone();
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), &owner, ENROLL, request, now)?;
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
         let version = self.next(None, &device.digest())?;
         let pending = Pending {
             check: *code.check(),
@@ -382,17 +360,8 @@ impl Authority {
             attempts: 0,
             approved: None,
         };
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: Some(end),
-                data: pending.form(),
-            })
-            .map_err(Error::Transition)?;
-        proposal
-            .prepare(Prepared::new(device.as_bytes().to_vec(), key, version))
-            .map_err(Error::Transition)?;
+        proposal.write(key.clone(), None, version.clone(), Some(end), pending.form())?;
+        proposal.prepare(Prepared::new(device.as_bytes().to_vec(), key, version))?;
         Ok((proposal, Plan::default(), code))
     }
 
@@ -471,12 +440,12 @@ impl Authority {
         pending.approved.is_none().ok_or(Error::Approved)?;
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), account, APPROVE, request, now)?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
+        fresh.gate(&mut proposal)?;
         proposal.until(record.end.ok_or(Error::Record)?);
         let end = now
             .estimate()
             .checked_add(ENROLLMENT_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let redirect = pending.loopback.is_some().then(|| {
             cleared(|| {
                 let mut bytes = [0; 32];
@@ -492,9 +461,7 @@ impl Authority {
         });
         let version = self.rewrite(&mut proposal, key.clone(), &record, &pending, Some(end))?;
         if let Some(redirect) = redirect {
-            proposal
-                .prepare(Prepared::new(redirect.as_bytes().to_vec(), key, version))
-                .map_err(Error::Transition)?;
+            proposal.prepare(Prepared::new(redirect.as_bytes().to_vec(), key, version))?;
         }
         let checked = Checked::new(&proposal, Some(pending.loopback));
         Ok((proposal, Plan::default(), checked))
@@ -561,10 +528,7 @@ impl Authority {
         } = pending.approved.ok_or(Error::Waiting)?;
         (&approved == account).ok_or(Error::Account)?;
         let capacity = self.capacity(store, account, &epoch, now).await?;
-        let expires = now
-            .estimate()
-            .checked_add(CLI_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+        let expires = now.estimate().checked_add(CLI_LIFETIME).ok_or(TimeError::Overflow)?;
         let fingerprint = crypto::sha256(holder);
         let claims = Claims::new(
             self.id.clone(),
@@ -574,8 +538,7 @@ impl Authority {
             serial,
             expires,
         );
-        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)
-            .map_err(Error::Credential)?;
+        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)?;
         Ok(Finish {
             authority: self,
             draft,
@@ -654,7 +617,7 @@ impl Authority {
     /// The key of the request of `code`: [`Kind::CliEnrollment`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.local.enrollment.3", authority, locator]`, where `locator` is the first 4 letters of the code.
     fn request_key(&self, code: &UserCode) -> Key {
-        Kind::CliEnrollment.form_key(&[
+        Kind::CliEnrollment.form_key([
             Value::Text(REQUEST_FORM),
             self.id.to_cbor(),
             Value::Bytes(code.locator()),
@@ -698,18 +661,8 @@ impl Authority {
         end: Option<Duration>,
     ) -> Result<AuthorityVersion, Error> {
         let data = pending.form();
-        let version = self.next(Some(record.version.clone()), &crypto::sha256(&data))?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key,
-                version: version.clone(),
-                end,
-                data,
-            })
-            .map_err(Error::Transition)?;
+        let version = self.next(Some(&record.version), &crypto::sha256(&data))?;
+        proposal.write(key, Some(&record.version), version.clone(), end, data)?;
         Ok(version)
     }
 
@@ -721,7 +674,7 @@ impl Authority {
         code: &UserCode,
         now: Reading,
     ) -> Result<(Key, Record, Pending), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let key = self.request_key(code);
         let record = read(store, &key).await?.ok_or(Error::Request)?;
         (latest < record.end.ok_or(Error::Record)?).ok_or(Error::Expired)?;
@@ -793,7 +746,7 @@ impl Authority {
     /// The prefix of the CLI bindings of `account`: [`Kind::Credential`] with the SHA-256 digest of the canonical
     /// CBOR form `["rsauthnz.local.cli.2", authority, account]`.
     fn account_prefix(&self, account: &Id<Human>) -> Key {
-        Kind::Credential.form_key(&[Value::Text(ACCOUNT_FORM), self.id.to_cbor(), account.to_cbor()])
+        Kind::Credential.form_key([Value::Text(ACCOUNT_FORM), self.id.to_cbor(), account.to_cbor()])
     }
 
     /// The key of the CLI binding of `account` whose credential has the serial `serial`: the prefix of the account,
@@ -804,7 +757,7 @@ impl Authority {
     }
 
     fn devices_prefix(&self, account: &Id<Human>, epoch: &Epoch) -> Key {
-        let scope = crypto::sha256(&encode(&[
+        let scope = crypto::sha256(&cbor::form([
             Value::Text("rsauthnz.local.devices.1"),
             self.id.to_cbor(),
             account.to_cbor(),
@@ -835,7 +788,7 @@ impl Authority {
         epoch: &Epoch,
         now: Reading,
     ) -> Result<Capacity, Failure<S::Error>> {
-        let scope = crypto::sha256(&encode(&[
+        let scope = crypto::sha256(&cbor::form([
             Value::Text("rsauthnz.local.capacity.1"),
             self.id.to_cbor(),
             account.to_cbor(),
@@ -847,7 +800,7 @@ impl Authority {
             .map_err(Failure::Store)?
             .ok_or(Error::Record)?;
         let rows = self.devices(store, account, epoch).await?;
-        let earliest = now.earliest().map_err(Error::Time)?;
+        let earliest = now.earliest()?;
         let expired = if rows.len() == ACCOUNT_CLIS_MAX {
             Some(
                 rows.into_iter()
@@ -875,7 +828,7 @@ impl Authority {
         now: Reading,
     ) -> Result<Vec<Device>, Failure<S::Error>> {
         let session = access.session();
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let rows = self.devices(store, session.account(), &session.epoch).await?;
         let [family, guard] = store
             .read_keys([session.key(), &session.epoch.key()])
@@ -927,7 +880,7 @@ impl Authority {
         now: Reading,
         operation: OperationId,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         (latest < fresh.deadline()).ok_or(Error::Expired)?;
         let binding = self.account_binding(fresh.account(), serial);
         let device = device_key(&self.devices_prefix(fresh.account(), &fresh.epoch), serial);
@@ -943,12 +896,9 @@ impl Authority {
             Value::Bytes(binding.as_bytes()),
             now,
         )?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
+        fresh.gate(&mut proposal)?;
         for (key, record) in [(binding, bound), (device, listed)] {
-            proposal
-                .read(Dependency::Version(key.clone(), record.version))
-                .map_err(Error::Transition)?;
-            proposal.change(Change::End(key)).map_err(Error::Transition)?;
+            proposal.end(key, record.version)?;
         }
         proposal.credential(("user", fresh.account()), "cli", "revoke");
         Ok((proposal, Plan::default()))
@@ -966,9 +916,8 @@ impl Authority {
         let key = self.account_binding(account, serial);
         let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
         let held = self.decode_account(&record)?;
-        (held.holder == crypto::sha256(holder)
-            && now.latest().map_err(Error::Time)? < Duration::from_secs(held.expires))
-        .ok_or(Error::NotEnrolled)?;
+        (held.holder == crypto::sha256(holder) && now.latest()? < Duration::from_secs(held.expires))
+            .ok_or(Error::NotEnrolled)?;
         Self::check_epoch(store, &held.epoch).await?;
         Ok((key, record, held))
     }
@@ -989,7 +938,7 @@ impl Authority {
         holder: &[u8; 32],
         unsigned: &Unsigned,
     ) -> Box<[u8]> {
-        encode(&[
+        cbor::form([
             Value::Text(ACCOUNT_FORM),
             self.grant.owner.to_cbor(),
             self.grant.origin.to_cbor(),
@@ -1001,7 +950,6 @@ impl Authority {
             Value::Bytes(unsigned.protected()),
             Value::Bytes(unsigned.payload()),
         ])
-        .into_boxed_slice()
     }
 
     /// The CLI binding of the record `record`, after a check that the grant of the authority bound it. A rotation of the

@@ -79,7 +79,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
-        let serial = Serial(driver.allocate().map_err(Error::Driver)?);
+        let serial = Serial(driver.allocate()?);
         let (proposal, plan, checked) = cli.approve(store, &fresh, code, serial, now, random).await?;
         let outcome = Outcome::Accepted(slot.commit(proposal, plan, now).await?);
         let loopback = checked.release(&outcome).ok_or(Error::Outcome(Recovery::Restart))?;

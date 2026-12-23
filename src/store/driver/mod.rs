@@ -69,12 +69,10 @@ pub use super::journal::AlphaSource;
 use super::journal::{self, Anchor, Body, History, Mark, Reads};
 use super::{Commit, Declaration, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_of};
 use crate::cbor;
-use crate::id::AuthorityVersion;
+use crate::id::{Authority, AuthorityVersion, Id};
 use crate::limits::{Limit, Limits};
 use crate::time::Reading;
-use crate::transition::{
-    self, Change, Dependency, Intent, Key, Operation, OperationId, Outcome, Proposal, Receipt, Recover, Recovery,
-};
+use crate::transition::{self, Intent, Key, Operation, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
 use advance::Advance;
 use commit::Submitted;
 use help::{Looking, Recovering};
@@ -391,6 +389,8 @@ pub enum Error {
     Clock,
 }
 
+crate::store::converts!(Error: Journal(journal::Error), Transition(transition::Error));
+
 impl Recover for Error {
     /// The recovery of a call that commits nothing when it refuses, such as [`Driver::submit`]. A refused lookup of an
     /// operation in doubt is an [`InDoubt`], with its own recovery. The recovery of the proposal after
@@ -470,12 +470,6 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-impl From<journal::Error> for Error {
-    fn from(error: journal::Error) -> Self {
-        Self::Journal(error)
-    }
-}
-
 /// A value that a driver gives, such as the version of a record or a serial: the clock of the driver and the identity
 /// that the journal reserved at its start. Stamps order by clock, then by identity, as their bytes do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -499,6 +493,14 @@ impl Stamp {
         clock.copy_from_slice(&self.clock.to_be_bytes());
         identity.copy_from_slice(&self.identity.to_be_bytes());
         StampBytes(bytes, if self.identity == 0 { 8 } else { 16 })
+    }
+
+    /// The version of a record of `owner` with the stamp as its coordinate.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn version(self, owner: Id<Authority>) -> AuthorityVersion {
+        AuthorityVersion::new(owner, &self.to_bytes()).expect("a coordinate of 8 or 16 bytes is valid")
     }
 
     /// Reads the bytes of a stamp ([`Stamp::to_bytes`]), or `None` for another form.
@@ -711,13 +713,9 @@ impl core::ops::Deref for StampBytes {
     }
 }
 
-/// The clock of a version: the first eight bytes of its coordinate, as a stamp and a counter of an earlier form begin,
-/// or 0 for a shorter coordinate.
+/// The clock of a version: its count, as a stamp and a counter of an earlier form begin, or 0 for a shorter coordinate.
 fn clock(version: &AuthorityVersion) -> u64 {
-    version
-        .coordinate()
-        .first_chunk()
-        .map_or(0, |clock| u64::from_be_bytes(*clock))
+    version.count().unwrap_or(0)
 }
 
 /// One operation of the driver.
@@ -987,8 +985,8 @@ impl Driver {
     }
 
     /// A new stamp, such as the version of a new record or a serial. It carries the identity of this start of the
-    /// driver, which no other start has, so no restore and no other driver gives it again. For the next version of a
-    /// record, use [`Driver::allocate_after`].
+    /// driver, which no other start has, so no restore and no other driver gives it again. For the version of a write,
+    /// use [`Driver::allocate_after`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). No I/O.
     ///
@@ -999,21 +997,16 @@ impl Driver {
         self.above(0)
     }
 
-    /// A new stamp for the next version of a record at `previous`: its clock is above the clock of `previous` and of
-    /// each earlier stamp of the driver. So a driver writes the next version of a record that another driver wrote last
-    /// with no wait and no refusal.
+    /// A new stamp for a write of a record that a read gave at the version `previous`, or `None` for no record: its
+    /// clock is above the clock of `previous` and of each earlier stamp of the driver. So a driver writes the next
+    /// version of a record that another driver wrote last with no wait and no refusal.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). No I/O.
     ///
     /// # Errors
     ///
     /// As for [`Driver::allocate`].
-    pub fn allocate_after(&mut self, previous: &AuthorityVersion) -> Result<Stamp, Error> {
-        self.above(clock(previous))
-    }
-
-    /// [`Self::allocate_after`] the version `previous` of a record, or [`Self::allocate`] for a new record.
-    pub(crate) fn allocate_next(&mut self, previous: Option<&AuthorityVersion>) -> Result<Stamp, Error> {
+    pub fn allocate_after(&mut self, previous: Option<&AuthorityVersion>) -> Result<Stamp, Error> {
         self.above(previous.map_or(0, clock))
     }
 
@@ -1927,10 +1920,7 @@ fn owed(history: &History, operation: &OperationId, owed: &[Owed]) -> Vec<Anchor
 fn release(core: &mut Core, key: &Key, version: &AuthorityVersion) -> Result<Proposal, Error> {
     let id = core.operation();
     let mut proposal = record::proposal(id, record::INTENT, core.now, core.limits);
-    proposal
-        .read(Dependency::Version(key.clone(), version.clone()))
-        .map_err(Error::Transition)?;
-    proposal.change(Change::End(key.clone())).map_err(Error::Transition)?;
+    proposal.end(key.clone(), version.clone())?;
     Ok(proposal)
 }
 

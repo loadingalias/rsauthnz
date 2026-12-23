@@ -16,7 +16,7 @@ use rsauthnz::store::journal::{Body, History, Mark, Role};
 use rsauthnz::store::{
     Commit, Instance, Journal, JournalWrite, Kind, Profile, Sequence, Store, outcome_record, settled,
 };
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
 
 use super::tenant::clock;
@@ -75,8 +75,9 @@ fn version() -> AuthorityVersion {
     AuthorityVersion::new(Id::new("test", "authority").expect("authority"), &[1]).expect("version")
 }
 
-/// The first commit creates a sign-in method and the registration that pays for the second one.
-pub(super) fn enrollment(name: &[u8], registration: Change) -> (Proposal, Plan) {
+/// The first commit creates a sign-in method and the record `registration` with `data`, which pays for the second one.
+/// With no data, the commit ends that record.
+pub(super) fn enrollment(name: &[u8], registration: Key, data: Option<&[u8]>) -> (Proposal, Plan) {
     let owner = Id::new("test", "owner").expect("a human");
     let audit = Audit {
         actor: Principal::Human(owner.clone()),
@@ -86,28 +87,19 @@ pub(super) fn enrollment(name: &[u8], registration: Change) -> (Proposal, Plan) 
     let id = OperationId::new(name).expect("operation");
     let mut proposal = Proposal::new(id, audit, &Value::Bytes(name), Limits::default()).expect("a request");
     let credential = key(Kind::Credential, name);
-    for change in [registration, write(credential.clone(), name)] {
-        let read = match &change {
-            Change::End(key) => Dependency::Version(key.clone(), version()),
-            Change::Write { key, .. } => Dependency::Absent(key.clone()),
-        };
-        proposal.read(read).expect("a dependency");
-        proposal.change(change).expect("one change per key");
+    match data {
+        Some(data) => proposal.write(registration, None, version(), None, data.into()),
+        None => proposal.end(registration, version()),
     }
+    .expect("the change of the registration");
+    proposal
+        .write(credential.clone(), None, version(), None, name.into())
+        .expect("the write of the credential");
     let plan = Plan {
         anchors: vec![(credential, Role::SignIn(owner))],
         ..Plan::default()
     };
     (proposal, plan)
-}
-
-pub(super) fn write(key: Key, data: &[u8]) -> Change {
-    Change::Write {
-        key,
-        version: version(),
-        end: None,
-        data: data.into(),
-    }
 }
 
 fn registration() -> Key {
@@ -119,12 +111,12 @@ async fn writer(address: SocketAddr, cut: Cut) {
     let mut driver = driver(&pg);
     driver.start(clock());
     driver.run(&mut pg.binding).await.expect("start");
-    let (first, plan) = enrollment(b"first", write(registration(), b"pending"));
+    let (first, plan) = enrollment(b"first", registration(), Some(b"pending"));
     assert_matches!(
         driver.commit(&mut pg.binding, first, plan, clock()).await,
         Ok(Outcome::Accepted(_))
     );
-    let (next, plan) = enrollment(b"next", Change::End(registration()));
+    let (next, plan) = enrollment(b"next", registration(), None);
     // The caller knows the request and its time. Keep the original instance outside the writer too.
     let instance = driver.handle(&next).expect("recovery handle").instance;
     let stop_at = |here: Cut| {
@@ -198,8 +190,8 @@ async fn check_anchor(pg: &mut Pg, name: &[u8], present: bool) {
 
 async fn restart(address: SocketAddr, cut: Cut, instance: Instance) {
     let mut pg = binding(address, cut);
-    let (first, _) = enrollment(b"first", write(registration(), b"pending"));
-    let (next, _) = enrollment(b"next", Change::End(registration()));
+    let (first, _) = enrollment(b"first", registration(), Some(b"pending"));
+    let (next, _) = enrollment(b"next", registration(), None);
     let committed = cut >= Cut::Commit;
     // Check the disk state before a driver can repair a missing creation entry.
     check_anchor(&mut pg, b"first", true).await;

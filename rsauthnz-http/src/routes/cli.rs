@@ -1,7 +1,7 @@
 //! The CLI routes of the route set. The browser routes take a JSON body and the session of the person. The machine
 //! routes take a CBOR array from the CLI, with no session and no field that a browser sends ([`machine_cbor`]).
 
-use http::{Request, Response};
+use http::Request;
 use rsauthnz::account::Account;
 use rsauthnz::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use rsauthnz::cbor::{self, Value};
@@ -14,13 +14,13 @@ use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 
-use super::{BODY_BYTES_MAX, Routes, base64url, done, fields, problem, refuse, reply};
+use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, problem, refuse, reply};
 use crate::response::cbor as cbor_reply;
 use crate::{Problem, machine_cbor};
 
 impl<S: Store + Journal + Clone> Routes<S> {
     /// The CLI request of a user code, for the review of the account of the session.
-    pub(super) async fn cli_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
         let (access, account) = self.cli_session(request).await?;
@@ -39,7 +39,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The approval of a CLI request by the account that the person reviewed (`accountId`), so a change of the session
     /// between the review and the approval refuses.
-    pub(super) async fn cli_approve<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_approve<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = self.site.json_change(request, BODY_BYTES_MAX)?;
         let [code, reviewed] = fields(body, ["code", "accountId"])?;
         let code = UserCode::parse(&code)?;
@@ -52,7 +52,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// A new CLI request: `[name, holder, loopback or null]` gives `[user code, device code]`.
-    pub(super) async fn cli_enroll<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_enroll<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [Value::Text(name), Value::Bytes(holder), loopback] = input(request)? else {
             return Err(refuse());
         };
@@ -69,7 +69,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The state of a CLI request: `[user code, device code, redirect code or null]` gives null while it waits, or
     /// `[account, serial, account name]` after the approval.
-    pub(super) async fn cli_poll<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_poll<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [Value::Text(code), Value::Bytes(secret), redirect_code] = input(request)? else {
             return Err(refuse());
         };
@@ -87,7 +87,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The finish of an approved CLI request: `[user code, device code, account, redirect code or null]` gives the
     /// credential of the CLI, after its commit.
-    pub(super) async fn cli_finish<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_finish<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [Value::Text(code), Value::Bytes(secret), account, redirect_code] = input(request)? else {
             return Err(refuse());
         };
@@ -101,10 +101,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// A new credential of a bound CLI: `[account, serial, holder]` gives the credential.
-    pub(super) async fn cli_credential<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_credential<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [account, serial, Value::Bytes(holder)] = input(request)? else {
             return Err(refuse());
         };
@@ -114,10 +111,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The challenge of the next call of a bound CLI: `[account, serial, holder]` gives the challenge.
-    pub(super) async fn cli_challenge<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn cli_challenge<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [account, serial, Value::Bytes(holder)] = input(request)? else {
             return Err(refuse());
         };
@@ -127,7 +121,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The connected CLIs of the account of the session.
-    pub(super) async fn clis<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn clis<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
         let devices = self.auth.clis(&access).await.map_err(problem)?;
         reply(|place| {
@@ -148,10 +142,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The end of one CLI of the account of the session, after a fresh user verification.
-    pub(super) async fn disconnect_cli<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn disconnect_cli<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [serial] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["serial"])?;
         let serial = Serial(Stamp::from_bytes(&base64url(&serial)?).ok_or_else(refuse)?);
         let (access, _) = self.session(request).await?;
@@ -180,7 +171,7 @@ pub(super) fn input<const N: usize, B: AsRef<[u8]>>(request: &Request<B>) -> Res
 }
 
 /// The CBOR answer `value`. A route writes it after its commit, so a refused encode gives [`Recovery::Lookup`].
-fn output(value: &Value<'_>) -> Result<Response<Vec<u8>>, Problem> {
+fn output(value: &Value<'_>) -> Answer {
     let body = cbor::encode(value, Limits::default()).map_err(|_| Problem::Recovery(Recovery::Lookup))?;
     Ok(cbor_reply(body))
 }

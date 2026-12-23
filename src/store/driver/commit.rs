@@ -105,10 +105,8 @@ impl Submitted {
                 let payload = journal::encode_anchors(&entries.creation, core.limits)
                     .map_err(|_| Error::Transition(transition::Error::Limit(crate::limits::Limit::Bytes)))?
                     .into_boxed_slice();
-                proposal
-                    .intend(Intent::new(Call::Journal, payload))
-                    .map_err(Error::Transition)?;
-                let records = intent_records(&proposal).map_err(Error::Transition)?;
+                proposal.intend(Intent::new(Call::Journal, payload))?;
+                let records = intent_records(&proposal)?;
                 intent = records
                     .last()
                     .map(|(key, record)| (key.clone(), record.version.clone()));
@@ -440,10 +438,7 @@ impl Submitted {
                 Some(dead) if version.compare(dead) != Ok(core::cmp::Ordering::Greater) => {
                     obsolete = Some(clock(dead).max(obsolete.unwrap_or(0)));
                 }
-                _ => reads.push(match record {
-                    Some(record) => Dependency::Version(marker, record.version.clone()),
-                    None => Dependency::Absent(marker),
-                }),
+                _ => reads.push(Dependency::of(marker, record)),
             }
         }
         if let Some(dead) = obsolete {

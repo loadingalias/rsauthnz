@@ -14,15 +14,14 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
 
 use super::{
-    Approvals, Error, Failure, INSTANCE_BYTES, InstanceId, OWNER_PENDING_MAX, PENDING_MAX, Status, TEXT_BYTES_MAX,
-    cool_down_end, free, owner_slot_of, owner_slot_record, slot_index, slot_of, slot_record,
+    Approvals, Error, Failure, Holder, INSTANCE_BYTES, InstanceId, Status, TEXT_BYTES_MAX, cooled, owner_slot_of,
+    slot_of,
 };
 use crate::account::Fresh;
 use crate::agent::Identity;
@@ -30,7 +29,7 @@ use crate::authz::Policy;
 use crate::cbor::{self, Value};
 use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
 use crate::credential;
-use crate::crypto::{self, Algorithm};
+use crate::crypto::Algorithm;
 use crate::grant::{self, Draft, Grant, Permission, parse_permissions, permissions_form};
 use crate::id::{Agent, Audience, Authority, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
@@ -38,7 +37,7 @@ use crate::store::driver::{Driver, Plan};
 use crate::store::{Record, Store};
 use crate::text;
 use crate::time::Reading;
-use crate::transition::{Audit, Change, Dependency, OperationId, Proposal};
+use crate::transition::{Audit, Dependency, OperationId, Proposal};
 
 /// The longest life of a grant request: 24 hours. The owner can answer later in the day, and the shared slots bound
 /// the requests that wait.
@@ -60,7 +59,7 @@ const ASK_ACTION: &str = "approval.ask";
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn ask_statement(authority: &Id<Authority>, agent: &Id<Agent>, draft: &Draft<'_>, reason: &str) -> Vec<u8> {
-    grant::encode(&[
+    cbor::form([
         Value::Text(ASK_FORM),
         authority.to_cbor(),
         agent.to_cbor(),
@@ -69,6 +68,7 @@ pub fn ask_statement(authority: &Id<Authority>, agent: &Id<Agent>, draft: &Draft
         Value::Unsigned(draft.deadline.as_secs()),
         Value::Text(reason),
     ])
+    .into_vec()
 }
 
 /// The request of an agent for a grant ([`Approvals::ask`]).
@@ -125,15 +125,15 @@ impl Asked {
         }
     }
 
-    /// The slots that the request holds: its agent, its owner, and the slot of each.
-    pub(super) fn holder(&self) -> (&Id<Agent>, &Id<Human>, u8, u8, Duration) {
+    /// What the request holds.
+    pub(super) const fn holder(&self) -> Holder<'_> {
         (&self.agent, &self.owner, self.slot, self.owner_slot, self.expires)
     }
 
     /// The record form `[form, id, slot, owner_slot, agent, name, owner, audiences, permissions, deadline, reason,
     /// expires]`.
     fn record(&self) -> Box<[u8]> {
-        grant::encode(&[
+        cbor::form([
             Value::Text(ASK_FORM),
             Value::Bytes(self.id.as_bytes()),
             Value::Unsigned(self.slot.into()),
@@ -147,7 +147,6 @@ impl Asked {
             Value::Text(&self.reason),
             Value::Unsigned(self.expires.as_secs()),
         ])
-        .into_boxed_slice()
     }
 
     /// The request of the record form `data`, or `None` for another form, or for more audiences or permissions than
@@ -235,8 +234,8 @@ impl Approvals {
         let (authority, limits) = (&self.grants.authority, self.grants.limits);
         let valid = !ask.reason.is_empty() && ask.reason.len() <= TEXT_BYTES_MAX && text::check(ask.reason).is_ok();
         valid.ok_or(Error::Reason)?;
-        let deadline = self.grants.deadline(&ask.draft, now).map_err(Error::Grant)?;
-        let latest = now.latest().map_err(Error::Time)?;
+        let deadline = self.grants.deadline(&ask.draft, now)?;
+        let latest = now.latest()?;
         let operation = self.ask_operation(ask.agent, ask.nonce);
         let id = InstanceId(
             *operation
@@ -244,7 +243,7 @@ impl Approvals {
                 .first_chunk::<INSTANCE_BYTES>()
                 .expect("an operation identity of a digest has 32 bytes"),
         );
-        let identity_key = self.grants.agents.identity_key(ask.agent);
+        let identity_key = self.grants.agents.agent_key(ask.agent);
         let cool_key = self.cool_down_key(ask.agent);
         let [identity, cooling, earlier] = store
             .read_keys([&identity_key, &cool_key, &self.key(&id)])
@@ -269,14 +268,7 @@ impl Approvals {
             &mut SignatureBudget::new(&limits),
         )
         .map_err(|error| Error::Grant(grant::Error::Credential(error)))?;
-        let cooling = match cooling {
-            Some(record) => {
-                let until = cool_down_end(&record.data).ok_or(Error::Record)?;
-                (latest >= until).ok_or(Error::CoolDown(until))?;
-                Dependency::Version(cool_key, record.version)
-            }
-            None => Dependency::Absent(cool_key),
-        };
+        let cooling = cooled(cool_key, cooling.as_ref(), latest)?;
         let anchor_key = self.grants.agents.anchor_key(&current.owner);
         let anchor = store.read(&anchor_key).await.map_err(Failure::Store)?;
         // The one stop of the owner ended the anchor record that the identity binds.
@@ -289,16 +281,7 @@ impl Approvals {
             // A second send after a lost response builds the same request, and its commit gives the first outcome.
             Some(earlier) if earlier.agent == *ask.agent => (earlier.slot, earlier.owner_slot, earlier.expires),
             _ => {
-                let agent_slots = core::array::from_fn(|slot| self.slot_key(ask.agent, slot_index(slot)));
-                let slot = free::<S, PENDING_MAX>(store, agent_slots, random)
-                    .await
-                    .map_err(Failure::Store)?
-                    .ok_or(Error::Pending)?;
-                let owner_slots = core::array::from_fn(|slot| self.owner_slot_key(&current.owner, slot_index(slot)));
-                let owner_slot = free::<S, OWNER_PENDING_MAX>(store, owner_slots, random)
-                    .await
-                    .map_err(Failure::Store)?
-                    .ok_or(Error::OwnerPending)?;
+                let (slot, owner_slot) = self.free(store, ask.agent, &current.owner, random).await?;
                 let expires = now.estimate().saturating_add(ASK_LIFETIME).min(deadline);
                 (slot, owner_slot, Duration::from_secs(expires.as_secs()))
             }
@@ -316,14 +299,9 @@ impl Approvals {
             slot,
             owner_slot,
         };
-        let audit = Audit {
-            actor: Principal::Agent(asked.agent.clone()),
-            action: Id::new("rsauthnz", ASK_ACTION).expect("the action is a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(Principal::Agent(asked.agent.clone()), ASK_ACTION, now);
         // An agent with no grant proves its key, as for a credential, and the audit names its owner.
-        let mut proposal =
-            Proposal::start(operation, audit, &Value::Bytes(id.as_bytes()), limits).map_err(Error::Transition)?;
+        let mut proposal = Proposal::start(operation, audit, &Value::Bytes(id.as_bytes()), limits)?;
         proposal.attribute(asked.owner.clone());
         [
             Dependency::Version(identity_key, identity.version),
@@ -331,35 +309,8 @@ impl Approvals {
             cooling,
         ]
         .into_iter()
-        .try_for_each(|read| proposal.read(read))
-        .map_err(Error::Transition)?;
-        let data = asked.record();
-        let writes = [
-            (self.key(&id), self.version(1, &data), data),
-            (
-                self.slot_key(&asked.agent, slot),
-                self.slot_version(&id),
-                slot_record(&id),
-            ),
-            (
-                self.owner_slot_key(&asked.owner, owner_slot),
-                self.owner_slot_version(&id),
-                owner_slot_record(&id),
-            ),
-        ];
-        for (key, version, data) in writes {
-            proposal
-                .read(Dependency::Absent(key.clone()))
-                .map_err(Error::Transition)?;
-            let write = Change::Write {
-                key,
-                version,
-                end: Some(asked.expires),
-                data,
-            };
-            proposal.change(write).map_err(Error::Transition)?;
-        }
-        proposal.until(asked.expires);
+        .try_for_each(|read| proposal.read(read))?;
+        self.place(&mut proposal, &id, asked.holder(), asked.record())?;
         Ok((proposal, Plan::default(), asked))
     }
 
@@ -422,36 +373,14 @@ impl Approvals {
         let issue = self
             .grants
             .issue(store, fresh, &asked.agent, draft, policy, now, random, driver);
-        let (mut proposal, plan, grant) = issue.await.map_err(|failure| match failure {
-            grant::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
-            grant::Failure::Store(error) => Failure::Store(error),
-        })?;
+        let (mut proposal, plan, grant) = issue.await?;
         let record = record.ok_or(Error::Instance)?;
-        let slots = [
-            (self.slot_key(&asked.agent, asked.slot), self.slot_version(id)),
-            (
-                self.owner_slot_key(&asked.owner, asked.owner_slot),
-                self.owner_slot_version(id),
-            ),
-        ];
-        let granted = grant::encode(&[Value::Text(GRANTED_FORM), Value::Bytes(id.as_bytes())]).into_boxed_slice();
-        let reads = slots
-            .iter()
-            .map(|(slot, version)| Dependency::Version(slot.clone(), version.clone()));
-        core::iter::once(Dependency::Version(key.clone(), record.version))
-            .chain(reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
-        let write = Change::Write {
-            key,
-            version: self.version(2, &granted),
-            end: Some(asked.expires),
-            data: granted,
-        };
-        core::iter::once(write)
-            .chain(slots.into_iter().map(|(slot, _)| Change::End(slot)))
-            .try_for_each(|change| proposal.change(change))
-            .map_err(Error::Transition)?;
+        let granted = cbor::form([Value::Text(GRANTED_FORM), Value::Bytes(id.as_bytes())]);
+        let version = self.version(2, &granted);
+        proposal.write(key, Some(&record.version), version, Some(asked.expires), granted)?;
+        for (slot, version, _) in self.slots(id, asked.holder()) {
+            proposal.end(slot, version)?;
+        }
         proposal.until(asked.expires);
         Ok((proposal, plan, grant))
     }
@@ -488,7 +417,7 @@ impl Approvals {
 
     /// The pending grant request `id` of the record `record` at `now`.
     fn pending_ask(&self, id: &InstanceId, record: Option<&Record>, now: Reading) -> Result<Asked, Error> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let record = record.ok_or(Error::Instance)?;
         let Some(asked) = Asked::parse(&record.data, self.grants.limits) else {
             // A denial, an approval, or an approval instance.
@@ -503,13 +432,11 @@ impl Approvals {
     /// `["rsauthnz.approval.ask.1", authority, agent, nonce]`. Its first [`INSTANCE_BYTES`] bytes are the identity of
     /// the request.
     fn ask_operation(&self, agent: &Id<Agent>, nonce: &[u8; 32]) -> OperationId {
-        let form = vec![
+        OperationId::of([
             Value::Text(ASK_FORM),
             self.grants.authority.to_cbor(),
             agent.to_cbor(),
             Value::Bytes(nonce),
-        ];
-        OperationId::new(&crypto::sha256(&grant::encode(&form)))
-            .expect("a digest of 32 bytes is a valid operation identity")
+        ])
     }
 }

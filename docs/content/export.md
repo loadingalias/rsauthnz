@@ -176,7 +176,6 @@ let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_
 driver.import(&checked, at(1_020))?;
 ready(driver.run(&mut destination))?;
 assert_eq!(driver.status(), Status::Serving);
-# Ok::<(), Box<dyn core::error::Error>>(())
 ```
 
 The steps of a move in production:

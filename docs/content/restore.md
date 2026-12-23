@@ -84,7 +84,7 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{self, Body, History, Mark};
 use rsauthnz::store::Kind;
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal};
+use rsauthnz::transition::{Audit, OperationId, Proposal};
 
 let owner = Id::new("acme", "auth")?;
 let audit = Audit {
@@ -94,8 +94,7 @@ let audit = Audit {
 };
 let passkey = Kind::Credential.key(b"c-4")?;
 let mut proposal = Proposal::new(OperationId::new(b"op-1")?, audit, &Value::Null, Limits::default())?;
-proposal.read(Dependency::Version(passkey.clone(), AuthorityVersion::new(owner, &[3])?))?;
-proposal.change(Change::End(passkey))?;
+proposal.end(passkey, AuthorityVersion::new(owner, &[3])?)?;
 
 // The removal of the passkey is a fact: each version of the record at or below 3 is dead.
 let entries = journal::entries(&proposal, &[], &[])?;
@@ -275,7 +274,7 @@ A queued submission receives `Outcome::Unknown` when a new start or restore reti
 Submissions made after that request wait for the new activation. Status reads can cross activation.
 
 The driver runs one operation at a time, a start first. A stamp (`driver.allocate()`,
-`driver.allocate_after(&previous)`) carries the identity that the journal reserved at the start, so a commit writes
+`driver.allocate_after(previous)`) carries the identity that the journal reserved at the start, so a commit writes
 no floor entry. A commit goes through these effects:
 
 1. For an anchor change: one commit that writes the held turn of each owner (`Kind::Turn`). A turn of a peer gives

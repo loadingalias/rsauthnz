@@ -301,7 +301,7 @@ impl Trust {
 
     /// The checks of [`Self::install`].
     fn accept(&mut self, bytes: &[u8], now: Reading) -> Result<(), Error> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let now = self.schedule.time(now)?;
         let Profile {
             authority,
@@ -649,7 +649,7 @@ impl Schedule {
 
     /// Starts a fetch at `now`.
     fn start(&mut self, now: Duration) -> Result<Refresh, Error> {
-        self.tickets = self.tickets.checked_add(1).ok_or(Error::Time(TimeError::Overflow))?;
+        self.tickets = self.tickets.checked_add(1).ok_or(TimeError::Overflow)?;
         let ticket = Ticket(self.tickets);
         self.fetch = Some((ticket, now));
         self.started = Some(now);
@@ -685,8 +685,8 @@ impl Schedule {
     fn time(&self, now: Reading) -> Result<Duration, Error> {
         let bound = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
         (bound <= self.freshness.uncertainty).ok_or(Error::Uncertain)?;
-        now.earliest().map_err(Error::Time)?;
-        let latest = now.latest().map_err(Error::Time)?;
+        now.earliest()?;
+        let latest = now.latest()?;
         let nanos = u64::try_from(latest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         Ok(Duration::from_nanos(
             self.floor.fetch_max(nanos, Ordering::Relaxed).max(nanos),
@@ -905,7 +905,7 @@ impl Draft {
         issued: Reading,
         limits: Limits,
     ) -> Result<Self, Failure<S::Error>> {
-        let earliest = issued.earliest().map_err(Error::Time)?;
+        let earliest = issued.earliest()?;
         let issued = u64::try_from(earliest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         let issuers = records(store, Kind::Issuer, limits.keys, Limit::Keys).await?;
         let retired = store.read(&retire::key(authority)).await.map_err(Failure::Store)?;
@@ -1076,6 +1076,8 @@ pub enum Error {
     /// The fetched JWK set is not valid within its bounds, or has no key of the algorithm of its profile.
     KeySet(jose::Error),
 }
+
+crate::store::converts!(Error: Time(TimeError));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

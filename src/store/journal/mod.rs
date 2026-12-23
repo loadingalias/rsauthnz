@@ -23,7 +23,7 @@
 //! use rsauthnz::store::journal::{self, Body, History, Mark};
 //! use rsauthnz::store::Kind;
 //! use rsauthnz::time::{Reading, ReadingSource};
-//! use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal};
+//! use rsauthnz::transition::{Audit, OperationId, Proposal};
 //!
 //! let owner = Id::new("acme", "auth")?;
 //! let audit = Audit {
@@ -33,8 +33,7 @@
 //! };
 //! let passkey = Kind::Credential.key(b"c-4")?;
 //! let mut proposal = Proposal::new(OperationId::new(b"op-1")?, audit, &Value::Null, Limits::default())?;
-//! proposal.read(Dependency::Version(passkey.clone(), AuthorityVersion::new(owner, &[3])?))?;
-//! proposal.change(Change::End(passkey))?;
+//! proposal.end(passkey, AuthorityVersion::new(owner, &[3])?)?;
 //!
 //! // The removal of the passkey is a fact: each version of the record at or below 3 is dead.
 //! let entries = journal::entries(&proposal, &[], &[])?;
@@ -342,22 +341,13 @@ impl Role {
     /// The key of the turn record of the owner of the anchor ([`Kind::Turn`]): the SHA-256 digest of the canonical CBOR
     /// form `[0, account]`, `[1, authority]`, `[2, name digest]`, or `[3, pair digest]` of the owner.
     pub(crate) fn turn(&self) -> Key {
-        let form = match self.owner() {
-            Owner::Account(account) => cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(0), account.to_cbor()]),
-            Owner::Authority(authority) => {
-                cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(1), authority.to_cbor()])
-            }
-            Owner::Name(digest) => {
-                cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(2), cbor::Value::Bytes(digest)])
-            }
-            Owner::Provider(digest) => {
-                cbor::Value::Array(alloc::vec![cbor::Value::Unsigned(3), cbor::Value::Bytes(digest)])
-            }
+        let (number, owner) = match self.owner() {
+            Owner::Account(account) => (0, account.to_cbor()),
+            Owner::Authority(authority) => (1, authority.to_cbor()),
+            Owner::Name(digest) => (2, cbor::Value::Bytes(digest)),
+            Owner::Provider(digest) => (3, cbor::Value::Bytes(digest)),
         };
-        let form = cbor::encode(&form, Limits::FORM).expect("the form of an identifier has no map and no simple value");
-        Kind::Turn
-            .key(&crypto::sha256(&form))
-            .expect("a key of 33 bytes is valid")
+        Kind::Turn.form_key([cbor::Value::Unsigned(number), owner])
     }
 
     const fn owner(&self) -> Owner<'_> {

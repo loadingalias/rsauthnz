@@ -128,9 +128,9 @@ credential again.
 
 A renewal gives a new serial with the same `cnf` key. The earlier credential stays valid until it ends.
 
-rsauthnz does not store the challenges of a workload. To consume the challenge in the same commit, add the read of its record and its
-end to the proposal before you submit it: `proposal.read(...)` and `proposal.change(Change::End(key))`. A proof
-that an attacker replays gives a credential for the registered key only, which the attacker cannot use.
+rsauthnz does not store the challenges of a workload. To consume the challenge in the same commit, end its record in the
+proposal before you submit it: `proposal.end(key, version)`, with the version that you read. A proof that an attacker
+replays gives a credential for the registered key only, which the attacker cannot use.
 
 ## Rotate the proof key
 
@@ -314,7 +314,7 @@ use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{self, Store};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
 use rsauthnz::workload::{self, By, Ceiling, Issuer, Pending, Registration, Replace, Request};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::auth::MlDsa65EcdsaP256;
@@ -373,10 +373,8 @@ let issuer = Issuer::new(
 )?;
 let audit = Audit { actor: operator.subject().clone(), action: Id::new("acme", "workload.register")?, time: now };
 let mut setup = Proposal::new(OperationId::new(b"register-1")?, audit, &Value::Null, Limits::default())?;
-let policy_key = store::policy_key(&authority);
-setup.read(Dependency::Absent(policy_key.clone()))?;
 let version = AuthorityVersion::new(authority.clone(), &[1])?;
-setup.change(Change::Write { key: policy_key, version, end: None, data: Box::from(*b"policy 1") })?;
+setup.write(store::policy_key(&authority), None, version, None, Box::from(*b"policy 1"))?;
 issuer.register(&mut setup, &mut driver)?;
 let runner_key = PublicKey::MlDsa65EcdsaP256(&runner_public);
 Registration::register(&mut setup, runner.clone(), runner_key, &issuer, &mut driver)?;
@@ -397,7 +395,8 @@ let (proposal, plan, awaiting) = pending.finish(signature.as_bytes(), &mut budge
 let credential = awaiting.release(commit(&mut driver, &mut memory, proposal, plan)?)?;
 
 // 4. The audience verifies the credential locally and checks a proof by the registered key. A verifier that reads
-// the current registration also refuses a credential that a rotation, a recovery, or a revocation ended.
+// the current registration also refuses a credential that a rotation, a recovery, or a revocation ended. With no
+// retired set (`retire::key` of the issuer has no record), it gives `None` for the set.
 let runner_key = trusted(PublicKey::MlDsa65EcdsaP256(&runner_public))?;
 let prove = |challenge: &[u8], now: Reading| -> Result<Vec<u8>, Failure> {
     let draft = ProofDraft::new(&runner_key, credential.as_bytes(), &build, challenge, now)?;

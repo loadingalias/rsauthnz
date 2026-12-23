@@ -186,12 +186,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let limits = self.inner.limits;
         let profile = issuer.profile(assertions.audience(), limits);
         let profile = profile.map_err(|_| Error::Workload)?;
-        let verified = profile.verify(credential, now, &mut SignatureBudget::new(&limits));
-        let verified = verified.map_err(Error::Credential)?;
+        let verified = profile.verify(credential, now, &mut SignatureBudget::new(&limits))?;
         view.admits(&verified).map_err(|_| Error::Workload)?;
-        verified
-            .fresh_possession(proof, challenge, now, &mut SignatureBudget::new(&limits))
-            .map_err(Error::Credential)?;
+        verified.fresh_possession(proof, challenge, now, &mut SignatureBudget::new(&limits))?;
         Ok(())
     }
 

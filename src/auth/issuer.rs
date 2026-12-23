@@ -45,7 +45,7 @@ use crate::store::driver::{Driver, Plan};
 use crate::store::journal::Role;
 use crate::store::{Journal, Kind, Record, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, Key, OperationId, Proposal};
 
 /// The name of the record form of the issuer keys of a site, and the domain of the key of its record.
 const FORM: &str = "rsauthnz.site.issuer.2";
@@ -143,9 +143,7 @@ pub(super) struct Keys {
 impl Keys {
     /// The key of the record of the site of the site form `form`.
     pub(super) fn key(form: &[u8]) -> Key {
-        Kind::Site
-            .key(&crate::crypto::sha256_parts(&[FORM.as_bytes(), form]))
-            .expect("a key of 33 bytes is valid")
+        Kind::Site.hash_key(&crate::crypto::sha256_parts(&[FORM.as_bytes(), form]))
     }
 
     /// The record that names `handle` as the only key, which signs from the start of time.
@@ -223,10 +221,7 @@ impl Keys {
                 Value::Bool(entry.pinned),
             ])
         });
-        let form = Value::Array(vec![Value::Text(FORM), Value::Array(listed.collect())]);
-        cbor::encode(&form, Limits::FORM)
-            .expect("the form has no map and no simple value")
-            .into_boxed_slice()
+        cbor::form([Value::Text(FORM), Value::Array(listed.collect())])
     }
 
     /// The key that signs at `now`: the last key whose start is at or before the estimate of `now`. A CLI credential
@@ -355,24 +350,10 @@ impl Keys {
         plan: &mut Plan,
         driver: &mut Driver,
     ) -> Result<(), Error<E>> {
-        let (dependency, serial) = match &self.version {
-            Some(version) => {
-                plan.replaced.push(key.clone());
-                (
-                    Dependency::Version(key.clone(), version.clone()),
-                    driver.allocate_after(version),
-                )
-            }
-            None => (Dependency::Absent(key.clone()), driver.allocate()),
-        };
-        let serial = serial.map_err(Error::Driver)?;
-        proposal.read(dependency)?;
-        proposal.change(Change::Write {
-            key: key.clone(),
-            version: AuthorityVersion::new(authority.clone(), &serial.to_bytes()).expect("a valid coordinate"),
-            end: None,
-            data: self.form(),
-        })?;
+        let previous = self.version.as_ref();
+        let version = driver.allocate_after(previous)?.version(authority.clone());
+        proposal.write(key.clone(), previous, version, None, self.form())?;
+        plan.replaced.extend(previous.map(|_| key.clone()));
         plan.anchors.push((key, Role::Authority(authority.clone())));
         Ok(())
     }
@@ -612,7 +593,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             for algorithm in &algorithms {
                 let handle = if EVENT_ALGORITHMS.contains(algorithm) {
                     let key = custody.key(event_key(entry.id, *algorithm), *algorithm, &mut random);
-                    key.await.map_err(Error::Custody)?
+                    key.await?
                 } else {
                     entry.handle().ok_or(Error::Issuer)?
                 };
@@ -714,12 +695,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .await
             .map_err(Error::Store)?;
         let keys = Keys::read(record.as_ref(), limits).ok_or(Error::Issuer)?;
-        let retired = retire::read(retired.as_ref(), limits).map_err(Error::Retire)?;
+        let retired = retire::read(retired.as_ref(), limits)?;
         // The custody makes the key before the request takes a driver: a custody that waits delays no other commit.
         let mut making = self.random()?;
         let next = keys.next_id().ok_or(Error::Issuer)?;
-        let new = issuer.custody.key(next, Algorithm::default(), &mut making);
-        let new = new.await.map_err(Error::Custody)?;
+        let new = issuer.custody.key(next, Algorithm::default(), &mut making).await?;
         let Rotated {
             keys: rotated,
             gone,
@@ -748,9 +728,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let after = retired_after(retired.clone(), rotation, &replaced, &rotated);
         if after != retired {
             proposal.read(retired.dependency(retired_key.clone()))?;
-            after
-                .write(retired_key, authority, &mut proposal, &mut plan, driver)
-                .map_err(Error::Retire)?;
+            after.write(retired_key, authority, &mut proposal, &mut plan, driver)?;
         }
         slot.commit(proposal, plan, now).await?;
         drop(slot);

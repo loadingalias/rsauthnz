@@ -73,8 +73,8 @@ of two owners do not compare: `compare` gives `VersionError::Owners`.
 The [restore journal](restore.md) uses this order: a fact states that each version of a record at or below a
 version is dead. rsauthnz writes the later versions of the issuer and registration records of
 [workloads](workload.md) itself. Each one has a stamp of the commit driver above the earlier version
-(`driver.allocate_after(&previous)`), so it is greater than each earlier version, also after a restore and when
-another server wrote the earlier version.
+(`driver.allocate_after(Some(&previous))`). Thus it is greater than each earlier version, also after a restore and
+when another server wrote the earlier version.
 
 ```rust
 use rsauthnz::id::{AuthorityVersion, Id, VersionError};

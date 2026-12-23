@@ -196,7 +196,7 @@ the seed or the time of the host.
 | `credential issue, verify, and possession` | ML-DSA-65 + ECDSA P-256 |
 | `credential refusals` | a changed byte and another audience refuse |
 | `authz permit and refusals` | 6 refusals and one permit |
-| `transition refusals` | a change with no read and a read past the limit refuse |
+| `transition refusals` | a write of no later version and a read past the limit refuse |
 | `local authority bootstrap and call` | one administrator, an ML-DSA-65 + ECDSA P-256 credential, and one admitted call |
 | `local authority refusals` | another origin, a reused value, an altered credential, and each invalid composite half refuse |
 | `local authority missing host inputs` | a time with no bound, no signature, and the signature of another key commit nothing |

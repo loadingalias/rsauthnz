@@ -324,8 +324,10 @@ A `409` or `503` with a JSON body means that another request changed the stream,
 ## Support
 
 - The event tests run on macOS arm64 with the memory binding: `cargo xtask test -p rsauthnz-http -E 'test(/events::/)'`.
-- SSFgo v0.5.0, an independent receiver, made its stream on macOS arm64 and got each event of a journey with polls. The
-  header of `rsauthnz-http/tests/agents/events.rs` gives the two commands of that run.
-- No independent receiver checked a push.
+- SSFgo v0.5.0, an independent receiver, got each event of a journey on macOS arm64, with polls and with pushes. The
+  header of `rsauthnz-http/tests/agents/events.rs` gives the commands of that run.
+- [Okta](https://developer.okta.com/docs/guides/configure-ssf-receiver/main/) documents only `RS256` for its receiver, so
+  do not expect it to take these events.
 - The site has no subject endpoints: each stream gives the events of each subject (`"default_subjects":"ALL"`).
-- The CAEP interoperability profile needs `RS256` and OAuth 2.0, so the site does not claim it.
+- The CAEP interoperability profile needs OAuth 2.0, and its draft 01 needs `RS256`. The site has neither one, so it does
+  not claim the profile.

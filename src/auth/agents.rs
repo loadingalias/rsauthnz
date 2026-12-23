@@ -642,8 +642,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 loaded.agents.verify(credential, now, &mut budget())
             }
             verified => verified,
-        };
-        let verified = verified.map_err(Error::Credential)?;
+        }?;
         challenge
             .verify(connection, &verified, proof, now, &mut budget())
             .map_err(Error::Native)
@@ -834,7 +833,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             return self.asserted(bridge, body, proof).await;
         }
         // The document comes before the driver: a fetch holds no place of the pool.
-        let document = self.document(bridge, body).await?.map_err(Error::Bridge)?;
+        let document = self.document(bridge, body).await??;
         let now = self.now();
         let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
@@ -868,7 +867,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let id_jag = self.id_jag(bridge, body).await?;
         // The fetches come before the driver: a fetch holds no place of the pool.
         let url = bridge.document_url_of(id_jag.client());
-        let document = self.document_at(url).await?.map_err(Error::Bridge)?;
+        let document = self.document_at(url).await??;
         let now = self.now();
         let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
@@ -916,7 +915,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 drop(slot);
                 let signature = self.sign(signer, &pending.to_be_signed()).await?;
                 let mut budget = SignatureBudget::new(&self.inner.limits);
-                let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget).map_err(Error::Bridge)?;
+                let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget)?;
                 let mut slot = self.take(None, now).await?;
                 let receipt = slot.commit(proposal, plan, now).await?;
                 awaiting

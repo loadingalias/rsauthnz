@@ -172,6 +172,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::evidence::Method;
 use rsauthnz::id::Id;
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::auth::MlDsa65EcdsaP256;
 
@@ -196,7 +197,7 @@ let claims = Claims::new(
     Id::new("acme", "build-api")?,
     Subject::Workload(Id::new("acme", "runner-7")?),
     Id::new("acme", "workload")?,
-    Serial(1),
+    Serial(Stamp { clock: 1, identity: 1 }),
     Duration::from_secs(1_800_003_600),
 );
 let draft = Draft::credential(&issuer_key, &claims, Some(PublicKey::MlDsa65EcdsaP256(&holder_public)), now)?;

@@ -75,8 +75,8 @@ impl fmt::Debug for UserInfo<'_> {
 }
 
 fn body(fetched: Result<Fetched<'_>, FetchError>) -> Result<&[u8], Error> {
-    let reply = fetched.map_err(Error::Fetch)?;
-    Presented::check(None, reply.presented).map_err(Error::Fetch)?;
+    let reply = fetched?;
+    Presented::check(None, reply.presented)?;
     (reply.status == 200).ok_or(Error::Provider)?;
     Ok(reply.body)
 }
@@ -111,7 +111,7 @@ impl Exchange {
         (self.sent == Sent::Once).ok_or(Error::Requested)?;
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let url = issuer.user_endpoint.as_deref().ok_or(Error::Config)?;
-        (now.latest().map_err(Error::Time)? < self.transaction.end).ok_or(Error::Expired)?;
+        (now.latest()? < self.transaction.end).ok_or(Error::Expired)?;
         let reply = cleared(|| api::Reply::read(body(fetched)?, api::Source::UserInfo))?;
         reply.id_token.is_none().ok_or(Error::Token)?;
         Ok(UserInfo {
@@ -151,7 +151,7 @@ impl UserInfo<'_> {
 
     pub(crate) fn confirm(self, login: SignIn, fetched: Fetched<'_>, now: Reading) -> Result<SignIn, Error> {
         (self.transaction.key == login.key && self.transaction.version == login.version).ok_or(Error::Record)?;
-        (now.latest().map_err(Error::Time)? < self.transaction.end).ok_or(Error::Expired)?;
+        (now.latest()? < self.transaction.end).ok_or(Error::Expired)?;
         let mut scratch = [Slot::EMPTY; 4 * (128 + 1)];
         let matches = json::read(body(Ok(fetched))?, &RESPONSE, IJson, &mut scratch, |reader| {
             let mut found = false;

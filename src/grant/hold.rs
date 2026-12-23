@@ -26,13 +26,12 @@ use alloc::vec::Vec;
 
 use super::{Error, Failure, budget};
 use crate::cbor::{self, Value};
-use crate::crypto;
-use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Unit};
+use crate::id::{Agent, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::Limits;
 use crate::store::driver::{Stamp, record};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, Dependency, Key, OperationId, Proposal};
 
 /// The deadline of a hold when the application states none.
 pub const DEADLINE_DEFAULT: Duration = Duration::from_secs(60);
@@ -158,11 +157,7 @@ pub(crate) struct Counted {
 /// The key of the record of the hold of `operation`: [`Kind::Hold`] with the SHA-256 digest of
 /// `["rsauthnz.hold.1", operation]`.
 pub(crate) fn key(operation: &OperationId) -> Key {
-    let form = Value::Array(vec![Value::Text(FORM), Value::Bytes(operation.as_bytes())]);
-    let form = cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value");
-    Kind::Hold
-        .key(&crypto::sha256(&form))
-        .expect("a key of 33 bytes is valid")
+    Kind::Hold.form_key([Value::Text(FORM), Value::Bytes(operation.as_bytes())])
 }
 
 impl Held {
@@ -199,17 +194,7 @@ impl Held {
         let data = self.data();
         let entries = self.entries().map(|entry| (entry, self.hold.deadline));
         for (key, end) in [(key(&self.hold.operation), end)].into_iter().chain(entries) {
-            proposal
-                .read(Dependency::Absent(key.clone()))
-                .map_err(Error::Transition)?;
-            let (version, data) = (version.clone(), data.clone());
-            let write = Change::Write {
-                key,
-                version,
-                end: Some(end),
-                data,
-            };
-            proposal.change(write).map_err(Error::Transition)?;
+            proposal.write(key, None, version.clone(), Some(end), data.clone())?;
         }
         Ok(())
     }
@@ -245,9 +230,7 @@ impl Held {
             });
             items.push(Value::Array(ancestors.collect()));
         }
-        cbor::encode(&Value::Array(items), Limits::FORM)
-            .expect("the form has no map and no simple value")
-            .into_boxed_slice()
+        cbor::form(items)
     }
 
     /// The hold in `record`: the record of a hold, or its index entry.
@@ -419,27 +402,19 @@ pub async fn settle<S: Store>(
     };
     let request = Value::Array(vec![Value::Bytes(operation.as_bytes()), reference]);
     let id = settlement_id(operation, action);
-    let audit = Audit {
-        actor,
-        action: Id::<Action>::new("rsauthnz", action).expect("a valid identifier"),
-        time: now,
-    };
-    let mut proposal = Proposal::new(id, audit, &request, limits).map_err(Error::Transition)?;
-    proposal
-        .read(Dependency::Version(key.clone(), record.version.clone()))
-        .map_err(Error::Transition)?;
+    let audit = Audit::of(actor, action, now);
+    let mut proposal = Proposal::new(id, audit, &request, limits)?;
     let writes = writes(&record)?;
     let mut hold = held.hold.clone();
     hold.settlement = settlement;
     let settled = Held::new(hold.clone(), held.own.clone(), held.ancestors.clone());
-    proposal
-        .change(Change::Write {
-            key,
-            version: version(&record.version, writes.saturating_add(1)),
-            end: Some(end),
-            data: settled.data(),
-        })
-        .map_err(Error::Transition)?;
+    proposal.write(
+        key,
+        Some(&record.version),
+        version(&record.version, writes.saturating_add(1)),
+        Some(end),
+        settled.data(),
+    )?;
     let entries: Vec<Key> = held.entries().collect();
     let windows: Vec<Key> = held.links().filter_map(|link| link.window.clone()).collect();
     let keys: Vec<&Key> = entries.iter().chain(&windows).collect();
@@ -448,25 +423,21 @@ pub async fn settle<S: Store>(
     // A restore or the deadline can have ended an entry.
     for (entry_key, entry) in entries.into_iter().zip(entry_records) {
         if let Some(entry) = entry {
-            proposal
-                .read(Dependency::Version(entry_key.clone(), entry.version.clone()))
-                .map_err(Error::Transition)?;
-            proposal.change(Change::End(entry_key)).map_err(Error::Transition)?;
+            proposal.end(entry_key, entry.version.clone())?;
         }
     }
     if let Settle::Void(_) = settle {
         for (key, window) in windows.into_iter().zip(window_records) {
-            proposal
-                .read(budget::read(key.clone(), window.as_ref()))
-                .map_err(Error::Transition)?;
             // A window record that a restore lost gives nothing to return: the replay floor refuses each charge of it.
-            if let Some(window) = window {
-                let (sum, writes) = budget::sum(Some(window), limits)?;
-                let end = window.end.ok_or(Error::Record)?;
-                let returned = sum.saturating_sub(hold.amount);
-                let write = budget::write(key, window.version.owner(), writes, returned, end);
-                proposal.change(write).map_err(Error::Transition)?;
-            }
+            let Some(window) = window else {
+                proposal.read(Dependency::Absent(key))?;
+                continue;
+            };
+            let (sum, writes) = budget::sum(Some(window), limits)?;
+            let end = window.end.ok_or(Error::Record)?;
+            let returned = sum.saturating_sub(hold.amount);
+            let write = budget::write(key.clone(), window.version.owner(), writes, returned, end);
+            proposal.change(Dependency::Version(key, window.version.clone()), write)?;
         }
     }
     proposal.until(end);
@@ -482,13 +453,11 @@ fn writes(record: &Record) -> Result<u64, Error> {
 /// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.1",
 /// action, operation]`. A repeated settlement has the same identity, so the store answers it from its outcome record.
 fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
-    let form = Value::Array(vec![
+    OperationId::of([
         Value::Text(FORM),
         Value::Text(action),
         Value::Bytes(operation.as_bytes()),
-    ]);
-    let form = cbor::encode(&form, Limits::FORM).expect("the form has no map and no simple value");
-    OperationId::new(&crypto::sha256(&form)).expect("an identity of 32 bytes is valid")
+    ])
 }
 
 /// The acknowledgement of a revocation, a grant change, or a policy change that open holds can follow.
@@ -531,7 +500,7 @@ pub(crate) async fn ack<S: Store>(
     now: Reading,
     limits: Limits,
 ) -> Result<Ack, Failure<S::Error>> {
-    let (earliest, latest) = (now.earliest().map_err(Error::Time)?, now.latest().map_err(Error::Time)?);
+    let (earliest, latest) = (now.earliest()?, now.latest()?);
     let entries = store.range(prefix, None, PENDING).await.map_err(Failure::Store)?;
     let mut holds = Vec::new();
     for (_, entry) in &entries {

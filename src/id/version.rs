@@ -60,6 +60,19 @@ impl AuthorityVersion {
         })
     }
 
+    /// The version `count` of a record of `owner` whose state has the digest `digest`: the count, then the digest. The
+    /// digest makes each version unique, so a proposal from before a restore never finds an equal version of another
+    /// state.
+    pub(crate) fn counted(owner: Id<Authority>, count: u64, digest: &[u8; 32]) -> Self {
+        let coordinate = [count.to_be_bytes().as_slice(), digest].concat().into();
+        Self { owner, coordinate }
+    }
+
+    /// The count at the start of the coordinate, or `None` for a shorter coordinate.
+    pub(crate) fn count(&self) -> Option<u64> {
+        self.coordinate.first_chunk().map(|count| u64::from_be_bytes(*count))
+    }
+
     /// The owner.
     #[must_use]
     pub const fn owner(&self) -> &Id<Authority> {

@@ -10,7 +10,7 @@ use rsauthnz::recovery::Code;
 use rsauthnz::store::Kind;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::store::journal::Role;
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 
 use super::authenticator::{self, Passkey, Registration};
@@ -348,17 +348,11 @@ fn a_stored_display_name_from_before_the_text_check_stays_usable() {
         Limits::default(),
     )
     .expect("a proposal");
-    proposal.read(Dependency::Absent(key.clone())).expect("a read");
+    let version = AuthorityVersion::new(authority(), &1_u64.to_be_bytes()).expect("a version");
+    let data = cbor::encode(&form, Limits::default()).expect("a form");
     proposal
-        .change(Change::Write {
-            key: key.clone(),
-            version: AuthorityVersion::new(authority(), &[0, 0, 0, 0, 0, 0, 0, 1]).expect("a version"),
-            end: None,
-            data: cbor::encode(&form, Limits::default())
-                .expect("a form")
-                .into_boxed_slice(),
-        })
-        .expect("a change");
+        .write(key.clone(), None, version, None, data.into_boxed_slice())
+        .expect("a write");
     let mut plan = Plan::default();
     plan.anchors.push((key, Role::Account(bob())));
     assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));

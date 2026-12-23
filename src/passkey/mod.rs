@@ -162,7 +162,7 @@ use crate::client::Client;
 use crate::cose::{self, Key, TrustedKey};
 use crate::crypto::{self, Algorithm, Primitive};
 use crate::evidence::{Backup, Evidence, Method};
-use crate::id::{Action, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::retire::{self, Retired};
 use crate::session::{self, Access, Opening, Sessions};
@@ -171,7 +171,7 @@ use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
 use crate::text;
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Cause, Change, Dependency, OperationId, Prepared, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Dependency, OperationId, Prepared, Proposal, Recover, Recovery};
 
 pub use self::providers::{PROVIDERS, Provider};
 
@@ -494,41 +494,31 @@ impl RelyingParty {
         let end = now
             .estimate()
             .checked_add(REGISTRATION_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let request = Value::Array(vec![account.to_cbor(), Value::Bytes(&handle.0)]);
         let mut proposal = self.proposal(OperationId::random(random), account, START, &request, now)?;
-        proposal.read(Dependency::Absent(key.clone())).map_err(Error::from)?;
-        proposal.read(epoch.dependency()).map_err(Error::from)?;
+        proposal.read(epoch.dependency())?;
         decision.apply(&mut proposal, account, &epoch, !records.is_empty())?;
         if sign_up && let Some(dead) = self.free(store, user.name).await? {
             driver.observe(&dead);
         }
-        let version = self.version(driver.allocate().map_err(Error::from)?);
+        let version = self.version(driver.allocate()?);
         // A sign-up keeps the names until its finish claims the name, which can run on another server.
         let names = if sign_up {
             Value::Array(vec![Value::Text(user.name.as_str()), Value::Text(user.display_name)])
         } else {
             Value::Null
         };
-        let form = Value::Array(vec![
+        let form = cbor::form([
             Value::Text(PENDING_FORM),
             account.to_cbor(),
             Value::Bytes(&handle.0),
             epoch.form(),
             names,
         ]);
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: Some(end),
-                data: encode(&form),
-            })
-            .map_err(Error::from)?;
+        proposal.write(key.clone(), None, version.clone(), Some(end), form)?;
         let options = self.options(user, &challenge, &excluded, &retired)?;
-        proposal
-            .prepare(Prepared::new(options, key, version))
-            .map_err(Error::from)?;
+        proposal.prepare(Prepared::new(options, key, version))?;
         Ok((proposal, Plan::default()))
     }
 
@@ -740,7 +730,7 @@ impl RelyingParty {
         let ceremony = self.pending_key(&response.client_data.challenge);
         let pending = read(store, &ceremony).await?.ok_or(Error::Challenge)?;
         let end = pending.end.ok_or(Error::Record)?;
-        (now.latest().map_err(Error::Time)? < end).ok_or(Error::Challenge)?;
+        (now.latest()? < end).ok_or(Error::Challenge)?;
         let (account, handle, epoch, names) = pending_form(&pending.data, self.limits)?;
         if let Some((name, _)) = &names {
             // An early answer for a name that another sign-up claimed first. The commit reads its absence too.
@@ -762,13 +752,10 @@ impl RelyingParty {
         let key = epoch.credential(&credential.id);
         let data = credential.record(&account, &handle);
         let request = Value::Array(vec![Value::Bytes(ceremony.as_bytes()), Value::Bytes(&data)]);
-        let operation = OperationId::new(ceremony.as_bytes()).map_err(Error::from)?;
+        let operation = OperationId::new(ceremony.as_bytes())?;
         let mut proposal = self.proposal(operation, &account, REGISTER, &request, now)?;
-        proposal.read(epoch.dependency()).map_err(Error::from)?;
-        proposal
-            .read(Dependency::Version(ceremony.clone(), pending.version))
-            .map_err(Error::from)?;
-        proposal.change(Change::End(ceremony)).map_err(Error::from)?;
+        proposal.read(epoch.dependency())?;
+        proposal.end(ceremony, pending.version)?;
         proposal.until(end);
         let mut plan = Plan::default();
         let passkey = (&account, &handle, &credential);
@@ -782,9 +769,7 @@ impl RelyingParty {
             };
             self.claim(&user, &version, &mut proposal, &mut plan)?;
         }
-        enrollments
-            .write(&account, version, Box::default(), &mut proposal, &mut plan)
-            .map_err(Error::from)?;
+        enrollments.write(&account, version, Box::default(), &mut proposal, &mut plan)?;
         Ok(Registration {
             account,
             credential,
@@ -832,7 +817,7 @@ impl RelyingParty {
     pub fn sign_in_options(&self, now: Reading, random: &mut ChaCha20Rng) -> Result<Vec<u8>, Error> {
         let mut challenge = [0; SIGN_IN_CHALLENGE_BYTES];
         random.fill_bytes(&mut challenge[..32]);
-        let earliest = now.earliest().map_err(Error::Time)?;
+        let earliest = now.earliest()?;
         let created = u64::try_from(earliest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         challenge[32..40].copy_from_slice(&created.to_be_bytes());
         let tag = cleared(|| crypto::hmac_sha256(self.key.as_bytes(), &self.signed(SIGN_IN_FORM, &challenge[..40])));
@@ -886,10 +871,8 @@ impl RelyingParty {
     ) -> Result<SignInRecords, Failure<S::Error>> {
         let challenge = &assertion.client_data.challenge;
         let created = self.created(challenge)?;
-        let expires = created
-            .checked_add(SIGN_IN_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
-        let latest = now.latest().map_err(Error::Time)?;
+        let expires = created.checked_add(SIGN_IN_LIFETIME).ok_or(TimeError::Overflow)?;
+        let latest = now.latest()?;
         (created <= latest && latest < expires).ok_or(Error::Challenge)?;
         assertion.client_data.check(self)?;
         // The replay record stays past the end of the challenge by twice the bound of the reading, as the replay
@@ -898,7 +881,7 @@ impl RelyingParty {
         let replay_end = bound
             .checked_mul(2)
             .and_then(|margin| expires.checked_add(margin))
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
 
         let handle = assertion.user_handle.as_deref().ok_or(Error::Credential)?;
         let handle = UserHandle(<[u8; 32]>::try_from(handle).map_err(|_| Error::Credential)?);
@@ -915,23 +898,18 @@ impl RelyingParty {
             }));
         };
         let floor_key = store::floor_key();
-        let replay = Kind::Replay
-            .key(&crypto::sha256(&[SIGN_IN_FORM.as_bytes(), challenge].concat()))
-            .expect("a key of 33 bytes is valid");
+        let replay = Kind::Replay.hash_key(&crypto::sha256_parts(&[SIGN_IN_FORM.as_bytes(), challenge]));
         let retired_key = retire::key(&self.authority);
         let [floor, used, retired] = store
             .read_keys([&floor_key, &replay, &retired_key])
             .await
             .map_err(Failure::Store)?;
         let retired = retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
-        let floor = match floor {
-            Some(floor) => {
-                let end = record::floor_end(&floor.data).ok_or(Error::Record)?;
-                (created > end).ok_or(Error::Challenge)?;
-                Dependency::Version(floor_key, floor.version)
-            }
-            None => Dependency::Absent(floor_key),
-        };
+        if let Some(floor) = &floor {
+            let end = record::floor_end(&floor.data).ok_or(Error::Record)?;
+            (created > end).ok_or(Error::Challenge)?;
+        }
+        let floor = Dependency::of(floor_key, floor.as_ref());
         used.is_none().ok_or(Error::Challenge)?;
         Ok(SignInRecords {
             authority: self.authority.clone(),
@@ -1007,7 +985,7 @@ impl RelyingParty {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, Error> {
-        let earliest = now.earliest().map_err(Error::Time)?;
+        let earliest = now.earliest()?;
         let created = u64::try_from(earliest.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         let mut challenge = vec![0; 32];
         random.fill_bytes(&mut challenge);
@@ -1036,10 +1014,8 @@ impl RelyingParty {
         let (head, bound) = body.split_at(40);
         let time = head.last_chunk::<8>().ok_or(Error::Challenge)?;
         let created = Duration::from_nanos(u64::from_be_bytes(*time));
-        let expires = created
-            .checked_add(REGISTRATION_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
-        let latest = now.latest().map_err(Error::Time)?;
+        let expires = created.checked_add(REGISTRATION_LIFETIME).ok_or(TimeError::Overflow)?;
+        let latest = now.latest()?;
         (created <= latest && latest < expires).ok_or(Error::Challenge)?;
         Ok((bound, expires))
     }
@@ -1151,15 +1127,9 @@ impl RelyingParty {
         driver: &mut Driver,
     ) -> Result<AuthorityVersion, Error> {
         self.accept(retired, credential.algorithm, proposal)?;
-        proposal.read(Dependency::Absent(key.clone()))?;
         proposal.read(Dependency::Absent(self.removal_key(handle, &credential.id)))?;
         let version = self.version(driver.allocate()?);
-        proposal.change(Change::Write {
-            key: key.clone(),
-            version: version.clone(),
-            end: None,
-            data,
-        })?;
+        proposal.write(key.clone(), None, version.clone(), None, data)?;
         proposal.credential(("user", account), credential.kind(), "create");
         plan.anchors.push((key, Role::SignIn(account.clone())));
         Ok(version)
@@ -1168,19 +1138,17 @@ impl RelyingParty {
     /// The key of the pending record of the registration challenge `challenge`: [`Kind::Registration`] with the
     /// SHA-256 digest of the CBOR form `["rsauthnz.passkey.registration.3", authority, relying party ID, challenge]`.
     fn pending_key(&self, challenge: &[u8]) -> transition::Key {
-        Kind::Registration
-            .key(&self.digest(PENDING_FORM, challenge))
-            .expect("a key of 33 bytes is valid")
+        Kind::Registration.hash_key(&self.digest(PENDING_FORM, challenge))
     }
 
     /// The SHA-256 digest of the CBOR form `[form, authority, relying party ID, value]`.
     pub(crate) fn digest(&self, form: &str, value: &[u8]) -> [u8; 32] {
-        crypto::sha256(&encode(&Value::Array(vec![
+        crypto::sha256(&cbor::form([
             Value::Text(form),
             self.authority.to_cbor(),
             Value::Text(&self.id),
             Value::Bytes(value),
-        ])))
+        ]))
     }
 }
 
@@ -1653,7 +1621,7 @@ impl Credential {
             .report()
             .cose
             .expect("each algorithm of the profile has a COSE identifier");
-        encode(&Value::Array(vec![
+        cbor::form([
             Value::Text(CREDENTIAL_RECORD_FORM),
             account.to_cbor(),
             Value::Bytes(&handle.0),
@@ -1669,7 +1637,7 @@ impl Credential {
             Value::Unsigned(self.created.as_secs()),
             Value::Unsigned(self.used.as_secs()),
             Value::Unsigned(self.client.number()),
-        ]))
+        ])
     }
 }
 
@@ -1799,18 +1767,14 @@ impl Owner<'_> {
         request: &Value<'_>,
         now: Reading,
     ) -> Result<Proposal, Error> {
-        let audit = Audit {
-            actor,
-            action: Id::<Action>::new("rsauthnz", action).expect("each action of this module is a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(actor, action, now);
         let request = Value::Array(vec![self.authority.to_cbor(), Value::Text(self.id), request.clone()]);
         Ok(Proposal::new(operation, audit, &request, self.limits)?)
     }
 
     /// The version of a write: the authority and `stamp`, a new stamp of the driver.
     fn version(self, stamp: Stamp) -> AuthorityVersion {
-        AuthorityVersion::new(self.authority.clone(), &stamp.to_bytes()).expect("a 16-byte coordinate is valid")
+        stamp.version(self.authority.clone())
     }
 }
 
@@ -1964,14 +1928,9 @@ impl Checked {
         driver: &mut Driver,
     ) -> Result<(), Error> {
         if let Some(credential) = self.update {
-            let version = owner.version(driver.allocate_after(previous)?);
+            let version = owner.version(driver.allocate_after(Some(previous))?);
             let data = credential.record(&self.account, handle);
-            proposal.change(Change::Write {
-                key,
-                version,
-                end: None,
-                data,
-            })?;
+            proposal.write(key, Some(previous), version, None, data)?;
         }
         Ok(())
     }
@@ -2075,42 +2034,32 @@ impl SignIn {
         let action = if checked.possible_clone { SIGN_IN_CLONE } else { SIGN_IN };
         let actor = Principal::Human(account);
         let mut proposal = owner.proposal_by(OperationId::random(random), actor, action, &request, records.now)?;
-        proposal.read(records.epoch.dependency()).map_err(Error::from)?;
+        proposal.read(records.epoch.dependency())?;
         let previous = records.record.version;
-        proposal
-            .read(Dependency::Version(records.key.clone(), previous.clone()))
-            .map_err(Error::from)?;
+        proposal.read(Dependency::Version(records.key.clone(), previous.clone()))?;
         let evidence = checked.evidence(&records.retired, records.now)?;
-        proposal
-            .read(records.retired.dependency(retire::key(&records.authority)))
-            .map_err(Error::from)?;
+        proposal.read(records.retired.dependency(retire::key(&records.authority)))?;
         checked.record(owner, records.key, &previous, &records.handle, &mut proposal, driver)?;
-        proposal.read(records.floor).map_err(Error::from)?;
-        proposal
-            .read(Dependency::Absent(records.replay.clone()))
-            .map_err(Error::from)?;
-        let version = owner.version(driver.allocate().map_err(Error::from)?);
-        proposal
-            .change(Change::Write {
-                key: records.replay,
-                version,
-                end: Some(records.replay_end),
-                data: encode(&Value::Text(SIGN_IN_FORM)),
-            })
-            .map_err(Error::from)?;
+        proposal.read(records.floor)?;
+        let version = owner.version(driver.allocate()?);
+        proposal.write(
+            records.replay,
+            None,
+            version,
+            Some(records.replay_end),
+            cbor::encoded(&Value::Text(SIGN_IN_FORM)),
+        )?;
         proposal.until(records.expires);
-        let opening = sessions
-            .open(
-                &mut proposal,
-                evidence,
-                assertion.client,
-                None,
-                &records.epoch,
-                replaces,
-                random,
-                driver,
-            )
-            .map_err(Error::Session)?;
+        let opening = sessions.open(
+            &mut proposal,
+            evidence,
+            assertion.client,
+            None,
+            &records.epoch,
+            replaces,
+            random,
+            driver,
+        )?;
         Ok((proposal, Plan::default(), opening))
     }
 }
@@ -2226,7 +2175,6 @@ pub(crate) async fn read<S: Store>(store: &mut S, key: &transition::Key) -> Resu
     store.read(key).await.map_err(Failure::Store)
 }
 
-/// The account and the user handle of the pending record form `data`.
 /// The account, the user handle, the account revision, and for a sign-up the name and the display name of a pending
 /// record.
 type Pending = (Id<Human>, UserHandle, Epoch, Option<(Name, String)>);
@@ -2361,13 +2309,6 @@ const fn int(value: i64) -> Value<'static> {
     }
 }
 
-/// The deterministic CBOR of the record form `form`.
-pub(crate) fn encode(form: &Value<'_>) -> Box<[u8]> {
-    cbor::encode(form, Limits::FORM)
-        .expect("a record form has no map and no simple value")
-        .into_boxed_slice()
-}
-
 /// The cause of a refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -2453,6 +2394,15 @@ pub enum Error {
     Purpose,
 }
 
+crate::store::converts! {
+    Error:
+        Time(TimeError),
+        Driver(driver::Error),
+        Transition(transition::Error),
+        Session(session::Error),
+        Authorization(authz::Undecided),
+}
+
 impl Recover for Error {
     /// The recovery of the caller: start a new ceremony after [`Error::Challenge`], [`Error::Unlinked`], and
     /// [`Error::Purpose`], verify the user again after
@@ -2523,24 +2473,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<authz::Undecided> for Error {
-    fn from(cause: authz::Undecided) -> Self {
-        Self::Authorization(cause.into())
-    }
-}
-
-impl From<transition::Error> for Error {
-    fn from(error: transition::Error) -> Self {
-        Self::Transition(error)
-    }
-}
-
-impl From<driver::Error> for Error {
-    fn from(error: driver::Error) -> Self {
-        Self::Driver(error)
-    }
-}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;

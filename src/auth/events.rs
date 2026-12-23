@@ -17,14 +17,14 @@ use crate::event::{
     Change as StreamChange, Cursor, EVENTS_MAX, Error as Refused, Event, Owed, Push, Receiver, Sets, Status, Stream,
     Type, VERIFY_INTERVAL,
 };
-use crate::id::{AuthorityVersion, Id, Principal};
+use crate::id::{AuthorityVersion, Principal};
 use crate::jose;
 use crate::oidc;
 use crate::seal::SiteSeal;
 use crate::store::driver::Plan;
 use crate::store::{self, Journal, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, Key, OperationId, Proposal};
 
 /// The most audit records that one delivery reads.
 const PAGE: NonZeroUsize = NonZeroUsize::new(256).expect("256 is not zero");
@@ -112,11 +112,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (mut verification, ends) = (None, matches!(change, StreamChange::Delete));
         let action = match change {
             StreamChange::Create(config) => {
-                stream.configure(config, receiver).map_err(Error::Event)?;
+                stream.configure(config, receiver)?;
                 "stream.create"
             }
             StreamChange::Update(config) => {
-                stream.configure(config, receiver).map_err(Error::Event)?;
+                stream.configure(config, receiver)?;
                 "stream.update"
             }
             StreamChange::Status(status) => {
@@ -312,25 +312,14 @@ impl<S: Store + Journal + Clone> Auth<S> {
         now: Reading,
     ) -> Result<(), Error<<S as Store>::Error>> {
         let key = receiver.key();
-        let audit = Audit {
-            actor: Principal::Workload(receiver.actor().map_err(Error::Event)?),
-            action: Id::new("rsauthnz", action).expect("a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(Principal::Workload(receiver.actor()?), action, now);
         let mut slot = self.take(None, now).await?;
         let (_, driver, random) = slot.parts();
         let id = OperationId::random(random);
         let mut proposal = Proposal::new(id, audit, &Value::Bytes(key.as_bytes()), self.inner.limits)?;
-        proposal.read(Dependency::at(key.clone(), version))?;
-        let stamp = driver.allocate_next(version).map_err(Error::Driver)?;
-        let version = AuthorityVersion::new(site_id(), &stamp.to_bytes()).expect("a valid coordinate");
-        let data = Stream::form(stream, &key, &version, self.seal(), random);
-        proposal.change(Change::Write {
-            key,
-            version,
-            end: None,
-            data: data.ok_or(Error::Event(Refused::Record))?,
-        })?;
+        let next = driver.allocate_after(version)?.version(site_id());
+        let data = Stream::form(stream, &key, &next, self.seal(), random).ok_or(Refused::Record)?;
+        proposal.write(key, version, next, None, data)?;
         proposal.events.extend(event);
         slot.commit(proposal, Plan::default(), now).await?;
         Ok(())

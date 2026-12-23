@@ -161,6 +161,9 @@ const FIELDS: json::Limits = json::Limits {
     number_digits_max: 1,
 };
 
+/// The answer of a route.
+type Answer = Result<Response<Vec<u8>>, Problem>;
+
 /// The route set of an [`Auth`] on `http` 1.x values. A clone serves the same `Auth`.
 #[derive(Clone, Debug)]
 pub struct Routes<S> {
@@ -321,33 +324,33 @@ impl<S: Store + Journal + Clone> Routes<S> {
         async move { self.auth.session(&identifier?).await.map_err(problem) }
     }
 
-    async fn sign_up_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn sign_up_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
         let options = self.auth.sign_up_options(&Name::new(&name)?).await.map_err(problem)?;
         Ok(json_reply(options))
     }
 
-    async fn sign_up<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn sign_up<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
         self.auth.sign_up(&response).await.map_err(problem)?;
         Ok(done())
     }
 
-    fn sign_in_options<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    fn sign_in_options<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         Ok(json_reply(self.auth.sign_in_options().map_err(problem)?))
     }
 
     /// A sign-in, which replaces the session of the request.
-    async fn sign_in<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn sign_in<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?.with_client(client(request));
         let replaces = self.session(request).await.ok().map(|(access, _)| access);
         let opened = self.auth.sign_in(assertion, replaces.as_ref()).await.map_err(problem)?;
         self.with_session(&opened.session)
     }
 
-    async fn sign_out<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn sign_out<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, _) = self.session(request).await?;
         self.auth.sign_out(&access).await.map_err(problem)?;
@@ -356,7 +359,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(response)
     }
 
-    async fn account<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn account<B>(&self, request: &Request<B>) -> Answer {
         let (_, account) = self.session(request).await?;
         let rp_id = self.auth.relying_party().id();
         reply(|place| {
@@ -369,13 +372,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    async fn sessions<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn sessions<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
         let page = self.auth.list(&access).await.map_err(problem)?;
         reply(|place| place.object(|object| object.member("sessions").array(|items| sessions(items, &page, &access))))
     }
 
-    async fn revoke<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn revoke<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [key] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["key"])?;
         let bytes = base64url(&key)?;
         let (access, _) = self.session(request).await?;
@@ -387,7 +390,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(response)
     }
 
-    async fn refresh_assertion<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn refresh_assertion<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let identifier = SESSION.session(request.headers())?.ok_or(Problem::SignedOut(SESSION))?;
         let assertion = self.auth.refresh_assertion(&identifier).await.map_err(problem)?;
@@ -398,7 +401,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The assertion keys of a backend in another process: `[credential, proof]` gives the key set.
-    async fn backend_keys<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn backend_keys<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [Value::Bytes(credential), Value::Bytes(proof)] = cli::input(request)? else {
             return Err(refuse());
         };
@@ -406,7 +409,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(crate::response::octets(keys.to_bytes()))
     }
 
-    async fn renew<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn renew<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, _) = self.session(request).await?;
         let issued = self.auth.renew(&access).await.map_err(problem)?;
@@ -414,7 +417,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The account page: one session check, the passkeys, and the sessions.
-    async fn account_page<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn account_page<B>(&self, request: &Request<B>) -> Answer {
         let (access, account) = self.session(request).await?;
         let passkeys = self.auth.passkeys(&account).await.map_err(problem)?;
         let page = self.auth.list(&access).await.map_err(problem)?;
@@ -464,14 +467,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    async fn add_passkey_options<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn add_passkey_options<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, account) = self.session(request).await?;
         let options = self.auth.add_passkey_options(&access, &account).await;
         Ok(json_reply(options.map_err(problem)?))
     }
 
-    async fn add_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn add_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
         let (access, _) = self.session(request).await?;
@@ -479,7 +482,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
-    async fn rename_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn rename_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [id, name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["id", "name"])?;
         let id = base64url(&id)?;
         let (access, account) = self.session(request).await?;
@@ -488,7 +491,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
-    async fn remove_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn remove_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["id"])?;
         let id = base64url(&id)?;
         let (access, account) = self.session(request).await?;
@@ -500,7 +503,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| place.object(|object| object.member("rpId").str(rp_id)))
     }
 
-    async fn rename_account<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn rename_account<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = self.site.json_change(request, BODY_BYTES_MAX)?;
         let [name, display_name] = fields(body, ["name", "displayName"])?;
         let name = Name::new(&name)?;
@@ -518,7 +521,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    async fn invite<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn invite<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
         let name = Name::new(&name)?;
         let (access, _) = self.session(request).await?;
@@ -526,7 +529,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| place.object(|object| object.member("invitation").base64url(&invitation)))
     }
 
-    async fn rotate_issuer<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn rotate_issuer<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = self.site.json_change(request, BODY_BYTES_MAX)?;
         let rotation = match &*fields(body, ["rotation"])?[0] {
             "routine" => Rotation::Routine { lead: LEAD_DEFAULT },
@@ -544,27 +547,27 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
-    async fn activation_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn activation_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [value] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["invitation"])?;
         let options = self.auth.activation_options(&base64url(&value)?).await;
         Ok(json_reply(options.map_err(problem)?))
     }
 
-    async fn activate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn activate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
         self.auth.activate(&response).await.map_err(problem)?;
         Ok(done())
     }
 
-    async fn recovery_code<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn recovery_code<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, account) = self.session(request).await?;
         let code = self.auth.recovery_code(&access, &account).await.map_err(problem)?;
         reply(|place| place.object(|object| object.member("code").str(code.as_str())))
     }
 
-    async fn recovery_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn recovery_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [name, code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name", "code"])?;
         let (name, code) = (Name::new(&name)?, Code::parse(code.as_bytes())?);
         let options = self.auth.recovery_options(&name, &code).await;
@@ -572,7 +575,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// A recovery, which opens a new session.
-    async fn recover<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    async fn recover<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
         let opened = self.auth.recover(&response).await.map_err(problem)?;
@@ -581,7 +584,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The answer `{}` with the cookie of the session `issued`. A commit gave it, so a refused cookie gives
     /// [`Recovery::Lookup`]: the client loads the current state, and never sends the request again.
-    fn with_session(&self, issued: &Issued) -> Result<Response<Vec<u8>>, Problem> {
+    fn with_session(&self, issued: &Issued) -> Answer {
         let mut response = done();
         self.site
             .set_session(
@@ -630,7 +633,11 @@ fn fields_within<const N: usize>(body: &[u8], limits: &json::Limits, names: [&st
     let found = json::read(body, limits, Rfc8259, &mut scratch, |reader| {
         texts(reader.value(), names, |_, value| value.skip())
     });
-    let found = found.map_err(|_| refuse())?;
+    required(found.map_err(|_| refuse())?)
+}
+
+/// Each text of `found`. A missing one refuses.
+fn required<const N: usize>(found: [Option<String>; N]) -> Result<[String; N], Problem> {
     found.iter().all(Option::is_some).ok_or_else(refuse)?;
     Ok(found.map(Option::unwrap_or_default))
 }
@@ -639,13 +646,23 @@ fn fields_within<const N: usize>(body: &[u8], limits: &json::Limits, names: [&st
 fn texts<'a, const N: usize>(
     value: json::Value<'_, 'a, '_>,
     names: [&str; N],
-    mut other: impl FnMut(&json::Str<'a>, json::Value<'_, 'a, '_>) -> Result<(), json::Error>,
+    other: impl FnMut(&json::Str<'a>, json::Value<'_, 'a, '_>) -> Result<(), json::Error>,
 ) -> Result<[Option<String>; N], json::Error> {
+    members(value, names, |value| text(&value.str()?), other)
+}
+
+/// The members `names` of the object `value` that `read` gives, in their order. `other` reads each other member.
+fn members<'a, T, const N: usize>(
+    value: json::Value<'_, 'a, '_>,
+    names: [&str; N],
+    read: impl Fn(json::Value<'_, 'a, '_>) -> Result<T, json::Error>,
+    mut other: impl FnMut(&json::Str<'a>, json::Value<'_, 'a, '_>) -> Result<(), json::Error>,
+) -> Result<[Option<T>; N], json::Error> {
     let mut found = [const { None }; N];
     let mut members = value.members()?;
     while let Some((key, value)) = members.next()? {
         match names.iter().position(|name| key == *name) {
-            Some(at) => found[at] = Some(text(&value.str()?)?),
+            Some(at) => found[at] = Some(read(value)?),
             None => other(&key, value)?,
         }
     }
@@ -706,7 +723,7 @@ fn done() -> Response<Vec<u8>> {
 
 /// A JSON answer that `value` writes. A route writes it after its commit, so a refused write gives
 /// [`Recovery::Lookup`].
-fn reply(value: impl FnOnce(json::Place<'_>) -> Result<(), json::Error>) -> Result<Response<Vec<u8>>, Problem> {
+fn reply(value: impl FnOnce(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
     let mut out = vec![0; 64 * 1024];
     let len = json::write(&mut out, value).map_err(|_| Problem::Recovery(Recovery::Lookup))?;
     out.truncate(len);

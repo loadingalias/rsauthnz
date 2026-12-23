@@ -493,39 +493,39 @@ fn time_of(value: &Value<'_>) -> Option<Duration> {
 
 /// The item of the record `record` at `key`: `["record", key, version, end, data]`, with the end null for none.
 fn record_item(key: &Key, record: &Record) -> Vec<u8> {
-    let form = Value::Array(vec![
+    cbor::form([
         Value::Text(RECORD),
         Value::Bytes(key.as_bytes()),
         record.version.to_cbor(),
         record.end.map_or(Value::Null, time_form),
         Value::Bytes(&record.data),
-    ]);
-    cbor::encode(&form, Limits::FORM).expect("a record item has no map and no simple value")
+    ])
+    .into_vec()
 }
 
 /// The item of the custody key `id` of `item`: `["key", id, item, [encapsulation, ciphertext]]`, with null in place
 /// of the array for a key that stays behind.
 fn key_item(id: KeyId, item: Item, parts: Option<(&[u8], &[u8])>) -> Vec<u8> {
     let id = id.to_bytes();
-    let form = Value::Array(vec![
+    cbor::form([
         Value::Text(KEY),
         Value::Bytes(&id),
         Value::Unsigned(item.number()),
         parts.map_or(Value::Null, |(encapsulation, ciphertext)| {
             Value::Array(vec![Value::Bytes(encapsulation), Value::Bytes(ciphertext)])
         }),
-    ]);
-    cbor::encode(&form, Limits::FORM).expect("a key item has no map and no simple value")
+    ])
+    .into_vec()
 }
 
 /// The item of the journal entry `entry`: `["entry", sequence, data]`.
 fn entry_item(entry: &Entry) -> Vec<u8> {
-    let form = Value::Array(vec![
+    cbor::form([
         Value::Text(ENTRY),
         Value::Unsigned(entry.sequence.0),
         Value::Bytes(&entry.data),
-    ]);
-    cbor::encode(&form, Limits::FORM).expect("an entry item has no map and no simple value")
+    ])
+    .into_vec()
 }
 
 /// The limits of one item of a stream of records within `limits`.
@@ -762,7 +762,7 @@ impl Exporter {
         let mut items = vec![Value::Text(FORMAT)];
         items.extend(self.header.values());
         items.push(Value::Bytes(&self.public));
-        cbor::encode(&Value::Array(items), Limits::FORM).expect("the header has no map and no simple value")
+        cbor::form(items).into_vec()
     }
 
     /// The manifest of the export at `now`, after the last read and each key: the values of the header, the journal
@@ -805,7 +805,7 @@ impl Exporter {
             Value::Array(vec![Value::Unsigned(self.journal.count), Value::Bytes(&journal)]),
             Value::Array(vec![Value::Unsigned(self.keys.count), Value::Bytes(&keys)]),
         ]);
-        let manifest = cbor::encode(&Value::Array(items), Limits::FORM).expect("the manifest has no map");
+        let manifest = cbor::form(items).into_vec();
         let report = Report {
             records: tallies.iter().map(|(kind, count, _)| (*kind, *count)).collect(),
             entries: self.journal.count,

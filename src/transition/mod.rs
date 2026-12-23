@@ -8,8 +8,9 @@
 //! conflict, a refusal, or unknown.
 //!
 //! A proposal names each read of its decision with [`Proposal::read`]: a policy version, a record version, or the
-//! absence of a record. A uniqueness condition is the absence of a record under a unique key. A change names a
-//! record that the proposal read, so the commit refuses when a concurrent commit changed that record first.
+//! absence of a record. A uniqueness condition is the absence of a record under a unique key. A change
+//! ([`Proposal::write`], [`Proposal::end`]) names the version that the decision read, so the commit refuses when a
+//! concurrent commit changed that record first.
 //!
 //! An operation has a stable identity, which the client chooses or which an existing ceremony or grant identity
 //! supplies. Its request binding is a digest of the actor, the action, and the request. A second submission of the
@@ -24,7 +25,7 @@
 //! use rsauthnz::id::{Authority, AuthorityVersion, Human, Id, Principal};
 //! use rsauthnz::limits::Limits;
 //! use rsauthnz::time::{Reading, ReadingSource};
-//! use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+//! use rsauthnz::transition::{Audit, Key, OperationId, Proposal};
 //!
 //! let owner: Id<Authority> = Id::new("acme", "auth")?;
 //! let version = |n: u64| AuthorityVersion::new(owner.clone(), &n.to_be_bytes());
@@ -37,17 +38,10 @@
 //! let credential = Key::new(b"credential/c-4")?;
 //! let request = Value::Array(vec![Value::Bytes(b"i-9"), Value::Bytes(b"c-4")]);
 //!
-//! // The decision consumes the invitation and creates the credential. It reads both first.
+//! // The decision read the invitation at version 3 and no credential. It consumes the one and creates the other.
 //! let mut proposal = Proposal::new(OperationId::new(b"op-1")?, audit, &request, Limits::default())?;
-//! proposal.read(Dependency::Version(invitation.clone(), version(3)?))?;
-//! proposal.read(Dependency::Absent(credential.clone()))?;
-//! proposal.change(Change::End(invitation))?;
-//! proposal.change(Change::Write {
-//!     key: credential,
-//!     version: version(1)?,
-//!     end: None,
-//!     data: Box::new(*b"the credential record"),
-//! })?;
+//! proposal.end(invitation, version(3)?)?;
+//! proposal.write(credential, None, version(1)?, None, Box::new(*b"the credential record"))?;
 //! assert_eq!(proposal.dependencies().len(), 2);
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
@@ -103,6 +97,11 @@ impl OperationId {
         let mut id = [0; 32];
         random.fill_bytes(&mut id);
         Self(id.into())
+    }
+
+    /// The identity of the operation with the form `form`: its SHA-256 digest ([`cbor::form`]).
+    pub(crate) fn of<'a>(form: impl Into<Vec<Value<'a>>>) -> Self {
+        Self(crypto::sha256(&cbor::form(form)).into())
     }
 
     /// The bytes of the identity.
@@ -293,6 +292,14 @@ pub struct Audit {
     pub action: Id<Action>,
     /// The physical time of the decision.
     pub time: Reading,
+}
+
+impl Audit {
+    /// The audit of the action `action` of this library by `actor` at `time`.
+    pub(crate) fn of(actor: Principal, action: &str, time: Reading) -> Self {
+        let action = Id::new("rsauthnz", action).expect("each action of this library is a valid identifier");
+        Self { actor, action, time }
+    }
 }
 
 /// An effect intent: a notification, signer, or provider call that the commit records, so that it survives a
@@ -555,31 +562,58 @@ impl Proposal {
         Ok(())
     }
 
-    /// Adds a state change. A read of the proposal must allow it: a write of a record that the proposal read as
-    /// absent, a write at a later version than the version that the proposal read, or an end of a record that the
-    /// proposal read at a version. Thus the changes are at most [`Limits::dependencies`]. Only the commit writes an
-    /// audit or an outcome record ([`Kind::Audit`], [`Kind::Outcome`]), so no change can name one. A change of a
-    /// [`Kind::Policy`] or a [`Kind::Tuple`] record states its security event ([`crate::event`]).
+    /// Adds the read of the record at `key`, and its write at `version` with the end `end` and the record form `data`
+    /// ([`Change::Write`]). The read gave the version `previous`, or `None` for no record. Only the commit writes an
+    /// audit or an outcome record ([`Kind::Audit`], [`Kind::Outcome`]). A change of a [`Kind::Policy`] or a
+    /// [`Kind::Tuple`] record states its security event ([`crate::event`]).
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
-    /// [`Error::Change`] if no read allows `change`, if another change names its record, or if it names an audit or an
-    /// outcome record.
-    pub fn change(&mut self, change: Change) -> Result<(), Error> {
-        let allowed = self.dependencies.iter().any(|read| match (read, &change) {
-            (Dependency::Absent(read), Change::Write { key, .. }) => read == key,
-            (Dependency::Version(read, earlier), Change::Write { key, version, .. }) => {
-                read == key && version.compare(earlier) == Ok(Ordering::Greater)
-            }
-            (Dependency::Version(read, _), Change::End(key)) => read == key,
-            _ => false,
-        });
+    /// The errors of [`Self::read`]. [`Error::Change`] if `version` is not later than `previous`, if another change
+    /// names the record, or if `key` is the key of an audit or an outcome record.
+    pub fn write(
+        &mut self,
+        key: Key,
+        previous: Option<&AuthorityVersion>,
+        version: AuthorityVersion,
+        end: Option<Duration>,
+        data: Box<[u8]>,
+    ) -> Result<(), Error> {
+        let read = Dependency::at(key.clone(), previous);
+        self.change(
+            read,
+            Change::Write {
+                key,
+                version,
+                end,
+                data,
+            },
+        )
+    }
+
+    /// Adds the read of the record at `key`, which gave `version`, and its end ([`Change::End`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::read`]. [`Error::Change`] if another change names the record, or if `key` is the key of an
+    /// audit or an outcome record.
+    pub fn end(&mut self, key: Key, version: AuthorityVersion) -> Result<(), Error> {
+        self.change(Dependency::Version(key.clone(), version), Change::End(key))
+    }
+
+    /// Adds `change` with its read `read`. Thus the changes are at most [`Limits::dependencies`].
+    pub(crate) fn change(&mut self, read: Dependency, change: Change) -> Result<(), Error> {
+        let earlier = matches!((&read, &change), (Dependency::Version(_, read), Change::Write { version, .. })
+            if version.compare(read) != Ok(Ordering::Greater));
         let again = self.changes.iter().any(|earlier| earlier.key() == change.key());
         let kind = Kind::of(change.key());
         let committed = matches!(kind, Some(Kind::Audit | Kind::AuditUnordered | Kind::Outcome));
-        (allowed && !again && !committed).ok_or(Error::Change)?;
+        (!earlier && !again && !committed).ok_or(Error::Change)?;
+        self.read(read)?;
         let event = match kind {
             Some(Kind::Policy) => Some(Type::PolicyChanged),
             Some(Kind::Tuple) => Some(Type::RelationChanged),
@@ -881,8 +915,8 @@ pub enum Error {
     Limit(Limit),
     /// The decision read the same policy or record twice, with two results: the state changed between the reads.
     Changed,
-    /// No read of the proposal allows the change, another change names its record, or it names an audit or an outcome
-    /// record, which only the commit writes.
+    /// The version of a write is not later than the version that the decision read, another change names the record, or
+    /// the change names an audit or an outcome record, which only the commit writes.
     Change,
     /// The operation identity has the outcome record of another request.
     Reuse,

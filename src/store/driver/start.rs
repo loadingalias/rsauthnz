@@ -540,8 +540,7 @@ impl Start {
             for chunk in changes.chunks(core.limits.dependencies.max(1)) {
                 let mut proposal = record::proposal(core.operation(), record::RESTORE, core.now, core.limits);
                 for (read, change) in chunk {
-                    proposal.read(read.clone()).map_err(Error::Transition)?;
-                    proposal.change(change.clone()).map_err(Error::Transition)?;
+                    proposal.change(read.clone(), change.clone())?;
                 }
                 proposals.push_back(proposal);
             }
@@ -576,17 +575,13 @@ impl Start {
             };
             let mut proposal = Proposal::again(operation, record::audit(record::RESTORE, core.now), core.limits);
             for anchor in &consumption.anchors {
-                proposal
-                    .read(Dependency::Absent(anchor.key.clone()))
-                    .map_err(Error::Transition)?;
-                proposal
-                    .change(Change::Write {
-                        key: anchor.key.clone(),
-                        version: anchor.version.clone(),
-                        end: anchor.end,
-                        data: anchor.data.clone(),
-                    })
-                    .map_err(Error::Transition)?;
+                proposal.write(
+                    anchor.key.clone(),
+                    None,
+                    anchor.version.clone(),
+                    anchor.end,
+                    anchor.data.clone(),
+                )?;
             }
             proposals.push_back(proposal);
         }

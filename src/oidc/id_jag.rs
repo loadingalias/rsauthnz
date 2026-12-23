@@ -113,7 +113,7 @@ impl Issuer {
         let jti = claims.jti.as_deref().filter(bounded).ok_or(claims_error)?;
         let issued = Duration::from_secs(claims.iat.ok_or(claims_error)?);
         let end = Duration::from_secs(claims.exp.ok_or(claims_error)?);
-        let earliest = now.earliest().map_err(Error::Time)?;
+        let earliest = now.earliest()?;
         let life_valid = issued <= earliest.saturating_add(CLOCK_SKEW_MAX)
             && issued < end
             && end.saturating_sub(issued) <= ID_JAG_LIFETIME_MAX;

@@ -117,9 +117,7 @@ use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Poli
 use crate::store::driver::{self, Driver, Plan, Status};
 use crate::store::{self, Journal, Kind, Profile, Store};
 use crate::time::Reading;
-use crate::transition::{
-    self, Audit, Cause, Change, Dependency, OperationId, Outcome, Proposal, Receipt, Recover, Recovery,
-};
+use crate::transition::{self, Audit, Cause, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
 
 /// The custody ID of the site secret of the [`Auth`] with the relying-party ID `rp_id`: the first 16 bytes of the
 /// SHA-256 digest of `rsauthnz.custody.site-secret.1`, one zero byte, and `rp_id`. Each site has its own ID, so two
@@ -627,7 +625,7 @@ impl Builder {
         });
         unique.ok_or(Error::Approval(crate::approval::Error::Type))?;
         for (at, receiver) in self.receivers.iter().enumerate() {
-            receiver.check().map_err(Error::Event)?;
+            receiver.check()?;
             let mut others = self.receivers[..at].iter();
             let unique = others.all(|other| other.audience != receiver.audience);
             let pushed = receiver.push.is_none() || self.pushing.is_some();
@@ -646,8 +644,7 @@ impl Builder {
         let form = Value::Array(vec![Value::Text(FORM), authority.to_cbor(), Value::Text(rp_id)]);
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
-        let secret = custody.secret(site_secret(rp_id), &mut setup).await;
-        let secret = secret.map_err(Error::Custody)?;
+        let secret = custody.secret(site_secret(rp_id), &mut setup).await?;
         let (rp, check, pairing, refresh, assertion_seed) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
@@ -688,7 +685,7 @@ impl Builder {
         let mut free = Vec::with_capacity(self.drivers.get());
         for index in 0..self.drivers.get() {
             let mut random = root.child(b"driver\0\0", index as u64);
-            let driver = Driver::new(profile.clone(), self.limits, &mut random).map_err(Error::Driver)?;
+            let driver = Driver::new(profile.clone(), self.limits, &mut random)?;
             let mut driven = Driven {
                 store: store.clone(),
                 driver,
@@ -751,8 +748,7 @@ impl Builder {
                     config.scopes,
                     documents,
                 )
-                .and_then(|bridge| bridge.with_enterprise(self.enterprise))
-                .map_err(Error::Bridge)?;
+                .and_then(|bridge| bridge.with_enterprise(self.enterprise))?;
                 (Some(bridge), site)
             }
             None => {
@@ -773,7 +769,7 @@ impl Builder {
                     grants: &grants,
                     bearer: bridge.as_ref().zip(site.as_ref()),
                 };
-                let loaded = issuer::Loaded::new(keys, &parts, now).map_err(Error::Credential)?;
+                let loaded = issuer::Loaded::new(keys, &parts, now)?;
                 Some(issuer::Issuer::new(custody, issuer::Keys::key(&form), loaded))
             }
             _ => None,
@@ -930,7 +926,7 @@ fn nanos(time: Duration) -> u64 {
 /// Starts the driver of `driven` at `now`.
 async fn start<S: Store + Journal>(driven: &mut Driven<S>, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
     driven.driver.start(now);
-    driven.driver.run(&mut driven.store).await.map_err(Error::Driver)?;
+    driven.driver.run(&mut driven.store).await?;
     serving(driven.driver.status())
 }
 
@@ -962,9 +958,7 @@ async fn site<S: Store + Journal>(
     now: Reading,
     random: &mut ChaCha20Rng,
 ) -> Result<Option<issuer::Keys>, Error<<S as Store>::Error>> {
-    let check_key = Kind::Site
-        .key(&crate::crypto::sha256(form))
-        .expect("a key of 33 bytes is valid");
+    let check_key = Kind::Site.hash_key(&crate::crypto::sha256(form));
     let issuer_key = issuer::Keys::key(form);
     for _ in 0..SITE_ATTEMPTS {
         let [held, named] = driven
@@ -972,35 +966,16 @@ async fn site<S: Store + Journal>(
             .read_keys([&check_key, &issuer_key])
             .await
             .map_err(Error::Store)?;
-        let audit = Audit {
-            actor: Principal::Workload(site_id()),
-            action: Id::new("rsauthnz", "site.keys").expect("a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(Principal::Workload(site_id()), "site.keys", now);
         let operation = OperationId::random(&mut driven.random);
         let mut proposal = Proposal::new(operation, audit, &Value::Bytes(check_key.as_bytes()), limits)?;
         let mut plan = Plan::default();
-        let (dependency, version) = match held {
-            Some(record) if record.data.as_ref() == check.as_slice() => (None, None),
-            Some(record) if moved.secret => (
-                Some(Dependency::Version(check_key.clone(), record.version.clone())),
-                Some(driven.driver.allocate_after(&record.version)),
-            ),
-            Some(_) => return Err(Error::Secret),
-            None => (
-                Some(Dependency::Absent(check_key.clone())),
-                Some(driven.driver.allocate()),
-            ),
-        };
-        if let (Some(dependency), Some(serial)) = (dependency, version) {
-            let serial = serial.map_err(Error::Driver)?;
-            proposal.read(dependency)?;
-            proposal.change(Change::Write {
-                key: check_key.clone(),
-                version: AuthorityVersion::new(site_id(), &serial.to_bytes()).expect("a valid coordinate"),
-                end: None,
-                data: Box::from(check.as_slice()),
-            })?;
+        let kept = held.as_ref().is_some_and(|record| *record.data == *check);
+        if !kept {
+            (held.is_none() || moved.secret).ok_or(Error::Secret)?;
+            let previous = held.as_ref().map(|record| &record.version);
+            let version = driven.driver.allocate_after(previous)?.version(site_id());
+            proposal.write(check_key.clone(), previous, version, None, check.as_slice().into())?;
         }
         let mut keys = None;
         if let Some((custody, first)) = issuer {
@@ -1043,11 +1018,7 @@ async fn site<S: Store + Journal>(
         if proposal.changes().is_empty() {
             return Ok(keys);
         }
-        let outcome = driven
-            .driver
-            .commit(&mut driven.store, proposal, plan, now)
-            .await
-            .map_err(Error::Driver)?;
+        let outcome = driven.driver.commit(&mut driven.store, proposal, plan, now).await?;
         match outcome {
             Outcome::Accepted(_) => return Ok(keys),
             Outcome::Conflict => {}
@@ -1075,22 +1046,12 @@ async fn policy<S: Store + Journal>(
     {
         return Ok(());
     }
-    let audit = Audit {
-        actor: Principal::Workload(site_id()),
-        action: Id::new("rsauthnz", "policy.start").expect("a valid identifier"),
-        time: now,
-    };
+    let audit = Audit::of(Principal::Workload(site_id()), "policy.start", now);
     let operation = OperationId::random(&mut driven.random);
     let mut proposal = Proposal::new(operation, audit, &Value::Bytes(key.as_bytes()), limits)?;
-    proposal.read(Dependency::Absent(key.clone()))?;
-    proposal.change(Change::Write {
-        key,
-        version: version.clone(),
-        end: None,
-        data: Box::from(*b"rsauthnz.policy.1"),
-    })?;
+    proposal.write(key, None, version.clone(), None, Box::from(*b"rsauthnz.policy.1"))?;
     let commit = driven.driver.commit(&mut driven.store, proposal, Plan::default(), now);
-    match commit.await.map_err(Error::Driver)? {
+    match commit.await? {
         Outcome::Accepted(_) | Outcome::Conflict => Ok(()),
         outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
     }
@@ -1546,7 +1507,7 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         driven.random.origin().is_current().ok_or(Error::Fork)?;
         // A request that stopped while the store worked on an effect of this driver lost its output. The run gives it
         // as a crash, so the start below settles the cut work before this request.
-        driven.driver.run(&mut driven.store).await.map_err(Error::Driver)?;
+        driven.driver.run(&mut driven.store).await?;
         if driven.driver.status() != Status::Serving {
             start(driven, now).await?;
             auth.refresh().await?;
@@ -1558,7 +1519,7 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         {
             driven.raised = Some(estimate);
             driven.driver.raise_clock(now);
-            driven.driver.run(&mut driven.store).await.map_err(Error::Driver)?;
+            driven.driver.run(&mut driven.store).await?;
         }
         let next = inner.expiry_next.load(Ordering::Acquire);
         let due = nanos(estimate) >= next
@@ -1598,11 +1559,7 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         auth.inner.pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
         let driven = self.driven();
         let instance = driven.driver.instance().ok();
-        let outcome = driven
-            .driver
-            .commit(&mut driven.store, proposal, plan, now)
-            .await
-            .map_err(Error::Driver)?;
+        let outcome = driven.driver.commit(&mut driven.store, proposal, plan, now).await?;
         if driven.driver.instance().ok() != instance {
             auth.refresh().await?;
         }
@@ -1711,6 +1668,26 @@ pub enum Error<E> {
     Store(E),
 }
 
+crate::store::converts! {
+    Error<E>:
+        Custody(custody::Error),
+        Driver(driver::Error),
+        Passkey(passkey::Error),
+        Provider(crate::oidc::Error),
+        Session(session::Error),
+        Account(account::Error),
+        Local(crate::local::Error),
+        Agent(crate::agent::Error),
+        Grant(crate::grant::Error),
+        Approval(crate::approval::Error),
+        Retire(crate::retire::Error),
+        Event(crate::event::Error),
+        Authorization(crate::authz::Refusal),
+        Credential(crate::credential::Error),
+        Bridge(crate::bridge::Error),
+        Transition(transition::Error),
+}
+
 impl<E> Recover for Error<E> {
     /// [`Recovery::Restart`] for an overload, an early sign-in, a failed read, and a custody that cannot serve now, the
     /// recovery of the cause of each refusal of an operation, and [`Recovery::Refuse`] for a value of the host.
@@ -1814,78 +1791,6 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 }
 
 impl<E: fmt::Debug + fmt::Display> core::error::Error for Error<E> {}
-
-impl<E> From<passkey::Error> for Error<E> {
-    fn from(error: passkey::Error) -> Self {
-        Self::Passkey(error)
-    }
-}
-
-impl<E> From<crate::oidc::Error> for Error<E> {
-    fn from(error: crate::oidc::Error) -> Self {
-        Self::Provider(error)
-    }
-}
-
-impl<E> From<session::Error> for Error<E> {
-    fn from(error: session::Error) -> Self {
-        Self::Session(error)
-    }
-}
-
-impl<E> From<account::Error> for Error<E> {
-    fn from(error: account::Error) -> Self {
-        Self::Account(error)
-    }
-}
-
-impl<E> From<crate::agent::Error> for Error<E> {
-    fn from(error: crate::agent::Error) -> Self {
-        Self::Agent(error)
-    }
-}
-
-impl<E> From<crate::grant::Error> for Error<E> {
-    fn from(error: crate::grant::Error) -> Self {
-        Self::Grant(error)
-    }
-}
-
-impl<E> From<crate::approval::Error> for Error<E> {
-    fn from(error: crate::approval::Error) -> Self {
-        Self::Approval(error)
-    }
-}
-
-impl<E> From<crate::retire::Error> for Error<E> {
-    fn from(error: crate::retire::Error) -> Self {
-        Self::Retire(error)
-    }
-}
-
-impl<E> From<crate::bridge::Error> for Error<E> {
-    fn from(error: crate::bridge::Error) -> Self {
-        Self::Bridge(error)
-    }
-}
-
-impl<E> From<crate::local::Error> for Error<E> {
-    fn from(error: crate::local::Error) -> Self {
-        Self::Local(error)
-    }
-}
-
-impl<E> From<crate::authz::Refusal> for Error<E> {
-    fn from(refusal: crate::authz::Refusal) -> Self {
-        Self::Authorization(refusal)
-    }
-}
-
-impl<E> From<transition::Error> for Error<E> {
-    fn from(error: transition::Error) -> Self {
-        Self::Transition(error)
-    }
-}
 
 impl<R, E> From<store::Failure<R, E>> for Error<E>
 where

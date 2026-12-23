@@ -49,8 +49,8 @@ use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::store::{self, Insert, Inserted, Store, driver};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Change, Dependency, Proposal, Recover, Recovery};
-use crate::{cbor, crypto, jose};
+use crate::transition::{self, Dependency, Proposal, Recover, Recovery};
+use crate::{authz, crypto, jose};
 
 mod authorize;
 mod document;
@@ -554,7 +554,7 @@ pub fn bearer(
     budget: &mut SignatureBudget,
 ) -> Result<Evidence, Error> {
     let bytes = token_bytes(token)?;
-    let verified = profile.verify(&bytes, now, budget).map_err(Error::Credential)?;
+    let verified = profile.verify(&bytes, now, budget)?;
     verified.bearer(now).map_err(Error::Credential)
 }
 
@@ -582,7 +582,7 @@ pub async fn dpop<S: Store>(
     budget: &mut SignatureBudget,
 ) -> Result<Evidence, Failure<S::Error>> {
     let bytes = token_bytes(token)?;
-    let verified = profile.verify(&bytes, now, budget).map_err(Error::Credential)?;
+    let verified = profile.verify(&bytes, now, budget)?;
     let evidence = verified.bound(proof.thumbprint(), now).map_err(|error| match error {
         credential::Error::NoConfirmation | credential::Error::Proof => Error::Binding,
         error => Error::Credential(error),
@@ -645,19 +645,8 @@ async fn join<S: Store>(
     let end = store::driver::record::floor_end(&floor.data).ok_or(used)?;
     (insert.origin() > end).ok_or(used)?;
     let record = insert.record();
-    let changes = [
-        proposal.read(Dependency::Version(store::floor_key(), floor.version)),
-        proposal.read(Dependency::Absent(insert.key().clone())),
-        proposal.change(Change::Write {
-            key: insert.key().clone(),
-            version: record.version,
-            end: record.end,
-            data: record.data,
-        }),
-    ];
-    changes
-        .into_iter()
-        .try_for_each(|change| change.map_err(Error::Transition))?;
+    proposal.read(Dependency::Version(store::floor_key(), floor.version))?;
+    proposal.write(insert.key().clone(), None, record.version, record.end, record.data)?;
     proposal.until(insert.deadline());
     Ok(())
 }
@@ -735,12 +724,6 @@ pub(crate) fn scope_token(text: &str) -> bool {
 fn id<K: IdKind>(text: &str) -> Option<Id<K>> {
     let (namespace, value) = text.split_once(':')?;
     Id::new(namespace, value).ok()
-}
-
-/// The canonical CBOR encoding of the array `items`.
-fn encode(items: &[cbor::Value<'_>]) -> Vec<u8> {
-    cbor::encode(&cbor::Value::Array(items.to_vec()), crate::limits::Limits::FORM)
-        .expect("a form of this module has no map and no simple value")
 }
 
 /// The permissions of `permissions` that a token of `format` names. A native token names each one: the application
@@ -881,6 +864,18 @@ pub enum Error {
     Driver(driver::Error),
     /// The proposal refuses. The error gives the recovery.
     Transition(transition::Error),
+}
+
+crate::store::converts! {
+    Error:
+        Document(DocumentError),
+        Dpop(dpop::Error),
+        Grant(grant::Error),
+        Grant(authz::Undecided),
+        Credential(credential::Error),
+        Time(TimeError),
+        Driver(driver::Error),
+        Transition(transition::Error),
 }
 
 impl Error {

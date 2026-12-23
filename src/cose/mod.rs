@@ -137,6 +137,8 @@ pub enum Error {
     Time(TimeError),
 }
 
+crate::store::converts!(Error: Cbor(cbor::Error), Time(TimeError));
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -163,15 +165,3 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<cbor::Error> for Error {
-    fn from(error: cbor::Error) -> Self {
-        Self::Cbor(error)
-    }
-}
-
-impl From<TimeError> for Error {
-    fn from(error: TimeError) -> Self {
-        Self::Time(error)
-    }
-}

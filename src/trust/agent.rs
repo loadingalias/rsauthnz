@@ -71,11 +71,11 @@ impl Draft {
         root: &Handle,
         now: Reading,
     ) -> Result<Self, Failure<S::Error>> {
-        let issue = now.earliest().map_err(Error::Time)?;
+        let issue = now.earliest()?;
         let issue = u64::try_from(issue.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow))?;
         let [identity, grant, retired, anchor] = store
             .read_keys([
-                &grants.agents.identity_key(agent),
+                &grants.agents.agent_key(agent),
                 &grant::key(&grants.authority, owner, agent),
                 &retire::key(&grants.authority),
                 &grants.agents.anchor_key(owner),

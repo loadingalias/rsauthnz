@@ -101,10 +101,9 @@ impl Decision<'_> {
 
 /// The dependency of each record of `reads`, for the proposal of the scope of the decision.
 pub(crate) fn dependencies(reads: &Reads) -> impl Iterator<Item = Dependency> + '_ {
-    reads.iter().map(|(key, version)| match version {
-        Some(version) => Dependency::Version(key.clone(), version.clone()),
-        None => Dependency::Absent(key.clone()),
-    })
+    reads
+        .iter()
+        .map(|(key, version)| Dependency::at(key.clone(), version.as_ref()))
 }
 
 /// The decision of `policy` for `request` with no store: the first step, which must decide.
@@ -131,12 +130,12 @@ pub(crate) fn unread<'p>(policy: &'p (impl Policy + ?Sized), request: &Request<'
 /// # Errors
 ///
 /// [`Undecided::Bound`] before a read over the bounds. [`Failure::Store`] if a read fails.
-pub(crate) async fn decide<'p, S: Store, R: From<Undecided>, const J: usize>(
+pub(crate) async fn decide<'p, S: Store, const J: usize>(
     store: &mut S,
     policy: &'p (impl Policy + ?Sized),
     request: &Request<'_>,
     joined: [&Key; J],
-) -> Result<([Option<Record>; J], Decision<'p>), Failure<R, S::Error>> {
+) -> Result<([Option<Record>; J], Decision<'p>), Failure<Undecided, S::Error>> {
     let mut records: Vec<(Key, Option<Record>)> = Vec::new();
     let mut joined_records = None;
     let mut steps = 0;
@@ -161,7 +160,7 @@ pub(crate) async fn decide<'p, S: Store, R: From<Undecided>, const J: usize>(
             !keys.get(..at).is_some_and(|earlier| earlier.contains(key)) && !records.iter().any(|(read, _)| read == key)
         });
         let bounded = steps < STEPS_MAX && (1..=STEP_KEYS_MAX).contains(&keys.len());
-        (fresh && bounded).ok_or(Failure::Refused(Undecided::Bound.into()))?;
+        (fresh && bounded).ok_or(Undecided::Bound)?;
         steps += 1;
         let all: Vec<&Key> = joined
             .iter()

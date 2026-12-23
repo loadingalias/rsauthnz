@@ -12,7 +12,7 @@ use rsauthnz::store::{
     Commit, Entry, Expiry, Instance, Journal, JournalWrite, Kind, Retention, Sequence, Store, settled,
 };
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, Key, Operation, OperationId, Proposal};
+use rsauthnz::transition::{Audit, Key, Operation, OperationId, Proposal};
 
 use super::{Crash, Error, Fault, Memory, Schedule};
 use crate::ready;
@@ -32,15 +32,9 @@ fn proposal(id: &[u8], key: &Key) -> Proposal {
         ),
     };
     let mut proposal = Proposal::new(OperationId::new(id).unwrap(), audit, &Value::Null, Limits::default()).unwrap();
-    proposal.read(Dependency::Absent(key.clone())).unwrap();
-    proposal
-        .change(Change::Write {
-            key: key.clone(),
-            version: AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &[1]).unwrap(),
-            end: None,
-            data: Box::new(*b"credential"),
-        })
-        .unwrap();
+    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &[1]).unwrap();
+    let data = Box::new(*b"credential");
+    proposal.write(key.clone(), None, version, None, data).unwrap();
     proposal
 }
 

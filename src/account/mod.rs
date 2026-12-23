@@ -80,7 +80,7 @@ use core::time::Duration;
 use rscrypto::ChaCha20Rng;
 
 use crate::authz::{self, Policy};
-use crate::cbor::Value;
+use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
@@ -88,7 +88,7 @@ use crate::session::{Access, Generation};
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Change, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
+use crate::transition::{self, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
 
 /// The most time from the user verification of a session to the commit of a sensitive change: 300 seconds. An
 /// application can only make it shorter ([`Fresh::check`]).
@@ -153,12 +153,12 @@ impl Fresh {
         let session = access.session();
         let evidence = session.evidence();
         evidence.user_verified().ok_or(Error::Stale)?;
-        let verified = evidence.time().earliest().map_err(Error::Time)?;
+        let verified = evidence.time().earliest()?;
         let deadline = verified
             .checked_add(max_age)
-            .ok_or(Error::Time(TimeError::Overflow))?
+            .ok_or(TimeError::Overflow)?
             .min(session.end());
-        (now.latest().map_err(Error::Time)? < deadline).ok_or(Error::Stale)?;
+        (now.latest()? < deadline).ok_or(Error::Stale)?;
         Ok(Self {
             epoch: session.epoch.clone(),
             session: session.key().clone(),
@@ -348,10 +348,7 @@ impl RelyingParty {
         let mut value = vec![0; INVITATION_BYTES];
         random.fill_bytes(&mut value);
         let key = self.invitation_key(&value);
-        let end = now
-            .estimate()
-            .checked_add(invite.lifetime)
-            .ok_or(passkey::Error::Time(TimeError::Overflow))?;
+        let end = now.estimate().checked_add(invite.lifetime).ok_or(TimeError::Overflow)?;
         let issuer = checked.evidence().subject();
         let request = Value::Array(vec![
             invite.recipient.to_cbor(),
@@ -360,9 +357,8 @@ impl RelyingParty {
         ]);
         let mut proposal = self.proposal_by(OperationId::random(random), issuer.clone(), INVITE, &request, now)?;
         checked.gate(&mut proposal)?;
-        proposal.read(Dependency::Absent(key.clone()))?;
         let version = self.version(driver.allocate()?);
-        let data = passkey::encode(&Value::Array(vec![
+        let data = cbor::form([
             Value::Text(INVITATION_FORM),
             invite.recipient.to_cbor(),
             Value::Bytes(&invite.handle.to_bytes()),
@@ -371,13 +367,8 @@ impl RelyingParty {
             invite.resource.to_cbor(),
             Value::Text(invite.name.as_str()),
             Value::Text(invite.display_name),
-        ]));
-        proposal.change(Change::Write {
-            key: key.clone(),
-            version: version.clone(),
-            end: Some(end),
-            data,
-        })?;
+        ]);
+        proposal.write(key.clone(), None, version.clone(), Some(end), data)?;
         proposal.prepare(Prepared::new(value, key, version))?;
         Ok((proposal, Plan::default()))
     }
@@ -475,7 +466,7 @@ impl RelyingParty {
             resource: &invitation.resource,
         };
         let ([], decision) = authz::decide(store, policy, &request, []).await?;
-        let latest = now.latest().map_err(passkey::Error::Time)?;
+        let latest = now.latest()?;
         let permitted = decision.expires(&request, latest).ok_or(passkey::Error::Issuer)?;
 
         let credential_key = epoch.credential(credential.id());
@@ -484,26 +475,17 @@ impl RelyingParty {
         let operation = OperationId::new(&id).expect("32 bytes are a valid operation identity");
         let request = Value::Array(vec![Value::Bytes(key.as_bytes()), Value::Bytes(&data)]);
         let mut proposal = self.proposal(operation, recipient, ACTIVATE, &request, now)?;
-        proposal.read(epoch.dependency()).map_err(passkey::Error::from)?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(passkey::Error::from)?;
-        proposal.change(Change::End(key)).map_err(passkey::Error::from)?;
-        proposal
-            .read(Dependency::Policy(decision.version.clone()))
-            .map_err(passkey::Error::from)?;
-        authz::dependencies(&decision.reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(passkey::Error::from)?;
+        proposal.read(epoch.dependency())?;
+        proposal.end(key, record.version)?;
+        proposal.read(Dependency::Policy(decision.version.clone()))?;
+        authz::dependencies(&decision.reads).try_for_each(|read| proposal.read(read))?;
         proposal.until(expires.min(end).min(permitted));
         let mut plan = Plan::default();
         let passkey = (recipient, &invitation.handle, &credential);
         let record = (credential_key, data);
         let version = self.enroll(passkey, record, &retired, &mut proposal, &mut plan, driver)?;
         self.claim(&invitation.user(), &version, &mut proposal, &mut plan)?;
-        enrollments
-            .write(recipient, version, Box::default(), &mut proposal, &mut plan)
-            .map_err(passkey::Error::from)?;
+        enrollments.write(recipient, version, Box::default(), &mut proposal, &mut plan)?;
         Ok(Activation {
             account: invitation.recipient,
             credential,
@@ -561,16 +543,16 @@ impl RelyingParty {
         let request = Value::Array(vec![Value::Bytes(passkey.key.as_bytes()), Value::Text(name)]);
         let mut proposal = self.proposal(OperationId::random(random), &passkey.account, RENAME, &request, now)?;
         access.gate(&mut proposal)?;
-        proposal.read(Dependency::Version(passkey.key.clone(), passkey.version.clone()))?;
         let mut credential = passkey.credential.clone();
         credential.name = name.into();
-        let version = self.version(driver.allocate_after(&passkey.version)?);
-        proposal.change(Change::Write {
-            key: passkey.key.clone(),
+        let version = self.version(driver.allocate_after(Some(&passkey.version))?);
+        proposal.write(
+            passkey.key.clone(),
+            Some(&passkey.version),
             version,
-            end: None,
-            data: credential.record(&passkey.account, &passkey.handle),
-        })?;
+            None,
+            credential.record(&passkey.account, &passkey.handle),
+        )?;
         Ok((proposal, Plan::default()))
     }
 
@@ -617,33 +599,17 @@ impl RelyingParty {
             .ok_or(passkey::Error::Transition(transition::Error::LastAnchor))?;
         let request = Value::Bytes(passkey.key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), &fresh.account, REMOVE, &request, now)?;
-        fresh.gate(&mut proposal).map_err(passkey::Error::from)?;
-        for kept in [survivor, target] {
-            proposal
-                .read(Dependency::Version(kept.key.clone(), kept.version.clone()))
-                .map_err(passkey::Error::from)?;
-        }
-        proposal
-            .change(Change::End(passkey.key.clone()))
-            .map_err(passkey::Error::from)?;
+        fresh.gate(&mut proposal)?;
+        proposal.read(Dependency::Version(survivor.key.clone(), survivor.version.clone()))?;
+        proposal.end(target.key.clone(), target.version.clone())?;
         proposal.credential(("user", &fresh.account), passkey.credential.kind(), "revoke");
         let mark = self.removal_key(&passkey.handle, passkey.credential.id());
         let end = now
             .estimate()
             .checked_add(REMOVAL_MARK_LIFETIME)
-            .ok_or(passkey::Error::Time(TimeError::Overflow))?;
-        proposal
-            .read(Dependency::Absent(mark.clone()))
-            .map_err(passkey::Error::from)?;
-        let version = self.version(driver.allocate().map_err(passkey::Error::from)?);
-        proposal
-            .change(Change::Write {
-                key: mark,
-                version,
-                end: Some(end),
-                data: passkey::encode(&Value::Array(vec![Value::Text(REMOVAL_FORM)])),
-            })
-            .map_err(passkey::Error::from)?;
+            .ok_or(TimeError::Overflow)?;
+        let version = self.version(driver.allocate()?);
+        proposal.write(mark, None, version, Some(end), cbor::form([Value::Text(REMOVAL_FORM)]))?;
         let plan = Plan {
             held,
             ..Plan::default()
@@ -697,7 +663,7 @@ impl RelyingParty {
     ) -> Result<(Record, Invitation), Failure<S::Error>> {
         let record = passkey::read(store, key).await?.ok_or(passkey::Error::Invitation)?;
         let end = record.end.ok_or(passkey::Error::Record)?;
-        (now.latest().map_err(passkey::Error::Time)? < end).ok_or(passkey::Error::Invitation)?;
+        (now.latest()? < end).ok_or(passkey::Error::Invitation)?;
         let invitation = Invitation::decode(&record.data, self)?;
         Ok((record, invitation))
     }
@@ -705,9 +671,7 @@ impl RelyingParty {
     /// The key of the invitation record of the value `value`: [`Kind::Invitation`] with the SHA-256 digest of the CBOR
     /// form `["rsauthnz.invitation.2", authority, relying party ID, value]`.
     fn invitation_key(&self, value: &[u8]) -> Key {
-        Kind::Invitation
-            .key(&self.digest(INVITATION_FORM, value))
-            .expect("a key of 33 bytes is valid")
+        Kind::Invitation.hash_key(&self.digest(INVITATION_FORM, value))
     }
 }
 
@@ -778,6 +742,8 @@ pub enum Error {
     /// A time reading has no bound, or a time overflows.
     Time(TimeError),
 }
+
+crate::store::converts!(Error: Time(TimeError));
 
 impl Recover for Error {
     /// The recovery of the caller: verify the user again after [`Error::Stale`], and send the request again with the

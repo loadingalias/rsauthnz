@@ -117,21 +117,11 @@ fn request_at(time: Reading, name: &str, request: &str, ends: &[&Key], writes: &
     };
     let mut proposal = Proposal::new(op(name), audit, &Value::Text(request), Limits::default()).unwrap();
     for record in ends {
-        proposal
-            .read(Dependency::Version((*record).clone(), version(1)))
-            .unwrap();
-        proposal.change(Change::End((*record).clone())).unwrap();
+        proposal.end((*record).clone(), version(1)).unwrap();
     }
     for record in writes {
-        proposal.read(Dependency::Absent((*record).clone())).unwrap();
-        proposal
-            .change(Change::Write {
-                key: (*record).clone(),
-                version: version(1),
-                end: None,
-                data: Box::new(*b"record"),
-            })
-            .unwrap();
+        let data = Box::new(*b"record");
+        proposal.write((*record).clone(), None, version(1), None, data).unwrap();
     }
     proposal
 }
@@ -820,28 +810,20 @@ fn recovery_closes_a_missing_operation_and_the_original_never_commits() {
 
 /// The proposal `name` that creates the grant `g-1` at the counter value `value`.
 fn grant(name: &str, value: Stamp) -> Proposal {
-    let key = key(Kind::Grant, "g-1");
-    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_bytes()).unwrap();
+    let version = value.version(Id::new("acme", "auth").unwrap());
     let mut proposal = proposal(name, &[], &[]);
-    proposal.read(Dependency::Absent(key.clone())).unwrap();
+    let data = Box::new(*b"record");
     proposal
-        .change(Change::Write {
-            key,
-            version,
-            end: None,
-            data: Box::new(*b"record"),
-        })
+        .write(key(Kind::Grant, "g-1"), None, version, None, data)
         .unwrap();
     proposal
 }
 
 /// The end of the grant `g-1` at the counter value `value`.
 fn revocation(name: &str, value: Stamp) -> Proposal {
-    let key = key(Kind::Grant, "g-1");
-    let version = AuthorityVersion::new(Id::new("acme", "auth").unwrap(), &value.to_bytes()).unwrap();
+    let version = value.version(Id::new("acme", "auth").unwrap());
     let mut proposal = proposal(name, &[], &[]);
-    proposal.read(Dependency::Version(key.clone(), version)).unwrap();
-    proposal.change(Change::End(key)).unwrap();
+    proposal.end(key(Kind::Grant, "g-1"), version).unwrap();
     proposal
 }
 
@@ -1093,16 +1075,10 @@ fn a_proposal_over_the_record_bound_refuses_before_the_binding_gets_it() {
     let mut harness = Harness::new(bounded, Double::new());
     harness.driver.start(now());
     harness.run(|_| None);
-    let credential = key(Kind::Credential, "c-9");
     let mut long = proposal("w-1", &[], &[]);
-    long.read(Dependency::Absent(credential.clone())).unwrap();
-    long.change(Change::Write {
-        key: credential,
-        version: version(1),
-        end: None,
-        data: vec![0; least + 1].into(),
-    })
-    .unwrap();
+    let data = vec![0; least + 1].into();
+    long.write(key(Kind::Credential, "c-9"), None, version(1), None, data)
+        .unwrap();
     assert_eq!(harness.driver.submit(long, Plan::default()), Err(Error::RecordBytes));
     harness.run(|_| None);
     assert!(

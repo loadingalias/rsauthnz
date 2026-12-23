@@ -40,7 +40,7 @@ use rsauthnz::store::{
 };
 use rsauthnz::text;
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
-use rsauthnz::transition::{self, Audit, Change, Dependency, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{self, Audit, Dependency, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{self, Memory, Schedule, Snapshot};
 use rsauthnz_conformance::suite::{self, Case, Fault, Subject};
 use rscodec::hex;
@@ -315,6 +315,11 @@ fn cwt() -> Verdict {
 /// An identifier of the namespace `acme`.
 fn id<K: rsauthnz::id::Kind>(value: &str) -> Result<Id<K>, String> {
     Id::new("acme", value).map_err(|error| format!("{value}: {error}"))
+}
+
+/// The version `value` of one authority.
+fn version(value: u8) -> Result<AuthorityVersion, String> {
+    AuthorityVersion::new(id("authority")?, &[value]).map_err(|error| format!("the version: {error}"))
 }
 
 /// The custody of the host: composite ML-DSA-65 + ECDSA P-256 keys and secrets in the memory of the Worker, which end with
@@ -651,8 +656,6 @@ impl Policy for Rules {
 /// The check of `evidence` permits the exact scope of a current permit, and refuses each other case with its cause.
 fn policy(evidence: &Evidence, now: Reading) -> Verdict {
     let (action, resource): (Id<Action>, Id<Resource>) = (id("deploy")?, id("project-1")?);
-    let version =
-        |value: u8| AuthorityVersion::new(id("authority")?, &[value]).map_err(|error| format!("the version: {error}"));
     let permit = Permit {
         principal: evidence.subject().clone(),
         action: action.clone(),
@@ -727,7 +730,7 @@ fn policy(evidence: &Evidence, now: Reading) -> Verdict {
     Ok(format!("{} refusals and one permit", count - 1))
 }
 
-/// A change with no read that allows it refuses, and so does a read past the limit of the dependencies.
+/// A write of no later version refuses, and so does a read past the limit of the dependencies.
 fn transitions(now: Reading) -> Verdict {
     let audit = Audit {
         actor: Principal::Human(id("u-17")?),
@@ -742,9 +745,11 @@ fn transitions(now: Reading) -> Verdict {
             .key(&value.to_be_bytes())
             .map_err(|error| format!("the key: {error}"))
     };
-    let refused = proposal.change(Change::End(key(0)?)).err();
+    let refused = proposal
+        .write(key(0)?, Some(&version(1)?), version(1)?, None, Box::new([]))
+        .err();
     expect(refused == Some(transition::Error::Change), || {
-        format!("a change with no read gives {refused:?}")
+        format!("a write of the version that it replaces gives {refused:?}")
     })?;
     let limit = u32::try_from(Limits::default().dependencies).map_err(|_| "the limit fits in 32 bits")?;
     for value in 0..limit {
@@ -756,7 +761,7 @@ fn transitions(now: Reading) -> Verdict {
     expect(refused == Some(transition::Error::Limit(Limit::Dependencies)), || {
         format!("a read past the limit gives {refused:?}")
     })?;
-    Ok("a change with no read and a read past the limit refuse".to_owned())
+    Ok("a write of no later version and a read past the limit refuse".to_owned())
 }
 
 /// A local authority that the host opens: the memory binding, the commit driver, the custody of the host with the issuer

@@ -27,7 +27,7 @@ use rsauthnz::store::driver::{Answer, Driver, Effect, Plan, Status};
 use rsauthnz::store::journal::{Anchor, Role};
 use rsauthnz::store::{Kind, Profile, Restore, Retention, Store};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Outcome, Proposal};
 use storage_binding::Files;
 
 /// The measured commits of each transition kind in each mode.
@@ -356,43 +356,28 @@ impl Build {
         Self(Proposal::new(operation, audit, &Value::Null, Limits::default()).expect("a null request has a form"))
     }
 
-    fn read(mut self, dependency: Dependency) -> Self {
-        self.0.read(dependency).expect("each proposal reads each record once");
-        self
-    }
-
-    fn change(mut self, change: Change) -> Self {
-        self.0
-            .change(change)
-            .expect("each proposal changes each record once, after its read");
-        self
-    }
-
     /// Reads the record `key` at version `at`, and ends it.
-    fn ends(self, key: &Key, at: u8) -> Self {
-        self.read(Dependency::Version(key.clone(), version(at)))
-            .change(Change::End(key.clone()))
+    fn ends(mut self, key: &Key, at: u8) -> Self {
+        self.0
+            .end(key.clone(), version(at))
+            .expect("each proposal changes each record once");
+        self
     }
 
     /// Reads the absence of the record `key`, and writes it at version 1 with `end`.
-    fn writes(self, key: &Key, end: Option<Duration>) -> Self {
-        self.read(Dependency::Absent(key.clone())).change(Change::Write {
-            key: key.clone(),
-            version: version(1),
-            end,
-            data: DATA.into(),
-        })
+    fn writes(mut self, key: &Key, end: Option<Duration>) -> Self {
+        self.0
+            .write(key.clone(), None, version(1), end, DATA.into())
+            .expect("each proposal changes each record once");
+        self
     }
 
     /// Reads the record `key` at version 1, and writes it at version 2.
-    fn replaces(self, key: &Key) -> Self {
-        self.read(Dependency::Version(key.clone(), version(1)))
-            .change(Change::Write {
-                key: key.clone(),
-                version: version(2),
-                end: None,
-                data: DATA.into(),
-            })
+    fn replaces(mut self, key: &Key) -> Self {
+        self.0
+            .write(key.clone(), Some(&version(1)), version(2), None, DATA.into())
+            .expect("each proposal changes each record once");
+        self
     }
 
     fn done(self) -> Proposal {

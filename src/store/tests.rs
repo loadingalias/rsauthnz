@@ -16,7 +16,7 @@ use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
 use crate::time::{Reading, ReadingSource, TimeError};
-use crate::transition::{Audit, Change, Dependency, Effect, Intent, Key, OperationId, Proposal};
+use crate::transition::{Audit, Change, Effect, Intent, Key, OperationId, Proposal};
 
 /// The output of a future that is ready at once, as each future of the harness binding is.
 fn ready<F: Future>(future: F) -> F::Output {
@@ -131,16 +131,8 @@ fn a_record_over_the_bound_of_the_binding_refuses_before_the_commit() {
         for index in 0..=keys {
             let id = [index; 1_000];
             let key = Kind::Credential.key(if index == 0 { b"c-4" } else { &id[..] }).unwrap();
-            proposal.read(Dependency::Absent(key.clone())).unwrap();
             let data = if index == 0 { vec![0; data] } else { Vec::new() };
-            proposal
-                .change(Change::Write {
-                    key,
-                    version: version.clone(),
-                    end: None,
-                    data: data.into(),
-                })
-                .unwrap();
+            proposal.write(key, None, version.clone(), None, data.into()).unwrap();
         }
         proposal
             .intend(Intent::new(Effect::Notification, vec![0; payload].into()))
@@ -521,15 +513,10 @@ fn a_worker_reads_the_intents_of_a_commit_in_bounded_passes() {
     let (key, record) = ready(store.range(&intents, None, limit)).unwrap().remove(0);
     let mut cancelled = found.remove(0);
     cancelled.cancel();
+    let data = cbor::encode(&cancelled.to_cbor(), Limits::default()).unwrap().into();
     let mut change = audited(b"op-2");
-    change.read(Dependency::Version(key.clone(), record.version)).unwrap();
     change
-        .change(Change::Write {
-            key,
-            version: cancelled.version(),
-            end: None,
-            data: cbor::encode(&cancelled.to_cbor(), Limits::default()).unwrap().into(),
-        })
+        .write(key, Some(&record.version), cancelled.version(), None, data)
         .unwrap();
 }
 
@@ -568,18 +555,10 @@ fn the_commit_writes_the_audit_and_the_outcome_as_records() {
             Limits::default(),
         )
         .unwrap();
+        proposal.end(invitation.clone(), version.clone()).unwrap();
+        let data = Box::new(*b"credential");
         proposal
-            .read(Dependency::Version(invitation.clone(), version.clone()))
-            .unwrap();
-        proposal.read(Dependency::Absent(credential.clone())).unwrap();
-        proposal.change(Change::End(invitation.clone())).unwrap();
-        proposal
-            .change(Change::Write {
-                key: credential.clone(),
-                version: version.clone(),
-                end: None,
-                data: Box::new(*b"credential"),
-            })
+            .write(credential.clone(), None, version.clone(), None, data)
             .unwrap();
         let mut store = Records::default();
         assert_eq!(ready(store.commit(&proposal, Instance(1))), Ok(Commit::Accepted));
@@ -627,14 +606,13 @@ fn the_commit_writes_the_audit_and_the_outcome_as_records() {
     )
     .unwrap();
     for kind in [Kind::Audit, Kind::Outcome] {
-        let key = kind.key(b"op-2").unwrap();
-        forged.read(Dependency::Absent(key.clone())).unwrap();
-        let write = Change::Write {
-            key,
-            version: version.clone(),
-            end: None,
-            data: Box::new([0; 32]),
-        };
-        assert_eq!(forged.change(write), Err(crate::transition::Error::Change));
+        let written = forged.write(
+            kind.key(b"op-2").unwrap(),
+            None,
+            version.clone(),
+            None,
+            Box::new([0; 32]),
+        );
+        assert_eq!(written, Err(crate::transition::Error::Change));
     }
 }

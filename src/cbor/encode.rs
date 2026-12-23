@@ -1,5 +1,6 @@
 //! The encoder of the deterministic encoding (RFC 8949 section 4.2.1).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use super::float::{self, DOUBLE, HALF, SINGLE};
@@ -32,6 +33,26 @@ pub fn encode(value: &Value<'_>, limits: Limits) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     encoder.write(value, 0, &mut out)?;
     Ok(out)
+}
+
+/// The encoding of the array of `items`: a form of this crate, such as the data of a record.
+///
+/// # Panics
+///
+/// If an item of `items` has no encoding: each caller gives typed values with no map and no simple value.
+pub(crate) fn form<'a>(items: impl Into<Vec<Value<'a>>>) -> Box<[u8]> {
+    encoded(&Value::Array(items.into()))
+}
+
+/// The encoding of `value`, a typed value of this crate such as the form of an identifier.
+///
+/// # Panics
+///
+/// As for [`form`].
+pub(crate) fn encoded(value: &Value<'_>) -> Box<[u8]> {
+    encode(value, Limits::FORM)
+        .expect("a form of this crate has no map and no simple value")
+        .into_boxed_slice()
 }
 
 /// The start of the encoding of an array of `items` and one more item: the head of `items.len() + 1` items, and the

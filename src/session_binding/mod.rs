@@ -124,7 +124,7 @@ impl Challenge<'_> {
         now: Reading,
         budget: &mut SignatureBudget,
     ) -> Result<Session, Error> {
-        (now.latest().map_err(Error::Time)? < self.until).ok_or(Error::Expired)?;
+        (now.latest()? < self.until).ok_or(Error::Expired)?;
         (proof.len() <= PROOF_BYTES_MAX).ok_or(credential::Error::Size)?;
         let claims = credential.claims();
         let Subject::Agent { agent, owner, .. } = &claims.subject else {
@@ -256,11 +256,7 @@ pub enum Error {
     Credential(credential::Error),
 }
 
-impl From<credential::Error> for Error {
-    fn from(error: credential::Error) -> Self {
-        Self::Credential(error)
-    }
-}
+crate::store::converts!(Error: Time(TimeError), Credential(credential::Error));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

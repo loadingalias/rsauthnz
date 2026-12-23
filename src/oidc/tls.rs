@@ -120,7 +120,7 @@ impl TlsIdentity {
         Ok(Self(Arc::new(Identity {
             key: key.clone(),
             leaf: leaf.into(),
-            hash: Presented::new(leaf).map_err(Error::Fetch)?,
+            hash: Presented::new(leaf)?,
         })))
     }
 

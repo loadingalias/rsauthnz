@@ -19,7 +19,8 @@ commit that a storage binding implements.
    (`Granted::propose`, [Check the request of an agent](authorization.md#check-the-request-of-an-agent)).
 2. Add each read of the decision with `proposal.read(dependency)`. Add the policy version, each record version,
    and each absence that the decision used, also when the transition does not change that record.
-3. Add each state change with `proposal.change(change)`. A read of the proposal must allow it.
+3. Add each state change with `proposal.write(…)` or `proposal.end(…)`. Each one also adds the read of its record
+   ([State changes](#state-changes)).
 4. Add each notification, signer, or provider call that must survive a crash with `proposal.intend(intent)`.
 5. Set a prepared artifact, for example the credential that `credential::Draft::finish` gives, with
    `proposal.prepare(prepared)?`. A `Prepared` value names its issuance record, and the proposal must already write
@@ -38,7 +39,7 @@ use rsauthnz::cbor::Value;
 use rsauthnz::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Proposal};
 
 let owner: Id<Authority> = Id::new("acme", "auth")?;
 let version = |n: u64| AuthorityVersion::new(owner.clone(), &n.to_be_bytes());
@@ -51,17 +52,10 @@ let invitation = Key::new(b"invitation/i-9")?;
 let credential = Key::new(b"credential/c-4")?;
 let request = Value::Array(vec![Value::Bytes(b"i-9"), Value::Bytes(b"c-4")]);
 
-// The decision consumes the invitation and creates the credential. It reads both first.
+// The decision read the invitation at version 3 and no credential. It consumes the one and creates the other.
 let mut proposal = Proposal::new(OperationId::new(b"op-1")?, audit, &request, Limits::default())?;
-proposal.read(Dependency::Version(invitation.clone(), version(3)?))?;
-proposal.read(Dependency::Absent(credential.clone()))?;
-proposal.change(Change::End(invitation))?;
-proposal.change(Change::Write {
-    key: credential,
-    version: version(1)?,
-    end: None,
-    data: Box::new(*b"the credential record"),
-})?;
+proposal.end(invitation, version(3)?)?;
+proposal.write(credential, None, version(1)?, None, Box::new(*b"the credential record"))?;
 assert_eq!(proposal.dependencies().len(), 2);
 ```
 
@@ -85,21 +79,29 @@ result gives `Error::Changed`: the state changed between the two reads, so the d
 
 ## State changes
 
-A `Change` writes or ends one record. A read of the proposal must allow it, or `proposal.change` gives
-`Error::Change`:
+A change writes or ends one record. You give it the version that the decision read, and it adds the change and the
+dependency on that version together:
 
-| `Change` | The read that allows it |
-| --- | --- |
-| `Write { key, version, end, data }` of a new record | `Absent(key)` |
-| `Write { key, version, end, data }` of a record that exists | `Version(key, earlier)`, with `version` later than `earlier` and of the same owner |
-| `End(key)`: a consumption of a one-use value, a revocation, or a removal | `Version(key, current)` |
+| Call | Change | Dependency |
+| --- | --- | --- |
+| `write(key, None, version, end, data)` | A new record | `Absent(key)` |
+| `write(key, Some(&previous), version, end, data)` | A new version of a record, later than `previous` and of the same owner | `Version(key, previous)` |
+| `end(key, version)` | The end of a record: a consumption of a one-use value, a revocation, or a removal | `Version(key, version)` |
 
 The `end` of a write is the time since the Unix epoch after which expiry can remove the record, or `None`. Set it
 past the last time that a check can accept the record.
 
-One proposal changes each record one time. Thus two consumptions of one value cannot both commit: the second one
-reads a version that the first one ended. A write cannot make an earlier version current again. The changes of a
-proposal are at most `Limits::dependencies`.
+A change refuses with `Error::Change` in these cases:
+
+- Its version is not later than `previous`.
+- Another change of the proposal names its record.
+- It names an audit or an outcome record. Only the commit writes these records.
+
+A change refuses with `Error::Changed` if the proposal read the record with another result. Thus two consumptions of
+one value cannot both commit: the second one reads a version that the first one ended. A write cannot make an earlier
+version current again. The changes of a proposal are at most `Limits::dependencies`.
+
+`proposal.changes()` gives a storage binding each `Change`: `Write { key, version, end, data }` or `End(key)`.
 
 ## Operation identity and request binding
 
@@ -201,7 +203,7 @@ operation stays in doubt, so the client never starts it again as a new operation
 | `Limit(Limit::Dependencies)` | A read past `Limits::dependencies` | `Refuse` |
 | `Limit(Limit::Intents)` | An intent past `Limits::intents` | `Refuse` |
 | `Changed` | The decision read the same policy or record twice, with two results | `Restart` |
-| `Change` | No read of the proposal allows the change, or another change names its record | `Refuse` |
+| `Change` | The version of a write is not later than the version that it read, another change names its record, or it names an audit or an outcome record | `Refuse` |
 | `Reuse` | The operation identity has the outcome record of another request | `Refuse` |
 | `LastAnchor` | The change ends the last sign-in method of an account, or the last administrator binding, that the restore journal records as live | `Refuse` |
 | `Prepared` | The proposal has an artifact, or no change writes the issuance record of the artifact at its version | `Refuse` |

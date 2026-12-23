@@ -438,7 +438,7 @@ fn a_commit_in_flight_holds_back_the_reader_of_the_audit_log() {
         let (mut peer, mut reader) = (held.clone(), held.clone());
         let [(late, _), (early, _)] = [b"a", b"b"].map(|name| {
             let registration = durability::key(Kind::Registration, name);
-            durability::enrollment(name, durability::write(registration, name))
+            durability::enrollment(name, registration, Some(name))
         });
         // The write of the commit waits for an open transaction that wrote its credential.
         let sessions = pool(held.control.address, "postgres");

@@ -34,19 +34,19 @@
 //! # use rsauthnz::cbor::Value;
 //! use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 //! use rsauthnz::credential::{Claims, Draft, Profile, ProofDraft, Serial, Subject};
-//! use rsauthnz::store::driver::Stamp;
 //! use rsauthnz::crypto::Algorithm;
 //! use rsauthnz::evidence::Method;
 //! # use rsauthnz::id::Principal;
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::{Limits, SignatureBudget};
+//! use rsauthnz::store::driver::Stamp;
 //! # use rsauthnz::store::driver::{Answer, Driver, Plan};
 //! # use rsauthnz::store::{self, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! # use rsauthnz::transition::{Audit, OperationId, Outcome, Prepared, Proposal};
 //! # use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rscrypto::auth::MlDsa65EcdsaP256;
-//! use rscrypto::ChaCha20Rng;
+//! # use rscrypto::ChaCha20Rng;
 //!
 //! # type Failure = Box<dyn core::error::Error>;
 //! # /// Commits the issuance transition of `draft`, which carries its artifact, with the driver on a memory binding.
@@ -147,7 +147,7 @@ use crate::limits::{Limits, SignatureBudget};
 use crate::store::Kind;
 use crate::store::driver::Stamp;
 use crate::time::Reading;
-use crate::transition::{self, Change, Dependency, Key, Prepared, Proposal};
+use crate::transition::{self, Key, Prepared, Proposal};
 
 mod release;
 
@@ -320,8 +320,7 @@ impl Issuance {
         .expect("the form has no map and no simple value");
         Self {
             key: record_key(claims.serial),
-            version: AuthorityVersion::new(claims.issuer.clone(), &claims.serial.0.to_bytes())
-                .expect("an 8-byte coordinate is valid"),
+            version: claims.serial.0.version(claims.issuer.clone()),
             end: Duration::from_secs(expires),
             data: data.into_boxed_slice(),
         }
@@ -329,13 +328,13 @@ impl Issuance {
 
     /// Adds to `proposal` the absence of the record of the serial and its write ([`Draft::record`]).
     pub(crate) fn record(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
-        proposal.read(Dependency::Absent(self.key.clone()))?;
-        proposal.change(Change::Write {
-            key: self.key.clone(),
-            version: self.version.clone(),
-            end: Some(self.end),
-            data: self.data.clone(),
-        })
+        proposal.write(
+            self.key.clone(),
+            None,
+            self.version.clone(),
+            Some(self.end),
+            self.data.clone(),
+        )
     }
 
     /// The prepared artifact `artifact` of this issuance, which only the receipt of its accepted commit gives.
@@ -487,7 +486,7 @@ impl Draft {
     ///
     /// # Errors
     ///
-    /// The errors of [`Proposal::read`] and [`Proposal::change`].
+    /// The errors of [`Proposal::write`].
     pub fn record(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
         self.issuance.record(proposal)
     }
@@ -1289,6 +1288,8 @@ pub enum Error {
     Form,
 }
 
+crate::store::converts!(Error: Cose(cose::Error));
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1310,9 +1311,3 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<cose::Error> for Error {
-    fn from(error: cose::Error) -> Self {
-        Self::Cose(error)
-    }
-}

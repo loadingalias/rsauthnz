@@ -91,7 +91,7 @@ use crate::crypto::{self, Algorithm, Authentication, Verifier};
 use crate::id::{Authority, AuthorityVersion, Id};
 use crate::limits::{Limit, Limits, SignatureBudget};
 use crate::store::Kind;
-use crate::transition::{self, Change, Dependency, Key, Prepared, Proposal};
+use crate::transition::{self, Key, Prepared, Proposal};
 
 /// The most bytes of a certificate. An SLH-DSA signature over the key of a composite issuer is about 10.3 KB.
 pub const CERTIFICATE_BYTES_MAX: usize = 16 * 1024;
@@ -588,15 +588,15 @@ impl Draft {
     ///
     /// # Errors
     ///
-    /// The errors of [`Proposal::read`] and [`Proposal::change`].
+    /// The errors of [`Proposal::write`].
     pub fn record(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
-        proposal.read(Dependency::Absent(self.record.clone()))?;
-        proposal.change(Change::Write {
-            key: self.record.clone(),
-            version: self.version.clone(),
-            end: Some(self.end),
-            data: self.data.clone().into_boxed_slice(),
-        })
+        proposal.write(
+            self.record.clone(),
+            None,
+            self.version.clone(),
+            Some(self.end),
+            self.data.clone().into_boxed_slice(),
+        )
     }
 
     /// Verifies `signature`, the signature of the issuer over [`Self::to_be_signed`] in its X.509 form, and gives the
@@ -633,7 +633,7 @@ impl fmt::Debug for Draft {
 
 /// The key of the issuance record of `serial` under the key `issuer`.
 fn record_key(issuer: &PublicKey, serial: &[u8]) -> Key {
-    Kind::Credential.form_key(&[
+    Kind::Credential.form_key([
         Value::Text(RECORD_FORM),
         Value::Bytes(&issuer.to_bytes()),
         Value::Bytes(serial),

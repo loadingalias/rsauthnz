@@ -87,13 +87,13 @@ use crate::client::Client;
 use crate::crypto::{self, Primitive};
 use crate::event::Type;
 use crate::evidence::Evidence;
-use crate::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal};
+use crate::id::{Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::jose;
 use crate::limits::Limits;
 use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Dependency, Key, OperationId, Outcome, Proposal, Recover, Recovery};
 
 pub mod assertion;
 mod provider;
@@ -216,7 +216,7 @@ impl Sessions {
         identifier: &Identifier,
         now: Reading,
     ) -> Result<Check, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let key = self.key(identifier.locator(), identifier.family());
         let (scope, number) = identifier.recovery();
         let [record, generation, retired] = store
@@ -279,12 +279,12 @@ impl Sessions {
         (access.generation == Generation::Current).ok_or(Error::Replaced)?;
         let session = &access.session;
         (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
-        let earliest = now.earliest().map_err(Error::Time)?;
-        (now.latest().map_err(Error::Time)? < session.end).ok_or(Error::Ended)?;
+        let earliest = now.earliest()?;
+        (now.latest()? < session.end).ok_or(Error::Ended)?;
         let (identifier, tag) =
             Identifier::draw(session.locator(), &access.family, &session.epoch, &session.key, random);
         let mut proposal = self.proposal(OperationId::random(random), session.account(), RENEW, &session.key, now)?;
-        access.gate(&mut proposal).map_err(Error::from)?;
+        access.gate(&mut proposal)?;
         let end = add(earliest, self.policy.idle)?.min(session.expires);
         let times = (session.started, earliest);
         let data = self.record(
@@ -296,35 +296,23 @@ impl Sessions {
             session.provider.as_deref(),
         )?;
         let issued = self.issued(identifier, &session.key, &session.evidence, end, now)?;
-        let version = self.version(driver.allocate_after(&session.version).map_err(Error::from)?);
+        let version = self.version(driver.allocate_after(Some(&session.version))?);
         let mut plan = Plan {
             replaced: vec![session.key.clone()],
             ..Plan::default()
         };
         if let Some(provider) = &session.provider {
             let token = self.hint(store, session).await?;
-            for key in provider.keys(&session.key) {
-                proposal
-                    .read(Dependency::Version(key.clone(), session.version.clone()))
-                    .map_err(Error::from)?;
-                plan.replaced.push(key);
-            }
+            plan.replaced.extend(provider.keys(&session.key));
             self.index(
                 provider,
-                (&session.key, &version, end),
+                (&session.key, Some(&session.version), &version, end),
                 token.as_ref(),
                 &mut proposal,
                 random,
             )?;
         }
-        proposal
-            .change(Change::Write {
-                key: session.key.clone(),
-                version,
-                end: Some(end),
-                data,
-            })
-            .map_err(Error::from)?;
+        proposal.write(session.key.clone(), Some(&session.version), version, Some(end), data)?;
         let renewal = Renewal {
             operation: proposal.operation().id.clone(),
             issued,
@@ -369,11 +357,7 @@ impl Sessions {
                 (actor, None)
             }
         };
-        let audit = Audit {
-            actor,
-            action: action(REVOKE),
-            time: now,
-        };
+        let audit = Audit::of(actor, REVOKE, now);
         let request = self.request(&session.key);
         let mut proposal = Proposal::new(OperationId::random(random), audit, &request, self.limits)?;
         if let Some(fresh) = fresh {
@@ -399,7 +383,7 @@ impl Sessions {
         after: Option<&Key>,
         now: Reading,
     ) -> Result<Page, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         self.confirm(store, access.session(), now).await?;
         let owner = access.session();
         let prefix = store::prefix(Kind::Session, &self.locator(&owner.epoch));
@@ -439,7 +423,7 @@ impl Sessions {
         session: &Session,
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Ended)?;
         let [record, guard, retired] = store
             .read_keys([&session.key, &session.epoch.key(), &self.retired])
@@ -489,7 +473,7 @@ impl Sessions {
             (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
             end(proposal, session)?;
         }
-        let started = proposal.audit().time.earliest().map_err(Error::Time)?;
+        let started = proposal.audit().time.earliest()?;
         let mut family = [0; 16];
         random.fill_bytes(&mut family);
         let locator = self.locator(epoch);
@@ -505,16 +489,12 @@ impl Sessions {
             (&tag, None),
             provider.as_ref(),
         )?;
-        proposal.read(Dependency::Absent(key.clone()))?;
         let issued = self.issued(identifier, &key, &evidence, end, proposal.audit().time)?;
         let version = self.version(driver.allocate()?);
         if let Some((provider, sign_in)) = provider.zip(sign_in) {
-            for index in provider.keys(&key) {
-                proposal.read(Dependency::Absent(index))?;
-            }
             self.index(
                 &provider,
-                (&key, &version, end),
+                (&key, None, &version, end),
                 sign_in.id_token.as_ref(),
                 proposal,
                 random,
@@ -522,12 +502,7 @@ impl Sessions {
         }
         let name = jose::encode(key.as_bytes());
         proposal.event(Type::SessionEstablished, &[("user", account), ("session", &name)]);
-        proposal.change(Change::Write {
-            key,
-            version,
-            end: Some(end),
-            data,
-        })?;
+        proposal.write(key, None, version, Some(end), data)?;
         Ok(Opening {
             operation: proposal.operation().id.clone(),
             evidence,
@@ -571,15 +546,11 @@ impl Sessions {
         &self,
         operation: OperationId,
         account: &Id<Human>,
-        action_name: &str,
+        action: &str,
         key: &Key,
         now: Reading,
     ) -> Result<Proposal, Error> {
-        let audit = Audit {
-            actor: Principal::Human(account.clone()),
-            action: action(action_name),
-            time: now,
-        };
+        let audit = Audit::of(Principal::Human(account.clone()), action, now);
         Ok(Proposal::new(operation, audit, &self.request(key), self.limits)?)
     }
 
@@ -697,7 +668,7 @@ impl Sessions {
 
     /// The version of a write: the authority and `stamp`, a new stamp of the driver.
     fn version(&self, stamp: Stamp) -> AuthorityVersion {
-        AuthorityVersion::new(self.authority.clone(), &stamp.to_bytes()).expect("a 16-byte coordinate is valid")
+        stamp.version(self.authority.clone())
     }
 }
 
@@ -709,10 +680,7 @@ fn end(proposal: &mut Proposal, session: &Session) -> Result<(), Error> {
 
 // Verified provider logout also ends families that an account recovery already invalidated.
 fn end_family(proposal: &mut Proposal, session: &Session) -> Result<(), Error> {
-    let mut remove = |key: Key| {
-        proposal.read(Dependency::Version(key.clone(), session.version.clone()))?;
-        proposal.change(Change::End(key))
-    };
+    let mut remove = |key: Key| proposal.end(key, session.version.clone());
     remove(session.key.clone())?;
     if let Some(provider) = &session.provider {
         for index in provider.keys(&session.key) {
@@ -733,11 +701,6 @@ fn tagged(key: &Key) -> Vec<u8> {
 /// `time` plus `duration`.
 fn add(time: Duration, duration: Duration) -> Result<Duration, Error> {
     time.checked_add(duration).ok_or(Error::Time(TimeError::Overflow))
-}
-
-/// The audit action `name` of this module.
-fn action(name: &str) -> Id<Action> {
-    Id::new("rsauthnz", name).expect("each action of this module is a valid identifier")
 }
 
 /// The identifier of a session: the value of its cookie. It is a bearer secret, so `Debug` shows nothing of it, and its
@@ -1195,6 +1158,8 @@ pub enum Error {
     Fresh,
 }
 
+crate::store::converts!(Error: Time(TimeError), Driver(driver::Error), Transition(transition::Error));
+
 impl Recover for Error {
     /// The recovery of the caller: the recovery of the proposal after [`Error::Transition`], and a new user
     /// verification after [`Error::Fresh`]. Refuse each other request: after [`Error::Unknown`] and [`Error::Ended`], as
@@ -1231,18 +1196,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<transition::Error> for Error {
-    fn from(error: transition::Error) -> Self {
-        Self::Transition(error)
-    }
-}
-
-impl From<driver::Error> for Error {
-    fn from(error: driver::Error) -> Self {
-        Self::Driver(error)
-    }
-}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;

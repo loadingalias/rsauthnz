@@ -18,7 +18,7 @@ use rsauthnz::store::journal::Role;
 use rsauthnz::store::{
     Commit, Declaration, Expiry, Insert, Inserted, Instance, Journal, Kind, Record, Sequence, Store,
 };
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{self, Memory};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 
@@ -133,17 +133,9 @@ impl Node {
                 let key = Kind::Invitation
                     .key(&[&count.to_be_bytes()[..], &record.to_be_bytes(), &[0; 25]].concat())
                     .expect("a key of 33 bytes");
-                proposal.read(Dependency::Absent(key.clone())).expect("a read");
                 let version = AuthorityVersion::new(authority(), &u64::from(record).to_be_bytes()).expect("a version");
                 let data = Box::from(*b"a record of no account");
-                proposal
-                    .change(Change::Write {
-                        key,
-                        version,
-                        end: None,
-                        data,
-                    })
-                    .expect("a change");
+                proposal.write(key, None, version, None, data).expect("a write");
             }
             assert!(matches!(self.commit(proposal, Plan::default()), Outcome::Accepted(_)));
         }
@@ -316,14 +308,10 @@ fn upgrade_accepts_the_previous_passkey_at_its_original_key() {
             Kind::Session => (),
             kind => panic!("unexpected fixture record {kind:?}"),
         }
-        proposal.read(Dependency::Absent(key.clone())).unwrap();
+        let version = AuthorityVersion::new(authority(), &hex(version)).unwrap();
+        let end = (end != 0).then_some(Duration::from_secs(end));
         proposal
-            .change(Change::Write {
-                key,
-                version: AuthorityVersion::new(authority(), &hex(version)).unwrap(),
-                end: (end != 0).then_some(Duration::from_secs(end)),
-                data: hex(data).into_boxed_slice(),
-            })
+            .write(key, None, version, end, hex(data).into_boxed_slice())
             .unwrap();
     }
     assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));

@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use http::{Request, Response};
+use http::Request;
 use rsauthnz::auth::call_challenge;
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::grant::{Hold, Refusal, Settlement};
@@ -12,8 +12,8 @@ use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::OperationId;
 
 use super::agents::id;
-use super::{Routes, problem, refuse, reply};
-use crate::{Problem, machine_cbor};
+use super::{Answer, Routes, problem, refuse, reply};
+use crate::machine_cbor;
 
 /// The most bytes of the body of `POST /holds`: the signed request of the agent, with its composite signature and
 /// credential, the credential and the proof of the backend, and the body of the request of the agent.
@@ -30,7 +30,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// - `["capture", operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
     ///
     /// The answer is the hold, or `null` for a lookup of no hold.
-    pub(super) async fn holds<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn holds<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let mut limits = Limits::default();
         limits.bytes = HOLD_BYTES_MAX;
         let body = cbor::decode(machine_cbor(request, HOLD_BYTES_MAX)?, limits).map_err(|_| refuse())?;

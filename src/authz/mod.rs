@@ -476,9 +476,7 @@ impl Checked {
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
         self.unchanged(action, resource, policy, now)?;
-        let ([], held) = step::reread(store, [], &self.reads)
-            .await
-            .map_err(crate::store::Failure::Store)?;
+        let ([], held) = step::reread(store, [], &self.reads).await.map_err(Failure::Store)?;
         Ok(held.ok_or(Refusal::Stale)?)
     }
 
@@ -584,17 +582,7 @@ impl Recover for Refusal {
     }
 }
 
-impl From<TimeError> for Refusal {
-    fn from(error: TimeError) -> Self {
-        Self::Time(error)
-    }
-}
-
-impl From<Undecided> for Refusal {
-    fn from(cause: Undecided) -> Self {
-        Self::Undecided(cause)
-    }
-}
+crate::store::converts!(Refusal: Time(TimeError), Undecided(Undecided));
 
 mod agent;
 mod step;

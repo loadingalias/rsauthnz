@@ -22,7 +22,7 @@ use rsauthnz::session::Access;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::store::{self, Store};
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
-use rsauthnz::transition::{Audit, Change, Dependency, Key, Proposal};
+use rsauthnz::transition::{Audit, Key, Proposal};
 use rsauthnz::trust::{self, Freshness, OfflineError, Profile, Refresh, Trust};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
@@ -73,26 +73,20 @@ fn write_tuple(
     random: &mut ChaCha20Rng,
 ) -> Result<()> {
     let key = tuple(action);
-    let current = ready(Store::read(&mut auth.store(), &key))??;
+    let current = ready(Store::read(&mut auth.store(), &key))??.map(|record| record.version);
     let audit = Audit {
         actor: Principal::Human(id("admin")?),
         action: id("tuple.change")?,
         time: now,
     };
     let mut proposal = Proposal::new(operation(random)?, audit, &Value::Null, Limits::default())?;
-    proposal.read(match &current {
-        Some(record) => Dependency::Version(key.clone(), record.version.clone()),
-        None => Dependency::Absent(key.clone()),
-    })?;
-    proposal.change(match version {
-        Some(version) => Change::Write {
-            key,
-            version: AuthorityVersion::new(id("tuples")?, &[version])?,
-            end: None,
-            data: Box::from(*b"tuple"),
-        },
-        None => Change::End(key),
-    })?;
+    match version {
+        Some(version) => {
+            let version = AuthorityVersion::new(id("tuples")?, &[version])?;
+            proposal.write(key, current.as_ref(), version, None, Box::from(*b"tuple"))?;
+        }
+        None => proposal.end(key, current.ok_or("no tuple to end")?)?,
+    }
     ready(ready(auth.slot())??.commit(proposal, Plan::default(), now))??;
     Ok(())
 }

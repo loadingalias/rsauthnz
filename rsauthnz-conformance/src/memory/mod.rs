@@ -33,7 +33,7 @@
 //! use rsauthnz::limits::Limits;
 //! use rsauthnz::store::{Instance, Kind, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
-//! use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal};
+//! use rsauthnz::transition::{Audit, OperationId, Proposal};
 //! use rsauthnz_conformance::memory::{Error, Memory, Schedule};
 //! use rsauthnz_conformance::suite::{Fault, Subject};
 //!
@@ -56,13 +56,8 @@
 //! };
 //! let credential = Kind::Credential.key(b"c-4")?;
 //! let mut proposal = Proposal::new(OperationId::new(b"op-1")?, audit, &Value::Null, Limits::default())?;
-//! proposal.read(Dependency::Absent(credential.clone()))?;
-//! proposal.change(Change::Write {
-//!     key: credential,
-//!     version: AuthorityVersion::new(Id::new("acme", "auth")?, &[1])?,
-//!     end: None,
-//!     data: Box::new(*b"the credential record"),
-//! })?;
+//! let version = AuthorityVersion::new(Id::new("acme", "auth")?, &[1])?;
+//! proposal.write(credential, None, version, None, Box::new(*b"the credential record"))?;
 //!
 //! // The commit lands, and its response is lost. The binding stops until the next start.
 //! memory.inject(Fault::LostResponse);

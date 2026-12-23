@@ -14,7 +14,7 @@ use super::{
     CONFIG_BYTES_MAX, Endpoints, Error, FetchError, Issuer, NONCE_BYTES_MAX, Presented, Protection, Purpose,
     RelyingParty, Request, SLOTS, TOKEN_RESPONSE, TlsIdentity, ascii, base64url, required, text,
 };
-use crate::cbor::Value;
+use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto;
 use crate::custody::Custody;
@@ -65,7 +65,7 @@ impl RelyingParty {
             Some(hash) => Value::Bytes(hash.bytes()),
             None => thumbprint.as_deref().map_or(Value::Null, Value::Text),
         };
-        let form = Value::Array(vec![
+        let form = cbor::form([
             Value::Text(&issuer.id),
             Value::Text(&issuer.client_id),
             Value::Text(origin),
@@ -74,7 +74,7 @@ impl RelyingParty {
         issuer.api = Some(Profile {
             origin: origin.into(),
             scopes: scopes.iter().map(|scope| Box::from(*scope)).collect(),
-            id: crypto::sha256(&passkey::encode(&form)),
+            id: crypto::sha256(&form),
         });
         Ok(())
     }
@@ -338,7 +338,7 @@ impl Issuer {
             check_nonce(nonce)?;
         }
         let grant = tokens.grant(self)?;
-        (now.latest().map_err(Error::Time)? < grant.end).ok_or(Error::AccessExpired)?;
+        (now.latest()? < grant.end).ok_or(Error::AccessExpired)?;
         let endpoints = self.endpoints(now)?;
         let digest = cleared(|| base64url(&crypto::sha256(grant.access)));
         let target = dpop::Target {

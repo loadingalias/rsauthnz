@@ -29,14 +29,14 @@ use rscodec::base64::Profile::{Standard, Url};
 use rscodec::json;
 use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 
-use super::authorize::{Code, code_key, digest, grant_failure};
+use super::authorize::{Code, code_key, digest};
 use super::{
     ASSERTION_TYPE, Bridge, CLIENT_NAMESPACE, Client, Document, Error, Failure, Format, JWT_BEARER, PREAPPROVE,
-    REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, encode, named, purpose, write_details,
+    REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, named, purpose, write_details,
 };
 use crate::agent::{self, Anchor, Identity};
 use crate::authz::{self, Policy};
-use crate::cbor::Value;
+use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::cose::TrustedKey;
 use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
@@ -51,7 +51,7 @@ use crate::oidc::{CLOCK_SKEW_MAX, IdJag};
 use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::{Insert, Kind, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
+use crate::transition::{Audit, Dependency, Key, OperationId, Outcome, Proposal};
 use crate::{crypto, jose};
 
 /// The actions of the audit records of an exchange, of a refresh, and of a second use of a code or a refresh token.
@@ -180,7 +180,7 @@ impl Pending {
             plan,
         } = self;
         let prepared = match unsigned {
-            Unsigned::Native(draft) => draft.finish(signature, budget).map_err(Error::Credential)?,
+            Unsigned::Native(draft) => draft.finish(signature, budget)?,
             Unsigned::Jwt { input, key, issuance } => {
                 key.verify(input.as_bytes(), signature, budget)
                     .map_err(|error| Error::Credential(credential::Error::Cose(error)))?;
@@ -188,7 +188,7 @@ impl Pending {
             }
         };
         let awaiting = credential::Awaiting::new(&proposal, &prepared, serial, issued, expires);
-        proposal.prepare(prepared).map_err(Error::Transition)?;
+        proposal.prepare(prepared)?;
         let awaiting = Awaiting {
             awaiting,
             format,
@@ -367,7 +367,7 @@ struct Family {
 impl Family {
     /// The record form.
     fn form(&self) -> Box<[u8]> {
-        encode(&[
+        cbor::form([
             Value::Text(FAMILY_FORM),
             Value::Text(&self.client),
             self.agent.to_cbor(),
@@ -375,7 +375,6 @@ impl Family {
             Value::Unsigned(self.generation),
             Value::Bytes(self.jkt.as_ref().map_or(&[][..], |jkt| &jkt[..])),
         ])
-        .into_boxed_slice()
     }
 
     /// The family of the record form `data` within `limits`, or `None` for another form.
@@ -417,15 +416,9 @@ impl Family {
         }
     }
 
-    /// The version of the record under `authority`: the generation, then the digest of the form. Thus each version is
-    /// unique.
+    /// The version of the record under `authority`, whose count is the generation.
     fn version(&self, authority: &Id<Authority>) -> AuthorityVersion {
-        let digest = crypto::sha256(&self.form());
-        AuthorityVersion::new(
-            authority.clone(),
-            &[self.generation.to_be_bytes().as_slice(), &digest].concat(),
-        )
-        .expect("a coordinate of 40 bytes is valid")
+        AuthorityVersion::counted(authority.clone(), self.generation, &crypto::sha256(&self.form()))
     }
 }
 
@@ -508,7 +501,7 @@ impl Bridge {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<Exchange, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         // A refresh token is a secret, so the work needs the kernels of data-independent timing.
         rscodec::with_dit(|_| ()).map_err(|_| Error::Dit)?;
         let names = [
@@ -607,22 +600,10 @@ impl Bridge {
             Value::Text(&resource.uri),
         ]);
         let mut proposal = self.proposal(operation, TOKEN, &request, holder, now)?;
-        let read = Dependency::Version(key.clone(), record.version.clone());
-        [read]
-            .into_iter()
-            .chain(reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        reads.into_iter().try_for_each(|read| proposal.read(read))?;
         code.used = true;
         let version = code.version(authority, 2);
-        proposal
-            .change(Change::Write {
-                key,
-                version,
-                end: Some(end),
-                data: code.form(),
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(key, Some(&record.version), version, Some(end), code.form())?;
         proposal.until(end.min(grant.deadline));
         let mut family_id = [0; FAMILY_BYTES];
         random.fill_bytes(&mut family_id);
@@ -636,17 +617,13 @@ impl Bridge {
         };
         let refresh = self.refresh_token(&family_id, family.generation);
         let family_key = family_key(authority, &family_id);
-        proposal
-            .read(Dependency::Absent(family_key.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key: family_key,
-                version: family.version(authority),
-                end: Some(grant.deadline),
-                data: family.form(),
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(
+            family_key,
+            None,
+            family.version(authority),
+            Some(grant.deadline),
+            family.form(),
+        )?;
         if let Some(proof) = proof {
             super::join(store, &mut proposal, &super::insert(proof, now)?, Error::ProofUsed).await?;
         }
@@ -724,7 +701,7 @@ impl Bridge {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<Exchange, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let names = ["grant_type", "client_id", "client_assertion_type", "client_assertion"];
         let [grant_type, named, assertion_type, assertion] =
             form::parameters(body, names, REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
@@ -766,10 +743,7 @@ impl Bridge {
                 // Only the owner widens a live grant to another resource.
                 self.target(Some(&resource.uri), &grant).ok_or(Error::Denied)?;
                 let mut proposal = self.proposal(operation, TOKEN, &request, holder, now)?;
-                reads
-                    .into_iter()
-                    .try_for_each(|read| proposal.read(read))
-                    .map_err(Error::Transition)?;
+                reads.into_iter().try_for_each(|read| proposal.read(read))?;
                 (grant, Plan::default(), proposal)
             }
             Err(Failure::Refused(Error::Grant(
@@ -789,10 +763,7 @@ impl Bridge {
             }
             Err(failure) => return Err(failure),
         };
-        linked
-            .iter()
-            .try_for_each(|read| proposal.read(read.clone()))
-            .map_err(Error::Transition)?;
+        linked.iter().try_for_each(|read| proposal.read(read.clone()))?;
         proposal.until(id_jag.end.min(grant.deadline));
         let bound_time = now.bound().ok_or(Error::Time(TimeError::UnknownBound))?;
         let share = crypto::sha256(&[ID_JAG_FORM.as_bytes(), id_jag.issuer.as_bytes()].concat());
@@ -854,7 +825,7 @@ impl Bridge {
             resource,
             anchor,
         } = *preapproval;
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let principal = Principal::Human(owner.clone());
         let action = Id::<Action>::new("rsauthnz", PREAPPROVE).expect("the action is a valid identifier");
         let target = Id::<ResourceId>::new(CLIENT_NAMESPACE, &client.id).map_err(|_| Error::Denied)?;
@@ -863,8 +834,7 @@ impl Bridge {
             action: &action,
             resource: &target,
         };
-        let decision = authz::decide::<_, grant::Error, 0>(store, policy, &decided, []).await;
-        let ([], decision) = decision.map_err(grant_failure)?;
+        let ([], decision) = authz::decide(store, policy, &decided, []).await?;
         let deadline = decision.expires(&decided, latest).ok_or(Error::Denied)?;
         let actions: Vec<&Id<Action>> = id_jag
             .scope
@@ -886,27 +856,24 @@ impl Bridge {
             deadline,
             allowance: None,
         };
-        let deadline = self.grants.deadline(&draft, now).map_err(Error::Grant)?;
-        let permitted = self.grants.permitted(store, owner, &draft, policy, now).await;
-        let (permitted, reads) = permitted.map_err(grant_failure)?;
+        let deadline = self.grants.deadline(&draft, now)?;
+        let (permitted, reads) = self.grants.permitted(store, owner, &draft, policy, now).await?;
         let held = self.client_agent(store, owner, client, anchor, now, driver).await?;
         let agent = &held.identity().agent;
         let revising = self
             .grants
-            .revising(store, owner, agent, permitted, deadline, now, driver);
-        let revising = revising.await.map_err(grant_failure)?;
+            .revising(store, owner, agent, permitted, deadline, now, driver)
+            .await?;
         let audit = Audit {
             actor: principal,
             action: action.clone(),
             time: now,
         };
-        let mut proposal = Proposal::start(operation, audit, request, self.grants.limits).map_err(Error::Transition)?;
+        let mut proposal = Proposal::start(operation, audit, request, self.grants.limits)?;
         authz::dependencies(&decision.reads)
             .chain(authz::dependencies(&reads))
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
-        held.bind(&self.grants.agents, &mut proposal, anchor)
-            .map_err(Error::Transition)?;
+            .try_for_each(|read| proposal.read(read))?;
+        held.bind(&self.grants.agents, &mut proposal, anchor)?;
         let revised = self.grants.revise(
             store,
             &mut proposal,
@@ -917,7 +884,7 @@ impl Bridge {
             now,
             driver,
         );
-        let (grant, plan) = revised.await.map_err(grant_failure)?;
+        let (grant, plan) = revised.await?;
         Ok((grant, plan, proposal))
     }
 
@@ -941,7 +908,7 @@ impl Bridge {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<Exchange, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let head = self.presented(presented)?;
         let (family_id, generation) = head.split_first_chunk::<FAMILY_BYTES>().ok_or(Error::Refresh)?;
         let generation = u64::from_be_bytes(generation.try_into().map_err(|_| Error::Refresh)?);
@@ -979,12 +946,7 @@ impl Bridge {
         ]);
         let operation = OperationId::random(random);
         let mut proposal = self.proposal(operation, REFRESH, &request, family.holder(), now)?;
-        let read = Dependency::Version(key.clone(), record.version.clone());
-        [read]
-            .into_iter()
-            .chain(reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        reads.into_iter().try_for_each(|read| proposal.read(read))?;
         let next = Family {
             generation: family.generation.checked_add(1).ok_or(Error::Record)?,
             client: family.client.clone(),
@@ -994,14 +956,8 @@ impl Bridge {
         };
         let refresh = self.refresh_token(family_id, next.generation);
         // The family follows the current grant: a change of the deadline moves its end at the next refresh.
-        proposal
-            .change(Change::Write {
-                key,
-                version: next.version(authority),
-                end: Some(grant.deadline),
-                data: next.form(),
-            })
-            .map_err(Error::Transition)?;
+        let version = next.version(authority);
+        proposal.write(key, Some(&record.version), version, Some(grant.deadline), next.form())?;
         proposal.until(end.min(grant.deadline));
         if let Some(proof) = proof {
             super::join(store, &mut proposal, &super::insert(proof, now)?, Error::ProofUsed).await?;
@@ -1089,7 +1045,7 @@ impl Bridge {
     ) -> Result<Exchange, Error> {
         let issued = Duration::from_secs(now.estimate().as_secs());
         let expires = issued.saturating_add(grant::LIFETIME_DEFAULT).min(grant.deadline);
-        let serial = Serial(driver.allocate().map_err(Error::Driver)?);
+        let serial = Serial(driver.allocate()?);
         let claims = Claims::new(
             self.grants.authority.clone(),
             resource.audience.clone(),
@@ -1110,21 +1066,20 @@ impl Bridge {
                 let draft = match bound {
                     Some(jkt) => credential::Draft::bound(&key, &claims, jkt, now),
                     None => credential::Draft::credential(&key, &claims, None, now),
-                };
-                let draft = draft.map_err(Error::Credential)?;
-                draft.record(&mut proposal).map_err(Error::Transition)?;
+                }?;
+                draft.record(&mut proposal)?;
                 Unsigned::Native(draft)
             }
             Format::Jwt => {
                 let issuance = Issuance::new(&claims, expires.as_secs());
-                issuance.record(&mut proposal).map_err(Error::Transition)?;
+                issuance.record(&mut proposal)?;
                 let payload = self.payload(&claims, holder, resource, &scope, &details, issued, bound);
                 let input = jose::signing_input(key.algorithm(), None, Some("at+jwt"), &payload).map_err(Error::Jwt)?;
                 Unsigned::Jwt { input, key, issuance }
             }
             Format::Reference { .. } => {
                 let issuance = Issuance::new(&claims, expires.as_secs());
-                issuance.record(&mut proposal).map_err(Error::Transition)?;
+                issuance.record(&mut proposal)?;
                 let Ok(handle) = SecretBytes::<HANDLE_BYTES>::try_fill_with(|bytes| {
                     random.fill_bytes(bytes);
                     Ok::<_, !>(())
@@ -1141,23 +1096,15 @@ impl Bridge {
                     jkt: bound.copied(),
                 };
                 let key = reference_key(&self.grants.authority, handle.as_bytes());
-                proposal
-                    .read(Dependency::Absent(key.clone()))
-                    .map_err(Error::Transition)?;
-                let write = Change::Write {
-                    key,
-                    version: record.version(&self.grants.authority),
-                    end: Some(expires),
-                    data: record.form(),
-                };
-                proposal.change(write).map_err(Error::Transition)?;
+                let version = record.version(&self.grants.authority);
+                proposal.write(key, None, version, Some(expires), record.form())?;
                 let mut text = vec![0; HANDLE_CHARS];
                 rscodec::with_dit(|dit| Url.encode_secret(dit, handle.as_bytes(), &mut text).map(drop))
                     .map_err(|_| Error::Dit)?
                     .expect("43 characters hold 32 bytes");
                 let prepared = issuance.prepared(text);
                 let awaiting = credential::Awaiting::new(&proposal, &prepared, serial, issued, expires);
-                proposal.prepare(prepared).map_err(Error::Transition)?;
+                proposal.prepare(prepared)?;
                 let awaiting = Awaiting {
                     awaiting,
                     format: resource.format,
@@ -1217,7 +1164,7 @@ impl Bridge {
         let request = Value::Array(vec![authority.to_cbor(), Value::Bytes(key.as_bytes())]);
         let mut proposal = self.proposal(operation, REUSE, &request, holder, now)?;
         if let Some(read) = read {
-            proposal.read(read).map_err(Error::Transition)?;
+            proposal.read(read)?;
         }
         let records = [
             (identity_key, identity),
@@ -1226,10 +1173,7 @@ impl Bridge {
         ];
         for (key, record) in records {
             if let Some(record) = record {
-                proposal
-                    .read(Dependency::Version(key.clone(), record.version))
-                    .map_err(Error::Transition)?;
-                proposal.change(Change::End(key)).map_err(Error::Transition)?;
+                proposal.end(key, record.version)?;
             }
         }
         proposal.event(
@@ -1243,7 +1187,7 @@ impl Bridge {
     /// The keys of the identity record and of the grant record of the client agent of `holder`.
     fn keys(&self, holder: Party<'_>) -> (Key, Key) {
         (
-            self.grants.agents.identity_key(holder.agent),
+            self.grants.agents.agent_key(holder.agent),
             grant::key(&self.grants.authority, holder.owner, holder.agent),
         )
     }
@@ -1257,12 +1201,8 @@ impl Bridge {
         holder: Party<'_>,
         now: Reading,
     ) -> Result<Proposal, Error> {
-        let audit = Audit {
-            actor: Principal::Agent(holder.agent.clone()),
-            action: Id::new("rsauthnz", action).expect("each action of this module is a valid identifier"),
-            time: now,
-        };
-        let mut proposal = Proposal::start(operation, audit, request, self.grants.limits).map_err(Error::Transition)?;
+        let audit = Audit::of(Principal::Agent(holder.agent.clone()), action, now);
+        let mut proposal = Proposal::start(operation, audit, request, self.grants.limits)?;
         proposal.attribute(holder.owner.clone());
         Ok(proposal)
     }
@@ -1384,7 +1324,7 @@ impl Bridge {
         policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<Vec<u8>, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let resource = self.introspector(authorization)?;
         let [token] = form::parameters(body, ["token"], REQUEST_BYTES_MAX).ok_or(Error::Malformed)?;
         let token = form::text(&token).ok_or(Error::Malformed)?;
@@ -1548,7 +1488,7 @@ struct Reference {
 impl Reference {
     /// The record form.
     fn form(&self) -> Box<[u8]> {
-        encode(&[
+        cbor::form([
             Value::Text(REFERENCE_FORM),
             Value::Text(&self.client),
             self.agent.to_cbor(),
@@ -1560,7 +1500,6 @@ impl Reference {
             Value::Unsigned(self.expires.as_secs()),
             Value::Bytes(self.jkt.as_ref().map_or(&[][..], |jkt| &jkt[..])),
         ])
-        .into_boxed_slice()
     }
 
     /// The reference of the record form `data` within `limits`, or `None` for another form.
@@ -1625,13 +1564,13 @@ impl Reference {
 /// The key of the reference token with the handle `handle` of `authority`: [`Kind::BridgeToken`] with the SHA-256
 /// digest of `["rsauthnz.bridge.reference.1", authority, handle]`. The store holds no handle at this key.
 fn reference_key(authority: &Id<Authority>, handle: &[u8; HANDLE_BYTES]) -> Key {
-    Kind::BridgeToken.form_key(&[Value::Text(REFERENCE_FORM), authority.to_cbor(), Value::Bytes(handle)])
+    Kind::BridgeToken.form_key([Value::Text(REFERENCE_FORM), authority.to_cbor(), Value::Bytes(handle)])
 }
 
 /// The key of the refresh family `family` of `authority`: [`Kind::BridgeRefresh`] with the SHA-256 digest of
 /// `["rsauthnz.bridge.refresh.1", authority, family]`.
 fn family_key(authority: &Id<Authority>, family: &[u8; FAMILY_BYTES]) -> Key {
-    Kind::BridgeRefresh.form_key(&[Value::Text(FAMILY_FORM), authority.to_cbor(), Value::Bytes(family)])
+    Kind::BridgeRefresh.form_key([Value::Text(FAMILY_FORM), authority.to_cbor(), Value::Bytes(family)])
 }
 
 impl Bridge {
@@ -1674,8 +1613,8 @@ impl Bridge {
 
     /// The bytes that the tag of a refresh token with the head `head` covers:
     /// `["rsauthnz.bridge.refresh-token.1", authority, head]`.
-    fn tagged(&self, head: &[u8]) -> Vec<u8> {
-        encode(&[
+    fn tagged(&self, head: &[u8]) -> Box<[u8]> {
+        cbor::form([
             Value::Text(TAG_FORM),
             self.grants.authority.to_cbor(),
             Value::Bytes(head),
@@ -1686,6 +1625,5 @@ impl Bridge {
 /// The operation identity of the domain `form` for the code or the token head `value` of `authority`: the SHA-256
 /// digest of `[form, authority, value]`.
 fn operation(form: &str, authority: &Id<crate::id::Authority>, value: &[u8]) -> OperationId {
-    let digest = crypto::sha256(&encode(&[Value::Text(form), authority.to_cbor(), Value::Bytes(value)]));
-    OperationId::new(&digest).expect("a digest of 32 bytes is a valid operation identity")
+    OperationId::of([Value::Text(form), authority.to_cbor(), Value::Bytes(value)])
 }

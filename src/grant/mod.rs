@@ -45,7 +45,7 @@ use crate::store::driver::record;
 use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Cause, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
@@ -321,7 +321,7 @@ impl Grant {
                 Value::Unsigned(self.slot.into()),
             ]));
         }
-        encode(&items).into_boxed_slice()
+        cbor::form(items)
     }
 
     /// Whether `draft`, the grant of a child of its agent, is within this grant and its allowance: its audiences, its
@@ -731,13 +731,9 @@ impl Grants {
             .await?;
         let action = if revising.record.is_some() { CHANGE } else { ISSUE };
         let mut proposal = self.proposal(OperationId::random(random), principal, action, &revising.key, now)?;
-        fresh.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(self.agents.identity_key(agent), identity.version))
-            .map_err(Error::Transition)?;
-        authz::dependencies(&reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        fresh.gate(&mut proposal)?;
+        proposal.read(Dependency::Version(self.agents.agent_key(agent), identity.version))?;
+        authz::dependencies(&reads).try_for_each(|read| proposal.read(read))?;
         let (grant, plan) = self
             .revise(
                 store,
@@ -846,23 +842,18 @@ impl Grants {
         if let Some(previous) = previous.as_ref().filter(|_| !moved.is_empty()) {
             let records = budget::records(store, &moved).await?;
             for (key, record) in moved.into_iter().zip(records) {
-                proposal
-                    .read(budget::read(key.clone(), record.as_ref()))
-                    .map_err(Error::Transition)?;
-                if let Some(record) = record {
-                    let (sum, writes) = budget::sum(Some(&record), self.limits)?;
-                    let write = budget::write(key, &self.authority, writes, sum, deadline);
-                    proposal.change(write).map_err(Error::Transition)?;
-                }
+                let Some(record) = record else {
+                    proposal.read(Dependency::Absent(key))?;
+                    continue;
+                };
+                let (sum, writes) = budget::sum(Some(&record), self.limits)?;
+                let write = budget::write(key.clone(), &self.authority, writes, sum, deadline);
+                proposal.change(Dependency::Version(key, record.version), write)?;
             }
             // Expiry removes the record at the previous deadline, so the move commits before it.
             proposal.until(previous.deadline);
         }
-        let revision = match &record {
-            Some(record) => driver.allocate_after(&record.version),
-            None => driver.allocate(),
-        }
-        .map_err(Error::Driver)?;
+        let revision = driver.allocate_after(record.as_ref().map(|record| &record.version))?;
         let mut grant = self.revision(
             &owner,
             &agent,
@@ -934,7 +925,7 @@ impl Grants {
         driver: &mut Driver,
         proposal: &mut Proposal,
     ) -> Result<Grant, Failure<S::Error>> {
-        (now.latest().map_err(Error::Time)? < decided.deadline).ok_or(Error::Deadline)?;
+        (now.latest()? < decided.deadline).ok_or(Error::Deadline)?;
         let key = key(&self.authority, owner, agent);
         let mut permissions = decided.permissions.clone();
         let (issued, _) = self.start(&key, &mut permissions, None, decided.deadline, now)?;
@@ -943,7 +934,7 @@ impl Grants {
             let end = floor.and_then(|floor| record::floor_end(&floor.data));
             end.is_some_and(|end| issued > end).ok_or(Error::Floor)?;
         }
-        let revision = driver.allocate().map_err(Error::Driver)?;
+        let revision = driver.allocate()?;
         let mut grant = self.revision(
             owner,
             agent,
@@ -957,9 +948,7 @@ impl Grants {
         grant.allowance = decided.allowance;
         grant.chain.clone_from(&decided.chain);
         grant.slot = decided.slot;
-        authz::dependencies(&decided.reads)
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        authz::dependencies(&decided.reads).try_for_each(|read| proposal.read(read))?;
         self.write(proposal, &grant, None)?;
         Ok(grant)
     }
@@ -982,8 +971,8 @@ impl Grants {
         deadline: Duration,
         now: Reading,
     ) -> Result<(Option<Duration>, Vec<Key>), Error> {
-        let issued = Duration::from_secs(now.earliest().map_err(Error::Time)?.as_secs());
-        let latest = now.latest().map_err(Error::Time)?;
+        let issued = Duration::from_secs(now.earliest()?.as_secs());
+        let latest = now.latest()?;
         let live = previous.filter(|previous| latest < previous.deadline);
         let (mut new, mut moved) = (false, Vec::new());
         for permission in permissions {
@@ -1043,11 +1032,8 @@ impl Grants {
             .ok_or(Error::Record)?;
         let actor = Principal::Human(owner.clone());
         let mut proposal = self.proposal(OperationId::random(random), actor, REVOKE, &key, now)?;
-        access.gate(&mut proposal).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(key)).map_err(Error::Transition)?;
+        access.gate(&mut proposal)?;
+        proposal.end(key, record.version)?;
         proposal.event(Type::GrantRevoked, &[("user", owner), ("application", agent)]);
         self.free(store, &grant, &mut proposal).await?;
         Ok((proposal, Plan::default()))
@@ -1069,10 +1055,7 @@ impl Grants {
         if let Some(record) =
             record.filter(|record| slot_parse(&record.data).is_some_and(|(_, child)| child == grant.agent))
         {
-            proposal
-                .read(Dependency::Version(key.clone(), record.version))
-                .map_err(Error::Transition)?;
-            proposal.change(Change::End(key)).map_err(Error::Transition)?;
+            proposal.end(key, record.version)?;
         }
         Ok(())
     }
@@ -1138,7 +1121,7 @@ impl Grants {
         after: Option<&Key>,
         now: Reading,
     ) -> Result<Page, Failure<S::Error>> {
-        let (earliest, latest) = (now.earliest().map_err(Error::Time)?, now.latest().map_err(Error::Time)?);
+        let (earliest, latest) = (now.earliest()?, now.latest()?);
         let owner = access.session().account();
         let prefix = store::prefix(Kind::Grant, &locator(&self.authority, owner));
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
@@ -1225,7 +1208,7 @@ impl Grants {
     ///
     /// [`Error::Time`], [`Error::Deadline`], [`Error::Draft`], and [`Error::Limit`] as for [`Self::issue`].
     pub(crate) fn deadline(&self, draft: &Draft<'_>, now: Reading) -> Result<Duration, Error> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let deadline = Duration::from_secs(draft.deadline.as_secs());
         (latest < deadline).ok_or(Error::Deadline)?;
         self.bounds(draft)?;
@@ -1247,7 +1230,7 @@ impl Grants {
         policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<(Vec<Permission>, authz::Reads), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let principal = Principal::Human(owner.clone());
         let (mut permissions, mut reads) = (Vec::new(), Vec::new());
         for permission in draft.permissions {
@@ -1295,8 +1278,7 @@ impl Grants {
             allowance: None,
             chain: Vec::new(),
             slot: 0,
-            version: AuthorityVersion::new(self.authority.clone(), &revision.to_bytes())
-                .expect("a coordinate of at most 16 bytes is valid"),
+            version: revision.version(self.authority.clone()),
             last_use: None,
             spent: Vec::new(),
         }
@@ -1312,21 +1294,10 @@ impl Grants {
             Type::GrantIssued
         };
         proposal.event(event, &[("user", &grant.owner), ("application", &grant.agent)]);
-        [
-            Dependency::Policy(grant.policy.clone()),
-            Dependency::of(key.clone(), previous),
-        ]
-        .into_iter()
-        .try_for_each(|read| proposal.read(read))
-        .map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key,
-                version: grant.version.clone(),
-                end: Some(grant.deadline),
-                data: grant.form(),
-            })
-            .map_err(Error::Transition)
+        proposal.read(Dependency::Policy(grant.policy.clone()))?;
+        let previous = previous.map(|record| &record.version);
+        proposal.write(key, previous, grant.version.clone(), Some(grant.deadline), grant.form())?;
+        Ok(())
     }
 
     /// Refuses a draft with no audience or no permission, one named twice, an allowance out of its bounds, more than the
@@ -1382,11 +1353,7 @@ impl Grants {
         key: &Key,
         now: Reading,
     ) -> Result<Proposal, Error> {
-        let audit = Audit {
-            actor,
-            action: Id::new("rsauthnz", action).expect("each action of this module is a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(actor, action, now);
         let request = Value::Array(vec![self.authority.to_cbor(), Value::Bytes(key.as_bytes())]);
         Proposal::new(operation, audit, &request, self.limits).map_err(Error::Transition)
     }
@@ -1396,11 +1363,11 @@ impl Grants {
 /// 16 bytes of the SHA-256 digest of `["rsauthnz.grant.1", authority, agent]`. The locator starts the key, so the
 /// grants of one owner are one range.
 pub(crate) fn key(authority: &Id<Authority>, owner: &Id<Human>, agent: &Id<Agent>) -> Key {
-    let digest = crypto::sha256(&encode(&[Value::Text(KEY), authority.to_cbor(), agent.to_cbor()]));
+    let digest = crypto::sha256(&cbor::form([Value::Text(KEY), authority.to_cbor(), agent.to_cbor()]));
     let mut bytes = [0; 32];
     bytes[..16].copy_from_slice(&locator(authority, owner));
     bytes[16..].copy_from_slice(&digest[..16]);
-    Kind::Grant.key(&bytes).expect("a key of 33 bytes is valid")
+    Kind::Grant.hash_key(&bytes)
 }
 
 /// The suffix of the key of the last use of a grant, after the key of the grant.
@@ -1437,7 +1404,7 @@ pub(crate) fn slot_key(authority: &Id<Authority>, owner: &Id<Human>, parent: &Id
 /// `["rsauthnz.grant.slot.1", revision, child]`. A slot of another revision is free: the change of the grant ended
 /// that child.
 pub(crate) fn slot_record(revision: Stamp, child: &Id<Agent>) -> Box<[u8]> {
-    encode(&[Value::Text(SLOT_FORM), revision.to_cbor(), child.to_cbor()]).into_boxed_slice()
+    cbor::form([Value::Text(SLOT_FORM), revision.to_cbor(), child.to_cbor()])
 }
 
 /// The revision and the child of the slot record `data`, or `None` for another form.
@@ -1462,11 +1429,7 @@ pub(crate) fn enter(
     previous: Option<&AuthorityVersion>,
 ) -> Result<(), transition::Error> {
     let key = entry_key(authority, &identity.owner, &identity.agent);
-    proposal.read(match previous {
-        Some(version) => Dependency::Version(key.clone(), version.clone()),
-        None => Dependency::Absent(key.clone()),
-    })?;
-    let data = encode(&[
+    let data = cbor::form([
         Value::Text(ENTRY_FORM),
         identity.agent.to_cbor(),
         Value::Text(&identity.name),
@@ -1474,12 +1437,7 @@ pub(crate) fn enter(
         Value::Unsigned(route.number()),
         identity.anchor.to_cbor(),
     ]);
-    proposal.change(Change::Write {
-        key,
-        version: identity.version.clone(),
-        end: None,
-        data: data.into_boxed_slice(),
-    })
+    proposal.write(key, previous, identity.version.clone(), None, data)
 }
 
 /// The agent, the name, the route, and the time of the entry record `record`, or `None` for another form within
@@ -1515,14 +1473,8 @@ fn entry_parse(
 /// The locator of `owner` under `authority`: 16 bytes of the SHA-256 digest of `["rsauthnz.grant.owner.1", authority,
 /// owner]`.
 fn locator(authority: &Id<Authority>, owner: &Id<Human>) -> [u8; 16] {
-    let digest = crypto::sha256(&encode(&[Value::Text(OWNER), authority.to_cbor(), owner.to_cbor()]));
+    let digest = crypto::sha256(&cbor::form([Value::Text(OWNER), authority.to_cbor(), owner.to_cbor()]));
     *digest.first_chunk().expect("a digest has 32 bytes")
-}
-
-/// The canonical CBOR form of the array `items`.
-pub(crate) fn encode(items: &[Value<'_>]) -> Vec<u8> {
-    cbor::encode(&Value::Array(items.to_vec()), Limits::FORM)
-        .expect("the forms of this module have no map and no simple value")
 }
 
 /// The keyed read of `key`.
@@ -1624,6 +1576,16 @@ pub enum Error {
     Transition(transition::Error),
 }
 
+crate::store::converts! {
+    Error:
+        Limit(Limit),
+        Undecided(authz::Undecided),
+        Credential(crate::credential::Error),
+        Time(TimeError),
+        Driver(driver::Error),
+        Transition(transition::Error),
+}
+
 impl Recover for Error {
     /// The recovery of the proposal after [`Error::Transition`], and of the driver after [`Error::Driver`]. Propose
     /// again after [`Error::Floor`]. Refuse each other request: it refuses again until the owner, the policy, or the
@@ -1691,12 +1653,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<authz::Undecided> for Error {
-    fn from(cause: authz::Undecided) -> Self {
-        Self::Undecided(cause)
-    }
-}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;

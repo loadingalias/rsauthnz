@@ -22,9 +22,9 @@ use rsauthnz::id::{Action, Id, Kind, Principal, Resource};
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot, Str, Value};
 
-use super::{BODY_BYTES_MAX, Routes, reply, status, texts};
+use super::{Answer, BODY_BYTES_MAX, Routes, reply, status, texts};
 use crate::bridge::bearer_token;
-use crate::{Problem, json as json_reply, machine_json};
+use crate::{json as json_reply, machine_json};
 
 /// The path of one evaluation.
 pub const EVALUATION: &str = "/access/v1/evaluation";
@@ -166,11 +166,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The answer of the evaluations of `request`: one decision for `single` or a body with no evaluation.
-    async fn decisions<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-        single: bool,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    async fn decisions<B: AsRef<[u8]>>(&self, request: &Request<B>, single: bool) -> Answer {
         let bad = || status(StatusCode::BAD_REQUEST);
         let body = machine_json(request, BODY_BYTES_MAX)?;
         let (mut whole, mut semantic, mut evaluations) = ([true; 2], Some(Semantic::All), Vec::new());

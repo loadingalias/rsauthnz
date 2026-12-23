@@ -105,7 +105,7 @@ use rsauthnz::store::driver::{self, Driver, Plan};
 use rsauthnz::store::journal::Role;
 use rsauthnz::store::{self, Kind, Record, Store};
 use rsauthnz::time::Reading;
-use rsauthnz::transition::{self, Audit, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use rsauthnz::transition::{self, Audit, Key, OperationId, Proposal, Recover, Recovery};
 
 /// The most relations of the path of a rule. Each relation is one read of a decision.
 pub const PATH_MAX: usize = authz::STEPS_MAX;
@@ -620,37 +620,20 @@ impl Policies {
             data.as_deref().map_or(Value::Null, Value::Bytes),
         ]);
         let mut proposal = Proposal::new(operation, audit, &request, self.limits).map_err(Error::Transition)?;
-        let mut plan = Plan::default();
-        let version = record.as_ref().map(|record| &record.version);
-        let read = match version {
-            Some(version) => Dependency::Version(key.clone(), version.clone()),
-            None => Dependency::Absent(key.clone()),
-        };
-        proposal.read(read).map_err(Error::Transition)?;
         if let By::Scope(scope) = by {
             scope.gate(&mut proposal).map_err(Error::Transition)?;
         }
-        let written = match data {
+        let mut plan = Plan::default();
+        let previous = record.as_ref().map(|record| &record.version);
+        let changed = match data {
             Some(data) => {
-                let stamp = match version {
-                    Some(version) => {
-                        plan.replaced.push(key.clone());
-                        driver.allocate_after(version)
-                    }
-                    None => driver.allocate(),
-                };
-                let stamp = stamp.map_err(Error::Driver)?.to_bytes();
-                transition::Change::Write {
-                    key: key.clone(),
-                    version: AuthorityVersion::new(authority.clone(), &stamp)
-                        .expect("a coordinate of 16 bytes is valid"),
-                    end,
-                    data,
-                }
+                let version = driver.allocate_after(previous).map_err(Error::Driver)?;
+                plan.replaced.extend(previous.map(|_| key.clone()));
+                proposal.write(key.clone(), previous, version.version(authority.clone()), end, data)
             }
-            None => transition::Change::End(key.clone()),
+            None => proposal.end(key.clone(), previous.ok_or(Error::Unchanged)?.clone()),
         };
-        proposal.change(written).map_err(Error::Transition)?;
+        changed.map_err(Error::Transition)?;
         if let Change::Rules(_) = change {
             plan.anchors.push((key, Role::Authority(authority.clone())));
         }

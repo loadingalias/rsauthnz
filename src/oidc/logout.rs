@@ -118,7 +118,7 @@ impl Issuer {
         extra.check_party(self, claims).map_err(|_| Error::Logout)?;
         let issued = Duration::from_secs(claims.iat.ok_or(Error::Logout)?);
         let end = Duration::from_secs(claims.exp.ok_or(Error::Logout)?);
-        (issued <= now.earliest().map_err(Error::Time)?.saturating_add(CLOCK_SKEW_MAX)
+        (issued <= now.earliest()?.saturating_add(CLOCK_SKEW_MAX)
             && issued < end
             && end.saturating_sub(issued) <= LIFETIME)
             .ok_or(Error::Logout)?;

@@ -57,7 +57,7 @@ use rsauthnz::session::{Access, Opened, Opening, Policy, Sessions};
 use rsauthnz::store::driver::{Answer, Driver, Lookup, Plan};
 use rsauthnz::store::{self, Kind, Profile, Record, Store};
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
-use rsauthnz::transition::{self, Audit, Change, Dependency, Key, OperationId, Outcome, Proposal, Recover as _};
+use rsauthnz::transition::{self, Audit, Dependency, Key, OperationId, Outcome, Proposal, Recover as _};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
@@ -222,18 +222,8 @@ impl Node {
         let operation = OperationId::new(format!("policy-{to}").as_bytes()).expect("an operation identity");
         let mut proposal =
             Proposal::new(operation, audit, &Value::Unsigned(to), Limits::default()).expect("a proposal");
-        let read = match from {
-            Some(from) => Dependency::Version(key.clone(), from.clone()),
-            None => Dependency::Absent(key.clone()),
-        };
-        proposal.read(read).expect("a read");
-        let change = Change::Write {
-            key,
-            version: version.clone(),
-            end: None,
-            data: Box::from(*b"the policy"),
-        };
-        proposal.change(change).expect("a change");
+        let data = Box::from(*b"the policy");
+        proposal.write(key, from, version.clone(), None, data).expect("a write");
         assert!(matches!(self.commit(proposal, Plan::default()), Outcome::Accepted(_)));
         version
     }

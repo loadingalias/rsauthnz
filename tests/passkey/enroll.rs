@@ -809,17 +809,11 @@ fn earlier_request(world: &mut World, code: &str, device: &DeviceCode, holder: &
         Limits::default(),
     )
     .expect("a proposal");
-    proposal
-        .read(rsauthnz::transition::Dependency::Absent(key.clone()))
-        .expect("a read");
     let version = [1_u64.to_be_bytes().as_slice(), &device].concat();
+    let version = rsauthnz::id::AuthorityVersion::new(authority, &version).expect("a version");
+    let end = Some(created + ENROLLMENT_LIFETIME);
     proposal
-        .change(rsauthnz::transition::Change::Write {
-            key,
-            version: rsauthnz::id::AuthorityVersion::new(authority, &version).expect("a version"),
-            end: Some(created + ENROLLMENT_LIFETIME),
-            data: data.into_boxed_slice(),
-        })
+        .write(key, None, version, end, data.into_boxed_slice())
         .expect("a write");
     assert!(matches!(
         world.site.node.commit(proposal, Plan::default()),

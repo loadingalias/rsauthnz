@@ -9,13 +9,13 @@ use core::time::Duration;
 
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::{Error, Failure, Grant, Grants, encode, key};
+use super::{Error, Failure, Grant, Grants, key};
 use crate::agent;
 use crate::authz::Policy;
-use crate::cbor::Value;
+use crate::cbor::{self, Value};
 use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
 use crate::credential::{self, Awaiting, Claims, Draft, Serial, Subject};
-use crate::crypto::{self, Algorithm};
+use crate::crypto::Algorithm;
 use crate::custody::Handle;
 use crate::id::{Agent, Audience, Authority, Id, Kind as IdKind, Principal, Purpose};
 use crate::limits::SignatureBudget;
@@ -63,13 +63,14 @@ pub fn statement(
     audience: &Id<Audience>,
     lifetime: Option<Duration>,
 ) -> Vec<u8> {
-    encode(&[
+    cbor::form([
         Value::Text(FORM),
         authority.to_cbor(),
         agent.to_cbor(),
         audience.to_cbor(),
         lifetime.map_or(Value::Null, |lifetime| Value::Unsigned(lifetime.as_secs())),
     ])
+    .into_vec()
 }
 
 /// The request of an agent for a credential of its grant at one audience: a first credential, or a refresh. The agent
@@ -99,13 +100,12 @@ impl Request<'_> {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn operation(&self, authority: &Id<Authority>) -> OperationId {
-        let form = encode(&[
+        OperationId::of([
             Value::Text(FORM),
             authority.to_cbor(),
             self.agent.to_cbor(),
             Value::Bytes(self.nonce),
-        ]);
-        OperationId::new(&crypto::sha256(&form)).expect("a digest of 32 bytes is a valid operation identity")
+        ])
     }
 }
 
@@ -233,9 +233,9 @@ impl Pending {
             issued,
             expires,
         } = self;
-        let prepared = draft.finish(signature, budget).map_err(Error::Credential)?;
+        let prepared = draft.finish(signature, budget)?;
         let awaiting = Awaiting::new(&proposal, &prepared, serial, issued, expires);
-        proposal.prepare(prepared).map_err(Error::Transition)?;
+        proposal.prepare(prepared)?;
         Ok((proposal, Plan::default(), awaiting))
     }
 }
@@ -272,7 +272,7 @@ impl Grants {
         now: Reading,
         driver: &mut Driver,
     ) -> Result<Pending, Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let lifetime = Duration::from_secs(request.lifetime.unwrap_or(LIFETIME_DEFAULT).as_secs());
         (!lifetime.is_zero() && lifetime <= LIFETIME_MAX).ok_or(Error::Lifetime)?;
         let issuer = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
@@ -299,8 +299,7 @@ impl Grants {
             nonce,
             self.limits,
             &mut SignatureBudget::new(&self.limits),
-        )
-        .map_err(Error::Credential)?;
+        )?;
         let grant_key = key(&self.authority, &identity.owner, agent);
         let retired_key = crate::retire::key(&self.authority);
         let [record, retired] = store
@@ -322,7 +321,7 @@ impl Grants {
         // The draft keeps whole seconds. The reading is before the deadline, so the end is after the issue.
         let issued = Duration::from_secs(now.estimate().as_secs());
         let expires = issued.saturating_add(lifetime).min(grant.deadline);
-        let serial = Serial(driver.allocate().map_err(Error::Driver)?);
+        let serial = Serial(driver.allocate()?);
         let subject = Subject::Agent {
             agent: agent.clone(),
             owner: identity.owner.clone(),
@@ -336,12 +335,8 @@ impl Grants {
             serial,
             expires,
         );
-        let draft = Draft::credential(&issuer, &claims, Some(public), now).map_err(Error::Credential)?;
-        let audit = Audit {
-            actor: Principal::Agent(agent.clone()),
-            action: Id::new("rsauthnz", ISSUE).expect("the action is a valid identifier"),
-            time: now,
-        };
+        let draft = Draft::credential(&issuer, &claims, Some(public), now)?;
+        let audit = Audit::of(Principal::Agent(agent.clone()), ISSUE, now);
         let asked = Value::Array(vec![
             self.authority.to_cbor(),
             agent.to_cbor(),
@@ -351,20 +346,17 @@ impl Grants {
                 .map_or(Value::Null, |lifetime| Value::Unsigned(lifetime.as_secs())),
         ]);
         let operation = request.operation(&self.authority);
-        let mut proposal = Proposal::start(operation, audit, &asked, self.limits).map_err(Error::Transition)?;
+        let mut proposal = Proposal::start(operation, audit, &asked, self.limits)?;
         proposal.attribute(identity.owner);
         let reads = [
-            Dependency::Version(self.agents.identity_key(agent), identity.version),
+            Dependency::Version(self.agents.agent_key(agent), identity.version),
             Dependency::Version(grant_key, record.version),
             Dependency::Policy(grant.policy),
             retired.dependency(retired_key),
         ];
-        reads
-            .into_iter()
-            .try_for_each(|read| proposal.read(read))
-            .map_err(Error::Transition)?;
+        reads.into_iter().try_for_each(|read| proposal.read(read))?;
         proposal.until(grant.deadline);
-        draft.record(&mut proposal).map_err(Error::Transition)?;
+        draft.record(&mut proposal)?;
         Ok(Pending {
             draft,
             proposal,

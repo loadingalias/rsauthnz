@@ -3,7 +3,6 @@
 
 use rsauthnz::authz::{Refusal, STEP_KEYS_MAX, STEPS_MAX, Undecided};
 use rsauthnz::store::{self, Failure as StoreFailure};
-use rsauthnz::transition::{Change, Dependency};
 
 use super::super::recovery::Counting;
 use super::*;
@@ -52,7 +51,7 @@ impl Grantor {
     /// Commits the tuple record of `human` for the action `name` on `on` at the version `version`, or its end.
     fn tuple(&mut self, human: &Id<Human>, on: &str, name: &str, version: Option<u8>) {
         let key = tuple(human, &resource(on), &action(name));
-        let current = self.world.site.node.read(&key);
+        let current = self.world.site.node.read(&key).map(|record| record.version);
         self.count += 1;
         let audit = Audit {
             actor: Principal::Human(Id::new("acme", "admin").expect("an identifier")),
@@ -61,21 +60,14 @@ impl Grantor {
         };
         let operation = OperationId::new(format!("tuple-{}", self.count).as_bytes()).expect("an operation identity");
         let mut proposal = Proposal::new(operation, audit, &Value::Null, Limits::default()).expect("a proposal");
-        let read = match &current {
-            Some(record) => Dependency::Version(key.clone(), record.version.clone()),
-            None => Dependency::Absent(key.clone()),
+        let changed = match version {
+            Some(version) => {
+                let version = AuthorityVersion::new(authority(), &[version]).expect("a version");
+                proposal.write(key, current.as_ref(), version, None, Box::from(*b"tuple"))
+            }
+            None => proposal.end(key, current.expect("a tuple record")),
         };
-        proposal.read(read).expect("a read");
-        let change = match version {
-            Some(version) => Change::Write {
-                key,
-                version: AuthorityVersion::new(authority(), &[version]).expect("a version"),
-                end: None,
-                data: Box::from(*b"tuple"),
-            },
-            None => Change::End(key),
-        };
-        proposal.change(change).expect("a change");
+        changed.expect("a change");
         assert!(matches!(
             self.world.commit((proposal, Plan::default())),
             Outcome::Accepted(_)

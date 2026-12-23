@@ -173,7 +173,7 @@ use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Key, OperationId, Proposal, Recover, Recovery};
 use crate::trust::{self, Freshness, KeySet, Refreshed, Ticket};
 
 /// The lifetime of a login transaction: 10 minutes from its start.
@@ -1686,7 +1686,7 @@ impl RelyingParty {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, OperationId, Binding, Purpose), Error> {
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         if matches!(issuer.client.auth, Auth::Public) {
             matches!(intent, Intent::SignIn(_) | Intent::SignUp(..)).ok_or(Error::Config)?;
         }
@@ -1708,27 +1708,17 @@ impl RelyingParty {
                 (Principal::Human(account.clone()), Purpose::Link(account))
             }
         };
-        let end = now
-            .estimate()
-            .checked_add(LOGIN_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+        let end = now.estimate().checked_add(LOGIN_LIFETIME).ok_or(TimeError::Overflow)?;
         let binding = cleared(|| {
             let mut secret = [0; 32];
             random.fill_bytes(&mut secret);
             Binding::from_bytes(secret)
         });
         let key = self.login_key(&binding.value(state_label));
-        let audit = Audit {
-            actor,
-            action: Id::new("rsauthnz", START).expect("the action is a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(actor, START, now);
         let request = Value::Array(vec![self.authority.to_cbor(), Value::Bytes(key.as_bytes())]);
         let operation = OperationId::random(random);
-        let mut proposal = Proposal::new(operation.clone(), audit, &request, self.limits).map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
+        let mut proposal = Proposal::new(operation.clone(), audit, &request, self.limits)?;
         // The protections of the start, so the evidence names them also if the configuration changes before the callback.
         let mut ran = 0;
         if issuer.client.par == Par::Pushed {
@@ -1742,7 +1732,7 @@ impl RelyingParty {
                 Value::Text(LOGIN_FORM),
                 Value::Text(&issuer.id),
                 max_age.map_or(Value::Null, |max_age| Value::Unsigned(max_age.as_secs())),
-                Value::Unsigned(now.earliest().map_err(Error::Time)?.as_secs()),
+                Value::Unsigned(now.earliest()?.as_secs()),
                 purpose.form(),
                 Value::Unsigned(ran.into()),
             ]),
@@ -1751,14 +1741,7 @@ impl RelyingParty {
         .expect("the form has no map and no simple value");
         let version = AuthorityVersion::new(self.authority.clone(), &crypto::sha256(key.as_bytes()))
             .expect("a coordinate of 32 bytes is valid");
-        proposal
-            .change(Change::Write {
-                key,
-                version,
-                end: Some(end),
-                data: data.into_boxed_slice(),
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(key, None, version, Some(end), data.into_boxed_slice())?;
         Ok((proposal, operation, binding, purpose))
     }
 
@@ -1896,7 +1879,7 @@ impl RelyingParty {
         binding: &Binding,
         now: Reading,
     ) -> Result<(&Issuer, Transaction), Failure<S::Error>> {
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let key = self.login_key(state);
         let record = store
             .read(&key)
@@ -1954,7 +1937,7 @@ impl RelyingParty {
     /// The key of the transaction of `state`: [`Kind::Login`] with the SHA-256 digest of the canonical CBOR form
     /// `["rsauthnz.oidc.login.3", authority, state]`.
     fn login_key(&self, state: &[u8; 43]) -> Key {
-        Kind::Login.form_key(&[Value::Text(LOGIN_FORM), self.authority.to_cbor(), Value::Bytes(state)])
+        Kind::Login.form_key([Value::Text(LOGIN_FORM), self.authority.to_cbor(), Value::Bytes(state)])
     }
 }
 
@@ -2085,10 +2068,8 @@ impl Issuer {
         let (key, name) = self.client.key().zip(endpoints.request_object).ok_or(Error::Config)?;
         let iat = now.estimate().as_secs();
         // The earliest time of the reading, so a provider whose clock is within the bound of the reading takes it.
-        let nbf = now.earliest().map_err(Error::Time)?.as_secs();
-        let exp = iat
-            .checked_add(LOGIN_LIFETIME.as_secs())
-            .ok_or(Error::Time(TimeError::Overflow))?;
+        let nbf = now.earliest()?.as_secs();
+        let exp = iat.checked_add(LOGIN_LIFETIME.as_secs()).ok_or(TimeError::Overflow)?;
         let claims = jose::object(CLIENT_CLAIMS_BYTES_MAX, |claims| {
             claims.member("iss").str(&self.client_id)?;
             claims.member("aud").str(&self.id)?;
@@ -2138,7 +2119,7 @@ impl Issuer {
         let iat = now.estimate().as_secs();
         let exp = iat
             .checked_add(ASSERTION_LIFETIME.as_secs())
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let claims = jose::object(CLIENT_CLAIMS_BYTES_MAX, |claims| {
             claims.member("iss").str(issuer)?;
             claims.member("sub").str(&self.client_id)?;
@@ -2150,9 +2131,7 @@ impl Issuer {
             claims.member("exp").u64(exp)
         })
         .map_err(|_| Error::Config)?;
-        let jwt = jose::sign_with(custody, key, &header, claims.as_bytes(), random)
-            .await
-            .map_err(Error::Custody)?;
+        let jwt = jose::sign_with(custody, key, &header, claims.as_bytes(), random).await?;
         Ok(Some(SecretString::from_string(jwt)))
     }
 
@@ -2460,7 +2439,7 @@ impl Pushed {
     /// [`Error::Fetch`] if the fetch failed. [`Error::Protection`] with [`Protection::Par`] if the provider refused the
     /// request, or its answer is not `201` with a `request_uri` of at most [`CONFIG_BYTES_MAX`] visible ASCII bytes.
     pub fn finish(self, fetched: Result<Fetched<'_>, FetchError>) -> Result<String, Error> {
-        let fetched = fetched.map_err(Error::Fetch)?;
+        let fetched = fetched?;
         self.request.check(fetched.presented)?;
         let refused = Error::Protection(Protection::Par);
         (fetched.status == 201).ok_or(refused)?;
@@ -2714,13 +2693,13 @@ impl Exchange {
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
         let expected = issuer.client.tls().map(TlsIdentity::hash);
         if self.sent == Sent::Nonce {
-            Presented::check(self.expected, expected).map_err(Error::Fetch)?;
+            Presented::check(self.expected, expected)?;
         }
         let endpoints = issuer.endpoints(now)?;
         let request = issuer.token_request(&endpoints, &self.grant, nonce, custody, now, random);
         let request = request.await?;
         self.expected = expected;
-        self.requested = now.earliest().map_err(Error::Time)?;
+        self.requested = now.earliest()?;
         self.sent = next;
         if issuer.client.key().is_some() {
             self.transaction.ran |= Protection::PrivateKeyJwt.bit();
@@ -2776,10 +2755,10 @@ impl Exchange {
         now: Reading,
     ) -> Result<(SignIn, Option<SecretVec>), Error> {
         (self.sent != Sent::No).ok_or(Error::Requested)?;
-        let fetched = fetched.map_err(Error::Fetch)?;
-        Presented::check(self.expected, fetched.presented).map_err(Error::Fetch)?;
+        let fetched = fetched?;
+        Presented::check(self.expected, fetched.presented)?;
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
-        Presented::check(self.expected, issuer.client.tls().map(TlsIdentity::hash)).map_err(Error::Fetch)?;
+        Presented::check(self.expected, issuer.client.tls().map(TlsIdentity::hash))?;
         issuer.user_endpoint.is_none().ok_or(Error::Token)?;
         let bound = self.transaction.ran & Protection::Dpop.bit() != 0;
         if bound && fetched.status == 400 && refusal(fetched.body, "error").as_deref() == Some("use_dpop_nonce") {
@@ -2829,7 +2808,7 @@ struct IdToken(SecretVec);
 impl IdentitySource for IdToken {
     fn verify(self, issuer: &Issuer, login: &Transaction, now: Reading) -> Result<Identity, Error> {
         let token = self.0;
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let text = core::str::from_utf8(token.as_bytes()).map_err(|_| Error::Token)?;
         let jwt = verify(issuer, text, Token::Id, now)?;
         let claims = jwt.claims();
@@ -2865,7 +2844,7 @@ impl IdentitySource for IdToken {
 
 impl Transaction {
     fn verify(&self, issuer: &Issuer, source: impl IdentitySource, now: Reading) -> Result<SignIn, Error> {
-        (now.latest().map_err(Error::Time)? < self.end).ok_or(Error::Expired)?;
+        (now.latest()? < self.end).ok_or(Error::Expired)?;
         let Identity { subject, open_id } = source.verify(issuer, self, now)?;
         let (assertion, id_token, extra) = match open_id {
             Some((token, extra)) => (Assertion::IdToken, Some(token), extra),
@@ -3238,8 +3217,7 @@ impl SignIn {
     /// callback, its end, and the end of the transaction as a deadline. So a second commit with the same transaction
     /// conflicts, and a callback after the commit refuses with [`Error::Transaction`].
     pub(crate) fn consume(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
-        proposal.read(Dependency::Version(self.key.clone(), self.version.clone()))?;
-        proposal.change(Change::End(self.key.clone()))?;
+        proposal.end(self.key.clone(), self.version.clone())?;
         proposal.until(self.end);
         Ok(())
     }
@@ -3399,6 +3377,15 @@ pub enum Error {
     Transition(transition::Error),
 }
 
+crate::store::converts! {
+    Error:
+        Custody(custody::Error),
+        Fetch(FetchError),
+        Trust(trust::Error),
+        Time(TimeError),
+        Transition(transition::Error),
+}
+
 impl Recover for Error {
     /// A lost provider refresh cannot be resolved with a local operation lookup. Stop and request new consent.
     fn recovery(&self) -> Recovery {
@@ -3509,12 +3496,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<trust::Error> for Error {
-    fn from(error: trust::Error) -> Self {
-        Self::Trust(error)
-    }
-}
 
 /// The failure of an operation that reads the store: a refusal, or a failed read.
 pub type Failure<E> = crate::store::Failure<Error, E>;

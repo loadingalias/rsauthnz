@@ -20,7 +20,6 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 
 use rscrypto::ChaCha20Rng;
 
@@ -33,7 +32,7 @@ use crate::store::driver::{Driver, Plan};
 use crate::store::journal::{Anchor, Role};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
-use crate::transition::{Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Key, OperationId, Proposal};
 
 /// The most bytes of an account name. An email address has at most 254 bytes (RFC 5321, section 4.5.3.1.3).
 pub const ACCOUNT_NAME_BYTES_MAX: usize = 254;
@@ -121,9 +120,7 @@ impl RelyingParty {
     /// The key of the name record of `name`: [`Kind::Name`] with the digest of the CBOR form
     /// `["rsauthnz.account.name.1", authority, relying party ID, name]`.
     fn name_key(&self, name: &Name) -> Key {
-        Kind::Name
-            .key(&self.name_digest(name))
-            .expect("a key of 33 bytes is valid")
+        Kind::Name.hash_key(&self.name_digest(name))
     }
 
     /// The digest of the key of the name record of `name`, which names the owner of its turn.
@@ -133,9 +130,7 @@ impl RelyingParty {
 
     /// The key of the account record of `account`.
     fn account_key(&self, account: &Id<Human>) -> Key {
-        Kind::Account
-            .key(&self.digest(ACCOUNT_FORM, &passkey::encode(&account.to_cbor())))
-            .expect("a key of 33 bytes is valid")
+        Kind::Account.hash_key(&self.digest(ACCOUNT_FORM, &cbor::encoded(&account.to_cbor())))
     }
 
     /// The account whose name is `name`, or `None`.
@@ -206,13 +201,7 @@ impl RelyingParty {
                 Role::Account(user.account.clone()),
             ),
         ] {
-            proposal.read(Dependency::Absent(key.clone()))?;
-            proposal.change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: None,
-                data,
-            })?;
+            proposal.write(key.clone(), None, version.clone(), None, data)?;
             plan.anchors.push((key, role));
         }
         Ok(())
@@ -288,11 +277,10 @@ impl RelyingParty {
         fresh.gate(&mut proposal)?;
         let mut plan = Plan::default();
         // The new version is above the version of the account record, which a display name can raise.
-        let version = self.version(driver.allocate_after(&listed.version)?);
+        let version = self.version(driver.allocate_after(Some(&listed.version))?);
         // The end of the earlier name takes the turn of that name too.
         let earlier = self.name_key(&listed.name);
-        proposal.read(Dependency::Version(earlier.clone(), held.version.clone()))?;
-        proposal.change(Change::End(earlier.clone()))?;
+        proposal.end(earlier.clone(), held.version.clone())?;
         plan.held.push(Anchor {
             key: earlier,
             role: Role::Name(self.name_digest(&listed.name)),
@@ -301,20 +289,14 @@ impl RelyingParty {
             data: held.data,
         });
         let (key, account_key) = (self.name_key(user.name), self.account_key(user.account));
-        proposal.read(Dependency::Absent(key.clone()))?;
-        proposal.change(Change::Write {
-            key: key.clone(),
-            version: version.clone(),
-            end: None,
-            data: Self::name_data(user),
-        })?;
-        proposal.read(Dependency::Version(account_key.clone(), listed.version.clone()))?;
-        proposal.change(Change::Write {
-            key: account_key.clone(),
+        proposal.write(key.clone(), None, version.clone(), None, Self::name_data(user))?;
+        proposal.write(
+            account_key.clone(),
+            Some(&listed.version),
             version,
-            end: None,
-            data: account_data(user.name, user.display_name, user.handle),
-        })?;
+            None,
+            account_data(user.name, user.display_name, user.handle),
+        )?;
         plan.replaced.push(account_key.clone());
         plan.anchors.push((key, Role::Name(self.name_digest(user.name))));
         plan.anchors.push((account_key, Role::Account(user.account.clone())));
@@ -353,20 +335,20 @@ impl RelyingParty {
             now,
         )?;
         access.gate(&mut proposal)?;
-        proposal.read(Dependency::Version(key.clone(), listed.version.clone()))?;
-        let version = self.version(driver.allocate_after(&listed.version)?);
-        proposal.change(Change::Write {
+        let version = self.version(driver.allocate_after(Some(&listed.version))?);
+        proposal.write(
             key,
+            Some(&listed.version),
             version,
-            end: None,
-            data: account_data(&listed.name, display_name, listed.handle),
-        })?;
+            None,
+            account_data(&listed.name, display_name, listed.handle),
+        )?;
         Ok((proposal, Plan::default()))
     }
 
     /// The data of a name record: `["rsauthnz.account.name.1", account]`.
     fn name_data(user: &User<'_>) -> Box<[u8]> {
-        passkey::encode(&Value::Array(vec![Value::Text(NAME_FORM), user.account.to_cbor()]))
+        cbor::form([Value::Text(NAME_FORM), user.account.to_cbor()])
     }
 
     fn name_form(&self, data: &[u8]) -> Result<Id<Human>, Error> {
@@ -407,10 +389,10 @@ impl RelyingParty {
 
 /// The data of an account record: `["rsauthnz.account.1", name, display name, user handle]`.
 fn account_data(name: &Name, display_name: &str, handle: UserHandle) -> Box<[u8]> {
-    passkey::encode(&Value::Array(vec![
+    cbor::form([
         Value::Text(ACCOUNT_FORM),
         Value::Text(name.as_str()),
         Value::Text(display_name),
         Value::Bytes(&handle.to_bytes()),
-    ]))
+    ])
 }

@@ -89,6 +89,43 @@ impl<R, S> From<R> for Failure<R, S> {
     }
 }
 
+/// For each variant of an error that holds its cause, the conversion of the cause into the error and into its
+/// [`Failure`], and of the [`Failure`] of the cause, so `?` converts each one.
+macro_rules! converts {
+    ($error:ident<E>: $($variant:ident($cause:ty)),+ $(,)?) => {$(
+        impl<E> From<$cause> for $error<E> {
+            fn from(cause: $cause) -> Self {
+                Self::$variant(cause)
+            }
+        }
+    )+};
+    ($error:ident: $($variant:ident($cause:ty)),+ $(,)?) => {$(
+        impl From<$cause> for $error {
+            fn from(cause: $cause) -> Self {
+                Self::$variant(cause.into())
+            }
+        }
+
+        #[doc(hidden)]
+        impl<S> From<$cause> for $crate::store::Failure<$error, S> {
+            fn from(cause: $cause) -> Self {
+                Self::Refused(cause.into())
+            }
+        }
+
+        #[doc(hidden)]
+        impl<S> From<$crate::store::Failure<$cause, S>> for $crate::store::Failure<$error, S> {
+            fn from(failure: $crate::store::Failure<$cause, S>) -> Self {
+                match failure {
+                    $crate::store::Failure::Refused(cause) => Self::Refused(cause.into()),
+                    $crate::store::Failure::Store(error) => Self::Store(error),
+                }
+            }
+        }
+    )+};
+}
+pub(crate) use converts;
+
 impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -505,13 +542,17 @@ impl Kind {
     /// The error of the encoder for a form with no encoding: a map with two equal keys, or a simple value with none.
     pub fn digest(self, form: &[Value<'_>]) -> Result<Key, cbor::Error> {
         let form = cbor::encode(&Value::Array(form.to_vec()), Limits::FORM)?;
-        Ok(self.key(&crypto::sha256(&form)).expect("a key of 33 bytes is valid"))
+        Ok(self.hash_key(&crypto::sha256(&form)))
     }
 
     /// The key of [`Self::digest`] for a record form of this crate, which holds typed values only.
-    pub(crate) fn form_key(self, form: &[Value<'_>]) -> Key {
-        self.digest(form)
-            .expect("a record form of this crate has no map and no simple value")
+    pub(crate) fn form_key<'a>(self, form: impl Into<Vec<Value<'a>>>) -> Key {
+        self.hash_key(&crypto::sha256(&cbor::form(form)))
+    }
+
+    /// The key of this kind with `hash`, a digest or a random value: 33 bytes.
+    pub(crate) fn hash_key(self, hash: &[u8; 32]) -> Key {
+        self.key(hash).expect("a key of 33 bytes is valid")
     }
 
     /// The kind of the record `key`, or `None` for a key that [`Kind::key`] did not make.
@@ -1308,9 +1349,7 @@ pub enum ExpiryError<E> {
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn ended_key(key: &Key) -> Key {
-    Kind::Ended
-        .key(&crypto::sha256(key.as_bytes()))
-        .expect("a key of 33 bytes is valid")
+    Kind::Ended.hash_key(&crypto::sha256(key.as_bytes()))
 }
 
 /// The key of the policy record of `owner`, which holds the current policy version of the owner: [`Kind::Policy`] with
@@ -1321,11 +1360,7 @@ pub fn ended_key(key: &Key) -> Key {
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn policy_key(owner: &Id<Authority>) -> Key {
-    let form =
-        cbor::encode(&owner.to_cbor(), Limits::FORM).expect("the form of an identifier has no map and no simple value");
-    Kind::Policy
-        .key(&crypto::sha256(&form))
-        .expect("a key of 33 bytes is valid")
+    Kind::Policy.hash_key(&crypto::sha256(&cbor::encoded(&owner.to_cbor())))
 }
 
 /// The version of each record of `owner` that only the commit writes: an audit or an outcome record. The commit
@@ -1401,7 +1436,7 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
         ReadingSource::Caller => 2,
         _ => 0,
     };
-    let form = Value::Array(vec![
+    cbor::form([
         Value::Text(AUDIT_FORM),
         audit.actor.to_cbor(),
         proposal.owner().map_or(Value::Null, Id::to_cbor),
@@ -1440,8 +1475,8 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
                 .collect(),
         ),
         Value::Array(proposal.events.iter().map(Event::to_cbor).collect()),
-    ]);
-    cbor::encode(&form, Limits::FORM).expect("the audit form has no map and no simple value")
+    ])
+    .into_vec()
 }
 
 /// The key of the audit record of the operation `id`: its position in the audit log ([`Kind::Audit`]). `last` is the

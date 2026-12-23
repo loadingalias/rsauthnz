@@ -94,7 +94,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();
         driver.cut_over(now);
-        driver.run(store).await.map_err(Error::Driver)?;
+        driver.run(store).await?;
         match driver.status() {
             Status::Refused(driver::Error::Closed) => {}
             Status::Refused(error) => return Err(Error::Driver(error)),
@@ -337,7 +337,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
                 // A custody that takes no key, such as a custody of the Secure Enclave, makes its own: as for a key
                 // that stays behind.
                 Err(custody::Error::Bound) => kept.push(sealed.id()),
-                opened => opened.map_err(Error::Custody)?,
+                opened => opened?,
             }
         }
         for id in checked.report().stayed.iter().map(|(id, _)| *id).chain(kept) {
@@ -349,9 +349,9 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
             }
         }
         let profile = Profile::new(self.store.declaration()).map_err(Error::Profile)?;
-        let mut driver = Driver::new(profile, self.builder.limits, &mut random).map_err(Error::Driver)?;
-        driver.import(&checked, now).map_err(Error::Driver)?;
-        driver.run(&mut self.store).await.map_err(Error::Driver)?;
+        let mut driver = Driver::new(profile, self.builder.limits, &mut random)?;
+        driver.import(&checked, now)?;
+        driver.run(&mut self.store).await?;
         serving(driver.status())?;
         let mut report = checked.report().clone();
         if self.builder.moved.secret {

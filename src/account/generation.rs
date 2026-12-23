@@ -11,7 +11,7 @@ use crate::recovery::Methods;
 use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::journal::Role;
 use crate::store::{self, Kind, Record, Store};
-use crate::transition::{self, Change, Dependency, Key, Proposal};
+use crate::transition::{self, Dependency, Key, Proposal};
 
 /// The newest revision sorts first within the scope.
 pub(crate) fn key(scope: &[u8; 32], number: u64) -> Key {
@@ -62,10 +62,7 @@ impl Revision {
     }
 
     pub(crate) fn guard(&self) -> Dependency {
-        match &self.version {
-            Some(version) => Dependency::Version(self.previous.clone(), version.clone()),
-            None => Dependency::Absent(self.previous.clone()),
-        }
+        Dependency::at(self.previous.clone(), self.version.as_ref())
     }
 
     pub(crate) fn write(
@@ -76,25 +73,13 @@ impl Revision {
         proposal: &mut Proposal,
         plan: &mut Plan,
     ) -> Result<(), transition::Error> {
-        proposal.read(self.guard())?;
-        if self.version.is_none() {
-            proposal.change(Change::Write {
-                key: self.previous.clone(),
-                version: version.clone(),
-                end: None,
-                data: Box::default(),
-            })?;
-            plan.anchors.push((self.previous, Role::AccountState(account.clone())));
+        if let Some(ended) = self.version {
+            proposal.end(self.previous, ended)?;
         } else {
-            proposal.change(Change::End(self.previous))?;
+            proposal.write(self.previous.clone(), None, version.clone(), None, Box::default())?;
+            plan.anchors.push((self.previous, Role::AccountState(account.clone())));
         }
-        proposal.read(Dependency::Absent(self.next.clone()))?;
-        proposal.change(Change::Write {
-            key: self.next.clone(),
-            version,
-            end: None,
-            data,
-        })?;
+        proposal.write(self.next.clone(), None, version, None, data)?;
         plan.anchors.push((self.next, Role::AccountState(account.clone())));
         Ok(())
     }
@@ -119,10 +104,7 @@ impl Epoch {
     }
 
     pub(crate) fn dependency(&self) -> Dependency {
-        match &self.version {
-            None => Dependency::Absent(self.key()),
-            Some(version) => Dependency::Version(self.key(), version.clone()),
-        }
+        Dependency::at(self.key(), self.version.as_ref())
     }
 
     pub(crate) fn holds(&self, record: Option<&Record>) -> bool {
@@ -207,10 +189,7 @@ impl Epoch {
         plan: &mut Plan,
         driver: &mut Driver,
     ) -> Result<Self, Error> {
-        let serial = match &self.version {
-            Some(previous) => driver.allocate_after(previous)?,
-            None => driver.allocate()?,
-        };
+        let serial = driver.allocate_after(self.version.as_ref())?;
         let version = rp.version(serial);
         let revision = Revision::after(&self.scope, self.number, self.version.clone()).ok_or(Error::Full)?;
         let next = Self {

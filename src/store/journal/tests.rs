@@ -3,6 +3,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::assert_matches;
+use core::iter;
 use core::num::NonZeroU64;
 use core::time::Duration;
 
@@ -16,7 +17,7 @@ use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
 use crate::store::{self, Kind, Sequence};
 use crate::time::{Reading, ReadingSource};
-use crate::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, Dependency, Key, OperationId, Proposal};
 
 fn op(name: &str) -> OperationId {
     OperationId::new(name.as_bytes()).unwrap()
@@ -38,7 +39,7 @@ fn authority() -> Id<Authority> {
     Id::new("acme", "auth").unwrap()
 }
 
-/// The anchor that [`write`] gives at version 1.
+/// The anchor of a record that [`proposal`] wrote at version 1.
 fn anchor(key: &Key, role: Role) -> Anchor {
     Anchor {
         key: key.clone(),
@@ -49,69 +50,53 @@ fn anchor(key: &Key, role: Role) -> Anchor {
     }
 }
 
-fn write(key: &Key, n: u8) -> Change {
-    Change::Write {
-        key: key.clone(),
-        version: version(n),
-        end: None,
-        data: Box::new(*b"record"),
-    }
-}
-
-fn proposal(name: &str, reads: Vec<Dependency>, changes: Vec<Change>) -> Proposal {
+/// The proposal `name`, which ends each record of `ends` at the version that it read, and writes each record of `writes`
+/// after the version that it read, or after its absence, at the next version.
+fn proposal(name: &str, ends: &[(&Key, u8)], writes: &[(&Key, Option<u8>, u8)]) -> Proposal {
     let audit = Audit {
         actor: Principal::Human(account("u-1")),
         action: Id::new("acme.auth", "test").unwrap(),
         time: Reading::new(Duration::from_secs(1), None, ReadingSource::Caller),
     };
     let mut proposal = Proposal::new(op(name), audit, &Value::Text(name), Limits::default()).unwrap();
-    for read in reads {
-        proposal.read(read).unwrap();
+    for (key, at) in ends {
+        proposal.end((*key).clone(), version(*at)).unwrap();
     }
-    for change in changes {
-        proposal.change(change).unwrap();
+    for (key, from, to) in writes {
+        let from = from.map(version);
+        let data = Box::new(*b"record");
+        proposal
+            .write((*key).clone(), from.as_ref(), version(*to), None, data)
+            .unwrap();
     }
     proposal
 }
 
 /// The entries of an end of `record`, which the proposal read at version `at`: an unlink, a removal, or a revocation.
 fn unlink(name: &str, record: &Key, at: u8) -> Entries {
-    let proposal = proposal(
-        name,
-        vec![Dependency::Version(record.clone(), version(at))],
-        vec![Change::End(record.clone())],
-    );
-    entries(&proposal, &[], &[]).unwrap()
+    entries(&proposal(name, &[(record, at)], &[]), &[], &[]).unwrap()
 }
 
 /// The entries of a grant change from revision `from` to revision `to`.
 fn renew(name: &str, grant: &Key, from: u8, to: u8) -> Entries {
-    let proposal = proposal(
-        name,
-        vec![Dependency::Version(grant.clone(), version(from))],
-        vec![write(grant, to)],
-    );
+    let proposal = proposal(name, &[], &[(grant, Some(from), to)]);
     entries(&proposal, core::slice::from_ref(grant), &[]).unwrap()
 }
 
 /// The entries of a consumption of `value` at version `at` that ends `retired` and creates `anchors`, and that also
 /// read `read`. Each retired and read record is at version 1, and each anchor is new.
 fn consume(name: &str, value: &Key, at: u8, retired: &[&Key], anchors: &[(Key, Role)], read: &[&Key]) -> Entries {
-    let mut reads = vec![Dependency::Version(value.clone(), version(at))];
-    let mut changes = vec![Change::End(value.clone())];
-    for record in retired {
-        reads.push(Dependency::Version((*record).clone(), version(1)));
-        changes.push(Change::End((*record).clone()));
+    let ends: Vec<_> = iter::once((value, at))
+        .chain(retired.iter().map(|record| (*record, 1)))
+        .collect();
+    let writes: Vec<_> = anchors.iter().map(|(record, _)| (record, None, 1)).collect();
+    let mut proposal = proposal(name, &ends, &writes);
+    for record in read {
+        proposal
+            .read(Dependency::Version((*record).clone(), version(1)))
+            .unwrap();
     }
-    for (record, _) in anchors {
-        reads.push(Dependency::Absent(record.clone()));
-        changes.push(write(record, 1));
-    }
-    reads.extend(
-        read.iter()
-            .map(|record| Dependency::Version((*record).clone(), version(1))),
-    );
-    entries(&proposal(name, reads, changes), &[], anchors).unwrap()
+    entries(&proposal, &[], anchors).unwrap()
 }
 
 fn end(entries: Entries) -> Body {
@@ -348,25 +333,24 @@ fn the_entries_of_a_proposal_follow_the_kinds_of_its_changes() {
     let invitation = key(Kind::Invitation, "i-1");
     let registration = key(Kind::Registration, "reg-1");
     let new = key(Kind::Credential, "a1s");
-    let at = |record: &Key, n: u8| Dependency::Version(record.clone(), version(n));
     let rows = [
         (
             "a sign-in challenge pays for no anchor",
-            proposal("s-1", vec![at(&challenge, 1)], vec![Change::End(challenge.clone())]),
+            proposal("s-1", &[(&challenge, 1)], &[]),
             vec![],
             vec![],
             Ok(None),
         ),
         (
             "a signature counter write replaces no dead version",
-            proposal("s-2", vec![at(&passkey, 1)], vec![write(&passkey, 2)]),
+            proposal("s-2", &[], &[(&passkey, Some(1), 2)]),
             vec![],
             vec![],
             Ok(None),
         ),
         (
             "the removal of a passkey ends the version that it read",
-            proposal("u-1", vec![at(&passkey, 1)], vec![Change::End(passkey.clone())]),
+            proposal("u-1", &[(&passkey, 1)], &[]),
             vec![],
             vec![],
             Ok(Some(vec![Fact {
@@ -376,7 +360,7 @@ fn the_entries_of_a_proposal_follow_the_kinds_of_its_changes() {
         ),
         (
             "a grant change ends the revision that it replaces",
-            proposal("g-1", vec![at(&grant, 1)], vec![write(&grant, 2)]),
+            proposal("g-1", &[], &[(&grant, Some(1), 2)]),
             vec![grant.clone()],
             vec![],
             Ok(Some(vec![Fact {
@@ -386,22 +370,14 @@ fn the_entries_of_a_proposal_follow_the_kinds_of_its_changes() {
         ),
         (
             "a new provider link with no role",
-            proposal("l-1", vec![Dependency::Absent(link.clone())], vec![write(&link, 1)]),
+            proposal("l-1", &[], &[(&link, None, 1)]),
             vec![],
             vec![],
             Err(Error::Proposal),
         ),
         (
             "a commit that consumes two values that pay for an anchor",
-            proposal(
-                "i-1",
-                vec![
-                    at(&invitation, 1),
-                    at(&registration, 1),
-                    Dependency::Absent(new.clone()),
-                ],
-                vec![Change::End(invitation), Change::End(registration), write(&new, 1)],
-            ),
+            proposal("i-1", &[(&invitation, 1), (&registration, 1)], &[(&new, None, 1)]),
             vec![],
             vec![(new, Role::SignIn(account("a1")))],
             Err(Error::Proposal),
@@ -486,14 +462,7 @@ fn a_completion_needs_each_condition_of_the_model() {
     let other = consume("b-2", &boot, 1, &[], &admin(&adm2), &[]);
     let earlier = consume("b-0", &boot, 1, &[], &admin(&adm2), &[]);
     let next = key(Kind::Bootstrap, "b-2");
-    let reboot = proposal(
-        "i-1",
-        vec![
-            Dependency::Version(boot.clone(), version(1)),
-            Dependency::Absent(next.clone()),
-        ],
-        vec![Change::End(boot.clone()), write(&next, 1)],
-    );
+    let reboot = proposal("i-1", &[(&boot, 1)], &[(&next, None, 1)]);
     let reboot = entries(&reboot, &[], &[]).unwrap();
     let b = || (op("b-1"), end(booted.clone()));
     let rows = [
@@ -788,14 +757,7 @@ fn the_last_anchor_check_counts_journaled_sign_in_methods() {
     let k = anchor(&a1k, Role::Cli(a1()));
     let admin = |record: &Key| anchor(record, Role::Administrator(authority()));
     let unlink_q = (op("u-0"), end(unlink("u-0", &a1q, 1)));
-    let replace = proposal(
-        "x-1",
-        vec![
-            Dependency::Version(a1p.clone(), version(1)),
-            Dependency::Absent(a1n.clone()),
-        ],
-        vec![Change::End(a1p.clone()), write(&a1n, 1)],
-    );
+    let replace = proposal("x-1", &[(&a1p, 1)], &[(&a1n, None, 1)]);
     let replace = entries(&replace, &[], &[(a1n.clone(), Role::SignIn(a1()))]).unwrap();
     let recover = consume("r-1", &a1c, 1, &[&a1p], &[(a1n, Role::SignIn(a1()))], &[]);
     let rows = [

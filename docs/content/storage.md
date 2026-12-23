@@ -228,7 +228,7 @@ its rules, and it is an anchor of the authority, so a restore keeps the current 
 
 The commit writes the audit and the outcome record of its proposal as records. The key of the outcome record is
 `Kind::Outcome` with the operation identity, so `Store::read` finds it. The key of the audit record is its position in
-the [audit log](#read-the-audit-log). Only the commit writes them: `proposal.change` gives `transition::Error::Change`
+the [audit log](#read-the-audit-log). Only the commit writes them: `proposal.write` gives `transition::Error::Change`
 for a change of an audit or an outcome record.
 
 `store::outcome_record(&proposal)` gives the key and the record of the outcome. The record form is the request

@@ -8,7 +8,7 @@ use rsauthnz::oidc::{self, Binding, Callback, ResponseMode};
 use rsauthnz::store::{Journal, Store};
 use rscodec::base64::Profile::Url;
 
-use super::{BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem, refuse, reply};
+use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem, refuse, reply};
 use crate::{CookieName, Error, Problem, one};
 
 pub(super) const CALLBACK: &str = "/provider/callback/";
@@ -40,7 +40,7 @@ pub(super) fn script(bytes: &[u8]) -> Response<Vec<u8>> {
 }
 
 /// Only base64url text enters the page. A query or a form cannot add markup.
-fn page(data: &[u8]) -> Result<Response<Vec<u8>>, Problem> {
+fn page(data: &[u8]) -> Answer {
     (!data.is_empty() && data.len() <= BODY_BYTES_MAX).ok_or_else(refuse)?;
     let mut text = vec![0; Url.encoded_len(data.len()).ok_or_else(refuse)?];
     Url.encode(data, &mut text).map_err(|_| refuse())?;
@@ -79,7 +79,7 @@ fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[String; N], 
     fields_within(body, &limits, names)
 }
 
-fn fedcm_options(options: &oidc::FedCm) -> Result<Response<Vec<u8>>, Problem> {
+fn fedcm_options(options: &oidc::FedCm) -> Answer {
     reply(|place| {
         place.object(|out| {
             out.member("configURL").str(&options.config_url)?;
@@ -93,10 +93,7 @@ fn fedcm_options(options: &oidc::FedCm) -> Result<Response<Vec<u8>>, Problem> {
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
-    pub(super) async fn provider_sign_out<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn provider_sign_out<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
         (self.site.json_change(request, BODY_BYTES_MAX)? == b"{}").ok_or_else(refuse)?;
         let (access, _) = self.session(request).await?;
@@ -149,10 +146,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         response
     }
 
-    pub(super) async fn provider_start<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn provider_start<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         (request.method() == Method::POST).ok_or_else(refuse)?;
         let body = self.site.json_change(request, BODY_BYTES_MAX)?;
         let name;
@@ -187,7 +181,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.with_binding(response, &start.binding)
     }
 
-    fn with_binding(&self, mut response: Response<Vec<u8>>, binding: &Binding) -> Result<Response<Vec<u8>>, Problem> {
+    fn with_binding(&self, mut response: Response<Vec<u8>>, binding: &Binding) -> Answer {
         let cookie = binding.encode().ok_or_else(refuse)?;
         self.site
             .set_cookie(response.headers_mut(), LOGIN, cookie.as_bytes(), oidc::LOGIN_LIFETIME)
@@ -195,10 +189,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(response)
     }
 
-    pub(super) async fn fedcm_finish<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn fedcm_finish<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
         self.site.check_change(request)?;
         let media = one(request.headers(), CONTENT_TYPE).ok_or_else(refuse)?;
@@ -217,10 +208,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(response)
     }
 
-    pub(super) async fn provider_callback<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn provider_callback<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let origin = self.auth.relying_party().origin();
         let issuer = self
             .auth
@@ -271,7 +259,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(response)
     }
 
-    pub(super) async fn provider_links<B>(&self, request: &Request<B>) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn provider_links<B>(&self, request: &Request<B>) -> Answer {
         let (_, account) = self.session(request).await?;
         let links = self.auth.provider_links(&account).await.map_err(problem)?;
         reply(|place| {
@@ -289,10 +277,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    pub(super) async fn unlink_provider<B: AsRef<[u8]>>(
-        &self,
-        request: &Request<B>,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    pub(super) async fn unlink_provider<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         (request.method() == Method::POST).ok_or_else(refuse)?;
         let [issuer, subject] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["issuer", "subject"])?;
         let (access, account) = self.session(request).await?;

@@ -28,7 +28,7 @@ use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Lookup, PAGE, Plan};
 use rsauthnz::store::{self, Journal, Kind, Profile, Record, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Outcome, Proposal};
 use rsauthnz::workload::{
     self, By, Ceiling, Error, Issuer, IssuerRotation, LIFETIME_DEFAULT, Mode, Pending, Registration, Replace, Request,
     Retire, Revocation, Target,
@@ -292,14 +292,8 @@ impl Host {
         let audiences = vec![audience("build-api"), audience("deploy-api")];
         let mut setup = proposal("setup");
         let policy = store::policy_key(&authority());
-        setup.read(Dependency::Absent(policy.clone())).unwrap();
-        let change = Change::Write {
-            key: policy,
-            version: version(1),
-            end: None,
-            data: Box::from(*b"the policy"),
-        };
-        setup.change(change).unwrap();
+        let data = Box::from(*b"the policy");
+        setup.write(policy, None, version(1), None, data).unwrap();
         let record = Issuer::new(authority(), issuer.public(), audiences, ceiling).unwrap();
         record.register(&mut setup, &mut node.driver).unwrap();
         Registration::register(&mut setup, runner_id(), runner.public(), &record, &mut node.driver).unwrap();

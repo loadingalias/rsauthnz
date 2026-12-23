@@ -5,10 +5,9 @@ use alloc::vec;
 use rscrypto::aead::{Nonce192, expert::AeadWithNonce};
 use rscrypto::{ChaCha20Rng, SecretVec, XChaCha20Poly1305, XChaCha20Poly1305Key};
 
-use crate::cbor::Value;
+use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::id::AuthorityVersion;
-use crate::passkey::encode;
 use crate::store::Record;
 use crate::transition::Key;
 
@@ -16,7 +15,7 @@ use crate::transition::Key;
 pub(crate) struct SiteSeal(XChaCha20Poly1305);
 
 fn binding(key: &Key, version: &AuthorityVersion) -> Box<[u8]> {
-    encode(&Value::Array(vec![Value::Bytes(key.as_bytes()), version.to_cbor()]))
+    cbor::form([Value::Bytes(key.as_bytes()), version.to_cbor()])
 }
 
 impl SiteSeal {

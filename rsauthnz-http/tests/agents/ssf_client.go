@@ -1,14 +1,17 @@
 // The receiver of the interop run of the security events (A711): SSFgo finds the endpoints in the metadata of the site,
 // makes a stream, gets each event of the journey of the test and its own verification event, and ends the stream.
-// Arguments: the port of the host of the route set, the audience and the secret of the receiver, and the time of the
-// site in seconds since the Unix epoch.
+// Arguments: the port of the host of the route set, the audience and the secret of the receiver, the time of the site in
+// seconds since the Unix epoch, and the address of a push. It polls when the address is empty. Otherwise it first prints
+// the port of its push endpoint. The test sends a line after its journey, and ends the input after its last push.
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"slices"
@@ -75,42 +78,62 @@ func main() {
 		Now:         func() time.Time { return time.Unix(seconds, 0) },
 	})
 	check(err)
-	var got []string
+	events := make(chan string, 64)
 	for _, kind := range registry.Types() {
 		rx.Handle(kind, func(_ context.Context, set ssf.SET) error {
-			got = append(got, strings.Join(append([]string{set.JWTID, string(kind)}, names(set.Subject)...), " "))
+			events <- strings.Join(append([]string{set.JWTID, string(kind)}, names(set.Subject)...), " ")
 			return nil
 		})
 	}
 	want := receiver.StreamRequest{Description: "the interop run"}
+	push := os.Args[5]
+	if push != "" {
+		secret := ssf.NewSecret("Bearer of-the-push")
+		want.Delivery = &ssf.Delivery{Method: ssf.DeliveryPush, EndpointURL: push, AuthorizationHeader: secret}
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		check(err)
+		fmt.Println(listener.Addr().(*net.TCPAddr).Port)
+		go http.Serve(listener, rx.PushHandler(receiver.PushOptions{AuthorizationHeader: secret}))
+	}
 	stream, err := rx.EnsureStream(ctx, want)
 	check(err)
 	fmt.Println(stream.StreamID)
-	// The test ends this input after its journey.
-	_, err = io.Copy(io.Discard, os.Stdin)
+	input := bufio.NewReader(os.Stdin)
+	_, err = input.ReadString('\n')
 	check(err)
 	again, err := rx.EnsureStream(ctx, want)
 	check(err)
 	state, err := rx.Status(ctx, again.StreamID)
 	check(err)
-	fmt.Println(again.StreamID, state.Status)
 	_, err = rx.RequestVerification(ctx, stream.StreamID)
 	check(err)
-	for more := true; more; {
+	fmt.Println(again.StreamID, state.Status)
+	_, err = io.Copy(io.Discard, input)
+	check(err)
+	for more := push == ""; more; {
 		polled, err := rx.Poll(ctx, stream, receiver.PollOptions{MaxEvents: 2})
 		check(err)
 		more = polled.MoreAvailable
 	}
-	check(rx.Acknowledge(ctx, stream))
+	if push == "" {
+		check(rx.Acknowledge(ctx, stream))
+		last, err := rx.Poll(ctx, stream, receiver.PollOptions{})
+		check(err)
+		if last.Received != 0 {
+			check(errors.New("an event came again"))
+		}
+	}
+	close(events)
+	var got []string
+	for event := range events {
+		got = append(got, event)
+	}
 	// The order of the identifiers is the order of the commits. A poll gives its events in no order.
 	slices.Sort(got)
 	for _, line := range got {
 		_, event, _ := strings.Cut(line, " ")
 		fmt.Println(event)
 	}
-	last, err := rx.Poll(ctx, stream, receiver.PollOptions{})
-	check(err)
-	fmt.Println(last.Received, last.MoreAvailable)
 	check(rx.DeleteStream(ctx, stream.StreamID))
 }
 

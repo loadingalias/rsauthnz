@@ -45,10 +45,11 @@
 //! # use rsauthnz::evidence::Evidence;
 //! use rsauthnz::id::{AuthorityVersion, Id, Principal};
 //! use rsauthnz::limits::{Limits, SignatureBudget};
-//! use rsauthnz::store::driver::{Answer, Driver, Plan, Stamp};
+//! use rsauthnz::store::driver::{Answer, Driver, Plan};
+//! # use rsauthnz::store::driver::Stamp;
 //! use rsauthnz::store::{self, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
-//! use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal};
+//! use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
 //! use rsauthnz::workload::{self, By, Ceiling, Issuer, Pending, Registration, Replace, Request};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rscrypto::auth::MlDsa65EcdsaP256;
@@ -159,10 +160,8 @@
 //! )?;
 //! let audit = Audit { actor: operator.subject().clone(), action: Id::new("acme", "workload.register")?, time: now };
 //! let mut setup = Proposal::new(OperationId::new(b"register-1")?, audit, &Value::Null, Limits::default())?;
-//! let policy_key = store::policy_key(&authority);
-//! setup.read(Dependency::Absent(policy_key.clone()))?;
 //! let version = AuthorityVersion::new(authority.clone(), &[1])?;
-//! setup.change(Change::Write { key: policy_key, version, end: None, data: Box::from(*b"policy 1") })?;
+//! setup.write(store::policy_key(&authority), None, version, None, Box::from(*b"policy 1"))?;
 //! issuer.register(&mut setup, &mut driver)?;
 //! let runner_key = PublicKey::MlDsa65EcdsaP256(&runner_public);
 //! Registration::register(&mut setup, runner.clone(), runner_key, &issuer, &mut driver)?;
@@ -265,7 +264,7 @@ use crate::retire::{self, Retired};
 use crate::store::driver::{self, Driver, Plan, Stamp};
 use crate::store::{Kind, Record};
 use crate::time::Reading;
-use crate::transition::{self, Audit, Change, Dependency, OperationId, Proposal};
+use crate::transition::{self, Audit, Dependency, OperationId, Proposal};
 
 /// The lifetime of a credential when the request names none, unless the ceiling of the issuer is shorter. Renew a
 /// credential at half its lifetime ([`Released::renew_at`](credential::Released::renew_at)).
@@ -568,7 +567,7 @@ impl Issuer {
         let previous = self.previous.as_ref().map_or(Value::Null, |(key, until)| {
             Value::Array(vec![Value::Bytes(&key.encoded), Value::Unsigned(until.as_secs())])
         });
-        let form = Value::Array(vec![
+        cbor::form([
             Value::Text(ISSUER_FORM),
             self.authority.to_cbor(),
             Value::Bytes(&self.current.encoded),
@@ -576,10 +575,7 @@ impl Issuer {
             Value::Array(audiences),
             Value::Unsigned(self.ceiling.lifetime_max.as_secs()),
             Value::Unsigned(self.ceiling.not_after.as_secs()),
-        ]);
-        cbor::encode(&form, Limits::FORM)
-            .expect("the form has no map and no simple value")
-            .into_boxed_slice()
+        ])
     }
 
     /// Adds the first write of the issuer record to `proposal`: the absence of the record, and its write at
@@ -593,13 +589,13 @@ impl Issuer {
     /// [`Error::Driver`] if the driver gives no value, and [`Error::Transition`] if the proposal refuses.
     pub fn register(&self, proposal: &mut Proposal, driver: &mut Driver) -> Result<(), Error> {
         let key = Self::store_key(&self.authority);
-        proposal.read(Dependency::Absent(key.clone()))?;
-        proposal.change(Change::Write {
+        proposal.write(
             key,
-            version: version(self.authority.clone(), driver.allocate()?),
-            end: None,
-            data: self.to_record(),
-        })?;
+            None,
+            driver.allocate()?.version(self.authority.clone()),
+            None,
+            self.to_record(),
+        )?;
         Ok(())
     }
 
@@ -609,7 +605,7 @@ impl Issuer {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn store_key(authority: &Id<Authority>) -> transition::Key {
-        digest_key(Kind::Issuer, &authority.to_cbor())
+        Kind::Issuer.hash_key(&crypto::sha256(&cbor::encoded(&authority.to_cbor())))
     }
 
     /// The authority that issues.
@@ -723,13 +719,13 @@ impl Registration {
             revoked: Vec::new(),
         };
         let store_key = Self::store_key(&registration.workload);
-        proposal.read(Dependency::Absent(store_key.clone()))?;
-        proposal.change(Change::Write {
-            key: store_key,
-            version: version(issuer.authority.clone(), generation.0),
-            end: None,
-            data: registration.to_record(),
-        })?;
+        proposal.write(
+            store_key,
+            None,
+            generation.0.version(issuer.authority.clone()),
+            None,
+            registration.to_record(),
+        )?;
         Ok(registration)
     }
 
@@ -801,16 +797,13 @@ impl Registration {
             .iter()
             .map(|(serial, expires)| Value::Array(vec![serial.0.to_cbor(), Value::Unsigned(expires.as_secs())]))
             .collect();
-        let form = Value::Array(vec![
+        cbor::form([
             Value::Text(REGISTRATION_FORM),
             self.workload.to_cbor(),
             Value::Bytes(&self.key.encoded),
             self.generation.0.to_cbor(),
             Value::Array(revoked),
-        ]);
-        cbor::encode(&form, Limits::FORM)
-            .expect("the form has no map and no simple value")
-            .into_boxed_slice()
+        ])
     }
 
     /// Adds the write of this registration to `proposal`. `record` is the current record of the registration, and
@@ -823,13 +816,13 @@ impl Registration {
         self.revoked
             .retain(|(serial, expires)| *serial >= generation && *expires > earliest);
         let key = Self::store_key(&self.workload);
-        proposal.read(Dependency::Version(key.clone(), record.version.clone()))?;
-        proposal.change(Change::Write {
+        proposal.write(
             key,
-            version: later(&record.version, value)?,
-            end: None,
-            data: self.to_record(),
-        })?;
+            Some(&record.version),
+            later(&record.version, value)?,
+            None,
+            self.to_record(),
+        )?;
         Ok(())
     }
 
@@ -844,7 +837,7 @@ impl Registration {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn store_key(workload: &Id<Workload>) -> transition::Key {
-        digest_key(Kind::Workload, &workload.to_cbor())
+        Kind::Workload.hash_key(&crypto::sha256(&cbor::encoded(&workload.to_cbor())))
     }
 
     /// The workload.
@@ -1208,7 +1201,7 @@ impl Pending {
             policy,
             now,
         )?;
-        let serial = Serial(driver.allocate_after(&registration_record.version)?);
+        let serial = Serial(driver.allocate_after(Some(&registration_record.version))?);
         let claims = Claims::new(
             issuer.authority.clone(),
             audience.clone(),
@@ -1357,7 +1350,7 @@ impl Revocation<'_> {
             },
         ]);
         let checked = authz::check(self.by, &Mode::Revoke.action(), &resource(&workload), policy, now)?;
-        let value = driver.allocate_after(&registration.version)?;
+        let value = driver.allocate_after(Some(&registration.version))?;
         let audit = Audit {
             actor: self.by.subject().clone(),
             action: Mode::Revoke.action(),
@@ -1371,7 +1364,7 @@ impl Revocation<'_> {
                 let issuer = registration.version.owner();
                 let issued = credential::Issued::from_record(&record.data, limits).ok_or(Error::Target)?;
                 let live = now.earliest().is_ok_and(|earliest| earliest < issued.expires);
-                let exact = record.version == version(issuer.clone(), serial.0)
+                let exact = record.version == serial.0.version(issuer.clone())
                     && issued.issuer == *issuer
                     && issued.subject == Principal::Workload(workload.clone())
                     && issued.purpose == purpose();
@@ -1380,8 +1373,7 @@ impl Revocation<'_> {
                 let at = revoked.revoked.partition_point(|(other, _)| *other < serial);
                 revoked.revoked.insert(at, (serial, issued.expires));
                 let key = credential::record_key(serial);
-                proposal.read(Dependency::Version(key.clone(), record.version.clone()))?;
-                proposal.change(Change::End(key))?;
+                proposal.end(key, record.version.clone())?;
             }
             Target::All => {
                 revoked.generation = Serial(value);
@@ -1498,13 +1490,13 @@ impl IssuerRotation<'_> {
         };
         let store_key = Issuer::store_key(&rotated.authority);
         checked.gate(&mut proposal)?;
-        proposal.read(Dependency::Version(store_key.clone(), record.version.clone()))?;
-        proposal.change(Change::Write {
-            key: store_key.clone(),
-            version: later(&record.version, driver.allocate_after(&record.version)?)?,
-            end: None,
-            data: rotated.to_record(),
-        })?;
+        proposal.write(
+            store_key.clone(),
+            Some(&record.version),
+            later(&record.version, driver.allocate_after(Some(&record.version))?)?,
+            None,
+            rotated.to_record(),
+        )?;
         let kind = match self.retire {
             Retire::AfterLifetime => "routine",
             Retire::Now => "emergency",
@@ -1521,25 +1513,13 @@ impl IssuerRotation<'_> {
     }
 }
 
-/// The version of `owner` with the bytes of the stamp `value`.
-fn version(owner: Id<Authority>, value: Stamp) -> AuthorityVersion {
-    AuthorityVersion::new(owner, &value.to_bytes()).expect("a coordinate of at most 16 bytes is valid")
-}
-
 /// The version of a write by rsauthnz of a record that a proposal read at `read`. It is the owner of `read` and
 /// `value`, a stamp of the driver above `read`. Thus the version is later than each version that rsauthnz wrote.
 fn later(read: &AuthorityVersion, value: Stamp) -> Result<AuthorityVersion, Error> {
-    let later = version(read.owner().clone(), value);
+    let later = value.version(read.owner().clone());
     // A version that rsauthnz did not write can be later. The journal fact of the write would then not hold.
     (read.compare(&later) == Ok(Ordering::Less)).ok_or(Error::Record)?;
     Ok(later)
-}
-
-/// The key of a record of `kind`: the SHA-256 digest of `form`. The digest keeps the key short, because an
-/// identifier can be longer than a key.
-fn digest_key(kind: Kind, form: &Value<'_>) -> transition::Key {
-    let form = cbor::encode(form, Limits::FORM).expect("the form of an identifier has no map and no simple value");
-    kind.key(&crypto::sha256(&form)).expect("a key of 33 bytes is valid")
 }
 
 /// The cause of a refused request or release. For a refused request, the recovery is to refuse it, unless the variant
@@ -1599,6 +1579,14 @@ pub enum Error {
     Transition(transition::Error),
 }
 
+crate::store::converts! {
+    Error:
+        Credential(credential::Error),
+        Refusal(Refusal),
+        Driver(driver::Error),
+        Transition(transition::Error),
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1637,27 +1625,3 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<credential::Error> for Error {
-    fn from(error: credential::Error) -> Self {
-        Self::Credential(error)
-    }
-}
-
-impl From<Refusal> for Error {
-    fn from(error: Refusal) -> Self {
-        Self::Refusal(error)
-    }
-}
-
-impl From<driver::Error> for Error {
-    fn from(error: driver::Error) -> Self {
-        Self::Driver(error)
-    }
-}
-
-impl From<transition::Error> for Error {
-    fn from(error: transition::Error) -> Self {
-        Self::Transition(error)
-    }
-}

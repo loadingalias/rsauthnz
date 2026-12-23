@@ -149,7 +149,7 @@ impl Resolver {
         configured: &[Algorithm],
         client: &Client,
     ) -> Result<Option<Resolution>, Error> {
-        let earliest = now.earliest().map_err(Error::Time)?;
+        let earliest = now.earliest()?;
         let step = self.search.request;
         let reply = body.and_then(|bytes| Statement::read(bytes, step, self, earliest, latest));
         let mut refusal = reply.as_ref().err().copied().unwrap_or(Error::Federation);

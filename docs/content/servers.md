@@ -56,9 +56,10 @@ instance fences the other servers: their next commit gives `Outcome::Unknown`, a
 - **Stamps.** Each driver gives values as stamps (`Stamp`): its own clock and the identity that the journal reserved
   at its start. No two starts share an identity, so no two stamps are equal, also after a restore. A stamp needs no
   I/O and never refuses. `driver.allocate()` gives a stamp for a new record or a serial.
-  `driver.allocate_after(&previous)` gives a stamp above the version `previous` for the next version of a record, also
-  when a peer or another driver of the pool wrote that version last. `driver.observe(&version)` raises the clock above
-  a version that a proposal read, such as the dead version of a key before a new record of it.
+  `driver.allocate_after(previous)` gives a stamp for the next version of a record. `previous` is the version that a
+  read gave, or `None` for no record. The stamp is above it, also when a peer or another driver of the pool wrote it.
+  `stamp.version(owner)` gives the version of the write. `driver.observe(&version)` raises the clock above a version
+  that a proposal read, such as the dead version of a key before a new record of it.
 - **A record that a key names again.** A grant, an agent identity, or an anchor such as a passkey can name a record
   again after its end. The commit that ends such a key also writes its dead version to a small record of the key
   (`Kind::Ended`). A new record of the key reads that record, and its commit compares it, so it needs a version above
@@ -109,7 +110,7 @@ For a binding:
 For an application:
 
 1. Give `Driver::new` a random generator: `Driver::new(profile, limits, &mut random)`.
-2. Call `driver.allocate()` with no kind. Give `driver.allocate_after(&previous)` the current version of a record
+2. Call `driver.allocate()` with no kind. Give `driver.allocate_after(Some(&previous))` the current version of a record
    that a commit writes again. Write each stamp in a form with `Stamp::to_bytes` or `Stamp::to_cbor`.
 3. Expect a start to join: it writes no instance, and it reconciles only an activation.
 4. Map `transition::Error::Closed` to its recovery, `Restart`.

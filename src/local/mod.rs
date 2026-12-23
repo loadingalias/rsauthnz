@@ -180,9 +180,7 @@ use crate::store::driver::{Plan, Stamp};
 use crate::store::journal::{Anchor, Role};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{
-    self, Audit, Change, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery,
-};
+use crate::transition::{self, Audit, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery};
 
 pub mod enroll;
 
@@ -364,8 +362,7 @@ impl Authority {
         limits: Limits,
     ) -> Result<Self, Failure<S::Error>> {
         let key = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
-        let profile = credential::Profile::new(key.clone(), id.clone(), grant.origin.clone(), cli(), limits)
-            .map_err(Error::Credential)?;
+        let profile = credential::Profile::new(key.clone(), id.clone(), grant.origin.clone(), cli(), limits)?;
         let authority = Self {
             retired: crate::retire::key(&id),
             id,
@@ -435,17 +432,15 @@ impl Authority {
         operation: OperationId,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         (*grant == self.grant).ok_or(Error::Grant)?;
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let issued = now.estimate().as_secs();
-        let expires = issued
-            .checked_add(LIFETIME.as_secs())
-            .ok_or(Error::Time(TimeError::Overflow))?;
+        let expires = issued.checked_add(LIFETIME.as_secs()).ok_or(TimeError::Overflow)?;
         let (value, identity) = cleared(|| {
             let value = Bootstrap::random(random);
             let identity = self.identity(&value);
             (value, identity)
         });
-        let value_data = encode(&[
+        let value_data = cbor::form([
             Value::Text(VALUE_FORM),
             administrator.to_cbor(),
             Value::Unsigned(issued),
@@ -463,20 +458,14 @@ impl Authority {
             Some(record) => self.log(record)?,
             None => Vec::new(),
         };
-        proposal
-            .read(dependency(&key, stored.as_ref()))
-            .map_err(Error::Transition)?;
         // The earlier value that is not consumed ends. A value that is gone was consumed, or a restore applied its end.
         if let Some(last) = log.last_mut().filter(|entry| entry.state == State::Open) {
             let current = value_key(&last.identity);
-            let record = read(store, &current).await?;
-            proposal
-                .read(dependency(&current, record.as_ref()))
-                .map_err(Error::Transition)?;
-            last.state = if record.is_some() {
-                proposal.change(Change::End(current)).map_err(Error::Transition)?;
+            last.state = if let Some(record) = read(store, &current).await? {
+                proposal.end(current, record.version)?;
                 State::Ended
             } else {
+                proposal.read(Dependency::Absent(current))?;
                 State::Consumed
             };
         }
@@ -495,32 +484,13 @@ impl Authority {
             state: State::Open,
         });
         let data = self.fit(&mut log, &live, now)?;
-        let version = self.next(stored.map(|record| record.version), &identity)?;
-        proposal
-            .change(Change::Write {
-                key,
-                version,
-                end: None,
-                data,
-            })
-            .map_err(Error::Transition)?;
+        let previous = stored.as_ref().map(|record| &record.version);
+        proposal.write(key, previous, self.next(previous, &identity)?, None, data)?;
         // The record has no end of the store: only an issue or a consumption ends it, each with a journal entry.
         let key = value_key(&identity);
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
         let version = self.version(&[1]);
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: None,
-                data: value_data.into_boxed_slice(),
-            })
-            .map_err(Error::Transition)?;
-        proposal
-            .prepare(Prepared::new(cleared(|| value.text())?, key, version))
-            .map_err(Error::Transition)?;
+        proposal.write(key.clone(), None, version.clone(), None, value_data)?;
+        proposal.prepare(Prepared::new(cleared(|| value.text())?, key, version))?;
         Ok((proposal, Plan::default()))
     }
 
@@ -551,7 +521,7 @@ impl Authority {
         serial: Serial,
         now: Reading,
     ) -> Result<Pending<'_>, Failure<S::Error>> {
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let identity = cleared(|| self.identity(value));
         let key = value_key(&identity);
         let record = read(store, &key).await?.ok_or(Error::Unknown)?;
@@ -563,10 +533,7 @@ impl Authority {
         if self.bound(store, &administrator, now).await?.is_some() {
             return Err(Error::Bound.into());
         }
-        let expires = now
-            .estimate()
-            .checked_add(CLI_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+        let expires = now.estimate().checked_add(CLI_LIFETIME).ok_or(TimeError::Overflow)?;
         let claims = Claims::new(
             self.id.clone(),
             self.grant.origin.clone(),
@@ -575,8 +542,7 @@ impl Authority {
             serial,
             expires,
         );
-        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)
-            .map_err(Error::Credential)?;
+        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)?;
         Ok(Pending {
             authority: self,
             draft,
@@ -620,7 +586,7 @@ impl Authority {
         holder: &[u8; 2017],
         now: Reading,
     ) -> Result<Reissue, Failure<S::Error>> {
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let (.., held) = self.bound(store, administrator, now).await?.ok_or(Error::Unknown)?;
         (held.holder == crypto::sha256(holder)).ok_or(Error::Unknown)?;
         Ok(Reissue {
@@ -656,7 +622,7 @@ impl Authority {
         random: &mut ChaCha20Rng,
         operation: OperationId,
     ) -> Result<Offer, Failure<S::Error>> {
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let (binding, record, _) = self.bound(store, administrator, now).await?.ok_or(Error::NotEnrolled)?;
         let key = cli::key(&self.id, administrator);
         self.offer(
@@ -690,21 +656,17 @@ impl Authority {
         if let Some(pending) = &pending {
             let challenge = cli::challenge(pending, self.limits).ok_or(Error::Record)?;
             let end = pending.end.ok_or(Error::Record)?;
-            if now.latest().map_err(Error::Time)? < end {
+            if now.latest()? < end {
                 return Ok(Offer::Open(challenge));
             }
         }
         let mut proposal = self.proposal(operation, subject, CHALLENGE, Value::Null, now)?;
         if let Some(epoch) = epoch {
-            proposal.read(epoch).map_err(Error::Transition)?;
+            proposal.read(epoch)?;
         }
-        proposal
-            .read(Dependency::Version(binding, record.version))
-            .map_err(Error::Transition)?;
+        proposal.read(Dependency::Version(binding, record.version))?;
         let (challenge, version) = self.renew(&mut proposal, key.clone(), pending.as_ref(), now, random)?;
-        proposal
-            .prepare(Prepared::new(challenge.to_bytes().to_vec(), key, version))
-            .map_err(Error::Transition)?;
+        proposal.prepare(Prepared::new(challenge.to_bytes().to_vec(), key, version))?;
         Ok(Offer::New(proposal, Plan::default()))
     }
 
@@ -798,16 +760,9 @@ impl Authority {
                 .iter()
                 .find(|(key, _, held)| *key != actor && matches!(held.usable(now), Ok(true)))
                 .ok_or(Error::Transition(transition::Error::LastAnchor))?;
-            proposal
-                .read(Dependency::Version(survivor.clone(), record.version.clone()))
-                .map_err(Error::Transition)?;
+            proposal.read(Dependency::Version(survivor.clone(), record.version.clone()))?;
         }
-        proposal
-            .read(Dependency::Version(target.clone(), record.version.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .change(Change::End(target.clone()))
-            .map_err(Error::Transition)?;
+        proposal.end(target.clone(), record.version.clone())?;
         proposal.credential(("user", &unlink.administrator), "cli", "revoke");
         let held = live
             .into_iter()
@@ -841,11 +796,10 @@ impl Authority {
         now: Reading,
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Admission, Key), Failure<S::Error>> {
-        now.latest().map_err(Error::Time)?;
+        now.latest()?;
         let verified = self
             .profile
-            .verify(credential, now, &mut SignatureBudget::new(&self.limits))
-            .map_err(Error::Credential)?;
+            .verify(credential, now, &mut SignatureBudget::new(&self.limits))?;
         let claims = verified.claims();
         let Subject::Human(subject) = &claims.subject else {
             return Err(Error::NotEnrolled.into());
@@ -884,10 +838,8 @@ impl Authority {
         let pending = pending.ok_or(Error::Challenge)?;
         let challenge = cli::challenge(&pending, self.limits).ok_or(Error::Record)?;
         let end = pending.end.ok_or(Error::Record)?;
-        (challenge == call.challenge() && now.latest().map_err(Error::Time)? < end).ok_or(Error::Challenge)?;
-        let mut evidence = verified
-            .possession(proof, call.binding(), now, &mut SignatureBudget::new(&self.limits))
-            .map_err(Error::Credential)?;
+        (challenge == call.challenge() && now.latest()? < end).ok_or(Error::Challenge)?;
+        let mut evidence = verified.possession(proof, call.binding(), now, &mut SignatureBudget::new(&self.limits))?;
         // A retired algorithm of the CLI key or of the issuer key admits no call.
         let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         evidence.retirement(&retired, None).map_err(Error::Retired)?;
@@ -897,19 +849,13 @@ impl Authority {
         let request = Value::Bytes(call.binding());
         let mut proposal = self.proposal(call.operation().clone(), subject, action, request, now)?;
         if let Some(epoch) = epoch {
-            proposal.read(epoch).map_err(Error::Transition)?;
+            proposal.read(epoch)?;
         }
-        proposal
-            .read(retired.dependency(self.retired.clone()))
-            .map_err(Error::Transition)?;
-        proposal
-            .read(Dependency::Version(binding.clone(), record.version))
-            .map_err(Error::Transition)?;
+        proposal.read(retired.dependency(self.retired.clone()))?;
+        proposal.read(Dependency::Version(binding.clone(), record.version))?;
         proposal.until(end.min(claims.expires));
         let (next, version) = self.renew(&mut proposal, key.clone(), Some(&pending), now, random)?;
-        proposal
-            .prepare(Prepared::new(next.to_bytes().to_vec(), key, version))
-            .map_err(Error::Transition)?;
+        proposal.prepare(Prepared::new(next.to_bytes().to_vec(), key, version))?;
         let admitted = Admitted {
             subject: subject.clone(),
             holder,
@@ -975,12 +921,12 @@ impl Authority {
 
     /// The SHA-256 digest of the canonical CBOR form of the authority.
     fn digest(&self) -> [u8; 32] {
-        crypto::sha256(&encode(&[self.id.to_cbor()]))
+        crypto::sha256(&cbor::form([self.id.to_cbor()]))
     }
 
     /// The key of the record of the authority: [`Kind::Local`] with the digest of the authority.
     fn key(&self) -> Key {
-        Kind::Local.key(&self.digest()).expect("a key of 33 bytes is valid")
+        Kind::Local.hash_key(&self.digest())
     }
 
     /// The prefix of the administrator bindings of the authority: [`Kind::Administrator`] with the digest of the
@@ -992,7 +938,7 @@ impl Authority {
     /// The prefix of the bindings of `administrator`: the prefix of the authority, then the SHA-256 digest of the
     /// authority and the administrator.
     fn named(&self, administrator: &Id<Human>) -> Key {
-        let digest = crypto::sha256(&encode(&[self.id.to_cbor(), administrator.to_cbor()]));
+        let digest = crypto::sha256(&cbor::form([self.id.to_cbor(), administrator.to_cbor()]));
         store::prefix(Kind::Administrator, &[self.digest(), digest].concat())
     }
 
@@ -1090,7 +1036,7 @@ impl Authority {
     /// `expires` the end of the CLI credential in whole seconds, `holder` the SHA-256 digest of its `cnf` key, and
     /// `protected` and `payload` the credential without its signature.
     fn binding_form(&self, issue: &Entry, expires: u64, holder: &[u8; 32], unsigned: &Unsigned) -> Box<[u8]> {
-        encode(&[
+        cbor::form([
             Value::Text(BINDING_FORM),
             issue.to_cbor(),
             self.grant.owner.to_cbor(),
@@ -1102,7 +1048,6 @@ impl Authority {
             Value::Bytes(unsigned.protected()),
             Value::Bytes(unsigned.payload()),
         ])
-        .into_boxed_slice()
     }
 
     /// The identity of `value`: the SHA-256 digest of the canonical CBOR form `["rsauthnz.local.bootstrap.1",
@@ -1122,18 +1067,11 @@ impl Authority {
         AuthorityVersion::new(self.id.clone(), coordinate).expect("each coordinate of this module is valid")
     }
 
-    /// The next version of the record of the authority after `read`: a counter, then the identity of the new value.
-    /// The identity makes each version unique, so a proposal from before a restore never finds an equal version of
-    /// another state.
-    fn next(&self, read: Option<AuthorityVersion>, identity: &[u8; 32]) -> Result<AuthorityVersion, Error> {
-        let count = match read {
-            Some(version) => {
-                let count = version.coordinate().first_chunk::<8>().ok_or(Error::Record)?;
-                u64::from_be_bytes(*count).checked_add(1).ok_or(Error::Record)?
-            }
-            None => 1,
-        };
-        Ok(self.version(&[count.to_be_bytes().as_slice(), identity].concat()))
+    /// The next version of the record of the authority after `read`, with the identity `identity` of the new value.
+    fn next(&self, read: Option<&AuthorityVersion>, identity: &[u8; 32]) -> Result<AuthorityVersion, Error> {
+        let count = read.map_or(Some(0), AuthorityVersion::count);
+        let count = count.and_then(|count| count.checked_add(1)).ok_or(Error::Record)?;
+        Ok(AuthorityVersion::counted(self.id.clone(), count, identity))
     }
 
     /// Adds to `proposal` the read of the challenge record `key`, which is `pending` in the store, and the write of a
@@ -1150,21 +1088,11 @@ impl Authority {
         let end = now
             .estimate()
             .checked_add(cli::CHALLENGE_LIFETIME)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+            .ok_or(TimeError::Overflow)?;
         let challenge = Challenge::random(random);
-        let version = self.next(
-            pending.map(|record| record.version.clone()),
-            &crypto::sha256(&challenge.to_bytes()),
-        )?;
-        proposal.read(dependency(&key, pending)).map_err(Error::Transition)?;
-        proposal
-            .change(Change::Write {
-                key,
-                version: version.clone(),
-                end: Some(end),
-                data: cli::record(challenge),
-            })
-            .map_err(Error::Transition)?;
+        let previous = pending.map(|record| &record.version);
+        let version = self.next(previous, &crypto::sha256(&challenge.to_bytes()))?;
+        proposal.write(key, previous, version.clone(), Some(end), cli::record(challenge))?;
         Ok((challenge, version))
     }
 
@@ -1178,11 +1106,7 @@ impl Authority {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, Error> {
-        let audit = Audit {
-            actor: Principal::Human(actor.clone()),
-            action: Id::new("rsauthnz", action).expect("each action of this module is a valid identifier"),
-            time: now,
-        };
+        let audit = Audit::of(Principal::Human(actor.clone()), action, now);
         let request = Value::Array(vec![self.id.to_cbor(), request]);
         Proposal::new(operation, audit, &request, self.limits).map_err(Error::Transition)
     }
@@ -1311,33 +1235,25 @@ impl Pending<'_> {
         let request = Value::Array(vec![Value::Bytes(&self.issue.identity), Value::Bytes(&self.holder)]);
         let mut proposal = authority.proposal(operation, &self.issue.administrator, CONSUME, request, self.now)?;
         let (value, version) = self.value;
-        proposal
-            .read(Dependency::Version(value.clone(), version))
-            .map_err(Error::Transition)?;
-        proposal.change(Change::End(value)).map_err(Error::Transition)?;
+        proposal.end(value, version)?;
         proposal.until(Duration::from_secs(self.issue.expires));
-        self.draft.record(&mut proposal).map_err(Error::Transition)?;
+        self.draft.record(&mut proposal)?;
         let key = authority.binding(&self.issue.administrator, self.serial);
-        proposal
-            .read(Dependency::Absent(key.clone()))
-            .map_err(Error::Transition)?;
         // The version is the serial, so a binding of the same administrator after an unlink has a later version than
         // the end entry of the unlink. The binding keeps the issue of the value, so a restore that keeps the binding
         // keeps the issue in the report. It ends with its credential, so expiry removes it.
         let data = authority.binding_form(&self.issue, self.expires, &self.holder, self.draft.unsigned());
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: authority.version(&self.serial.0.to_bytes()),
-                end: Some(Duration::from_secs(self.expires)),
-                data,
-            })
-            .map_err(Error::Transition)?;
+        proposal.write(
+            key.clone(),
+            None,
+            authority.version(&self.serial.0.to_bytes()),
+            Some(Duration::from_secs(self.expires)),
+            data,
+        )?;
         let credential = self
             .draft
-            .finish(signature, &mut SignatureBudget::new(&authority.limits))
-            .map_err(Error::Credential)?;
-        proposal.prepare(credential).map_err(Error::Transition)?;
+            .finish(signature, &mut SignatureBudget::new(&authority.limits))?;
+        proposal.prepare(credential)?;
         proposal.credential(("user", &self.issue.administrator), "cli", "create");
         let plan = Plan {
             anchors: vec![(key, Role::Administrator(authority.id.clone()))],
@@ -1608,6 +1524,8 @@ pub enum Error {
     Redirect,
 }
 
+crate::store::converts!(Error: Time(TimeError), Credential(credential::Error), Transition(transition::Error));
+
 impl Recover for Error {
     /// Read the current state again when the challenge or the enrollment request changes.
     fn recovery(&self) -> Recovery {
@@ -1688,7 +1606,7 @@ impl Binding {
     /// Whether its CLI credential is valid at each time that `now` permits: a binding whose credential can be past its
     /// end is no administrator.
     fn usable(&self, now: Reading) -> Result<bool, Error> {
-        Ok(now.latest().map_err(Error::Time)? < Duration::from_secs(self.expires))
+        Ok(now.latest()? < Duration::from_secs(self.expires))
     }
 }
 
@@ -1760,26 +1678,12 @@ impl Entry {
 
 /// The key of the value record of the value with `identity`.
 fn value_key(identity: &[u8; 32]) -> Key {
-    Kind::Bootstrap.key(identity).expect("a key of 33 bytes is valid")
-}
-
-/// The read of `key` as a dependency: its version, or its absence.
-fn dependency(key: &Key, record: Option<&Record>) -> Dependency {
-    record.map_or_else(
-        || Dependency::Absent(key.clone()),
-        |record| Dependency::Version(key.clone(), record.version.clone()),
-    )
+    Kind::Bootstrap.hash_key(identity)
 }
 
 /// Whether a value that ends at `expires`, in whole seconds, can be past its end at `now`.
 fn expired(now: Reading, expires: u64) -> Result<bool, Error> {
-    Ok(now.latest().map_err(Error::Time)? >= Duration::from_secs(expires))
-}
-
-/// The canonical CBOR form of the array `items`.
-fn encode(items: &[Value<'_>]) -> Vec<u8> {
-    cbor::encode(&Value::Array(items.to_vec()), Limits::FORM)
-        .expect("the forms of this module have no map and no simple value")
+    Ok(now.latest()? >= Duration::from_secs(expires))
 }
 
 /// The keyed read of `key`.

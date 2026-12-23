@@ -274,7 +274,7 @@ impl Claims {
         let target = htu.split(['?', '#']).next().unwrap_or_default();
         (target == uri).ok_or(Error::Uri)?;
         let issued = Duration::from_secs(iat);
-        fresh(issued, now.latest().map_err(Error::Time)?).ok_or(Error::Window)?;
+        fresh(issued, now.latest()?).ok_or(Error::Window)?;
         if let Some(token) = token {
             let digest = crypto::sha256(token.as_bytes());
             let mut expected = [0; 43];
@@ -316,6 +316,8 @@ pub enum Error {
     /// The custody refused the signature of a proof. The error gives the cause.
     Custody(custody::Error),
 }
+
+crate::store::converts!(Error: Time(TimeError), Custody(custody::Error));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

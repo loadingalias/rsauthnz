@@ -140,7 +140,6 @@
 //! [`local::Admitted::next`]: crate::local::Admitted::next
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
@@ -290,11 +289,10 @@ pub async fn prove(
     random: &mut ChaCha20Rng,
 ) -> Result<Vec<u8>, Error> {
     let key = handle.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
-    let draft = ProofDraft::new(&key, credential, audience, &call.binding, now).map_err(Error::Credential)?;
+    let draft = ProofDraft::new(&key, credential, audience, &call.binding, now)?;
     let signature = custody
         .sign(handle, handle.algorithm(), &draft.to_be_signed(), random)
-        .await
-        .map_err(Error::Custody)?;
+        .await?;
     // A composite signature costs two checks: the budget of the default limits.
     draft
         .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
@@ -305,14 +303,14 @@ pub async fn prove(
 /// digest of the canonical CBOR form `["rsauthnz.cli.challenge.1", issuer, subject]`. A restore ends each record of the
 /// kind, so a challenge from before a restore refuses after it.
 pub(crate) fn key(issuer: &Id<Authority>, subject: &Id<Human>) -> Key {
-    Kind::SignIn.form_key(&[Value::Text(CHALLENGE_FORM), issuer.to_cbor(), subject.to_cbor()])
+    Kind::SignIn.form_key([Value::Text(CHALLENGE_FORM), issuer.to_cbor(), subject.to_cbor()])
 }
 
 /// The key of the challenge record of the CLI binding `binding` of an account from `issuer`: [`Kind::SignIn`] with the
 /// SHA-256 digest of the canonical CBOR form `["rsauthnz.cli.challenge.1", issuer, binding]`. An account can have
 /// several CLIs, so each binding has its own record.
 pub(crate) fn binding_key(issuer: &Id<Authority>, binding: &Key) -> Key {
-    Kind::SignIn.form_key(&[
+    Kind::SignIn.form_key([
         Value::Text(CHALLENGE_FORM),
         issuer.to_cbor(),
         Value::Bytes(binding.as_bytes()),
@@ -322,10 +320,7 @@ pub(crate) fn binding_key(issuer: &Id<Authority>, binding: &Key) -> Key {
 /// The form of a challenge record: `["rsauthnz.cli.challenge.1", challenge]`. The end of the record is the end of the
 /// challenge.
 pub(crate) fn record(challenge: Challenge) -> Box<[u8]> {
-    let form = Value::Array(vec![Value::Text(CHALLENGE_FORM), Value::Bytes(&challenge.0)]);
-    cbor::encode(&form, Limits::FORM)
-        .expect("the form has no map and no simple value")
-        .into_boxed_slice()
+    cbor::form([Value::Text(CHALLENGE_FORM), Value::Bytes(&challenge.0)])
 }
 
 /// The challenge of the challenge record `record`, or `None` for another form within `limits`.
@@ -351,6 +346,8 @@ pub enum Error {
     /// of the handle. A refused signature shows a fault of custody or another key.
     Credential(credential::Error),
 }
+
+crate::store::converts!(Error: Custody(custody::Error), Credential(credential::Error));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

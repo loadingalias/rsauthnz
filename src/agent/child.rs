@@ -7,8 +7,8 @@
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use super::{Agents, Anchor, CHILD, Error, Failure, Holder, Identity, KEY_BYTES, Route, encode, name_valid, read};
-use crate::cbor::Value;
+use super::{Agents, Anchor, CHILD, Error, Failure, Holder, Identity, KEY_BYTES, Route, name_valid, read};
+use crate::cbor::{self, Value};
 use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
 use crate::credential;
 use crate::crypto::{self, Algorithm};
@@ -18,7 +18,7 @@ use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{self, Record, Store};
 use crate::time::Reading;
-use crate::transition::{Change, Dependency, OperationId, Proposal};
+use crate::transition::{Dependency, OperationId, Proposal};
 
 /// The first item of the statement of the enrollment of a child, and the domain of its operation identity.
 const CHILD_FORM: &str = "rsauthnz.agent.child.1";
@@ -43,7 +43,7 @@ pub fn child_statement(
     name: &str,
     draft: &Draft<'_>,
 ) -> Vec<u8> {
-    encode(&[
+    cbor::form([
         Value::Text(CHILD_FORM),
         authority.to_cbor(),
         parent.to_cbor(),
@@ -54,6 +54,7 @@ pub fn child_statement(
         Value::Unsigned(draft.deadline.as_secs()),
         draft.allowance.map_or(Value::Null, Allowance::form),
     ])
+    .into_vec()
 }
 
 /// The bytes that the proof of the end of a child binds ([`ChildEnd::proof`]): the canonical CBOR form
@@ -62,12 +63,13 @@ pub fn child_statement(
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn end_statement(authority: &Id<Authority>, parent: &Id<Agent>, child: &Id<Agent>) -> Vec<u8> {
-    encode(&[
+    cbor::form([
         Value::Text(END_FORM),
         authority.to_cbor(),
         parent.to_cbor(),
         child.to_cbor(),
     ])
+    .into_vec()
 }
 
 /// The enrollment of a child by its parent ([`Agents::child`]).
@@ -145,8 +147,8 @@ impl Agents {
     ) -> Result<(Proposal, Plan, Identity, Grant), Failure<S::Error>> {
         name_valid(child.name)?;
         let grants = self.grants();
-        let deadline = grants.deadline(&child.draft, now).map_err(Error::Grant)?;
-        let latest = now.latest().map_err(Error::Time)?;
+        let deadline = grants.deadline(&child.draft, now)?;
+        let latest = now.latest()?;
         let statement = child_statement(&self.authority, child.parent, child.key, child.name, &child.draft);
         let (parent, identity) = self
             .parent(store, child.parent, &statement, child.nonce, child.proof)
@@ -191,21 +193,14 @@ impl Agents {
             now,
         )?;
         proposal.attribute(owner.clone());
-        let parent_reads = [
-            Dependency::Version(self.agent_key(child.parent), identity.version),
-            Dependency::Version(grant_key, grant.version),
-        ];
-        for read in parent_reads {
-            proposal.read(read).map_err(Error::Transition)?;
-        }
+        proposal.read(Dependency::Version(self.agent_key(child.parent), identity.version))?;
+        proposal.read(Dependency::Version(grant_key, grant.version))?;
         for ((link, record), key) in parsed.chain.iter().zip(chain).zip(&keys) {
             let record = record.as_ref().ok_or(Error::Grant(grant::Error::NoGrant))?;
             let ancestor = Grant::parse(record, self.limits).ok_or(Error::Record)?;
             (ancestor.agent == link.agent && ancestor.revision == link.revision)
                 .ok_or(Error::Grant(grant::Error::Revision))?;
-            proposal
-                .read(Dependency::Version(key.clone(), record.version.clone()))
-                .map_err(Error::Transition)?;
+            proposal.read(Dependency::Version(key.clone(), record.version.clone()))?;
         }
         // A slot is free with no record, or with a record of a child of an earlier revision, which its change ended.
         let free = slot_records.chunks(2).position(|pair| {
@@ -231,25 +226,18 @@ impl Agents {
             version: self.version(1, &crypto::sha256(child.key)),
             anchor: anchor.version.clone(),
         };
-        self.bind(&mut proposal, &enrolled, Route::Child, &Anchor::Current(anchor.version))
-            .map_err(Error::Transition)?;
+        self.bind(&mut proposal, &enrolled, Route::Child, &Anchor::Current(anchor.version))?;
         let decided = Decided::child(&child.draft, deadline, &parsed, slot);
         let granted = self
             .first(store, &owner, &agent, &decided, now, driver, &mut proposal)
             .await?;
-        let key = &slots[usize::from(slot)];
-        let held = match held {
-            Some(record) => Dependency::Version(key.clone(), record.version.clone()),
-            None => Dependency::Absent(key.clone()),
-        };
-        proposal.read(held).map_err(Error::Transition)?;
-        let write = Change::Write {
-            key: key.clone(),
-            version: granted.version.clone(),
-            end: Some(granted.deadline),
-            data: grant::slot_record(parsed.revision, &agent),
-        };
-        proposal.change(write).map_err(Error::Transition)?;
+        proposal.write(
+            slots[usize::from(slot)].clone(),
+            held.as_ref().map(|record| &record.version),
+            granted.version.clone(),
+            Some(granted.deadline),
+            grant::slot_record(parsed.revision, &agent),
+        )?;
         Ok((proposal, Plan::default(), enrolled, granted))
     }
 
@@ -313,8 +301,7 @@ impl Agents {
         let key = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).map_err(|_| Error::Record)?;
         let audience = self.authority.to_string();
         let budget = &mut SignatureBudget::new(&self.limits);
-        credential::check_proof(&key, statement, &audience, proof, nonce, self.limits, budget)
-            .map_err(Error::Credential)?;
+        credential::check_proof(&key, statement, &audience, proof, nonce, self.limits, budget)?;
         Ok((identity, record))
     }
 }
@@ -322,11 +309,10 @@ impl Agents {
 /// The operation identity of the statement `form` of `parent` with `nonce`: the SHA-256 digest of `[form, authority,
 /// parent, nonce]`. A second send after a lost response is the same operation.
 fn operation(form: &str, authority: &Id<Authority>, parent: &Id<Agent>, nonce: &[u8; 32]) -> OperationId {
-    let form = encode(&[
+    OperationId::of([
         Value::Text(form),
         authority.to_cbor(),
         parent.to_cbor(),
         Value::Bytes(nonce),
-    ]);
-    OperationId::new(&crypto::sha256(&form)).expect("a digest of 32 bytes is a valid operation identity")
+    ])
 }

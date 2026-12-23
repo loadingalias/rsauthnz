@@ -41,7 +41,7 @@ use crate::store::driver::{self, Driver, Plan};
 use crate::store::journal::Role;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Change, Dependency, Key, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
 /// The first item of the record form of a retired set, and the domain of its key.
 const FORM: &str = "rsauthnz.retired.1";
@@ -151,10 +151,7 @@ impl Retired {
 
     /// The dependency of a proposal that read the set of `key`: its version, or its absence.
     pub(crate) fn dependency(&self, key: Key) -> Dependency {
-        match &self.version {
-            Some(version) => Dependency::Version(key, version.clone()),
-            None => Dependency::Absent(key),
-        }
+        Dependency::at(key, self.version.as_ref())
     }
 
     /// The set of the record `record`, `["rsauthnz.retired.1", [[primitive, compromise], ...]]` with the number of each
@@ -244,9 +241,7 @@ impl Retired {
                 .map(|(kid, compromise)| Value::Array(vec![Value::Bytes(kid), Value::Unsigned(compromise.as_secs())]));
             form.push(Value::Array(keys.collect()));
         }
-        cbor::encode(&Value::Array(form), Limits::FORM)
-            .expect("the form has no map and no simple value")
-            .into_boxed_slice()
+        cbor::form(form)
     }
 
     /// Adds to `proposal` the write of this set at `key`, the key of the set of `authority`, after its read at the
@@ -259,24 +254,10 @@ impl Retired {
         plan: &mut Plan,
         driver: &mut Driver,
     ) -> Result<(), Error> {
-        let serial = match &self.version {
-            Some(version) => {
-                plan.replaced.push(key.clone());
-                driver.allocate_after(version)
-            }
-            None => driver.allocate(),
-        };
-        let serial = serial.map_err(Error::Driver)?;
-        let version =
-            AuthorityVersion::new(authority.clone(), &serial.to_bytes()).expect("a coordinate of 16 bytes is valid");
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version,
-                end: None,
-                data: self.form(),
-            })
-            .map_err(Error::Transition)?;
+        let previous = self.version.as_ref();
+        let version = driver.allocate_after(previous)?.version(authority.clone());
+        proposal.write(key.clone(), previous, version, None, self.form())?;
+        plan.replaced.extend(previous.map(|_| key.clone()));
         plan.anchors.push((key, Role::Authority(authority.clone())));
         Ok(())
     }
@@ -289,7 +270,7 @@ impl Retired {
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn key(authority: &Id<Authority>) -> Key {
-    Kind::Retired.form_key(&[Value::Text(FORM), authority.to_cbor()])
+    Kind::Retired.form_key([Value::Text(FORM), authority.to_cbor()])
 }
 
 /// The retired set of the record `record` of the key of [`key`], as a read gives it: the empty set for no record.
@@ -356,7 +337,7 @@ impl Retirements {
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         (operator.permit().action == action()).ok_or(Error::Scope)?;
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let retirement = Retirement {
             compromise: retirement.compromise.map(|time| Duration::from_secs(time.as_secs())),
             ..retirement
@@ -385,12 +366,9 @@ impl Retirements {
                 .compromise
                 .map_or(Value::Null, |compromise| Value::Unsigned(compromise.as_secs())),
         ]);
-        let mut proposal =
-            Proposal::start(OperationId::random(random), audit, &request, self.limits).map_err(Error::Transition)?;
-        proposal
-            .read(retired.dependency(key.clone()))
-            .map_err(Error::Transition)?;
-        operator.gate(&mut proposal).map_err(Error::Transition)?;
+        let mut proposal = Proposal::start(OperationId::random(random), audit, &request, self.limits)?;
+        proposal.read(retired.dependency(key.clone()))?;
+        operator.gate(&mut proposal)?;
         let mut plan = Plan::default();
         retired.retirements.insert(at, retirement);
         proposal.event(
@@ -423,6 +401,8 @@ pub enum Error {
     /// The proposal refuses. The error gives the recovery.
     Transition(transition::Error),
 }
+
+crate::store::converts!(Error: Time(TimeError), Driver(driver::Error), Transition(transition::Error));
 
 impl Recover for Error {
     /// Read the set again after a change of it, and refuse each other cause.

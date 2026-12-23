@@ -13,7 +13,7 @@ use crate::cbor::Value;
 use crate::id::AuthorityVersion;
 use crate::oidc::{self, Target};
 use crate::store::{self, Kind, Store};
-use crate::transition::{Change, Dependency, Key, Proposal};
+use crate::transition::{Key, Proposal};
 
 #[derive(Clone, Debug)]
 pub(super) struct Provider {
@@ -88,7 +88,7 @@ impl Sessions {
     pub(super) fn index(
         &self,
         provider: &Provider,
-        (family, version, end): (&Key, &AuthorityVersion, Duration),
+        (family, previous, version, end): (&Key, Option<&AuthorityVersion>, &AuthorityVersion, Duration),
         token: Option<&SecretVec>,
         proposal: &mut Proposal,
         random: &mut ChaCha20Rng,
@@ -101,12 +101,7 @@ impl Sessions {
         };
         (data.len() <= self.limits.bytes).ok_or(Error::Capacity)?;
         for key in provider.keys(family) {
-            proposal.change(Change::Write {
-                key,
-                version: version.clone(),
-                end: Some(end),
-                data: core::mem::take(&mut data),
-            })?;
+            proposal.write(key, previous, version.clone(), Some(end), core::mem::take(&mut data))?;
         }
         Ok(())
     }
@@ -157,14 +152,11 @@ impl Sessions {
         let records = store::read_many(store, &families.iter().collect::<Vec<_>>())
             .await
             .map_err(Failure::Store)?;
-        let earliest = proposal.audit().time.earliest().map_err(Error::Time)?;
+        let earliest = proposal.audit().time.earliest()?;
         for (((key, entry), family), record) in page.into_iter().zip(families).zip(records) {
             // Expiry can remove the family and either index in separate steps.
             if entry.end.is_some_and(|end| end < earliest) {
-                proposal
-                    .read(Dependency::Version(key.clone(), entry.version))
-                    .map_err(Error::from)?;
-                proposal.change(Change::End(key)).map_err(Error::from)?;
+                proposal.end(key, entry.version)?;
                 continue;
             }
             let record = record.ok_or(Error::Ended)?;

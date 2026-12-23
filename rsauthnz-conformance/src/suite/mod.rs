@@ -66,9 +66,7 @@ use rsauthnz::store::{
     CrashInjection, Declaration, Journal, Kind, Profile, Record, Restore, Sequence, Store, audit_record,
 };
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{
-    Audit, Change, Dependency, Effect as Call, Intent, Key, Operation, OperationId, Outcome, Proposal,
-};
+use rsauthnz::transition::{Audit, Dependency, Effect as Call, Intent, Key, Operation, OperationId, Outcome, Proposal};
 
 /// The most effects of one run of the driver until it waits. A run of a case needs far fewer, so more effects show a
 /// binding that does not end a step, for example an expiry that always reports a full page.
@@ -621,13 +619,6 @@ impl Build {
         self
     }
 
-    fn change(mut self, change: Change) -> Self {
-        self.0
-            .change(change)
-            .expect("a proposal of the suite changes each record once, after its read");
-        self
-    }
-
     /// Commits only before `deadline` ([`Proposal::until`]).
     fn until(mut self, deadline: Duration) -> Self {
         self.0.until(deadline);
@@ -650,33 +641,35 @@ impl Build {
     }
 
     /// Reads the record `key` at version `at`, and ends it.
-    fn ends(self, key: &Key, at: u64) -> Self {
-        self.reads(key, at).change(Change::End(key.clone()))
+    fn ends(mut self, key: &Key, at: u64) -> Self {
+        self.0
+            .end(key.clone(), version(at))
+            .expect("a proposal of the suite changes each record once");
+        self
+    }
+
+    /// Reads the record `key` at version `from`, or its absence, and writes it at version `to` with `end`.
+    fn write(mut self, key: &Key, from: Option<u64>, to: u64, end: Option<Duration>) -> Self {
+        let from = from.map(version);
+        self.0
+            .write(key.clone(), from.as_ref(), version(to), end, DATA.into())
+            .expect("a proposal of the suite changes each record once, to a later version");
+        self
     }
 
     /// Reads the absence of the record `key`, and writes it at version `at` with `end`.
     fn writes_until(self, key: &Key, at: u64, end: Option<Duration>) -> Self {
-        self.lacks(key).change(Change::Write {
-            key: key.clone(),
-            version: version(at),
-            end,
-            data: DATA.into(),
-        })
+        self.write(key, None, at, end)
     }
 
     /// Reads the absence of the record `key`, and writes it at version `at` with no end.
     fn writes(self, key: &Key, at: u64) -> Self {
-        self.writes_until(key, at, None)
+        self.write(key, None, at, None)
     }
 
     /// Reads the record `key` at version `from`, and writes it at version `to`.
     fn replaces(self, key: &Key, from: u64, to: u64) -> Self {
-        self.reads(key, from).change(Change::Write {
-            key: key.clone(),
-            version: version(to),
-            end: None,
-            data: DATA.into(),
-        })
+        self.write(key, Some(from), to, None)
     }
 
     /// Adds an intent of a notification.

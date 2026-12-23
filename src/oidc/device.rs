@@ -66,7 +66,7 @@ impl RelyingParty {
             token: endpoints.token.clone(),
             issuer: issuer.id.clone(),
             client: issuer.client_id.clone(),
-            start: now.earliest().map_err(Error::Time)?,
+            start: now.earliest()?,
             state: binding.value(STATE),
         };
         Ok((
@@ -178,7 +178,7 @@ impl DeviceRequest {
         now: Reading,
     ) -> Result<Device, Error> {
         (binding.value(STATE) == self.state).ok_or(Error::State)?;
-        let fetched = fetched.map_err(Error::Fetch)?;
+        let fetched = fetched?;
         self.request.check(fetched.presented)?;
         (fetched.status == 200).ok_or(Error::DeviceUnavailable)?;
         let reply = Reply::read(fetched.body)?;
@@ -186,10 +186,7 @@ impl DeviceRequest {
         (!uri.contains(['?', '\\'])).ok_or(Error::Malformed)?;
         let uri = address(&uri, Part::Endpoint).map_err(|_| Error::Malformed)?;
         let expires = Duration::from_secs(reply.expires.ok_or(Error::Malformed)?).min(LOGIN_LIFETIME);
-        let end = self
-            .start
-            .checked_add(expires)
-            .ok_or(Error::Time(TimeError::Overflow))?;
+        let end = self.start.checked_add(expires).ok_or(TimeError::Overflow)?;
         let interval = reply.interval.map_or(STEP, Duration::from_secs);
         (!interval.is_zero()).ok_or(Error::Malformed)?;
         let next = schedule(now, interval, end)?;
@@ -227,8 +224,7 @@ impl DeviceRequest {
 }
 
 fn schedule(now: Reading, interval: Duration, end: Duration) -> Result<Duration, Error> {
-    now.latest()
-        .map_err(Error::Time)?
+    now.latest()?
         .checked_add(interval)
         .filter(|next| *next < end)
         .ok_or(Error::Expired)
@@ -287,8 +283,8 @@ impl Device {
 
     pub(crate) fn due(&self, now: Reading) -> Result<bool, Error> {
         let next = self.next.ok_or(Error::Requested)?;
-        (now.latest().map_err(Error::Time)? < self.end).ok_or(Error::Expired)?;
-        Ok(now.earliest().map_err(Error::Time)? >= next)
+        (now.latest()? < self.end).ok_or(Error::Expired)?;
+        Ok(now.earliest()? >= next)
     }
 
     /// Reserve one poll when due. An early call gives `None`. Dropping the poll stops the login.
@@ -360,10 +356,10 @@ impl DevicePoll<'_> {
     /// [`Error::Provider`] for denial, [`Error::Expired`] at expiry, and the fetch and token errors of [`super::Exchange::finish`].
     pub fn finish(&mut self, fetched: Result<Fetched<'_>, FetchError>, now: Reading) -> Result<Option<SignIn>, Error> {
         let transaction = self.transaction.take().ok_or(Error::Requested)?;
-        let fetched = fetched.map_err(Error::Fetch)?;
+        let fetched = fetched?;
         let device = &mut self.device;
         device.grant.check(fetched.presented)?;
-        (now.latest().map_err(Error::Time)? < device.end).ok_or(Error::Expired)?;
+        (now.latest()? < device.end).ok_or(Error::Expired)?;
         if fetched.status == 400 {
             match refusal(fetched.body, "error").as_deref() {
                 Some("authorization_pending") => {}

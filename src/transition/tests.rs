@@ -8,7 +8,7 @@ use core::cell::RefCell;
 use core::time::Duration;
 
 use super::{
-    Audit, Change, Dependency, Effect, Ended, Error, Intent, Key, Operation, OperationId, Outcome, Prepared, Proposal,
+    Audit, Dependency, Effect, Ended, Error, Intent, Key, Operation, OperationId, Outcome, Prepared, Proposal,
     Recover as _, Recovery, State,
 };
 use crate::authz::{self, Permit, Policy, Request, Requirements};
@@ -207,13 +207,8 @@ fn enroll(state: &Current, evidence: &Evidence) -> Result<Proposal, Error> {
     for record in [&invitation, &account, &credential, &invitation] {
         proposal.read(state.read(record))?;
     }
-    proposal.change(Change::End(invitation))?;
-    proposal.change(Change::Write {
-        key: credential,
-        version: version("auth", 1),
-        end: None,
-        data: Box::new(*b"credential"),
-    })?;
+    proposal.end(invitation, version("auth", 3))?;
+    proposal.write(credential, None, version("auth", 1), None, Box::new(*b"credential"))?;
     Ok(proposal)
 }
 
@@ -249,49 +244,46 @@ fn a_proposal_lists_every_read_dependency_of_its_decision() {
     assert_eq!(proposal.dependencies(), reads.as_slice());
 }
 
-/// A change needs a read that allows it. Thus two consumptions of one value cannot both commit, a creation cannot
-/// replace a record, and a write cannot make an earlier version current again.
+/// A change brings the read that the commit checks. Thus two consumptions of one value cannot both commit, a creation
+/// cannot replace a record, and a write cannot make an earlier version current again.
 #[test]
-fn a_change_needs_a_read_that_allows_it() {
-    let write = |name: &str, version| Change::Write {
-        key: key(name),
-        version,
-        end: None,
-        data: Box::new([]),
-    };
+fn a_change_reads_its_record_and_writes_a_later_version() {
+    let (new, session, ceremony) = (key("new"), key("session"), key("ceremony"));
+    let read = version("auth", 7);
     let mut proposal = proposal(b"op-1", human(), "session.renew", "s-1");
-    for read in [
-        Dependency::Absent(key("new")),
-        Dependency::Version(key("session"), version("auth", 7)),
-        Dependency::Version(key("ceremony"), version("auth", 3)),
-        Dependency::Policy(version("policy", 1)),
-    ] {
-        proposal.read(read).unwrap();
-    }
+    proposal
+        .read(Dependency::Version(session.clone(), read.clone()))
+        .unwrap();
+    let mut write = |previous: Option<&AuthorityVersion>, version| {
+        proposal.write(session.clone(), previous, version, None, Box::new([]))
+    };
 
-    for refused in [
-        // No read of the record.
-        Change::End(key("unread")),
-        write("unread", version("auth", 1)),
-        // An end of an absent record.
-        Change::End(key("new")),
-        // A write at the version that the proposal read, at an earlier one, or at one of another owner.
-        write("session", version("auth", 7)),
-        write("session", version("auth", 6)),
-        write("session", version("other", 8)),
-    ] {
-        assert_eq!(proposal.change(refused), Err(Error::Change));
+    // A creation of a record that the proposal read, and a write after another version of it.
+    assert_eq!(write(None, version("auth", 8)), Err(Error::Changed));
+    assert_eq!(
+        write(Some(&version("auth", 6)), version("auth", 8)),
+        Err(Error::Changed)
+    );
+    // A write at the version that the proposal read, at an earlier one, or at one of another owner.
+    for refused in [version("auth", 7), version("auth", 6), version("other", 8)] {
+        assert_eq!(write(Some(&read), refused), Err(Error::Change));
     }
+    assert_eq!(write(Some(&read), version("auth", 8)), Ok(()));
 
-    for allowed in [
-        write("new", version("auth", 1)),
-        write("session", version("auth", 8)),
-        Change::End(key("ceremony")),
-    ] {
-        proposal.change(allowed).unwrap();
-    }
+    proposal.end(ceremony.clone(), version("auth", 3)).unwrap();
+    proposal
+        .write(new.clone(), None, version("auth", 1), None, Box::new([]))
+        .unwrap();
     // A second change of one record.
-    assert_eq!(proposal.change(Change::End(key("session"))), Err(Error::Change));
+    assert_eq!(proposal.end(session.clone(), read.clone()), Err(Error::Change));
+    assert_eq!(
+        proposal.dependencies(),
+        [
+            Dependency::Version(session, read),
+            Dependency::Version(ceremony, version("auth", 3)),
+            Dependency::Absent(new),
+        ]
+    );
     assert_eq!(proposal.changes().len(), 3);
 }
 
@@ -351,14 +343,8 @@ fn debug_of_a_proposal_with_a_secret_field_shows_no_secret_bytes() {
         Limits::default(),
     )
     .unwrap();
-    proposal.read(Dependency::Absent(key("session"))).unwrap();
     proposal
-        .change(Change::Write {
-            key: key("session"),
-            version: version("auth", 1),
-            end: None,
-            data: SECRET.into(),
-        })
+        .write(key("session"), None, version("auth", 1), None, SECRET.into())
         .unwrap();
     proposal.intend(Intent::new(Effect::Provider, SECRET.into())).unwrap();
     proposal
@@ -389,26 +375,14 @@ fn debug_of_a_proposal_with_a_secret_field_shows_no_secret_bytes() {
 fn a_prepared_artifact_refuses_a_proposal_that_does_not_write_its_issuance_record() {
     let issued = || Prepared::new(b"credential 9".to_vec(), key("credential/9"), version("auth", 9));
     let mut unrelated = proposal(b"op-1", human(), "credential.issue", "repo:x");
-    unrelated.read(Dependency::Absent(key("credential/1"))).unwrap();
-    unrelated
-        .change(Change::Write {
-            key: key("credential/1"),
-            version: version("auth", 1),
-            end: None,
-            data: Box::new(*b"serial 1"),
-        })
-        .unwrap();
+    let write = |proposal: &mut Proposal, name, n| {
+        let data = Box::new(*b"serial");
+        proposal.write(key(name), None, version("auth", n), None, data).unwrap();
+    };
+    write(&mut unrelated, "credential/1", 1);
     assert_eq!(unrelated.prepare(issued()), Err(Error::Prepared));
     // The control: the proposal that writes the issuance record at its version takes the artifact once.
-    unrelated.read(Dependency::Absent(key("credential/9"))).unwrap();
-    unrelated
-        .change(Change::Write {
-            key: key("credential/9"),
-            version: version("auth", 9),
-            end: None,
-            data: Box::new(*b"serial 9"),
-        })
-        .unwrap();
+    write(&mut unrelated, "credential/9", 9);
     assert_eq!(unrelated.prepare(issued()), Ok(()));
     assert_eq!(unrelated.prepare(issued()), Err(Error::Prepared));
 }

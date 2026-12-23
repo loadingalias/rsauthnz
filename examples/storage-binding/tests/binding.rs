@@ -20,7 +20,7 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Body, Floor, Mark};
 use rsauthnz::store::{Commit, Instance, Journal, JournalWrite, Kind, Restore, Retention, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
+use rsauthnz::transition::{Audit, Key, OperationId, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::{self, Case, Report, Subject as _};
 use storage_binding::{Error, Files, INSTANCE_FILE, JOURNAL_FILE, STORE_FILE};
@@ -227,15 +227,9 @@ fn write(key: &Key) -> Proposal {
     let operation = OperationId::new(b"op-1").expect("a short operation identity is valid");
     let mut proposal =
         Proposal::new(operation, audit, &Value::Null, Limits::default()).expect("a null request has a form");
-    let change = Change::Write {
-        key: key.clone(),
-        version: AuthorityVersion::new(Id::new("acme", "auth").expect(VALID), &[1]).expect(VALID),
-        end: None,
-        data: (*b"record").into(),
-    };
+    let version = AuthorityVersion::new(Id::new("acme", "auth").expect(VALID), &[1]).expect(VALID);
     proposal
-        .read(Dependency::Absent(key.clone()))
-        .and_then(|()| proposal.change(change))
-        .expect("the proposal reads the absence of its one write");
+        .write(key.clone(), None, version, None, (*b"record").into())
+        .expect("a proposal takes its first write");
     proposal
 }

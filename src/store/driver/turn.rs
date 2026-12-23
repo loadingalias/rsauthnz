@@ -17,7 +17,7 @@ use crate::id::{AuthorityVersion, Id};
 use crate::limits::Limits;
 use crate::store::{Kind, Record};
 use crate::time::Reading;
-use crate::transition::{Change, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Dependency, Key, OperationId, Proposal};
 
 /// The first item of the CBOR form of a turn record. Its number changes with the form.
 const FORM: &str = "rsauthnz.store.turn.1";
@@ -75,7 +75,7 @@ impl Turn {
 
     /// The record form: the CBOR array `[form, operation, attempt, phase, [seconds, nanoseconds], keys]`.
     pub(super) fn form(&self) -> Box<[u8]> {
-        let form = Value::Array(vec![
+        cbor::form([
             Value::Text(FORM),
             Value::Bytes(self.operation.as_bytes()),
             Value::Bytes(self.attempt.as_bytes()),
@@ -85,10 +85,7 @@ impl Turn {
                 Value::Unsigned(u64::from(self.time.subsec_nanos())),
             ]),
             Value::Array(self.keys.iter().map(|key| Value::Bytes(key.as_bytes())).collect()),
-        ]);
-        cbor::encode(&form, Limits::FORM)
-            .expect("the turn form has no map and no simple value")
-            .into_boxed_slice()
+        ])
     }
 
     /// The turn of the stored record `record`, or `None` for another form, or for a version that is not the version of
@@ -151,14 +148,8 @@ pub(super) fn reserve(turn: &Turn, now: Reading, limits: Limits) -> Option<Propo
     let outcome = Kind::Outcome.key(turn.operation.as_bytes()).ok()?;
     proposal.read(Dependency::Absent(outcome)).ok()?;
     for key in &turn.keys {
-        proposal.read(Dependency::Absent(key.clone())).ok()?;
         proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: turn.version(),
-                end: None,
-                data: turn.form(),
-            })
+            .write(key.clone(), None, turn.version(), None, turn.form())
             .ok()?;
     }
     Some(proposal)
@@ -170,14 +161,14 @@ pub(super) fn retire(id: OperationId, turn: &Turn, now: Reading, limits: Limits)
     let retired = turn.with(Phase::Retired);
     let mut proposal = record::proposal(id, record::TURN, now, limits);
     for key in &turn.keys {
-        proposal.read(Dependency::Version(key.clone(), turn.version())).ok()?;
         proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: retired.version(),
-                end: None,
-                data: retired.form(),
-            })
+            .write(
+                key.clone(),
+                Some(&turn.version()),
+                retired.version(),
+                None,
+                retired.form(),
+            )
             .ok()?;
     }
     Some(proposal)
@@ -194,8 +185,7 @@ pub(super) fn release(
     let mut proposal = record::proposal(id, record::TURN, now, limits);
     let held = turn.keys.iter().map(|key| (key, turn.version()));
     for (key, version) in held.chain(intents.iter().map(|(key, version)| (key, version.clone()))) {
-        proposal.read(Dependency::Version(key.clone(), version)).ok()?;
-        proposal.change(Change::End(key.clone())).ok()?;
+        proposal.end(key.clone(), version).ok()?;
     }
     Some(proposal)
 }

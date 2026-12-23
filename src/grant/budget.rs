@@ -158,26 +158,13 @@ pub(crate) fn sum(record: Option<&Record>, limits: Limits) -> Result<(u64, u64),
 /// The change that writes the sum `sum` to the window record at `key` of `authority` after `writes` writes, which ends
 /// at `end`.
 pub(crate) fn write(key: Key, authority: &Id<Authority>, writes: u64, sum: u64, end: Duration) -> Change {
-    let data = cbor::encode(
-        &Value::Array(vec![Value::Text(FORM), Value::Unsigned(sum)]),
-        Limits::FORM,
-    )
-    .expect("the form has no map and no simple value");
     // At the last number, the version is not later than the read, so the proposal refuses the write.
     let next = writes.saturating_add(1);
     Change::Write {
         key,
         version: AuthorityVersion::new(authority.clone(), &next.to_be_bytes()).expect("an 8-byte coordinate is valid"),
         end: Some(end),
-        data: data.into_boxed_slice(),
-    }
-}
-
-/// The read of the record at `key`, or of its absence.
-pub(crate) fn read(key: Key, record: Option<&Record>) -> Dependency {
-    match record {
-        Some(record) => Dependency::Version(key, record.version.clone()),
-        None => Dependency::Absent(key),
+        data: cbor::form([Value::Text(FORM), Value::Unsigned(sum)]),
     }
 }
 
@@ -200,8 +187,11 @@ pub(crate) struct Charge {
     pub(crate) cost: u64,
     /// The key of the record of the window.
     pub(crate) window: Key,
-    reads: [Dependency; 2],
+    /// The read of that record, and the write of the new sum. A cost of zero charges nothing, so it writes nothing.
+    read: Dependency,
     write: Option<Change>,
+    /// The read of the replay floor.
+    floor: Dependency,
     /// The end of the window.
     pub(crate) end: Duration,
 }
@@ -243,12 +233,9 @@ impl Charge {
             unit: unit.clone(),
             cost,
             window: key.clone(),
-            reads: [
-                read(key.clone(), record.as_ref()),
-                Dependency::Version(floor_key, floor.version),
-            ],
-            // A cost of zero charges nothing, so it writes nothing.
+            read: Dependency::of(key.clone(), record.as_ref()),
             write: (cost > 0).then(|| write(key, version.owner(), writes, sum, end)),
+            floor: Dependency::Version(floor_key, floor.version),
             end,
         })
     }
@@ -256,12 +243,11 @@ impl Charge {
     /// Adds to `proposal` the reads of the window record and of the replay floor, the write of the new sum, the cost of
     /// its audit, and the end of the proposal at the end of the window.
     pub(crate) fn apply(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
-        for read in &self.reads {
-            proposal.read(read.clone())?;
+        match &self.write {
+            Some(write) => proposal.change(self.read.clone(), write.clone())?,
+            None => proposal.read(self.read.clone())?,
         }
-        if let Some(write) = &self.write {
-            proposal.change(write.clone())?;
-        }
+        proposal.read(self.floor.clone())?;
         proposal.charge(self.unit.clone(), self.cost);
         proposal.until(self.end);
         Ok(())

@@ -14,7 +14,6 @@ use crate::cbor::{self, Value};
 use crate::crypto::Algorithm;
 use crate::id::{AuthorityVersion, Id, Workload};
 use crate::limits::Limits;
-use crate::passkey::encode;
 use crate::seal::SiteSeal;
 use crate::store::{Kind, Record};
 use crate::transition::{Key, Recover, Recovery};
@@ -70,7 +69,7 @@ impl Receiver {
 
     /// The key of its stream record.
     pub(crate) fn key(&self) -> Key {
-        Kind::Site.form_key(&[Value::Text(FORM), Value::Text(&self.audience)])
+        Kind::Site.form_key([Value::Text(FORM), Value::Text(&self.audience)])
     }
 }
 
@@ -301,13 +300,13 @@ impl Stream {
         random: &mut ChaCha20Rng,
     ) -> Option<Box<[u8]>> {
         let Some(stream) = stream else {
-            return Some(encode(&Value::Array(vec![Value::Text(FORM)])));
+            return Some(cbor::form([Value::Text(FORM)]));
         };
         let push = match &stream.push {
             Some(authorization) => Some(seal.seal(key, version, authorization, random)?),
             None => None,
         };
-        Some(encode(&Value::Array(vec![
+        Some(cbor::form([
             Value::Text(FORM),
             Value::Text(&stream.id),
             Value::Unsigned(stream.types),
@@ -317,7 +316,7 @@ impl Stream {
             Value::Bytes(stream.cursor.record.as_bytes()),
             stream.cursor.answered.map_or(Value::Null, Value::Unsigned),
             Value::Unsigned(stream.verified),
-        ])))
+        ]))
     }
 
     /// The identifier of the stream.

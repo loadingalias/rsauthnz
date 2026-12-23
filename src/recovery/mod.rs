@@ -102,7 +102,7 @@ use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::journal::{Anchor, Role};
 use crate::store::{Kind, Store};
 use crate::time::Reading;
-use crate::transition::{Change, Dependency, Key, OperationId, Prepared, Proposal};
+use crate::transition::{Dependency, Key, OperationId, Prepared, Proposal};
 
 /// The random bytes of a recovery code: 128 bits.
 pub const CODE_BYTES: usize = 16;
@@ -260,32 +260,20 @@ impl RelyingParty {
         let earlier = passkey::read(store, &key).await?;
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), account, ISSUE, &request, now)?;
-        fresh.gate(&mut proposal).map_err(Error::from)?;
-        proposal
-            .read(Dependency::Version(survivor.key.clone(), survivor.version.clone()))
-            .map_err(Error::from)?;
+        fresh.gate(&mut proposal)?;
+        proposal.read(Dependency::Version(survivor.key.clone(), survivor.version.clone()))?;
         let previous = earlier.as_ref().map(|record| record.version.clone());
-        let replaced = match earlier {
-            Some(record) => {
-                let (holder, _, _) = self.code_form(&record.data)?;
-                (holder == *account).ok_or(Error::Record)?;
-                proposal
-                    .read(Dependency::Version(key.clone(), record.version.clone()))
-                    .map_err(Error::from)?;
-                held.push(Anchor {
-                    key: key.clone(),
-                    role: Role::Recovery(account.clone()),
-                    version: record.version,
-                    end: record.end,
-                    data: record.data,
-                });
-                vec![key.clone()]
-            }
-            None => {
-                proposal.read(Dependency::Absent(key.clone())).map_err(Error::from)?;
-                Vec::new()
-            }
-        };
+        if let Some(record) = earlier {
+            let (holder, _, _) = self.code_form(&record.data)?;
+            (holder == *account).ok_or(Error::Record)?;
+            held.push(Anchor {
+                key: key.clone(),
+                role: Role::Recovery(account.clone()),
+                version: record.version,
+                end: record.end,
+                data: record.data,
+            });
+        }
         let (code, digest) = cleared(|| {
             let code = SecretBytes::<CODE_BYTES>::try_fill_with(|code| {
                 random.fill_bytes(code);
@@ -294,32 +282,19 @@ impl RelyingParty {
             let digest = crypto::sha256_parts(&[FORM.as_bytes(), key.as_bytes(), code.as_bytes()]);
             Ok::<_, Error>((code, digest))
         })?;
-        let serial = match &previous {
-            Some(previous) => driver.allocate_after(previous),
-            None => driver.allocate(),
-        };
-        let version = self.version(serial.map_err(Error::from)?);
-        let data = passkey::encode(&Value::Array(vec![
+        let version = self.version(driver.allocate_after(previous.as_ref())?);
+        let data = cbor::form([
             Value::Text(FORM),
             account.to_cbor(),
             Value::Bytes(&handle.to_bytes()),
             Value::Bytes(&digest),
-        ]));
-        proposal
-            .change(Change::Write {
-                key: key.clone(),
-                version: version.clone(),
-                end: None,
-                data,
-            })
-            .map_err(Error::from)?;
-        proposal
-            .prepare(Prepared::new(text(&code)?, key.clone(), version))
-            .map_err(Error::from)?;
+        ]);
+        proposal.write(key.clone(), previous.as_ref(), version.clone(), None, data)?;
+        proposal.prepare(Prepared::new(text(&code)?, key.clone(), version))?;
         proposal.event(Type::RecoveryChanged, &[("user", account)]);
         let plan = Plan {
             held,
-            replaced,
+            replaced: previous.map(|_| key.clone()).into_iter().collect(),
             anchors: vec![(key, Role::Recovery(account.clone()))],
         };
         Ok((proposal, plan))
@@ -441,17 +416,14 @@ impl RelyingParty {
         let mut proposal = self.proposal(OperationId::random(random), &account, RECOVER, &request, now)?;
         let mut plan = Plan::default();
         if let Some(guard) = enrollment_guard {
-            proposal.read(guard).map_err(Error::from)?;
+            proposal.read(guard)?;
         }
         if methods == Methods::End && self.provider_api {
             Self::end_provider_tokens(store, &epoch, &mut proposal).await?;
         }
         let next = epoch.advance(self, &account, methods, &mut proposal, &mut plan, driver)?;
         let credential_key = next.credential(credential.id());
-        proposal
-            .read(Dependency::Version(key.clone(), record.version))
-            .map_err(Error::from)?;
-        proposal.change(Change::End(key)).map_err(Error::from)?;
+        proposal.end(key, record.version)?;
         // The new recovery number ends each session of the account.
         for event in [Type::Recovered, Type::SessionRevoked] {
             proposal.event(event, &[("user", &account)]);
@@ -471,18 +443,16 @@ impl RelyingParty {
             None,
             None,
         );
-        let opening = sessions
-            .open(
-                &mut proposal,
-                evidence,
-                credential.client(),
-                None,
-                &next,
-                None,
-                random,
-                driver,
-            )
-            .map_err(Error::Session)?;
+        let opening = sessions.open(
+            &mut proposal,
+            evidence,
+            credential.client(),
+            None,
+            &next,
+            None,
+            random,
+            driver,
+        )?;
         Ok(Attempt {
             account,
             credential,
@@ -495,9 +465,7 @@ impl RelyingParty {
     /// The key of the record of the recovery code of the account with the user handle `handle`: [`Kind::Recovery`] with
     /// the SHA-256 digest of the CBOR form `["rsauthnz.recovery.1", authority, relying party ID, user handle]`.
     fn recovery_key(&self, handle: &UserHandle) -> Key {
-        Kind::Recovery
-            .key(&self.digest(FORM, &handle.to_bytes()))
-            .expect("a key of 33 bytes is valid")
+        Kind::Recovery.hash_key(&self.digest(FORM, &handle.to_bytes()))
     }
 
     /// The account, the user handle, and the digest of the record form `["rsauthnz.recovery.1", account, user

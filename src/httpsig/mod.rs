@@ -60,7 +60,7 @@ use crate::id::{Action, AuthorityVersion, Id, Resource};
 use crate::limits::{Limit, Limits, SignatureBudget};
 use crate::store::{self, Insert, Inserted, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Change, Dependency, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Dependency, OperationId, Proposal, Recover, Recovery};
 
 mod sf;
 #[cfg(test)]
@@ -418,7 +418,7 @@ impl Profile {
 
     /// Checks that a signature from `created` to `expires` is in the window of the profile at `now`.
     fn window(&self, created: u64, expires: u64, now: Reading) -> Result<(), Error> {
-        let (earliest, latest) = (now.earliest().map_err(Error::Time)?, now.latest().map_err(Error::Time)?);
+        let (earliest, latest) = (now.earliest()?, now.latest()?);
         expires
             .checked_sub(created)
             .filter(|&window| window > 0 && window <= self.window_max.as_secs())
@@ -758,14 +758,8 @@ impl Pending {
         let mut proposal = self.scope.propose(operation, request, now)?;
         // The read of the floor at its version fences a commit of another instance: each start writes the floor again.
         proposal.read(Dependency::Version(store::floor_key(), self.floor))?;
-        proposal.read(Dependency::Absent(self.insert.key().clone()))?;
         let record = self.insert.record();
-        proposal.change(Change::Write {
-            key: self.insert.key().clone(),
-            version: record.version,
-            end: record.end,
-            data: record.data,
-        })?;
+        proposal.write(self.insert.key().clone(), None, record.version, record.end, record.data)?;
         proposal.until(self.insert.deadline());
         Ok((self.scope, proposal))
     }
@@ -836,6 +830,8 @@ pub enum Error {
     Grant(grant::Error),
 }
 
+crate::store::converts!(Error: Credential(credential::Error), Time(TimeError), Grant(grant::Error));
+
 impl Recover for Error {
     /// The caller can start again after a confirmed replay conflict or a full store.
     fn recovery(&self) -> Recovery {
@@ -882,9 +878,3 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-impl From<credential::Error> for Error {
-    fn from(error: credential::Error) -> Self {
-        Self::Credential(error)
-    }
-}

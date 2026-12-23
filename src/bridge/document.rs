@@ -137,7 +137,7 @@ impl Keys {
                 .ok_or(Error::Assertion(jose::Error::Claims))
         };
         let (iat, exp) = (seconds(claims.iat)?, seconds(claims.exp)?);
-        let latest = now.latest().map_err(Error::Time)?;
+        let latest = now.latest()?;
         let life_valid =
             iat <= latest.saturating_add(jose::dpop::SKEW) && exp <= iat.saturating_add(ASSERTION_LIFETIME_MAX);
         life_valid.ok_or(Error::Assertion(jose::Error::Claims))?;

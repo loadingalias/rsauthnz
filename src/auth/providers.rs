@@ -20,7 +20,7 @@ use crate::session::{Access, Identifier, Opened, Revoker};
 use crate::store::driver::Plan;
 use crate::store::{self, Journal, Kind, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, Change, Dependency, OperationId, Outcome, Proposal, Recovery};
+use crate::transition::{Audit, Dependency, OperationId, Outcome, Proposal, Recovery};
 
 /// One HTTPS request to an identity provider. Use no cookies, redirects or automatic retries.
 #[derive(Debug)]
@@ -676,11 +676,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .map_err(Error::Store)?;
         used.is_none().ok_or(oidc::Error::Logout)?;
         let current = current.ok_or(oidc::Error::Record)?;
-        let audit = Audit {
-            actor: Principal::Workload(site_id()),
-            action: Id::new("rsauthnz", "oidc.logout").expect("a fixed action"),
-            time: now,
-        };
+        let audit = Audit::of(Principal::Workload(site_id()), "oidc.logout", now);
         let mut proposal = Proposal::new(
             OperationId::random(random),
             audit,
@@ -703,17 +699,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .sessions
             .logout_page(store, &logout.target, &mut proposal)
             .await?;
-        if !more || progress.is_none() {
-            if !more && progress.is_some() {
-                proposal.change(Change::End(pending.clone()))?;
+        let written = match (more, progress) {
+            (true, Some(_)) => None,
+            (true, None) => Some((pending, logout.digest.into())),
+            (false, None) => Some((replay, Box::default())),
+            (false, Some(record)) => {
+                proposal.end(pending, record.version)?;
+                Some((replay, Box::default()))
             }
-            proposal.change(Change::Write {
-                key: if more { pending } else { replay },
-                version: AuthorityVersion::new(authority(), &driver.allocate().map_err(Error::Driver)?.to_bytes())
-                    .expect("a driver stamp fits a version"),
-                end: Some(logout.end),
-                data: if more { logout.digest.into() } else { Box::default() },
-            })?;
+        };
+        if let Some((key, data)) = written {
+            let version = driver.allocate()?.version(authority());
+            proposal.write(key, None, version, Some(logout.end), data)?;
         }
         slot.commit(proposal, Plan::default(), now).await?;
         Ok(more)

@@ -416,9 +416,9 @@ impl Profile {
         self.issued(&claims)?;
         claims.aud.iter().any(|aud| **aud == *audience).ok_or(Error::Audience)?;
         let exp = claims.exp.ok_or(Error::Claims)?;
-        (now.latest().map_err(Error::Time)? < Duration::from_secs(exp)).ok_or(Error::Expired)?;
+        (now.latest()? < Duration::from_secs(exp)).ok_or(Error::Expired)?;
         if let Some(nbf) = claims.nbf {
-            (now.earliest().map_err(Error::Time)? >= Duration::from_secs(nbf)).ok_or(Error::NotYet)?;
+            (now.earliest()? >= Duration::from_secs(nbf)).ok_or(Error::NotYet)?;
         }
         if self.kind == Kind::Access {
             (claims.sub.is_some() && claims.client_id.is_some() && claims.iat.is_some() && claims.jti.is_some())
@@ -976,6 +976,8 @@ pub enum Error {
     /// The reading has no bound.
     Time(TimeError),
 }
+
+crate::store::converts!(Error: Time(TimeError));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

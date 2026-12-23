@@ -122,14 +122,11 @@ impl Issuer {
         let Principal::Human(account) = evidence.subject() else {
             return Err(super::Error::Principal);
         };
-        let at = now.earliest().map_err(super::Error::Time)?;
-        let end = at
-            .checked_add(self.lifetime)
-            .ok_or(super::Error::Time(TimeError::Overflow))?
-            .min(deadline);
-        (now.latest().map_err(super::Error::Time)? < end).ok_or(super::Error::Ended)?;
+        let at = now.earliest()?;
+        let end = at.checked_add(self.lifetime).ok_or(TimeError::Overflow)?.min(deadline);
+        (now.latest()? < end).ok_or(super::Error::Ended)?;
         let nanos = |t: Duration| u64::try_from(t.as_nanos()).map_err(|_| super::Error::Time(TimeError::Overflow));
-        let time = nanos(evidence.time().earliest().map_err(super::Error::Time)?)?;
+        let time = nanos(evidence.time().earliest()?)?;
         let ends = nanos(end)?;
         let number = epoch(at);
         let namespace = account.namespace().as_bytes();
@@ -292,7 +289,7 @@ impl Keys {
     ///
     /// Returns [`Error::Ended`] for an authentic expired assertion. Other errors refuse the request.
     pub fn check(&self, text: &[u8], now: Reading) -> Result<Checked, Error> {
-        let now = now.latest().map_err(Error::Time)?;
+        let now = now.latest()?;
         (text.len() <= TEXT_MAX).ok_or(Error::Invalid)?;
         cleared(|| {
             let mut bytes = [0; BYTES_MAX];
@@ -388,6 +385,8 @@ pub enum Error {
     /// Data-independent base64url decoding is unavailable.
     Dit,
 }
+
+crate::store::converts!(Error: Time(TimeError));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

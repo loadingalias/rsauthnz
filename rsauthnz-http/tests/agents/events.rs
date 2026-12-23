@@ -8,7 +8,8 @@
 //! RSAUTHNZ_SSF_CLIENT=<dir> cargo xtask test -p rsauthnz-http --run-ignored only --no-capture -E 'test(ssfgo)'
 //! ```
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::TcpStream;
 use std::process::{Command, Stdio};
 
 use rsauthnz::auth::issuer::Rotation;
@@ -928,25 +929,54 @@ fn each_type_of_this_library_has_its_heading_on_the_events_page() {
     assert_eq!(headings, types);
 }
 
+/// Sends `push` to the program at `port` of this machine, and gives its answer.
+fn post(port: &str, push: &Push) -> Option<(u16, Vec<u8>)> {
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).ok()?;
+    let head = format!(
+        "POST /events HTTP/1.1\r\nhost: push.example\r\nconnection: close\r\naccept: application/json\r\n\
+         content-type: application/secevent+jwt\r\ncontent-length: {}\r\nauthorization: ",
+        push.token.len()
+    );
+    let secret = push.authorization.as_ref()?.as_bytes();
+    let request = [head.as_bytes(), secret, b"\r\n\r\n", push.token.as_bytes()].concat();
+    stream.write_all(&request).ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    let (head, body) = answer.split_once("\r\n\r\n")?;
+    Some((head.split(' ').nth(1)?.parse().ok()?, body.into()))
+}
+
 /// Contract: an independent receiver finds the endpoints in the metadata, and makes, finds again, and ends its stream. It
-/// gets each event of a journey one time and none of a refused commit, and the verification event that it asks for.
+/// gets each event of a journey one time and none of a refused commit, and the verification event that it asks for. This
+/// holds for a poll and for a push.
 #[test]
 #[ignore = "an interop run: needs Go and SSFgo in RSAUTHNZ_SSF_CLIENT"]
 fn ssfgo_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
+    ssfgo("events-interop-poll", "");
+    ssfgo("events-interop-push", PUSH);
+}
+
+/// The journey of the site `name` with SSFgo as its receiver, which polls, or gets each event at the address `push`.
+fn ssfgo(name: &str, push: &str) {
     let dir = std::path::PathBuf::from(std::env::var("RSAUTHNZ_SSF_CLIENT").expect("the directory of the client"));
     std::fs::write(dir.join("client.go"), include_str!("ssf_client.go")).expect("the client program");
-    let site = Site::with("events-interop", receivers);
+    let endpoint = Arc::new(Mutex::new(String::new()));
+    let port = Arc::clone(&endpoint);
+    let site = Site::with(name, |build| {
+        let push = Some(push).filter(|push| !push.is_empty());
+        build
+            .events(vec![receiver("ssfgo", Algorithm::Es256, push)])
+            .push_events(move |push| {
+                let answer = post(&port.lock().expect("a lock"), &push);
+                async { answer }
+            })
+    });
+    let deliver = || while ready(site.routes.auth().push_events("https://ssfgo.example")) == Ok(true) {};
     let time = site.now().estimate().as_secs().to_string();
     mcp::host(&site, |port| {
         let mut client = Command::new("go")
-            .args([
-                "run",
-                "client.go",
-                port,
-                "https://es256.example",
-                "secret-of-es256",
-                &time,
-            ])
+            .args(["run", "client.go", port, "https://ssfgo.example"])
+            .args(["secret-of-ssfgo", &time, push])
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -954,6 +984,9 @@ fn ssfgo_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
             .expect("go");
         let mut lines = BufReader::new(client.stdout.take().expect("stdout")).lines();
         let mut line = || lines.next().map(|line| line.expect("a line of the client"));
+        if !push.is_empty() {
+            *endpoint.lock().expect("a lock") = line().expect("the port of the client");
+        }
         let stream = line().expect("the stream of the client");
 
         let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Es256, -7, 1));
@@ -974,20 +1007,23 @@ fn ssfgo_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
         );
         site.recovery_code(&mut browser);
         site.post(&mut browser, "/sign-out", b"{}");
-        drop(client.stdin.take());
+        deliver();
+        let mut input = client.stdin.take().expect("stdin");
+        input.write_all(b"\n").expect("the end of the journey");
+        assert_eq!(line(), Some(format!("{stream} enabled")));
+        deliver();
+        drop(input);
 
         let expected = [
-            format!("{stream} enabled"),
             format!("{} {alice}", uri("caep/credential-change")),
             format!("{} {alice} {session}", uri("caep/session-established")),
             format!("{} {alice} {}", uri("agent-enrolled-1"), member(&paired, "agent")),
             format!("{} {alice}", uri("risc/recovery-information-changed")),
             format!("{} {alice} {session}", uri("caep/session-revoked")),
             format!("{} {stream}", uri("ssf/verification")),
-            "0 false".to_owned(),
         ];
         assert_eq!(core::iter::from_fn(line).collect::<Vec<_>>(), expected);
         assert!(client.wait().expect("the client ends").success());
     });
-    assert_eq!(site.signal("es256", "GET", "/ssf/stream", ""), (200, "[]".into()));
+    assert_eq!(site.signal("ssfgo", "GET", "/ssf/stream", ""), (200, "[]".into()));
 }
