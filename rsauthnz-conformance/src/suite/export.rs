@@ -384,7 +384,10 @@ async fn inactive<D: Subject>(binding: D) -> Check {
 }
 
 /// Each record of `binding` whose key starts with `prefix`.
-async fn records<S: Store>(binding: &mut S, prefix: &Key) -> Result<Vec<(Key, rsauthnz::store::Record)>, String> {
+pub(super) async fn records<S: Store>(
+    binding: &mut S,
+    prefix: &Key,
+) -> Result<Vec<(Key, rsauthnz::store::Record)>, String> {
     let mut all: Vec<(Key, rsauthnz::store::Record)> = Vec::new();
     for _ in 0..EFFECTS_MAX {
         let after = all.last().map(|(key, _)| key.clone());

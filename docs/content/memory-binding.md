@@ -29,7 +29,7 @@ use core::time::Duration;
 use rsauthnz::cbor::Value;
 use rsauthnz::id::{AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
-use rsauthnz::store::{Kind, Store};
+use rsauthnz::store::{Instance, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal};
 use rsauthnz_conformance::memory::{Error, Memory, Schedule};
@@ -44,7 +44,7 @@ fn ready<F: Future>(future: F) -> F::Output {
 }
 
 let mut memory = Memory::new(Schedule::None);
-let instance = ready(memory.start())?;
+let instance = ready(memory.start(Instance(0)))?;
 
 // The proposal creates a credential.
 let audit = Audit {
@@ -65,7 +65,7 @@ proposal.change(Change::Write {
 // The commit lands, and its response is lost. The binding stops until the next start.
 memory.inject(Fault::LostResponse);
 assert_eq!(ready(memory.commit(&proposal, instance)), Err(Error::Crash(Fault::LostResponse)));
-ready(memory.start())?;
+ready(memory.start(Instance(0)))?;
 let outcome = ready(memory.outcome(&proposal.operation().id))?;
 assert_eq!(outcome.as_ref(), Some(proposal.operation()));
 ```

@@ -200,7 +200,7 @@ serve a compiled policy too.
 ## Record forms
 
 Each record is canonical CBOR. The [audit record](storage.md#audit-and-outcome-records) of each change holds the new
-record, so a replay of the audit stream gives the policy at a past time.
+record, so a replay of the [audit log](storage.md#read-the-audit-log) gives the policy at a past time.
 
 | Record | Key | Form |
 | --- | --- | --- |

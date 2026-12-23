@@ -31,7 +31,7 @@
 //! use rsauthnz::cbor::Value;
 //! use rsauthnz::id::{AuthorityVersion, Human, Id, Principal};
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::store::{Kind, Store};
+//! use rsauthnz::store::{Instance, Kind, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{Audit, Change, Dependency, OperationId, Proposal};
 //! use rsauthnz_conformance::memory::{Error, Memory, Schedule};
@@ -46,7 +46,7 @@
 //! }
 //!
 //! let mut memory = Memory::new(Schedule::None);
-//! let instance = ready(memory.start())?;
+//! let instance = ready(memory.start(Instance(0)))?;
 //!
 //! // The proposal creates a credential.
 //! let audit = Audit {
@@ -67,7 +67,7 @@
 //! // The commit lands, and its response is lost. The binding stops until the next start.
 //! memory.inject(Fault::LostResponse);
 //! assert_eq!(ready(memory.commit(&proposal, instance)), Err(Error::Crash(Fault::LostResponse)));
-//! ready(memory.start())?;
+//! ready(memory.start(Instance(0)))?;
 //! let outcome = ready(memory.outcome(&proposal.operation().id))?;
 //! assert_eq!(outcome.as_ref(), Some(proposal.operation()));
 //! # Ok::<(), Box<dyn core::error::Error>>(())
@@ -399,6 +399,13 @@ impl State {
         }
     }
 
+    /// The last key of the audit log. No instance number reaches the end of the range.
+    fn last_audit(&self) -> Option<&Key> {
+        let [first, end] =
+            [&[][..], &[u8::MAX; 8]].map(|id| Kind::Audit.key(id).expect("a key of at most 9 bytes is valid"));
+        self.records.range(first..end).next_back().map(|(key, _)| key)
+    }
+
     /// The records whose key starts with `prefix` and comes after `after`, in key order. The keys of one prefix are one
     /// range of the key order, which starts at the prefix.
     fn range<'a>(&'a self, prefix: &'a Key, after: Option<&Key>) -> impl Iterator<Item = (&'a Key, &'a Record)> {
@@ -416,11 +423,13 @@ impl State {
 #[derive(Debug)]
 struct Request {
     id: OperationId,
+    /// The audit record, whose position the step gives.
+    audit: Record,
     /// The key of the outcome record.
     outcome: Key,
     dependencies: Vec<Dependency>,
     changes: Vec<Change>,
-    /// The intent records, the audit record, and the outcome record.
+    /// The intent records and the outcome record.
     records: Vec<(Key, Record)>,
     /// The deadline of the proposal, which the clock of the binding checks when the commit applies.
     deadline: Option<Duration>,
@@ -435,11 +444,12 @@ impl Request {
     fn new(proposal: &Proposal, retention: Retention) -> Self {
         let mut records = store::intent_records(proposal)
             .expect("an intent record has a key of at most 73 bytes and an encodable CBOR form");
-        let retained = store::retained(proposal, retention);
-        let key = retained[1].0.clone();
-        records.extend(retained);
+        let (audit, outcome) = store::retained(proposal, retention);
+        let key = outcome.0.clone();
+        records.push(outcome);
         Self {
             id: proposal.operation().id.clone(),
+            audit,
             outcome: key,
             dependencies: proposal.dependencies().to_vec(),
             changes: proposal.changes().to_vec(),
@@ -517,8 +527,8 @@ impl Binding {
         self.head = self.synced;
     }
 
-    fn next_instance(&mut self) -> Result<(), Error> {
-        let next = self.instance.0.checked_add(1).ok_or(Error::Instance)?;
+    fn next_instance(&mut self, after: Instance) -> Result<(), Error> {
+        let next = self.instance.max(after).0.checked_add(1).ok_or(Error::Instance)?;
         self.discard_unsynced();
         self.instance = Instance(next);
         Ok(())
@@ -636,6 +646,8 @@ impl Binding {
                 }
             }
         }
+        let position = store::audit_key(state.last_audit(), instance, &request.id);
+        state.put(position, request.audit);
         for (key, record) in request.records {
             state.put(key, record);
         }
@@ -890,7 +902,7 @@ impl Subject for Memory {
     /// last sync are lost.
     fn restore(&self, snapshot: &Snapshot) {
         let mut binding = self.lock();
-        if binding.next_instance().is_ok() {
+        if binding.next_instance(Instance(0)).is_ok() {
             binding.store = snapshot.0.clone();
             let capacity = binding.capacity;
             binding.store.follow(capacity);
@@ -933,10 +945,10 @@ impl Store for Memory {
         }
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         let binding = Arc::clone(&self.binding);
         let mut binding = binding.lock().unwrap_or_else(PoisonError::into_inner);
-        binding.next_instance()?;
+        binding.next_instance(after)?;
         // A delayed commit lands now, with the instance number of an earlier start, so it refuses.
         self.join(&mut binding);
         Ok(binding.instance)
@@ -968,6 +980,11 @@ impl Store for Memory {
     async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, Error> {
         let mut binding = self.serving()?;
         Ok(binding.insert(insert))
+    }
+
+    /// The lock runs one step at a time, so no commit is in flight.
+    async fn settle(&mut self, _: Option<&Key>) -> Result<Option<Key>, Error> {
+        Ok(self.serving()?.store.last_audit().cloned())
     }
 
     async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, Error> {

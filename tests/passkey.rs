@@ -38,6 +38,7 @@ mod session;
 #[path = "passkey/vectors.rs"]
 mod vectors;
 
+use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
@@ -195,6 +196,15 @@ impl Node {
 
     fn read(&mut self, key: &Key) -> Option<Record> {
         ready(Store::read(&mut self.memory, key)).expect("a read")
+    }
+
+    /// The audit record of the commit of the operation `id`.
+    fn audit(&mut self, id: &[u8]) -> Option<Record> {
+        let log = ready(store::settled(&mut self.memory, None, NonZeroUsize::MAX)).expect("a read of the audit log");
+        let mut records = log.records.into_iter();
+        records
+            .find(|(key, _)| key.as_bytes()[17..] == *id)
+            .map(|(_, record)| record)
     }
 
     /// Commits the policy record of the authority at the version `to`, after the version `from` or no record, and

@@ -144,8 +144,8 @@ pub enum Kind {
     Replay = 15,
     /// The replay floor of the store. Each replay insert reads it.
     ReplayFloor = 16,
-    /// The audit record of a commit ([`audit_record`]). Its key is the operation identity.
-    Audit = 17,
+    /// The audit record of an earlier release, at its operation identity. No commit writes one, and expiry removes it.
+    AuditUnordered = 17,
     /// The outcome record of a commit ([`outcome_record`]). Its key is the operation identity.
     Outcome = 18,
     /// An effect intent that the application did not end yet ([`intent_records`]).
@@ -239,6 +239,9 @@ pub enum Kind {
     /// ([`Policy::step`](crate::authz::Policy::step)). Its key can name a record again after a removal. It is not an
     /// anchor, so a restore keeps no record of the kind from after its snapshot, and brings back no removed one.
     Tuple = 44,
+    /// The audit record of a commit ([`audit_record`]). Its key is the position of the commit in the audit log: the
+    /// store instance number and a number, eight big-endian bytes each, then the operation identity ([`audit_key`]).
+    Audit = 45,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -253,7 +256,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 45] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -270,7 +273,7 @@ impl Kind {
         Self::Approval,
         Self::Replay,
         Self::ReplayFloor,
-        Self::Audit,
+        Self::AuditUnordered,
         Self::Outcome,
         Self::Intent,
         Self::Policy,
@@ -298,6 +301,7 @@ impl Kind {
         Self::ProviderTokens,
         Self::ProviderSession,
         Self::Tuple,
+        Self::Audit,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -322,7 +326,7 @@ impl Kind {
             | Self::Grant
             | Self::Replay
             | Self::ReplayFloor
-            | Self::Audit
+            | Self::AuditUnordered
             | Self::Outcome
             | Self::Intent
             | Self::Policy
@@ -345,7 +349,8 @@ impl Kind {
             | Self::OpenHold
             | Self::ProviderTokens
             | Self::ProviderSession
-            | Self::Tuple => None,
+            | Self::Tuple
+            | Self::Audit => None,
         }
     }
 
@@ -421,6 +426,7 @@ impl Kind {
     ///   These reads are rare, so a binding can also serve them from each place in turn. The open holds of the site
     ///   ([`Kind::OpenHold`]) at a policy lookup: each entry ends within [`DEADLINE_MAX`](crate::grant::DEADLINE_MAX),
     ///   so the kind is small, and a revocation reads the longer prefix of an owner (17 bytes) or a grant (33 bytes).
+    ///   The audit log ([`Kind::Audit`]), in the order of its commits ([`settled`], [`expire`]).
     ///
     /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
     /// the intents of one operation. An authority export ([`crate::export::Exporter`]) reads each kind whole, with
@@ -435,7 +441,7 @@ impl Kind {
             | Self::ProviderTokens
             | Self::ProviderSession => Some(33),
             Self::Grant | Self::Session => Some(17),
-            Self::Intent | Self::Turn | Self::Issuer | Self::Workload | Self::OpenHold => Some(1),
+            Self::Intent | Self::Turn | Self::Issuer | Self::Workload | Self::OpenHold | Self::Audit => Some(1),
             Self::ProviderLink
             | Self::Registration
             | Self::SignIn
@@ -448,7 +454,7 @@ impl Kind {
             | Self::Approval
             | Self::Replay
             | Self::ReplayFloor
-            | Self::Audit
+            | Self::AuditUnordered
             | Self::Outcome
             | Self::Policy
             | Self::Mark
@@ -820,10 +826,12 @@ pub trait Store {
     /// The declaration of the binding.
     fn declaration(&self) -> Declaration;
 
-    /// Writes the next store instance number durably, before reconciliation, and gives it. Keep the number where a
+    /// Writes the next store instance number durably, before reconciliation, and gives it: one more than the installed
+    /// number, and than `after`. An import gives the number of its source in `after`, so each position of the source in
+    /// the audit log stays before each later one. Each other start gives `Instance(0)`. Keep the number where a
     /// restore cannot lower it, for example in the failure domain of the journal: a restored lower number lets a
     /// delayed commit of the abandoned history land.
-    fn start(&mut self) -> impl Future<Output = Result<Instance, Self::Error>>;
+    fn start(&mut self, after: Instance) -> impl Future<Output = Result<Instance, Self::Error>>;
 
     /// Gives the instance number that the latest start installed, with no write. A driver that joins the store reads
     /// it, and serves in that instance when the replay floor names the same number.
@@ -869,9 +877,13 @@ pub trait Store {
     /// when its record is at its version, a [`Dependency::Policy`](transition::Dependency::Policy) when the policy
     /// record of its owner ([`policy_key`]) is at its version, and a
     /// [`Dependency::Absent`](transition::Dependency::Absent) when no record has its key. Then the commit writes each
-    /// change, the audit record of [`audit_record`], each intent record of [`intent_records`], and the outcome record
-    /// of [`outcome_record`] together. Otherwise it writes nothing. A commit is durable when it returns `Accepted`.
-    /// An error is a crash, with an unknown outcome.
+    /// change, each intent record of [`intent_records`], and the audit and the outcome record of [`retained`] together.
+    /// Otherwise it writes nothing. A commit is durable when it returns `Accepted`. An error is a crash, with an
+    /// unknown outcome.
+    ///
+    /// The step reads the last key of the audit log ([`Kind::Audit`]) for the position of its audit record
+    /// ([`audit_key`]). It reads the key after it takes its locks, or after the number that [`Store::settle`] raises. Two
+    /// steps that run at one time can read the same last key: they never wait for each other or refuse for it.
     ///
     /// An outcome record of the operation identity gives [`Commit::Recorded`], also when a dependency does not hold: a
     /// second submission of a commit never finds its own dependencies.
@@ -888,6 +900,16 @@ pub trait Store {
     /// A binding with [`Clock::Record`] reads its clock record in the step, and gives [`Commit::Expired`] when the
     /// record is at or after the deadline.
     fn commit(&mut self, proposal: &Proposal, instance: Instance) -> impl Future<Output = Result<Commit, Self::Error>>;
+
+    /// Gives the settled mark of the audit log: the last key of [`Kind::Audit`], after no commit can land at or before
+    /// it any more. First read the last key. When it is not after `after`, give it at once. Otherwise make each commit
+    /// step in flight end: take the lock that each step shares, or raise a number that each step reads first and
+    /// compares in its write. A binding that runs one step at a time gives the last key. Give `None` for an empty log,
+    /// and when the store confirms that contention stopped the call: the reader then asks again later.
+    ///
+    /// [`settled`] reads the log to this mark. A mark with no barrier loses a record: a commit that is in flight lands
+    /// before a record that a reader already read (`models/audit-order`).
+    fn settle(&mut self, after: Option<&Key>) -> impl Future<Output = Result<Option<Key>, Self::Error>>;
 
     /// Raises the clock record of a binding with [`Clock::Record`] to at least `latest`, with writes that never lower
     /// it. Keep the record where a restore cannot lower it, as the instance number, and in the same record: each commit
@@ -1215,9 +1237,9 @@ impl Profile {
             Change::End(_) => true,
         });
         let intents = intent_records(proposal).expect("an intent has a CBOR form and a key of at most 73 bytes");
-        let records = [audit_record(proposal), outcome_record(proposal)];
-        let stored = intents.iter().chain(&records).all(|(_, record)| fits(&record.data));
-        (writes && stored).ok_or(Error::RecordBytes)
+        let stored = intents.iter().all(|(_, record)| fits(&record.data));
+        (writes && stored && fits(&audit_record(proposal)) && fits(&outcome_record(proposal).1.data))
+            .ok_or(Error::RecordBytes)
     }
 }
 
@@ -1342,8 +1364,7 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
     })
 }
 
-/// The audit record of `proposal`, which its commit writes. Its key is [`Kind::Audit`] with the operation identity,
-/// so [`Store::read`] finds the audit of a commit. Its record form is the CBOR array `["rsauthnz.store.audit.4",
+/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.4",
 /// actor, owner, action, time, keys, cost, state]`:
 ///
 /// - `actor` and `action` are the canonical forms of [`Audit::actor`](transition::Audit::actor) and
@@ -1358,13 +1379,11 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 /// - `state` is the changed authority of the proposal, in order: `[key, version, data]` for each write of a
 ///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a [`Kind::Agent`] record, whose
 ///   data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of
-///   the audit stream gives the authority at each time ([`crate::grant::History`]).
-///
-/// The record has no end: [`retained`] sets it.
+///   the audit log gives the authority at each time ([`crate::grant::History`]).
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
-pub fn audit_record(proposal: &Proposal) -> (Key, Record) {
+pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
     let duration = |duration: Duration| {
         Value::Array(vec![
             Value::Unsigned(duration.as_secs()),
@@ -1417,40 +1436,82 @@ pub fn audit_record(proposal: &Proposal) -> (Key, Record) {
                 .collect(),
         ),
     ]);
-    let key = Kind::Audit
-        .key(proposal.operation().id.as_bytes())
-        .expect("an operation identity of at most 64 bytes makes a valid key");
-    let data = cbor::encode(&form, Limits::FORM).expect("the audit form has no map and no simple value");
-    (
-        key,
-        Record {
-            version: written_once("audit"),
-            end: None,
-            data: data.into_boxed_slice(),
-        },
-    )
+    cbor::encode(&form, Limits::FORM).expect("the audit form has no map and no simple value")
 }
 
-/// The audit record and the outcome record of `proposal`, which its commit writes, each with its end from `retention`:
-/// the estimate of the audit time plus its retention, or `Duration::MAX` past it.
+/// The key of the audit record of the operation `id`: its position in the audit log ([`Kind::Audit`]). `last` is the
+/// last key of the log that the commit step sees, and `instance` its store instance number. The number of the position
+/// is one more than the number of `last`, or 1 for the first record of the instance. Two steps that run at one time can
+/// take one number, and `id` then orders them.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
-pub fn retained(proposal: &Proposal, retention: Retention) -> [(Key, Record); 2] {
+pub fn audit_key(last: Option<&Key>, instance: Instance, id: &OperationId) -> Key {
+    let instance = instance.0.to_be_bytes();
+    let number = last
+        .and_then(|last| {
+            let position = last.as_bytes().strip_prefix(&[Kind::Audit as u8])?;
+            position.strip_prefix(&instance)?.first_chunk()
+        })
+        .map_or(0, |number| u64::from_be_bytes(*number))
+        .saturating_add(1);
+    Kind::Audit
+        .key(&[&instance[..], &number.to_be_bytes(), id.as_bytes()].concat())
+        .expect("a key of at most 81 bytes is valid")
+}
+
+/// The audit record of `proposal`, whose key [`audit_key`] gives in the commit step, and the outcome record with its
+/// key. The commit writes both. Each has its end from `retention`: the estimate of the audit time plus its retention, or
+/// `Duration::MAX` past it.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+#[must_use]
+pub fn retained(proposal: &Proposal, retention: Retention) -> (Record, (Key, Record)) {
     let time = proposal.audit().time.estimate();
-    let ended = |(key, record): (Key, Record), keep: Duration| {
-        (
-            key,
-            Record {
-                end: Some(time.saturating_add(keep)),
-                ..record
-            },
-        )
+    let audit = Record {
+        version: written_once("audit"),
+        end: Some(time.saturating_add(retention.audit)),
+        data: audit_record(proposal).into(),
     };
-    [
-        ended(audit_record(proposal), retention.audit),
-        ended(outcome_record(proposal), retention.outcome),
-    ]
+    let (key, mut outcome) = outcome_record(proposal);
+    outcome.end = Some(time.saturating_add(retention.outcome));
+    (audit, (key, outcome))
+}
+
+/// A read of the audit log after a cursor ([`settled`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// The store holds the record of the cursor no more: its retention ended, or a restore lost it. Records after it
+    /// can be lost too.
+    pub gap: bool,
+    /// The records after the cursor, in the order of the log.
+    pub records: Vec<(Key, Record)>,
+}
+
+/// Reads at most `limit` records of the audit log ([`Kind::Audit`]) after the record of `cursor`, up to the settled mark
+/// of the store ([`Store::settle`]). A later call from the last record of the result skips no record: each commit that
+/// lands later comes after the mark. Keep that key as the next cursor, in the store or outside it. Take the first cursor
+/// from [`Store::settle`], or read from the first record with `None`.
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify). One settled mark, and for a new record one range read and one
+/// point read.
+///
+/// # Errors
+///
+/// The error of the binding.
+pub async fn settled<S: Store>(store: &mut S, cursor: Option<&Key>, limit: NonZeroUsize) -> Result<Settled, S::Error> {
+    let Some(mark) = store.settle(cursor).await?.filter(|mark| Some(mark) > cursor) else {
+        return Ok(Settled::default());
+    };
+    let mut records = store.range(&prefix(Kind::Audit, &[]), cursor, limit).await?;
+    records.retain(|(key, _)| *key <= mark);
+    // Expiry removes the log in its order. A record of the cursor that is there after the range read thus shows that no
+    // record of the read was gone.
+    let gap = match cursor {
+        Some(cursor) => store.read(cursor).await?.is_none(),
+        None => false,
+    };
+    Ok(Settled { gap, records })
 }
 
 /// A change of authority in an audit record: the record that the commit wrote at the key, with no data for a
@@ -1570,10 +1631,9 @@ pub fn commit_size(proposal: &Proposal) -> Size {
             data = data.saturating_add(written.len());
         }
     }
-    for (key, record) in records
-        .into_iter()
-        .chain([audit_record(proposal), outcome_record(proposal)])
-    {
+    keys.push(audit_key(None, Instance(0), &proposal.operation().id));
+    data = data.saturating_add(audit_record(proposal).len());
+    for (key, record) in records.into_iter().chain([outcome_record(proposal)]) {
         keys.push(key);
         data = data.saturating_add(record.data.len());
     }
@@ -1591,6 +1651,10 @@ pub fn commit_size(proposal: &Proposal) -> Size {
 /// One bounded expiry pass. For each kind that can end, it reads at most `limit` candidates whose end is before the
 /// earliest time of `now` ([`Store::candidates`]), and removes them in one checked call ([`Store::remove`]). A record
 /// that a check can still accept at `now` stays, and so does a candidate that a commit extended after its selection.
+///
+/// The audit log ([`Kind::Audit`]) ends in its order: the pass removes the ended records at its start, and keeps each
+/// record after the first one that has not ended. Thus a cursor whose record is there missed none. The newest record
+/// always stays, so the next commit takes the next number.
 ///
 /// A binding with a clock record ([`Clock::Record`]) gets a raise of the record to `now` first
 /// ([`Store::raise_clock`]).
@@ -1634,10 +1698,18 @@ pub async fn expire<S: Store>(
     }
     let mut progress = Progress::Done;
     for kind in Kind::ALL.into_iter().filter(Kind::ends) {
-        let keys = store
-            .candidates(kind, before, limit)
-            .await
-            .map_err(ExpiryError::Store)?;
+        let keys = if kind == Kind::Audit {
+            let log = store.range(&prefix(kind, &[]), None, limit.saturating_add(1)).await;
+            let mut log = log.map_err(ExpiryError::Store)?;
+            log.pop();
+            log.into_iter()
+                .take_while(|(_, record)| record.end.is_some_and(|end| end < before))
+                .map(|(key, _)| key)
+                .collect()
+        } else {
+            let candidates = store.candidates(kind, before, limit).await;
+            candidates.map_err(ExpiryError::Store)?
+        };
         if keys.is_empty() {
             continue;
         }

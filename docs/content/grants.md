@@ -477,12 +477,13 @@ reviews the agents on this page and revokes each one that they did not add.
 
 Each audit record of a grant issue, change, or revocation, of a policy change, and of a one stop holds the changed
 records
-([Audit and outcome records](storage.md#audit-and-outcome-records)). So a replay of the audit stream answers which grants were live at a past time.
+([Audit and outcome records](storage.md#audit-and-outcome-records)). So a replay of the [audit
+log](storage.md#read-the-audit-log) answers which grants were live at a past time.
 
 1. Read the grant and policy records of one store state whose agents serve, and the time of that state. Give them to
    `History::new(authority, start, base)`. A history from the start of the store needs no base.
-2. Give each later audit record to `history.apply(&record)`, in the order of the stream.
-3. If the stream reports a gap, such as a cursor older than the audit retention, call `history.gap()`.
+2. Read the later records of the log with `store::settled`.
+3. When a page has a `gap`, call `history.gap()`. Then give each record of the page to `history.apply(&record)`.
 4. Call `history.grants(at)`. It gives each grant that was live at `at`: written, before its deadline, under the
    current policy version of its owner, and with no one stop of the owner since its write.
 

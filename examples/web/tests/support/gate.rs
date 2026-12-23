@@ -84,9 +84,9 @@ impl Store for Gated {
         self.memory.declaration()
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         self.pass().await;
-        self.memory.start().await
+        self.memory.start(after).await
     }
 
     async fn instance(&mut self) -> Result<Instance, Error> {
@@ -137,6 +137,11 @@ impl Store for Gated {
     ) -> Result<Vec<(Key, Record)>, Error> {
         self.pass().await;
         self.memory.range(prefix, after, limit).await
+    }
+
+    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, Error> {
+        self.pass().await;
+        self.memory.settle(after).await
     }
 }
 

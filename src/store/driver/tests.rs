@@ -18,7 +18,7 @@ use crate::limits::{Limit, Limits};
 use crate::store::journal::{self, Anchor, Body, Mark, Role};
 use crate::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Expiry, Instance, Isolation, JournalWrite,
-    Kind, Profile, Record, Restore, Retention, Sequence, audit_record, intent_records, outcome_of, outcome_record,
+    Kind, Profile, Record, Restore, Retention, Sequence, intent_records, outcome_of, outcome_record,
 };
 use crate::time::{Reading, ReadingSource};
 use crate::transition::{
@@ -210,7 +210,7 @@ enum Event {
 impl Event {
     fn of(effect: &Effect<'_>) -> Self {
         match effect {
-            Effect::Start => Self::Start,
+            Effect::Start(_) => Self::Start,
             Effect::Instance => Self::Instance,
             Effect::Read(key) => Self::Read((*key).clone()),
             Effect::Commit(proposal, instance) => Self::Commit(proposal.operation().id.clone(), *instance),
@@ -293,8 +293,8 @@ impl Double {
             return Output::Failed;
         }
         let output = match effect {
-            Effect::Start => {
-                self.instance += 1;
+            Effect::Start(after) => {
+                self.instance = self.instance.max(after.0) + 1;
                 Output::Started(Instance(self.instance))
             }
             Effect::Instance => Output::Instance(Instance(self.instance)),
@@ -419,8 +419,6 @@ impl Double {
                 }
             }
         }
-        let (audit, audited) = audit_record(proposal);
-        self.records.insert(audit, audited);
         self.records.insert(outcome, stored);
         self.records.extend(intent_records(proposal).unwrap());
         Commit::Accepted
@@ -1319,7 +1317,7 @@ fn a_reviewed_alpha_removal_follows_the_verified_source_in_its_original_instance
     // A peer takes a new instance while the review is open. The old decision cannot write its void.
     let mut harness = alpha_review(&double, 2);
     assert_matches!(
-        harness.double.execute(Effect::Start, None),
+        harness.double.execute(Effect::Start(Instance(0)), None),
         Output::Started(Instance(2))
     );
     assert_eq!(

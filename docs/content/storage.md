@@ -50,11 +50,12 @@ handle. The binding gives its own error type, `Store::Error` or `Journal::Error`
 | Primitive | Effect |
 | --- | --- |
 | `Store::declaration()` | Gives the `Declaration` |
-| `Store::start()` | Writes the next store instance number (`Instance`) durably, before reconciliation, and gives it. Keep the number where a restore cannot lower it, for example in the failure domain of the journal. A restored lower number lets a delayed commit of the abandoned history land. The driver calls it only to activate the store |
+| `Store::start(after)` | Writes the next store instance number (`Instance`) durably, before reconciliation, and gives it: one more than the installed number and than `after`. An import gives the number of its source in `after`, and each other start gives `Instance(0)`. Keep the number where a restore cannot lower it, for example in the failure domain of the journal. A restored lower number lets a delayed commit of the abandoned history land. The driver calls it only to activate the store |
 | `Store::instance()` | Gives the number that the latest start installed, or `Instance(0)` before the first start, and writes nothing. A server joins the store with it ([Run several servers on one store](servers.md)) |
 | `Store::read(&key)` | Gives the current `Record` of the key (`version`, `end`, and `data`), or `None`. It is a keyed read: it never scans other records |
 | `Store::read_keys([&first, &second, …])` | Looks up each key in one store state, in one round trip, such as one `IN` query or one batch read. Returns the results in request order. Each absent key gives `None`. A repeated key gives the same result again. The core reads at most `store::READ_KEYS_MAX` (20) keys at once: the four records of the check of an agent and up to 16 records of the decision of its policy ([Decide from records of the store](authorization.md#decide-from-records-of-the-store)) |
 | `Store::commit(&proposal, instance)` | The conditional atomic commit. See [Commit](#commit) |
+| `Store::settle(after)` | Gives the settled mark of the audit log: its last key, after no commit can land at or before it any more. See [Read the audit log](#read-the-audit-log) |
 | `Store::insert_replay(&insert)` | The atomic insert of the replay record of one HTTP signature, with no audit record. See [The replay insert](#the-replay-insert) |
 | `Store::raise_clock(latest)` | Raises the clock record of a binding with `Clock::Record`, each copy of it included, to at least `latest`, and never lowers it. Gives `Raise::Done`, or `Raise::Conflict` when contention aborted a write. A binding with `Clock::Step` gives `Raise::Done`, and the driver never calls it |
 | `Store::candidates(kind, before, limit)` | Gives the keys of at most `limit` records of `kind` whose end is before `before`. An index of the ends can serve it, and the index can lag the commits. See [Expiry](#expiry) |
@@ -103,9 +104,10 @@ serializable step, or in one equivalent atomic step, it checks that:
    Choose the record with the earliest end before the clock of the step. Check both counts after its proposed removal.
    Give `Commit::Full` if no eligible record exists or the new record still does not fit.
 
-Then it writes each change of `proposal.changes()`, the audit record of `store::audit_record(&proposal)`, each intent
-record of `store::intent_records(&proposal)`, and the outcome record of `store::outcome_record(&proposal)` together.
-Otherwise it writes nothing.
+Then it writes each change of `proposal.changes()`, each intent record of `store::intent_records(&proposal)`, and the
+audit and the outcome record of `store::retained(&proposal, retention)` together. Otherwise it writes nothing.
+`store::audit_key(last, instance, &id)` gives the key of the audit record. `last` is the last key of the audit log,
+which the step reads after it takes its locks.
 
 | `Commit` | Meaning |
 | --- | --- |
@@ -175,7 +177,8 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Approval` | A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent | `Pays::Nothing` |
 | `Replay` | A consumed passkey challenge or the issuer and client digest of a completed logout ID until token expiry | `None` |
 | `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in and the charge of a budget read it as a dependency, and a replay insert reads it in its step | `None` |
-| `Audit` | The audit record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
+| `Audit` | The audit record of a commit. Its key is the position of the commit in the audit log: the store instance number and a number, 8 big-endian bytes each, then the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
+| `AuditUnordered` | The audit record of an earlier release, at its operation identity. No commit writes one, and expiry removes it | `None` |
 | `Outcome` | The outcome record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
 | `Intent` | An effect intent that the application did not end yet | `None` |
 | `Policy` | The current policy version of an owner ([Policy records](#policy-records)) | `None` |
@@ -201,7 +204,6 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `AccountLink` | A provider link in the sign-in methods of an account: the issuer and the subject, under the prefix of the method generation of the account, so a full recovery ends it. It has no end ([Link provider identities to accounts](account-linking.md#the-model)) | `None` |
 | `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](grants.md#set-a-budget)) | `None` |
 | `Hold` | The hold of the budget of one operation whose effect commits in a store of the application: its facts, the key of its window record, and its settlement. Its key holds a digest of the operation identity. It ends with its window, and it is not an anchor, so a restore can lose it or give an earlier settlement: the replay floor then refuses each charge of its window ([Hold a budget for an effect in your store](grants.md#hold-a-budget-for-an-effect-in-your-store)) | `None` |
-
 | `Tuple` | A record of a stored policy, such as a tuple or a link of [`rsauthnz-policy`](policy.md#record-forms). A decision reads it by its key. Its key can name a record again after a removal. It is not an anchor: a restore keeps no record of the kind from after its snapshot, and brings back no removed one | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
@@ -224,15 +226,16 @@ its rules, and it is an anchor of the authority, so a restore keeps the current 
 
 ## Audit and outcome records
 
-The commit writes the audit and the outcome record of its proposal as records. Their keys are `Kind::Audit` and
-`Kind::Outcome` with the operation identity, so `Store::read` finds both records of each commit. Only the commit
-writes them: `proposal.change` gives `transition::Error::Change` for a change of an audit or an outcome record.
+The commit writes the audit and the outcome record of its proposal as records. The key of the outcome record is
+`Kind::Outcome` with the operation identity, so `Store::read` finds it. The key of the audit record is its position in
+the [audit log](#read-the-audit-log). Only the commit writes them: `proposal.change` gives `transition::Error::Change`
+for a change of an audit or an outcome record.
 
 `store::outcome_record(&proposal)` gives the key and the record of the outcome. The record form is the request
 binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this record, and
 `store::outcome_of(&id, &record)` gives its `transition::Operation`. A record in another form gives `None`.
 
-`store::audit_record(&proposal)` gives the key and the record of the audit. The record form is the CBOR array
+`store::audit_record(&proposal)` gives the audit record: the CBOR array
 `["rsauthnz.store.audit.4", actor, owner, action, time, keys, cost, state]`:
 
 - `actor` and `action` are the canonical CBOR forms of `audit.actor` and `audit.action`.
@@ -250,9 +253,28 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
   each end of one. `store::audit_state(&record, limits)` reads the audit time and
   this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
 
-The two records have no end. The binding writes both with `store::retained`, which sets the end of each one to the
-estimate of `audit.time` plus its retention, or to `Duration::MAX` when the sum is past it. A store that keeps coarser
-times rounds the end up, by at most one second.
+The binding writes both records with `store::retained`, which sets the end of each one to the estimate of `audit.time`
+plus its retention, or to `Duration::MAX` when the sum is past it. A store that keeps coarser times rounds the end up,
+by at most one second.
+
+## Read the audit log
+
+The audit log (`Kind::Audit`) holds one record for each commit, in the order of the commits. A commit that starts after
+another one returned comes after it, also across a start, a restore, and a move to another store. Two commits that run
+at one time can take one number, and their operation identities then order them. No commit waits for the order.
+
+`store::settled(&mut store, cursor, limit)` reads one page of the log after a cursor. Keep the key of its last record as
+the next cursor, in the store or outside it. A reader that keeps its cursor skips no record:
+
+- A commit in flight can land before a record that is visible already. Thus the read stops at the settled mark of
+  `Store::settle(cursor)`: no commit can land at or before that mark any more. A driver that commits nothing delays it
+  by nothing.
+- `Settled::gap` is true when the store holds the record of the cursor no more, because its retention ended or a restore
+  lost it. Records after it can be lost too, so read the current state again, then go on with the page.
+
+Take the first cursor of a new reader from `Store::settle(None)`, or read from the first record with `None`. The [audit
+order model](../../models/audit-order/README.md) checks these rules, and the conformance case `AuditLog` checks a
+binding.
 
 ## Effect intents
 
@@ -289,6 +311,7 @@ index serves it without a scan of other records. The core reads these prefixes:
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
 | `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#the-active-access-page) |
 | `Kind::Issuer.key(&[])` and `Kind::Workload.key(&[])`: the kind byte | The workload issuers and registrations | The issue of a [trust snapshot](trust-snapshots.md) |
+| `Kind::Audit.key(&[])`: the kind byte | The audit log | `store::settled` and each expiry pass |
 | The kind byte of each kind of `export::Form::Record` | Each record of the kind | An [authority export](export.md), after the cut-over closed the store |
 
 Recovery keys end with the bitwise complement of the big-endian revision number. A range of one record gives the newest revision.
@@ -299,12 +322,12 @@ provider links under an earlier prefix cannot sign in.
 
 `kind.prefix_bytes()` gives the bytes of the shortest prefix that the core reads of each kind, or `None` for a kind
 that it reads with no range: 33 for `Credential`, `AccountLink`, `ProviderTokens`, `ProviderSession`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
-and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, and `Workload`. No range read of the core reads a shorter
+and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, `Workload`, `OpenHold`, and `Audit`. No range read of the core reads a shorter
 prefix, except an authority export, which reads each kind whole. A store that partitions its keys can use the first
 `prefix_bytes` bytes of each key of a kind as its partition key, and the whole key for a kind with `None`. Then each
-range read of the core reads one partition, except the read of a whole kind. These reads come only at an activation,
-at a move of the mark, at the issue of a trust snapshot, and at an export, so a binding can read each partition of the
-kind in turn and merge them in key order.
+range read of the core reads one partition, except an export. A binding can also spread a kind with 1 over more
+partitions, read each one in turn, and merge them in key order. Except for the audit log, these reads are rare: an
+activation, a move of the mark, the issue of a trust snapshot, and a policy lookup.
 
 ## The replay insert
 
@@ -371,7 +394,9 @@ One pass of `store::expire(binding, now, limit, instance)` reads the candidates 
 intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
 registrations, the account states, the owner turns, the dead-version records, or the name and account records, because their records have no end. Each pass removes
 at most `limit` records of each kind whose end is before the earliest time of `now`, so a record that a check can still
-accept stays. The pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
+accept stays. The audit log ends in its order: the pass removes the ended records at its start, and keeps each record
+after the first one that has not ended. The newest record always stays, so the next commit takes the next number. The
+pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
 of them. A page of candidates that commits extended removes nothing and ends the pass, so a lagging index does not keep
 the loop of the host running. A reading with no known bound
 gives `ExpiryError::Time` and removes nothing. The host chooses when to run each pass, and its cost class is

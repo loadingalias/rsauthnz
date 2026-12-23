@@ -21,9 +21,9 @@ use rsauthnz::grant::{
 use rsauthnz::id::{Action, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource, Workload};
 use rsauthnz::limits::{Limit, Limits, SignatureBudget};
 use rsauthnz::session::Access;
-use rsauthnz::store::Kind;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::store::driver::Stamp;
+use rsauthnz::store::{self, Store as _};
 use rsauthnz::transition::{self, Audit, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
 use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey};
@@ -782,8 +782,7 @@ fn the_audit_of_an_operation_of_an_agent_names_the_agent_and_its_owner() {
         Outcome::Accepted(_)
     ));
 
-    let key = Kind::Audit.key(b"agent-read").expect("a key");
-    let record = grantor.world.site.node.read(&key).expect("the audit record");
+    let record = grantor.world.site.node.audit(b"agent-read").expect("the audit record");
     let value = cbor::decode(&record.data, Limits::default()).expect("an audit form");
     let Value::Array(items) = &value else {
         panic!("an audit form");
@@ -1089,38 +1088,26 @@ mod stored;
 fn a_replay_of_the_audit_stream_gives_the_live_grants_at_each_time() {
     let mut grantor = Grantor::new();
     let memory = &mut grantor.world.site.node.memory;
-    let policy = rsauthnz::store::policy_key(grantor.policy.version.owner());
-    let base = ready(rsauthnz::store::Store::read(memory, &policy))
-        .unwrap()
-        .expect("the policy record");
+    let policy = store::policy_key(grantor.policy.version.owner());
+    let base = ready(memory.read(&policy)).unwrap().expect("the policy record");
+    let cursor = ready(memory.settle(None)).unwrap();
     let start = History::new(authority(), time(29), [(policy, base)]);
     let (access, fresh) = grantor.world.session();
     let read = [permission("repo-x", "repo.read")];
-    let audit = |proposal: &Proposal| Kind::Audit.key(proposal.operation().id.as_bytes()).expect("a key");
-    let mut audits = Vec::new();
     for seconds in [30, 34] {
         let (proposal, plan, _) = grantor.propose(&fresh, &read, time(3600), seconds).expect("a grant");
-        audits.push(audit(&proposal));
         assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     }
     let (proposal, plan) = grantor.revocation(&access, 40).expect("a revocation");
-    audits.push(audit(&proposal));
     assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     let (proposal, plan, _) = grantor.propose(&fresh, &read, time(3600), 42).expect("a grant");
-    audits.push(audit(&proposal));
     assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     let (proposal, plan) = grantor.stop(&access, 44).expect("a stop");
-    audits.push(audit(&proposal));
     assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     let memory = &mut grantor.world.site.node.memory;
-    let audits: Vec<_> = audits
-        .iter()
-        .map(|key| {
-            ready(rsauthnz::store::Store::read(memory, key))
-                .unwrap()
-                .expect("an audit record")
-        })
-        .collect();
+    let audits = ready(store::settled(memory, cursor.as_ref(), NonZeroUsize::MAX))
+        .unwrap()
+        .records;
     let revisions = |history: &History, seconds| {
         history
             .grants(time(seconds))
@@ -1128,7 +1115,7 @@ fn a_replay_of_the_audit_stream_gives_the_live_grants_at_each_time() {
     };
 
     let mut history = start.clone();
-    for audit in &audits {
+    for (_, audit) in &audits {
         history.apply(audit).expect("an audit record");
     }
     assert_eq!(revisions(&history, 28), None, "before the start");
@@ -1146,8 +1133,11 @@ fn a_replay_of_the_audit_stream_gives_the_live_grants_at_each_time() {
 
     // With no revocation in the stream, the grant ends at its deadline. After a gap, no time is known.
     let mut partial = start;
-    for audit in &audits[..2] {
-        partial.apply(audit).expect("an audit record");
+    for (_, audit) in &audits {
+        let (at, _) = store::audit_state(audit, Limits::default()).expect("an audit record");
+        if at < time(40) {
+            partial.apply(audit).expect("an audit record");
+        }
     }
     assert_eq!(revisions(&partial, 41), Some(changed.clone()));
     assert_eq!(revisions(&partial, 3600), Some(vec![]), "at the deadline");

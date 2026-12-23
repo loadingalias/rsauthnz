@@ -31,7 +31,7 @@ use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Entry, Expiry, Import, Insert, Inserted,
     Installed, Instance, Isolation, Journal, JournalWrite, Kind, Reclaim, Record, Restore, Retention, Sequence, Store,
-    intent_records, outcome_of, outcome_record, policy_key, retained,
+    audit_key, intent_records, outcome_of, outcome_record, policy_key, retained,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -246,14 +246,14 @@ impl Files {
         self.inner.lock().map_err(|_| Error::Stopped)
     }
 
-    /// Locks each destination before installing a snapshot or changing a log. A start takes a fresh instance, and a
-    /// join keeps the installed one.
-    fn open(&self, durable: Durable, snapshot: Option<&[u8]>, fresh: bool) -> Result<Open, Error> {
+    /// Locks each destination before installing a snapshot or changing a log. A start takes an instance above the
+    /// installed one and `start`, and a join (`None`) keeps the installed one.
+    fn open(&self, durable: Durable, snapshot: Option<&[u8]>, start: Option<Instance>) -> Result<Open, Error> {
         let locks = (
             lock_directory(&self.store)?,
             self.journal().map(lock_directory).transpose()?,
         );
-        let (previous, instance) = installed(&self.store, self.journal(), fresh)?;
+        let (previous, instance) = installed(&self.store, self.journal(), start)?;
         // A later writer can have synced more frames while this handle was stopped.
         let durable = if durable.instance == previous {
             durable
@@ -361,7 +361,7 @@ impl Open {
             Err(answer) => answer,
             Ok(reclaimed) => {
                 let mut frame: Vec<_> = reclaimed.into_iter().map(|key| (key, None)).collect();
-                frame.extend(writes(proposal, retention)?);
+                frame.extend(self.writes(proposal, retention)?);
                 self.write(frame, fault)?;
                 Commit::Accepted
             }
@@ -423,43 +423,52 @@ impl Open {
         }
         Ok(())
     }
-}
 
-/// The writes of the commit of `proposal`: each change, each intent record, and the audit and outcome records with
-/// their ends from `retention` (guide step 5).
-fn writes(proposal: &Proposal, retention: Retention) -> Result<Vec<(Key, Option<Record>)>, Error> {
-    let mut writes: Vec<_> = proposal
-        .changes()
-        .iter()
-        .map(|change| match change {
-            Change::Write {
-                key,
-                version,
-                end,
-                data,
-            } => {
-                let record = Record {
-                    version: version.clone(),
-                    end: *end,
-                    data: data.clone(),
-                };
-                (key.clone(), Some(record))
-            }
-            Change::End(key) => (key.clone(), None),
-        })
-        .collect();
-    let intents = intent_records(proposal).map_err(|_| Error::Form)?;
-    let retained = retained(proposal, retention);
-    writes.extend(
-        intents
-            .into_iter()
-            .chain(retained)
-            .map(|(key, record)| (key, Some(record))),
-    );
-    Ok(writes)
+    /// The writes of the commit of `proposal`: each change, each intent record, and the audit and outcome records with
+    /// their ends from `retention` (guide step 5). The lock of the binding holds the step, so the last key of the audit
+    /// log is the key of the last commit.
+    fn writes(&self, proposal: &Proposal, retention: Retention) -> Result<Vec<(Key, Option<Record>)>, Error> {
+        let mut writes: Vec<_> = proposal
+            .changes()
+            .iter()
+            .map(|change| match change {
+                Change::Write {
+                    key,
+                    version,
+                    end,
+                    data,
+                } => {
+                    let record = Record {
+                        version: version.clone(),
+                        end: *end,
+                        data: data.clone(),
+                    };
+                    (key.clone(), Some(record))
+                }
+                Change::End(key) => (key.clone(), None),
+            })
+            .collect();
+        let intents = intent_records(proposal).map_err(|_| Error::Form)?;
+        let (audit, outcome) = retained(proposal, retention);
+        let position = audit_key(self.records.last_audit(), self.instance, &proposal.operation().id);
+        writes.extend(
+            intents
+                .into_iter()
+                .chain([(position, audit), outcome])
+                .map(|(key, record)| (key, Some(record))),
+        );
+        Ok(writes)
+    }
 }
 
 impl Records {
+    /// The last key of the audit log. No instance number reaches the end of the range.
+    fn last_audit(&self) -> Option<&Key> {
+        let [first, end] =
+            [&[][..], &[u8::MAX; 8]].map(|id| Kind::Audit.key(id).expect("a key of at most 9 bytes is valid"));
+        self.by_key.range(first..end).next_back().map(|(key, _)| key)
+    }
+
     /// Writes `record` at `key`, or removes the record of `key` for `None`.
     fn apply(&mut self, key: Key, record: Option<Record>) {
         if let Some(old) = self.by_key.remove(&key)
@@ -685,10 +694,10 @@ impl Store for Files {
         self.declaration.clone()
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         let mut inner = self.lock()?;
         inner.stop();
-        let open = self.open(inner.state.durable(), None, true)?;
+        let open = self.open(inner.state.durable(), None, Some(after))?;
         let instance = open.instance;
         inner.state = State::Serving(open);
         Ok(instance)
@@ -705,7 +714,7 @@ impl Store for Files {
         if !self.journal().unwrap_or(&self.store).join(INSTANCE_FILE).try_exists()? {
             return Ok(Instance(0));
         }
-        let open = self.open(inner.state.durable(), None, false)?;
+        let open = self.open(inner.state.durable(), None, None)?;
         let instance = open.instance;
         inner.state = State::Serving(open);
         Ok(instance)
@@ -734,6 +743,11 @@ impl Store for Files {
             .take_if(|fault| matches!(fault, Fault::CrashBeforeCommit | Fault::LostResponse));
         let now = inner.clock.unwrap_or_else(clock);
         inner.serve(|open| open.commit(proposal, instance, retention, fault, now))
+    }
+
+    /// The lock runs one step at a time, so no commit is in flight.
+    async fn settle(&mut self, _: Option<&Key>) -> Result<Option<Key>, Error> {
+        self.lock()?.serve(|open| Ok(open.records.last_audit().cloned()))
     }
 
     async fn candidates(&mut self, kind: Kind, before: Duration, limit: NonZeroUsize) -> Result<Vec<Key>, Error> {
@@ -819,7 +833,7 @@ impl Files {
                 }
                 Err(error) => return Err(error.into()),
             }
-            inner.state = State::Serving(self.open(durable, None, false)?);
+            inner.state = State::Serving(self.open(durable, None, None)?);
         }
         inner.serve(|open| {
             if open.instance != Instance(0) {
@@ -937,9 +951,9 @@ fn lock_directory(dir: &Path) -> Result<File, Error> {
     Ok(file)
 }
 
-/// The installed instance, which a `fresh` call advances, while the caller holds the directory lock. Returns the
-/// previous and current instances.
-fn installed(store: &Path, journal: Option<&Path>, fresh: bool) -> Result<(Instance, Instance), Error> {
+/// The installed instance, which a start advances past itself and `start`, while the caller holds the directory lock.
+/// Returns the previous and current instances.
+fn installed(store: &Path, journal: Option<&Path>, start: Option<Instance>) -> Result<(Instance, Instance), Error> {
     let dir = journal.unwrap_or(store);
     let last = match fs::read(dir.join(INSTANCE_FILE)) {
         Ok(bytes) => u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| Error::Instance)?),
@@ -951,10 +965,10 @@ fn installed(store: &Path, journal: Option<&Path>, fresh: bool) -> Result<(Insta
         }
         Err(error) => return Err(error.into()),
     };
-    if !fresh {
+    let Some(after) = start else {
         return Ok((Instance(last), Instance(last)));
-    }
-    let next = last.checked_add(1).ok_or(Error::Instance)?;
+    };
+    let next = last.max(after.0).checked_add(1).ok_or(Error::Instance)?;
     replace(dir, INSTANCE_FILE, &next.to_le_bytes())?;
     Ok((Instance(last), Instance(next)))
 }

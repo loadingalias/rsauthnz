@@ -44,12 +44,7 @@ pub(super) fn bytes_max(limits: Limits) -> usize {
     // The longest time form: each part of each duration takes its widest CBOR head.
     let now = Reading::new(Duration::MAX, Some(Duration::MAX), ReadingSource::Caller);
     let base = [MARK, REPLAY_FLOOR, INTENT, RESTORE, TURN, CLOSE]
-        .map(|action| {
-            audit_record(&proposal(id.clone(), action, now, Limits::default()))
-                .1
-                .data
-                .len()
-        })
+        .map(|action| audit_record(&proposal(id.clone(), action, now, Limits::default())).len())
         .into_iter()
         .max()
         .unwrap_or(0);

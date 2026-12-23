@@ -559,7 +559,8 @@ impl Proposal {
             _ => false,
         });
         let again = self.changes.iter().any(|earlier| earlier.key() == change.key());
-        let committed = matches!(Kind::of(change.key()), Some(Kind::Audit | Kind::Outcome));
+        let kind = Kind::of(change.key());
+        let committed = matches!(kind, Some(Kind::Audit | Kind::AuditUnordered | Kind::Outcome));
         (allowed && !again && !committed).ok_or(Error::Change)?;
         self.changes.push(change);
         Ok(())

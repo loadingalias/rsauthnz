@@ -19,7 +19,6 @@ use rsauthnz::jose;
 use rsauthnz::limits::Limits;
 use rsauthnz::recovery::Methods;
 use rsauthnz::session::{Access, Check, Revoker};
-use rsauthnz::store::Kind;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz::trust::{self, Freshness, KeySet, Refresh};
@@ -285,8 +284,7 @@ impl World {
 
     /// The actor of the audit record of the operation `operation`.
     fn actor(&mut self, operation: &str) -> Principal {
-        let key = Kind::Audit.key(operation.as_bytes()).expect("a key");
-        let record = self.site.node.read(&key).expect("an audit record");
+        let record = self.site.node.audit(operation.as_bytes()).expect("an audit record");
         let value = cbor::decode(&record.data, Limits::default()).expect("an audit form");
         let Value::Array(items) = &value else {
             panic!("an audit form");

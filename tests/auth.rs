@@ -156,8 +156,8 @@ impl Store for Held {
         self.memory.declaration()
     }
 
-    async fn start(&mut self) -> Result<Instance, memory::Error> {
-        self.memory.start().await
+    async fn start(&mut self, after: Instance) -> Result<Instance, memory::Error> {
+        self.memory.start(after).await
     }
 
     async fn instance(&mut self) -> Result<Instance, memory::Error> {
@@ -207,6 +207,10 @@ impl Store for Held {
 
     async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, memory::Error> {
         self.memory.remove(keys, before, instance).await
+    }
+
+    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, memory::Error> {
+        self.memory.settle(after).await
     }
 
     async fn raise_clock(&mut self, latest: Duration) -> Result<Raise, memory::Error> {

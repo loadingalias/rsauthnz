@@ -10,6 +10,8 @@
 //!   absent keys included, with advisory locks in one sorted statement, so two steps never deadlock. Then one query
 //!   reads each key, and one statement writes each change. Two steps of disjoint keys never conflict. SERIALIZABLE
 //!   would abort one of two such steps when their keys share an index page, which the contract forbids.
+//! - **Audit log.** A commit reads the last key of the log with its other keys, so its position costs no round trip.
+//!   [`Store::settle`] waits for each commit in flight, and only for a new record.
 //! - **Clock.** A commit with a deadline reads `clock_timestamp()` of the store database in its transaction, after its
 //!   dependencies ([`Clock::Step`]), with the bound that the operator states ([`Settings::clock_bound`]).
 //!
@@ -122,6 +124,14 @@ pub const COMMIT_BYTES_MAX: usize = 1 << 30;
 
 /// The most keys of one statement of an import.
 const BATCH: usize = 1_000;
+
+/// The key of the store instance number, in the list of the keys of a statement.
+const INSTANCE: &str = "''::bytea";
+
+/// The last key of the audit log of the store `$1`: the last one that starts with the number of [`Kind::Audit`].
+const LAST_AUDIT: &str = "SELECT key FROM rsauthnz_record WHERE store = $1 AND key >= '\\x2d'::bytea AND \
+                          key < '\\x2e'::bytea ORDER BY key DESC LIMIT 1";
+const _: () = assert!(Kind::Audit as u8 == 0x2d);
 
 /// The settings of the binding of one store.
 #[derive(Clone, Debug)]
@@ -304,7 +314,9 @@ fn count(limit: NonZeroUsize) -> Param<'static> {
 }
 
 /// Locks each key of `keys` in the transaction `t`, in one statement in a fixed order: the store instance number first
-/// and shared, so a start waits for each step, then each key in the order of its hash, so two steps never deadlock.
+/// and shared, so a start and a settled mark wait for each step, then each key in the order of its hash, so two steps
+/// never deadlock. PostgreSQL ends the transaction of a client that sends no statement for 5 seconds, so a client that
+/// is gone holds no lock longer.
 async fn lock(t: &mut impl Query, store: &str, keys: &[&[u8]]) -> Result<(), Error> {
     let mut params = vec![Param::Text(store), Param::Bytes(&[])];
     params.extend(keys.iter().map(|key| Param::Bytes(key)));
@@ -312,7 +324,8 @@ async fn lock(t: &mut impl Query, store: &str, keys: &[&[u8]]) -> Result<(), Err
     // PostgreSQL evaluates a volatile output expression after the sort.
     let sql = format!(
         "SELECT CASE WHEN k = ''::bytea THEN pg_advisory_xact_lock_shared(h) ELSE pg_advisory_xact_lock(h) END \
-         FROM (SELECT k, hashtextextended($1 || ':' || encode(k, 'hex'), 0) AS h FROM (VALUES {}) AS v (k)) AS l \
+         FROM set_config('idle_in_transaction_session_timeout', '5s', true), \
+         (SELECT k, hashtextextended($1 || ':' || encode(k, 'hex'), 0) AS h FROM (VALUES {}) AS v (k)) AS l \
          ORDER BY k <> ''::bytea, h",
         values.join(", ")
     );
@@ -416,22 +429,23 @@ impl<C: Connect> Postgres<C> {
         ))
     }
 
-    /// The rows at `keys` and, if requested, the store instance number.
+    /// The rows at `keys` and at `more`, a list of further keys in SQL, and the store instance number if `more` holds
+    /// [`INSTANCE`].
     async fn read_rows(
         &self,
         q: &mut impl Query,
         keys: &[&[u8]],
-        with_instance: bool,
+        more: &[&str],
     ) -> Result<(Option<Instance>, Records), Error> {
         let mut params = vec![Param::Text(&self.settings.store)];
         params.extend(keys.iter().map(|key| Param::Bytes(key)));
-        if with_instance {
-            params.push(Param::Bytes(&[]));
+        let mut keys = list(2, keys.len());
+        for key in more {
+            keys.push_str(if keys.is_empty() { "" } else { ", " });
+            keys.push_str(key);
         }
-        let sql = format!(
-            "SELECT key, version, \"end\", data FROM rsauthnz_record WHERE store = $1 AND key IN ({})",
-            list(2, params.len() - 1)
-        );
+        let sql =
+            format!("SELECT key, version, \"end\", data FROM rsauthnz_record WHERE store = $1 AND key IN ({keys})");
         let rows = q.rows(&sql, &params).await?;
         let mut found = (None, Records::with_capacity_and_hasher(rows.len(), self.hasher.clone()));
         for row in rows.iter() {
@@ -568,14 +582,15 @@ impl<C: Connect> Postgres<C> {
         Ok(())
     }
 
-    /// The atomic step of [`Store::commit`], in the transaction `t`, with the intent, audit, and outcome records of
-    /// the proposal.
+    /// The atomic step of [`Store::commit`], in the transaction `t`, with the intent and outcome records of the
+    /// proposal, and its audit record. The step holds its locks at the read of the last key of the audit log.
     async fn commit_step(
         &self,
         t: &mut impl Query,
         proposal: &Proposal,
         at: Instance,
         records: &[(Key, Record)],
+        audit: &Record,
     ) -> Result<Commit, Error> {
         let (outcome, _) = store::outcome_record(proposal);
         let changes = proposal.changes();
@@ -593,7 +608,8 @@ impl<C: Connect> Postgres<C> {
             .chain(signatures.iter().copied())
             .map(Key::as_bytes)
             .collect();
-        let (current, found) = self.read_rows(t, &keys, true).await?;
+        let last = format!("({LAST_AUDIT})");
+        let (current, found) = self.read_rows(t, &keys, &[INSTANCE, &last]).await?;
         if current != Some(at) {
             return Ok(Commit::Superseded);
         }
@@ -624,8 +640,13 @@ impl<C: Connect> Postgres<C> {
             return Ok(Commit::Full);
         };
         let mut removed: Vec<&[u8]> = reclaimed.iter().map(Key::as_bytes).collect();
+        let audits = found.keys().filter(|key| key.first() == Some(&(Kind::Audit as u8)));
+        let last = audits.max().map(|key| parsed(key)).transpose()?;
+        let position = store::audit_key(last.as_ref(), at, id);
         let mut written: Vec<Write<'_>> = records
             .iter()
+            .map(|(key, record)| (key, record))
+            .chain([(&position, audit)])
             .map(|(key, record)| (key, &record.version, record.end, &*record.data))
             .collect();
         for change in changes {
@@ -647,7 +668,7 @@ impl<C: Connect> Postgres<C> {
     async fn insert_step(&self, t: &mut impl Query, insert: &Insert) -> Result<Inserted, Error> {
         let floor = store::floor_key();
         let keys = [floor.as_bytes(), insert.key().as_bytes()];
-        let (current, found) = self.read_rows(t, &keys, true).await?;
+        let (current, found) = self.read_rows(t, &keys, &[INSTANCE]).await?;
         if !insert.admits(found.get(floor.as_bytes()), current.unwrap_or(Instance(0))) {
             return Ok(Inserted::Floor);
         }
@@ -683,7 +704,7 @@ impl<C: Connect> Postgres<C> {
         at: Instance,
     ) -> Result<Expiry, Error> {
         let keys: Vec<&[u8]> = keys.iter().map(Key::as_bytes).collect();
-        let (current, found) = self.read_rows(t, &keys, true).await?;
+        let (current, found) = self.read_rows(t, &keys, &[INSTANCE]).await?;
         if current != Some(at) {
             return Ok(Expiry::Superseded);
         }
@@ -765,32 +786,30 @@ impl<C: Connect> Store for Postgres<C> {
         }
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         let result = async {
+            let store = Param::Text(&self.settings.store);
             let mut connection = self.journal.get().await?;
             let rows = connection
                 .query(
-                    "INSERT INTO rsauthnz_journal_head VALUES ($1, 1, 0, $2) ON CONFLICT (store) DO UPDATE SET \
-                     instance = rsauthnz_journal_head.instance + 1 RETURNING instance",
-                    &[Param::Text(&self.settings.store), Param::Bytes(&Mark::EMPTY.link.0)],
+                    "INSERT INTO rsauthnz_journal_head VALUES ($1, $2 + 1, 0, $3) ON CONFLICT (store) DO UPDATE SET \
+                     instance = greatest(rsauthnz_journal_head.instance, $2) + 1 RETURNING instance",
+                    &[store, Param::I64(int(after.0)?), Param::Bytes(&Mark::EMPTY.link.0)],
                 )
                 .await?;
             drop(connection);
             let next = Instance(rows.get(0).ok_or(Error::Form)?.get::<i64>(0)?.cast_unsigned());
-            // The copy in the store database, which each step compares, under the exclusive lock of the shared lock of each
-            // step ([`lock`]). It never goes down.
+            // The copy in the store database, which each step compares. The exclusive lock waits for each step in flight
+            // ([`lock`]). The copy never goes down.
             let mut connection = self.store.get().await?;
-            let mut t = connection.transaction(rspostgres::Isolation::ReadCommitted).await?;
-            let store = Param::Text(&self.settings.store);
-            t.execute("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':', 0))", &[store])
+            connection
+                .execute(
+                    "INSERT INTO rsauthnz_record (store, key, version, data) SELECT $1, ''::bytea, ''::bytea, $2 FROM \
+                     pg_advisory_xact_lock(hashtextextended($1 || ':', 0)) ON CONFLICT (store, key) \
+                     DO UPDATE SET data = excluded.data WHERE rsauthnz_record.data < excluded.data",
+                    &[store, Param::Bytes(&next.0.to_be_bytes())],
+                )
                 .await?;
-            t.execute(
-                "INSERT INTO rsauthnz_record (store, key, version, data) VALUES ($1, '', '', $2) ON CONFLICT (store, key) \
-                 DO UPDATE SET data = excluded.data WHERE rsauthnz_record.data < excluded.data",
-                &[store, Param::Bytes(&next.0.to_be_bytes())],
-            )
-            .await?;
-            t.commit().await?;
             Ok(next)
         }
         .await;
@@ -814,7 +833,7 @@ impl<C: Connect> Store for Postgres<C> {
         let result = async {
             let mut connection = self.store.get().await?;
             let bytes = keys.map(Key::as_bytes);
-            let (_, found) = self.read_rows(&mut *connection, &bytes, false).await?;
+            let (_, found) = self.read_rows(&mut *connection, &bytes, &[]).await?;
             // A repeated key gives the same record again.
             Ok(keys.map(|key| found.get(key.as_bytes()).cloned()))
         }
@@ -826,7 +845,8 @@ impl<C: Connect> Store for Postgres<C> {
         self.serving()?;
         let result = async {
             let mut records = store::intent_records(proposal).map_err(|_| Error::Form)?;
-            records.extend(store::retained(proposal, self.settings.retention));
+            let (audit, outcome) = store::retained(proposal, self.settings.retention);
+            records.push(outcome);
             let changes = proposal.changes().iter().map(changed);
             let groups: Vec<[Vec<u8>; 2]> = changes
                 .clone()
@@ -841,8 +861,9 @@ impl<C: Connect> Store for Postgres<C> {
                 .chain(groups.iter().flatten().map(Vec::as_slice))
                 .collect();
             let done = |commit: &Commit| matches!(commit, Commit::Accepted);
-            let step =
-                async |t: &mut Transaction<'_, C::Transport>| self.commit_step(t, proposal, instance, &records).await;
+            let step = async |t: &mut Transaction<'_, C::Transport>| {
+                self.commit_step(t, proposal, instance, &records, &audit).await
+            };
             locked(&self.store, &self.settings.store, &keys, done, step).await
         }
         .await;
@@ -859,6 +880,26 @@ impl<C: Connect> Store for Postgres<C> {
         let done = |inserted: &Inserted| *inserted == Inserted::Accepted;
         let step = async |t: &mut Transaction<'_, C::Transport>| self.insert_step(t, insert).await;
         let result = locked(&self.store, &self.settings.store, &keys, done, step).await;
+        self.checked(result)
+    }
+
+    /// Each step holds the shared lock of the store until its writes are visible, and reads the last key
+    /// after it takes that lock. The exclusive lock thus waits for each step that can have read an earlier key.
+    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, Error> {
+        self.serving()?;
+        let result = async {
+            let store = [Param::Text(&self.settings.store)];
+            let mut connection = self.store.get().await?;
+            let rows = connection.query(LAST_AUDIT, &store).await?;
+            let last = rows.get(0).map(|row| parsed(row.get(0)?)).transpose()?;
+            if last.as_ref() > after {
+                connection
+                    .execute("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':', 0))", &store)
+                    .await?;
+            }
+            Ok(last)
+        }
+        .await;
         self.checked(result)
     }
 
@@ -1034,7 +1075,7 @@ impl<C: Connect> Import for Postgres<C> {
             async |t| {
                 for batch in installed.chunks(BATCH) {
                     let keys: Vec<&[u8]> = batch.iter().map(|(key, _)| key.as_bytes()).collect();
-                    if !this.read_rows(t, &keys, false).await?.1.is_empty() {
+                    if !this.read_rows(t, &keys, &[]).await?.1.is_empty() {
                         return Ok(Installed::Occupied);
                     }
                     let written: Vec<Write<'_>> = batch

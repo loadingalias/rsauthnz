@@ -30,7 +30,7 @@ impl Node {
     fn join(&mut self) {
         self.driver.start(at(0));
         assert!(
-            !matches!(self.driver.effect(), Some(Effect::Start)),
+            !matches!(self.driver.effect(), Some(Effect::Start(_))),
             "a join installs no instance"
         );
         self.run();

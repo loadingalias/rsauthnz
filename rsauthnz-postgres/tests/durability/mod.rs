@@ -14,7 +14,7 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::driver::{Answer, Driver, Effect, Handle, Lookup, Output, Plan, Recovered, Status, execute};
 use rsauthnz::store::journal::{Body, History, Mark, Role};
 use rsauthnz::store::{
-    Commit, Instance, Journal, JournalWrite, Kind, Profile, Sequence, Store, audit_record, outcome_record,
+    Commit, Instance, Journal, JournalWrite, Kind, Profile, Sequence, Store, outcome_record, settled,
 };
 use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
@@ -67,7 +67,7 @@ fn driver(pg: &Pg) -> Driver {
     Driver::new(profile, Limits::default(), &mut rsauthnz::random::system()).expect("a driver")
 }
 
-fn key(kind: Kind, name: &[u8]) -> Key {
+pub(super) fn key(kind: Kind, name: &[u8]) -> Key {
     kind.key(name).expect("a short key")
 }
 
@@ -76,7 +76,7 @@ fn version() -> AuthorityVersion {
 }
 
 /// The first commit creates a sign-in method and the registration that pays for the second one.
-fn enrollment(name: &[u8], registration: Change) -> (Proposal, Plan) {
+pub(super) fn enrollment(name: &[u8], registration: Change) -> (Proposal, Plan) {
     let owner = Id::new("test", "owner").expect("a human");
     let audit = Audit {
         actor: Principal::Human(owner.clone()),
@@ -101,7 +101,7 @@ fn enrollment(name: &[u8], registration: Change) -> (Proposal, Plan) {
     (proposal, plan)
 }
 
-fn write(key: Key, data: &[u8]) -> Change {
+pub(super) fn write(key: Key, data: &[u8]) -> Change {
     Change::Write {
         key,
         version: version(),
@@ -204,16 +204,14 @@ async fn restart(address: SocketAddr, cut: Cut, instance: Instance) {
     // Check the disk state before a driver can repair a missing creation entry.
     check_anchor(&mut pg, b"first", true).await;
     check_anchor(&mut pg, b"next", committed).await;
+    let log = settled(&mut pg.binding, None, NonZeroUsize::MAX)
+        .await
+        .expect("read audits");
     for (proposal, present) in [(&first, true), (&next, committed)] {
-        for (key, _) in [outcome_record(proposal), audit_record(proposal)] {
-            assert_eq!(
-                Store::read(&mut pg.binding, &key)
-                    .await
-                    .expect("read receipt")
-                    .is_some(),
-                present
-            );
-        }
+        let receipt = Store::read(&mut pg.binding, &outcome_record(proposal).0).await;
+        assert_eq!(receipt.expect("read receipt").is_some(), present);
+        let id = proposal.operation().id.as_bytes();
+        assert_eq!(log.records.iter().any(|(key, _)| &key.as_bytes()[17..] == id), present);
     }
     assert_eq!(
         Store::read(&mut pg.binding, &registration())

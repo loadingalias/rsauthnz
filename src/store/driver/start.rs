@@ -30,8 +30,10 @@ pub(super) enum Begin {
     CutOver,
     /// An activation that opens a closed store.
     Reopen,
-    /// The restore of an import, whose stream has the low-water mark `mark` and the journal head `head`.
+    /// The restore of an import, whose stream has the closed instance `source`, the low-water mark `mark`, and the
+    /// journal head `head`.
     Import {
+        source: Instance,
         mark: Mark,
         head: Mark,
     },
@@ -156,7 +158,10 @@ impl Start {
         match &self.phase {
             StartPhase::Installed => Some(Effect::Instance),
             StartPhase::Admission(gathering) => gathering.effect(),
-            StartPhase::Instance => Some(Effect::Start),
+            StartPhase::Instance => Some(Effect::Start(match self.begin {
+                Begin::Import { source, .. } => source,
+                _ => Instance(0),
+            })),
             StartPhase::Mark => Some(Effect::Read(&core.mark_key)),
             StartPhase::Journal(refreshing) => refreshing.effect(core),
             StartPhase::Intents(scanning) => scanning.effect(),

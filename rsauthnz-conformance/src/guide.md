@@ -97,8 +97,8 @@ Implement [`Store::instance`]. It gives the number that the latest start install
 servers that already serve keep their instance. A handle that stopped at an error
 ([step 9](#9-stop-at-each-error)) serves again after this call.
 
-1. Give a number that is larger than each number that an earlier start gave. This applies also after a restart and
-   after a restore.
+1. Give a number that is larger than each number that an earlier start gave, and larger than `after`. This applies
+   also after a restart and after a restore. An import gives the number of its source in `after`.
 2. Keep the counter of the numbers where a restore cannot lower it: in the failure domain of the journal. A
    restored lower number lets a delayed commit of the abandoned history land. A binding without a journal keeps the
    counter where a restart does not lower it.
@@ -123,7 +123,7 @@ the instance number, the clock record, and the replay floor in several copies, e
 
 1. Keep one copy for each shard of the count of signature records. Give a replay insert the copy of its shard
    ([`Capacity::shard`]), and a commit any copy, for example by its operation identity. The request compares the
-   instance number, the clock record, and the floor of that copy.
+   instance number, the clock record, the floor, and the number of [`Store::settle`] of that copy.
 2. In [`Store::start`], take the next number from copy 1 in one atomic increment. Then raise each other copy to it,
    with a write that never lowers a copy. Return only when each copy holds the number. A start that crashes before
    that leaves some copies behind, and the next start raises them all.
@@ -132,6 +132,7 @@ the instance number, the clock record, and the replay floor in several copies, e
    after the time, and [`Raise::Conflict`] when contention aborted a write.
 5. When a commit writes the replay floor ([`floor_key`]), write the floor to each copy before the commit returns. An
    insert at a copy with an earlier floor refuses with [`Inserted::Floor`], which is safe.
+6. In [`Store::settle`], read the last key of the audit log, and then raise the number of each copy.
 
 The model `models/replica-commit/CopyFence.tla` checks rules 2 and 3: no commit of an earlier instance lands after a
 start returned. Keep the count of each shard in its copy, so that an insert writes one shared item.
@@ -148,7 +149,7 @@ start returned. Keep the count of each shard in its copy, so that an insert writ
 Implement [`Store::read`]. It gives the current [`Record`] of a [`Key`]: its version, its end, and its record form.
 It gives `None` when no record has the key. It is a keyed read, and it never scans other records.
 
-Implement [`Store::read_keys`]. It reads up to 4 keys in one store state: under one lock, or in one database snapshot.
+Implement [`Store::read_keys`]. It reads up to [`READ_KEYS_MAX`] keys in one store state: under one lock, or in one database snapshot.
 One indexed query, such as `WHERE key IN (…)`, or one batch read returns the rows in one round trip. Map the rows back
 to the requested positions. Return `None` at each missing position. If two keys match, return the same result at
 both positions.
@@ -159,6 +160,7 @@ the driver writes for itself: the mark record ([`Kind::Mark`]) and the replay fl
 
 [`Store::read`]: rsauthnz::store::Store::read
 [`Store::read_keys`]: rsauthnz::store::Store::read_keys
+[`READ_KEYS_MAX`]: rsauthnz::store::READ_KEYS_MAX
 [`Record`]: rsauthnz::store::Record
 [`Key`]: rsauthnz::transition::Key
 [`Kind`]: rsauthnz::store::Kind
@@ -192,8 +194,10 @@ atomic step:
    share is full, else in the shard. A record has ended when its end is before the clock of step 4: the earliest time
    of the reading, or the clock record. Never choose a record that the proposal changes. Check both counts after
    the proposed removal. Give [`Commit::Full`] if no eligible record exists or the new record still does not fit.
-6. Remove each chosen record. Write each [`Change`] of [`Proposal::changes`], the record of [`audit_record`], each
-   record of [`intent_records`], and the record of [`outcome_record`]. `Change::End` removes its record.
+6. Remove each chosen record. Write each [`Change`] of [`Proposal::changes`], each record of [`intent_records`], and
+   the audit and the outcome record of [`retained`]. `Change::End` removes its record. [`audit_key`] gives the key of
+   the audit record from the last key of the audit log ([`Kind::Audit`]), the instance number, and the operation
+   identity. Read that last key in the step, after the step takes its locks ([below](#the-settled-mark)).
 7. Make the writes durable, then give [`Commit::Accepted`].
 
 A conflict, an expiry, and a full capacity write nothing, and remove nothing. A step removes at most one ended
@@ -204,10 +208,11 @@ after a lost connection or a timeout. An error is a crash ([step 9](#9-stop-at-e
 
 Map the commit to the store:
 
-- **Transactional database.** Run steps 1 to 7 in one transaction at serializable isolation. Read the clock in the
-  transaction, after the reads of the dependencies: the clock of the database, or the clock of the binding while the
-  transaction is open. A transaction that the database aborts, for example at a serialization failure, wrote
-  nothing: give [`Commit::Conflict`].
+- **Transactional database.** Run steps 1 to 7 in one transaction. Lock each key that it reads or writes, absent keys
+  included, and then read. A serializable transaction needs no such lock, but its read of the last key of the audit log
+  conflicts with each commit that runs at the same time. Read the clock in the transaction, after the reads of the
+  dependencies: the clock of the database, or the clock of the binding while the transaction is open. A transaction
+  that the database aborts wrote nothing: give [`Commit::Conflict`].
 - **Store with a single writer.** Hold the writer for the checks, the reading of the clock, and the writes. Write all
   records in one batch, and make the batch durable before you give the result.
 - **Atomic conditional write.** Put a condition for the instance number, for the absence of the outcome record, for
@@ -215,6 +220,26 @@ Map the commit to the store:
   store server. When a condition fails, read the instance number and the outcome record. Give the result of the
   first check above that fails. A store whose conditions cannot read the time of the server cannot read a clock in the
   step, so it cannot commit a proposal with a deadline.
+
+### The settled mark
+
+Implement [`Store::settle`]. It gives the last key of the audit log, after no commit can land at or before that key any
+more. [`settled`] reads the log to this mark, so a reader skips no commit that was in flight.
+
+1. Read the last key of the log. When it is not after `after`, give it at once. A reader with nothing to read then
+   costs one read and no lock.
+2. Make each commit step in flight end:
+
+   | The store | The commit step | The settled mark |
+   | --- | --- | --- |
+   | Transactional database | Takes one shared lock of the store before its reads, and holds it until its writes are visible | Takes the lock exclusive, and releases it |
+   | Single writer | Runs alone | Nothing: no step is in flight |
+   | Atomic conditional write | Reads one number, then the last key of the log, and puts a condition for the number in its write. When only this condition fails, the write wrote nothing: read both again, and write again | Raises the number |
+
+3. Give the key of step 1, not a later one. Give `None` for an empty log, and when the store confirms that contention
+   stopped the call. The reader then asks again later.
+
+The model `models/audit-order` checks both forms, and the suite case `AuditLog` checks a binding.
 
 ### The replay insert
 
@@ -245,6 +270,9 @@ The insert can already be durable. A later read of the key cannot identify which
 [`Inserted::Conflict`]: rsauthnz::store::Inserted::Conflict
 
 [`Store::commit`]: rsauthnz::store::Store::commit
+[`Store::settle`]: rsauthnz::store::Store::settle
+[`settled`]: rsauthnz::store::settled
+[`Kind::Audit`]: rsauthnz::store::Kind::Audit
 [`Store::insert_replay`]: rsauthnz::store::Store::insert_replay
 [`floor_key`]: rsauthnz::store::floor_key
 [`Insert::admits`]: rsauthnz::store::Insert::admits
@@ -276,7 +304,7 @@ The insert can already be durable. A later read of the key cannot identify which
 [`Commit::Accepted`]: rsauthnz::store::Commit::Accepted
 [`outcome_record`]: rsauthnz::store::outcome_record
 [`outcome_of`]: rsauthnz::store::outcome_of
-[`audit_record`]: rsauthnz::store::audit_record
+[`audit_key`]: rsauthnz::store::audit_key
 [`intent_records`]: rsauthnz::store::intent_records
 [`policy_key`]: rsauthnz::store::policy_key
 [`Dependency`]: rsauthnz::transition::Dependency
@@ -318,7 +346,8 @@ Expiry has two primitives, so an index of ends that lags the commits can find th
    extended. Return `Expiry::Removed(count)`. The deletions of one call need not be one atomic write.
 
 The application captures `driver.instance()?` when it schedules cleanup. It passes that instance to [`store::expire`] for each bounded pass.
-Each pass reads the candidates of each kind that [`Kind::ends`] names, and removes them. The `Expiry` case of the suite
+Each pass reads the candidates of each kind that [`Kind::ends`] names, and removes them. It reads the start of the audit
+log with [`Store::range`] in place of candidates, because the log ends in its order. The `Expiry` case of the suite
 extends a candidate between the two calls, and the record must stay.
 
 [`Store::candidates`]: rsauthnz::store::Store::candidates
@@ -335,11 +364,10 @@ reads them without a scan of other records.
 
 [`Kind::prefix_bytes`] gives the bytes of the shortest prefix that the core reads of each kind: 33 for the
 credentials, account states, and administrator bindings, 17 for the grants and sessions, and the kind byte alone for
-the intents, owner turns, issuers, and workloads. A store that partitions its keys can use the first `prefix_bytes`
-bytes of each key as its partition key. Then each range of the core reads one partition, except a read of a whole
-kind. Such a read comes only at an activation, at a move of the mark, at the issue of a trust snapshot, or at an
-authority export, so read each partition of the kind in turn and merge the records in key order. The `Range` case of the suite reads a prefix
-of each length that `prefix_bytes` gives.
+the intents, owner turns, issuers, workloads, open holds, and the audit log. A store that partitions its keys can use
+the first `prefix_bytes` bytes of each key as its partition key. Then each range of the core reads one partition. Only
+an authority export reads each kind whole, so read each partition of the kind in turn and merge the records in key
+order. The `Range` case of the suite reads a prefix of each length that `prefix_bytes` gives.
 
 [`Store::range`]: rsauthnz::store::Store::range
 [`Kind::prefix_bytes`]: rsauthnz::store::Kind::prefix_bytes
@@ -503,8 +531,8 @@ that no start opened ([`Store::instance`] gives `Instance(0)`). The importer ord
 2. Implement [`Import::install_journal`]. Append the entries, at least one, after the mark `after`, and sync them. A
    journal with no entry takes `after` as its head first, so the first entry follows the low-water mark of the
    stream. Give [`Installed::Occupied`] when the journal has another head, and [`Installed::Open`] as `install` does.
-3. Keep the writes through a start. The start of the activation then writes the next instance number above
-   `Instance(0)`.
+3. Keep the writes through a start. The start of the activation then writes an instance number above the number of the
+   source ([step 2](#2-keep-the-store-instance-number)).
 4. Run [`suite::moves`] in a test, from the binding to itself, and between the binding and the memory binding in each
    direction. The binding takes an export when [`Report::failures`] is empty.
 
@@ -538,6 +566,7 @@ step. This table gives the step that each case checks first:
 | `CommitSize` | [1](#1-declare-the-guarantees), [4](#4-commit-a-proposal) |
 | `Fencing` | [2](#2-keep-the-store-instance-number), [4](#4-commit-a-proposal), [11](#11-implement-the-test-controls) |
 | `Servers` | [2](#2-keep-the-store-instance-number), [9](#9-stop-at-each-error), [11](#11-implement-the-test-controls) |
+| `AuditLog` | [4](#the-settled-mark), [2](#2-keep-the-store-instance-number), [6](#6-expire-ended-records) |
 | `Retention` | [5](#5-keep-audit-and-outcome-records-for-their-retention), [6](#6-expire-ended-records) |
 | `LostResponse` | [4](#4-commit-a-proposal), [5](#5-keep-audit-and-outcome-records-for-their-retention), [9](#9-stop-at-each-error), [11](#11-implement-the-test-controls) |
 | `FailedSync` | [8](#8-keep-the-restore-journal), [9](#9-stop-at-each-error), [11](#11-implement-the-test-controls) |

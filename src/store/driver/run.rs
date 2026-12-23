@@ -10,7 +10,7 @@ use crate::transition::{Outcome, Proposal};
 /// [`Output::Failed`]: it is a crash, and nothing retries it.
 pub async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Output {
     match effect {
-        Effect::Start => binding.start().await.map_or(Output::Failed, Output::Started),
+        Effect::Start(after) => binding.start(after).await.map_or(Output::Failed, Output::Started),
         Effect::Instance => binding.instance().await.map_or(Output::Failed, Output::Instance),
         Effect::Read(key) => Store::read(binding, key).await.map_or(Output::Failed, Output::Read),
         Effect::Commit(proposal, instance) => binding

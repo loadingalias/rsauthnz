@@ -153,10 +153,15 @@ with a deadline, or one that writes a replay record, reads the clock in one more
 1. One statement takes an advisory lock on each key that the commit reads or writes, absent keys included, in a fixed
    order. The lock of the store instance number comes first and is shared, so a start waits for each commit. Two
    commits never deadlock, and two commits with disjoint keys never wait for each other.
-2. One query reads each key, the outcome record, and the instance number.
+2. One query reads each key, the outcome record, the instance number, and the last key of the
+   [audit log](storage.md#read-the-audit-log). It runs after the locks, so it sees each commit that ended before them.
 3. The binding checks the instance, the outcome record, and each dependency. It reads `clock_timestamp()` after
    them for a deadline.
 4. One statement removes and writes each record. Then the transaction commits.
+
+`Store::settle` reads the last key of the audit log. For a new record, it then takes the instance lock exclusive for one
+statement. Thus it waits for each commit in flight, and a commit that begins meanwhile waits with it. PostgreSQL ends a
+commit that stays idle for 5 seconds, so a server that stops in a commit holds the others no longer.
 
 SERIALIZABLE isolation is not used. PostgreSQL tracks the reads of a serializable transaction by index page, so it
 can abort one of two commits whose keys only share a page. The contract forbids that: two charges of two budget

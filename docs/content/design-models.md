@@ -24,6 +24,10 @@ every driver stops, a request in flight can land late, and the store still accep
 a full share that removes an ended record in its own step keeps that property, and one that evicts a live record breaks
 it.
 
+The [audit order model](../../models/audit-order/README.md) checks the audit log of concurrent commits and a reader that
+keeps a cursor. The reader gets each record, or a gap, across restarts, a restore, a move, and expiry. A reader that
+goes to the last visible record skips a commit that lands later.
+
 The lost-reply model checks when recovery can tell a caller to start a fresh operation.
 It covers the race with a delayed first write, duplicate delivery, receipt expiry, and restore.
 A status read leaves the operation open. [Lost-reply model and results](../../models/outcome-resolution/README.md)
@@ -110,6 +114,7 @@ cargo xtask model account-recovery                               # five recovery
 cargo xtask model replica-commit                                 # application server restart and store restore
 cargo xtask model replica-commit/SharedTurns.cfg                 # owner turns, outcome lookup, and journal replay
 cargo xtask model outcome-resolution                             # recover one lost reply
+cargo xtask model audit-order                                    # the audit log and a reader with a cursor
 cargo xtask model store-clock                                    # deadlines at a store with no clock in its write
 cargo xtask model authority-restore/AuthorityCached.cfg          # a full TLC search
 cargo xtask model authority-restore/AuthorityInd.Step.apalache   # a complete inductive step

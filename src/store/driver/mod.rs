@@ -174,8 +174,8 @@ pub struct Ticket(u64);
 
 /// A primitive call that the binding executes.
 pub enum Effect<'a> {
-    /// [`Store::start`](super::Store::start). Give [`Output::Started`].
-    Start,
+    /// [`Store::start`](super::Store::start) after the instance number. Give [`Output::Started`].
+    Start(Instance),
     /// [`Store::instance`](super::Store::instance). Give [`Output::Instance`].
     Instance,
     /// [`Store::read`](super::Store::read) of the key. Give [`Output::Read`].
@@ -202,7 +202,7 @@ pub enum Effect<'a> {
 impl fmt::Debug for Effect<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Start => f.write_str("Start"),
+            Self::Start(after) => f.debug_tuple("Start").field(after).finish(),
             Self::Instance => f.write_str("Instance"),
             Self::Read(key) => f.debug_tuple("Read").field(key).finish(),
             Self::Commit(proposal, instance) => f.debug_tuple("Commit").field(proposal).field(instance).finish(),
@@ -893,8 +893,8 @@ impl Driver {
     /// [`Checked`]: crate::export::Checked
     pub fn import(&mut self, checked: &crate::export::Checked, now: Reading) -> Result<(), Error> {
         self.core.journal.ok_or(Error::Unsupported)?;
-        let (mark, head) = checked.marks();
-        self.begin(now, Begin::Import { mark, head });
+        let (source, mark, head) = checked.marks();
+        self.begin(now, Begin::Import { source, mark, head });
         Ok(())
     }
 

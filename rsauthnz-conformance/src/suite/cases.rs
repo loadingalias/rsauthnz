@@ -8,22 +8,22 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::journal::{self, Append, Body, End, Floor, History, Mark};
 use rsauthnz::store::{
-    Clock, Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, Raise, commit_size, intent_records,
-    outcome_record, policy_key,
+    Clock, Commit, CrashLoss, Expiry, Insert, Inserted, Instance, JournalWrite, Raise, Settled, audit_record,
+    commit_size, intent_records, outcome_record, policy_key, settled,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::Change;
 
 use super::{
     Answer, Build, Checked, DATA, EFFECTS_MAX, Effect, Fault, Journal, Key, Kind, Lookup, Next, Outcome, PAGE, Plan,
-    Proposal, Role, Run, Sequence, Status, Store, Subject, Ticket, account, after_commit, anchor, at_commit,
-    audit_record, authority, both, commit_of, crashes, driver, ensure, failed, journaled, key, now, once, op, plan,
-    replay_floor, same, sign_in, version,
+    Proposal, Role, Run, Sequence, Status, Store, Subject, Ticket, account, after_commit, anchor, at_commit, audit_of,
+    authority, both, commit_of, crashes, driver, ensure, failed, journaled, key, now, once, op, plan, replay_floor,
+    sign_in, version,
 };
 
 /// The instance number of a start of `binding`.
 async fn start<S: Subject>(binding: &mut S) -> Result<Instance, String> {
-    binding.start().await.map_err(failed("start"))
+    binding.start(Instance(0)).await.map_err(failed("start"))
 }
 
 /// The result of the commit of `proposal`.
@@ -42,8 +42,8 @@ async fn unrecorded<S: Subject>(binding: &mut S, proposal: &Proposal) -> Result<
         .outcome(&proposal.operation().id)
         .await
         .map_err(failed("read"))?;
-    let audit = holds(binding, &audit_record(proposal).0).await?;
-    Ok(outcome.is_none() && !audit)
+    let audit = audit_of(binding, &proposal.operation().id).await?;
+    Ok(outcome.is_none() && audit.is_none())
 }
 
 pub(super) async fn commit<S: Subject>(mut binding: S) -> Checked {
@@ -82,19 +82,25 @@ pub(super) async fn commit<S: Subject>(mut binding: S) -> Checked {
         outcome.as_ref() == Some(second.operation()),
         "a commit has no outcome record",
     )?;
-    let (audit_key, audit) = audit_record(&second);
+    let (audit_key, audit) = audit_of(&mut binding, &second.operation().id)
+        .await?
+        .ok_or("a commit has no audit record")?;
+    ensure(
+        *audit.data == *audit_record(&second),
+        "a commit did not write the audit record of its proposal",
+    )?;
     let copies = binding
         .read_keys([&audit_key, &audit_key])
         .await
         .map_err(failed("read_keys"))?;
     ensure(
-        copies.iter().all(|record| same(record.as_ref(), &audit)),
+        copies.iter().all(|record| record.as_ref() == Some(&audit)),
         "a paired read of one audit key did not give the committed audit twice",
     )?;
     for (intent_key, intent) in intent_records(&second).map_err(|error| error.to_string())? {
         let stored = Store::read(&mut binding, &intent_key).await.map_err(failed("read"))?;
         ensure(
-            same(stored.as_ref(), &intent),
+            stored.as_ref() == Some(&intent),
             "a commit did not write its intent record",
         )?;
     }
@@ -925,12 +931,13 @@ pub(super) async fn range<S: Subject>(mut binding: S) -> Checked {
 }
 
 /// Each prefix that the core reads ([`Kind::prefix_bytes`]) holds two records. The next prefix of the same length holds
-/// one, unless the prefix is the whole kind. A range read of each prefix gives its two records and no other one.
+/// one, unless the prefix is the whole kind. A range read of each prefix gives its two records and no other one. Only a
+/// commit writes the audit log, which has its own case.
 async fn published<S: Subject>(binding: &mut S, instance: Instance) -> Checked {
     let mut build = Build::new("r-1");
     let mut expected = Vec::new();
     for kind in Kind::ALL {
-        let Some(bytes) = kind.prefix_bytes() else {
+        let Some(bytes) = kind.prefix_bytes().filter(|_| kind != Kind::Audit) else {
             continue;
         };
         // The key of `kind` whose identifier is `bytes - 1` bytes of `fill`, then `tail`.
@@ -1253,6 +1260,95 @@ pub(super) async fn servers<S: Subject>(binding: S) -> Checked {
 /// The most that a store rounds up the end of an audit or outcome record: a store that keeps whole seconds.
 const PRECISION_MAX: Duration = Duration::from_secs(1);
 
+pub(super) async fn audit_log<S: Subject>(mut binding: S) -> Checked {
+    // The names are against the order of the commits, and the clock of the second commit is ahead.
+    let (time, ahead) = (now(), Duration::from_secs(100));
+    let late = Reading::new(time.estimate() + ahead, time.bound(), time.source());
+    let mut instance = start(&mut binding).await?;
+    let mut log: Vec<Key> = Vec::new();
+    for (name, time, source) in [
+        ("o-6", time, None),
+        ("o-5", late, None),
+        ("o-4", time, Some(Instance(0))),
+        ("o-3", time, Some(Instance(instance.0 + 10))),
+    ] {
+        if let Some(source) = source {
+            let next = binding.start(source).await.map_err(failed("start"))?;
+            ensure(
+                next > instance.max(source),
+                "a start did not give an instance number above the installed one and the one of its source",
+            )?;
+            instance = next;
+        }
+        let proposal = Build::at(name, time).writes(&key(Kind::Credential, name), 1).done();
+        ensure(
+            committed(&mut binding, &proposal, instance).await? == Commit::Accepted,
+            "a commit whose dependencies hold refused",
+        )?;
+        let (key, _) = audit_of(&mut binding, &op(name))
+            .await?
+            .ok_or("a commit has no audit record")?;
+        let mark = binding.settle(log.last()).await.map_err(failed("settle"))?;
+        ensure(
+            log.last() < Some(&key) && mark.as_ref() == Some(&key),
+            "the audit record of the last commit is not the last one of the audit log",
+        )?;
+        log.push(key);
+    }
+    let [first, second] = ["o-1", "o-2"].map(|name| Build::new(name).writes(&key(Kind::Credential, name), 1).done());
+    let mut peer = binding.clone();
+    let (a, b) = both(
+        committed(&mut binding, &first, instance),
+        committed(&mut peer, &second, instance),
+    )
+    .await;
+    ensure(
+        a? == Commit::Accepted && b? == Commit::Accepted,
+        "two concurrent commits with no common record did not both land",
+    )?;
+    let mut pair = Vec::new();
+    for name in ["o-1", "o-2"] {
+        let found = audit_of(&mut binding, &op(name)).await?;
+        pair.push(found.ok_or("a commit has no audit record")?.0);
+    }
+    pair.sort();
+    log.extend(pair);
+
+    let Some(end) = now().estimate().checked_add(binding.declaration().retention.audit) else {
+        return Ok(());
+    };
+    // Each pass gives the cursor of a read, whether the store lost its record, and the first record that it gives.
+    for (elapsed, cursor, gap, from) in [
+        (None, 1, false, 2),
+        (Some(Duration::ZERO), 1, false, 2),
+        (Some(Duration::ZERO), 0, true, 1),
+        (Some(ahead), 1, true, log.len() - 1),
+    ] {
+        if let Some(elapsed) = elapsed {
+            let latest = end.saturating_add(elapsed + 3 * PRECISION_MAX);
+            let time = Reading::new(latest, Some(PRECISION_MAX), ReadingSource::Caller);
+            rsauthnz::store::expire(&mut binding, time, PAGE, instance)
+                .await
+                .map_err(|error| format!("an expiry pass failed: {error:?}"))?;
+        }
+        let read = settled(&mut binding, Some(&log[cursor]), PAGE)
+            .await
+            .map_err(failed("read of the audit log"))?;
+        let keys: Vec<_> = read.records.iter().map(|(key, _)| key).collect();
+        ensure(
+            read.gap == gap && keys.iter().copied().eq(&log[from..]),
+            "a read after a cursor did not give each later record of the audit log, and a gap for a lost cursor only",
+        )?;
+    }
+    let read = settled(&mut binding, log.last(), PAGE)
+        .await
+        .map_err(failed("read of the audit log"))?;
+    ensure(
+        read == Settled::default(),
+        "a read after the newest record of the audit log gave a record or a gap",
+    )
+}
+
 pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
     let mut run = Run::started(binding).await?;
     let instance = run.driver.instance().map_err(failed("serving instance"))?;
@@ -1266,10 +1362,12 @@ pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
     let retention = run.binding.declaration().retention;
     let time = proposal.audit().time.estimate();
     let ends = [retention.audit, retention.outcome].map(|keep| time.saturating_add(keep));
-    let (audit_key, audit) = audit_record(&proposal);
     let outcome_key = outcome_record(&proposal).0;
     run.commit(proposal, Plan::default(), "the credential after a status read")
         .await?;
+    let (audit_key, audit) = audit_of(&mut run.binding, &operation.id)
+        .await?
+        .ok_or("a commit has no audit record")?;
     for ((kind, key), end) in [(Kind::Audit, &audit_key), (Kind::Outcome, &outcome_key)]
         .into_iter()
         .zip(ends)
@@ -1289,7 +1387,7 @@ pub(super) async fn retention<S: Subject>(binding: S) -> Checked {
         .await
         .map_err(failed("read"))?;
     ensure(
-        same(stored.as_ref(), &audit),
+        stored.as_ref() == Some(&audit),
         "an expire before the retention end removed the audit record",
     )?;
     ensure(
@@ -1328,10 +1426,8 @@ pub(super) async fn lost_response<S: Subject>(mut binding: S) -> Checked {
         outcome.as_ref() == Some(lost.operation()),
         "after a start, a commit whose response was lost has no outcome record",
     )?;
-    let (audit_key, audit) = audit_record(&lost);
-    let stored = Store::read(&mut binding, &audit_key).await.map_err(failed("read"))?;
     ensure(
-        same(stored.as_ref(), &audit) && holds(&mut binding, &written).await?,
+        audit_of(&mut binding, &lost.operation().id).await?.is_some() && holds(&mut binding, &written).await?,
         "after a start, a commit whose response was lost has no audit record or no record",
     )?;
     ensure(

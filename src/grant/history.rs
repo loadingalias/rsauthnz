@@ -1,4 +1,4 @@
-//! The grants of a store at each time, from a replay of its audit stream.
+//! The grants of a store at each time, from a replay of its audit log.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -12,8 +12,8 @@ use crate::store::{self, Kind, Record};
 use crate::transition::Key;
 
 /// The grants of a store at each time: a base state at a start, and the changed authority of each later audit record
-/// ([`store::audit_state`]), in the order of the audit stream. A time before the start, or after a gap of the stream,
-/// has no answer: the history does not know it.
+/// ([`store::audit_state`]), in the order of the log ([`store::settled`]). A time before the start, or after a gap of the
+/// log, has no answer: the history does not know it.
 ///
 /// ```
 /// use core::time::Duration;
@@ -37,7 +37,7 @@ pub struct History {
     gap: Option<Duration>,
     /// The audit time of the last applied record.
     last: Duration,
-    /// Each state of each record, in the order of the stream: its time, and the record, or `None` after its end.
+    /// Each state of each record, in the order of the log: its time, and the record, or `None` after its end.
     states: BTreeMap<Key, Vec<(Duration, Option<Record>)>>,
 }
 
@@ -61,7 +61,7 @@ impl History {
         }
     }
 
-    /// Applies the next audit record of the stream.
+    /// Applies the next record of the audit log.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -77,8 +77,7 @@ impl History {
         Ok(())
     }
 
-    /// Records a gap of the stream after the last applied record, such as a cursor older than the audit retention.
-    /// Each later answer is unknown.
+    /// Records a gap of the log after the last applied record ([`store::Settled::gap`]). Each later answer is unknown.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     pub fn gap(&mut self) {

@@ -76,7 +76,8 @@ durable.
 
 ### 2. Keep the store instance number
 
-`Store::start` writes the next number into the file `instance` before it returns. The write is durable: a new file,
+`Store::start` writes the next number, which is above the file and above `after`, into the file `instance` before it
+returns. The write is durable: a new file,
 its sync, a rename over `instance`, and a sync of the directory. The file is in the journal directory, so a restore of
 the store does not lower the number. A start takes both directory locks and advances the instance before installing a snapshot.
 Each commit, append, and journal sync compares its instance while the binding holds the locks.
@@ -107,8 +108,10 @@ this map. The binding stores the records of each kind in the same way, the mark 
    the kind for the shard. It checks both counts after the proposed removal.
    If no eligible record exists or the new record still does not fit, it gives `Commit::Full`.
 6. It appends one frame with each chosen removal, each change, the audit record, each intent record, and the outcome
-   record.
+   record. The audit record takes the key after the last key of the audit log in the map.
 7. It syncs the store log, applies the writes to the map, and gives `Commit::Accepted`.
+
+The steps run one at a time, so `Store::settle` gives the last key of the audit log at once.
 
 `Store::insert_replay` holds the same lock. It checks the floor of the current instance, the key, the capacity with
 the reclaim of step 5, and the system clock, in that order, then appends one frame with the removal and the record and

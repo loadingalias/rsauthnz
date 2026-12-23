@@ -215,6 +215,7 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::Agent
         | Kind::Grant
         | Kind::ReplayFloor
+        | Kind::AuditUnordered
         | Kind::Audit
         | Kind::Outcome
         | Kind::Intent
@@ -1270,6 +1271,7 @@ impl Importer {
         };
         (now.earliest().is_ok_and(|earliest| earliest > time)).ok_or(Error::Floor)?;
         Ok(Checked {
+            source: header.generation,
             mark: header.mark,
             head: self.head,
             report: Report {
@@ -1287,6 +1289,7 @@ impl Importer {
 /// each kind, of the journal, and of the keys. Only it activates the destination ([`driver::Driver::import`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
+    source: Instance,
     mark: Mark,
     head: Mark,
     report: Report,
@@ -1316,8 +1319,8 @@ impl Checked {
         &self.public
     }
 
-    /// The low-water mark and the journal head of the stream.
-    pub(crate) const fn marks(&self) -> (Mark, Mark) {
-        (self.mark, self.head)
+    /// The closed instance of the source, the low-water mark, and the journal head of the stream.
+    pub(crate) const fn marks(&self) -> (Instance, Mark, Mark) {
+        (self.source, self.mark, self.head)
     }
 }

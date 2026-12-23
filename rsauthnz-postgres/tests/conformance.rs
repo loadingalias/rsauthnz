@@ -7,6 +7,7 @@
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::ops::{Bound, RangeBounds};
+use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,7 +16,7 @@ use std::thread;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{
     Capacity, Commit, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed, Instance, Journal, JournalWrite,
-    Kind, Raise, Record, Retention, Sequence, Store,
+    Kind, Raise, Record, Retention, Sequence, Store, settled,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Key, Proposal};
@@ -25,6 +26,7 @@ use rsauthnz_postgres::{Error, Postgres, Settings, migrate};
 use rscrypto::{ChaCha20Rng, SecretString};
 use rspostgres::tokio::{Client, Connector};
 use rspostgres::{ChannelBinding, Limits, Param, Password, Pool};
+use tokio::time::timeout;
 
 #[path = "../../rspostgres/tests/cluster/mod.rs"]
 mod cluster;
@@ -264,9 +266,9 @@ impl Store for Pg {
         self.binding.declaration()
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         self.join();
-        self.binding.start().await
+        self.binding.start(after).await
     }
 
     async fn instance(&mut self) -> Result<Instance, Error> {
@@ -292,6 +294,11 @@ impl Store for Pg {
     async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, Error> {
         self.serving()?;
         self.binding.insert_replay(insert).await
+    }
+
+    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, Error> {
+        self.serving()?;
+        self.binding.settle(after).await
     }
 
     async fn raise_clock(&mut self, latest: Duration) -> Result<Raise, Error> {
@@ -418,6 +425,62 @@ fn postgresql_15_passes_the_conformance_suite() {
 #[test]
 fn postgresql_19_passes_the_conformance_suite() {
     conformance(19);
+}
+
+/// Contract: a commit on one server that took its position in the audit log and has not landed holds back a reader, and
+/// no other commit. The reader then gives its record and the later one, so no cursor passes a record that lands late.
+#[test]
+fn a_commit_in_flight_holds_back_the_reader_of_the_audit_log() {
+    const WAIT: Duration = Duration::from_millis(100);
+    with_bindings(19, async |make| {
+        let mut held = make();
+        let instance = held.start(Instance(0)).await.expect("a start");
+        let (mut peer, mut reader) = (held.clone(), held.clone());
+        let [(late, _), (early, _)] = [b"a", b"b"].map(|name| {
+            let registration = durability::key(Kind::Registration, name);
+            durability::enrollment(name, durability::write(registration, name))
+        });
+        // The write of the commit waits for an open transaction that wrote its credential.
+        let sessions = pool(held.control.address, "postgres");
+        let (mut session, mut monitor) = (
+            sessions.get().await.expect("a session"),
+            sessions.get().await.expect("a session"),
+        );
+        let mut open = session
+            .transaction(rspostgres::Isolation::ReadCommitted)
+            .await
+            .expect("a transaction");
+        let (store, credential) = (held.control.store.clone(), durability::key(Kind::Credential, b"a"));
+        open.execute(
+            "INSERT INTO rsauthnz_record (store, key, version, data) VALUES ($1, $2, '', '')",
+            &[Param::Text(&store), Param::Bytes(credential.as_bytes())],
+        )
+        .await
+        .expect("the open write");
+        let mut in_flight = pin!(held.commit(&late, instance));
+        let mut waits = false;
+        for _ in 0..100 {
+            assert!(timeout(WAIT, &mut in_flight).await.is_err(), "the commit does not wait");
+            let blocked = "SELECT 1 FROM pg_stat_activity WHERE wait_event = 'transactionid'";
+            waits = !monitor.query(blocked, &[]).await.expect("the activity").is_empty();
+            if waits {
+                break;
+            }
+        }
+        assert!(waits, "the commit did not reach its write");
+
+        assert_eq!(peer.commit(&early, instance).await, Ok(Commit::Accepted));
+        let mut read = pin!(settled(&mut reader, None, NonZeroUsize::MAX));
+        assert!(
+            timeout(WAIT, &mut read).await.is_err(),
+            "the reader passed the commit in flight"
+        );
+        open.rollback().await.expect("the end of the open write");
+        assert_eq!(in_flight.await, Ok(Commit::Accepted));
+        let log = read.await.expect("the audit log");
+        let operations: Vec<_> = log.records.iter().map(|(key, _)| &key.as_bytes()[17..]).collect();
+        assert_eq!(operations, [b"a", b"b"]);
+    });
 }
 
 #[test]

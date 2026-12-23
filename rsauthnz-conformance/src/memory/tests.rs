@@ -8,7 +8,9 @@ use rsauthnz::cbor::Value;
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Body, Floor, Mark};
-use rsauthnz::store::{Commit, Entry, Expiry, Instance, Journal, JournalWrite, Kind, Retention, Sequence, Store};
+use rsauthnz::store::{
+    Commit, Entry, Expiry, Instance, Journal, JournalWrite, Kind, Retention, Sequence, Store, settled,
+};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, Operation, OperationId, Proposal};
 
@@ -125,10 +127,11 @@ impl Run {
     }
 
     /// Starts the binding after a crash, and checks the durable state that the storage contract gives: each entry
-    /// whose sync returned and no other, and each commit that landed with its outcome and audit, and no other.
+    /// whose sync returned and no other, and each commit that landed with its outcome and audit, and no other. The
+    /// audit log has the order of the commits.
     fn recover(&mut self) {
         self.unsynced.clear();
-        self.instance = ready(self.memory.start()).unwrap();
+        self.instance = ready(self.memory.start(Instance(0))).unwrap();
         self.calls.push(Call::Start(self.instance));
         assert_eq!(entries(&mut self.memory), Ok(self.synced.clone()));
         for (operation, key, landed) in &self.commits {
@@ -136,9 +139,15 @@ impl Run {
             assert_eq!(outcome.as_ref(), landed.then_some(operation));
             let record = ready(Store::read(&mut self.memory, key)).unwrap();
             assert_eq!(record.is_some(), *landed);
-            let audit = Kind::Audit.key(operation.id.as_bytes()).unwrap();
-            assert_eq!(ready(Store::read(&mut self.memory, &audit)).unwrap().is_some(), *landed);
         }
+        let log = ready(settled(&mut self.memory, None, NonZeroUsize::MAX)).unwrap();
+        let landed = self.commits.iter().filter(|(.., landed)| *landed);
+        assert!(
+            log.records
+                .iter()
+                .map(|(key, _)| &key.as_bytes()[17..])
+                .eq(landed.map(|(operation, ..)| operation.id.as_bytes()))
+        );
     }
 }
 
@@ -146,7 +155,7 @@ impl Run {
 /// gives each call with its result, and the error of each crash.
 fn run(seed: u64) -> (Vec<Call>, Vec<Error>) {
     let mut memory = Memory::new(Schedule::Seeded(seed));
-    let instance = ready(memory.start()).unwrap();
+    let instance = ready(memory.start(Instance(0))).unwrap();
     let mut run = Run {
         memory,
         instance,
@@ -194,7 +203,7 @@ fn each_fault_of_a_seeded_schedule_gives_its_outcome_and_a_seed_replays_its_resu
 fn two_concurrent_commits_that_read_one_absence_give_one_commit_and_one_conflict() {
     const ROUNDS: u8 = 64;
     let memory = Memory::new(Schedule::None);
-    let instance = ready(memory.clone().start()).unwrap();
+    let instance = ready(memory.clone().start(Instance(0))).unwrap();
     let barrier = Barrier::new(2);
     for round in 0..ROUNDS {
         let key = Kind::Credential.key(&[round]).unwrap();
@@ -234,7 +243,7 @@ fn an_expiry_pass_removes_the_audit_and_outcome_records_only_after_their_retenti
     };
     let mut memory = Memory::new(Schedule::None).with_retention(retention);
     assert_eq!(memory.declaration().retention, retention);
-    let instance = ready(memory.start()).unwrap();
+    let instance = ready(memory.start(Instance(0))).unwrap();
     let key = Kind::Credential.key(b"c-1").unwrap();
     let proposal = proposal(b"op-1", &key);
     assert_eq!(ready(memory.commit(&proposal, instance)), Ok(Commit::Accepted));
@@ -263,7 +272,7 @@ fn an_expiry_pass_removes_the_audit_and_outcome_records_only_after_their_retenti
 #[test]
 fn an_append_is_durable_only_after_its_sync_returns() {
     let mut memory = Memory::new(Schedule::None);
-    let instance = ready(memory.start()).unwrap();
+    let instance = ready(memory.start(Instance(0))).unwrap();
     let first = floor(Mark::EMPTY, 1);
     let second = floor(first.head(), 2);
     assert_eq!(ready(memory.append(&first, instance)), Ok(JournalWrite::Accepted));
@@ -274,7 +283,7 @@ fn an_append_is_durable_only_after_its_sync_returns() {
 
     memory.inject(Fault::FailedSync);
     assert_eq!(ready(memory.sync(instance)), Err(Error::Crash(Fault::FailedSync)));
-    let current = ready(memory.start()).unwrap();
+    let current = ready(memory.start(Instance(0))).unwrap();
     assert_eq!(entries(&mut memory), Ok(durable));
     assert_eq!(
         ready(memory.append(&floor(first.head(), 3), current)),
@@ -289,7 +298,7 @@ fn a_restart_or_a_restore_loses_each_append_after_the_last_sync() {
     for stop in ["restart", "restore"] {
         let mut memory = Memory::new(Schedule::None);
         let snapshot = memory.snapshot();
-        let instance = ready(memory.start()).unwrap();
+        let instance = ready(memory.start(Instance(0))).unwrap();
         let first = floor(Mark::EMPTY, 1);
         assert_eq!(ready(memory.append(&first, instance)), Ok(JournalWrite::Accepted));
         assert_eq!(ready(memory.sync(instance)), Ok(JournalWrite::Accepted));
@@ -303,7 +312,7 @@ fn a_restart_or_a_restore_loses_each_append_after_the_last_sync() {
         } else {
             memory.restore(&snapshot);
         }
-        let current = ready(memory.start()).unwrap();
+        let current = ready(memory.start(Instance(0))).unwrap();
         assert_eq!(ready(memory.sync(current)), Ok(JournalWrite::Accepted));
         assert_eq!(entries(&mut memory), Ok(durable), "{stop}");
     }
@@ -314,7 +323,7 @@ fn a_restart_or_a_restore_loses_each_append_after_the_last_sync() {
 #[test]
 fn a_lost_entry_leaves_a_gap_that_no_append_fills() {
     let mut memory = Memory::new(Schedule::None);
-    let instance = ready(memory.start()).unwrap();
+    let instance = ready(memory.start(Instance(0))).unwrap();
     let mut head = Mark::EMPTY;
     for value in 1..=4 {
         let append = floor(head, value);

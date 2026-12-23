@@ -591,9 +591,9 @@ fn a_credential_is_released_only_by_the_accepted_commit_of_its_own_operation() {
     assert_eq!(receipt.artifact(), None);
     // The store recorded the issuance and its audit, and no record and no journal entry holds the credential.
     let mut records = vec![host.node.read(&credential::record_key(serial)).unwrap()];
-    for kind in [Kind::Audit, Kind::Outcome] {
-        records.push(host.node.read(&kind.key(b"i-lost").unwrap()).unwrap());
-    }
+    records.push(host.node.read(&Kind::Outcome.key(b"i-lost").unwrap()).unwrap());
+    let audits = ready(rsauthnz::store::settled(&mut host.node.memory, None, PAGE)).unwrap();
+    records.extend(audits.records.into_iter().map(|(_, record)| record));
     assert!(records.iter().all(|record| !holds(&record.data, &signature)));
     let entries = ready(Journal::read(&mut host.node.memory, Sequence(0), PAGE)).unwrap();
     assert!(entries.iter().all(|entry| !holds(&entry.data, &signature)));

@@ -271,8 +271,7 @@ fn a_charge_alone_commits_before_the_effect_and_its_audit_keeps_the_cost() {
     // The effect runs now, and fails: nothing undoes the charge.
     assert_eq!(grantor.spent(&access, 41).0.sum, 40);
 
-    let key = Kind::Audit.key(b"pay-1").expect("a key");
-    let record = grantor.world.site.node.read(&key).expect("the audit record");
+    let record = grantor.world.site.node.audit(b"pay-1").expect("the audit record");
     let value = cbor::decode(&record.data, Limits::default()).expect("an audit form");
     let Value::Array(items) = &value else {
         panic!("an audit form");

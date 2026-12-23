@@ -4,7 +4,7 @@
 use core::num::NonZeroUsize;
 use core::ops::RangeBounds;
 
-use rsauthnz::store::Sequence;
+use rsauthnz::store::{Instance, Sequence};
 use rsauthnz::time::Reading;
 use rsauthnz_conformance::suite::{Fault, Subject};
 
@@ -43,7 +43,7 @@ impl Subject for Files {
         let mut inner = self.control();
         inner.stop();
         let Some(log) = snapshot else { return };
-        if let Ok(open) = self.open(inner.state.durable(), Some(log), true) {
+        if let Ok(open) = self.open(inner.state.durable(), Some(log), Some(Instance(0))) {
             inner.state = State::Serving(open);
         }
     }

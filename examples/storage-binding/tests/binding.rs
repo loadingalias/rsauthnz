@@ -18,7 +18,7 @@ use rsauthnz::cbor::Value;
 use rsauthnz::id::{AuthorityVersion, Id, Principal};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Body, Floor, Mark};
-use rsauthnz::store::{Commit, Journal, JournalWrite, Kind, Restore, Retention, Sequence, Store};
+use rsauthnz::store::{Commit, Instance, Journal, JournalWrite, Kind, Restore, Retention, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Change, Dependency, Key, OperationId, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
@@ -140,7 +140,7 @@ fn a_start_after_a_torn_write_serves_the_durable_state() {
     let first = floor(Mark::EMPTY, 1);
     {
         let mut binding = make();
-        let instance = ready(binding.start()).unwrap();
+        let instance = ready(binding.start(Instance(0))).unwrap();
         assert_eq!(ready(binding.commit(&write(&key), instance)).unwrap(), Commit::Accepted);
         assert_eq!(ready(binding.append(&first, instance)).unwrap(), JournalWrite::Accepted);
         assert_eq!(ready(binding.sync(instance)).unwrap(), JournalWrite::Accepted);
@@ -159,7 +159,7 @@ fn a_start_after_a_torn_write_serves_the_durable_state() {
     }
 
     let mut binding = make();
-    let current = ready(binding.start()).unwrap();
+    let current = ready(binding.start(Instance(0))).unwrap();
     assert!(ready(Store::read(&mut binding, &key)).unwrap().is_some());
     let entries = ready(Journal::read(&mut binding, Sequence(0), NonZeroUsize::MAX)).unwrap();
     assert_eq!(entries, core::slice::from_ref(first.entry()));
@@ -174,12 +174,12 @@ fn a_stopped_writer_preserves_the_commits_of_its_replacement() {
     let root = scratch("replacement");
     let make = || Files::new(root.join("store"), journal(&root), RETENTION);
     let mut old = make();
-    ready(old.start()).unwrap();
+    ready(old.start(Instance(0))).unwrap();
     let snapshot = old.snapshot();
     old.restart();
 
     let mut current = make();
-    let instance = ready(current.start()).unwrap();
+    let instance = ready(current.start(Instance(0))).unwrap();
     let key = Kind::Session.key(b"session").unwrap();
     let first = floor(Mark::EMPTY, 1);
     assert_eq!(ready(current.commit(&write(&key), instance)).unwrap(), Commit::Accepted);
@@ -189,9 +189,9 @@ fn a_stopped_writer_preserves_the_commits_of_its_replacement() {
     assert_matches!(ready(Store::read(&mut old, &key)), Err(Error::Stopped));
 
     let mut other = Files::new(root.join("other-store"), journal(&root), RETENTION);
-    assert_matches!(ready(other.start()), Err(Error::Locked));
+    assert_matches!(ready(other.start(Instance(0))), Err(Error::Locked));
     drop(current);
-    ready(old.start()).unwrap();
+    ready(old.start(Instance(0))).unwrap();
     assert!(ready(Store::read(&mut old, &key)).unwrap().is_some());
     assert_eq!(
         ready(Journal::read(&mut old, Sequence(0), NonZeroUsize::MAX)).unwrap(),
@@ -203,13 +203,13 @@ fn a_stopped_writer_preserves_the_commits_of_its_replacement() {
 fn a_missing_or_empty_instance_cannot_reopen_existing_logs() {
     let root = scratch("instance");
     let mut binding = Files::new(root.join("store"), journal(&root), RETENTION);
-    ready(binding.start()).unwrap();
+    ready(binding.start(Instance(0))).unwrap();
     binding.restart();
     let instance = root.join("journal").join(INSTANCE_FILE);
     fs::remove_file(&instance).unwrap();
-    assert_matches!(ready(binding.start()), Err(Error::Instance));
+    assert_matches!(ready(binding.start(Instance(0))), Err(Error::Instance));
     fs::write(instance, []).unwrap();
-    assert_matches!(ready(binding.start()), Err(Error::Instance));
+    assert_matches!(ready(binding.start(Instance(0))), Err(Error::Instance));
 }
 
 /// A proposal that writes the new record `key`.

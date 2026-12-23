@@ -1159,8 +1159,8 @@ impl Store for Defective {
         self.memory.declaration()
     }
 
-    async fn start(&mut self) -> Result<Instance, memory::Error> {
-        let instance = self.memory.start().await?;
+    async fn start(&mut self, after: Instance) -> Result<Instance, memory::Error> {
+        let instance = self.memory.start(after).await?;
         *self.instance.lock().unwrap_or_else(PoisonError::into_inner) = Some(instance);
         Ok(instance)
     }
@@ -1235,6 +1235,13 @@ impl Store for Defective {
         limit: NonZeroUsize,
     ) -> Result<Vec<(rsauthnz::transition::Key, Record)>, memory::Error> {
         self.memory.range(prefix, after, limit).await
+    }
+
+    async fn settle(
+        &mut self,
+        after: Option<&rsauthnz::transition::Key>,
+    ) -> Result<Option<rsauthnz::transition::Key>, memory::Error> {
+        self.memory.settle(after).await
     }
 }
 

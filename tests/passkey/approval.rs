@@ -778,8 +778,7 @@ impl Grantor {
 
     /// Whether the operation `operation` committed: the store holds its audit record.
     fn deployed(&mut self, operation: &str) -> bool {
-        let key = Kind::Audit.key(operation.as_bytes()).expect("a key");
-        self.world.site.node.read(&key).is_some()
+        self.world.site.node.audit(operation.as_bytes()).is_some()
     }
 }
 

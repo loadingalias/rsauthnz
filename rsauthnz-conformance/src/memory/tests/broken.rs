@@ -55,7 +55,7 @@ enum Defect {
     /// The commit compares a copy of the instance number in the store, and a restore gives back the copy of the
     /// snapshot. The counter keeps its number, so the next start writes a new one.
     RestoredInstance,
-    /// The audit and outcome records end at the audit time, with no retention.
+    /// The audit records end at the audit time, with no retention.
     NoRetention,
     /// A range read has no end at its prefix: it also gives the records of the keys after the prefix.
     OpenRange,
@@ -83,10 +83,15 @@ enum Defect {
     Evicting,
     /// A full share or shard never removes an ended record, so an agent waits for an expiry pass.
     NoReclaim,
+    /// The commit step does not read the last key of the audit log, so each record takes the first number of its
+    /// instance.
+    NoAuditOrder,
+    /// A start ignores the instance number of its source, so the source can have later positions in the audit log.
+    IgnoredSource,
 }
 
 impl Defect {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 22] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
@@ -107,6 +112,8 @@ impl Defect {
         Self::GlobalCount,
         Self::Evicting,
         Self::NoReclaim,
+        Self::NoAuditOrder,
+        Self::IgnoredSource,
     ];
 
     /// The cases that name the defect. A commit with no atomic check is a check-then-write path, so two concurrent
@@ -131,6 +138,7 @@ impl Defect {
             Self::IgnoredRaise => &[Case::Clock],
             Self::GlobalCount => &[Case::ReplayCapacity],
             Self::Evicting | Self::NoReclaim => &[Case::ReplayReclaim],
+            Self::NoAuditOrder | Self::IgnoredSource => &[Case::AuditLog],
         }
     }
 }
@@ -190,17 +198,18 @@ impl Store for Broken {
         declaration
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         let counter = self.counter.lock().unwrap().take();
         if let Some(counter) = counter {
             self.memory.lock().instance = counter;
         }
-        self.memory.start().await
+        let ignored = self.defect == Defect::IgnoredSource;
+        self.memory.start(if ignored { Instance(0) } else { after }).await
     }
 
     async fn instance(&mut self) -> Result<Instance, Error> {
         if self.defect == Defect::JoinStarts {
-            return self.memory.start().await;
+            return self.memory.start(Instance(0)).await;
         }
         self.memory.instance().await
     }
@@ -248,12 +257,15 @@ impl Store for Broken {
                 return self.memory.request(request, current);
             }
             Defect::NoDeadline => request.deadline = None,
-            Defect::NoRetention => {
-                for (key, record) in &mut request.records {
-                    if matches!(Kind::of(key), Some(Kind::Audit | Kind::Outcome)) {
-                        record.end = Some(proposal.audit().time.estimate());
-                    }
+            Defect::NoRetention => request.audit.end = Some(proposal.audit().time.estimate()),
+            Defect::NoAuditOrder => {
+                let commit = self.memory.request(request, instance)?;
+                let state = &mut self.memory.lock().store;
+                let last = state.last_audit().filter(|_| commit == Commit::Accepted).cloned();
+                if let Some(record) = last.and_then(|last| state.take(&last)) {
+                    state.put(store::audit_key(None, instance, &proposal.operation().id), record);
                 }
+                return Ok(commit);
             }
             Defect::LostOutcomes
             | Defect::NoJournal
@@ -268,7 +280,8 @@ impl Store for Broken {
             | Defect::IgnoredRaise
             | Defect::GlobalCount
             | Defect::Evicting
-            | Defect::NoReclaim => {
+            | Defect::NoReclaim
+            | Defect::IgnoredSource => {
                 return self.memory.commit(proposal, instance).await;
             }
         }
@@ -341,6 +354,10 @@ impl Store for Broken {
         }
         let removed = keys.iter().filter(|key| binding.store.take(key).is_some()).count();
         Ok(Expiry::Removed(removed))
+    }
+
+    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, Error> {
+        self.memory.settle(after).await
     }
 
     async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, Error> {
@@ -462,8 +479,8 @@ impl Store for Measured {
         self.memory.declaration()
     }
 
-    async fn start(&mut self) -> Result<Instance, Error> {
-        self.memory.start().await
+    async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
+        self.memory.start(after).await
     }
 
     async fn instance(&mut self) -> Result<Instance, Error> {
@@ -486,7 +503,8 @@ impl Store for Measured {
             Change::Write { data, .. } => Some(data.len()),
             Change::End(_) => None,
         });
-        let records = request.records.iter().map(|(_, record)| record.data.len());
+        let records = request.records.iter().map(|(_, record)| record);
+        let records = records.chain([&request.audit]).map(|record| record.data.len());
         let longest = writes.chain(records).max().unwrap_or(0);
         self.longest.fetch_max(longest, Ordering::Relaxed);
         self.items
@@ -504,6 +522,10 @@ impl Store for Measured {
 
     async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, Error> {
         self.memory.remove(keys, before, instance).await
+    }
+
+    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, Error> {
+        self.memory.settle(after).await
     }
 
     async fn raise_clock(&mut self, latest: Duration) -> Result<store::Raise, Error> {

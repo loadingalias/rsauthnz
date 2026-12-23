@@ -146,8 +146,8 @@ pub enum Fault {
 /// authority-restore design model that the contract keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Case {
-    /// A commit writes its changes, its intents, its audit record, and its outcome record together. A read of the
-    /// [`Kind::Audit`] record of the operation gives the audit, and a second submission gets the outcome record.
+    /// A commit writes its changes, its intents, its audit record, and its outcome record together, and a second
+    /// submission gets the outcome record.
     Commit,
     /// A commit conflicts and writes nothing when a dependency of each kind does not hold: a policy version, a record
     /// version, or an absence. A commit whose dependencies hold commits.
@@ -228,6 +228,12 @@ pub enum Case {
     Servers,
     /// Two writers can extend one predecessor only once. An old instance cannot append or confirm a sync.
     JournalFence,
+    /// The audit log ([`Kind::Audit`]) has the order of the commits. The audit record of a commit comes after each one
+    /// that landed before, also after a start, and a start gives an instance number above the one of its source
+    /// ([`Store::start`]). Two concurrent commits with no common record both land. A read after a cursor
+    /// ([`rsauthnz::store::settled`]) gives each later record. Expiry removes the log from its start and keeps the
+    /// newest record, and a cursor whose record it removed gets a gap. Model: `models/audit-order`.
+    AuditLog,
     /// Audit and outcome records last through the audit time plus their [`Declaration::retention`], rounded up by at most
     /// one second.
     /// A status read before the commit leaves it open. After expiry, the credential still exists and its outcome is unknown.
@@ -288,7 +294,7 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
@@ -307,6 +313,7 @@ impl Case {
         Self::Fencing,
         Self::Servers,
         Self::JournalFence,
+        Self::AuditLog,
         Self::Retention,
         Self::LostResponse,
         Self::FailedSync,
@@ -346,6 +353,7 @@ impl Case {
             | Self::CommitSize
             | Self::Fencing
             | Self::Servers
+            | Self::AuditLog
             | Self::Retention
             | Self::Restart
             | Self::Bootstrap => true,
@@ -384,6 +392,7 @@ impl Case {
             Self::Fencing => cases::fencing(make()).await,
             Self::Servers => cases::servers(make()).await,
             Self::JournalFence => cases::journal_fence(make()).await,
+            Self::AuditLog => cases::audit_log(make()).await,
             Self::Retention => cases::retention(make()).await,
             Self::LostResponse => cases::lost_response(make()).await,
             Self::FailedSync => cases::failed_sync(make()).await,
@@ -576,10 +585,13 @@ fn plan(held: &[Anchor], replaced: &[&Key], anchors: &[(&Key, Role)]) -> Plan {
     }
 }
 
-/// Whether `stored` has the version and the record form of `expected`. The binding sets the end of an audit or an
-/// outcome record from its retention, so the end can differ.
-fn same(stored: Option<&Record>, expected: &Record) -> bool {
-    stored.is_some_and(|stored| stored.version == expected.version && stored.data == expected.data)
+/// The audit record of the operation `id` in the audit log of `binding`.
+async fn audit_of<S: Subject>(binding: &mut S, id: &OperationId) -> Result<Option<(Key, Record)>, String> {
+    let log = export::records(binding, &key(Kind::Audit, "")).await?;
+    // The position is 17 bytes.
+    Ok(log
+        .into_iter()
+        .find(|(key, _)| key.as_bytes().get(17..) == Some(id.as_bytes())))
 }
 
 /// The proposal of an operation of the suite, built one read and change after the other. Each version is a version of
@@ -588,10 +600,15 @@ struct Build(Proposal);
 
 impl Build {
     fn new(name: &str) -> Self {
+        Self::at(name, now())
+    }
+
+    /// The operation `name` with the audit time `time`.
+    fn at(name: &str, time: Reading) -> Self {
         let audit = Audit {
             actor: Principal::Human(account("u-1")),
             action: Id::new("acme.auth", "suite").expect("the action of the suite is a valid identifier"),
-            time: now(),
+            time,
         };
         Self(Proposal::new(op(name), audit, &Value::Null, Limits::default()).expect("a null request has a form"))
     }
@@ -795,11 +812,9 @@ fn random() -> ChaCha20Rng {
 struct Run<S> {
     binding: S,
     driver: Driver,
-    /// The operation of each submitted proposal.
-    submitted: BTreeMap<Ticket, OperationId>,
-    /// The audit record of the commit of each submitted operation, as the driver gave it to the binding with the
-    /// guards of its owner turns.
-    audits: BTreeMap<OperationId, (Key, Record)>,
+    /// The audit record of the commit of each operation, as the driver gave it to the binding with the guards of its
+    /// owner turns.
+    audits: BTreeMap<OperationId, Vec<u8>>,
 }
 
 impl<S: Subject> Run<S> {
@@ -812,7 +827,6 @@ impl<S: Subject> Run<S> {
         Ok(Self {
             binding,
             driver,
-            submitted: BTreeMap::new(),
             audits: BTreeMap::new(),
         })
     }
@@ -844,12 +858,7 @@ impl<S: Subject> Run<S> {
         if let Some(fault) = fault {
             self.binding.inject(fault);
         }
-        if let Effect::Commit(proposal, _) = &effect
-            && self
-                .submitted
-                .values()
-                .any(|operation| *operation == proposal.operation().id)
-        {
+        if let Effect::Commit(proposal, _) = &effect {
             self.audits
                 .insert(proposal.operation().id.clone(), audit_record(proposal));
         }
@@ -924,13 +933,9 @@ impl<S: Subject> Run<S> {
 
     /// Submits `proposal` with `plan`.
     fn submit(&mut self, proposal: Proposal, plan: Plan) -> Result<Ticket, String> {
-        let operation = proposal.operation().id.clone();
-        let ticket = self
-            .driver
+        self.driver
             .submit(proposal, plan)
-            .map_err(|error| format!("the driver refused a proposal of the suite: {error}"))?;
-        self.submitted.insert(ticket, operation);
-        Ok(ticket)
+            .map_err(|error| format!("the driver refused a proposal of the suite: {error}"))
     }
 
     /// The outcome of the commit `ticket`, which ended. An accepted commit has its audit record.
@@ -939,13 +944,14 @@ impl<S: Subject> Run<S> {
             Some(Answer::Outcome(outcome)) => outcome,
             answer => return Err(format!("a commit has no outcome: {answer:?}")),
         };
-        let audit = self
-            .submitted
-            .get(&ticket)
-            .and_then(|operation| self.audits.get(operation));
-        if let (Outcome::Accepted(_), Some((key, audit))) = (&outcome, audit) {
-            let stored = Store::read(&mut self.binding, key).await.map_err(failed("read"))?;
-            ensure(same(stored.as_ref(), audit), "an accepted commit has no audit record")?;
+        if let Outcome::Accepted(receipt) = &outcome
+            && let Some(audit) = self.audits.get(receipt.operation())
+        {
+            let stored = audit_of(&mut self.binding, receipt.operation()).await?;
+            ensure(
+                stored.is_some_and(|(_, record)| *record.data == **audit),
+                "an accepted commit has no audit record",
+            )?;
         }
         Ok(outcome)
     }
