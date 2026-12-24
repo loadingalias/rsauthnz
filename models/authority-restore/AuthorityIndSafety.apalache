@@ -1,6 +1,6 @@
 check
 --cinit=CInit
---init=IndInit
+--init=SafetyInit
 --next=Next
 --inv=Safety
 --length=0

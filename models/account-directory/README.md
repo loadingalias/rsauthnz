@@ -34,6 +34,12 @@ The code keeps the owner check with the account record: one record at a key of t
 rename writes together with the name record. Its absence shows that the account holds no name. The passkey of a
 sign-up is an anchor of one owner, which the authority-restore model checks, so this model holds only the name.
 
+An erasure of an account needs no action of its own. It consumes the name of the account, and it pays for records at
+keys that only this account has: its last revision and its purge record. Thus it is a rename toward a name that no
+other account can take, and the account starts no operation after it. The searches hold each such rename. `NoRevive`
+then states that no restore gives the name back to the erased account. A claim of the freed name is a claim after a
+rename.
+
 ## Results
 
 | Profile | Constants | Result |

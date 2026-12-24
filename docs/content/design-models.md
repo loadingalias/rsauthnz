@@ -35,9 +35,11 @@ A status read leaves the operation open. [Lost-reply model and results](../../mo
 The authority models check that after crashes, restarts, and restores from an older snapshot,
 nothing that a committed change ended is valid again: no revoked passkey, no consumed one-use value,
 and no reused stamp. They check that a restore adds no anchor whose commit did not complete,
-and that each account and the authority keep their anchors. A recovery value cannot justify the
-removal of the last sign-in method. They also check recovery progress, the refusal of requests
-from an earlier store instance, and the replay window. The models check the design, not the Rust code. Change the model when you change one of these rules.
+and that each account and the authority keep their anchors. An erased account keeps none, and it stays
+erased after each restore. A recovery value cannot justify the removal of the last sign-in method.
+They also check recovery progress, the refusal of requests from an earlier store instance, and the
+replay window. The models check the design, not the Rust code. Change the model when you change one
+of these rules.
 
 | Module | Checker | Check |
 | --- | --- | --- |
@@ -47,11 +49,9 @@ from an earlier store instance, and the replay window. The models check the desi
 | `Fencing.tla` | TLC | The instance check refuses delayed old requests: two requests and one restart, then the raised bounds of three requests and two restarts |
 | `Replay.tla` | Apalache | An inductive proof of the replay window, for each clock error in its bound |
 
-Status (2026-12-15): 116 of the 117 authority profiles pass at the current model files. In the
-process raise, one clause pair, `NextSnapshot` preserves `RestoreAdminInvPost`, has no result within
-the one-hour cap and is a named limit. The model README's
-[evidence record](../../models/authority-restore/README.md#evidence-record) gives each result, and
-its [Limits](../../models/authority-restore/README.md#limits) name the open pair.
+Status (2026-12-24): each of the 129 authority profiles passes at the current model files. The
+[evidence record](../../models/authority-restore/README.md#evidence-record) gives the results, and the
+[limits](../../models/authority-restore/README.md#limits) name what the models do not check.
 
 The grant models check that an agent acts only within its grant, within its owner's current
 authority under the current policy version, and before the grant deadline, and that a revoked
@@ -84,20 +84,15 @@ that argument, and it names each bound, reduction, and decision.
 The model command uses the Rust toolchain that `rust-toolchain.toml` pins and three checkers. Put
 one version of each checker under `~/.local/opt/<name>/<version>/`:
 
-| Name | Version of the recorded evidence | Source | Path that the command uses |
+| Name | Version of the last evidence | Source | Path that the command uses |
 | --- | --- | --- | --- |
-| `temurin-jre` | 21.0.13+9 | [Eclipse Temurin](https://adoptium.net/temurin/releases/?version=21) JRE 21 | `bin/java` (on macOS, `Contents/Home/bin/java`) |
-| `tla2tools` | 1.8.0: rev d8fb231 (TLC2 Version 2026.11.06.222357) for authority-restore, and rev bc1b506 (TLC2 Version 2026.11.15.002146) for grant-approval | [TLA+ release v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) | `tla2tools.jar` |
-| `apalache` | 0.62.4 | [Apalache release v0.62.4](https://github.com/apalache-mc/apalache/releases/tag/v0.62.4), `apalache-0.62.4.tgz` without its top directory | `bin/apalache-mc` |
+| `temurin-jre` | 21.0.13.1+2 | [Eclipse Temurin](https://adoptium.net/temurin/releases/?version=21) JRE 21 | `bin/java` (on macOS, `Contents/Home/bin/java`) |
+| `tla2tools` | 1.8.0, rev 7c00e6c (TLC2 Version 2026.12.16.022133) | [TLA+ release v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) | `tla2tools.jar` |
+| `apalache` | 0.63.0 | [Apalache release v0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0), `apalache-0.63.0.tgz` without its top directory | `bin/apalache-mc` |
 
 Compare each download with the SHA-256 that its release publishes. The TLA+ project builds the
 v1.8.0 release again from its main branch, so its `tla2tools.jar` changes in place. A newer build
-can give other state counts, but it must give the same verdicts. Each evidence record names the
-`TLC2 Version` line of its build.
-
-`machine update all` now installs the build of rev bc1b506 (2026-11-15) as
-`tla2tools/1.8.0+bc1b506bdcad`. The grant-approval results used that build. The authority-restore
-TLC results used rev d8fb231, and its Apalache profiles do not use TLC.
+can give other state counts, but it must give the same verdicts. Each evidence record names its build.
 
 The command does not install anything. If a checker is missing, or two versions of one are
 present, it stops and names the directory.
@@ -127,14 +122,14 @@ The command prints the digest of the model files, then one result for each profi
 ```text
 files of .../target/model/inputs/<run>/authority-restore: sha256:<digest> (<count> files)
 ── tlc authority-restore/Authority.SlotsA1AckEarly_bad.cfg
-   `AnchorKept` is violated: as the known-bad variant requires, in 2.50s (exit status: 12)
+   authority-restore/Authority.SlotsA1AckEarly_bad.cfg: `AnchorKept` is violated: as the known-bad variant requires, in 2.50s (exit status: 12)
 ```
 
 - A main profile passes with `ok` and exit status 0: a complete search or proof with no
   violation. The command reads the checker's own summary: TLC must report 0 states left on the
-  queue, and Apalache the outcome `NoError` with no timed-out query. A search that stopped early
-  fails as inconclusive, also when the checker exits with 0. Each checker runs with a cleared
-  environment, and Apalache uses an explicit empty JSON configuration.
+  queue, and Apalache the outcome `NoError` after a check, with no timed-out query. A search that
+  stopped early or checked nothing fails as inconclusive, also when the checker exits with 0. Each
+  checker runs with a cleared environment, and Apalache uses an explicit empty JSON configuration.
 - A `_bad` profile is a known-bad variant. It passes only when the checker reports a violation
   of its one property.
 - A `_reach` profile is a reachability witness. It passes only when the checker reaches its
@@ -149,15 +144,15 @@ Each run has its own directory under `target/model/authority-restore/<profile>/`
 command, the checker identities, the checked source closure, the verdict, `checker.log`, and a
 trace for a violation. A new run never replaces an earlier one.
 
-Each `AuthorityInd*.Step.apalache` profile expands into 67 native jobs, or 75 for the process
-raise. Together, the jobs check each action/component pair of the inductive step one time. The
-model README's [Inductive proofs](../../models/authority-restore/README.md#inductive-proofs) gives
-the argument, and its `preservation.matrix` names the native jobs. All jobs of a Step share its
+Each `AuthorityInd*.Step.apalache` profile runs 61 native jobs. Together, they check each
+action/component pair of the inductive step one time
+([Inductive proofs](../../models/authority-restore/README.md#inductive-proofs)). All jobs of a Step share its
 one-hour cap, and a partial or interrupted Step never passes.
 
-On Linux, a Step runs one job for each core that has 6 GiB of available memory. On another host,
-it runs one job at a time. Run each Step on a Linux host with 16 cores and 96 GiB of available
-memory. The evidence host EC2 r8g.4xlarge is such a host. No setting changes the job count.
+The TLC profiles and the Steps run one at a time. The other Apalache profiles follow side by side, each with its own cap.
+On Linux, there is one slot for each core that has 6 GiB of available memory for a job of a Step, and 14 GiB for another
+Apalache profile. Their Java heaps have at most 4 GiB and 8 GiB. Another host has one slot. Run each Step on a Linux
+host with 16 cores and 96 GiB of available memory, such as EC2 r8g.4xlarge.
 
 ## Large profiles
 
@@ -167,11 +162,12 @@ models, finishes in seconds. These profiles need a large host (16 vCPUs). Each A
 
 | Profile | Size | Time |
 | --- | --- | --- |
-| `AuthorityCached.cfg` | 199,512,487 distinct states | 36 minutes on c8g.4xlarge (32 GiB) |
-| `AuthorityCached.Bootstrapped.cfg` | 61,475,683 distinct states | 10 minutes on c8g.4xlarge |
-| `AuthorityInd.Step.apalache` | 67 jobs | 11 minutes on r8g.4xlarge (128 GiB), 16 jobs at a time |
-| `AuthorityIndAnchors.Step.apalache` | 67 jobs | 47 minutes on r8g.4xlarge, 16 jobs at a time |
-| `AuthorityIndProcess.Step.apalache` | 75 jobs | Incomplete at the 60-minute cap on r8g.4xlarge, with 74 of 75 jobs complete |
+| `AuthorityCached.cfg` | 250,053,455 distinct states | 51 minutes on r8g.4xlarge (128 GiB) |
+| `AuthorityCached.Erasure.cfg` | 133,320,514 distinct states | 34 minutes on r8g.4xlarge |
+| `AuthorityCached.Bootstrapped.cfg` | 114,182,116 distinct states | 24 minutes on r8g.4xlarge |
+| `AuthorityInd.Step.apalache` | 61 jobs | 8 minutes on r8g.4xlarge, 16 jobs at a time |
+| `AuthorityIndAnchors.Step.apalache` | 61 jobs | 36 minutes on r8g.4xlarge, 16 jobs at a time |
+| `AuthorityIndProcess.Step.apalache` | 61 jobs | 29 minutes on r8g.4xlarge, 16 jobs at a time |
 | `GrantAccess.Holds.cfg` | 19,698,040 distinct states | 2 minutes on c8g.4xlarge |
 | `GrantAccess.HoldsOps3.cfg` | 14,529,309 distinct states | 3 minutes on c8g.4xlarge |
 | `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, `GrantAccess.HoldsRestore2.cfg` | 39.7 to 53.8 million distinct states | 4 to 5 minutes each on c8g.4xlarge |
@@ -205,13 +201,14 @@ record evidence.
   follows the design, the trace is a counterexample to a design rule: the design changes first,
   and then the model. If the model does not follow the design, correct the model.
 - A `Step` or `Safety` profile of a proof (`AuthorityInd*.Step.apalache`,
-  `AuthorityInd*.Safety.apalache`, `Replay.Step.apalache`, `Replay.Safety.apalache`) reports a
-  violation. Its trace starts at a state of the invariant, not at an initial state, and that state
-  can be one that no run reaches. Then the invariant is too weak, not the design. Add a clause that
-  excludes that state and holds in each reachable state, and run every profile again. To check a
-  new clause against the reachable states of a small bound, add it first as an invariant of
-  `Authority.TwoOps.cfg`. The trace shows a design defect only when a run from an initial state
-  reaches the same violation.
+  `AuthorityInd*Safety.apalache`, `Replay.Step.apalache`, `Replay.Safety.apalache`) reports a
+  violation. Its trace starts at a state that the proof assumes, not at an initial state, and that
+  state can be one that no run reaches. Add the part of `IndInv` that excludes it to the
+  assumptions of the proof. If no part excludes it, the invariant is too weak, not the design. Then
+  add a clause that excludes that state and holds in each reachable state, and run every profile
+  again. To check a new clause against the reachable states of a small bound, add it first as an
+  invariant of `Authority.TwoOps.cfg`. The trace shows a design defect only when a run from an
+  initial state reaches the same violation.
 - A `_bad` profile reports "no violation". The variant no longer breaks its property, so the
   property or the module changed. Find which one changed before you change the profile.
 - A profile reports a violation of a property other than its own. The variant fails for another

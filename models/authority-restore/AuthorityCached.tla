@@ -87,6 +87,13 @@ CachedNextRenew == CachedStartGroup(StartRenew)
 CachedNextRevoke == CachedStartGroup(StartRevoke)
 CachedNextIssueEnd == CachedStartGroup(StartIssueEnd)
 CachedNextIssueNone == CachedStartGroup(StartIssueNone)
+CachedNextErase == CachedStartGroup(StartErase)
+
+\* The two parts of the complete search from a new authority. An operation
+\* keeps its kind from its start, so each run is complete in one part: a run
+\* with no erasure in the first part, and each other run in the second.
+NoErasure == Declared /\ \A o \in Ops : plan[o].kind /= "erase"
+SomeErasure == Declared /\ \E o \in Ops : plan[o].kind \in {"", "erase"}
 
 \* Plain constant operators cache these function spaces without enumerating them.
 AnchorStateMaps == [Anchors -> {"absent", "live", "ended"}]

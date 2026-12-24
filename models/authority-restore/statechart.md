@@ -1,8 +1,8 @@
 # Statecharts of the authority-restore models
 
 These charts come from the actions of `Authority.tla`, `Fencing.tla`, and `Replay.tla`, the design as selected on
-2026-11-07, the owner re-bootstrap and the acknowledgement order selected on 2026-11-08, and the
-anchor set of each outcome record (2026-11-09). The checkers are the acceptance authority; a chart
+2026-11-07, the owner re-bootstrap and the acknowledgement order selected on 2026-11-08, the
+anchor set of each outcome record (2026-11-09), and the erasure of an account (2026-12-14). The checkers are the acceptance authority; a chart
 only shows the shape. Recovery values have separate slots from sign-in methods (2026-11-11).
 Each chart names the transitions that it merges or hides. No chart shows a known-bad variant.
 
@@ -51,7 +51,7 @@ stateDiagram-v2
     refused --> [*]
 ```
 
-Hidden or merged: the seven transition kinds of `Start`, the owner re-bootstrap included; the turn (`lock`); `Redrive` and
+Hidden or merged: the eight transition kinds of `Start`, the owner re-bootstrap and the erasure included; the turn (`lock`); `Redrive` and
 `RedriveFail`, which change the store and not `pc`: a redrive commits a crashed consumption
 (`cJournaled`, or `cCommitted` and `cCreated` in an abandoned history) again, under its operation
 identity, and its client then finds the outcome by `Resolve`. A crashed operation that never
@@ -70,7 +70,8 @@ enrollment whose creation entry is still to come lets a restore remove the new a
 stateDiagram-v2
     [*] --> absent
     absent --> live: Commit or Redrive (enroll, recover, bootstrap)
-    live --> ended: Commit (unlink, recover), or Restore of an end entry
+    live --> ended: Commit (unlink, recover, erase), or Restore of an end entry
+    absent --> ended: Commit of an erasure, or Restore of its end entry
     live --> absent: Restore from a snapshot before the commit, with no creation entry that applies
     ended --> [*]
 ```
@@ -83,6 +84,8 @@ administrator that the journal records as live.
 Recovery consumes a recovery value, retires displaced sign-in methods, and creates a new method
 in the same commit. Its `retire` set is separate from its consumed payment. The last-sign-in
 check counts the new method that the consumption pays for; it does not count recovery values.
+An erasure ends each anchor of its account, also one that the account does not have. So no commit and no
+completion makes an anchor of an erased account live. It has no last-anchor check.
 
 ## Delayed request across a start
 

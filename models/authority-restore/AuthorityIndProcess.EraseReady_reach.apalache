@@ -1,8 +1,8 @@
 check
---cinit=CInitAnchors
---init=IndInitAnchors
+--cinit=CInitProcess
+--init=IndInitProcess
 --next=Next
---inv=Safety
+--inv=NoEraseReady
 --length=0
 --discard-disabled=false
 --no-deadlock=true

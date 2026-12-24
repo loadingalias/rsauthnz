@@ -1,7 +1,8 @@
 //! Complete inductive steps, split into native jobs under one result budget.
 //!
 //! `induction.matrix` names the proof domains. `preservation.matrix` names the
-//! modules that a Step reads and the native jobs of its logical groups.
+//! modules that a Step reads. Each logical group of the shared module is one
+//! native job.
 
 use core::time::Duration;
 use std::{
@@ -15,9 +16,14 @@ use std::{
 use crate::{Checkers, Failure, Kind, PROFILE_SECONDS, Profile, evidence};
 use rscrypto::Sha256;
 
-/// The available memory that one native job reserves before it starts. It is
-/// an admission estimate, not a hard limit.
+/// The Java heap of one native job of a Step, and the available memory that the job
+/// reserves before it starts. The solver keeps its memory outside the heap. The
+/// reservation is an admission estimate, not a hard limit.
+const JOB_HEAP_GIB: u64 = 4;
 const JOB_RESERVATION_GIB: u64 = 6;
+/// The same for another Apalache profile, which can start from the whole invariant.
+pub(crate) const PROOF_HEAP_GIB: u64 = 8;
+pub(crate) const PROOF_RESERVATION_GIB: u64 = 14;
 
 struct Domain {
     module: String,
@@ -25,7 +31,7 @@ struct Domain {
     init: String,
 }
 
-/// The job plan of `preservation.matrix`.
+/// The names that `preservation.matrix` gives.
 struct Plan {
     /// The module and operator of the next-state relation.
     next: [String; 2],
@@ -35,45 +41,15 @@ struct Plan {
     start: String,
     /// The shared module and its disjunction of logical groups.
     shared: [String; 2],
-    /// Each component that the named groups check one clause at a time.
-    clauses: Vec<(String, BTreeSet<String>)>,
-    /// For each domain, the groups that start first, in order.
-    first: BTreeMap<String, Vec<String>>,
-    /// For each domain and group, its native jobs.
-    splits: BTreeMap<(String, String), Split>,
 }
 
-enum Split {
-    /// One job for each suffix and target. A suffix with no target takes the remaining targets.
-    Targets(Vec<(String, Option<String>)>),
-    /// One job for each action, through aliases in the named generated module.
-    Actions(String),
-}
-
-struct Batch {
+/// A logical group: each of its actions keeps each of its components, from
+/// each state of its assumptions.
+struct Group {
     name: String,
     actions: Vec<String>,
     assumptions: Vec<String>,
     components: Vec<String>,
-    targets: Vec<String>,
-    init: String,
-    /// The body of the group's step relation.
-    relation: String,
-}
-
-struct Coverage {
-    batches: Vec<Batch>,
-    components: Vec<String>,
-}
-
-#[derive(Clone)]
-struct Job {
-    name: String,
-    group: String,
-    actions: Vec<String>,
-    targets: Vec<String>,
-    init: String,
-    next: String,
 }
 
 fn read(path: &Path) -> Result<String, Failure> {
@@ -131,57 +107,22 @@ fn domains(dir: &Path) -> Result<Vec<Domain>, Failure> {
 fn plan(dir: &Path) -> Result<Plan, Failure> {
     let text = read(&dir.join("preservation.matrix"))?;
     let (mut next, mut invariant, mut start, mut shared) = (None, None, None, None);
-    let mut clauses = Vec::new();
-    let mut first = BTreeMap::new();
-    let mut splits = BTreeMap::new();
-    let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
     for row in rows(&text) {
         let fields: Vec<_> = row.split_whitespace().collect();
-        let names = fields.iter().flat_map(|field| field.split('='));
-        let unsupported = || Failure::new(format!("preservation.matrix: unsupported row {row}"));
-        if !names.clone().all(|name| name.is_empty() || identifier(name)) {
-            return Err(unsupported());
-        }
-        let once = match fields.as_slice() {
-            ["next", module, operator] => next.replace([(*module).to_owned(), (*operator).to_owned()]).is_none(),
-            ["invariant", module, operator, type_predicate] => invariant
-                .replace([
-                    (*module).to_owned(),
-                    (*operator).to_owned(),
-                    (*type_predicate).to_owned(),
-                ])
+        let new = match fields.as_slice() {
+            names if !names.iter().all(|name| identifier(name)) => false,
+            ["next", module, operator] => next.replace([*module, *operator].map(str::to_owned)).is_none(),
+            ["invariant", module, operator, types] => invariant
+                .replace([*module, *operator, *types].map(str::to_owned))
                 .is_none(),
             ["start", operator] => start.replace((*operator).to_owned()).is_none(),
-            ["shared", module, groups] => shared.replace([(*module).to_owned(), (*groups).to_owned()]).is_none(),
-            ["clauses", component, groups @ ..] if !groups.is_empty() => {
-                clauses.push(((*component).to_owned(), owned(groups).into_iter().collect()));
-                true
-            }
-            ["first", domain, groups @ ..] if !groups.is_empty() => {
-                first.insert((*domain).to_owned(), owned(groups)).is_none()
-            }
-            ["targets", domain, group, parts @ ..] if !parts.is_empty() => {
-                let parts = parts
-                    .iter()
-                    .map(|part| match part.split_once('=') {
-                        Some((suffix, target)) => ((*suffix).to_owned(), Some(target.to_owned())),
-                        None => ((*part).to_owned(), None),
-                    })
-                    .collect();
-                splits
-                    .insert(((*domain).to_owned(), (*group).to_owned()), Split::Targets(parts))
-                    .is_none()
-            }
-            ["actions", domain, group, module] => splits
-                .insert(
-                    ((*domain).to_owned(), (*group).to_owned()),
-                    Split::Actions((*module).to_owned()),
-                )
-                .is_none(),
-            _ => return Err(unsupported()),
+            ["shared", module, groups] => shared.replace([*module, *groups].map(str::to_owned)).is_none(),
+            _ => false,
         };
-        if !once {
-            return Err(Failure::new(format!("preservation.matrix: repeated row {row}")));
+        if !new {
+            return Err(Failure::new(format!(
+                "preservation.matrix: unsupported or repeated row {row}"
+            )));
         }
     }
     let missing = |row: &str| Failure::new(format!("preservation.matrix: no {row} row"));
@@ -190,9 +131,6 @@ fn plan(dir: &Path) -> Result<Plan, Failure> {
         invariant: invariant.ok_or_else(|| missing("invariant"))?,
         start: start.ok_or_else(|| missing("start"))?,
         shared: shared.ok_or_else(|| missing("shared"))?,
-        clauses,
-        first,
-        splits,
     })
 }
 
@@ -277,69 +215,73 @@ fn terms(source: &str, name: &str, connective: &str) -> Result<Vec<String>, Fail
     Ok(names)
 }
 
-/// Read the logical groups of the shared module. Together they must check each
-/// action of the next-state relation against each component of the invariant
-/// exactly once, each from a start that holds every invariant state.
-fn coverage(dir: &Path, plan: &Plan, domains: &[Domain]) -> Result<Coverage, Failure> {
-    let [next_module, next] = &plan.next;
-    let actions: BTreeSet<_> = terms(&read(&dir.join(format!("{next_module}.tla")))?, next, "\\/")?
-        .into_iter()
-        .collect();
-    let [invariant_module, invariant, type_predicate] = &plan.invariant;
-    let components = terms(&read(&dir.join(format!("{invariant_module}.tla")))?, invariant, "/\\")?;
+/// The components of the invariant, with its type predicate.
+fn components(dir: &Path, plan: &Plan) -> Result<Vec<String>, Failure> {
+    let [module, invariant, type_predicate] = &plan.invariant;
+    let components = terms(&read(&dir.join(format!("{module}.tla")))?, invariant, "/\\")?;
     if !components.contains(type_predicate) {
         return Err(Failure::new(format!(
             "{invariant}: the type predicate {type_predicate} is required"
         )));
     }
-    let [shared, groups] = &plan.shared;
-    let source = read(&dir.join(format!("{shared}.tla")))?;
-    // The checker reads OVERRIDE_<component>, so priming distributes over its clauses.
-    let mut clause_targets = BTreeMap::new();
-    for (component, split_groups) in &plan.clauses {
-        let clauses = terms(&source, &format!("OVERRIDE_{component}"), "/\\")?;
-        for group in split_groups {
-            clause_targets.insert((component.clone(), group.clone()), clauses.clone());
-        }
+    Ok(components)
+}
+
+/// The components of the invariant that the operator `list` of `source` names.
+fn selected(source: &str, list: &str, plan: &Plan, components: &[String]) -> Result<Vec<String>, Failure> {
+    let [_, invariant, _] = &plan.invariant;
+    if body(source, list)?.trim() == invariant {
+        return Ok(components.to_vec());
     }
-    let selected = |list: &str| -> Result<Vec<String>, Failure> {
-        if body(&source, list)?.trim() == invariant {
-            return Ok(components.clone());
-        }
-        let names = terms(&source, list, "/\\")?;
-        if names.iter().any(|term| !components.contains(term)) {
-            return Err(Failure::new(format!("{list}: use only {invariant} components")));
-        }
-        Ok(names)
-    };
-    let mut protected = vec![plan.start.clone(), groups.clone()];
+    let names = terms(source, list, "/\\")?;
+    if names.iter().any(|term| !components.contains(term)) {
+        return Err(Failure::new(format!("{list}: use only {invariant} components")));
+    }
+    Ok(names)
+}
+
+/// The assumptions of the proof `name` in `source`. Its start must hold every invariant state.
+fn assumptions(source: &str, name: &str, plan: &Plan, components: &[String]) -> Result<Vec<String>, Failure> {
+    let list = format!("{name}Assumptions");
+    let assumptions = selected(source, &list, plan, components)?;
+    let [_, _, type_predicate] = &plan.invariant;
+    if !assumptions.contains(type_predicate) {
+        return Err(Failure::new(format!("{list}: {type_predicate} is required")));
+    }
+    // Each wrapper of the start only adds auxiliary variables (the model README, "Inductive proofs").
+    let start = format!("{}({list})", plan.start);
+    if !body(source, &format!("{name}Init"))?.contains(&start) {
+        return Err(Failure::new(format!("{name}Init: must start from {start}")));
+    }
+    Ok(assumptions)
+}
+
+/// Read the logical groups of the shared module. Together they must check each
+/// action of the next-state relation against each component of the invariant
+/// exactly once, each from a start that holds every invariant state.
+fn groups(dir: &Path, plan: &Plan) -> Result<Vec<Group>, Failure> {
+    let [next_module, next] = &plan.next;
+    let actions: BTreeSet<_> = terms(&read(&dir.join(format!("{next_module}.tla")))?, next, "\\/")?
+        .into_iter()
+        .collect();
+    let components = components(dir, plan)?;
+    let [shared, list] = &plan.shared;
+    let source = read(&dir.join(format!("{shared}.tla")))?;
     let mut covered = BTreeSet::new();
-    let mut batches = Vec::new();
-    for name in terms(&source, groups, "\\/")? {
-        let actions_name = format!("{name}Actions");
-        let assumptions_name = format!("{name}Assumptions");
-        let components_name = format!("{name}Components");
-        let init = format!("{name}Init");
-        let batch_actions = terms(&source, &actions_name, "\\/")?;
-        let assumptions = selected(&assumptions_name)?;
-        let batch_components = selected(&components_name)?;
-        if !assumptions.contains(type_predicate) {
-            return Err(Failure::new(format!(
-                "{assumptions_name}: {type_predicate} is required"
-            )));
-        }
-        // Each wrapper of the start only adds auxiliary variables (the model README, "Inductive proofs").
-        if !body(&source, &init)?.contains(&format!("{}({assumptions_name})", plan.start)) {
-            return Err(Failure::new(format!(
-                "{init}: must start from {}({assumptions_name})",
-                plan.start
-            )));
-        }
-        for action in &batch_actions {
+    let mut groups = Vec::new();
+    for name in terms(&source, list, "\\/")? {
+        let group = Group {
+            actions: terms(&source, &format!("{name}Actions"), "\\/")?,
+            assumptions: assumptions(&source, &name, plan, &components)?,
+            components: selected(&source, &format!("{name}Components"), plan, &components)?,
+            name,
+        };
+        let name = &group.name;
+        for action in &group.actions {
             if !actions.contains(action) {
                 return Err(Failure::new(format!("{name}: {action} is not in {next}")));
             }
-            for component in &batch_components {
+            for component in &group.components {
                 if !covered.insert((action.clone(), component.clone())) {
                     return Err(Failure::new(format!(
                         "{action}/{component}: repeated preservation pair"
@@ -347,79 +289,38 @@ fn coverage(dir: &Path, plan: &Plan, domains: &[Domain]) -> Result<Coverage, Fai
                 }
             }
         }
-        let mut targets = Vec::new();
-        for component in &batch_components {
-            match clause_targets.get(&(component.clone(), name.clone())) {
-                Some(clauses) => targets.extend(clauses.iter().map(|clause| format!("{clause}Post"))),
-                None => targets.push(format!("{component}Post")),
-            }
-        }
-        protected.extend([
-            name.clone(),
-            actions_name,
-            assumptions_name,
-            components_name,
-            init.clone(),
-        ]);
-        batches.push(Batch {
-            relation: body(&source, &name)?.trim().to_owned(),
-            name,
-            actions: batch_actions,
-            assumptions,
-            components: batch_components,
-            targets,
-            init,
-        });
+        groups.push(group);
     }
-    let expected: BTreeSet<_> = actions
+    let missing = actions
         .iter()
         .flat_map(|action| {
             components
                 .iter()
                 .map(move |component| (action.clone(), component.clone()))
         })
-        .collect();
-    if covered != expected {
+        .find(|pair| !covered.contains(pair));
+    if let Some((action, component)) = missing {
         return Err(Failure::new(format!(
-            "preservation groups omit action/component pairs: {:?}",
-            expected.difference(&covered).collect::<Vec<_>>()
+            "the preservation groups omit {action}/{component}"
         )));
     }
-    let posts: BTreeSet<_> = batches.iter().flat_map(|batch| batch.targets.iter()).collect();
-    for post in posts {
-        let primed = post.strip_suffix("Post").map(|name| format!("{name}'"));
-        if body(&source, post)?.split_whitespace().collect::<Vec<_>>() != [primed.unwrap_or_default()] {
-            return Err(Failure::new(format!(
-                "{post}: must be exactly its component or clause, primed"
-            )));
-        }
-        protected.push(post.clone());
-    }
-    // An override could narrow a checked relation, start, or target to a vacuous one.
-    let modules = [next_module, invariant_module, shared]
-        .into_iter()
-        .chain(domains.iter().map(|domain| &domain.module));
-    for module in modules {
-        let text = evidence::literal_source(&read(&dir.join(format!("{module}.tla")))?);
-        for line in text.lines() {
-            let overridden = line
-                .strip_prefix("OVERRIDE_")
-                .and_then(|rest| rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next());
-            if let Some(name) = overridden.filter(|name| protected.iter().any(|known| known == name)) {
-                return Err(Failure::new(format!(
-                    "{module}: OVERRIDE_{name} bypasses a checked preservation definition"
-                )));
-            }
-        }
-    }
-    Ok(Coverage { batches, components })
+    Ok(groups)
 }
 
-fn tokens(source: &str) -> Vec<String> {
-    evidence::literal_source(source)
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect()
+/// The module that the wrapper `<domain><role>` adds to its domain. The wrapper holds nothing else.
+fn added(dir: &Path, domain: &str, role: &str) -> Result<String, Failure> {
+    let wrapper = format!("{domain}{role}");
+    let text = evidence::literal_source(&read(&dir.join(format!("{wrapper}.tla")))?);
+    match text.split_whitespace().collect::<Vec<_>>().as_slice() {
+        [_, "MODULE", name, _, "EXTENDS", first, added, _]
+            if *name == wrapper && first.strip_suffix(',') == Some(domain) && identifier(added) =>
+        {
+            Ok((*added).to_owned())
+        }
+        _ => Err(Failure::new(format!(
+            "{wrapper}: must extend only {domain} and one module"
+        ))),
+    }
 }
 
 fn options(path: &Path) -> Result<BTreeMap<String, String>, Failure> {
@@ -455,27 +356,30 @@ pub(crate) fn matrix(dir: &Path) -> Result<(), Failure> {
         return Ok(());
     }
     let plan = plan(dir)?;
-    let domains = domains(dir)?;
-    let coverage = coverage(dir, &plan, &domains)?;
-    let shared = &plan.shared[0];
-    for domain in &domains {
-        let wrapper = format!("{}Step", domain.module);
-        let expected = format!(
-            "----------------------- MODULE {wrapper} -----------------------\nEXTENDS {}, {shared}\n=============================================================================\n",
-            domain.module
-        );
-        if tokens(&read(&dir.join(format!("{wrapper}.tla")))?) != tokens(&expected) {
-            return Err(Failure::new(format!(
-                "{wrapper}: must extend only {} and {shared}",
-                domain.module
-            )));
+    let components = components(dir, &plan)?;
+    let [shared, list] = &plan.shared;
+    let mut modules = BTreeSet::from([&plan.next[0], &plan.invariant[0], shared].map(String::clone));
+    let mut protected = BTreeSet::from([plan.start.clone(), list.clone()]);
+    for name in groups(dir, &plan)?
+        .into_iter()
+        .map(|group| group.name)
+        .chain(["Safety".to_owned()])
+    {
+        protected.extend(["", "Actions", "Assumptions", "Components", "Init"].map(|part| format!("{name}{part}")));
+    }
+    for domain in domains(dir)? {
+        if added(dir, &domain.module, "Step")? != *shared {
+            return Err(Failure::new(format!("{}Step: must extend {shared}", domain.module)));
         }
+        let safety = added(dir, &domain.module, "Safety")?;
+        assumptions(&read(&dir.join(format!("{safety}.tla")))?, "Safety", &plan, &components)?;
+        modules.extend([safety, domain.module.clone()]);
         for (role, init, invariant, length) in [
-            ("Init", "Init", "IndInv", "0"),
-            ("Step", domain.init.as_str(), "IndInv", "1"),
-            ("Safety", domain.init.as_str(), "Safety", "0"),
+            (".Init", "Init", "IndInv", "0"),
+            (".Step", domain.init.as_str(), "IndInv", "1"),
+            ("Safety", "SafetyInit", "Safety", "0"),
         ] {
-            let name = format!("{}.{role}.apalache", domain.module);
+            let name = format!("{}{role}.apalache", domain.module);
             let mut actual = options(&dir.join(&name))?;
             let expected: BTreeMap<_, _> = [
                 ("--cinit", domain.cinit.as_str()),
@@ -499,29 +403,23 @@ pub(crate) fn matrix(dir: &Path) -> Result<(), Failure> {
                 }
             }
             if actual != expected {
+                return Err(Failure::new(format!("{name}: must check its complete obligation")));
+            }
+        }
+    }
+    // An override could narrow a checked relation or start to a vacuous one.
+    for module in modules {
+        let text = evidence::literal_source(&read(&dir.join(format!("{module}.tla")))?);
+        for line in text.lines() {
+            let overridden = line
+                .strip_prefix("OVERRIDE_")
+                .and_then(|rest| rest.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next());
+            if let Some(name) = overridden.filter(|name| protected.contains(*name)) {
                 return Err(Failure::new(format!(
-                    "{name}: must check the complete {role} obligation"
+                    "{module}: OVERRIDE_{name} bypasses a checked definition"
                 )));
             }
         }
-        jobs(&coverage, &plan, &domain.module)?;
-    }
-    let known = |domain: &String| domains.iter().any(|known| known.module == *domain);
-    for (domain, groups) in &plan.first {
-        if !known(domain)
-            || groups
-                .iter()
-                .any(|group| !coverage.batches.iter().any(|batch| batch.name == *group))
-        {
-            return Err(Failure::new(format!(
-                "preservation.matrix: unknown domain or group in the first row of {domain}"
-            )));
-        }
-    }
-    if let Some((domain, group)) = plan.splits.keys().find(|(domain, _)| !known(domain)) {
-        return Err(Failure::new(format!(
-            "preservation.matrix: unknown domain {domain} for {group}"
-        )));
     }
     Ok(())
 }
@@ -539,242 +437,58 @@ pub(crate) fn is_step(profile: &Profile) -> Result<bool, Failure> {
     }))
 }
 
-/// Start the listed groups first, in their listed order. Each other group keeps its source order.
-fn order(batches: &mut [Batch], first: &[String]) {
-    batches.sort_by_key(|batch| first.iter().position(|name| *name == batch.name).unwrap_or(first.len()));
-}
-
-/// The native jobs of one domain, in group order. A split keeps the group's start and relation.
-fn jobs(coverage: &Coverage, plan: &Plan, domain: &str) -> Result<Vec<Job>, Failure> {
-    let mut jobs = Vec::new();
-    for batch in &coverage.batches {
-        let original = Job {
-            name: batch.name.clone(),
-            group: batch.name.clone(),
-            actions: batch.actions.clone(),
-            targets: batch.targets.clone(),
-            init: batch.init.clone(),
-            next: batch.name.clone(),
-        };
-        match plan.splits.get(&(domain.to_owned(), batch.name.clone())) {
-            None => jobs.push(original),
-            Some(Split::Targets(parts)) => {
-                for (suffix, target) in parts {
-                    let mut job = original.clone();
-                    job.name.push_str(suffix);
-                    job.targets = match target {
-                        Some(target) => vec![target.clone()],
-                        None => batch
-                            .targets
-                            .iter()
-                            .filter(|remaining| !parts.iter().any(|(_, named)| named.as_ref() == Some(*remaining)))
-                            .cloned()
-                            .collect(),
-                    };
-                    jobs.push(job);
-                }
-            }
-            Some(Split::Actions(_)) => {
-                for action in &batch.actions {
-                    let mut job = original.clone();
-                    job.name.push_str(action);
-                    job.next.clone_from(&job.name);
-                    job.actions = vec![action.clone()];
-                    jobs.push(job);
-                }
-            }
-        }
-    }
-    validate_jobs(coverage, &jobs)?;
-    Ok(jobs)
-}
-
-/// Each job keeps its group's start and relation, and the jobs check each group pair once.
-fn validate_jobs(coverage: &Coverage, jobs: &[Job]) -> Result<(), Failure> {
-    let expected: BTreeSet<_> = coverage
-        .batches
-        .iter()
-        .flat_map(|batch| {
-            batch.actions.iter().flat_map(move |action| {
-                batch
-                    .targets
-                    .iter()
-                    .map(move |target| (batch.name.clone(), action.clone(), target.clone()))
-            })
-        })
-        .collect();
-    let mut names = BTreeSet::new();
-    let mut actual = BTreeSet::new();
-    for job in jobs {
-        let batch = coverage
-            .batches
-            .iter()
-            .find(|batch| batch.name == job.group)
-            .ok_or_else(|| Failure::new(format!("{}: unknown logical group", job.name)))?;
-        let relation = if job.next == job.group {
-            job.actions == batch.actions
-        } else {
-            job.actions.len() == 1 && job.next == job.name && job.targets == batch.targets
-        };
-        if !names.insert(&job.name) || job.init != batch.init || job.targets.is_empty() || !relation {
-            return Err(Failure::new(format!(
-                "{}: repeated job, empty target list, or changed start or relation",
-                job.name
-            )));
-        }
-        for action in &job.actions {
-            for target in &job.targets {
-                let pair = (job.group.clone(), action.clone(), target.clone());
-                if !expected.contains(&pair) || !actual.insert(pair) {
-                    return Err(Failure::new(format!(
-                        "{}: unknown or repeated action/target pair",
-                        job.name
-                    )));
-                }
-            }
-        }
-    }
-    if actual != expected {
-        return Err(Failure::new("native jobs omit original action/target pairs".to_owned()));
-    }
-    Ok(())
-}
-
-fn batch_record(batch: &Batch) -> String {
-    format!(
-        "coverage={}:{}:{}\ntargets={}:{}\nassumptions={}:{}\ninitializer={}:{}",
-        batch.name,
-        batch.actions.join(","),
-        batch.components.join(","),
-        batch.name,
-        batch.targets.join(","),
-        batch.name,
-        batch.assumptions.join(","),
-        batch.name,
-        batch.init
-    )
-}
-
-fn job_record(job: &Job, native: &Profile, cinit: &str) -> String {
-    format!(
-        "job={}:{}:{}:{}:{}:{}:{}:{}",
-        job.name,
-        job.group,
-        job.actions.join(","),
-        job.targets.join(","),
-        job.init,
-        job.next,
-        native.module,
-        cinit
-    )
-}
-
-/// One alias for each action of the group: its relation with the action list
-/// replaced by that action. Conjunction distributes over the action disjunction,
-/// so the aliases together keep the group's transitions.
-fn action_module(module: &str, parent: &str, batch: &Batch) -> Result<String, Failure> {
-    let actions_name = format!("{}Actions", batch.name);
-    if batch.relation.matches(&actions_name).count() != 1 {
-        return Err(Failure::new(format!(
-            "{}: an action split needs exactly one {actions_name} in its relation",
-            batch.name
-        )));
-    }
-    let mut text = format!("----------------------- MODULE {module} -----------------------\nEXTENDS {parent}\n");
-    for action in &batch.actions {
-        text.push_str(&format!(
-            "{}{action} == {}\n",
-            batch.name,
-            batch.relation.replace(&actions_name, action)
-        ));
-    }
-    text.push_str("=============================================================================\n");
-    Ok(text)
-}
-
-/// Generate the exact profiles that the scheduler passes to the native checker.
-fn prepare_jobs(
-    profile: &Profile,
-    coverage: &Coverage,
-    plan: &Plan,
-    jobs: &[Job],
-    out: &Path,
-) -> Result<Vec<(Profile, PathBuf)>, Failure> {
-    let module = profile
-        .module
-        .strip_suffix(".tla")
-        .ok_or_else(|| Failure::new("Step module has no .tla suffix".to_owned()))?;
-    let parent = format!("{module}Step");
-    let generated = out.join("action-source");
-    let mut action_modules = BTreeMap::new();
-    for batch in &coverage.batches {
-        if let Some(Split::Actions(name)) = plan.splits.get(&(module.to_owned(), batch.name.clone())) {
-            if action_modules.is_empty() {
-                evidence::freeze(&profile.dir, &generated)?;
-            }
-            let file = format!("{name}.tla");
-            if generated.join(&file).exists() {
-                return Err(Failure::new(format!("{file}: a generated module is already present")));
-            }
-            let text = action_module(name, &parent, batch)?;
-            fs::write(generated.join(&file), text).map_err(|error| Failure::new(error.to_string()))?;
-            action_modules.insert(batch.name.clone(), file);
-        }
-    }
+/// Write the exact profile of each group that the scheduler passes to the checker.
+fn prepare(profile: &Profile, groups: &[Group], module: &str, out: &Path) -> Result<Vec<(Profile, PathBuf)>, Failure> {
     let mut arguments = options(&profile.file)?;
     // A partial action may be disabled. Preservation checks successors, not enabledness.
     arguments.insert("--discard-disabled".to_owned(), "false".to_owned());
     arguments.insert("--no-deadlock".to_owned(), "true".to_owned());
+    // The start assumes the invariant, so the checker tests each clause of a component only after the step.
+    arguments.insert("--tuning-options".to_owned(), "search.invariantFilter=1->.*".to_owned());
     let mut prepared = Vec::new();
-    for job in jobs {
-        arguments.insert("--next".to_owned(), job.next.clone());
-        arguments.insert("--init".to_owned(), job.init.clone());
-        arguments.insert("--inv".to_owned(), job.targets.join(","));
-        let file = out.join(format!("{parent}.{}.apalache", job.name));
+    for group in groups {
+        let name = &group.name;
+        arguments.insert("--next".to_owned(), name.clone());
+        arguments.insert("--init".to_owned(), format!("{name}Init"));
+        arguments.insert("--inv".to_owned(), group.components.join(","));
+        let file = out.join(format!("{module}.{name}.apalache"));
         let mut text = "check\n".to_owned();
         for (key, value) in &arguments {
             text.push_str(&format!("{key}={value}\n"));
         }
-        text.push_str("--smtprof\n");
         fs::write(&file, text).map_err(|error| Failure::new(error.to_string()))?;
-        let (directory, native_module) = match action_modules.get(&job.group) {
-            Some(name) if job.next != job.group => (generated.clone(), name.clone()),
-            _ => (profile.dir.clone(), format!("{parent}.tla")),
-        };
         prepared.push((
             Profile {
-                name: format!("{}/{}", profile.name, job.name),
-                dir: directory,
-                module: native_module,
+                name: format!("{}/{name}", profile.name),
+                dir: profile.dir.clone(),
+                module: format!("{module}.tla"),
                 file,
                 apalache: true,
                 kind: Kind::Holds,
                 expected: None,
             },
-            out.join(&job.name),
+            out.join(name),
         ));
     }
     Ok(prepared)
 }
 
-/// The native jobs that this host admits at once: one for each core with 6 GiB
-/// of available memory. Only Linux reports available memory, so other hosts run
-/// one job at a time.
-fn concurrency() -> Result<(usize, Option<u64>), Failure> {
+/// The Apalache runs that this host admits at once: one for each core with
+/// `reservation_gib` of available memory. Only Linux reports available memory, so
+/// other hosts run one at a time.
+pub(crate) fn concurrency(reservation_gib: u64) -> Result<(usize, Option<u64>), Failure> {
     if !cfg!(target_os = "linux") {
         return Ok((1, None));
     }
     let available_kib = crate::available_memory_kib(&read(Path::new("/proc/meminfo"))?)?;
     let cores = std::thread::available_parallelism().map_or(1, core::num::NonZero::get);
-    Ok((slots(cores, available_kib), Some(available_kib)))
+    let by_memory = available_kib / reservation_gib.saturating_mul(1024 * 1024);
+    let slots = usize::try_from(by_memory)
+        .map_or(cores, |by_memory| by_memory.min(cores))
+        .max(1);
+    Ok((slots, Some(available_kib)))
 }
 
-fn slots(cores: usize, available_kib: u64) -> usize {
-    let by_memory = available_kib / JOB_RESERVATION_GIB.saturating_mul(1024 * 1024);
-    usize::try_from(by_memory)
-        .map_or(cores, |by_memory| by_memory.min(cores))
-        .max(1)
-}
 /// Poll every active result before starting another group. One clock covers all waves:
 /// `elapsed` gives the time since the run started.
 fn schedule(
@@ -836,7 +550,7 @@ fn schedule(
                 )
                 .map_err(io_error)?;
                 record.sync_all().map_err(io_error)?;
-                match checkers.start_native(profile, out) {
+                match checkers.start_native(profile, out, JOB_HEAP_GIB) {
                     Ok(native) => active.push(native),
                     Err(error) => {
                         writeln!(record, "job-fail={}\nreason={}", profile.name, error.message).map_err(io_error)?;
@@ -879,60 +593,47 @@ pub(crate) fn run(checkers: &Checkers, profile: &Profile, out: &Path) -> Result<
     let module = profile
         .module
         .strip_suffix(".tla")
+        .map(|module| format!("{module}Step"))
         .ok_or_else(|| Failure::new("Step module has no .tla suffix".to_owned()))?;
-    let plan = plan(&profile.dir)?;
-    let mut coverage = coverage(&profile.dir, &plan, &domains(&profile.dir)?)?;
-    order(&mut coverage.batches, plan.first.get(module).map_or(&[], Vec::as_slice));
-    let jobs = jobs(&coverage, &plan, module)?;
-    let (slots, available_kib) = concurrency()?;
+    let groups = groups(&profile.dir, &plan(&profile.dir)?)?;
+    let (slots, available_kib) = concurrency(JOB_RESERVATION_GIB)?;
     eprintln!(
-        "── preservation {}: {} groups, {} native jobs, {slots} concurrent, one {PROFILE_SECONDS}s budget\n   evidence: {}",
+        "── preservation {}: {} native jobs, {slots} concurrent, one {PROFILE_SECONDS}s budget\n   evidence: {}",
         profile.name,
-        coverage.batches.len(),
-        jobs.len(),
+        groups.len(),
         out.display()
     );
     let native = Profile {
-        name: profile.name.clone(),
-        dir: profile.dir.clone(),
-        module: format!("{module}Step.tla"),
-        file: profile.file.clone(),
-        apalache: true,
-        kind: Kind::Holds,
-        expected: None,
+        module: format!("{module}.tla"),
+        ..profile.clone()
     };
     let closure = evidence::snapshot(&out, &native, &["preservation.matrix"])?;
     let mut record = fs::File::create(out.join("run.txt")).map_err(io_error)?;
     writeln!(record, "state=started\nprofile={}\nrole=aggregate-preservation\nbudget-seconds={PROFILE_SECONDS}\ncheckers={}\nmodel={}\nclosure=sha256:{}\n{closure}", profile.name, checkers.versions, crate::digest(&profile.dir)?, crate::hex(&Sha256::digest(closure.as_bytes()))).map_err(io_error)?;
     writeln!(
         record,
-        "concurrency={slots}\nmemory-reservation-gib-per-checker={JOB_RESERVATION_GIB}\nmemory-reservation-kind=admission-not-hard-cap\nhost-available-memory-kib={available_kib:?}"
+        "concurrency={slots}\nmemory-reservation-gib-per-checker={JOB_RESERVATION_GIB}\nmemory-reservation-kind=admission-not-hard-cap\nhost-available-memory-kib={available_kib:?}\nnative-jobs={}",
+        groups.len()
     )
     .map_err(io_error)?;
-    writeln!(
-        record,
-        "components={}\nlogical-groups={}\nnative-jobs={}",
-        coverage.components.join(","),
-        coverage.batches.len(),
-        jobs.len()
-    )
-    .map_err(io_error)?;
-    for batch in &coverage.batches {
-        writeln!(record, "{}", batch_record(batch)).map_err(io_error)?;
+    for group in &groups {
+        let Group {
+            name,
+            actions,
+            assumptions,
+            components,
+        } = group;
+        writeln!(
+            record,
+            "job={name}\nactions={}\nassumptions={}\ncomponents={}",
+            actions.join(","),
+            assumptions.join(","),
+            components.join(",")
+        )
+        .map_err(io_error)?;
     }
     record.sync_all().map_err(io_error)?;
-    let result = (|| {
-        let prepared = prepare_jobs(profile, &coverage, &plan, &jobs, &out)?;
-        let cinit = options(&profile.file)?
-            .remove("--cinit")
-            .ok_or_else(|| Failure::new("the profile has no constant initializer".to_owned()))?;
-        for (job, (native, _)) in jobs.iter().zip(&prepared) {
-            writeln!(record, "{}", job_record(job, native, &cinit)).map_err(io_error)?;
-        }
-        record.sync_all().map_err(io_error)?;
-        Ok(prepared)
-    })();
-    let (completed, result) = match result {
+    let (completed, result) = match prepare(profile, &groups, &module, &out) {
         Ok(jobs) => schedule(
             checkers,
             &jobs,
@@ -973,10 +674,9 @@ pub(crate) fn run(checkers: &Checkers, profile: &Profile, out: &Path) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::matrix;
+    use super::{JOB_HEAP_GIB, matrix};
 
-    /// A small proof directory with two actions, three invariant components, and
-    /// one domain whose groups the job plan splits by target and by action.
+    /// A small proof directory with two actions, two invariant components, and one domain.
     struct ProofFixture {
         dir: std::path::PathBuf,
     }
@@ -988,9 +688,6 @@ mod tests {
     }
 
     const SHARED: &str = "EXTENDS Inv
-OVERRIDE_ClauseInv ==
-  /\\ ClauseA
-  /\\ ClauseB
 GroupTakeActions ==
   \\/ Take
 GroupTake == Wrap(GroupTakeActions)
@@ -1006,21 +703,12 @@ GroupRestoreComponents == IndInv
 GroupRestoreInit == Lift(Start(GroupRestoreAssumptions))
 Groups ==
   \\/ GroupTake
-  \\/ GroupRestore
-TypeIndPost == TypeInd'
-RelationInvPost == RelationInv'
-ClauseInvPost == ClauseInv'
-ClauseAPost == ClauseA'
-ClauseBPost == ClauseB'";
+  \\/ GroupRestore";
 
     const PLAN: &str = "next Spec Next
 invariant Inv IndInv TypeInd
 start Start
 shared Shared Groups
-clauses ClauseInv GroupTake
-first Proof GroupRestore
-targets Proof GroupTake Type=TypeIndPost Rest
-actions Proof GroupRestore ProofStepRestoreJobs
 ";
 
     impl ProofFixture {
@@ -1040,21 +728,29 @@ actions Proof GroupRestore ProofStepRestoreJobs
                 "Inv.tla",
                 &module(
                     "Inv",
-                    "EXTENDS Spec\nTypeInd == state \\in Int\nRelationInv == TRUE\nClauseA == TRUE\nClauseB == TRUE\nClauseInv == TRUE\nStart(assumptions) == assumptions\nLift(I) == I\nWrap(A) == A\nIndInv ==\n  /\\ TypeInd\n  /\\ RelationInv\n  /\\ ClauseInv",
+                    "EXTENDS Spec\nTypeInd == state \\in Int\nRelationInv == TRUE\nStart(assumptions) == assumptions\nLift(I) == I\nWrap(A) == A\nIndInv ==\n  /\\ TypeInd\n  /\\ RelationInv",
                 ),
             );
             fixture.write("Shared.tla", &module("Shared", SHARED));
             fixture.write("Proof.tla", &module("Proof", "EXTENDS Inv\nCInit == TRUE"));
             fixture.write("ProofStep.tla", &module("ProofStep", "EXTENDS Proof, Shared"));
+            fixture.write("ProofSafety.tla", &module("ProofSafety", "EXTENDS Proof, Safe"));
+            fixture.write(
+                "Safe.tla",
+                &module(
+                    "Safe",
+                    "EXTENDS Inv\nSafetyAssumptions ==\n  /\\ TypeInd\nSafetyInit == Start(SafetyAssumptions)",
+                ),
+            );
             fixture.write("induction.matrix", "Proof CInit IndInit\n");
             fixture.write("preservation.matrix", PLAN);
             for (role, init, inv, length) in [
-                ("Init", "Init", "IndInv", 0),
-                ("Step", "IndInit", "IndInv", 1),
-                ("Safety", "IndInit", "Safety", 0),
+                (".Init", "Init", "IndInv", 0),
+                (".Step", "IndInit", "IndInv", 1),
+                ("Safety", "SafetyInit", "Safety", 0),
             ] {
                 fixture.write(
-                    &format!("Proof.{role}.apalache"),
+                    &format!("Proof{role}.apalache"),
                     &format!(
                         "check\n--cinit=CInit\n--init={init}\n--next=Next\n--inv={inv}\n--length={length}\n--discard-disabled=false\n--no-deadlock=true\n"
                     ),
@@ -1085,10 +781,10 @@ actions Proof GroupRestore ProofStepRestoreJobs
         }
     }
 
-    /// The groups must check each action against each invariant component once,
-    /// from a start that holds every invariant state, against exact primed targets.
+    /// The groups must check each action against each invariant component once. Each
+    /// proof must start from every invariant state.
     #[test]
-    fn preservation_groups_require_the_complete_product_from_every_invariant_state() {
+    fn a_proof_requires_the_complete_product_from_every_invariant_state() {
         let fixture = ProofFixture::new("coverage");
         matrix(&fixture.dir)
             .map_err(|error| error.message)
@@ -1125,12 +821,6 @@ actions Proof GroupRestore ProofStepRestoreJobs
                 "must start from",
             ),
             (
-                "Shared.tla",
-                "RelationInvPost == RelationInv'",
-                "RelationInvPost == TypeInd'",
-                "primed",
-            ),
-            (
                 "Proof.tla",
                 "CInit == TRUE",
                 "CInit == TRUE\nOVERRIDE_GroupRestoreActions == FALSE",
@@ -1142,41 +832,18 @@ actions Proof GroupRestore ProofStepRestoreJobs
                 "CInit == TRUE\nOVERRIDE_Start(assumptions) == FALSE",
                 "bypasses",
             ),
+            ("Safe.tla", "/\\ TypeInd", "/\\ TypeInd\n  /\\ Extra", "use only IndInv"),
+            (
+                "Safe.tla",
+                "SafetyInit ==",
+                "OVERRIDE_Safety == TRUE\nSafetyInit ==",
+                "bypasses",
+            ),
         ] {
             let result = fixture.check_with(file, from, to);
             assert!(
                 matches!(&result, Err(error) if error.contains(message)),
                 "{file}: {to:?} gave {result:?}"
-            );
-        }
-    }
-
-    /// A target split must check each target of its group exactly once.
-    #[test]
-    fn target_splits_must_cover_each_pair_once() {
-        let fixture = ProofFixture::new("splits");
-        for (to, message) in [
-            (
-                "targets Proof GroupTake Type=TypeIndPost Relation=RelationInvPost",
-                "omit",
-            ),
-            (
-                "targets Proof GroupTake Type=TypeIndPost Again=TypeIndPost Rest",
-                "repeated",
-            ),
-            (
-                "targets Proof GroupTake Type=TypeIndPost Other=ClauseInvPost Rest",
-                "unknown or repeated",
-            ),
-        ] {
-            let result = fixture.check_with(
-                "preservation.matrix",
-                "targets Proof GroupTake Type=TypeIndPost Rest",
-                to,
-            );
-            assert!(
-                matches!(&result, Err(error) if error.contains(message)),
-                "{to} gave {result:?}"
             );
         }
     }
@@ -1190,7 +857,7 @@ actions Proof GroupRestore ProofStepRestoreJobs
         let (profile, out) = fixture.jobs[0].clone();
         let run = fixture
             .checkers
-            .start_native(&profile, &out)
+            .start_native(&profile, &out, JOB_HEAP_GIB)
             .map_err(|error| error.message)
             .expect("start checker");
         // The cap can expire before the child writes its first event.
@@ -1278,7 +945,7 @@ actions Proof GroupRestore ProofStepRestoreJobs
             let source = self.root.join("source");
             let file = source.join(format!("Model.{name}.apalache"));
             let program = format!(
-                "import os,sys,time; from pathlib import Path; root=Path({:?}); name={name:?}; events=root/'events'; open(events,'a').write(f'start {{name}} {{os.getpid()}}\\n'); {body}; open(events,'a').write(f'finish {{name}} {{os.getpid()}}\\n'); print('The outcome is: {outcome}',flush=True); sys.exit({status})",
+                "import os,sys,time; from pathlib import Path; root=Path({:?}); name={name:?}; events=root/'events'; open(events,'a').write(f'start {{name}} {{os.getpid()}}\\n'); {body}; open(events,'a').write(f'finish {{name}} {{os.getpid()}}\\n'); print('State 1: Checking 1 state invariants\\nThe outcome is: {outcome}',flush=True); sys.exit({status})",
                 self.root.to_string_lossy()
             );
             std::fs::write(&file, format!("-c\n{program}\n")).expect("fixture profile");

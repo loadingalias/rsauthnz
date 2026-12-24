@@ -27,6 +27,7 @@ use std::{
     io::{self, BufRead as _, Write as _},
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, ExitStatus},
+    sync::{Mutex, PoisonError},
     time::Instant,
 };
 
@@ -63,9 +64,11 @@ The checkers are the pinned JRE, TLC, and Apalache under ~/.local/opt, one
 version of each (docs/content/design-models.md), and their output goes to
 target/model/.
 Each profile has a cap of 3600 seconds; at the cap the command kills the
-checker, and the profile fails. A complete inductive Step runs its native jobs
-under one shared cap. On Linux it runs one job for each core that has 6 GiB of
-available memory; on another host it runs one job at a time.
+checker, and the profile fails. A TLC profile uses each core. A complete
+inductive Step runs its native jobs under one shared cap. On Linux the jobs of
+a Step, and then the other Apalache profiles, run side by side: one for each
+core that has 6 GiB of available memory for a job, and 14 GiB for a profile.
+Another host runs one at a time.
 ";
 
 /// The keywords of a TLC configuration file.
@@ -283,10 +286,11 @@ impl Repo {
         )
     }
 
-    /// Runs each selected model profile with its checker, in the order of the
-    /// selections. A selection with no profile fails, because an empty
-    /// selection is not a pass. Each profile is checked before the first run,
-    /// and the runs hold the host lock together.
+    /// Runs each selected model profile with its checker: the TLC profiles and
+    /// the Steps in the order of the selections, then the other Apalache
+    /// profiles, which use one core each, side by side. A selection with no
+    /// profile fails, because an empty selection is not a pass. Each profile is
+    /// checked before the first run, and the runs hold the host lock together.
     fn model(&self, args: &[String]) -> Result<(), Failure> {
         let live_models = self.root.join("models");
         let _lock = host_lock()?;
@@ -296,7 +300,9 @@ impl Repo {
                 continue;
             };
             if dir.is_dir() && (args.is_empty() || args.iter().any(|arg| arg.split('/').next() == Some(name))) {
-                evidence::freeze(&dir, &models.join(name))?;
+                let retained = models.join(name);
+                evidence::freeze(&dir, &retained)?;
+                induction::matrix(&retained)?;
             }
         }
         let selections: Vec<Option<&str>> = if args.is_empty() {
@@ -328,8 +334,42 @@ impl Repo {
         for dir in &dirs {
             eprintln!("files of {}: {}", dir.display(), digest(dir)?);
         }
+        let out = |profile: &Profile| self.root.join("target/model").join(&profile.name);
+        let native = |profile: &Profile| {
+            checkers
+                .start_native(profile, &out(profile), induction::PROOF_HEAP_GIB)?
+                .wait(core::time::Duration::from_secs(PROFILE_SECONDS))
+        };
+        let mut single = Vec::new();
         for profile in &profiles {
-            checkers.run(profile, &self.root.join("target/model").join(&profile.name))?;
+            if induction::is_step(profile)? {
+                induction::run(&checkers, profile, &out(profile))?;
+            } else if profile.apalache {
+                single.push(profile);
+            } else {
+                native(profile)?;
+            }
+        }
+        let (slots, _) = induction::concurrency(induction::PROOF_RESERVATION_GIB)?;
+        let queue = Mutex::new(single.into_iter());
+        let failures = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..slots {
+                scope.spawn(|| {
+                    loop {
+                        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                        let Some(profile) = next else { break };
+                        if let Err(failure) = native(profile) {
+                            let mut failures = failures.lock().unwrap_or_else(PoisonError::into_inner);
+                            failures.push(failure.message);
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if !failures.is_empty() {
+            return Err(Failure::new(failures.join("\n")));
         }
         for dir in dirs {
             let name = dir
@@ -400,7 +440,6 @@ fn profiles(models: &Path, selection: Option<&str>) -> Result<Vec<Profile>, Fail
         if !dir.is_dir() || model.is_some_and(|model| model != model_name) {
             continue;
         }
-        induction::matrix(&dir)?;
         for path in sorted_entries(&dir)? {
             let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
                 continue;
@@ -499,6 +538,9 @@ struct Report {
     outcome: Option<String>,
     /// An Apalache line that says that it ignores a part of the profile.
     ignored: Option<String>,
+    /// Apalache printed that it checks an invariant in some state. A run that
+    /// checks none has the outcome `NoError` too.
+    checked: bool,
     /// Apalache reported an SMT timeout. It then takes the query's property
     /// as true and goes on, so no outcome line shows that the property was
     /// checked.
@@ -513,6 +555,9 @@ impl Report {
         if apalache {
             if let Some(rest) = line.strip_prefix("The outcome is: ") {
                 self.outcome = rest.split_whitespace().next().map(str::to_owned);
+            }
+            if line.starts_with("State ") && line.contains(": Checking ") {
+                self.checked = true;
             }
             if line.contains("will be ignored") {
                 self.ignored = Some(line.trim().to_owned());
@@ -551,7 +596,10 @@ impl Report {
                 );
             }
             return match (code, self.outcome.as_deref()) {
-                (Some(0), Some("NoError")) => Ok(()),
+                (Some(0), Some("NoError")) if self.checked => Ok(()),
+                (Some(0), Some("NoError")) => {
+                    Err("the check is inconclusive: Apalache checked no invariant".to_owned())
+                }
                 (_, Some(outcome @ ("SmtTimeout" | "ExecutionsTooShort" | "Interrupted"))) => {
                     Err(format!("the check is inconclusive: the outcome is {outcome}"))
                 }
@@ -746,20 +794,12 @@ impl Checkers {
         })
     }
 
-    /// Runs `profile` in a new child of `out`, with its inputs and both logs.
+    /// Starts `profile` in a new child of `out`, with its inputs and both logs.
     /// Existing run directories stay unchanged. TLC runs with no search limit,
     /// so a pass is a completed search. A `_bad` or `_reach` profile passes
-    /// only when the output reports a violation of its one property.
-    fn run(&self, profile: &Profile, out: &Path) -> Result<(), Failure> {
-        if induction::is_step(profile)? {
-            induction::run(self, profile, out)
-        } else {
-            self.start_native(profile, out)?
-                .wait(core::time::Duration::from_secs(PROFILE_SECONDS))
-        }
-    }
-
-    fn start_native(&self, profile: &Profile, out: &Path) -> Result<NativeRun, Failure> {
+    /// only when the output reports a violation of its one property. `heap_gib`
+    /// limits the Java heap of Apalache.
+    fn start_native(&self, profile: &Profile, out: &Path, heap_gib: u64) -> Result<NativeRun, Failure> {
         let out = evidence::directory(out)?;
         let output_error = |error: io::Error| Failure::new(format!("{}: {error}", out.display()));
         let source_digest = digest(&profile.dir)?;
@@ -786,7 +826,8 @@ impl Checkers {
                 .args(text.lines().map(str::trim).filter(|line| !line.is_empty()))
                 .arg(format!("--out-dir={}", out.display()))
                 .arg(format!("--config-file={}", settings.display()))
-                .env("PATH", path);
+                .env("PATH", path)
+                .env("JVM_ARGS", format!("-Xmx{heap_gib}g"));
             command
         } else {
             let mut command = Command::new(self.java_bin.join("java"));
@@ -893,7 +934,7 @@ impl NativeRun {
                 Ok(()) => {
                     writeln!(manifest, "verdict=pass").map_err(output_error)?;
                     manifest.sync_all().map_err(output_error)?;
-                    eprintln!("   ok in {seconds:.2}s ({status})");
+                    eprintln!("   {}: ok in {seconds:.2}s ({status})", profile.name);
                     Ok(())
                 }
                 Err(reason) => {
@@ -926,7 +967,10 @@ impl NativeRun {
             };
             writeln!(manifest, "verdict=pass\nviolated={expected}").map_err(output_error)?;
             manifest.sync_all().map_err(output_error)?;
-            eprintln!("   `{expected}` is violated: {shows}, in {seconds:.2}s ({status})");
+            eprintln!(
+                "   {}: `{expected}` is violated: {shows}, in {seconds:.2}s ({status})",
+                profile.name
+            );
             return Ok(());
         }
         let found = if violated.is_empty() {
@@ -1063,7 +1107,7 @@ mod tests {
         report
     }
 
-    /// The job count of a Step uses available memory in KiB, never free or total memory.
+    /// The job count uses available memory in KiB, never free or total memory.
     #[test]
     fn available_memory_reads_only_mem_available_in_kib() {
         for memory in [
@@ -1125,14 +1169,18 @@ mod tests {
         );
     }
 
-    /// Apalache's outcome line has a log stamp after it.
+    /// Apalache also reports `NoError` when its invariant filter matches no
+    /// state, so a pass needs the line of a check.
     #[test]
-    fn apalache_no_error_holds() {
-        let report = report(
-            true,
-            &["The outcome is: NoError                                           I@10:33:32.335"],
+    fn apalache_no_error_holds_only_after_a_check() {
+        let outcome = "The outcome is: NoError                                           I@10:33:32.335";
+        let check = "State 1: Checking 11 state invariants                             I@10:33:30.112";
+        assert_eq!(report(true, &[check, outcome]).holds(true, Some(0)), Ok(()));
+        assert!(
+            report(true, &[outcome])
+                .holds(true, Some(0))
+                .is_err_and(|reason| reason.contains("checked no invariant"))
         );
-        assert_eq!(report.holds(true, Some(0)), Ok(()));
     }
 
     /// Apalache exits with 0 after an SMT timeout outcome.

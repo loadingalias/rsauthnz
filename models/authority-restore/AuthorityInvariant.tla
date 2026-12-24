@@ -55,6 +55,7 @@ PlanOK(p) ==
             \/ p.kill = "" /\ p.val = 0
     [] p.kind = "renew" -> p.own = "" /\ p.kill = "L" /\ p.keep = "" /\ p.make = ""
     [] p.kind = "revoke" -> p = Plan("revoke", "", "L", "", "", 0)
+    [] p.kind = "erase" -> p.own \in Accounts /\ p = Plan("erase", p.own, "account", "", "", 0)
     [] OTHER -> FALSE
 
 \* @type: ($snapshot) => Bool;
@@ -195,8 +196,9 @@ CounterInv ==
 \* An anchor that the journal records as made: live at the start, or with a
 \* creation entry. Creation entries are never voided.
 JournalMade(x) == x \in InitLive \/ \E o \in Ops : plan[o].make = x /\ jCre[o] > 0
-\* An end entry of x that no void cancels.
-JournalEnded(x) == \E o \in Ops : Ends(plan[o], x) /\ jEnd[o] > 0 /\ jVoid[o] = 0
+\* An end entry that names x and that no void cancels. An erasure names its
+\* account only, so its entry also ends an anchor that no commit made.
+JournalEnded(x) == \E o \in Ops : Names(plan[o], x) /\ jEnd[o] > 0 /\ jVoid[o] = 0
 \* A commit of q made x, and its creation entry is still to come.
 CreationDue(q, x) == plan[q].make = x /\ jCre[q] = 0
 
@@ -225,9 +227,11 @@ AboveNow(n) ==
 \* n > s.lwm for a retained snapshot, or AboveNow(n) for the current store.
 \* One Boolean algorithm covers both; it constructs no restored value sets
 \* or anchor-state strings only to test membership or equality afterward.
+\* These predicates do not read the entry of an erasure: a restore that applies
+\* it leaves the account erased (Erased), and no predicate asks more of it.
 \* @type: ($snapshot, (Int) => Bool, Str) => Bool;
 RestoreEnds(s, After(_), x) ==
-  s.anc[x] = "ended" \/ \E o \in Ops : Ends(plan[o], x) /\ After(jEnd[o]) /\ jVoid[o] = 0
+  s.anc[x] = "ended" \/ \E o \in Ops : Names(plan[o], x) /\ After(jEnd[o]) /\ jVoid[o] = 0
 \* @type: ($snapshot, (Int) => Bool, Str) => Bool;
 RestoreMakes(s, After(_), x) ==
   s.anc[x] = "live" \/ \E o \in Ops : plan[o].make = x /\ After(jCre[o]) /\ jVoid[o] = 0
@@ -252,11 +256,12 @@ RestoreBootEnded(s, After(_), v) ==
 RestoredBootHeld(s, After(_)) ==
   \E v \in s.bvals : RestoreBootUsed(s, After, v) /\ ~RestoreBootEnded(s, After, v)
 
-\* Account a keeps a sign-in method through a restore from s and its
-\* reconciliation: one remains live, or a pending recovery replaces the
-\* displaced methods that its end entry retired.
+\* Account a is erased, or it keeps a sign-in method through a restore from s
+\* and its reconciliation: one remains live, or a pending recovery replaces
+\* the displaced methods that its end entry retired.
 \* @type: ($snapshot, (Int) => Bool, Str) => Bool;
 AccountRestorable(s, After(_), a) ==
+  \/ Erased(a)
   \/ \E x \in Protected(a) : RestoreLive(s, After, x)
   \/ \E o \in Ops :
        /\ DoubtAt(s, After, o) /\ plan[o].kind = "recover" /\ plan[o].own = a
@@ -277,6 +282,7 @@ AdminChain(s, After(_)) ==
 
 \* The same for the current store and its in-doubt consumptions.
 AccountKeptNow(a) ==
+  \/ Erased(a)
   \/ \E x \in Protected(a) : anc[x] = "live"
   \/ \E o \in pend : plan[o].kind = "recover" /\ plan[o].own = a /\ anc[plan[o].make] /= "ended"
 AdminKeptNow ==
@@ -313,11 +319,11 @@ TurnInv ==
        => jEnd[q] > jEnd[o]
   /\ \A o \in Ops :
        plan[o].kind = "unlink" /\ jEnd[o] > 0 /\ jVoid[o] = 0 => JournalMade(plan[o].keep)
-  \* An anchor's creation precedes each journaled end of that anchor.
+  \* An anchor's creation precedes each journaled end that names that anchor.
   /\ \A o \in Ops : pc[o] = "checked" =>
-       \A x \in Anchors : Ends(plan[o], x) => JournalMade(x)
+       \A x \in Anchors : Names(plan[o], x) => JournalMade(x)
   /\ \A o \in Ops : jEnd[o] > 0 /\ jVoid[o] = 0 =>
-       \A x \in Anchors : Ends(plan[o], x) =>
+       \A x \in Anchors : Names(plan[o], x) =>
          \/ x \in InitLive
          \/ \E q \in Ops : plan[q].make = x /\ 0 < jCre[q] /\ jCre[q] < jEnd[o]
   \* Serialization keeps one unvoided end entry for each consumed value.
@@ -327,15 +333,17 @@ TurnInv ==
          /\ jEnd[o] > 0 /\ jEnd[q] > 0
          => jVoid[o] > 0 \/ jVoid[q] > 0
   \* A consumption in its turn: no other consumption of its value counts, and
-  \* its new anchor has no entry and is live exactly after its commit.
+  \* its new anchor has no entry and is live exactly after its commit. An
+  \* erasure that wrote its entry before this turn can commit during it.
   /\ \A o \in Ops :
        Turn = "creation" /\ Consumes(o) /\ pc[o] \in {"checked", "journaled", "committed"} =>
          /\ \A q \in Ops \ {o} : SameValue(q, o) => q \notin committed /\ (jEnd[q] = 0 \/ jVoid[q] > 0)
          /\ ~JournalMade(plan[o].make) /\ ~JournalEnded(plan[o].make)
-         /\ anc[plan[o].make] = IF pc[o] = "committed" THEN "live" ELSE "absent"
+         /\ \/ Erased(plan[o].own)
+            \/ anc[plan[o].make] = IF pc[o] = "committed" THEN "live" ELSE "absent"
 
 \* Anchor states. An anchor that the journal records as made or as ended,
-\* or that an operation in flight ends, is never absent. An ended anchor has
+\* or that an operation in flight names, is never absent. An ended anchor has
 \* a committed end or the complete fact of an unvoided crashed end.
 \* Each acknowledgement, and each commit in flight, has its outcome
 \* record.
@@ -343,7 +351,7 @@ AnchorStateInv ==
   /\ \A x \in InitLive : anc[x] /= "absent" /\ \A i \in ActiveSnaps : LET s == snaps[i] IN s.anc[x] /= "absent"
   /\ \A x \in Anchors : JournalMade(x) \/ JournalEnded(x) => anc[x] /= "absent"
   /\ \A o \in Ops : pc[o] \in InFlight =>
-       \A x \in Anchors : Ends(plan[o], x) => anc[x] /= "absent"
+       \A x \in Anchors : Names(plan[o], x) => anc[x] /= "absent"
   \* A crashed end justifies an ended anchor only while its complete fact holds.
   /\ \A x \in Anchors : anc[x] = "ended" =>
        \/ x \in EndedAnchors
@@ -382,11 +390,12 @@ PromiseInv ==
 
 KeptNowInv == AdminKeptNow /\ \A a \in Accounts : AccountKeptNow(a)
 
-\* A snapshot is a copy of a serving store: each account has a live anchor,
-\* and the authority an administrator while it holds a consumed value.
+\* A snapshot is a copy of a serving store: each account that is not erased has
+\* a live anchor, and the authority an administrator while it holds a consumed
+\* value.
 \* @type: ($snapshot) => Bool;
 ServingCopy(s) ==
-  /\ \A a \in Accounts : \E x \in Protected(a) : s.anc[x] = "live"
+  /\ \A a \in Accounts : Erased(a) \/ \E x \in Protected(a) : s.anc[x] = "live"
   /\ (\E v \in s.bvals : v \in s.bused /\ v \notin s.bended) => \E x \in Adms : s.anc[x] = "live"
 \* While the store serves, reconciliation has voided each entry of a crashed
 \* operation whose fact did not hold, and facts only grow.
@@ -441,6 +450,7 @@ Safety ==
   /\ AnchorKept
   /\ AccountKeepsAnchorP
   /\ AdminKeptP
+  /\ ErasedStays
 
 \* The starting set of the step checks: every state of IndInv at the domains
 \* of the run. Each function has the fixed domain of its variable, each value
@@ -558,8 +568,8 @@ NoEndedValueSnapshot ==
 NoMadePromise ==
   ~\E x \in Promised :
      /\ x \notin InitLive
-     /\ \E o \in Ops : Ends(plan[o], x) /\ jEnd[o] > 0 /\ jVoid[o] = 0
-     /\ \E q \in Ops : pc[q] = "checked" /\ Ends(plan[q], x)
+     /\ \E o \in Ops : Names(plan[o], x) /\ jEnd[o] > 0 /\ jVoid[o] = 0
+     /\ \E q \in Ops : pc[q] = "checked" /\ Names(plan[q], x)
 \* A recorded outcome that left an anchor whose creation entry is still due.
 NoCreationDue == ~\E o, q \in out : o /= q /\ \E x \in left[o] : CreationDue(q, x)
 \* A restore consumes a recovery value and retires the last displaced
@@ -569,7 +579,7 @@ NoDoubtKeeps ==
     LET s == snaps[i]
         \* @type: (Int) => Bool;
         After(n) == n > s.lwm
-    IN \E a \in Accounts : \A x \in Protected(a) : ~RestoreLive(s, After, x)
+    IN \E a \in Accounts : ~Erased(a) /\ \A x \in Protected(a) : ~RestoreLive(s, After, x)
 \* An authority that a restore keeps only through an in-doubt bootstrap.
 NoDoubtAdmin ==
   ~\E i \in ActiveSnaps :
@@ -580,14 +590,25 @@ NoDoubtAdmin ==
 \* An ended anchor that only an in-doubt end entry accounts for.
 NoUncertainEnded == ~\E x \in Anchors : anc[x] = "ended" /\ x \notin EndedAnchors
 \* During reconciliation, an account that only a pending recovery keeps.
-NoPendKeeps == ~\E a \in Accounts : \A x \in Protected(a) : anc[x] /= "live"
+NoPendKeeps == ~\E a \in Accounts : ~Erased(a) /\ \A x \in Protected(a) : anc[x] /= "live"
 \* A serving store whose current snapshot would need a pending recovery to
 \* replace its last displaced sign-in method.
 NoDoubtKeepsNow ==
-  ~(phase = "up" /\ \E a \in Accounts : \A x \in Protected(a) : ~RestoreLive(Now, AboveNow, x))
+  ~(phase = "up" /\ \E a \in Accounts :
+      ~Erased(a) /\ \A x \in Protected(a) : ~RestoreLive(Now, AboveNow, x))
 \* A consumption that committed and still holds its owner's turn.
 NoTurnHeld ==
   ~\E o \in Ops : Consumes(o) /\ pc[o] = "committed" /\ lock[plan[o].own] = o
+\* A snapshot that holds a live sign-in method of an account that was erased
+\* after it. A restore from it applies the end entry of the erasure again.
+NoErasedSnapshot ==
+  ~\E i \in ActiveSnaps : LET s == snaps[i] IN \E a \in Accounts :
+     phase = "down" /\ Erased(a) /\ \E x \in Protected(a) : s.anc[x] = "live"
+\* An erasure that can commit during the turn of a recovery of its account.
+NoEraseReady ==
+  ~\E o, q \in Ops :
+     /\ pc[o] = "journaled" /\ plan[o].kind = "erase" /\ DepOK(plan[o])
+     /\ pc[q] = "journaled" /\ plan[q].kind = "recover" /\ plan[q].own = plan[o].own
 \* A serving store with a crashed operation that did not commit and whose end
 \* entry holds.
 NoCrashedHolds ==

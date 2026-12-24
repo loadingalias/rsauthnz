@@ -1,0 +1,8 @@
+check
+--cinit=CInitAnchors
+--init=DoubtInit
+--next=Next
+--inv=NoDoubtKeepsNow
+--length=0
+--discard-disabled=false
+--no-deadlock=true

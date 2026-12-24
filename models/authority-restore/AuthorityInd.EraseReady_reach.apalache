@@ -1,8 +1,8 @@
 check
---cinit=CInitProcess
---init=IndInitProcess
+--cinit=CInit
+--init=IndInit
 --next=Next
---inv=Safety
+--inv=NoEraseReady
 --length=0
 --discard-disabled=false
 --no-deadlock=true

@@ -26,6 +26,10 @@
 (* one-use bootstrap value (StartIssue). Its commit ends each earlier      *)
 (* bootstrap value that is not consumed, with a journaled end entry. The   *)
 (* value is not an anchor and has no creation entry.                       *)
+(* The rule that was selected on 2026-12-14 (A735): the owner of an        *)
+(* account erases it (StartErase). The end entry of the erasure names the  *)
+(* account and no single anchor. Thus it ends each anchor of the account,  *)
+(* also one that a later completion would create.                          *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -219,8 +223,14 @@ ValidBoot == {v \in bvals : v \notin bused /\ v \notin bended}
 \* creation entry, and with no end entry that no void cancels.
 \* A recovery's entry consumes its payment and retires displaced sign-in
 \* methods. Both effects belong to the same atomic commit and journal entry.
+\* The anchors that the end entry of p names.
 \* @type: ($plan, Str) => Bool;
-Ends(p, x) == p.kill = x \/ x \in p.retire
+Names(p, x) == p.kill = x \/ x \in p.retire
+\* The anchors that p ends. An erasure names its account, so it ends each
+\* anchor of the account, also an absent one: no later step makes it live.
+\* Known-bad "eraseListed": it ends only the live anchors that its check read.
+\* @type: ($plan, Str) => Bool;
+Ends(p, x) == Names(p, x) \/ (p.kind = "erase" /\ Bad /= "eraseListed" /\ Owner(x) = p.own)
 
 Journaled(x) ==
   /\ \/ x \in InitLive
@@ -245,11 +255,12 @@ SameValue(o, q) ==
 \* entry after the commit records it with the creation. Known-bad
 \* "createBeforeCommit": the creation entry comes before the commit.
 \* Known-bad "issueNoJournal": an owner re-bootstrap ends the earlier value
-\* with no journal entry.
+\* with no journal entry. Known-bad "eraseNoJournal": the same for an erasure.
 PreWrite(o) ==
   \/ /\ plan[o].kill /= ""
      /\ ~(Bad = "afterCommit" /\ Consumes(o))
      /\ ~(Bad = "issueNoJournal" /\ plan[o].kind = "issue")
+     /\ ~(Bad = "eraseNoJournal" /\ plan[o].kind = "erase")
   \/ Bad = "createBeforeCommit" /\ plan[o].make /= ""
 
 \* @type: ($plan) => Bool;
@@ -258,6 +269,7 @@ Issues(p) == p.kind \in {"enroll", "recover", "boot", "renew"}
 \* The dependencies that the conditional commit checks. An owner
 \* re-bootstrap depends on the valid bootstrap values that it checked:
 \* the one that it ends, or none. Known-bad "issueNoEnd" checks none.
+\* An erasure depends on an account that no erasure ended.
 \* @type: ($plan) => Bool;
 DepOK(p) ==
   CASE p.kind = "enroll" -> anc[p.make] = "absent"
@@ -267,6 +279,7 @@ DepOK(p) ==
     [] p.kind = "boot" -> p.val \in ValidBoot /\ anc[p.make] = "absent"
     [] p.kind = "issue" ->
          Bad = "issueNoEnd" \/ ValidBoot = (IF p.kill = "boot" THEN {p.val} ELSE {})
+    [] p.kind = "erase" -> \E x \in SignIns : Owner(x) = p.own /\ anc[x] = "live"
     [] p.kind = "renew" -> cur = p.val /\ cur > dead /\ ~revoked
     [] OTHER -> ~revoked
 
@@ -292,8 +305,19 @@ EndHoldsIn(o, t) ==
     [] plan[o].kind = "revoke" -> t.revoked
     [] plan[o].kind = "boot" -> plan[o].val \in t.bused
     [] plan[o].kind = "issue" -> plan[o].val \in t.bended
+    [] plan[o].kind = "erase" -> \A x \in Anchors : Ends(plan[o], x) => t.anc[x] = "ended"
     [] OTHER -> t.anc[plan[o].kill] = "ended" /\ \A x \in plan[o].retire : t.anc[x] = "ended"
 EndHolds(o) == EndHoldsIn(o, Now)
+
+\* The account a is erased: each of its anchors is ended, and the end entry of
+\* an erasure of a counts. That erasure does not wait for its commit: it
+\* committed, or a restore applied its entry and its outcome is unknown.
+\* @type: (Str) => Bool;
+Erased(a) ==
+  /\ \A x \in Anc(a) : anc[x] = "ended"
+  /\ \E o \in Ops :
+       /\ plan[o].kind = "erase" /\ plan[o].own = a /\ jEnd[o] > 0 /\ jVoid[o] = 0
+       /\ pc[o] \notin {"idle", "checked", "journaled"}
 
 \* The low-water mark: one below the first entry that the store does not
 \* reflect yet. Known-bad "ownMark": the mark counts the entries of a1 and of
@@ -308,6 +332,9 @@ Unreflected(o) ==
 LowWater ==
   Min(Unreflected("o1"), Min(Unreflected("o2"), Min(Unreflected("o3"),
       IF "o4" \in Ops THEN Unreflected("o4") ELSE jhead + 1))) - 1
+\* The mark that a new snapshot takes. The step proof of the snapshot gives
+\* this name another value (AuthorityPreservation.tla).
+SnapshotMark == LowWater
 
 Unlock(o) == [a \in Owners |-> IF lock[a] = o THEN "none" ELSE lock[a]]
 
@@ -353,7 +380,7 @@ Propose(o, p) ==
 Plan(kind, own, kill, keep, make, val) ==
   [kind |-> kind, own |-> own, kill |-> kill, retire |-> {}, keep |-> keep, make |-> make, val |-> val]
 
-\* The seven transition kinds. Each one is the check and the proposal of one
+\* The eight transition kinds. Each one is the check and the proposal of one
 \* kind; Start is their disjunction.
 \* Enrollment and link of an account anchor.
 StartEnroll(o) ==
@@ -402,13 +429,20 @@ StartIssueEnd(o) ==
 StartIssueNone(o) ==
   (ValidBoot = {} \/ Bad = "issueNoEnd") /\ Propose(o, Plan("issue", "", "", "", "", 0))
 StartIssue(o) == StartIssueEnd(o) \/ StartIssueNone(o)
+\* The erasure of an account by its owner, whose fresh sign-in needs a live
+\* sign-in method. It leaves no anchor, so it has no last-anchor check.
+StartErase(o) ==
+  \E a \in Accounts :
+    /\ \E x \in Protected(a) : anc[x] = "live"
+    /\ Propose(o, [Plan("erase", a, "account", "", "", 0) EXCEPT !.retire =
+                    IF Bad = "eraseListed" THEN {x \in Anc(a) : anc[x] = "live"} ELSE {}])
 
 Start(o) ==
   \/ StartEnroll(o) \/ StartUnlink(o) \/ StartRecover(o) \/ StartBoot(o)
-  \/ StartRenew(o) \/ StartRevoke(o) \/ StartIssue(o)
+  \/ StartRenew(o) \/ StartRevoke(o) \/ StartIssue(o) \/ StartErase(o)
 
-\* Write rule: the end entry is durable before its commit. An unlink ends its
-\* turn here. With Turn = "entry", every turn ends here.
+\* Write rule: the end entry is durable before its commit. An unlink and an
+\* erasure end their turn here. With Turn = "entry", every turn ends here.
 JournalEnd(o) ==
   /\ phase = "up"
   /\ pc[o] = "checked"
@@ -453,9 +487,11 @@ Commit(o) ==
 \* binding voids each entry of the operation before the refusal returns. A
 \* crash before the void stops the operation before its response, which is
 \* the state of a crash at "journaled". Known-bad "refusalNoVoid": no void.
+\* An erasure also reads the revision, the name, and the session of its
+\* account. The model holds none of them, so an erasure can always refuse.
 Conflict(o) ==
   /\ Committable(o)
-  /\ ~DepOK(plan[o])
+  /\ ~DepOK(plan[o]) \/ plan[o].kind = "erase"
   /\ pc' = [pc EXCEPT ![o] = "refused"]
   /\ lock' = Unlock(o)
   /\ IF Bad = "refusalNoVoid" \/ (jEnd[o] = 0 /\ jCre[o] = 0)
@@ -610,7 +646,7 @@ Serve ==
 Snapshot ==
   /\ phase = "up"
   /\ nSnaps < NSnaps
-  /\ LET s == [Now EXCEPT !.lwm = LowWater]
+  /\ LET s == [Now EXCEPT !.lwm = SnapshotMark]
        IN IF \E i \in ActiveSnaps : snaps[i] = s
           THEN UNCHANGED snapshots
           ELSE /\ snaps' = [snaps EXCEPT ![nSnaps + 1] = s]
@@ -705,6 +741,7 @@ NextRenew == \E o \in Ops : StartRenew(o)
 NextRevoke == \E o \in Ops : StartRevoke(o)
 NextIssueEnd == \E o \in Ops : StartIssueEnd(o)
 NextIssueNone == \E o \in Ops : StartIssueNone(o)
+NextErase == \E o \in Ops : StartErase(o)
 NextJournal == \E o \in Ops : JournalEnd(o)
 NextCommit == \E o \in Ops : Commit(o)
 NextConflict == \E o \in Ops : Conflict(o)
@@ -730,6 +767,7 @@ Next ==
   \/ NextRevoke
   \/ NextIssueEnd
   \/ NextIssueNone
+  \/ NextErase
   \/ NextJournal
   \/ NextCommit
   \/ NextConflict
@@ -755,8 +793,8 @@ RecoverySpec == Spec /\ WF_vars(RecoveryStep)
 Recovers == (<>[][~Crash]_vars) => []<>(phase = "up")
 
 -----------------------------------------------------------------------------
-Kinds == {"", "enroll", "unlink", "recover", "boot", "renew", "revoke", "issue"}
-Items == Anchors \cup {"", "boot", "L"}
+Kinds == {"", "enroll", "unlink", "recover", "boot", "renew", "revoke", "issue", "erase"}
+Items == Anchors \cup {"", "boot", "L", "account"}
 Seqs == 0..jhead
 Vals == 1..bnext
 Plans == [kind : Kinds, own : Owners \cup {""}, kill : Items, retire : SUBSET SignIns, keep : Anchors \cup {""},
@@ -833,7 +871,11 @@ Uncertain(x) ==
 Promised == promised
 AnchorKept == \A x \in Promised : anc[x] = "live" \/ x \in EndedAnchors \/ Uncertain(x)
 
-AccountKeepsAnchor == \A a \in Accounts : \E x \in Protected(a) : anc[x] = "live"
+AccountKeepsAnchor == \A a \in Accounts : Erased(a) \/ \E x \in Protected(a) : anc[x] = "live"
+\* Nothing of an erased account is valid, also an anchor that the erasure did
+\* not read.
+ErasedStays ==
+  \A o \in committed : plan[o].kind = "erase" => \A x \in Anc(plan[o].own) : anc[x] /= "live"
 \* The authority has an administrator when the store holds a consumed
 \* bootstrap value that no owner re-bootstrap ended. Otherwise the local
 \* owner issues a new value.
@@ -842,8 +884,8 @@ BootHeld == \E v \in bvals : v \in bused /\ v \notin bended
 AdminKept == BootHeld => AdminLive
 
 \* While the store serves, the authority keeps its administrator and each
-\* account keeps an anchor. During reconciliation after a restore, an
-\* in-doubt bootstrap or recovery has not completed yet.
+\* account that is not erased keeps an anchor. During reconciliation after a
+\* restore, an in-doubt bootstrap or recovery has not completed yet.
 AdminKeptP == phase = "up" => AdminKept
 AccountKeepsAnchorP == phase = "up" => AccountKeepsAnchor
 
@@ -917,6 +959,17 @@ IssueEndApplied ==
   /\ RestoredUp
   /\ \E o \in Ops :
        plan[o].kind = "issue" /\ plan[o].kill = "boot" /\ pc[o] = "cJournaled" /\ plan[o].val \in bended
+\* A restore from a snapshot before a committed erasure applied it again: the
+\* store has no outcome record of the erasure, and the account is erased.
+ErasedAgain ==
+  RestoredUp /\ \E o \in committed \ out : plan[o].kind = "erase" /\ Erased(plan[o].own)
+\* A restore applied the end entry of an erasure whose commit is not known.
+EraseEntryApplied ==
+  /\ RestoredUp
+  /\ \E o \in Ops : plan[o].kind = "erase" /\ pc[o] = "cJournaled" /\ Erased(plan[o].own)
+\* A recovery wrote its end entry before the erasure of its account committed.
+\* A restore puts that recovery in doubt, and the account is erased.
+ErasedInDoubt == \E o \in pend : plan[o].kind = "recover" /\ Erased(plan[o].own)
 
 NotRestoreAfterCrashBeforeJournal == ~RestoreAfterCrashBeforeJournal
 NotRestoreAfterCrashBeforeCommit == ~RestoreAfterCrashBeforeCommit
@@ -931,6 +984,9 @@ NotTwoInDoubt == ~TwoInDoubt
 NotRebootstrapped == ~Rebootstrapped
 NotAdminReplaced == ~AdminReplaced
 NotIssueEndApplied == ~IssueEndApplied
+NotErasedAgain == ~ErasedAgain
+NotEraseEntryApplied == ~EraseEntryApplied
+NotErasedInDoubt == ~ErasedInDoubt
 NotAllIssueValues == Cardinality(bvals) /= 1 + Cardinality(Ops)
 IssueOnly == (\A o \in Ops : plan[o].kind \in {"", "issue"}) /\ nSnaps = 0
 
