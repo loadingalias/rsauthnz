@@ -18,7 +18,7 @@ rscrypto = { version = "=0.15.0", default-features = false, features = ["crc32"]
 # The generator of the site, and the keys of the test authenticator.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
 # The JSON of the test authenticator.
-rscodec = { version = "0.2.2", default-features = false, features = ["json"] }
+rscodec = { version = "0.3.0", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true

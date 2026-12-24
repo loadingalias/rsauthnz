@@ -23,7 +23,7 @@ rsauthnz = { path = ".." }
 rsauthnz-conformance = { path = "../rsauthnz-conformance" }
 # The PostgreSQL client, and the SCRAM of a server that knows the password, for the target `postgres`.
 rspostgres = { path = "../rspostgres" }
-rscodec = { version = "0.2.2", default-features = false, features = ["base64", "std"] }
+rscodec = { version = "0.3.0", default-features = false, features = ["base64", "std"] }
 rscrypto = { version = "=0.15.0", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
 
 [workspace]

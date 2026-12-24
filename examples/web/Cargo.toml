@@ -18,7 +18,7 @@ rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conf
 # The checks and the responses of a site that serves browsers, and the browser adapter.
 rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
 # The JSON of the request bodies and the responses, and the base64url of the identifiers in them.
-rscodec = { version = "0.2.2", default-features = false, features = ["base64", "json", "std"] }
+rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json", "std"] }
 # The physical clock of the system, with the maximum error of the kernel on Linux. `std` gives the clock with no
 # runtime of the family.
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }

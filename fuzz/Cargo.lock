@@ -106,9 +106,9 @@ dependencies = [
 
 [[package]]
 name = "rscodec"
-version = "0.2.2"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84d11a54887d7faec3c3ef2a51a9d6fd0a8b6b2f6a387cdf73024090a27ba21e"
+checksum = "6a2b62934d32ef9f0a1ed86be313b5c8469692d9ce5f019f181b392fbdcfc5f3"
 dependencies = [
  "rscrypto",
 ]
@@ -134,8 +134,8 @@ dependencies = [
 
 [[package]]
 name = "rsnetwork"
-version = "0.1.0-alpha.1"
-source = "git+https://github.com/loadingalias/rsnetwork?branch=main#315e01d14d08905514e642aceb6170677c646340"
+version = "0.1.0-alpha.2"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#86124ddc226c6cb0a95faac7c9ae02d8a0d5296f"
 dependencies = [
  "rscodec",
  "rscrypto",
@@ -156,7 +156,7 @@ dependencies = [
 [[package]]
 name = "rstypes"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#ffd095e212764151c534d4009d52da8b5fa66453"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#521d463fec1685a34bd07e067414bffb8a3d99a8"
 
 [[package]]
 name = "rustls"

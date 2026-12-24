@@ -24,7 +24,7 @@ rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conf
 # The keys of the issuer and of the trust root, and of the test authenticator.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 # The JSON of the test authenticator.
-rscodec = { version = "0.2.2", default-features = false, features = ["json"] }
+rscodec = { version = "0.3.0", default-features = false, features = ["json"] }
 
 [lints]
 workspace = true
