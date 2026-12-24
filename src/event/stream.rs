@@ -136,8 +136,8 @@ impl fmt::Debug for Delivery {
 /// The values that a receiver gives for its stream. An update keeps each value that is `None`.
 #[derive(Debug, Default)]
 pub struct Config {
-    /// The URIs of the types that it asks for. A URI outside [`TYPES`] adds nothing. A new stream has each type by
-    /// default.
+    /// The URIs of the types that it asks for. A URI outside [`TYPES`] adds nothing. An empty list asks for each type,
+    /// also of a later version of this library. A new stream has it by default.
     pub events: Option<Vec<String>>,
     /// The delivery. A new stream has [`Delivery::Poll`] by default.
     pub delivery: Option<Delivery>,
@@ -202,7 +202,8 @@ impl Stream {
     pub(crate) fn configure(&mut self, config: Config, receiver: &Receiver) -> Result<(), Error> {
         if let Some(events) = config.events {
             let asked = (0..URIS.len()).filter(|kind| events.iter().any(|uri| uri == URIS[*kind]));
-            self.types = asked.fold(0, |types, kind| types | 1 << kind);
+            let asked = asked.fold(0, |types, kind| types | 1 << kind);
+            self.types = if events.is_empty() { u64::MAX } else { asked };
         }
         match config.delivery {
             Some(Delivery::Push { address, authorization }) => {

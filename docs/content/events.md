@@ -83,13 +83,15 @@ A receiver uses a library of the framework, or these requests. The file `receive
    curl https://app.example/.well-known/ssf-configuration
    ```
 
-2. Make the stream one time. Its events start after this request. `{}` asks for each type:
+2. Make the stream one time. Its events start after this request. `{}` asks for each type, also a type of a later
+   version of the site:
 
    ```sh
    curl https://app.example/ssf/stream --header @receiver.txt --json '{}'
    ```
 
-   The answer is `201` with the `stream_id`. To get only some types, give their URIs in `events_requested`.
+   The answer is `201` with the `stream_id`. To get only some types, give their URIs in `events_requested`. An empty
+   array asks for each type.
 
 3. Poll. Each member of `sets` is the `jti` of an event and its token:
 

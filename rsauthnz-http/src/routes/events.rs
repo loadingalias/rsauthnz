@@ -227,14 +227,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
             }
             (STREAM, &Method::POST) => Change::Create(asked.config),
             (STREAM, &Method::PATCH) => Change::Update(asked.config),
-            (STREAM, &Method::PUT) => {
-                let all = || TYPES.iter().map(|uri| (*uri).into()).collect();
-                Change::Update(Config {
-                    events: Some(asked.config.events.unwrap_or_else(all)),
-                    delivery: Some(asked.config.delivery.unwrap_or_default()),
-                    description: Some(asked.config.description.unwrap_or_default()),
-                })
-            }
+            (STREAM, &Method::PUT) => Change::Update(Config {
+                events: Some(asked.config.events.unwrap_or_default()),
+                delivery: Some(asked.config.delivery.unwrap_or_default()),
+                description: Some(asked.config.description.unwrap_or_default()),
+            }),
             (STREAM, &Method::DELETE) => Change::Delete,
             (STATUS, &Method::POST) => {
                 let status = asked.status.as_deref().and_then(Status::named);
