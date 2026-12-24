@@ -1,7 +1,7 @@
 [package]
 name = "operation-approval"
 version = "0.0.0"
-description = "A bank site where the owner of an agent approves one payment with a passkey, and the payment consumes the approval."
+description = "A bank site where the owner of an agent gets a notice of one payment, approves it with a passkey, and the payment consumes the approval."
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -9,10 +9,6 @@ publish.workspace = true
 [[bin]]
 name = "bank"
 path = "src/main.rs"
-
-[[bin]]
-name = "payment-agent"
-path = "src/bin/payment-agent.rs"
 
 [dependencies]
 # The interim host of the examples (approved 2026-11-21): HTTP/1.1 for the browser, and HTTP/2 for the agent.

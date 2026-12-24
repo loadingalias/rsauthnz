@@ -118,7 +118,8 @@ of the operation. The routes need the issuer key and the authorization policy of
    digits, with no sign and no leading zero. JavaScript rounds a JSON number above 2^53 − 1, so a JSON number refuses.
    The route checks each value against its kind before any commit. Then it checks the request for the action on the
    resource, as `routes.agent` does, and commits a pending instance that ends after 5 minutes. The answer is
-   `{"instance","expires","page"}`. The agent gives `page` to its owner, for example as a link in a notification.
+   `{"instance","expires","page"}`. The agent gives `page` to its owner. A notifier outside the site can do it too: each
+   request gives the security event [`approval-requested-1`](events.md#approval-requested-1) with the same address.
    To ask for one touch for several operations, the agent asks for each one, and then gives one link with the
    identity of each instance, at most `PENDING_MAX` (8):
 
@@ -128,8 +129,9 @@ of the operation. The routes need the issuer key and the authorization policy of
 
    A link with more than 8 instances, one instance twice, or instances of two agents gets `403` at the review, before
    the passkey ceremony.
-2. Serve your approval page at `routes::APPROVAL_PAGE` (`/approve`). The owner signs in, and the page holds the
-   [approval component](browser-adapter.md#show-an-approval-with-the-component), which the route set serves:
+2. Serve your approval page at `/approve` (`auth::APPROVAL_PAGE`), or give its path to `Builder::approval_page`. The
+   owner signs in, and the page holds the [approval component](browser-adapter.md#show-an-approval-with-the-component),
+   which the route set serves:
 
    ```html
    <html lang="en">
@@ -163,8 +165,8 @@ of the operation. The routes need the issuer key and the authorization policy of
    version, so one of them commits.
 3. The agent asks `POST /approvals/status` with `{"instance"}` until the answer is `{"status":"approved"}`, or
    `{"status":"denied"}`: then it stops the operation. The identity of the instance is a capability for its status: 16
-   random bytes that only the agent and the owner know, and the status tells nothing else. An instance that ended
-   answers `409` with `{"recovery":"restart"}`: the agent asks again.
+   random bytes that only the agent, the owner, and the receivers of the [security events](events.md) know, and the
+   status tells nothing else. An instance that ended answers `409` with `{"recovery":"restart"}`: the agent asks again.
 4. The agent sends the operation with the identity of the instance, in a form that your route defines. In the route,
    build the typed operation from the inputs of the route, check the request, charge the cost of the operation for a
    permission with a budget, consume the approval, and commit the operation with its changes:
@@ -353,6 +355,7 @@ request with a valid operation of a type with that descriptor, give `Error::Form
 | `Type::new(id, version, title, fields, cost)` | A declared type of operation, or an `approval::Declaration` |
 | `Auth::builder(origin, name).operation(declared)` | Declares a type for the routes and for `auth.operation_type` |
 | `auth.operation_type(&id, version)` | The declared type, or `Error::Type` |
+| `Auth::builder(origin, name).approval_page(path)`, `auth.approval_page()` | Names the path of the approval page, and gives its address. The default path is `/approve` |
 | `Operation::new(&declared, values)` | A typed operation, or `Error::Value(index)` or `Error::Form` |
 | `operation.form()`, `operation.cost()`, `operation.values()` | The canonical form, the unit and the value of the cost field, and the values |
 | `declared.descriptor()`, `declared.digest()` | The canonical descriptor and its SHA-256 digest |
@@ -410,6 +413,7 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 | `transition::Error::Approval` | `scope.propose` of an operation that needs an approval, with no consumption | Consume the approval first |
 | `Error::Grant` | The grant of the request is not current: `grant::Error::NoGrant` after a revocation, `Revision` after a change, `Expired` after its deadline, `Permission` without the approval mark, `Policy` for another policy version, or `Authority` when the owner does not hold the permission now | Follow its recovery |
 | `Error::Retired` | The authority retired the algorithm of the passkey of the approval after its time of compromise | The agent asks again, and the owner approves with another passkey |
+| `Error::Page` | At the build, the path of the approval page does not start with `/`, or it has a query, a fragment, a space, or a character outside ASCII | Correct the path |
 | `Error::Record` | A record has no valid form | Restore the store from a snapshot |
 | `Error::Time` | The time reading has no bound | Use a reading with a bound |
 | `Error::Transition` | The proposal refuses | Follow its recovery |

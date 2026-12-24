@@ -1,12 +1,13 @@
 # Send security events to other services
 
 A service outside the site, such as a resource server or an API gateway, keeps its own sessions and decisions. It must
-end them when a person signs out or revokes an agent. The site tells it with signed security events over the [Shared
-Signals Framework 1.0](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) (SSF). The service is a
-**receiver**, and the site is its **transmitter**.
+end them when a person signs out or revokes an agent. A notifier must tell a person that an agent waits for an
+approval. The site tells each of them with signed security events over the [Shared Signals Framework
+1.0](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) (SSF). The service is a **receiver**, and
+the site is its **transmitter**.
 
-- A receiver gets the events of each committed change of access, in the order of the commits. A change that did not
-  commit gives no event.
+- A receiver gets the events of each committed change of access, and of each request of an agent that waits for its
+  owner, in the order of the commits. A change that did not commit gives no event.
 - It gets each event at least one time. A repeat has the `jti` of the first delivery.
 - An event holds no secret, no credential, and no name that a person chose.
 - When events are lost, the receiver gets [`events-lost-1`](#events-lost-1). A stream never skips an event silently.
@@ -234,12 +235,37 @@ site or a [workload issuer](workload.md). `rotation` is `routine` or `emergency`
 key verifies each token and credential that it signed until that artifact ends. After an emergency rotation, they refuse
 at once: drop them, and read the new keys.
 
+### approval-requested-1
+
+An operation of an agent waits for the [approval of its owner](operation-approval.md). The subject has the owner as
+`user` and the agent as `application`.
+
+| Claim | Value |
+| --- | --- |
+| `instance` | The identity of the pending instance |
+| `page` | The address of the approval page of the site for it |
+| `expires` | The end of the request in Unix seconds, at most 5 minutes after the request |
+
+Send the owner a notice with the link `page`, and send none after `expires`. The `sub` of `user` is the account of the
+owner: find their phone or their chat with it. The notice approves nothing. The page needs the session of the owner, and
+the approval needs their passkey. Use the link only after the check of the token.
+
+A notifier asks for only this type and `grant-requested-1` in `events_requested`. Poll each second, or let the host
+[push](#push-the-events). An agent holds at most 8 requests at a time, and a denial stops its new requests for 5
+minutes. The [operation approval example](operation-approval-example.md) has a notifier.
+
+### grant-requested-1
+
+An agent asks its owner for a [grant](grants.md#let-an-agent-ask-for-a-grant). The event is as `approval-requested-1`,
+with the identity of the request as `request` in place of `instance`. The request waits for at most 24 hours.
+
 ### Changes with no event
 
 - The end of a session, a grant, or a credential at its own time.
 - A renewal of a session or a credential.
 - A new name of an account, a passkey, or an agent.
-- A request that waits for a person: an invitation, a pending agent or CLI, and an [approval](operation-approval.md).
+- An invitation, and an agent or a CLI that waits for its enrollment.
+- The answer of an owner to a request. The approval of a grant request gives the event of its grant.
 
 ## Choose the algorithm
 

@@ -2,14 +2,16 @@
 
 The operation approval example is a bank on [axum](https://docs.rs/axum/0.8.9). The owner of a payment agent sets a
 weekly budget and a threshold once. The agent then pays within the budget with no prompt. For a payment over the
-threshold, the bank asks the owner, who reads the payment on the approval page and approves it with a passkey. The
-payment then consumes the approval in its own commit. A changed amount or payee refuses. So the approval binds the
-amount and the payee, as the dynamic linking of PSD2 strong customer authentication requires.
+threshold, the bank asks the owner. A notifier outside the bank gives the owner the address of the approval page. The
+owner reads the payment there and approves it with a passkey. The payment then consumes the approval in its own commit.
+A changed amount or payee refuses. So the approval binds the amount and the payee, as the dynamic linking of PSD2 strong
+customer authentication requires.
 
 The bank is on the short path: one `Auth` and its [route set](http-binding.md#the-route-set), with the routes of
 [Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth). The bank keeps each account,
 grant, approval, and payment in memory, so a restart of the bank loses them. Its site secret and its issuer key stay
-in file custody in `.rsauthnz-bank-example` in your home directory. The agent keeps its key and its identity in
+in file custody in `.rsauthnz-bank-example` in your home directory. The file `notifier-secret` there holds the secret of
+the notifier, and each start of the bank makes a new one. The agent keeps its key and its identity in
 `.rsauthnz-payment-agent` in your home directory.
 
 ## Before you start
@@ -58,21 +60,31 @@ Run each command from the root of the repository.
    The amount is in euros. The agent prints `Payment` with the 22 characters of the payment identity, then
    `The bank paid: {"paid":{"amount":"40.00","payee":"DE89370400440532013000"}}`. No page asks you. Reload the page of
    the bank: it shows `40.00 EUR of 500.00 EUR spent this week`.
-7. Send a payment over the threshold:
+7. In a third terminal, start the notifier:
+
+   ```sh
+   cargo run --locked -p operation-approval --bin notifier
+   ```
+
+   It prints `Waiting for a payment that needs an approval.` It polls the bank for the [security
+   event](events.md#approval-requested-1) of each payment that waits, and checks its signature. It has no session and no
+   passkey, so it can approve nothing.
+8. Send a payment over the threshold:
 
    ```sh
    cargo run --locked -p operation-approval --bin payment-agent -- pay 120.00 DE89370400440532013000
    ```
 
    The agent prints `The payment is over the threshold. Approve it on http://localhost:8090/approve?instance=…`, with
-   the 22 characters of the instance, and waits for at most 5 minutes.
-8. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the card
+   the 22 characters of the instance, and waits for at most 5 minutes. The notifier prints
+   `A payment waits for your approval:` and the same address.
+9. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the card
    of the payment: its title, the amount, and the payee in groups of four characters. Your passkey signs the digest of
    exactly these values and labels. Select **Approve with a passkey**.
-9. The agent sends the payment again with the instance. It prints `The bank paid:` and the payment. The page of the
-   bank shows `160.00 EUR of 500.00 EUR spent this week`.
+10. The agent sends the payment again with the instance. It prints `The bank paid:` and the payment. The page of the
+    bank shows `160.00 EUR of 500.00 EUR spent this week`.
 
-To deny a payment, select **Deny** in step 8. The agent prints `Error: "the owner denied the payment"` and stops. The
+To deny a payment, select **Deny** in step 9. The agent prints `Error: "the owner denied the payment"` and stops. The
 bank charges nothing. For 5 minutes after the denial, each payment of the agent over the threshold gets `409`, and
 the agent cannot ask you again in that time.
 
@@ -128,12 +140,13 @@ cargo xtask test -p operation-approval
 ```
 
 The check runs the same journey with the test authenticator of the core in place of a person: the bank on a socket,
-the agent over HTTP/2, and the steps of the page in process. It checks that a payment under the threshold pays with no
-approval and adds its amount to the spent sum. It checks that a payment over the threshold needs the approval of its
-card, and that a changed amount and a changed payee refuse. The approved payment serves once, and a payment over the
-rest of the week refuses. A second check sends two payments at one time that each need the rest of the week: one pays,
-and the spent sum stays at the limit. A third check denies a payment: the agent stops, the bank charges nothing, and
-the next payment over the threshold refuses.
+the agent and the notifier over HTTP/2, and the steps of the page in process. It checks that a payment under the
+threshold pays with no approval and adds its amount to the spent sum. It checks that a payment over the threshold needs
+the approval of its card, and that a changed amount and a changed payee refuse. The notifier gives the address of that
+payment one time, also after its restart. The approved payment serves once, and a payment over the rest of the week
+refuses. A second check sends two payments at one time that each need the rest of the week: one pays, and the spent sum
+stays at the limit. A third check denies a payment: the agent stops, the bank charges nothing, and the next payment over
+the threshold refuses.
 
 Three resource runs check the bank at the limits of its `Auth`: concurrent payments of one agent, a flood of approvals
 with one passkey, and the approvals of another owner during that flood.
@@ -141,6 +154,6 @@ with one passkey, and the approvals of another owner during that flood.
 
 ## Clean up
 
-Stop the bank with Ctrl-C. To pair a new agent, remove `.rsauthnz-payment-agent` in your home directory. To start
-the bank with a new site secret and issuer key, remove `.rsauthnz-bank-example`, or give another directory:
-`cargo run --locked -p operation-approval --bin bank -- DIRECTORY`.
+Stop the notifier and the bank with Ctrl-C. To pair a new agent, remove `.rsauthnz-payment-agent` in your home
+directory. To start the bank with a new site secret and issuer key, remove `.rsauthnz-bank-example`, or give another
+directory to the bank and to the notifier: `cargo run --locked -p operation-approval --bin bank -- DIRECTORY`.

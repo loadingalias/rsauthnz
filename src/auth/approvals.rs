@@ -36,10 +36,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
         found.ok_or(approval::Error::Type)
     }
 
+    /// The address of the approval page ([`Builder::approval_page`](super::Builder::approval_page)). The owner opens it
+    /// with `?instance=` and the text of the identity of an instance, and `&instance=` for each other one of a set, or
+    /// with `?request=` and the text of the identity of a grant request.
+    #[must_use]
+    pub fn approval_page(&self) -> &str {
+        &self.inner.page
+    }
+
     /// A pending instance of the approval of the typed operation `operation` of `scope`, the checked request of an agent
     /// for an operation that needs an approval. For a permission with a budget, the cost is the value of the cost field
     /// of the operation. It ends after [`LIFETIME_MAX`], or at the end of the scope. It gives the instance after its
-    /// commit: send its owner to the approval page with `instance.id.text()`.
+    /// commit: send its owner to [`Self::approval_page`].
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of [`Approvals::request`] and one
     /// commit.
@@ -149,7 +157,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The grant request `ask` of an agent with no credential ([`Approvals::ask`]), after its commit. Send its owner to
-    /// the review with `asked.id.text()`. The agent reads the outcome with [`Auth::grant_request_status`].
+    /// [`Self::approval_page`]. The agent reads the outcome with [`Auth::grant_request_status`].
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of [`Approvals::ask`] and one commit.
     ///

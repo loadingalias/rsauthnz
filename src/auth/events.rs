@@ -432,7 +432,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let EventKey { handle, kid, .. } = key.ok_or(Error::Issuer)?;
         let alg = jose::alg(handle.algorithm()).ok_or(Error::Issuer)?;
         let header = format!(r#"{{"alg":"{alg}","kid":"{kid}","typ":"secevent+jwt"}}"#);
-        let claims = owed.claims(self.inner.rp.origin(), &receiver.audience, now.estimate());
+        let (origin, page) = (self.inner.rp.origin(), &self.inner.page);
+        let claims = owed.claims(origin, page, &receiver.audience, now.estimate());
         let claims = claims.map_err(|_| Error::Event(Refused::Record))?;
         let mut random = self.random()?;
         let custody = &*self.issuer()?.custody;

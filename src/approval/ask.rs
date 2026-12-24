@@ -30,6 +30,7 @@ use crate::cbor::{self, Value};
 use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
 use crate::credential;
 use crate::crypto::Algorithm;
+use crate::event::Type;
 use crate::grant::{self, Draft, Grant, Permission, parse_permissions, permissions_form};
 use crate::id::{Agent, Audience, Authority, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
@@ -310,7 +311,8 @@ impl Approvals {
         ]
         .into_iter()
         .try_for_each(|read| proposal.read(read))?;
-        self.place(&mut proposal, &id, asked.holder(), asked.record())?;
+        let event = (Type::GrantRequested, "request", &id);
+        self.place(&mut proposal, event, asked.holder(), asked.record())?;
         Ok((proposal, Plan::default(), asked))
     }
 

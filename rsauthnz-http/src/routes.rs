@@ -75,12 +75,12 @@
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
-//! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type under the name of its field | `{"instance","expires","page"}` after the commit of the pending instance, with the address of [`APPROVAL_PAGE`]. Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
+//! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type under the name of its field | `{"instance","expires","page"}` after the commit of the pending instance, with the address of the approval page for it ([`Auth::approval_page`]). Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
 //! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`. The identity of the instance is a capability for its status |
 //! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","action","resource","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
 //! | `POST /approvals/approve?set=…` | `credential.toJSON()` | `{"instances":[…]}` after the commit of the approval of the set of a review by the owner, with user verification: each approved instance |
 //! | `POST /approvals/deny` | `{"set":…}` | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
-//! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires"}` after the commit. The request shares the slots, the denial, and the cool-down of `/approvals` |
+//! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires","page"}` after the commit, with the address of the approval page for it. The request shares the slots, the denial, and the cool-down of `/approvals` |
 //! | `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | `{"status":"pending"}`, `{"status":"granted"}`, or `{"status":"denied"}` |
 //! | `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants |
 //! | `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
@@ -108,7 +108,8 @@
 //! and [`Builder::authorization`](rsauthnz::auth::Builder::authorization), and the OAuth routes also
 //! [`Builder::bridge`](rsauthnz::auth::Builder::bridge). A route of the application checks the request of an agent with
 //! [`Routes::agent`], and consumes an approval with [`Auth::approval_consume`]. The application serves the pages
-//! [`AGENT_PAGE`], [`CONSENT_PAGE`], and [`APPROVAL_PAGE`].
+//! [`AGENT_PAGE`] and [`CONSENT_PAGE`], and the approval page
+//! ([`Builder::approval_page`](rsauthnz::auth::Builder::approval_page)).
 
 use core::time::Duration;
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
@@ -143,7 +144,6 @@ pub use self::events::TRANSMITTER_METADATA;
 pub use self::holds::HOLD_BYTES_MAX;
 
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
-pub use approvals::APPROVAL_PAGE;
 
 use crate::response::NO_STORE;
 use crate::{CookieName, Error, Problem, Site, approval_component, browser_module, json as json_reply};

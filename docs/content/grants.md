@@ -91,7 +91,9 @@ approval. The owner approves the request, or a narrower grant, as each grant is 
    passes the [text check](parser-limits.md#text-shown-to-a-person). `statement` is `approval::ask_statement(&authority, &agent, &draft, reason)`.
    The agent proves its current key over it for the audience whose text is the authority, with the nonce as the
    challenge, as for a credential.
-3. With the route set, the agent sends this body to `POST /grant-requests`. The answer is `{"request","expires"}`.
+3. With the route set, the agent sends this body to `POST /grant-requests`. The answer is `{"request","expires","page"}`.
+   The agent gives `page` to its owner. A notifier outside the site can do it too: each request gives the security event
+   [`grant-requested-1`](events.md#grant-requested-1) with the same address.
 
    ```json
    {"agent":"rsauthnz:<22 base64url characters>","deadline":1800003600,
@@ -99,7 +101,8 @@ approval. The owner approves the request, or a narrower grant, as each grant is 
     "reason":"Triage the open issues","nonce":"<base64url of 32 bytes>","proof":"<base64url>"}
    ```
 
-4. The owner opens the review, `POST /grant-requests/review` with `{"request":…}`. It shows the agent, its name, the
+4. The owner opens `page`: your [approval page](operation-approval.md#serve-approvals-through-auth) with `?request=`.
+   The page gets the review from `POST /grant-requests/review` with `{"request":…}`. It shows the agent, its name, the
    reason, the deadline, the permissions, and `"held"`: the permissions that the owner holds now. An approval grants
    only those.
 5. The owner approves with a fresh user verification: `POST /grant-requests/approve` with `{"request":…}`, or with

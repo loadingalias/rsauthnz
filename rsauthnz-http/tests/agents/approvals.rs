@@ -14,7 +14,7 @@ use super::*;
 
 /// The type of a publication that the site declares: the document, its release, and its price in EUR, which is its
 /// cost field.
-fn publish_type() -> Type {
+pub(super) fn publish_type() -> Type {
     let fields = vec![
         Field::new("doc", "Document", FieldKind::Resource),
         Field::new("release", "Release", FieldKind::Text { max: 32 }),
@@ -36,7 +36,7 @@ fn publishing(name: &str) -> Site {
 }
 
 /// The body of the approval request of the publication of the release `release` of `doc-1` for `price` cents.
-fn publish(release: &str, price: u64) -> String {
+pub(super) fn publish(release: &str, price: u64) -> String {
     format!(
         r#"{{"resource":"test:doc-1","action":"test:doc.read","type":"test:publish","version":1,"values":{{"doc":"test:doc-1","release":"{release}","price":"{price}"}}}}"#
     )
@@ -56,7 +56,26 @@ fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> 
 }
 
 /// The permission of an approval of the read of `doc-1`.
-const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
+pub(super) const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
+
+impl Site {
+    /// The answer to the approval request `body` of the agent with `key` and `credential`, signed with the nonce `nonce`.
+    pub(super) fn ask(&self, key: &AgentKey, credential: &[u8], body: String, nonce: u8) -> (StatusCode, String) {
+        let request = Request::post("https://app.example/approvals")
+            .header("content-type", "application/json")
+            .body(body.into_bytes())
+            .expect("a request");
+        let response = ready(self.routes.serve(self.signed(key, credential, request, nonce)));
+        let status = response.status();
+        (status, String::from_utf8(response.into_body()).expect("text"))
+    }
+}
+
+/// The path of the approval of the set of the review `reviewed`, and the challenge of its passkey assertion.
+pub(super) fn approval(reviewed: &str) -> (String, Vec<u8>) {
+    let path = format!("/approvals/approve?set={}", member(reviewed, "set"));
+    (path, decoded(member(reviewed, "challenge")))
+}
 
 /// The output of `future` if it completes at this poll.
 pub(super) fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
@@ -83,17 +102,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
 
-    let ask = |body: String, nonce: u8| {
-        let request = Request::post("https://app.example/approvals")
-            .header("content-type", "application/json")
-            .body(body.into_bytes())
-            .expect("a request");
-        let response = ready(site.routes.serve(site.signed(&key, &credential, request, nonce)));
-        (
-            response.status(),
-            String::from_utf8(response.into_body()).expect("text"),
-        )
-    };
+    let ask = |body, nonce| site.ask(&key, &credential, body, nonce);
     let unknown = publish("7", 0).replace(r#""version":1"#, r#""version":2"#);
     // A JavaScript agent rounds a JSON number above 2^53 − 1, so a number travels only as its digits.
     let rounded = publish("7", 0).replace(r#""price":"0""#, r#""price":0"#);
@@ -151,19 +160,15 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     ] {
         assert!(reviewed.contains(field), "{reviewed}");
     }
-    let challenge = member(&reviewed, "challenge");
-    let mut challenge_bytes = [0; 32];
-    Url.decode(challenge.as_bytes(), &mut challenge_bytes)
-        .expect("base64url");
-    let approve = format!("/approvals/approve?set={}", member(&reviewed, "set"));
-    let by_bob = Get::new(&other, RP_ID, ORIGIN, challenge_bytes.to_vec(), bob_handle).json();
+    let (approve, challenge) = approval(&reviewed);
+    let by_bob = Get::new(&other, RP_ID, ORIGIN, challenge.clone(), bob_handle).json();
     let (refused, _) = site.send(&mut bob, "POST", &approve, &by_bob);
     assert_eq!(
         refused,
         StatusCode::FORBIDDEN,
         "a passkey of another account approves nothing"
     );
-    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge_bytes.to_vec(), handle).json();
+    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
     assert_eq!(
         site.post(&mut alice, &approve, &by_alice),
         format!(r#"{{"instances":["{instance}","{second}"]}}"#)
@@ -213,6 +218,20 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     assert_eq!(unknown.0, StatusCode::CONFLICT);
 }
 
+/// Contract: an approval page with no `/` at the start of its path would be on another host, and a query or a fragment in
+/// the path would hide the identity of the request. The site refuses each such path at its build.
+#[test]
+fn a_page_path_that_loses_the_owner_refuses_at_the_build() {
+    let site = Site::new("approval-page");
+    let custody = Arc::new(FileCustody::open(&site.dir, Isolation::User).expect("a custody"));
+    for path in ["approve", "/approve?tab=1", "/approve#top"] {
+        let build = builder(2, Arc::clone(&custody)).approval_page(path);
+        let build = build.build(site.routes.auth().store(), &*custody, clock(&site.seconds));
+        let refused = Err(auth::Error::Approval(approval::Error::Page));
+        assert_eq!(ready(build).map(drop), refused, "{path}");
+    }
+}
+
 /// Contract: an approval takes a place of its passkey, as a sign-in does. While the one driver is busy, 8 approvals with
 /// one passkey wait, the next one gets `503` at once, and an approval with another passkey waits for its turn. Each
 /// waiting approval completes when the driver is free.
@@ -230,24 +249,11 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
     site.advance(60);
     // The browser, the path, and the body of the approval of the instance of the agent of each owner.
     let [alice, bob] = owners.map(|(passkey, mut browser, handle, key, credential)| {
-        let request = Request::post("https://app.example/approvals")
-            .header("content-type", "application/json")
-            .body(publish("7", 0).into_bytes())
-            .expect("a request");
-        let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 1)));
-        let asked = String::from_utf8(asked.into_body()).expect("text");
-        let instance = member(&asked, "instance").to_owned();
-        let review = format!(r#"{{"query":"?instance={instance}"}}"#);
-        let reviewed = site.post(&mut browser, "/approvals/review", review.as_bytes());
-        let mut challenge = [0; 32];
-        Url.decode(member(&reviewed, "challenge").as_bytes(), &mut challenge)
-            .expect("base64url");
-        let body = Get::new(&passkey, RP_ID, ORIGIN, challenge.to_vec(), handle).json();
-        (
-            browser,
-            format!("/approvals/approve?set={}", member(&reviewed, "set")),
-            body,
-        )
+        let (_, asked) = site.ask(&key, &credential, publish("7", 0), 1);
+        let review = format!(r#"{{"query":"?instance={}"}}"#, member(&asked, "instance"));
+        let (path, challenge) = approval(&site.post(&mut browser, "/approvals/review", review.as_bytes()));
+        let body = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
+        (browser, path, body)
     });
     let approve = |(browser, path, body): &(Browser, String, Vec<u8>)| {
         Box::pin(site.routes.serve(page(browser, "POST", path, body)))
@@ -317,13 +323,8 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
 
     let mut large = scope(2, 60);
     assert!(large.needs_approval());
-    let request = Request::post("https://app.example/approvals")
-        .header("content-type", "application/json")
-        .body(publish("7", 60).into_bytes())
-        .expect("a request");
-    let asked = ready(site.routes.serve(site.signed(&key, &credential, request, 3)));
-    let asked = String::from_utf8(asked.into_body()).expect("text");
-    let instance = member(&asked, "instance").to_owned();
+    let (_, asked) = site.ask(&key, &credential, publish("7", 60), 3);
+    let instance = member(&asked, "instance");
     let review = format!(r#"{{"query":"?instance={instance}"}}"#);
     let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
     assert!(
@@ -332,19 +333,13 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
         ),
         "{reviewed}"
     );
-    let mut challenge = [0; 32];
-    Url.decode(member(&reviewed, "challenge").as_bytes(), &mut challenge)
-        .expect("base64url");
-    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge.to_vec(), handle).json();
+    let (approve, challenge) = approval(&reviewed);
+    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
     assert_eq!(
-        site.post(
-            &mut alice,
-            &format!("/approvals/approve?set={}", member(&reviewed, "set")),
-            &by_alice
-        ),
+        site.post(&mut alice, &approve, &by_alice),
         format!(r#"{{"instances":["{instance}"]}}"#)
     );
-    let id = InstanceId::parse(&instance).expect("an identity");
+    let id = InstanceId::parse(instance).expect("an identity");
     ready(auth.approval_consume(&mut large, &id, &published(auth, "7", 60))).expect("a consumption");
     commit(&large, "publish-2");
 

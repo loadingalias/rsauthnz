@@ -21,6 +21,7 @@ use rsauthnz_conformance::suite::Fault;
 use rsauthnz_http::routes::TRANSMITTER_METADATA;
 use rsauthnz_policy::{Change, Rules, Tuple};
 
+use super::approvals::{PERMISSIONS, approval, publish, publish_type};
 use super::policy::{relation, rules, stored};
 use super::*;
 
@@ -168,12 +169,21 @@ fn claims((subject, kind, claims, action): &Expected<'_>, time: u64) -> String {
             format!(r#"{{"format":"complex"{}}}"#, members.collect::<String>())
         }
     };
-    let claims = claims.iter().map(|(name, text)| format!(r#""{name}":"{text}","#));
+    let claims = claims.iter().map(|(name, text)| match *name {
+        "expires" => format!(r#""expires":{text},"#),
+        _ => format!(r#""{name}":"{text}","#),
+    });
     let claims = claims.collect::<String>();
     format!(
         r#""sub_id":{subject},"events":{{"{}":{{{claims}"event_timestamp":{time},"reason_admin":{{"en":"{action}"}}}}}}}}"#,
         uri(kind)
     )
+}
+
+/// The `jti` of the Security Event Token `token`.
+fn jti(token: &str) -> String {
+    let payload = decoded(token.split('.').nth(1).expect("a payload"));
+    member(&String::from_utf8(payload).expect("JSON"), "jti").to_owned()
 }
 
 /// The URI of the type `kind`: a type of CAEP 1.0 (`caep/…`) or of RISC 1.0 (`risc/…`), or a type of this library.
@@ -524,6 +534,87 @@ fn a_change_of_the_policy_and_of_a_relation_gives_its_event() {
     assert_eq!(feed.next(&site), expected);
 }
 
+/// Contract: each operation that waits for the approval of its owner gives one event, and so does each grant request, also
+/// after a second send. A receiver that polls and a receiver of pushed events each get it. It holds the identity, the end,
+/// and the address of the approval page of the site, and no nonce, challenge, value, or reason. The address approves
+/// nothing: in the session of the owner, another passkey refuses, and the passkey of the owner approves.
+#[test]
+fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owner() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let host = Arc::clone(&sent);
+    let site = Site::with("events-waiting", |build| {
+        let polls = receiver("composite", Algorithm::MlDsa65EcdsaP256, None);
+        let pushed = receiver("es256", Algorithm::Es256, Some(PUSH));
+        let build = build.operation(publish_type()).approval_page("/agents/decide");
+        build.events(vec![polls, pushed]).push_events(move |push: Push| {
+            host.lock().expect("a lock").push(push.token);
+            async { Some((202, Vec::new())) }
+        })
+    });
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let (agent, credential) = site.granted(&mut alice, &key, PERMISSIONS);
+    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+    site.advance(60);
+    let mut polls = Feed::new(&site, "composite", "{}");
+    let push = format!(r#"{{"delivery":{{"method":"urn:ietf:rfc:8935","endpoint_url":"{PUSH}"}}}}"#);
+    let pushed = Feed::new(&site, "es256", &push);
+
+    let (_, asked) = site.ask(&key, &credential, publish("7", 0), 1);
+    let body = site.ask_body(&key, &agent, 2);
+    let send = || site.machine("/grant-requests", "application/json", body.as_bytes()).1;
+    let requested = send();
+    assert_eq!(send(), requested, "a second send of the request");
+    let Principal::Human(owner) = site.person(&alice) else {
+        panic!("a session is of a person");
+    };
+    let owner = owner.to_string();
+    let subject = [("user", owner.as_str()), ("application", agent.as_str())];
+    let time = site.now().estimate().as_secs();
+    // An operation waits for 5 minutes, and a grant request until the end of its grant, at most 24 hours.
+    let expected = [
+        (
+            &asked,
+            "instance",
+            time + 300,
+            "approval-requested-1",
+            "approval.request",
+        ),
+        (
+            &requested,
+            "request",
+            START + 3_600,
+            "grant-requested-1",
+            "approval.ask",
+        ),
+    ]
+    .map(|(answer, name, end, kind, action)| {
+        let (id, page, end) = (member(answer, name), member(answer, "page"), end.to_string());
+        assert_eq!(page, format!("{ORIGIN}/agents/decide?{name}={id}"));
+        let members = [(name, id), ("page", page), ("expires", &end)];
+        claims(&(&subject, kind, &members, &format!("rsauthnz:{action}")), time)
+    });
+    assert_eq!(polls.next(&site), expected);
+    assert_eq!(
+        ready(site.routes.auth().push_events("https://es256.example")),
+        Ok(false)
+    );
+    let sent = sent.lock().expect("a lock");
+    let sent = sent.iter().map(|token| pushed.claims(&site, &jti(token), token));
+    assert_eq!(sent.collect::<Vec<_>>(), expected);
+
+    let (_, query) = member(&expected[0], "page").split_once('?').expect("a query");
+    let review = format!(r#"{{"query":"?{query}"}}"#);
+    let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
+    let by = |passkey| Get::new(passkey, RP_ID, ORIGIN, challenge.clone(), handle).json();
+    let other = Passkey::new(Algorithm::Ed25519, -8, 2);
+    let (refused, _) = site.send(&mut alice, "POST", &approve, &by(&other));
+    assert_ne!(refused, StatusCode::OK, "another passkey approves nothing");
+    let approved = format!(r#"{{"instances":["{}"]}}"#, member(&asked, "instance"));
+    assert_eq!(site.post(&mut alice, &approve, &by(&passkey)), approved);
+}
+
 /// Contract: an event with no answer comes again with its identifier, from each server of the site. An answer to a later
 /// event loses none before it. One answer holds at most [`EVENTS_MAX`] events and at most the events that the receiver
 /// asks for, and a receiver that takes one at a time gets each one.
@@ -708,8 +799,7 @@ fn a_push_sends_an_event_again_until_the_receiver_takes_or_refuses_it() {
     let pushed = sent.iter().map(|push| {
         let field = push.authorization.as_ref().expect("an Authorization value");
         assert_eq!((push.address.as_str(), field.as_bytes()), (PUSH, &b"Basic secret"[..]));
-        let payload = push.token.split('.').nth(1).expect("a payload");
-        let jti = member(&String::from_utf8(decoded(payload)).expect("JSON"), "jti").to_owned();
+        let jti = jti(&push.token);
         if !order.contains(&jti) {
             order.push(jti.clone());
         }

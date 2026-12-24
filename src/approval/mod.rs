@@ -80,6 +80,7 @@ use crate::agent::Identity;
 use crate::authz::{self, Granted, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Primitive};
+use crate::event;
 use crate::grant::{self, Grant, Grants};
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
@@ -789,7 +790,8 @@ impl Approvals {
         let request = Value::Bytes(instance.id.as_bytes());
         let mut proposal = granted.proposal(OperationId::random(random), action, request, now)?;
         proposal.read(cooling)?;
-        self.place(&mut proposal, &instance.id, instance.holder(), instance.record()?)?;
+        let event = (event::Type::ApprovalRequested, "instance", &instance.id);
+        self.place(&mut proposal, event, instance.holder(), instance.record()?)?;
         Ok((proposal, Plan::default(), instance))
     }
 
@@ -1189,8 +1191,8 @@ impl Approvals {
     }
 
     /// The status of the instance `id` at `now`, for the agent that waits for the approval of its owner. The identity of
-    /// an instance is a capability for its status: it has [`INSTANCE_BYTES`] random bytes, which only the agent and the
-    /// owner know, and the status tells nothing else.
+    /// an instance is a capability for its status: it has [`INSTANCE_BYTES`] random bytes, which only the agent, the
+    /// owner, and the receivers of the events of the site know, and the status tells nothing else.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Self::approved`], and for a pending
     /// instance the read of [`Self::instance`].
@@ -1356,15 +1358,25 @@ impl Approvals {
         })
     }
 
-    /// Adds to `proposal` the new record `data` of the request `id` of `holder` and its slot records, until its end.
+    /// Adds to `proposal` the new record `data` of the request `id` of `holder` and its slot records, until its end, and
+    /// the event `kind`, whose member `name` has the identity.
     fn place(
         &self,
         proposal: &mut Proposal,
-        id: &InstanceId,
+        (kind, name, id): (event::Type, &str, &InstanceId),
         holder: Holder<'_>,
         data: Box<[u8]>,
     ) -> Result<(), transition::Error> {
-        let (.., expires) = holder;
+        let (agent, owner, .., expires) = holder;
+        proposal.event(
+            kind,
+            &[
+                ("user", owner),
+                ("application", agent),
+                (name, &id.text()),
+                ("expires", &expires.as_secs()),
+            ],
+        );
         let record = (self.key(id), self.version(1, &data), data);
         for (key, version, data) in [record].into_iter().chain(self.slots(id, holder)) {
             proposal.write(key, None, version, Some(expires), data)?;
@@ -1559,6 +1571,9 @@ pub enum Error {
     Grant(grant::Error),
     /// The authority retired the algorithm of the passkey of the approval after its time of compromise.
     Retired(Primitive),
+    /// The path of the approval page does not start with `/`, or it has a query, a fragment, a space, or a character
+    /// outside ASCII ([`Builder::approval_page`](crate::auth::Builder::approval_page)).
+    Page,
     /// A record has no valid form. Restore the store from a snapshot.
     Record,
     /// The reading of the time has no bound. Use a reading with a bound.
@@ -1603,6 +1618,7 @@ impl Recover for Error {
             | Self::Wider
             | Self::Set
             | Self::Form
+            | Self::Page
             | Self::Record
             | Self::Time(_) => Recovery::Refuse,
         }
@@ -1647,6 +1663,7 @@ impl fmt::Display for Error {
             Self::Operation => f.write_str("the operation is not the operation of the approval"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}"),
+            Self::Page => f.write_str("the path of the approval page is not a path with no query and no fragment"),
             Self::Record => f.write_str("an approval record has no valid form"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),

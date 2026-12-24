@@ -21,7 +21,9 @@ use authenticator::Passkey;
 use axum::Router;
 use http::StatusCode;
 use operation_approval::agent::{Agent, Answer, Client};
-use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
+use operation_approval::notifier::Notifier;
+use operation_approval::{Bank, Clock, NOTIFIER_SECRET, ORIGIN, Payment, PaymentId};
+use rsauthnz::approval::LIFETIME_MAX;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
@@ -120,14 +122,24 @@ fn paid(amount: &str) -> Answer {
 
 /// Contract: the owner allows the payments of the agent with a weekly budget of 500.00 EUR and a threshold of
 /// 100.00 EUR. A payment under the threshold commits with no approval, and the spent sum grows by its amount. For a
-/// payment over the threshold, the bank asks the owner, and the review gives the typed card of the payment. After the
-/// passkey approval, a changed amount or payee refuses, the approved payment commits once, and a second payment with
-/// the approval refuses. A payment over the rest of the budget refuses with no approval and charges nothing.
+/// payment over the threshold, the bank asks the owner. The notifier gives the address of the approval page of that
+/// payment one time, also after a restart, and never after the end of the approval. The review gives the typed card of
+/// the payment. After the passkey approval, a changed amount or payee refuses, the approved payment commits once, and a
+/// second payment with the approval refuses. A payment over the rest of the budget refuses with no approval and charges
+/// nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_the_approval_of_its_card() {
     let mut site = Site::start("journey").await;
     let mut agent = site.agent(50_000, 10_000).await;
     let mut random = ChaCha20Rng::from_seed([9; 32]);
+
+    let secret = std::fs::read_to_string(site.directory.join("bank").join(NOTIFIER_SECRET)).expect("the secret");
+    let address = site.address;
+    let notifier = async || {
+        let client = Client::connect(address).await.expect("a connection");
+        Notifier::start(client, &secret).await.expect("a notifier")
+    };
+    notifier().await;
 
     let small = payment(&mut random, "40.00");
     assert_eq!(agent.pay(&small, None).await.expect("an answer"), paid("40.00"));
@@ -139,6 +151,12 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
     };
     let instance = asked.instance.as_str();
     assert_eq!(asked.page, format!("{ORIGIN}/approve?instance={instance}"));
+    let now = Duration::from_secs(site.seconds.load(Ordering::SeqCst));
+    let ended = notifier().await.pages(now + LIFETIME_MAX).await;
+    assert_eq!(ended.expect("a poll"), [""; 0]);
+    let mut notifier = notifier().await;
+    assert_eq!(notifier.pages(now).await.expect("a poll"), [asked.page]);
+    assert_eq!(notifier.pages(now).await.expect("a poll"), [""; 0]);
     let review = site.owner.review(&site.router, instance).await;
     // The card of the review shows the payment from the declared type: its title, and each label with its value.
     for shown in [

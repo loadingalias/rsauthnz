@@ -1,5 +1,5 @@
-//! Security events: what a service outside the site learns of each committed change of access, over the
-//! [Shared Signals Framework 1.0](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html).
+//! Security events: what a service outside the site learns of each committed change of access, and of each request of an
+//! agent that waits for its owner, over the [Shared Signals Framework 1.0].
 //!
 //! - **Source.** A transition states its events, and its commit keeps them in its audit record. The audit log
 //!   ([`Kind::Audit`](crate::store::Kind::Audit)) is the queue, so a commit writes no other record for its events, and
@@ -63,6 +63,7 @@
 //! [RFC 8417]: https://www.rfc-editor.org/rfc/rfc8417
 //! [RFC 8935]: https://www.rfc-editor.org/rfc/rfc8935
 //! [RFC 8936]: https://www.rfc-editor.org/rfc/rfc8936
+//! [Shared Signals Framework 1.0]: https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html
 
 mod stream;
 
@@ -112,6 +113,8 @@ types! {
     AlgorithmRetired = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#algorithm-retired-1",
     IssuerRotated = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#issuer-rotated-1",
     AccountPurged = "https://schemas.openid.net/secevent/risc/event-type/account-purged",
+    ApprovalRequested = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#approval-requested-1",
+    GrantRequested = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#grant-requested-1",
 }
 
 /// The URI of each type of event that a receiver can ask for. Each stream also gives the verification event of SSF 1.0
@@ -231,8 +234,15 @@ impl Owed {
         }
     }
 
-    /// The claims of the Security Event Token from the site at `origin` to `audience`, issued at `now`.
-    pub(crate) fn claims(&self, origin: &str, audience: &str, now: Duration) -> Result<String, json::Error> {
+    /// The claims of the Security Event Token from the site at `origin` with the approval page `page` to `audience`,
+    /// issued at `now`.
+    pub(crate) fn claims(
+        &self,
+        origin: &str,
+        page: &str,
+        audience: &str,
+        now: Duration,
+    ) -> Result<String, json::Error> {
         let (commit, _) = self.jti.rsplit_once('-').unwrap_or_default();
         jose::object(jose::TOKEN_BYTES_MAX, |set| {
             set.member("iss").str(origin)?;
@@ -243,10 +253,17 @@ impl Owed {
             self.event.subject(set.member("sub_id"), origin)?;
             set.member("events").object(|events| {
                 events.member(URIS[self.event.kind]).object(|event| {
-                    let claims = self.event.members.iter();
-                    claims
-                        .filter(|(name, _)| !SUBJECT.contains(&&**name))
-                        .try_for_each(|(name, text)| event.member(name).str(text))?;
+                    for (name, text) in &self.event.members {
+                        match &**name {
+                            name if SUBJECT.contains(&name) => {}
+                            "expires" => event.member(name).u64(text.parse().unwrap_or_default())?,
+                            "instance" | "request" => {
+                                event.member(name).str(text)?;
+                                event.member("page").str(&format!("{page}?{name}={text}"))?;
+                            }
+                            _ => event.member(name).str(text)?,
+                        }
+                    }
                     let Some((time, action)) = &self.audit else {
                         return Ok(());
                     };

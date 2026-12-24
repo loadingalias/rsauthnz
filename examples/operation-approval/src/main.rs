@@ -7,10 +7,9 @@
 
 #[cfg(not(target_os = "linux"))]
 use core::time::Duration;
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use operation_approval::{Bank, Clock, Error, ORIGIN};
+use operation_approval::{Bank, Clock, Error, ORIGIN, directory};
 use rsasync::clock::PhysicalClock;
 
 /// The bound of the system clock that the operator states, on a system that gives none: macOS and Windows. On Linux,
@@ -24,17 +23,11 @@ const STATED_BOUND: Duration = Duration::from_secs(1);
     reason = "the example prints the address of the bank for the operator"
 )]
 async fn main() -> Result<(), Error> {
-    let directory = match std::env::args_os().nth(1) {
-        Some(directory) => PathBuf::from(directory),
-        None => std::env::home_dir()
-            .ok_or("no home directory for the keys of the bank")?
-            .join(".rsauthnz-bank-example"),
-    };
     let system = PhysicalClock::new()?;
     #[cfg(not(target_os = "linux"))]
     let system = system.with_bound(STATED_BOUND);
     let clock: Clock = Arc::new(move || system.read());
-    let bank = Bank::start(ORIGIN, &directory, clock).await?;
+    let bank = Bank::start(ORIGIN, &directory()?, clock).await?;
     let listener = tokio::net::TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 8090)).await?;
     println!("Serving {ORIGIN}. The store is in memory: a restart of this process loses each account.");
     axum::serve(listener, bank.router()).await?;

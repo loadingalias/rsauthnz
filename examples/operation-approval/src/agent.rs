@@ -68,7 +68,7 @@ impl Client {
     }
 
     /// The status and the body of the answer to `request`.
-    async fn send(&mut self, request: Request<Vec<u8>>) -> Result<(StatusCode, Vec<u8>), Error> {
+    pub(crate) async fn send(&mut self, request: Request<Vec<u8>>) -> Result<(StatusCode, Vec<u8>), Error> {
         let (parts, body) = request.into_parts();
         let send = async {
             let mut sender = self.0.clone().ready().await?;
@@ -98,7 +98,7 @@ impl Client {
 }
 
 /// The request of a `POST` of the JSON `body` to `path` of the bank.
-fn json_request(path: &str, body: Vec<u8>) -> Result<Request<Vec<u8>>, Error> {
+pub(crate) fn json_request(path: &str, body: Vec<u8>) -> Result<Request<Vec<u8>>, Error> {
     Ok(Request::post(format!("{ORIGIN}{path}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body)?)

@@ -163,6 +163,9 @@ pub fn names_key(rp_id: &str) -> KeyId {
     KeyId::from_bytes(*digest.first_chunk().expect("a digest has 32 bytes"))
 }
 
+/// The default path of the approval page ([`Builder::approval_page`]).
+pub const APPROVAL_PAGE: &str = "/approve";
+
 /// The time between two expiry passes.
 pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -254,6 +257,8 @@ struct Inner<S> {
     workloads: Option<Box<Workloads>>,
     /// The declared types of operation ([`Builder::operation`]).
     operations: Box<[crate::approval::Type]>,
+    /// The address of the approval page ([`Builder::approval_page`]).
+    page: String,
     limits: Limits,
     /// The handle that each read clones.
     store: S,
@@ -293,6 +298,7 @@ pub struct Builder {
     platforms: Vec<Fetched<crate::agent::Platform>>,
     workloads: Option<Box<Workloads>>,
     operations: Vec<crate::approval::Type>,
+    page: String,
     drivers: NonZeroUsize,
     admission: Admission,
     limits: Limits,
@@ -402,9 +408,10 @@ impl Builder {
     }
 
     /// The receivers of the security events of the site ([`crate::event`]): services outside the site, such as a
-    /// resource server that ends its own sessions. Each one makes its stream with its secret, and polls
-    /// ([`Auth::poll_events`]) or gets each event from [`Self::push_events`]. It needs [`Builder::issuer`], whose
-    /// custody makes the key of each algorithm of a receiver at the build. The default is none.
+    /// resource server that ends its own sessions, or a notifier that tells an owner of an approval that waits. Each
+    /// one makes its stream with its secret, and polls ([`Auth::poll_events`]) or gets each event from
+    /// [`Self::push_events`]. It needs [`Builder::issuer`], whose custody makes the key of each algorithm of a receiver
+    /// at the build. The default is none.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -450,6 +457,17 @@ impl Builder {
     #[must_use]
     pub fn operation(mut self, declared: crate::approval::Type) -> Self {
         self.operations.push(declared);
+        self
+    }
+
+    /// The path of the page where the owner of an agent approves or denies an operation or a grant request, which the
+    /// application serves. The answer to the agent and the event of each one ([`crate::event`]) have the address
+    /// ([`Auth::approval_page`]). The default is [`APPROVAL_PAGE`].
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn approval_page(mut self, path: &str) -> Self {
+        self.page = path.into();
         self
     }
 
@@ -639,7 +657,8 @@ impl Builder {
     /// - [`Error::Profile`] if the store declares a binding that the core refuses, and [`Error::Driver`] if a driver
     ///   does not start. [`Error::Store`] if a read fails.
     /// - [`Error::Approval`] with [`approval::Error::Type`](crate::approval::Error::Type) for two declarations of one
-    ///   type and version ([`Builder::operation`]).
+    ///   type and version ([`Builder::operation`]), and with [`approval::Error::Page`](crate::approval::Error::Page) for
+    ///   a path that is not valid ([`Builder::approval_page`]).
     /// - [`Error::Event`] with [`event::Error::Receiver`](crate::event::Error::Receiver) for a receiver whose values are
     ///   not valid ([`Builder::events`]), or with a push address and no [`Builder::push_events`].
     /// - [`Error::NoIssuer`] for a bearer bridge, a receiver, or receipts with no [`Builder::issuer`].
@@ -661,6 +680,9 @@ impl Builder {
                 .any(|other| other.id() == declared.id() && other.version() == declared.version())
         });
         unique.ok_or(Error::Approval(crate::approval::Error::Type))?;
+        let in_path = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'?' | b'#');
+        let path = self.page.starts_with('/') && self.page.bytes().all(in_path);
+        path.ok_or(Error::Approval(crate::approval::Error::Page))?;
         for (at, receiver) in self.receivers.iter().enumerate() {
             receiver.check()?;
             let mut others = self.receivers[..at].iter();
@@ -837,6 +859,7 @@ impl Builder {
                 platforms: self.platforms,
                 workloads: self.workloads,
                 operations: self.operations.into_boxed_slice(),
+                page: self.origin + &self.page,
                 limits: self.limits,
                 store,
                 clock: Box::new(clock),
@@ -1150,6 +1173,7 @@ impl Auth<()> {
             platforms: Vec::new(),
             workloads: None,
             operations: Vec::new(),
+            page: APPROVAL_PAGE.into(),
             drivers: NonZeroUsize::MIN,
             admission: ADMISSION,
             limits: Limits::default(),

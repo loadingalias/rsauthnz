@@ -6,14 +6,15 @@
 //! budget of the grant. A payment at or under the threshold commits with no approval. For a payment over it, the bank
 //! asks the owner, who reads the card of the payment on the approval page and approves it with a passkey. The payment
 //! then consumes the approval in its own commit. A changed amount or payee refuses, as the dynamic linking of PSD2
-//! strong customer authentication requires. The bank keeps each account, grant, approval, and payment in the memory
-//! binding, so a restart loses them.
+//! strong customer authentication requires. The [`notifier`] tells the owner of each payment that waits. The bank keeps
+//! each account, grant, approval, and payment in the memory binding, so a restart loses them.
 
 pub mod agent;
+pub mod notifier;
 
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
@@ -24,8 +25,11 @@ use axum::routing::{get, post};
 use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz::{Granted, Permit, Policy, Requirements};
+use rsauthnz::bridge::introspection_secret;
 use rsauthnz::cbor::Value;
+use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{FileCustody, Isolation};
+use rsauthnz::event::Receiver;
 use rsauthnz::id::{Action, AuthorityVersion, Id, OperationType, Resource};
 use rsauthnz::store::Capacity;
 use rsauthnz::store::driver::Plan;
@@ -49,6 +53,22 @@ pub const SEND: (&str, &str) = ("bank", "payments.send");
 
 /// The path of the payment route of the agent.
 pub const PAYMENTS: &str = "/payments";
+
+/// The audience of the security events for the [`notifier`].
+const NOTIFIER: &str = "bank-notifier";
+
+/// The file of the secret of the [`notifier`] in the directory of the bank. Each start of the bank makes a new secret.
+pub const NOTIFIER_SECRET: &str = "notifier-secret";
+
+/// The limits of each JSON text of the example.
+const JSON: json::Limits = json::Limits {
+    input_bytes_max: 64 * 1024,
+    depth_max: 4,
+    string_bytes_max: 16 * 1024,
+    members_max: 16,
+    elements_max: 16,
+    number_digits_max: 20,
+};
 
 /// A clock of the host.
 pub type Clock = Arc<dyn Fn() -> Reading + Send + Sync>;
@@ -219,8 +239,8 @@ pub struct Bank {
 }
 
 impl Bank {
-    /// The bank at `origin`, with its site secret and its issuer key in the custody of `directory`, on the memory
-    /// binding with the clock `clock`.
+    /// The bank at `origin`, with its site secret and its issuer key in the custody of `directory`, and the secret of
+    /// the notifier in the file [`NOTIFIER_SECRET`] there, on the memory binding with the clock `clock`.
     ///
     /// # Errors
     ///
@@ -232,10 +252,19 @@ impl Bank {
             .with_capacity(REPLAY_CAPACITY)
             .with_clock(Arc::clone(&clock));
         let policy = Owners(AuthorityVersion::new(auth::authority(), &[1])?);
+        let (secret, digest) = introspection_secret(&mut rsauthnz::random::system())?;
+        std::fs::write(directory.join(NOTIFIER_SECRET), secret.as_bytes())?;
+        let notifier = Receiver {
+            audience: NOTIFIER.into(),
+            secret: digest,
+            algorithm: Algorithm::default(),
+            push: None,
+        };
         let build = Auth::builder(origin, "Bank")
             .authorization(policy)
             .issuer(Arc::clone(&custody))
             .operation(payment_type())
+            .events(vec![notifier])
             .build(store, &*custody, move || clock());
         let routes = Routes::new(build.await?)?;
         Ok(Self { routes })
@@ -269,7 +298,7 @@ impl Bank {
         };
         Router::new()
             .route("/", page(include_str!("../www/index.html")))
-            .route(routes::APPROVAL_PAGE, page(include_str!("../www/approve.html")))
+            .route(auth::APPROVAL_PAGE, page(include_str!("../www/approve.html")))
             .route(PAYMENTS, post(payments))
             .fallback(fallback)
     }
@@ -345,17 +374,29 @@ impl Bank {
         let auth = self.routes.auth();
         let instance = auth.approval_request(scope, operation).await.map_err(routes::problem)?;
         let id = instance.id.text();
-        let origin = auth.relying_party().origin();
-        // The identity is base64url and the origin is the configured one, so the body needs no escape.
+        // The identity is base64url and the address is the configured one, so the body needs no escape.
         let asked = format!(
-            r#"{{"instance":"{id}","expires":{},"page":"{origin}{}?instance={id}"}}"#,
+            r#"{{"instance":"{id}","expires":{},"page":"{}?instance={id}"}}"#,
             instance.request.expires.as_secs(),
-            routes::APPROVAL_PAGE,
+            auth.approval_page(),
         );
         let mut response = rsauthnz_http::json(asked.into_bytes());
         *response.status_mut() = StatusCode::ACCEPTED;
         Ok(response)
     }
+}
+
+/// The directory of the bank: the first argument of the process, or `.rsauthnz-bank-example` in the home directory.
+///
+/// # Errors
+///
+/// No argument and no home directory.
+pub fn directory() -> Result<PathBuf, Error> {
+    if let Some(directory) = std::env::args_os().nth(1) {
+        return Ok(directory.into());
+    }
+    let home = std::env::home_dir().ok_or("no home directory for the bank")?;
+    Ok(home.join(".rsauthnz-bank-example"))
 }
 
 /// Makes `directory` for a custody, readable only by its owner on Unix, or keeps it when it exists.
@@ -385,16 +426,8 @@ pub fn strings<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[String;
 /// for another form.
 #[must_use]
 pub fn members<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[Option<String>; N]> {
-    const LIMITS: json::Limits = json::Limits {
-        input_bytes_max: 64 * 1024,
-        depth_max: 2,
-        string_bytes_max: 16 * 1024,
-        members_max: 16,
-        elements_max: 16,
-        number_digits_max: 20,
-    };
     let mut scratch = [Slot::EMPTY; 64];
-    let found = json::read(json, &LIMITS, Rfc8259, &mut scratch, |reader| {
+    let found = json::read(json, &JSON, Rfc8259, &mut scratch, |reader| {
         let mut found: [Option<String>; N] = [const { None }; N];
         let mut members = reader.value().members()?;
         while let Some((key, value)) = members.next()? {

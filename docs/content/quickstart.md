@@ -377,5 +377,6 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 - [Register and sign in with passkeys](passkeys.md): the explicit path of each ceremony, on the same mechanisms.
 - [Run the web example](web-example.md): the full account journey on `Auth`, with invitations, recovery, and the CLI.
 - [Run several servers on one store](servers.md).
-- [Send security events to other services](events.md): a resource server learns of each sign-out and each revocation.
+- [Send security events to other services](events.md): a resource server learns of each sign-out and each revocation,
+  and a notifier of each request that waits for its owner.
 - [Move a site to another store](export.md#move-an-auth-site), with its passkeys, sessions, and recovery codes.

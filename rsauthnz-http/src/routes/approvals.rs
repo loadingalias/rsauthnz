@@ -21,10 +21,6 @@ use super::{
 };
 use crate::{Problem, machine_json};
 
-/// The path of the approval page of a set of operations, which the application serves: the owner opens it with the
-/// identity of each instance in the query, `?instance=…&instance=…`, at most [`PENDING_MAX`] of one agent.
-pub const APPROVAL_PAGE: &str = "/approve";
-
 /// The limits of the JSON body of an approval request: one object of members within [`BODY_BYTES_MAX`], whose member
 /// `values` is an object of at most [`FIELDS_MAX`] strings of at most [`HTTPS_BYTES_MAX`] bytes each.
 #[expect(
@@ -56,7 +52,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let scope = self.agent(request, &action, &resource).await?;
         let instance = self.auth.approval_request(&scope, &operation).await.map_err(problem)?;
         let id = instance.id.text();
-        let page = format!("{}{APPROVAL_PAGE}?instance={id}", self.auth.relying_party().origin());
+        let page = format!("{}?instance={id}", self.auth.approval_page());
         reply(|place| {
             place.object(|out| {
                 out.member("instance").str(&id)?;
@@ -131,8 +127,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The grant request of an agent with no credential, `{"agent","deadline","permissions","reason","nonce","proof"}`,
-    /// whose proof covers [`approval::ask_statement`] for the audience of the site: `{"request","expires"}` after its
-    /// commit.
+    /// whose proof covers [`approval::ask_statement`] for the audience of the site: `{"request","expires","page"}` after
+    /// its commit, with the address of the approval page.
     pub(super) async fn grant_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let names = ["agent", "nonce", "proof", "reason"];
         let ([agent, nonce, proof, reason], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
@@ -150,10 +146,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
             proof: &proof,
         };
         let asked = self.auth.grant_request(&ask).await.map_err(problem)?;
+        let id = asked.id.text();
+        let page = format!("{}?request={id}", self.auth.approval_page());
         reply(|place| {
             place.object(|out| {
-                out.member("request").str(&asked.id.text())?;
-                out.member("expires").u64(asked.expires.as_secs())
+                out.member("request").str(&id)?;
+                out.member("expires").u64(asked.expires.as_secs())?;
+                out.member("page").str(&page)
             })
         })
     }
