@@ -175,7 +175,7 @@ The route set also serves the passkeys, the names, and the recovery of the accou
 
 ```js
 import {
-  account, addPasskey, renamePasskey, removePasskey, renameAccount, recoveryCode, recover, eraseAccount,
+  account, addPasskey, renamePasskey, removePasskey, renameAccount, recoveryCode, recover, exportAccount, eraseAccount,
 } from "/rsauthnz.js";
 const page = await account();                  // Names, passkeys [{ id, name }], and sessions, or null.
 await addPasskey();                            // Another passkey: needs a sign-in in the last 5 minutes.
@@ -184,6 +184,7 @@ await removePasskey(page.passkeys[1].id);      // Needs a recent sign-in. The pr
 await renameAccount("ally", "Ally");           // A new name needs a recent sign-in. The provider shows the names.
 const code = await recoveryCode();             // Show it once: it ends the earlier code. Needs a recent sign-in.
 await recover("ally", code);                   // On a new device: a new passkey and a session. Each other one ends.
+const data = await exportAccount();            // The data of the account, for a download. Needs a recent sign-in.
 await eraseAccount("ally");                    // The account ends for good. Needs a recent sign-in.
 ```
 

@@ -48,7 +48,8 @@ journey below and its commit. This page gives the explicit path, on the same mec
   a new recovery code ([Recover an account](recovery.md#make-a-recovery-code)), the approval of a CLI ([Enroll the CLI
   from a browser](cli.md#enroll-the-cli-from-a-browser)), the link and the unlink of a provider identity, the end
   of another session of the account, a new account name ([Rename an account](#rename-an-account)), and the
-  [erasure](#erase-an-account) of the account. The rename of a passkey, a new display name, and a sign-out need none.
+  [erasure](#erase-an-account) of the account. The [export](#export-an-account) of the account needs one too. The rename
+  of a passkey, a new display name, and a sign-out need none.
 
 ## Find an account
 
@@ -228,6 +229,17 @@ of the account. Under these turns and before its journal entry, it reads the new
 took first makes the rename conflict with no entry. Thus a crash never leaves a rename in doubt toward a taken name,
 and a restore completes each rename that a crash left in doubt. A new display name alone writes no journal entry, so a
 restore can give an earlier display name.
+
+## Export an account
+
+`auth.export_account(&access, &account, after)` gives one page of the data that the site holds about the account: its
+passkeys, provider links, CLIs, sessions, and agents with their grants. It needs a [fresh user
+verification](#fresh-user-verification). Start with `None`, and then give the `next` of the page before. In the browser,
+`exportAccount()` of the [browser adapter](browser-adapter.md#the-short-path) gives each page in one object.
+
+An export holds no secret and no digest of one. The history of the account is in the [audit
+log](storage.md#audit-and-outcome-records). On the explicit path, read the same lists: `rp.passkeys`, `rp.links`,
+`authority.account_clis`, `sessions.list`, and `grants.list`.
 
 ## Erase an account
 

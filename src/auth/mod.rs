@@ -103,7 +103,7 @@ pub use documents::{
     DOCUMENT_FETCHES_MAX, DOCUMENT_LIFE_DEFAULT, DOCUMENT_LIFE_MAX, DOCUMENT_LIFE_MIN, DOCUMENTS_MAX, DocumentBody,
 };
 use hosted::{Fetched, Workloads};
-pub use manage::{INVITATION_LIFETIME, invite_action, invite_resource};
+pub use manage::{AccountExport, INVITATION_LIFETIME, invite_action, invite_resource};
 use moves::Moved;
 pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};

@@ -34,6 +34,7 @@
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
 //! | `POST /passkeys/remove` | `{"id":…}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
 //! | `POST /account/rename` | `{"name":…,"displayName":…}` | The names of `GET /session`. A new account name needs a fresh user verification |
+//! | `POST /account/export` | `{}`, or `{"after":…}` with the `next` of the page before | One page of the data of the account ([`Auth::export_account`]): `{"form":"rsauthnz.account.export.1","accountId":…}`, the names of `GET /session`, `"passkeys"` as in `GET /account` with no `"retired"`, `"links"` as in `GET /provider/links`, `"clis"` as in `GET /clis`, `"sessions"` as in `GET /sessions`, `"agents"` as in `GET /agents`, and `"next"`: the cursor of the next page, or `null`. Only the first page has items in `"passkeys"`, `"links"`, and `"clis"`. Needs a fresh user verification |
 //! | `POST /account/erase` | `{"name":…}` | `{"rpId":…,"userId":…}`, and the cookie ends: the account of the session is erased for good ([`Auth::erase_account`]). The name must be the name of the account. Needs a fresh user verification |
 //! | `POST /invitations` | `{"name":…}` | `{"invitation":…}` after the commit: the value, in base64url, for the recipient |
 //! | `POST /issuer/rotate` | `{"rotation":"routine"}`, or `{"rotation":"emergency","compromise":…}` with the time of compromise in decimal seconds since the Unix epoch | `{}` after the commit of the rotation of the issuer key ([`Auth::rotate_issuer`]). A routine rotation has the lead [`LEAD_DEFAULT`]. Needs a fresh user verification and a permit of [`issuer::action`](rsauthnz::auth::issuer::action) |
@@ -112,7 +113,7 @@
 use core::time::Duration;
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
-use rsauthnz::account::{Account, Name};
+use rsauthnz::account::{self, Account, Name};
 use rsauthnz::agent;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::auth::{self, Auth};
@@ -122,9 +123,9 @@ use rsauthnz::custody;
 use rsauthnz::evidence::Backup;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
-use rsauthnz::session::{Access, Issued, Page};
+use rsauthnz::session::{Access, Issued, Session};
 use rsauthnz::store::{Journal, Store};
-use rsauthnz::transition::Recovery;
+use rsauthnz::transition::{Key, Recovery};
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
@@ -166,9 +167,12 @@ const FIELDS: json::Limits = json::Limits {
     number_digits_max: 1,
 };
 
-/// The most bytes of a JSON answer. The longest one is a page of 32 agents with 32 permissions each. With the longest
-/// identifiers and units, it has about 11 MiB.
+/// The most bytes of a JSON answer. The longest one is a page of an export with 32 agents with 32 permissions each. With
+/// the longest identifiers and units, it has about 11 MiB.
 const REPLY_BYTES_MAX: usize = 16 * 1024 * 1024;
+
+/// The name of the form of an export of an account.
+const EXPORT_FORM: &str = "rsauthnz.account.export.1";
 
 /// The answer of a route.
 type Answer = Result<Response<Vec<u8>>, Problem>;
@@ -251,6 +255,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/passkeys/rename" => self.rename_passkey(&request).await,
             "/passkeys/remove" => self.remove_passkey(&request).await,
             "/account/rename" => self.rename_account(&request).await,
+            "/account/export" => self.export_account(&request).await,
             "/account/erase" => self.erase_account(&request).await,
             "/invitations" => self.invite(&request).await,
             "/issuer/rotate" => self.rotate_issuer(&request).await,
@@ -372,21 +377,27 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     async fn account<B>(&self, request: &Request<B>) -> Answer {
         let (_, account) = self.session(request).await?;
-        let rp_id = self.auth.relying_party().id();
-        reply(|place| {
-            place.object(|object| {
-                object.member("rpId").str(rp_id)?;
-                object.member("userId").base64url(&account.handle().to_bytes())?;
-                object.member("name").str(account.name().as_str())?;
-                object.member("displayName").str(account.display_name())
-            })
-        })
+        reply(|place| place.object(|object| self.names(object, &account)))
+    }
+
+    /// The members `rpId`, `userId`, `name`, and `displayName` of `account`.
+    fn names(&self, object: &mut json::Object<'_>, account: &Account) -> Result<(), json::Error> {
+        object.member("rpId").str(self.auth.relying_party().id())?;
+        object.member("userId").base64url(&account.handle().to_bytes())?;
+        object.member("name").str(account.name().as_str())?;
+        object.member("displayName").str(account.display_name())
     }
 
     async fn sessions<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
         let page = self.auth.list(&access).await.map_err(problem)?;
-        reply(|place| place.object(|object| object.member("sessions").array(|items| sessions(items, &page, &access))))
+        reply(|place| {
+            place.object(|object| {
+                object
+                    .member("sessions")
+                    .array(|items| sessions(items, &page.sessions, &access))
+            })
+        })
     }
 
     async fn revoke<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
@@ -433,41 +444,22 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let passkeys = self.auth.passkeys(&account).await.map_err(problem)?;
         let page = self.auth.list(&access).await.map_err(problem)?;
         let retired = self.auth.retired().await.map_err(problem)?;
-        let rp_id = self.auth.relying_party().id();
         reply(|place| {
             place.object(|object| {
-                object.member("rpId").str(rp_id)?;
-                object.member("userId").base64url(&account.handle().to_bytes())?;
-                object.member("name").str(account.name().as_str())?;
-                object.member("displayName").str(account.display_name())?;
+                self.names(object, &account)?;
                 object.member("passkeys").array(|items| {
                     for passkey in &passkeys {
                         items.item().object(|item| {
-                            let credential = passkey.credential();
-                            item.member("id").base64url(credential.id())?;
-                            item.member("name").str(credential.name())?;
-                            let provider = self.auth.relying_party().provider(credential.aaguid());
-                            match provider {
-                                Some(provider) => item.member("provider").str(provider)?,
-                                None => item.member("provider").null()?,
-                            }
-                            item.member("client").str(&credential.client().to_string())?;
-                            // A passkey of a record from before the names has no times until its next sign-in.
-                            for (member, time) in [("created", credential.created()), ("used", credential.used())] {
-                                match time.as_secs() {
-                                    0 => item.member(member).null()?,
-                                    secs => item.member(member).u64(secs)?,
-                                }
-                            }
-                            item.member("synced").bool(credential.backup() == Backup::BackedUp)?;
-                            item.member("retired").bool(!retired.accepts(credential.algorithm()))
+                            self.passkey(item, passkey)?;
+                            let algorithm = passkey.credential().algorithm();
+                            item.member("retired").bool(!retired.accepts(algorithm))
                         })?;
                     }
                     Ok(())
                 })?;
                 object
                     .member("sessions")
-                    .array(|items| sessions(items, &page, &access))?;
+                    .array(|items| sessions(items, &page.sessions, &access))?;
                 object.member("retired").array(|items| {
                     for retirement in retired.retirements() {
                         items.item().str(retirement.primitive.name())?;
@@ -476,6 +468,26 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 })
             })
         })
+    }
+
+    /// The members `id`, `name`, `provider`, `client`, `created`, `used`, and `synced` of `passkey`.
+    fn passkey(&self, item: &mut json::Object<'_>, passkey: &account::Passkey) -> Result<(), json::Error> {
+        let credential = passkey.credential();
+        item.member("id").base64url(credential.id())?;
+        item.member("name").str(credential.name())?;
+        match self.auth.relying_party().provider(credential.aaguid()) {
+            Some(provider) => item.member("provider").str(provider)?,
+            None => item.member("provider").null()?,
+        }
+        item.member("client").str(&credential.client().to_string())?;
+        // A passkey of a record from before the names has no times until its next sign-in.
+        for (member, time) in [("created", credential.created()), ("used", credential.used())] {
+            match time.as_secs() {
+                0 => item.member(member).null()?,
+                secs => item.member(member).u64(secs)?,
+            }
+        }
+        item.member("synced").bool(credential.backup() == Backup::BackedUp)
     }
 
     async fn add_passkey_options<B>(&self, request: &Request<B>) -> Answer {
@@ -528,6 +540,43 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 object.member("userId").base64url(&account.handle().to_bytes())?;
                 object.member("name").str(name.as_str())?;
                 object.member("displayName").str(&display_name)
+            })
+        })
+    }
+
+    /// One page of the data of the account of the session, after the cursor of the body.
+    async fn export_account<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let [after] = optional_fields(self.site.json_change(request, BODY_BYTES_MAX)?, &FIELDS, ["after"])?;
+        let after = after.map(|after| base64url(&after)).transpose()?;
+        let after = after.map(|after| Key::new(&after)).transpose()?;
+        let (access, account) = self.session(request).await?;
+        let export = self.auth.export_account(&access, &account, after.as_ref()).await;
+        let export = export.map_err(problem)?;
+        reply(|place| {
+            place.object(|object| {
+                object.member("form").str(EXPORT_FORM)?;
+                object.member("accountId").str(&account.account().to_string())?;
+                self.names(object, &account)?;
+                object.member("passkeys").array(|items| {
+                    let mut passkeys = export.passkeys.iter();
+                    passkeys.try_for_each(|passkey| items.item().object(|item| self.passkey(item, passkey)))
+                })?;
+                object
+                    .member("links")
+                    .array(|items| providers::identities(items, &export.links))?;
+                object
+                    .member("clis")
+                    .array(|items| cli::connected(items, &export.clis))?;
+                object
+                    .member("sessions")
+                    .array(|items| sessions(items, &export.sessions, &access))?;
+                object
+                    .member("agents")
+                    .array(|items| agents::listed(items, &export.agents))?;
+                match &export.next {
+                    Some(next) => object.member("next").base64url(next.as_bytes()),
+                    None => object.member("next").null(),
+                }
             })
         })
     }
@@ -654,15 +703,24 @@ fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[String; N], 
     fields_within(body, &FIELDS, names)
 }
 
-/// The string members `names` of the JSON object `body` within `limits`, whose `members_max` is at most
-/// [`MEMBERS_MAX`], in their order. A missing member refuses.
+/// The string members `names` of the JSON object `body` within `limits`, in their order. A missing member refuses.
 fn fields_within<const N: usize>(body: &[u8], limits: &json::Limits, names: [&str; N]) -> Result<[String; N], Problem> {
+    required(optional_fields(body, limits, names)?)
+}
+
+/// The string members `names` that the JSON object `body` has within `limits`, whose `members_max` is at most
+/// [`MEMBERS_MAX`], in their order.
+fn optional_fields<const N: usize>(
+    body: &[u8],
+    limits: &json::Limits,
+    names: [&str; N],
+) -> Result<[Option<String>; N], Problem> {
     assert!(limits.members_max <= MEMBERS_MAX, "the scratch holds each member");
     let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
     let found = json::read(body, limits, Rfc8259, &mut scratch, |reader| {
         texts(reader.value(), names, |_, value| value.skip())
     });
-    required(found.map_err(|_| refuse())?)
+    found.map_err(|_| refuse())
 }
 
 /// Each text of `found`. A missing one refuses.
@@ -710,9 +768,9 @@ fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
     Ok(bytes)
 }
 
-/// The items of the sessions of `page`, from the session of `access`: `{"key":…,"current":…,"started":…}`.
-fn sessions(items: &mut json::Array<'_>, page: &Page, access: &Access) -> Result<(), json::Error> {
-    for session in &page.sessions {
+/// The items of `sessions`, from the session of `access`: `{"key":…,"current":…,"client":…,"started":…,"used":…}`.
+fn sessions(items: &mut json::Array<'_>, sessions: &[Session], access: &Access) -> Result<(), json::Error> {
+    for session in sessions {
         items.item().object(|item| {
             item.member("key").base64url(session.key().as_bytes())?;
             item.member("current").bool(session.key() == access.session().key())?;

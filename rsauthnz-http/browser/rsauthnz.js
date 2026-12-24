@@ -178,14 +178,27 @@ export async function removePasskey(id) {
 export const renameAccount = async (name, displayName) =>
   signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));
 
+/** The data of the account, as one object. It needs a recent sign-in. */
+export async function exportAccount() {
+  const page = (after) => post("/account/export", { after }, undefined, "restart");
+  const data = await page();
+  while (data.next) {
+    const { sessions, agents, next } = await page(data.next);
+    data.sessions.push(...sessions);
+    data.agents.push(...agents);
+    data.next = next;
+  }
+  return data;
+}
+
 /** Erases the account `name` for good, and the provider forgets its passkeys. It needs a recent sign-in. */
 export const eraseAccount = async (name) =>
   signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });
 
-/** An invitation of a new account with the name `name`: a value for its recipient. */
+/** An invitation of a new account `name`: a value for its recipient. */
 export const invite = async (name) => (await change("/invitations", { name })).invitation;
 
-/** Makes the account of the invitation `invitation` and its first passkey. Then sign in with it. */
+/** Makes the account of `invitation` and its first passkey. Then sign in with it. */
 export const activate = (invitation, { signal, consent } = {}) =>
   register({ options: "/invitation/options", finish: "/invitation/finish", body: { invitation }, signal, consent });
 
@@ -210,7 +223,7 @@ export const agentApprove = (code, accountId) => change("/agents/approve", { cod
 /** Declines the agent of the user code `code`: its request ends. */
 export const agentDecline = (code) => change("/agents/decline", { code });
 
-/** A new pairing code, which the person copies into their own agent. Show it once. It needs a recent sign-in. */
+/** A new pairing code, which the person copies into their agent. Show it once. It needs a recent sign-in. */
 export const pairingCode = async () => (await change("/agents/offer")).code;
 
 /** Ends the agent `agent` and each of its grants. */
@@ -228,44 +241,41 @@ export const grant = (agent, permissions, deadline) =>
 /** Ends the grant of the agent `agent`. */
 export const revokeGrant = (agent) => change("/grants/revoke", { agent });
 
-/** The OAuth request of this consent page: `{ client, resource, requested }`. A request that is not valid sends the
- * browser back to its client. */
+/** The OAuth request of this consent page: `{ client, resource, requested }`. An invalid request sends the browser back
+ * to its client. */
 export async function authorization(query = location.search) {
   const answer = await change("/oauth/authorization", { query });
   if (answer.redirect) location.assign(answer.redirect);
   return answer;
 }
 
-/** Approves the OAuth request of this page with the `permissions` that the person chose until the Date `deadline`,
- * and sends the browser to the client. It needs a recent sign-in. */
+/** Approves this OAuth request with `permissions` until the Date `deadline`, and sends the browser to the client. It
+ * needs a recent sign-in. */
 export const approveClient = async (permissions, deadline, query = location.search) =>
   location.assign((await change("/oauth/approve", { query, permissions, deadline: seconds(deadline) })).redirect);
 
-/** Declines the OAuth request of this page, and sends the browser to the client. */
+/** Declines this OAuth request, and sends the browser to the client. */
 export const denyClient = async (query = location.search) =>
   location.assign((await change("/oauth/deny", { query })).redirect);
 
 const seconds = (date) => Math.floor(date.getTime() / 1000);
 
-/** The pending operation approvals of the query of this page, `?instance=` once for each, for their owner: `{ agent,
- * expires, set, operations, options }`. Render each field of each `operation` with its label, as text, before the
- * approval. */
+/** The pending approvals of the query of this page, `?instance=` once for each: `{ agent, expires, set, operations,
+ * options }`. Render each field of each `operation` with its label, as text, before the approval. */
 export const approvalReview = (query = location.search) => post("/approvals/review", { query }, undefined, "restart");
 
-/** Approves the operations of `review`, the answer of `approvalReview`, with one passkey assertion and user
- * verification: `{ instances }`, each approved one. */
+/** Approves the operations of `review`, the answer of `approvalReview`, with one passkey: `{ instances }`. */
 export async function approvalApprove(review, { signal } = {}) {
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(review.options);
   const credential = await navigator.credentials.get({ publicKey, signal });
   return change(`/approvals/approve?set=${review.set}`, credential.toJSON(), { signal });
 }
 
-/** Denies the operations of `review`, the answer of `approvalReview`. The agent gets no approval, and each new
- * request of the agent refuses until the end of its cool-down. */
+/** Denies the operations of `review`. Each new request of the agent refuses until the end of its cool-down. */
 export const approvalDeny = (review, { signal } = {}) => change("/approvals/deny", { set: review.set }, { signal });
 
-/** Recovers the account `name` with its recovery code `code` and a new passkey, and signs in. Each other passkey and
- * session of the account ends, and the code too: give the person a new one. */
+/** Recovers the account `name` with its recovery code and a new passkey, and signs in. Each other passkey and session
+ * ends, and the code too: give the person a new one. */
 export const recover = (name, code, { signal, consent } = {}) =>
   register({ options: "/recover/options", finish: "/recover/finish", body: { name, code }, signal, consent });
 
@@ -279,7 +289,7 @@ export function signalDeleted({ rpId, credentialId }) {
   return notify("signalUnknownCredential", { rpId, credentialId });
 }
 
-/** Keep only the listed passkeys for this user handle. */
+/** Keep only the listed passkeys of this user. */
 export function signalAccepted({ rpId, userId, credentialIds }) {
   return notify("signalAllAcceptedCredentials", { rpId, userId, allAcceptedCredentialIds: credentialIds });
 }
@@ -296,7 +306,7 @@ async function notify(method, details) {
   return true;
 }
 
-// The most attempts of a request that commits nothing, while it gets 503.
+// The most attempts while a request that commits nothing gets 503.
 const ATTEMPTS = 5;
 
 // Only a "restart" request can repeat on 503. An aborted finish can still commit.

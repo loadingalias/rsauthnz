@@ -56,6 +56,7 @@ With the route set, each journey is one call:
 | `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name`. The call gives the name in NFC, so the form that the person types does not matter |
 | `removePasskey(id)` | `/passkeys/remove` | The server never accepts the passkey again, and the call tells the provider with `signalDeleted`. Needs a fresh user verification |
 | `renameAccount(name, displayName)` | `/account/rename` | The new names, which the call gives to the provider with `signalRenamed`. The call gives the display name in NFC. A new name needs a fresh user verification |
+| `exportAccount()` | `/account/export` | The data of the account as one object, such as for a download ([Export an account](accounts.md#export-an-account)). Needs a fresh user verification |
 | `eraseAccount(name)` | `/account/erase` | The account ends [for good](accounts.md#erase-an-account), and the call tells the provider with `signalAccepted`. `name` must be the name of the account: ask the person to type it. Needs a fresh user verification |
 | `invite(name)` | `/invitations` | The invitation of a new account with the name: a value for its recipient |
 | `activate(invitation)` | `/invitation/options`, `/invitation/finish` | The account of the invitation and its first passkey. No session: sign in next |

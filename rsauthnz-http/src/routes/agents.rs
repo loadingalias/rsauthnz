@@ -10,7 +10,7 @@ use rsauthnz::agent::{Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
-use rsauthnz::grant::{self, Ack, Allowance, Approval, Budget, Draft, Permission, Spent, Window};
+use rsauthnz::grant::{self, Ack, Allowance, Approval, Budget, Draft, Listed, Permission, Spent, Window};
 use rsauthnz::id::{Action, Audience, Id, Kind, Resource};
 use rsauthnz::jose::dpop::{self, Proof};
 use rsauthnz::limits::SignatureBudget;
@@ -290,35 +290,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn list_agents<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
         let page = self.auth.agents(&access).await.map_err(problem)?;
-        reply(|place| {
-            place.object(|out| {
-                out.member("agents").array(|items| {
-                    for listed in &page.agents {
-                        items.item().object(|item| {
-                            item.member("agent").str(&listed.agent.to_string())?;
-                            item.member("name").str(&listed.name)?;
-                            item.member("route").str(route(listed.route))?;
-                            item.member("created").u64(listed.created.as_secs())?;
-                            let Some(grant) = &listed.grant else {
-                                return item.member("grant").null();
-                            };
-                            item.member("grant").object(|out| {
-                                out.member("permissions")
-                                    .array(|items| permissions(items, &grant.permissions))?;
-                                out.member("deadline").u64(grant.deadline.as_secs())?;
-                                out.member("issued").u64(grant.issued.as_secs())?;
-                                match grant.last_use {
-                                    Some(used) => out.member("lastUse").u64(used.as_secs())?,
-                                    None => out.member("lastUse").null()?,
-                                }
-                                out.member("spent").array(|items| spent(items, &grant.spent))
-                            })
-                        })?;
-                    }
-                    Ok(())
-                })
-            })
-        })
+        reply(|place| place.object(|out| out.member("agents").array(|items| listed(items, &page.agents))))
     }
 
     /// The grant of permissions to an agent of the account until a deadline, with a fresh user verification.
@@ -557,6 +529,34 @@ const fn route(route: Route) -> &'static str {
 pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
     let (namespace, value) = text.split_once(':').ok_or_else(refuse)?;
     Id::new(namespace, value).map_err(|_| refuse())
+}
+
+/// The items of `agents`: `{"agent":…,"name":…,"route":…,"created":…,"grant":…}`. The grant is null, or
+/// `{"permissions":…,"deadline":…,"issued":…,"lastUse":…,"spent":…}`.
+pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(), json::Error> {
+    for listed in agents {
+        items.item().object(|item| {
+            item.member("agent").str(&listed.agent.to_string())?;
+            item.member("name").str(&listed.name)?;
+            item.member("route").str(route(listed.route))?;
+            item.member("created").u64(listed.created.as_secs())?;
+            let Some(grant) = &listed.grant else {
+                return item.member("grant").null();
+            };
+            item.member("grant").object(|out| {
+                out.member("permissions")
+                    .array(|items| permissions(items, &grant.permissions))?;
+                out.member("deadline").u64(grant.deadline.as_secs())?;
+                out.member("issued").u64(grant.issued.as_secs())?;
+                match grant.last_use {
+                    Some(used) => out.member("lastUse").u64(used.as_secs())?,
+                    None => out.member("lastUse").null()?,
+                }
+                out.member("spent").array(|items| spent(items, &grant.spent))
+            })
+        })?;
+    }
+    Ok(())
 }
 
 /// The items of `permissions`: `{"resource":…,"action":…,"approval":…,"budget":…}`. The budget is null, or

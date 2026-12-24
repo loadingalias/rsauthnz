@@ -8,11 +8,12 @@ use rsauthnz::cbor::{self, Value};
 use rsauthnz::credential::Serial;
 use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::Limits;
-use rsauthnz::local::enroll::CliId;
+use rsauthnz::local::enroll::{CliId, Device};
 use rsauthnz::session::Access;
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
+use rscodec::json;
 
 use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, problem, refuse, reply};
 use crate::response::cbor as cbor_reply;
@@ -124,21 +125,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn clis<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
         let devices = self.auth.clis(&access).await.map_err(problem)?;
-        reply(|place| {
-            place.object(|out| {
-                out.member("clis").array(|items| {
-                    for device in &devices {
-                        items.item().object(|item| {
-                            item.member("serial").base64url(&device.serial.0.to_bytes())?;
-                            item.member("name").str(&device.name)?;
-                            item.member("fingerprint").base64url(&device.fingerprint)?;
-                            item.member("expires").u64(device.expires.as_secs())
-                        })?;
-                    }
-                    Ok(())
-                })
-            })
-        })
+        reply(|place| place.object(|out| out.member("clis").array(|items| connected(items, &devices))))
     }
 
     /// The end of one CLI of the account of the session, after a fresh user verification.
@@ -157,6 +144,19 @@ impl<S: Store + Journal + Clone> Routes<S> {
             other => other,
         })
     }
+}
+
+/// The items of `devices`: `{"serial":…,"name":…,"fingerprint":…,"expires":…}`.
+pub(super) fn connected(items: &mut json::Array<'_>, devices: &[Device]) -> Result<(), json::Error> {
+    for device in devices {
+        items.item().object(|item| {
+            item.member("serial").base64url(&device.serial.0.to_bytes())?;
+            item.member("name").str(&device.name)?;
+            item.member("fingerprint").base64url(&device.fingerprint)?;
+            item.member("expires").u64(device.expires.as_secs())
+        })?;
+    }
+    Ok(())
 }
 
 /// The `N` values of the CBOR array of the body of `request` from a machine client, such as a CLI or a backend.

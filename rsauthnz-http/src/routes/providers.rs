@@ -2,11 +2,12 @@
 
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY};
 use http::{Method, Request, Response};
-use rsauthnz::account::{FRESH_MAX, Name};
+use rsauthnz::account::{FRESH_MAX, Link, Name};
 use rsauthnz::auth::{self, Auth, ProviderAction};
 use rsauthnz::oidc::{self, Binding, Callback, ResponseMode};
 use rsauthnz::store::{Journal, Store};
 use rscodec::base64::Profile::Url;
+use rscodec::json;
 
 use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem, refuse, reply};
 use crate::{CookieName, Error, Problem, one};
@@ -27,6 +28,17 @@ pub(super) fn check_callbacks<S: Store + Journal + Clone>(auth: &Auth<S>) -> Res
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
         .ok_or(Error::Origin)?;
+    }
+    Ok(())
+}
+
+/// The items of `links`: `{"issuer":…,"subject":…}`.
+pub(super) fn identities(items: &mut json::Array<'_>, links: &[Link]) -> Result<(), json::Error> {
+    for link in links {
+        items.item().object(|item| {
+            item.member("issuer").str(link.issuer())?;
+            item.member("subject").str(link.subject())
+        })?;
     }
     Ok(())
 }
@@ -262,19 +274,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn provider_links<B>(&self, request: &Request<B>) -> Answer {
         let (_, account) = self.session(request).await?;
         let links = self.auth.provider_links(&account).await.map_err(problem)?;
-        reply(|place| {
-            place.object(|object| {
-                object.member("links").array(|items| {
-                    for link in &links {
-                        items.item().object(|item| {
-                            item.member("issuer").str(link.issuer())?;
-                            item.member("subject").str(link.subject())
-                        })?;
-                    }
-                    Ok(())
-                })
-            })
-        })
+        reply(|place| place.object(|object| object.member("links").array(|items| identities(items, &links))))
     }
 
     pub(super) async fn unlink_provider<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {

@@ -289,6 +289,14 @@ fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_r
         "{page}"
     );
 
+    // This site has no issuer key, so no CLI. The export has the same passkeys and sessions.
+    let export = site.post(&mut laptop, "/account/export", b"{}");
+    assert!(export.contains(r#""links":[],"clis":[],"sessions":[{"#), "{export}");
+    for provider in [r#""Apple Passwords""#, r#""Google Password Manager""#, "null"] {
+        let shown = format!(r#"{},"retired":false"#, passkey(&export, provider));
+        assert_eq!(shown, passkey(&page, provider));
+    }
+
     let google = passkey(&page, r#""Google Password Manager""#);
     let (id, _) = google.split_once('"').expect("an ID");
     site.post(

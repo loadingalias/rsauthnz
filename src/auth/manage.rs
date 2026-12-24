@@ -8,17 +8,19 @@ use core::time::Duration;
 use rscrypto::{SecretString, SecretVec};
 
 use super::{Auth, Error, Slot, cli, site_id};
-use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name, Records};
+use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Link, Name, Records};
 use crate::authz;
+use crate::grant::Listed;
 use crate::id::{Action, Human, Id, Resource};
+use crate::local::enroll::Device;
 use crate::passkey::{self, Decision, Response, UserHandle};
 use crate::recovery::{Code, Methods};
 use crate::retire::{self, Retired, Retirement, Retirements};
-use crate::session::{Access, Opened};
+use crate::session::{Access, Opened, Session};
 use crate::store::driver::Plan;
-use crate::store::{Journal, Store};
+use crate::store::{Journal, Kind, Store};
 use crate::time::Reading;
-use crate::transition::{Outcome, Proposal, Recovery};
+use crate::transition::{Key, Outcome, Proposal, Recovery};
 
 /// The lifetime of an invitation of an [`Auth`]: 24 hours. An invitation is a bearer value that makes an account, so
 /// its life is short, and the inviter can send a new one.
@@ -43,6 +45,24 @@ pub fn invite_resource() -> Id<Resource> {
 
 /// The most commits of the deletion of an account before the answer of [`Auth::erase_account`].
 const PASSES_MAX: usize = 64;
+
+/// One page of the data that the site holds about an account ([`Auth::export_account`]). It holds no secret and no
+/// digest of one.
+#[derive(Clone, Debug, Default)]
+pub struct AccountExport {
+    /// The passkeys, on the first page only.
+    pub passkeys: Vec<account::Passkey>,
+    /// The provider identities, on the first page only.
+    pub links: Vec<Link>,
+    /// The connected CLIs, on the first page only.
+    pub clis: Vec<Device>,
+    /// The sessions that did not end.
+    pub sessions: Vec<Session>,
+    /// The agents, each with its grant that did not end.
+    pub agents: Vec<Listed>,
+    /// The key after which the next page starts, or `None` on the last page.
+    pub next: Option<Key>,
+}
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The parts of the site that hold the records of its accounts.
@@ -204,6 +224,49 @@ impl<S: Store + Journal + Clone> Auth<S> {
         };
         slot.commit(proposal, plan, now).await?;
         Ok(())
+    }
+
+    /// The page after `after`, or the first page, of the data that the site holds about `account`, the account of
+    /// `access`. It needs a fresh user verification. The names are those of `account`. The history of the account comes
+    /// from the audit log of the site.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Auth::passkeys`],
+    /// [`Auth::provider_links`], and [`Auth::clis`] for the first page, and of at most one page of sessions and one page
+    /// of agents ([`Auth::list`], [`Auth::agents`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification. [`Error::Passkey`] with [`passkey::Error::Credential`] if
+    /// `access` is of another account. The errors of the lists.
+    pub async fn export_account(
+        &self,
+        access: &Access,
+        account: &Account,
+        mut after: Option<&Key>,
+    ) -> Result<AccountExport, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        (fresh.account() == account.account()).ok_or(passkey::Error::Credential)?;
+        let mut export = AccountExport::default();
+        if after.is_none() {
+            export.passkeys = self.passkeys(account).await?;
+            export.links = self.provider_links(account).await?;
+            export.clis = match self.clis(access).await {
+                Err(Error::NoIssuer) => Vec::new(),
+                clis => clis?,
+            };
+        }
+        let mut store = self.store();
+        if after.and_then(Kind::of) != Some(Kind::Grant) {
+            let page = self.inner.sessions.list(&mut store, access, after, now).await?;
+            (export.sessions, export.next) = (page.sessions, page.next);
+            after = None;
+        }
+        if export.next.is_none() {
+            let page = self.inner.grants.list(&mut store, access, after, now).await?;
+            (export.agents, export.next) = (page.agents, page.next);
+        }
+        Ok(export)
     }
 
     /// The erasure of `account`, the account of `access`. It needs a fresh user verification, and it cannot be undone. Its

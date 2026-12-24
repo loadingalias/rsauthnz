@@ -513,10 +513,10 @@ fn provider_link_requires_fresh_verification_and_handles_a_nonce_and_a_rotated_k
         assert_eq!((calls.tokens, calls.keys), (2, 2));
     }
     let links = site.send(&mut browser, "GET", "/provider/links", b"");
-    assert_eq!(
-        links.body(),
-        br#"{"links":[{"issuer":"https://a.example","subject":"user"}]}"#
-    );
+    let item = r#""links":[{"issuer":"https://a.example","subject":"user"}]"#;
+    assert_eq!(links.body(), format!("{{{item}}}").as_bytes());
+    let export = site.post(&mut browser, "/account/export", b"{}");
+    assert!(export.contains(item), "{export}");
     let link = br#"{"issuer":"https://a.example","subject":"user"}"#;
     site.seconds.fetch_add(301, Ordering::SeqCst);
     assert_eq!(
