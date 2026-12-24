@@ -82,9 +82,7 @@ impl Client {
             let mut bytes = Vec::new();
             while let Some(chunk) = body.data().await {
                 let chunk = chunk?;
-                (chunk.len() <= ANSWER_BYTES_MAX - bytes.len())
-                    .then_some(())
-                    .ok_or("the answer is too long")?;
+                (chunk.len() <= ANSWER_BYTES_MAX - bytes.len()).ok_or("the answer is too long")?;
                 bytes.extend_from_slice(&chunk);
                 body.flow_control().release_capacity(chunk.len())?;
             }
@@ -127,11 +125,7 @@ fn object(members: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
 
 /// Refuses an answer of the bank to `what` that is not `200 OK`.
 fn accepted(status: StatusCode, what: &str) -> Result<(), Error> {
-    if status == StatusCode::OK {
-        Ok(())
-    } else {
-        Err(format!("the bank refused {what} ({status})").into())
-    }
+    (status == StatusCode::OK).ok_or_else(|| format!("the bank refused {what} ({status})").into())
 }
 
 /// The base64url text of `bytes`.
@@ -188,9 +182,7 @@ impl Agent {
         mut random: ChaCha20Rng,
         clock: Clock,
     ) -> Result<Self, Error> {
-        (!directory.exists())
-            .then_some(())
-            .ok_or("the agent directory exists: give a new one")?;
+        (!directory.exists()).ok_or("the agent directory exists: give a new one")?;
         let keys = Keys::open(directory, KEY_FILE, &mut random).await;
         let keys = keys.map_err(|error| error.to_string())?;
         let key = base64url(&keys.handle.public_key())?;
@@ -309,9 +301,7 @@ impl Agent {
         for _ in 0..polls {
             let body = object(&[("instance", instance)])?;
             let (status, answer) = self.client.post("/approvals/status", body).await?;
-            (status == StatusCode::OK)
-                .then_some(())
-                .ok_or("the approval ended: ask again")?;
+            (status == StatusCode::OK).ok_or("the approval ended: ask again")?;
             let [state] = strings(&answer, ["status"]).ok_or("the answer has no status")?;
             match &*state {
                 "approved" => return Ok(()),

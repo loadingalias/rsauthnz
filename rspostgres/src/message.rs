@@ -112,6 +112,6 @@ impl<'a> Reader<'a> {
 
     /// Refuses unless the body ended.
     pub(crate) fn end(self) -> Result<(), Error> {
-        self.0.is_empty().then_some(()).ok_or(Error::Protocol)
+        self.0.is_empty().ok_or(Error::Protocol)
     }
 }

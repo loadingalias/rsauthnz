@@ -226,11 +226,8 @@ impl Repo {
         {
             return Err(Failure::new(format!("{}: {error}", profiles.display())));
         }
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(Failure::new(format!("portable failed: {}", failed.join(", "))))
-        }
+        let failure = || Failure::new(format!("portable failed: {}", failed.join(", ")));
+        failed.is_empty().ok_or_else(failure)
     }
 }
 

@@ -184,7 +184,7 @@ fn bytes(text: &str) -> Result<Vec<u8>, String> {
 
 /// `Ok(())` when `holds`, or the cause `cause`.
 fn expect(holds: bool, cause: impl FnOnce() -> String) -> Result<(), String> {
-    holds.then_some(()).ok_or_else(cause)
+    holds.ok_or_else(cause)
 }
 
 /// Each deterministic vector decodes to its value, and the value and the decoded value encode to the vector.

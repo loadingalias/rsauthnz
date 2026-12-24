@@ -110,12 +110,8 @@ impl Authorization {
     pub async fn finish(self, client: &mut Client) -> Result<String, Error> {
         let deadline = tokio::time::Instant::now() + agent::ENROLLMENT_TIME;
         let query = loopback::receive(self.listener, CALLBACK, deadline).await?;
-        (parameter(&query, "state") == Some(&self.state))
-            .then_some(())
-            .ok_or("the redirect has another state")?;
-        (parameter(&query, "iss") == Some(&encode(ORIGIN)))
-            .then_some(())
-            .ok_or("the redirect comes from another issuer")?;
+        (parameter(&query, "state") == Some(&self.state)).ok_or("the redirect has another state")?;
+        (parameter(&query, "iss") == Some(&encode(ORIGIN))).ok_or("the redirect comes from another issuer")?;
         let code = parameter(&query, "code").ok_or("the nurse declined the assistant")?;
         let form = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={ASSISTANT}&code_verifier={}\

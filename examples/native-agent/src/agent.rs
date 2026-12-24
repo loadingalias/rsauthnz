@@ -179,9 +179,7 @@ impl Client {
             let mut bytes = Vec::new();
             while let Some(chunk) = body.data().await {
                 let chunk = chunk?;
-                (chunk.len() <= ANSWER_BYTES_MAX - bytes.len())
-                    .then_some(())
-                    .ok_or("the answer is too long")?;
+                (chunk.len() <= ANSWER_BYTES_MAX - bytes.len()).ok_or("the answer is too long")?;
                 bytes.extend_from_slice(&chunk);
                 body.flow_control().release_capacity(chunk.len())?;
             }
@@ -249,9 +247,7 @@ impl Enrollment {
     ///
     /// A directory that exists, and the errors of custody and of the record.
     pub async fn start(directory: &Path, client: &mut Client, random: &mut ChaCha20Rng) -> Result<Self, Error> {
-        (!directory.exists())
-            .then_some(())
-            .ok_or("the agent directory exists: give a new one")?;
+        (!directory.exists()).ok_or("the agent directory exists: give a new one")?;
         let keys = Keys::open(directory, KEY_FILE, random).await;
         let keys = keys.map_err(|error| error.to_string())?;
         let listener = TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).await?;

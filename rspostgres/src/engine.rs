@@ -236,7 +236,7 @@ impl Engine {
 
     fn idle(&self) -> Result<(), Error> {
         let idle = matches!(self.state, State::Open) && self.exchange.is_none() && self.outcome.is_none();
-        idle.then_some(()).ok_or(Error::Closed)
+        idle.ok_or(Error::Closed)
     }
 
     fn start_exchange(&mut self, kind: Kind, out: &[u8]) {

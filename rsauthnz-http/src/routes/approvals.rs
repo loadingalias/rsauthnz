@@ -360,10 +360,7 @@ impl ApprovalBody {
                 }
             });
         }
-        self.values
-            .is_empty()
-            .then_some(())
-            .ok_or_else(|| index(ordered.len()))?;
+        self.values.is_empty().ok_or_else(|| index(ordered.len()))?;
         Operation::new(declared, ordered)
     }
 }

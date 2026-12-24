@@ -136,9 +136,7 @@ async fn prove(record: &HealthRecord, link: &mut Link, challenge: Challenge<'_>)
     };
     let (len, rest) = proof.split_first_chunk::<4>().ok_or("a proof frame with no length")?;
     let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| "a credential that is too long")?;
-    (len <= credential::MAX_BYTES)
-        .then_some(())
-        .ok_or("a credential that is too long")?;
+    (len <= credential::MAX_BYTES).ok_or("a credential that is too long")?;
     let (credential, signature) = rest.split_at_checked(len).ok_or("a proof frame that ends early")?;
     let auth = record.routes().auth();
     let connection = Tls(link.stream());
@@ -157,9 +155,7 @@ async fn vitals(record: &HealthRecord, session: &Session, reading: &[u8]) -> Res
         .iter()
         .any(|(ward, patients)| *ward == name && patients.contains(&patient.as_str()));
     let measure = |text: &str| (1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
-    (known && measure(&pulse) && measure(&spo2))
-        .then_some(())
-        .ok_or_else(refuse)?;
+    (known && measure(&pulse) && measure(&spo2)).ok_or_else(refuse)?;
     let auth = record.routes().auth();
     let scope = auth.native_agent(session, &action(VITALS_RECORD), &resource).await;
     let scope = scope.map_err(|error| error.to_string())?;

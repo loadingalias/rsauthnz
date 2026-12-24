@@ -307,7 +307,6 @@ impl Link {
             match self.stream.next(self.now())? {
                 Some(Part::Data(part)) => {
                     (self.received.len() + part.bytes().len() <= 4 + FRAME_BYTES_MAX)
-                        .then_some(())
                         .ok_or("a frame of the peer is too long")?;
                     self.received.extend_from_slice(part.bytes());
                 }
@@ -326,7 +325,6 @@ impl Link {
         let len = usize::try_from(u32::from_be_bytes(*len))?;
         (1..=FRAME_BYTES_MAX)
             .contains(&len)
-            .then_some(())
             .ok_or("a frame of the peer has no valid length")?;
         let Some(frame) = rest.get(..len) else {
             return Ok(None);

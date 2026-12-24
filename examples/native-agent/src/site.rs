@@ -282,9 +282,7 @@ impl HealthRecord {
         let resource = ward(&dose.ward).ok_or(Problem::Recovery(Recovery::Refuse))?;
         let scope = self.routes.agent(&request, &action(DOSE_RECORD), &resource).await?;
         // A chart never drops a dose, so a full chart refuses a new one before its commit.
-        (self.chart().doses(&dose.ward) < DOSES_MAX)
-            .then_some(())
-            .ok_or(Problem::Recovery(Recovery::Refuse))?;
+        (self.chart().doses(&dose.ward) < DOSES_MAX).ok_or(Problem::Recovery(Recovery::Refuse))?;
         let proposal = proposal(&scope, &dose, self.routes.auth().now())?;
         let record = self.clone();
         let task = tokio::spawn(async move {

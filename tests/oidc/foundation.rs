@@ -150,9 +150,7 @@ impl Host {
             socket.write_all(&output).map_err(failed)?;
             output.clear();
             if presented.is_none() && !client.is_handshaking() {
-                (calls.load(Ordering::Relaxed) == 1)
-                    .then_some(())
-                    .ok_or(FetchError::TlsIdentity)?;
+                (calls.load(Ordering::Relaxed) == 1).ok_or(FetchError::TlsIdentity)?;
                 let leaf = Presented::new(identity.certificate()).expect("presented leaf");
                 let bytes = request.take().expect("one request")(leaf)?;
                 client.write(bytes.as_slice().into(), &mut output).expect("request");
