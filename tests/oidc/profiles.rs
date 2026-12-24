@@ -373,7 +373,7 @@ fn github_commits_once_with_no_fresh_verification_or_plaintext_token_residue() {
                     assert_eq!(request.authorization(), b"Bearer opaque-provider-credential");
                     br#"{"id":456,"login":"alice"}"#
                 }
-                ProviderRequest::Get(_) => panic!("no discovery"),
+                ProviderRequest::Get(_) | ProviderRequest::Api(..) => panic!("unexpected request"),
             };
             Box::pin(async move { Ok(ProviderReply::new(200, body.to_vec(), None)) })
         })

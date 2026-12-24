@@ -23,10 +23,16 @@ use crate::jose::{self, dpop};
 use crate::passkey;
 use crate::time::Reading;
 
+/// The most bytes of the body of an [`ApiCall`], and of its answer.
+pub const API_BYTES_MAX: usize = 1024 * 1024;
+
 const SCOPES_MAX: usize = 32;
 /// The lifetime of an access token whose response has no `expires_in`.
 const ACCESS_LIFETIME_DEFAULT_SECS: u64 = 300;
 const METHOD_BYTES_MAX: usize = 32;
+/// The scopes that give claims and tokens, but no API access. Microsoft Entra leaves `offline_access` out of its reply,
+/// and adds `profile` and `email`.
+const OPENID_SCOPES: [&str; 4] = ["openid", "profile", "email", "offline_access"];
 
 pub(super) struct Profile {
     origin: Box<str>,
@@ -112,15 +118,6 @@ pub(super) fn request_scope(scopes: &[&str]) -> Box<str> {
     [&["openid"], scopes].concat().join(" ").into()
 }
 
-/// RFC 9449 section 8 requires one or more NQCHAR bytes.
-pub(super) fn check_nonce(nonce: &str) -> Result<(), Error> {
-    ((1..=NONCE_BYTES_MAX).contains(&nonce.len())
-        && nonce
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\'))
-    .ok_or(Error::Token)
-}
-
 #[derive(Default)]
 pub(super) struct Reply<'a> {
     pub(super) id_token: Option<Str<'a>>,
@@ -194,10 +191,14 @@ impl<'a> Reply<'a> {
         old: Option<&[u8]>,
     ) -> Result<Tokens, Error> {
         if let Some(granted) = &self.scope {
-            // Refuse a changed set, including a different set after a refresh. Scope order has no meaning.
-            (scope.split(' ').count() == granted.split(' ').count()
-                && scope.split(' ').all(|want| granted.split(' ').any(|got| got == want)))
-            .ok_or(Error::Api)?;
+            // Refuse a changed set of API scopes, including a different set after a refresh. Their order has no meaning.
+            let [wanted, granted] = [scope, granted.as_str()].map(|scopes| {
+                let scopes = scopes.split_ascii_whitespace();
+                let mut api: Vec<_> = scopes.filter(|scope| !OPENID_SCOPES.contains(scope)).collect();
+                api.sort_unstable();
+                api
+            });
+            (wanted == granted).ok_or(Error::Api)?;
         }
         // RFC 6749 section 5.1 makes `expires_in` optional. Assume a short life, so a refresh or consent follows soon.
         let age = self.expires.unwrap_or(ACCESS_LIFETIME_DEFAULT_SECS);
@@ -275,6 +276,12 @@ impl Issuer {
         self.api.as_ref().ok_or(Error::Api)
     }
 
+    /// The registered origin of the provider API, or `None` with no registration.
+    #[must_use]
+    pub fn api_origin(&self) -> Option<&str> {
+        self.api.as_ref().map(|api| &*api.origin)
+    }
+
     pub(super) async fn proof(
         &self,
         endpoints: &Endpoints,
@@ -285,6 +292,11 @@ impl Issuer {
         random: &mut ChaCha20Rng,
     ) -> Result<Option<String>, Error> {
         let Some(key) = &self.client.dpop else { return Ok(None) };
+        // RFC 9449 section 8 requires one or more NQCHAR bytes.
+        let valid = |byte: u8| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\');
+        nonce
+            .is_none_or(|nonce| (1..=NONCE_BYTES_MAX).contains(&nonce.len()) && nonce.bytes().all(valid))
+            .ok_or(Error::Token)?;
         let name = endpoints.dpop.ok_or(Error::Config)?;
         let proof = dpop::sign(custody, key, name, target, nonce, now, random).await;
         proof.map(Some).map_err(|error| match error {
@@ -296,6 +308,7 @@ impl Issuer {
     pub(crate) async fn refresh_request(
         &self,
         tokens: &Tokens,
+        nonce: Option<&str>,
         custody: &dyn Custody,
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -309,7 +322,7 @@ impl Issuer {
             form.pair("refresh_token", ascii(refresh));
             SecretVec::from_vec(form.into_string().into_bytes())
         });
-        self.token_request(&endpoints, &form, None, custody, now, random).await
+        self.token_request(&endpoints, &form, nonce, custody, now, random).await
     }
 
     pub(crate) fn refreshed(&self, tokens: &Tokens, body: &[u8], sent: Duration) -> Result<Tokens, Error> {
@@ -327,16 +340,18 @@ impl Issuer {
         random: &mut ChaCha20Rng,
     ) -> Result<ApiRequest, Error> {
         let (method, url, nonce) = target;
-        let origin = &self.api()?.origin;
+        let path = url.strip_prefix(&*self.api()?.origin).ok_or(Error::Api)?;
+        let path = path.split('?').next().unwrap_or_default();
+        // TRACE returns the request with its token. A client can resolve a dot segment after a person approved the URL.
+        let dots = |part: &str| matches!(&*part.to_ascii_lowercase().replace("%2e", "."), "." | "..");
         ((1..=METHOD_BYTES_MAX).contains(&method.len())
             && method.bytes().all(|b| b.is_ascii_uppercase())
+            && !matches!(method, "TRACE" | "CONNECT")
             && url.len() <= CONFIG_BYTES_MAX
-            && url.strip_prefix(&**origin).is_some_and(|path| path.starts_with('/'))
+            && path.starts_with('/')
+            && !path.split('/').any(dots)
             && url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'#')))
         .ok_or(Error::Api)?;
-        if let Some(nonce) = nonce {
-            check_nonce(nonce)?;
-        }
         let grant = tokens.grant(self)?;
         (now.latest()? < grant.end).ok_or(Error::AccessExpired)?;
         let endpoints = self.endpoints(now)?;
@@ -355,6 +370,26 @@ impl Issuer {
             dpop,
             end: grant.end,
         })
+    }
+}
+
+/// One call of a provider API for an agent ([`Auth::provider_call`](crate::auth::Auth::provider_call)).
+#[derive(Clone, Copy)]
+pub struct ApiCall<'a> {
+    /// The HTTP method in uppercase.
+    pub method: &'a str,
+    /// The complete address at the registered origin.
+    pub url: &'a str,
+    /// The name of each field in lowercase, and its value. The host adds the `Authorization` and `DPoP` fields of the
+    /// [`ApiRequest`].
+    pub fields: &'a [(&'a str, &'a str)],
+    /// The body, of at most [`API_BYTES_MAX`] bytes.
+    pub body: &'a [u8],
+}
+
+impl fmt::Debug for ApiCall<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiCall(..)")
     }
 }
 
@@ -391,6 +426,22 @@ impl ApiRequest {
     #[must_use]
     pub fn dpop(&self) -> Option<&str> {
         self.dpop.as_deref()
+    }
+
+    /// Whether the text `bytes` repeats the access token as a value, such as an echo of the request. It finds no
+    /// encoded token. An agent can choose the text, so the time of a comparison tells nothing about the token.
+    pub(crate) fn echoed(&self, bytes: &[u8]) -> bool {
+        let token = self
+            .authorization
+            .as_bytes()
+            .split(|b| *b == b' ')
+            .next_back()
+            .unwrap_or_default();
+        let digest = crypto::sha256(token);
+        bytes
+            .split(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'&' | b',' | b';' | b'\\'))
+            .filter_map(|run| run.get(run.len().checked_sub(token.len())?..))
+            .any(|end| crypto::digest_eq(&crypto::sha256(end), &digest))
     }
 }
 

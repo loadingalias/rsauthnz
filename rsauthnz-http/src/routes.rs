@@ -20,6 +20,7 @@
 //! | `POST /provider/backchannel-logout/{name}` | The form field `logout_token` | `200` on completion or `400` on refusal |
 //! | `GET /provider/links` | | `{"links":[{"issuer","subject"}]}` of this account |
 //! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
+//! | Each method on `/provider/api/{name}/{path}` | The body of an agent, of at most [`API_BYTES_MAX`](rsauthnz::oidc::API_BYTES_MAX) bytes | The answer of the provider API at `{path}` with the connection of the owner ([`Auth::provider_call`]) and `Proxy-Status`. When the call needs an approval, `202` with `{"instance","expires","page"}`: call again with the field `Approval-Instance` |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 //! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 //! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the sessions of the account, each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |
@@ -122,6 +123,7 @@ use rsauthnz::cbor::Value;
 use rsauthnz::client::Client;
 use rsauthnz::custody;
 use rsauthnz::evidence::Backup;
+use rsauthnz::oidc;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{Access, Issued, Session};
@@ -236,6 +238,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/provider/links" if get => self.provider_links(&request).await,
             "/provider/unlink" => self.unlink_provider(&request).await,
             path if path.starts_with(providers::CALLBACK) => self.provider_callback(&request).await,
+            path if path.starts_with(providers::API) => self.provider_api(&request).await,
             "/rsauthnz-approval.js" if get => Ok(approval_component()),
             "/sign-up/options" => self.sign_up_options(&request).await,
             "/sign-up/finish" => self.sign_up(&request).await,
@@ -679,16 +682,17 @@ impl<S: Store + Journal + Clone> Routes<S> {
 }
 
 /// The problem of a refusal of an [`Auth`], for a route of the application: [`Problem::Busy`] for an overload, an
-/// early sign-in, a custody that cannot serve now, and a key set or a snapshot of workload trust that the server
-/// cannot use now, [`Problem::SignedOut`]
-/// with [`SESSION`] for a session that does not serve, and else the recovery of the error.
+/// early sign-in, a custody that cannot serve now, a key set or a snapshot of workload trust that the server cannot use
+/// now, and a provider token that another call refreshes, [`Problem::SignedOut`] with [`SESSION`] for a session that
+/// does not serve, and else the recovery of the error.
 pub fn problem<E>(error: auth::Error<E>) -> Problem {
     match error {
         auth::Error::Overload
         | auth::Error::Early(_)
         | auth::Error::Trust(_)
         | auth::Error::Custody(custody::Error::Unavailable)
-        | auth::Error::Agent(agent::Error::Trust(_)) => Problem::Busy,
+        | auth::Error::Agent(agent::Error::Trust(_))
+        | auth::Error::Provider(oidc::Error::Refreshing) => Problem::Busy,
         auth::Error::SignedOut => Problem::SignedOut(SESSION),
         error => Problem::from(error),
     }

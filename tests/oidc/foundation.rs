@@ -171,6 +171,7 @@ impl Host {
         let (status, body, nonce) = match request {
             ProviderRequest::Get(url) => self.call("GET", [url.as_bytes(), &[], &[], &[]]),
             ProviderRequest::UserInfo(get) => self.call("GET", [get.url().as_bytes(), get.authorization(), &[], &[]]),
+            ProviderRequest::Api(..) => return Err(FetchError::Transport),
             ProviderRequest::Post(post) => {
                 let auth = post.authorization().unwrap_or_default();
                 let dpop = post.dpop().unwrap_or_default().as_bytes();

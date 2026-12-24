@@ -677,8 +677,8 @@ impl Exporter {
                     (Kind::of(key) == Some(kind) && ordered).ok_or(Error::Binding)?;
                     (record.data.len() <= self.limits.bytes).ok_or(Error::RecordBytes)?;
                     self.after = Some(key.clone());
-                    // A reservation has no token and cannot accept a reply at the destination.
-                    if kind != Kind::ProviderTokens || !record.data.is_empty() {
+                    // A reservation has only its end. It has no token and cannot accept a reply at the destination.
+                    if kind != Kind::ProviderTokens || record.data.len() > size_of::<u64>() {
                         let item = record_item(key, record);
                         self.tally(kind).add(&item);
                         out.extend(item);

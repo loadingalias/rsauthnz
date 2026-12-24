@@ -24,7 +24,7 @@ use rsauthnz::transition::Key;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
 
-use super::{A, B, Browser, Builder, FORM, Passkey, Provider, QUERY, SIGN_UP, Site, builder, ready};
+use super::{A, B, Browser, Builder, FORM, GOOGLE, Passkey, Provider, QUERY, SIGN_UP, Site, builder, ready};
 use crate::{Kept, person};
 
 pub(super) const ACCESS: &str = "77fV0pUT8nGW4RT8KSgq1aMe";
@@ -36,8 +36,10 @@ fn with_api(builder: Builder) -> Builder {
     builder
         .provider_api(A, ORIGIN, &["invoices", "profile"])
         .expect("DPoP API profile")
-        .provider_api(B, ORIGIN, &["invoices"])
+        .provider_api(B, ORIGIN, &["invoices", "offline_access", "refunds"])
         .expect("bearer API profile")
+        .provider_api(GOOGLE, ORIGIN, &["invoices"])
+        .expect("Google API profile")
 }
 
 fn site() -> (Site, Arc<Mutex<Provider>>, std::path::PathBuf) {
@@ -75,8 +77,21 @@ fn linked(site: &Site, host: &Mutex<Provider>, issuer: &str) {
 }
 
 fn login(site: &Site, host: &Mutex<Provider>, issuer: &str, action: ProviderAction<'_>) -> Opened {
+    attempt(site, host, issuer, action).expect("finish the code flow")
+}
+
+/// The session of a code flow, or the refusal of the reply of the provider.
+fn attempt(
+    site: &Site,
+    host: &Mutex<Provider>,
+    issuer: &str,
+    action: ProviderAction<'_>,
+) -> Result<Opened, oidc::Error> {
     let auth = site.routes.auth();
-    let api = matches!(&action, ProviderAction::Api(_));
+    let (scope, prompt) = match &action {
+        ProviderAction::Api(scopes) => (format!("scope=openid+{}&", scopes.join("+")), "prompt=consent"),
+        _ => ("scope=openid&".into(), ""),
+    };
     let start = ready(auth.provider_start(issuer, action)).expect("start a code flow");
     let data;
     let (path, callback) = if issuer == A {
@@ -86,21 +101,22 @@ fn login(site: &Site, host: &Mutex<Provider>, issuer: &str, action: ProviderActi
         );
         (QUERY, Callback::Query(&data))
     } else {
-        if api {
-            assert!(start.address.contains("scope=openid+invoices&") && start.address.contains("prompt=consent"));
-        }
+        assert!(start.address.contains(&scope) && start.address.contains(prompt));
         data = host.lock().expect("provider lock").authorize(&start.address);
         (FORM, Callback::Form(data.as_bytes()))
     };
-    ready(auth.provider_finish(
+    match ready(auth.provider_finish(
         &format!("{}{path}", crate::ORIGIN),
         callback,
         &start.binding,
         None,
         Client::UNKNOWN,
-    ))
-    .expect("finish the code flow")
-    .expect("a sign-in opens a session")
+    )) {
+        Err(Error::Provider(error)) => Err(error),
+        opened => Ok(opened
+            .expect("finish the code flow")
+            .expect("a sign-in opens a session")),
+    }
 }
 
 fn account(auth: &Auth<Memory>, opened: &Opened) -> (Access, Link) {
@@ -214,6 +230,41 @@ fn api_consent_seals_the_grant_and_unlink_ends_access() {
     assert!(records(auth).is_empty());
 }
 
+/// Contract: a grant needs exactly the API scopes of the consent. Microsoft Entra leaves `offline_access` out of its
+/// reply, and adds `profile` and `email`. A person can take one scope back during the consent.
+#[test]
+fn a_grant_needs_each_api_scope_of_the_consent_and_no_other() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, B);
+    let attempt = |scope| {
+        host.lock().unwrap().scope = Some(scope);
+        let scopes = ["offline_access", "invoices", "refunds"];
+        attempt(&site, &host, B, ProviderAction::Api(&scopes))
+    };
+    for scope in ["openid offline_access invoices", "invoices refunds admin"] {
+        assert!(matches!(attempt(scope), Err(oidc::Error::Api)), "{scope}");
+        assert!(records(site.routes.auth()).is_empty());
+    }
+    attempt("email refunds openid profile invoices").expect("a grant");
+    assert_eq!(records(site.routes.auth()).len(), 1);
+}
+
+/// Contract: an API sign-in asks Google for a refresh token, so the access lasts after the first token. Google gives a
+/// refresh token only for `access_type=offline`.
+#[test]
+fn an_api_sign_in_asks_google_for_a_refresh_token() {
+    let (site, _, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    let start = ready(
+        site.routes
+            .auth()
+            .provider_start(GOOGLE, ProviderAction::Api(&["invoices"])),
+    )
+    .unwrap();
+    assert!(start.address.contains("&access_type=offline"), "{}", start.address);
+}
+
 #[test]
 fn full_recovery_ends_provider_grants_even_for_the_new_session() {
     let (site, host, dir) = site();
@@ -238,11 +289,12 @@ fn full_recovery_ends_provider_grants_even_for_the_new_session() {
     let (access, account) = ready(auth.session(opened.session.identifier())).unwrap();
     assert!(ready(auth.provider_links(&account)).unwrap().is_empty());
     ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap_err();
-    assert!(ready(auth.refresh_provider(&access, &link)).is_err());
     assert!(records(auth).is_empty());
     assert_eq!(host.lock().unwrap().refreshes, 0);
 }
 
+/// Contract: one request refreshes an expired token. A request during the refresh waits, and after a minute with no
+/// reply the grant needs new consent. An unlink refuses the late reply.
 #[test]
 fn one_refresh_can_start_and_an_unlink_refuses_its_late_reply() {
     let (site, host, dir) = site();
@@ -251,25 +303,30 @@ fn one_refresh_can_start_and_an_unlink_refuses_its_late_reply() {
     let auth = site.routes.auth();
     let opened = login(&site, &host, A, ProviderAction::Api(&["invoices"]));
     let (access, link) = account(auth, &opened);
+    let request = || auth.provider_request(&access, &link, "GET", URL, None);
+    site.seconds.fetch_add(60, Ordering::SeqCst);
     host.lock().unwrap().delay_next_reply = true;
-    let mut first = core::pin::pin!(auth.refresh_provider(&access, &link));
+    let mut first = core::pin::pin!(request());
     assert!(
         first
             .as_mut()
             .poll(&mut core::task::Context::from_waker(core::task::Waker::noop()))
             .is_pending()
     );
-    assert_eq!(host.lock().unwrap().refreshes, 1);
     assert!(matches!(
-        ready(auth.refresh_provider(&access, &link)),
-        Err(Error::Provider(oidc::Error::Consent))
+        ready(request()),
+        Err(Error::Provider(oidc::Error::Refreshing))
     ));
-    assert_eq!(host.lock().unwrap().refreshes, 1);
+    site.seconds.fetch_add(60, Ordering::SeqCst);
+    assert!(matches!(ready(request()), Err(Error::Provider(oidc::Error::Consent))));
+    assert_eq!(host.lock().unwrap().refreshes, 0);
     ready(auth.unlink_provider(&access, &link)).unwrap();
-    assert!(ready(first).is_err());
+    ready(first).unwrap_err();
     assert!(records(auth).is_empty());
 }
 
+/// Contract: a request with an expired token refreshes it once, also when the provider asks for a DPoP nonce. A lost
+/// reply never repeats the refresh, and the grant needs new consent.
 #[test]
 fn dpop_binds_the_access_token_and_a_lost_refresh_cannot_repeat() {
     let (site, host, dir) = site();
@@ -297,21 +354,12 @@ fn dpop_binds_the_access_token_and_a_lost_refresh_cannot_repeat() {
     };
     let key = prove(ACCESS);
     site.seconds.fetch_add(60, Ordering::SeqCst);
-    assert!(matches!(
-        ready(auth.provider_request(&access, &link, "GET", URL, None)),
-        Err(Error::Provider(oidc::Error::AccessExpired))
-    ));
-    ready(auth.refresh_provider(&access, &link)).unwrap();
     assert_eq!(prove("rotated"), key);
-    assert!(matches!(
-        ready(auth.refresh_provider(&access, &link)),
-        Err(Error::Provider(oidc::Error::RefreshUnknown))
-    ));
-    assert!(matches!(
-        ready(auth.refresh_provider(&access, &link)),
-        Err(Error::Provider(oidc::Error::Consent))
-    ));
-    ready(auth.provider_request(&access, &link, "GET", URL, None)).unwrap_err();
+    let request = || ready(auth.provider_request(&access, &link, "GET", URL, None));
+    site.seconds.fetch_add(60, Ordering::SeqCst);
+    assert!(matches!(request(), Err(Error::Provider(oidc::Error::RefreshUnknown))));
+    site.seconds.fetch_add(60, Ordering::SeqCst);
+    assert!(matches!(request(), Err(Error::Provider(oidc::Error::Consent))));
     assert_eq!(host.lock().unwrap().refreshes, 2);
 }
 

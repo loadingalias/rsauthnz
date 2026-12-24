@@ -10,6 +10,8 @@ use rscrypto::SecretVec;
 
 use super::{Auth, Builder, Error, SignUp, authority, manage, site_id};
 use crate::account::{Account, FRESH_MAX, Fresh, Link, Name};
+use crate::approval::{self, Field, FieldKind, FieldValue, Instance, InstanceId, Operation, Type};
+use crate::authz::Granted;
 use crate::cbor::Value;
 use crate::client::Client;
 use crate::custody::Custody;
@@ -22,6 +24,34 @@ use crate::store::{self, Journal, Kind, Store};
 use crate::time::Reading;
 use crate::transition::{Audit, Dependency, OperationId, Outcome, Proposal, Recovery};
 
+/// The namespace of the provider calls of agents ([`Auth::provider_call`]). A permission has the HTTP method as its
+/// action, such as `rsauthnz.provider:GET`, and the issuer as its resource, such as
+/// `rsauthnz.provider:https://accounts.google.com`. The unit of its budget is `rsauthnz.provider:call`.
+pub const PROVIDER: &str = "rsauthnz.provider";
+
+/// The fields of an agent that a provider API receives. No other field can change the method or the authorization.
+const REQUEST_FIELDS: [&str; 7] = [
+    "accept",
+    "content-type",
+    "idempotency-key",
+    "if-match",
+    "if-none-match",
+    "prefer",
+    "range",
+];
+
+/// The fields of a provider API that an agent receives, with each name that contains `ratelimit`.
+const REPLY_FIELDS: [&str; 8] = [
+    "content-range",
+    "content-type",
+    "etag",
+    "last-modified",
+    "link",
+    "location",
+    "preference-applied",
+    "retry-after",
+];
+
 /// One HTTPS request to an identity provider. Use no cookies, redirects or automatic retries.
 #[derive(Debug)]
 pub enum ProviderRequest<'a> {
@@ -31,11 +61,16 @@ pub enum ProviderRequest<'a> {
     Post(&'a oidc::Request),
     /// Send one HTTPS GET to `url()` with `authorization()`. Ask for JSON. Never forward the header.
     UserInfo(&'a oidc::UserInfo<'a>),
+    /// Send the call with the headers of the request, and give the fields of the reply with
+    /// [`ProviderReply::with_fields`]. Stop at [`API_BYTES_MAX`](oidc::API_BYTES_MAX) bytes of the reply. Add a field
+    /// that the API needs, such as its version.
+    Api(&'a oidc::ApiCall<'a>, &'a oidc::ApiRequest),
 }
 
 /// The complete response of a provider. A token response can contain secrets.
 pub struct ProviderReply {
     status: u16,
+    fields: Vec<(String, String)>,
     body: SecretVec,
     nonce: Option<String>,
     presented: Option<oidc::Presented>,
@@ -50,10 +85,44 @@ impl ProviderReply {
     pub fn new(status: u16, body: Vec<u8>, nonce: Option<String>) -> Self {
         Self {
             status,
+            fields: Vec::new(),
             body: SecretVec::from_vec(body),
             nonce,
             presented: None,
         }
+    }
+
+    /// Give the fields of the reply to a [`ProviderRequest::Api`], each name in lowercase. The reply keeps only the
+    /// fields that an agent receives: the type, the range, the version, the links, the location and the rate limit.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn with_fields<'a>(mut self, fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let kept = fields
+            .into_iter()
+            .filter(|(name, _)| REPLY_FIELDS.contains(name) || name.contains("ratelimit"));
+        self.fields = kept.map(|(name, value)| (name.into(), value.into())).collect();
+        self
+    }
+
+    /// The HTTP status.
+    #[must_use]
+    pub const fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The fields that [`Self::with_fields`] kept.
+    #[must_use]
+    pub fn fields(&self) -> &[(String, String)] {
+        &self.fields
+    }
+
+    /// The complete body.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn into_body(self) -> Vec<u8> {
+        self.body.into_unprotected_vec()
     }
 
     /// Report the actual client certificate on the TLS connection that gave this reply.
@@ -80,6 +149,16 @@ impl fmt::Debug for ProviderReply {
             .field("status", &self.status)
             .finish_non_exhaustive()
     }
+}
+
+/// The outcome of [`Auth::provider_call`].
+#[derive(Debug)]
+pub enum ProviderAnswer {
+    /// The complete reply of the provider API. A reply that repeats the provider token is an error.
+    Reply(ProviderReply),
+    /// The call needs the approval of the owner. Send them to [`Auth::approval_page`]. Then call again with the
+    /// identity of this instance.
+    Approval(Box<Instance>),
 }
 
 /// One bounded request of the host. Its deadline includes the body.
@@ -151,6 +230,7 @@ impl Builder {
 
     /// Allow scoped provider API sign-in for this issuer. Register one HTTPS origin without a path.
     /// Each of up to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`.
+    /// For a refresh token, register `offline_access` at Microsoft Entra, Okta or Auth0. Google needs no scope for it.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -213,6 +293,14 @@ impl fmt::Debug for ProviderStart {
 }
 
 impl Providers {
+    /// Send a request that can have an effect. A lost reply gives `lost`: the provider can have received the request.
+    async fn once(&self, request: ProviderRequest<'_>, lost: oidc::Error) -> Result<ProviderReply, oidc::Error> {
+        (self.send)(request).await.map_err(|error| match error {
+            FetchError::TlsIdentity => oidc::Error::Fetch(error),
+            _ => lost,
+        })
+    }
+
     async fn install(
         &self,
         fetch: oidc::Fetch,
@@ -716,6 +804,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(more)
     }
 
+    /// The version of the grant of `link`, and its tokens.
     async fn provider_tokens(
         &self,
         link: &Link,
@@ -725,6 +814,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .await
             .map_err(Error::Store)?
             .ok_or(oidc::Error::Consent)?;
+        if let Ok(end) = <[u8; 8]>::try_from(&*record.data) {
+            let refreshing = self.now().latest().map_err(oidc::Error::Time)?.as_secs() < u64::from_be_bytes(end);
+            let error = if refreshing {
+                oidc::Error::Refreshing
+            } else {
+                oidc::Error::Consent
+            };
+            return Err(error.into());
+        }
         let plain = self
             .inner
             .rp
@@ -735,30 +833,91 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok((record.version, oidc::Tokens(plain)))
     }
 
-    fn api_proposal(&self, access: &Access, link: &Link, action: &str) -> Result<Proposal, Error<<S as Store>::Error>> {
-        let key = link.token_key();
-        let mut proposal = self.inner.rp.proposal(
-            OperationId::random(&mut self.random()?),
-            access.session().account(),
-            action,
-            &Value::Bytes(key.as_bytes()),
-            self.now(),
-        )?;
-        link.gate(access, &mut proposal)?;
-        Ok(proposal)
+    /// The headers of one request to `target`: the method, the URL and a nonce. An expired access token takes one
+    /// refresh, which replaces `grant`.
+    async fn api_request(
+        &self,
+        link: &Link,
+        grant: &mut (AuthorityVersion, oidc::Tokens),
+        target: (&str, &str, Option<&str>),
+    ) -> Result<oidc::ApiRequest, Error<<S as Store>::Error>> {
+        let providers = self.identity()?;
+        let issuer = providers.rp.issuer(link.issuer()).ok_or(oidc::Error::Issuer)?;
+        providers.refresh(issuer.id(), &*self.inner.clock).await?;
+        let (keys, mut random) = (&*providers.keys, self.random()?);
+        let request = issuer
+            .api_request(&grant.1, target, keys, self.now(), &mut random)
+            .await;
+        if !matches!(request, Err(oidc::Error::AccessExpired)) {
+            return Ok(request?);
+        }
+        *grant = self.refresh_tokens(providers, issuer, link, grant).await?;
+        let request = issuer.api_request(&grant.1, target, keys, self.now(), &mut random);
+        Ok(request.await?)
+    }
+
+    /// Reserve the refresh token before the request. Only the holder of the reservation can replace the grant, so a
+    /// lost reply needs new consent. No network request holds a commit driver.
+    async fn refresh_tokens(
+        &self,
+        providers: &Providers,
+        issuer: &Issuer,
+        link: &Link,
+        (version, tokens): &(AuthorityVersion, oidc::Tokens),
+    ) -> Result<(AuthorityVersion, oidc::Tokens), Error<<S as Store>::Error>> {
+        let (keys, mut random) = (&*providers.keys, self.random()?);
+        let request = issuer.refresh_request(tokens, None, keys, self.now(), &mut random);
+        let mut request = request.await?;
+        let reserved = self.replace_tokens(link, version, None, "oidc.api.reserve").await?;
+        let sent = self.now().earliest().map_err(oidc::Error::Time)?;
+        let lost = oidc::Error::RefreshUnknown;
+        let mut reply = providers.once(ProviderRequest::Post(&request), lost).await?;
+        if request.dpop().is_some() && reply.fetched().needs_nonce() {
+            let nonce = reply.nonce.as_deref().ok_or(oidc::Error::DpopNonce)?;
+            let again = issuer.refresh_request(tokens, Some(nonce), keys, self.now(), &mut random);
+            request = again.await?;
+            reply = providers.once(ProviderRequest::Post(&request), lost).await?;
+        }
+        request.check(reply.presented)?;
+        (reply.status == 200).ok_or(oidc::Error::Consent)?;
+        let next = issuer.refreshed(tokens, reply.body.as_bytes(), sent)?;
+        let replaced = self.replace_tokens(link, &reserved, Some(&next), "oidc.api.refresh");
+        Ok((replaced.await?, next))
+    }
+
+    /// Replace the grant of `link` at the version `previous`, or reserve it with no `tokens`. The site keeps the grant,
+    /// so it is the actor. An unlink or a full recovery ends the version, and then the commit conflicts.
+    async fn replace_tokens(
+        &self,
+        link: &Link,
+        previous: &AuthorityVersion,
+        tokens: Option<&oidc::Tokens>,
+        action: &str,
+    ) -> Result<AuthorityVersion, Error<<S as Store>::Error>> {
+        let (mut slot, now) = (self.slot().await?, self.now());
+        let (_, driver, random) = slot.parts();
+        let (rp, key) = (&self.inner.rp, link.token_key());
+        let (site, request) = (Principal::Workload(site_id()), Value::Bytes(key.as_bytes()));
+        let mut proposal = rp.proposal_by(OperationId::random(random), site, action, &request, now)?;
+        let (version, plan) = rp.token_write(key, Some(previous), tokens, driver, random, &mut proposal)?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(version)
     }
 
     /// Authorize one request to the configured provider API. Supply the exact HTTP method in uppercase and the
     /// absolute HTTPS URL. Send the returned headers together and immediately. Never follow a redirect.
     /// Supply a provider nonce only for a DPoP challenge. The application owns permission for this operation.
+    /// An expired access token takes one refresh. A lost reply of the refresh requires new consent.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One keyed read, one optional signature and one
     /// commit that checks the session, account revision, link and grant. One [metadata refresh](oidc::RelyingParty::refresh).
+    /// A refresh adds two commits, one token request and one more only for a DPoP nonce challenge.
     ///
     /// # Errors
     ///
     /// [`oidc::Error::Api`] for a different origin or profile, [`oidc::Error::Consent`] for an absent grant,
-    /// [`oidc::Error::AccessExpired`] for an expired token, or a custody, storage or commit failure.
+    /// [`oidc::Error::Refreshing`] during the refresh of another call, [`oidc::Error::RefreshUnknown`] for a lost
+    /// reply of the refresh, or a custody, storage or commit failure.
     pub async fn provider_request(
         &self,
         access: &Access,
@@ -767,76 +926,108 @@ impl<S: Store + Journal + Clone> Auth<S> {
         url: &str,
         nonce: Option<&str>,
     ) -> Result<oidc::ApiRequest, Error<<S as Store>::Error>> {
-        let mut proposal = self.api_proposal(access, link, "oidc.api.use")?;
-        let providers = self.identity()?;
-        let issuer = providers.rp.issuer(link.issuer()).ok_or(oidc::Error::Issuer)?;
-        let (version, tokens) = self.provider_tokens(link).await?;
-        providers.refresh(issuer.id(), &*self.inner.clock).await?;
-        let request = issuer
-            .api_request(
-                &tokens,
-                (method, url, nonce),
-                &*providers.keys,
-                self.now(),
-                &mut self.random()?,
-            )
-            .await?;
-        proposal.read(Dependency::Version(link.token_key(), version))?;
+        let key = link.token_key();
+        let mut proposal = self.inner.rp.proposal(
+            OperationId::random(&mut self.random()?),
+            access.session().account(),
+            "oidc.api.use",
+            &Value::Bytes(key.as_bytes()),
+            self.now(),
+        )?;
+        link.gate(access, &mut proposal)?;
+        let mut grant = self.provider_tokens(link).await?;
+        let request = self.api_request(link, &mut grant, (method, url, nonce)).await?;
+        proposal.read(Dependency::Version(key, grant.0))?;
         proposal.until(request.end);
         self.slot().await?.commit(proposal, Plan::default(), self.now()).await?;
         Ok(request)
     }
 
-    async fn replace_tokens(
-        &self,
-        link: &Link,
-        previous: &AuthorityVersion,
-        tokens: Option<&oidc::Tokens>,
-        mut proposal: Proposal,
-    ) -> Result<AuthorityVersion, Error<<S as Store>::Error>> {
-        let mut slot = self.slot().await?;
-        let (_, driver, random) = slot.parts();
-        let (version, plan) =
-            self.inner
-                .rp
-                .token_write(link.token_key(), Some(previous), tokens, driver, random, &mut proposal)?;
-        slot.commit(proposal, plan, self.now()).await?;
-        Ok(version)
-    }
-
-    /// Refresh one link. Reserve its refresh token before the request. Only the holder of the reservation can
-    /// replace the grant. A lost response or an interrupted refresh requires new consent. Never retry automatically.
+    /// Call a provider API for the agent of `scope`, with the connection of its owner. The agent never receives the
+    /// provider token. The scope is the check of the request of the agent for a permission of [`PROVIDER`]: its action
+    /// names the method of `call`, and its resource names the issuer. The issuer has a [`Builder::provider_api`]
+    /// registration, and its origin starts the URL of `call`. The owner has one link with a grant at the issuer.
     ///
-    /// Cost class: [`External`](crate::limits::Class::External). One read, one [metadata refresh](oidc::RelyingParty::refresh), one
-    /// token request and two commits. No network request holds a commit driver.
+    /// The call charges one `rsauthnz.provider:call`. When the permission needs an approval, the owner sees the
+    /// method, the address and the body, which is then a text of at most 512 bytes. Give the approved instance as
+    /// `approval`. One commit takes the charge and the approval, with the agent and the method in its audit, and then
+    /// the host sends the request. The provider receives only the fields `accept`, `content-type`, `idempotency-key`,
+    /// `if-match`, `if-none-match`, `prefer` and `range` of `call`.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). The reads of the budget, the approval, the account and
+    /// at most [`LINKS_MAX`](crate::account::LINKS_MAX) links, one commit and one request, and one more only for a DPoP
+    /// nonce challenge. A refresh costs the same as in [`Self::provider_request`].
     ///
     /// # Errors
     ///
-    /// [`oidc::Error::Consent`] without a refresh token. [`oidc::Error::RefreshUnknown`] for a lost reply.
-    /// A provider refusal, a malformed reply or a changed link cannot restore the old grant.
-    pub async fn refresh_provider(&self, access: &Access, link: &Link) -> Result<(), Error<<S as Store>::Error>> {
-        let reserve = self.api_proposal(access, link, "oidc.api.reserve")?;
-        let providers = self.identity()?;
-        let issuer = providers.rp.issuer(link.issuer()).ok_or(oidc::Error::Issuer)?;
-        let (version, tokens) = self.provider_tokens(link).await?;
-        providers.refresh(issuer.id(), &*self.inner.clock).await?;
-        let request = issuer
-            .refresh_request(&tokens, &*providers.keys, self.now(), &mut self.random()?)
-            .await?;
-        let reserved = self.replace_tokens(link, &version, None, reserve).await?;
-        let sent = self.now().earliest().map_err(oidc::Error::Time)?;
-        let reply = (providers.send)(ProviderRequest::Post(&request))
-            .await
-            .map_err(|error| match error {
-                FetchError::TlsIdentity => oidc::Error::Fetch(error),
-                _ => oidc::Error::RefreshUnknown,
-            })?;
-        request.check(reply.presented)?;
-        (reply.status == 200).ok_or(oidc::Error::Consent)?;
-        let next = issuer.refreshed(&tokens, reply.body.as_bytes(), sent)?;
-        let replace = self.api_proposal(access, link, "oidc.api.refresh")?;
-        self.replace_tokens(link, &reserved, Some(&next), replace).await?;
-        Ok(())
+    /// Before the request: [`oidc::Error::Api`] for another method, issuer or origin, or a body over
+    /// [`API_BYTES_MAX`](oidc::API_BYTES_MAX), [`Error::Grant`] for a spent budget, [`Error::Approval`] for an approval
+    /// of another call, [`oidc::Error::Consent`] for no grant or two of them, [`oidc::Error::Refreshing`] during the
+    /// refresh of another call, and the errors of the commit. After it: [`oidc::Error::AnswerUnknown`]. The charge
+    /// stays, and a repeat can run the call twice.
+    pub async fn provider_call(
+        &self,
+        mut scope: Granted,
+        call: &oidc::ApiCall<'_>,
+        approval: Option<&InstanceId>,
+    ) -> Result<ProviderAnswer, Error<<S as Store>::Error>> {
+        let (action, resource) = (scope.action(), scope.resource().clone());
+        let named = [action.namespace(), resource.namespace()] == [PROVIDER; 2] && action.value() == call.method;
+        (named && call.body.len() <= oidc::API_BYTES_MAX).ok_or(oidc::Error::Api)?;
+        let fields = call.fields.iter().copied();
+        let fields: Vec<_> = fields.filter(|(name, _)| REQUEST_FIELDS.contains(name)).collect();
+        let call = oidc::ApiCall {
+            fields: &fields,
+            ..*call
+        };
+        let owner = self.inner.rp.account(&mut self.store(), scope.owner()).await?;
+        let mut grants = Vec::new();
+        for link in self.provider_links(&owner.ok_or(oidc::Error::Consent)?).await? {
+            if link.issuer() == resource.value() {
+                match self.provider_tokens(&link).await {
+                    Err(Error::Provider(oidc::Error::Consent)) => {}
+                    grant => grants.push((link, grant?)),
+                }
+            }
+        }
+        // A call names only the issuer, so with two grants it cannot name the one that the owner means.
+        let [(link, mut grant)] = <[_; 1]>::try_from(grants).map_err(|_| oidc::Error::Consent)?;
+        // The checks of the call come first, so the owner approves no call that cannot run.
+        let request = self.api_request(&link, &mut grant, (call.method, call.url, None));
+        let mut request = request.await?;
+        // The charge reads its window with the driver in hand, so the parallel calls on one driver do not conflict.
+        let mut slot = self.slot().await?;
+        let unit = Id::new(PROVIDER, "call").expect("a valid identifier");
+        self.charge(&mut scope, &unit, 1).await?;
+        if scope.needs_approval() {
+            let operation = operation(&call, unit)?;
+            let Some(id) = approval else {
+                drop(slot);
+                let instance = self.approval_request(&scope, &operation).await?;
+                return Ok(ProviderAnswer::Approval(Box::new(instance)));
+            };
+            self.approval_consume(&mut scope, id, &operation).await?;
+        }
+        let operation = OperationId::random(&mut self.random()?);
+        let mut proposal = scope.propose(operation, Value::Text(call.url), self.now())?;
+        proposal.read(Dependency::Version(link.token_key(), grant.0.clone()))?;
+        proposal.until(request.end);
+        slot.commit(proposal, Plan::default(), self.now()).await?;
+        // A slow provider must not hold a driver.
+        drop(slot);
+        let (providers, lost) = (self.identity()?, oidc::Error::AnswerUnknown);
+        let mut reply = providers.once(ProviderRequest::Api(&call, &request), lost).await?;
+        // The API ran nothing: it asks for a nonce in the proof (RFC 9449, section 9).
+        if reply.status == 401 && request.dpop().is_some() && reply.nonce.is_some() {
+            let target = (call.method, call.url, reply.nonce.as_deref());
+            request = self.api_request(&link, &mut grant, target).await?;
+            reply = providers.once(ProviderRequest::Api(&call, &request), lost).await?;
+        }
+        let mut texts = reply.fields.iter().map(|(_, value)| value.as_bytes());
+        let body = reply.body.as_bytes();
+        let leaks = body.len() > oidc::API_BYTES_MAX || request.echoed(body) || texts.any(|text| request.echoed(text));
+        (!leaks).ok_or(lost)?;
+        Ok(ProviderAnswer::Reply(reply))
     }
 
     /// The provider identities of the account of an authenticated session.
@@ -866,4 +1057,31 @@ impl<S: Store + Journal + Clone> Auth<S> {
         slot.commit(proposal, plan, now).await?;
         Ok(())
     }
+}
+
+/// The operation that the owner of an agent approves: each part of `call` that decides its effect, and its cost.
+fn operation(call: &oidc::ApiCall<'_>, unit: Id<crate::id::Unit>) -> Result<Operation, approval::Error> {
+    let text = |name, label, value: &str| {
+        let kind = FieldKind::Text { max: 512 };
+        (Field::new(name, label, kind), FieldValue::Text(value.into()))
+    };
+    let address = Field::new("address", "Address", FieldKind::Https);
+    let mut rows = vec![
+        text("method", "Method", call.method),
+        (address, FieldValue::Text(call.url.into())),
+    ];
+    if !call.body.is_empty() {
+        let media = call.fields.iter().filter(|(name, _)| *name == "content-type");
+        let media: Vec<_> = media.map(|(_, media)| *media).collect();
+        let body = core::str::from_utf8(call.body).map_err(|_| approval::Error::Value(3))?;
+        rows.push(text("type", "Content type", &media.join(", ")));
+        rows.push(text("body", "Body", body));
+    }
+    let label = "call".into();
+    let cost = Field::new("cost", "Cost", FieldKind::Count { unit, label });
+    rows.push((cost, FieldValue::Number(1)));
+    let (fields, values) = rows.into_iter().unzip();
+    let id = Id::new(PROVIDER, "call").expect("a valid identifier");
+    let kind = Type::new(id, 1, "Call a provider API", fields, Some("cost")).expect("a valid type");
+    Operation::new(&kind, values)
 }

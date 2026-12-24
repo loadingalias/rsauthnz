@@ -33,6 +33,7 @@ Send no cookies. Follow no redirect. Never repeat a request automatically.
 | `ProviderRequest::Get(url)` | Get the discovery document, federation statement or key set at `url`. |
 | `ProviderRequest::Post(request)` | Ask for JSON with `Accept: application/json`. Check [`request.tls_identity()`](#use-mutual-tls) first. Post `request.body()` to `request.url()` as `application/x-www-form-urlencoded`. Set `Authorization` and `DPoP` only when `request.authorization()` and `request.dpop()` give them. |
 | `ProviderRequest::UserInfo(request)` | Send one HTTPS GET to `request.url()`. Set `Authorization` to the bytes of `request.authorization()`. Ask for JSON and send a `User-Agent` that identifies the application. |
+| `ProviderRequest::Api(call, request)` | Send the [call of an agent](#let-an-agent-call-a-provider-api). Check [`request.tls_identity()`](#use-mutual-tls) first. Send `call.method` to `call.url` with each field of `call.fields` and the body `call.body`. Set `Authorization` to `request.authorization(presented)`, and `DPoP` when `request.dpop()` gives it. Add each field that the API needs, such as its version. Refuse an answer over `oidc::API_BYTES_MAX` (1 MiB). Give the fields of the answer with `reply.with_fields(fields)`, each name in lowercase. |
 
 Return `ProviderReply::new(status, body, nonce)` for a complete response, including a provider refusal.
 Give the decoded body as bytes. Give the single `DPoP-Nonce` field as a string, or `None` when absent.
@@ -175,20 +176,27 @@ The site decides who can call each API operation. A provider grant gives no perm
 1. After `identity_providers`, call `builder.provider_api(issuer, "https://api.example", &["invoices"])?`.
    Register one HTTPS origin per issuer. Omit the path, trailing slash and default port.
    Allow up to 32 distinct OAuth scopes of 1 to 64 bytes each. Omit `openid`.
+   For access after the first token ends, also register the scope `offline_access` at
+   [Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc#the-offline_access-scope),
+   [Okta](https://developer.okta.com/docs/guides/refresh-tokens/main/) and
+   [Auth0](https://auth0.com/docs/secure/tokens/refresh-tokens/get-refresh-tokens). Google needs no scope for it.
    With no scope, the provider grants API access by the registration of the client.
    Select [DPoP](#choose-the-client-protections) or a [certificate binding](#use-mutual-tls) when the provider supports it.
 2. Use a site action that checks the request origin. Select the issuer and scopes on the server.
    Call `auth.provider_start(issuer, ProviderAction::Api(&["invoices"])).await?` with `rsauthnz::auth::ProviderAction`.
    Give at least one registered scope. For a registration with no scope, give `&[]`.
-   The request includes `openid`, the selected scopes and `prompt=consent`.
+   The request includes `openid`, the selected scopes and `prompt=consent`. For Google it also includes
+   [`access_type=offline`](https://developers.google.com/identity/protocols/oauth2/web-server), which gives a refresh token.
 3. Set the [binding cookie](#the-short-path) with `start.binding.encode()`. Stop if the encoding fails.
    Use `Site::set_cookie` with `CookieName::new("provider")` and `oidc::LOGIN_LIFETIME`.
    Send the browser to `start.address`. Use the existing callback route or `auth.provider_finish`.
    The provider must return an access token. A missing `expires_in` gives the token 300 seconds. A zero refuses.
-   If it returns `scope`, the set must match the request.
+   If it returns `scope`, the API scopes must match the request. The scopes `openid`, `profile`, `email` and
+   `offline_access` do not count. Write each scope as the provider returns it, such as `User.Read` at Microsoft Entra.
 4. Get `(access, account)` from `auth.session`. Select the exact issuer and subject from `auth.provider_links(&account).await?`.
    Check the site policy. Call `auth.provider_request(&access, &link, "GET", "https://api.example/invoices", None).await?`.
    The commit checks the session, account revision, link, grant version and token deadline.
+   An expired access token takes [one refresh](#refresh-a-grant) first.
 5. Check `request.tls_identity()` before you connect. For a certificate binding, present that identity on the API connection.
    Pass the [handshake result](#use-mutual-tls) to `request.authorization(presented)`. Pass `None` for a connection without a client certificate.
    Send the successful result as `Authorization`. When `request.dpop()` gives a proof, send it as `DPoP` in the same request.
@@ -203,16 +211,74 @@ They cannot retract a request that the site already sent to the provider.
 
 ### Refresh a grant
 
-On `oidc::Error::AccessExpired`, call `auth.refresh_provider(&access, &link).await?` once.
-A commit reserves the refresh token before the host sends the request.
-Only that reservation can accept the reply, while the session and link remain current.
+The first request after the end of the access token refreshes the grant. Your code calls nothing for it.
+A commit reserves the refresh token before the host sends the refresh.
+Only that reservation can accept the reply, while the link remains current.
 Success replaces the tokens together. If the provider omits a replacement refresh token, the original stays
 ([RFC 6749 section 6](https://www.rfc-editor.org/rfc/rfc6749.html#section-6)).
-Request fresh headers after success.
+Another request during the refresh gives `Refreshing`, for at most 60 seconds. Nothing was sent, so send it again later.
 
-A lost reply gives `RefreshUnknown`. The provider can already have rotated the token.
-Never retry a refresh. An interrupted or refused refresh after reservation requires new consent.
+A lost reply gives `RefreshUnknown`. The provider can already have rotated the token, so the site never repeats a refresh.
+An interrupted or refused refresh after reservation requires new consent.
 The same applies when no refresh token exists. A [move without the site secret](export.md#keys-that-stay-behind) also requires new consent.
+
+## Let an agent call a provider API
+
+An agent calls the API of a provider with the connection of its owner. The site adds the token to each call.
+The agent never receives it.
+
+1. [Register the API and get the consent](#request-provider-api-access) of the person (steps 1 to 3).
+   One person needs one identity with a grant at the issuer. With two, each call refuses.
+2. Handle `ProviderRequest::Api` in the [host function](#the-short-path).
+3. Let your [policy](authorization.md) permit the calls to the person. An agent never gets more than its owner holds.
+   The action is the HTTP method and the resource is the issuer, in the namespace `rsauthnz.provider`
+   (`rsauthnz::auth::PROVIDER`). The policy sees no path, so the scopes of the consent limit what a method can reach.
+   Leave out a scope with which the API gives new credentials, because the agent reads each answer.
+4. Issue a [grant](grants.md#issue-a-grant) with that permission. Each call costs 1 `rsauthnz.provider:call`:
+
+   ```json
+   {
+     "resource": "rsauthnz.provider:https://b.example",
+     "action": "rsauthnz.provider:GET",
+     "budget": { "unit": "rsauthnz.provider:call", "limit": 100, "period": 3600 }
+   }
+   ```
+
+5. The agent sends the call to `/provider/api/{name}/{path}?{query}` of the site, with the method of the call and
+   [its signature](http-signatures.md). `{name}` is the name of the callback of the issuer.
+   `GET /provider/api/b/invoices?page=2` calls `https://api.example/invoices?page=2`.
+
+The host of a call comes only from the registration. The address has at most 2,048 bytes. A dot segment, `TRACE`, and
+`CONNECT` refuse.
+The provider receives the body, of at most 1 MiB, and these fields of the agent: `accept`, `content-type`,
+`idempotency-key`, `if-match`, `if-none-match`, `prefer`, and `range`.
+The agent receives the status, the body, and these fields: `content-range`, `content-type`, `etag`, `last-modified`,
+`link`, `location`, `preference-applied`, `retry-after`, and each name that contains `ratelimit`.
+The site follows no redirect. For the address of a `link` or a `location`, the agent sends a new call with its path and
+query.
+
+| Answer | Meaning | The agent |
+| --- | --- | --- |
+| `Proxy-Status: rsauthnz; received-status=…` | The provider answered with this status ([RFC 9209](https://www.rfc-editor.org/rfc/rfc9209)). Each other answer is of the site | Reads the answer. On `401`, asks its owner to connect again |
+| `202` with `{"instance","expires","page"}` | The permission needs an approval. The provider received nothing | Gives `page` to its owner. After the approval, sends the same call with `Approval-Instance: {instance}` |
+| `403` with [`provider-consent`](problems.md#provider-consent) | The owner has no usable connection, or two | Asks its owner to connect |
+| `403` with [`budget-spent`](problems.md#budget-spent) | The call is past the budget. The provider received nothing | Waits for the next window |
+| `403` with only `{"recovery":"refuse"}` | The grant does not permit the method, the address or the body refuses, or the approval is for another call. The provider received nothing | Does not send the call again |
+| `409` | Another commit came first, such as the charge of a parallel call, or the approval ended. The provider received nothing | Sends the call again. For an approval that ended, leaves out `Approval-Instance` |
+| `413` | The body is over 1 MiB | Sends a smaller body |
+| `500` with `{"recovery":"check"}` | The answer is lost, is over 1 MiB, or repeats the token. The provider can have run the call, and the charge stays | Looks up the result at the provider before a call with an effect |
+| `503` with `Retry-After` | Another call refreshes the token. The provider received nothing | Sends the call again |
+
+For an [approval](operation-approval.md), the owner sees the method, the address, the content type, the body, and the
+cost. The approval serves that call one time. The body must then be one line of at most 512 bytes that passes the
+[text check](parser-limits.md#text-shown-to-a-person), so send JSON with no line breaks. A longer body refuses.
+The page does not show the other fields, such as `if-match` and `prefer`.
+
+One commit takes the charge and the approval, with the agent and the method in the audit. The host sends the call only
+after it. An [unlink](account-linking.md), a revocation of the grant, or a stop of the agents ends the next call.
+A call holds no commit driver while it waits for the provider, but it holds its two bodies, of at most 2 MiB together.
+Limit the calls in flight in your server.
+For a route of your own, call `auth.provider_call(scope, &call, approval).await?` with the scope of `routes.agent`.
 
 ## Sign in from a native application
 
@@ -792,8 +858,10 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Issuer` | The relying party has no such issuer |
 | `Error::Api` | Check the configured origin, issuer, client, token binding and allowed scopes. Never downgrade the protection. |
 | `Error::Consent` | No usable grant or refresh token. Request consent again. |
-| `Error::AccessExpired` | The access token reached its deadline. [Refresh the grant](#refresh-a-grant). |
+| `Error::AccessExpired` | The new access token ended before its first use. Check the clock of the site. |
+| `Error::Refreshing` | Another request [refreshes the grant](#refresh-a-grant). Send the request again after one second. |
 | `Error::RefreshUnknown` | The refresh outcome is unknown. Stop and request new consent. |
+| `Error::AnswerUnknown` | The [call of an agent](#let-an-agent-call-a-provider-api) can have run. Look up its result at the provider. |
 | `Error::LogoutUnavailable` | No usable endpoint, hint or advertised support. Offer local sign-out. |
 | `Error::Logout` | Invalid or consumed logout token. Refuse the request. |
 | `Error::LogoutPending` | More pages remain. Only the same valid signed token can continue. |
@@ -930,8 +998,10 @@ They check automatic registration with pushed requests and signed request object
 Independent federation interoperability and certification remain unverified.
 
 On macOS aarch64, the route tests use two in-test providers and the memory binding.
-The API tests check consent, bearer and DPoP headers, token rotation, lost replies, unlink, full recovery and moves with and without the site secret.
+The API tests check consent, the scopes of the reply, bearer and DPoP headers, token rotation, lost replies, unlink, full recovery and moves with and without the site secret.
 They also check that only one refresh reaches the provider and that unlink blocks its late reply.
+The [broker tests](../../rsauthnz-http/tests/agents/broker.rs) check the calls of an agent against a controlled API:
+the address, the fields, the token, the budget, a lost answer, one refresh, an approval and an unlink.
 For FedCM they check a linked sign-in, a protected redirect, a wrong transaction and replay after commit.
 The route tests cover both callback modes, browser binding, account changes, a lost commit reply, key rotation and a nonce challenge.
 They check logout scope, replay, renewal, expiry and recovery from an interrupted logout.

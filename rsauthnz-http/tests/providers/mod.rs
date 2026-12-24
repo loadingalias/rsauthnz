@@ -1,4 +1,5 @@
-//! Two OpenID providers. The first uses discovery, PAR and DPoP. The second uses static keys and form_post.
+//! Two OpenID providers. The first uses discovery, PAR and DPoP. The second uses static keys and form_post. A third
+//! registration has the issuer of Google.
 
 mod api;
 mod enterprise;
@@ -16,9 +17,7 @@ use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody as _, FileCustody, Isolation, KeyId};
 use rsauthnz::id::{Action, Id};
-use rsauthnz::oidc::{
-    ClientAuth, Config, FetchError, IssParameter, Jar, Jarm, Metadata, Par, ResponseMode, Security, TokenBinding,
-};
+use rsauthnz::oidc::{Config, FetchError, Security};
 use rsauthnz::store::{Kind, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::trust::Freshness;
@@ -27,12 +26,12 @@ use rsauthnz_conformance::suite::Fault;
 use rsauthnz_http::Routes;
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
-use rscrypto::auth::Ed25519SecretKey;
 
+use super::provider::{B, b64, config, field, id_token, set, signed};
 use super::{Browser, ORIGIN, Passkey, Site, ready};
 
 const A: &str = "https://a.example";
-const B: &str = "https://b.example";
+const GOOGLE: &str = "https://accounts.google.com";
 const QUERY: &str = "/provider/callback/a";
 const FORM: &str = "/provider/callback/b";
 const SIGN_UP: &[u8] = br#"{"issuer":"https://b.example","name":"bob"}"#;
@@ -49,40 +48,16 @@ const DISCOVERY: &str = r#"{
  "dpop_signing_alg_values_supported":["ES256"],"response_modes_supported":["query"]
 }"#;
 
-fn b64(bytes: &[u8]) -> String {
-    let mut out = vec![0; Url.encoded_len(bytes.len()).expect("a length")];
-    Url.encode(bytes, &mut out).expect("base64url");
-    String::from_utf8(out).expect("ASCII")
-}
-
-fn set(seed: u8) -> String {
-    let x = b64(&Ed25519SecretKey::from_bytes([seed; 32]).public_key().to_bytes());
-    format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","kid":"k{seed}","x":"{x}"}}]}}"#)
-}
-
 fn token(issuer: &str, seed: u8, nonce: &str, now: u64) -> String {
     id_token(issuer, seed, nonce, now, None)
 }
 
-fn id_token(issuer: &str, seed: u8, nonce: &str, now: u64, sid: Option<&str>) -> String {
-    let session = sid.map_or_else(String::new, |sid| format!(r#","sid":"{sid}""#));
-    let claims = format!(
-        r#"{{"iss":"{issuer}","aud":"app","sub":"user","iat":{now},"auth_time":{now},"exp":{},"nonce":"{nonce}"{session}}}"#,
-        now + 300
-    );
-    signed(seed, &claims)
-}
-
-fn signed(seed: u8, claims: &str) -> String {
-    let header = format!(r#"{{"alg":"EdDSA","kid":"k{seed}"}}"#);
-    let input = format!("{}.{}", b64(header.as_bytes()), b64(claims.as_bytes()));
-    let key = Ed25519SecretKey::from_bytes([seed; 32]);
-    rsauthnz::jose::compact(&input, &key.sign(input.as_bytes()).to_bytes())
-}
-
-fn field(text: &str, name: &str) -> String {
-    let (_, value) = text.split_once(&format!("{name}=")).expect("parameter");
-    value.split(['&', '"']).next().expect("value").to_owned()
+/// The claims of the DPoP proof `proof`.
+fn claims(proof: &str) -> String {
+    let part = proof.split('.').nth(1).expect("DPoP claims").as_bytes();
+    let mut bytes = vec![0; Url.decoded_len(part).expect("claims length")];
+    Url.decode(part, &mut bytes).expect("claims");
+    String::from_utf8(bytes).expect("JSON")
 }
 
 #[derive(Default)]
@@ -94,6 +69,8 @@ struct Provider {
     keys: usize,
     refreshes: usize,
     user_info: Option<&'static str>,
+    /// The scopes that the next token reply names.
+    scope: Option<&'static str>,
     delay_next_reply: bool,
 }
 
@@ -120,12 +97,17 @@ impl Provider {
             }
             ProviderRequest::Post(request) => {
                 if request.body().starts_with(b"grant_type=refresh_token&") {
-                    self.refreshes += 1;
                     assert!(!format!("{request:?}").contains(api::REFRESH));
                     let body = core::str::from_utf8(request.body()).expect("a refresh form");
                     if request.url() == "https://a.example/token" {
-                        assert!(request.dpop().is_some() && body.contains("client_assertion="));
+                        assert!(body.contains("client_assertion="));
+                        // RFC 9449 section 8: the refusal of a proof with no nonce runs no grant.
+                        if !claims(request.dpop().expect("proof")).contains(r#""nonce":"refresh""#) {
+                            let body = br#"{"error":"use_dpop_nonce"}"#;
+                            return Ok(ProviderReply::new(400, body.to_vec(), Some("refresh".into())));
+                        }
                     }
+                    self.refreshes += 1;
                     if self.refreshes == 1 {
                         assert!(body.contains(api::REFRESH));
                         let body = br#"{"token_type":"DPoP","access_token":"rotated","refresh_token":"re placement","expires_in":60}"#;
@@ -143,14 +125,7 @@ impl Provider {
                         return Ok(ProviderReply::new(400, body.to_vec(), Some("challenge".into())));
                     }
                     if self.tokens == 2 {
-                        let part = proof.split('.').nth(1).expect("DPoP claims").as_bytes();
-                        let mut bytes = vec![0; Url.decoded_len(part).expect("claims length")];
-                        Url.decode(part, &mut bytes).expect("claims");
-                        assert!(
-                            core::str::from_utf8(&bytes)
-                                .expect("JSON")
-                                .contains(r#""nonce":"challenge""#)
-                        );
+                        assert!(claims(proof).contains(r#""nonce":"challenge""#));
                     }
                     (A, 2, "DPoP")
                 } else {
@@ -159,9 +134,11 @@ impl Provider {
                     (B, 3, "Bearer")
                 };
                 let token = id_token(issuer, seed, &self.nonce, now, self.sid.as_deref());
+                let scope = self.scope.take();
+                let scope = scope.map_or_else(String::new, |scope| format!(r#","scope":"{scope}""#));
                 use core::fmt::Write as _;
                 let mut response = String::with_capacity(2048);
-                write!(response, r#"{{"token_type":"{kind}","access_token":"{}","refresh_token":"{}","expires_in":60,"id_token":"{token}"}}"#, api::ACCESS, api::REFRESH).expect("write the token response");
+                write!(response, r#"{{"token_type":"{kind}","access_token":"{}","refresh_token":"{}","expires_in":60,"id_token":"{token}"{scope}}}"#, api::ACCESS, api::REFRESH).expect("write the token response");
                 response
             }
             ProviderRequest::UserInfo(request) => {
@@ -172,7 +149,7 @@ impl Provider {
                     .expect("one GET after a verified ID token")
                     .to_owned()
             }
-            ProviderRequest::Get(_) => return Err(FetchError::Transport),
+            ProviderRequest::Get(_) | ProviderRequest::Api(..) => return Err(FetchError::Transport),
         };
         Ok(ProviderReply::new(200, body.into_bytes(), None))
     }
@@ -202,35 +179,16 @@ fn builder(
         },
     );
     let set = set(3);
-    let other = Config {
-        issuer: B,
-        client_id: "app",
-        redirect_uri: "https://app.example/provider/callback/b",
-        verification: rsauthnz::oidc::Verification::Recent,
-        response_mode: ResponseMode::FormPost,
-        security: Security {
-            client_auth: ClientAuth::Basic("secret"),
-            par: Par::Off,
-            token_binding: TokenBinding::Off,
-            jar: Jar::Off,
-            jarm: Jarm::Off,
-        },
-        algorithms: &[Algorithm::Ed25519],
-        metadata: Metadata::Static {
-            authorization_endpoint: "https://b.example/auth",
-            token_endpoint: "https://b.example/token",
-            pushed_authorization_request_endpoint: None,
-            end_session_endpoint: Some("https://b.example/logout"),
-            backchannel_logout_supported: true,
-            iss_parameter: IssParameter::Required,
-            key_set: set.as_bytes(),
-        },
+    let google = Config {
+        issuer: GOOGLE,
+        redirect_uri: "https://app.example/provider/callback/google",
+        ..config(&set)
     };
     let host = Arc::clone(provider);
     let time = Arc::clone(seconds);
     Auth::builder(ORIGIN, "Example")
         .random(random)
-        .identity_providers(&[work, other], keys, move |request| {
+        .identity_providers(&[work, config(&set), google], keys, move |request| {
             let mut host = host.lock().expect("provider");
             let result = host.send(request, time.load(Ordering::SeqCst));
             let mut delay = core::mem::take(&mut host.delay_next_reply);

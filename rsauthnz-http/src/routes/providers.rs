@@ -1,19 +1,27 @@
 //! The callback page has no authority. The same-origin request carries the original browser cookies.
 
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY};
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{FRESH_MAX, Link, Name};
-use rsauthnz::auth::{self, Auth, ProviderAction};
-use rsauthnz::oidc::{self, Binding, Callback, ResponseMode};
+use rsauthnz::approval::InstanceId;
+use rsauthnz::auth::{self, Auth, PROVIDER, ProviderAction, ProviderAnswer};
+use rsauthnz::id::Id;
+use rsauthnz::oidc::{self, Binding, Callback, Issuer, ResponseMode};
 use rsauthnz::store::{Journal, Store};
+use rsauthnz::transition::Recovery;
 use rscodec::base64::Profile::Url;
 use rscodec::json;
 
 use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem, refuse, reply};
-use crate::{CookieName, Error, Problem, one};
+use crate::response::NO_STORE;
+use crate::{CookieName, Error, Problem, Refusal, one};
 
 pub(super) const CALLBACK: &str = "/provider/callback/";
 pub(super) const BACKCHANNEL: &str = "/provider/backchannel-logout/";
+pub(super) const API: &str = "/provider/api/";
+
+/// The field of a provider call with its approved instance.
+const APPROVAL_INSTANCE: &str = "approval-instance";
 const LOGIN: CookieName = CookieName::new("provider").expect("a token");
 
 pub(super) fn check_callbacks<S: Store + Journal + Clone>(auth: &Auth<S>) -> Result<(), Error> {
@@ -105,6 +113,64 @@ fn fedcm_options(options: &oidc::FedCm) -> Answer {
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
+    /// The issuer with the callback `/provider/callback/{name}`.
+    fn issuer_at(&self, name: &str) -> Option<&Issuer> {
+        let mut issuers = self.auth.identity_providers().iter();
+        issuers.find(|issuer| {
+            let path = issuer.redirect_uri().strip_prefix(self.auth.relying_party().origin());
+            path.and_then(|path| path.strip_prefix(CALLBACK)) == Some(name)
+        })
+    }
+
+    /// The call of an agent to the API of a provider of its owner: `/provider/api/{name}/{path}?{query}`. The host of
+    /// the call comes only from the registration of the issuer.
+    pub(super) async fn provider_api<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let target = request
+            .uri()
+            .path_and_query()
+            .and_then(|uri| uri.as_str().strip_prefix(API));
+        let (name, target) = target.and_then(|target| target.split_once('/')).ok_or_else(refuse)?;
+        let issuer = self.issuer_at(name).ok_or_else(refuse)?;
+        let url = format!("{}/{target}", issuer.api_origin().ok_or_else(refuse)?);
+        let (method, body) = (request.method().as_str(), request.body().as_ref());
+        (body.len() <= oidc::API_BYTES_MAX).ok_or(Refusal::BodyBytes)?;
+        let action = Id::new(PROVIDER, method).map_err(|_| refuse())?;
+        let resource = Id::new(PROVIDER, issuer.id()).map_err(|_| refuse())?;
+        let scope = self.agent(request, &action, &resource).await?;
+        let fields = request.headers().iter();
+        let fields: Vec<_> = fields
+            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
+            .collect();
+        let approval = fields.iter().find(|(name, _)| *name == APPROVAL_INSTANCE);
+        let approval = approval.map(|(_, id)| InstanceId::parse(id)).transpose()?;
+        let call = oidc::ApiCall {
+            method,
+            url: &url,
+            fields: &fields,
+            body,
+        };
+        let answer = self.auth.provider_call(scope, &call, approval.as_ref()).await;
+        let reply = match answer.map_err(problem)? {
+            ProviderAnswer::Reply(reply) => reply,
+            ProviderAnswer::Approval(instance) => {
+                let mut response = self.asked(&instance)?;
+                *response.status_mut() = StatusCode::ACCEPTED;
+                return Ok(response);
+            }
+        };
+        let status = reply.status();
+        // RFC 9209: the status is an answer of the provider, not a refusal of the site.
+        let mut response = Response::builder()
+            .status(status)
+            .header(CACHE_CONTROL, NO_STORE)
+            .header("proxy-status", format!("rsauthnz; received-status={status}"));
+        for (name, value) in reply.fields() {
+            response = response.header(name, value);
+        }
+        let response = response.body(reply.into_body());
+        response.map_err(|_| Problem::Recovery(Recovery::Lookup))
+    }
+
     pub(super) async fn provider_sign_out<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
         (self.site.json_change(request, BODY_BYTES_MAX)? == b"{}").ok_or_else(refuse)?;
@@ -130,18 +196,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
             .path()
             .strip_prefix(BACKCHANNEL)
             .expect("the route prefix");
-        let origin = self.auth.relying_party().origin();
-        let issuer = self.auth.identity_providers().iter().find(|issuer| {
-            issuer
-                .redirect_uri()
-                .strip_prefix(origin)
-                .and_then(|path| path.strip_prefix(CALLBACK))
-                == Some(name)
-        });
+        let issuer = self.issuer_at(name);
         let mut response = Response::new(Vec::new());
-        response
-            .headers_mut()
-            .insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(CACHE_CONTROL, NO_STORE);
         if request.method() == Method::POST
             && request.uri().query().is_none()
             && one(request.headers(), CONTENT_TYPE).is_some_and(|value| value == "application/x-www-form-urlencoded")
@@ -154,7 +211,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         {
             return response;
         }
-        *response.status_mut() = http::StatusCode::BAD_REQUEST;
+        *response.status_mut() = StatusCode::BAD_REQUEST;
         response
     }
 
@@ -221,13 +278,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     pub(super) async fn provider_callback<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let origin = self.auth.relying_party().origin();
-        let issuer = self
-            .auth
-            .identity_providers()
-            .iter()
-            .find(|issuer| issuer.redirect_uri().strip_prefix(origin) == Some(request.uri().path()))
-            .ok_or_else(refuse)?;
+        let name = request.uri().path().strip_prefix(CALLBACK);
+        let issuer = name.and_then(|name| self.issuer_at(name)).ok_or_else(refuse)?;
         let mode = issuer.response_mode();
         if request.method() == Method::GET && mode == ResponseMode::Query {
             return page(request.uri().query().ok_or_else(refuse)?.as_bytes());

@@ -5,8 +5,8 @@
 
 use http::Request;
 use rsauthnz::approval::{
-    self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, InstanceId, Operation, PENDING_MAX, Set, Status,
-    Type,
+    self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, Instance, InstanceId, Operation, PENDING_MAX, Set,
+    Status, Type,
 };
 use rsauthnz::auth;
 use rsauthnz::grant::Draft;
@@ -51,6 +51,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let operation = body.operation(declared)?;
         let scope = self.agent(request, &action, &resource).await?;
         let instance = self.auth.approval_request(&scope, &operation).await.map_err(problem)?;
+        self.asked(&instance)
+    }
+
+    /// The pending instance for its agent, with the address of the approval page: `{"instance","expires","page"}`.
+    pub(super) fn asked(&self, instance: &Instance) -> Answer {
         let id = instance.id.text();
         let page = format!("{}?instance={id}", self.auth.approval_page());
         reply(|place| {

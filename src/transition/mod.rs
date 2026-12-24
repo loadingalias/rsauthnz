@@ -964,16 +964,19 @@ pub enum Cause {
     GrantEnded,
     /// Another account holds the name: choose another one.
     NameTaken,
+    /// The site holds no usable API grant of a provider: the owner connects the provider again.
+    ProviderConsent,
 }
 
 impl Cause {
     /// Each cause.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::ApprovalRequired,
         Self::ApprovalDenied,
         Self::BudgetSpent,
         Self::GrantEnded,
         Self::NameTaken,
+        Self::ProviderConsent,
     ];
 
     /// The name of the cause, which never changes after the first release.
@@ -987,6 +990,7 @@ impl Cause {
             Self::BudgetSpent => "budget-spent",
             Self::GrantEnded => "grant-ended",
             Self::NameTaken => "name-taken",
+            Self::ProviderConsent => "provider-consent",
         }
     }
 }

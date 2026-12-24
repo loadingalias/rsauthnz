@@ -108,7 +108,9 @@ use moves::Moved;
 pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
-pub use providers::{ProviderAction, ProviderFetch, ProviderReply, ProviderRequest, ProviderStart};
+pub use providers::{
+    PROVIDER, ProviderAction, ProviderAnswer, ProviderFetch, ProviderReply, ProviderRequest, ProviderStart,
+};
 
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
 use crate::cbor::{self, Value};
@@ -1858,6 +1860,7 @@ impl<E> Recover for Error<E> {
     fn cause(&self) -> Option<Cause> {
         match self {
             Self::Passkey(error) => error.cause(),
+            Self::Provider(error) => error.cause(),
             Self::Grant(error) => error.cause(),
             Self::Approval(error) => error.cause(),
             Self::Authorization(error) => error.cause(),

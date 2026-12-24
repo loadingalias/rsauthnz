@@ -9,6 +9,8 @@ use super::{
 };
 use crate::account::FRESH_MAX;
 
+pub(super) const GOOGLE: &str = "https://accounts.google.com";
+
 /// The verification that `Auth` asks for at the start of a redirect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verification {
@@ -34,7 +36,7 @@ impl<'a> Config<'a> {
     #[must_use]
     pub const fn google(client_id: &'a str, redirect_uri: &'a str, secret: &'a str, freshness: Freshness) -> Self {
         Self::web(
-            "https://accounts.google.com",
+            GOOGLE,
             client_id,
             redirect_uri,
             ClientAuth::Post(secret),

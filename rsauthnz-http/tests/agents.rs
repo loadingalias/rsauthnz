@@ -12,6 +12,8 @@ mod authenticator;
 mod kept;
 #[path = "../../tests/support/person.rs"]
 mod person;
+#[path = "support/provider.rs"]
+mod provider;
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -1313,6 +1315,8 @@ mod mcp;
 #[path = "agents/rotation.rs"]
 mod rotation;
 
+#[path = "agents/broker.rs"]
+mod broker;
 #[path = "agents/dpop.rs"]
 mod dpop;
 

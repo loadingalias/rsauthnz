@@ -1,6 +1,6 @@
 //! The provider requests a certificate on a fresh TLS 1.3 connection for each POST.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::Arc;
 
@@ -479,7 +479,7 @@ fn a_bound_api_token_requires_the_same_certificate_on_use_and_refresh() {
         .random(ChaCha20Rng::from_seed([7; 32]))
         .identity_providers(&[config], custody(), move |request| {
             let reply = match request {
-                ProviderRequest::UserInfo(_) => panic!("unexpected user information request"),
+                ProviderRequest::UserInfo(_) | ProviderRequest::Api(..) => panic!("unexpected request"),
                 ProviderRequest::Get(super::JWKS_A) => ProviderReply::new(200, super::set(&[1]).into_bytes(), None),
                 ProviderRequest::Get("https://a.example/.well-known/openid-configuration") => {
                     ProviderReply::new(200, metadata("tls_client_auth").into_bytes(), None)
@@ -500,7 +500,7 @@ fn a_bound_api_token_requires_the_same_certificate_on_use_and_refresh() {
                     let response = if refresh {
                         r#"{"token_type":"Bearer","access_token":"rotated","expires_in":60}"#.to_owned()
                     } else {
-                        typed_response(&id_token(&key(1), &claims), "Bearer")
+                        typed_response(&id_token(&key(1), &claims), "Bearer").replace("3600", "60")
                     };
                     let (presented, body) = provider.post(request, response.as_bytes());
                     let reply = ProviderReply::new(200, body, None);
@@ -516,8 +516,10 @@ fn a_bound_api_token_requires_the_same_certificate_on_use_and_refresh() {
         .unwrap()
         .provider_api(A, "https://api.example", &["invoices"])
         .unwrap();
-    let clock = || at(10);
-    let memory = super::Memory::new(super::Schedule::None).with_clock(Arc::new(clock));
+    let seconds = Arc::new(AtomicU64::new(10));
+    let time = Arc::clone(&seconds);
+    let clock = move || at(time.load(Ordering::Relaxed));
+    let memory = super::Memory::new(super::Schedule::None).with_clock(Arc::new(clock.clone()));
     let auth = ready(builder.build(memory, &world.custody, clock)).unwrap();
     let sign_in = |action| {
         let start = ready(auth.provider_start(A, action)).unwrap();
@@ -549,11 +551,13 @@ fn a_bound_api_token_requires_the_same_certificate_on_use_and_refresh() {
         assert!(headers.authorization(Some(Presented::new(&leaf).unwrap())).unwrap() == expected);
     };
     check(b"Bearer provider-access-token");
-    ready(auth.refresh_provider(&access, &link)).unwrap();
+    seconds.fetch_add(60, Ordering::Relaxed);
     check(b"Bearer rotated");
+    seconds.fetch_add(60, Ordering::Relaxed);
     assert!(matches!(
-        ready(auth.refresh_provider(&access, &link)),
+        request(),
         Err(SiteError::Provider(Error::Fetch(FetchError::TlsIdentity)))
     ));
+    seconds.fetch_add(60, Ordering::Relaxed);
     assert!(matches!(request(), Err(SiteError::Provider(Error::Consent))));
 }

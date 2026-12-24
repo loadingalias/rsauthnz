@@ -8,12 +8,12 @@ use std::time::SystemTime;
 use rsauthnz::account::Name;
 use rsauthnz::auth::ProviderAction;
 use rsauthnz::client::Client;
-use rsauthnz::oidc::Callback;
+use rsauthnz::oidc::{Callback, ClientAuth, Jar, Jarm, Par, ResponseMode, TokenBinding};
 
 use super::{
-    Algorithm, Arc, AtomicU64, Auth, Browser, ClientAuth, Config, Duration, FORM, FetchError, FileCustody, Freshness,
-    Isolation, Jar, Jarm, Memory, Mutex, ORIGIN, Par, ProviderReply, ProviderRequest, QUERY, Reading, ReadingSource,
-    Request, ResponseMode, Routes, Schedule, Security, Site, StatusCode, TokenBinding, ready,
+    Algorithm, Arc, AtomicU64, Auth, Browser, Config, Duration, FORM, FetchError, FileCustody, Freshness, Isolation,
+    Memory, Mutex, ORIGIN, ProviderReply, ProviderRequest, QUERY, Reading, ReadingSource, Request, Routes, Schedule,
+    Security, Site, StatusCode, ready,
 };
 
 const ISSUER: &str = "https://127.0.0.1:8443/realms/example";
@@ -80,7 +80,7 @@ impl Host {
 
     fn send(&mut self, request: ProviderRequest<'_>) -> Result<ProviderReply, FetchError> {
         let (status, body) = match request {
-            ProviderRequest::UserInfo(_) => return Err(FetchError::Transport),
+            ProviderRequest::UserInfo(_) | ProviderRequest::Api(..) => return Err(FetchError::Transport),
             ProviderRequest::Get(url) => self.call("GET", url, &[]),
             ProviderRequest::Post(request) => {
                 if request.tls_identity().is_some() {

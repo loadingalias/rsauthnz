@@ -39,3 +39,9 @@ The grant of the agent, or its credential, ended: it passed its deadline, or the
 
 Another account holds the name. The recovery is `refuse`. The person chooses another name. A sign-up shows which names
 are taken by nature, so the type tells no more than the journey.
+
+## provider-consent
+
+The owner has no connection that a call to the provider can use. No consent exists, an unlink or a lost refresh ended
+it, or the owner has two at the issuer. The recovery is `refuse`. The owner connects the provider again, and then the
+agent sends the call again ([Let an agent call a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api)).

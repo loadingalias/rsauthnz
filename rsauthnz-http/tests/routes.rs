@@ -13,6 +13,8 @@ mod authenticator;
 mod kept;
 #[path = "../../tests/support/person.rs"]
 mod person;
+#[path = "support/provider.rs"]
+mod provider;
 #[path = "providers/mod.rs"]
 mod providers;
 

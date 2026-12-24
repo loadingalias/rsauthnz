@@ -134,8 +134,8 @@ mod user_info;
 pub use profiles::Verification;
 pub use user_info::{USER_INFO_BYTES_MAX, UserInfo};
 mod tls;
-pub use api::ApiRequest;
 pub(crate) use api::Tokens;
+pub use api::{API_BYTES_MAX, ApiCall, ApiRequest};
 pub use device::{DEVICE_RESPONSE_BYTES_MAX, Device, DevicePoll, DeviceRequest};
 pub use federation::{FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
 pub(crate) use id_jag::named_issuer;
@@ -173,7 +173,7 @@ use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Audit, Key, OperationId, Proposal, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Key, OperationId, Proposal, Recover, Recovery};
 use crate::trust::{self, Freshness, KeySet, Refreshed, Ticket};
 
 /// The lifetime of a login transaction: 10 minutes from its start.
@@ -1985,6 +1985,10 @@ impl Issuer {
         }
         if matches!(purpose, Purpose::Api { .. }) {
             parameters.push(("prompt", text("consent")));
+            // Google gives a refresh token only for this parameter, not for the scope `offline_access`.
+            if *self.id == *profiles::GOOGLE {
+                parameters.push(("access_type", text("offline")));
+            }
         }
         if let Some(mode) = self.client.response_mode() {
             parameters.push(("response_mode", text(mode)));
@@ -2557,6 +2561,13 @@ pub struct Fetched<'a> {
     pub presented: Option<Presented>,
 }
 
+impl Fetched<'_> {
+    /// Whether the token endpoint asks for a DPoP nonce (RFC 9449, section 8). It did not run the grant.
+    pub(crate) fn needs_nonce(&self) -> bool {
+        self.status == 400 && refusal(self.body, "error").as_deref() == Some("use_dpop_nonce")
+    }
+}
+
 impl fmt::Debug for Fetched<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fetched")
@@ -2684,10 +2695,7 @@ impl Exchange {
     ) -> Result<Request, Error> {
         let next = match (self.sent, nonce) {
             (Sent::No, None) => Sent::Once,
-            (Sent::Nonce, Some(nonce)) => {
-                api::check_nonce(nonce)?;
-                Sent::Twice
-            }
+            (Sent::Nonce, Some(_)) => Sent::Twice,
             _ => return Err(Error::Requested),
         };
         let issuer = rp.issuer(&self.issuer).ok_or(Error::Record)?;
@@ -2761,7 +2769,7 @@ impl Exchange {
         Presented::check(self.expected, issuer.client.tls().map(TlsIdentity::hash))?;
         issuer.user_endpoint.is_none().ok_or(Error::Token)?;
         let bound = self.transaction.ran & Protection::Dpop.bit() != 0;
-        if bound && fetched.status == 400 && refusal(fetched.body, "error").as_deref() == Some("use_dpop_nonce") {
+        if bound && fetched.needs_nonce() {
             if self.sent == Sent::Once {
                 self.sent = Sent::Nonce;
             }
@@ -3299,6 +3307,11 @@ pub enum Error {
     AccessExpired,
     /// The refresh might have reached the provider. Never submit it again.
     RefreshUnknown,
+    /// Another call refreshes the access token now. Call again after a second.
+    Refreshing,
+    /// The answer of the provider API is lost, longer than [`API_BYTES_MAX`], or repeats the access token. The provider
+    /// can have run the call, so look up its state. Never repeat the call.
+    AnswerUnknown,
     /// The display name of a sign-up is empty, longer than [`NAME_BYTES_MAX`](crate::passkey::NAME_BYTES_MAX), or fails
     /// the [text check](crate::text::check).
     Name,
@@ -3412,7 +3425,8 @@ impl Recover for Error {
             | Self::Trust(_)
             | Self::Unsupported(_)
             | Self::Requested => Recovery::Refuse,
-            Self::LogoutPending => Recovery::Restart,
+            Self::LogoutPending | Self::Refreshing => Recovery::Restart,
+            Self::AnswerUnknown => Recovery::Lookup,
             Self::Custody(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
             Self::Malformed
@@ -3438,6 +3452,10 @@ impl Recover for Error {
             | Self::Response(_) => Recovery::Restart,
         }
     }
+
+    fn cause(&self) -> Option<Cause> {
+        matches!(self, Self::Consent | Self::RefreshUnknown).then_some(Cause::ProviderConsent)
+    }
 }
 
 impl fmt::Display for Error {
@@ -3456,6 +3474,8 @@ impl fmt::Display for Error {
             Self::Consent => f.write_str("provider API access requires new consent"),
             Self::AccessExpired => f.write_str("the provider access token expired"),
             Self::RefreshUnknown => f.write_str("the provider refresh outcome is unknown"),
+            Self::Refreshing => f.write_str("another call refreshes the provider access token"),
+            Self::AnswerUnknown => f.write_str("the outcome of the provider API call is unknown"),
             Self::Name => f.write_str("the display name of the sign-up is not valid"),
             Self::Unsupported(protection) => {
                 write!(f, "the metadata of the issuer lacks the protection {protection:?}")

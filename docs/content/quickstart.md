@@ -88,7 +88,8 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
 - `Memory` is the memory binding of `rsauthnz-conformance`. A real site gives its own binding
   ([Write a storage binding](storage-binding.md)).
 - `Routes::serve` takes a request whose body the framework read. The `Bytes` extractor of axum reads it within the body
-  limit of axum. The route set refuses a body over 16 KiB.
+  limit of axum. The route set refuses a body over 16 KiB, or over 1 MiB for the
+  [call of a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api).
 - `/me` is a route of the application. `Routes::session` gives the session and its account. Else its `Problem` gives
   the response, such as `403` with `{"recovery":"refuse"}` for a request with no session. The response for an ended
   session also clears its cookies. The future of `session` holds no part of the request, so an axum handler can await

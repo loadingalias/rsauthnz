@@ -40,6 +40,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /provider/backchannel-logout/{name}` | [Signed provider logout](provider-sign-in.md#accept-a-signed-logout) in a form | Empty `200` on completion or `400` on refusal or interruption. |
 | `GET /provider/links` | | `{"links":[{"issuer":"…","subject":"…"}]}` of the signed-in account |
 | `POST /provider/unlink` | `{"issuer":"…","subject":"…"}` | `{}` after fresh verification. The last sign-in method stays |
+| Each method on `/provider/api/{name}/{path}` | The call of an agent, signed or with a bearer token, with a body of at most `oidc::API_BYTES_MAX` (1 MiB) | The answer of the provider API with `Proxy-Status`, or `202` with `{"instance","expires","page"}` for a call that needs an approval ([Let an agent call a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api)) |
 | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the first page of the sessions of the account, with the client label of each sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |
@@ -128,7 +129,7 @@ application goes through `auth.admit_cli(credential, proof, &call)`.
 
 | Refusal | Answer |
 | --- | --- |
-| No free commit driver and no place in the queue, the share of one passkey is full, the replay share of an agent key or the replay store holds only live records, the commit budget is empty, the sign-in options wait for the replay floor, the custody cannot serve now (`custody::Error::Unavailable`), or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
+| No free commit driver and no place in the queue, the share of one passkey is full, the replay share of an agent key or the replay store holds only live records, the commit budget is empty, the sign-in options wait for the replay floor, the custody cannot serve now (`custody::Error::Unavailable`), another call refreshes the provider token, or the key set or the snapshot of a hosted agent does not serve: it is missing or stale, or a fetched body did not install | `503`, `Retry-After: 1`, `{"recovery":"restart"}`. Nothing committed |
 | A cookie that serves no session: unknown, ended, or reused | `403`, `{"recovery":"refuse"}`, and the cookie ends |
 | No session cookie | `403`, `{"recovery":"refuse"}` |
 | A commit that conflicts, or whose lost reply the driver proves uncommitted | `409`, `{"recovery":"restart"}` |

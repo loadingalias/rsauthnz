@@ -17,6 +17,7 @@
 - [Enroll an agent](agent-enrollment.md)
 - [Grant an agent access](grants.md)
 - [Approve the operations of an agent](operation-approval.md)
+- [Let an agent call a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api)
 - [Sign the requests of an agent](http-signatures.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
 - [Issue access tokens to an MCP client](bearer-bridge.md)
