@@ -3,7 +3,7 @@
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
-# reaches CI with the next commit, and it changes the cache keys.
+# reaches CI with the next commit. The first two files make the cache key.
 #
 # The tests use the `ci` profile of .config/nextest.toml through
 # NEXTEST_PROFILE, not a `--profile` argument: `cargo xtask test` runs the
@@ -43,20 +43,15 @@ jobs:
         with:
           persist-credentials: false
 
-      # The shell calculates the keys, as in top-secret: hashFiles() does not
-      # work on the RunsOn minimal images.
-      - name: Cache keys
-        id: keys
+      # The shell calculates the key: hashFiles() does not work on the RunsOn
+      # minimal images.
+      - name: Cache key
+        id: key
         shell: bash
         run: |
           set -euo pipefail
-          sum() { cat "$@" | sha256sum | cut -c1-16; }
-          toolchain=$(sum rust-toolchain.toml)
-          {
-            echo "tooling=tooling-$RUNNER_ARCH-$(sum rust-toolchain.toml .config/nextest.toml)"
-            echo "build=build-$RUNNER_ARCH-$toolchain-$(sum Cargo.lock)"
-            echo "build-prefix=build-$RUNNER_ARCH-$toolchain-"
-          } >> "$GITHUB_OUTPUT"
+          sum=$(cat rust-toolchain.toml .config/nextest.toml | sha256sum | cut -c1-16)
+          echo "tooling=tooling-$RUNNER_ARCH-$sum" >> "$GITHUB_OUTPUT"
 
       - name: Restore Rust and cargo-nextest
         id: tooling
@@ -65,20 +60,19 @@ jobs:
           path: |
             ~/.rustup
             ~/.cargo/bin
-          key: ${{ steps.keys.outputs.tooling }}
+          key: ${{ steps.key.outputs.tooling }}
 
       # Before the install: Cargo finds rustc through this path.
       - name: Put Cargo on the path
         shell: bash
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      # The image is the pin for system packages. With zstd, actions/cache
-      # compresses on all cores; without it, it uses one gzip thread.
+      # The image is the pin for system packages.
       - name: System packages
         shell: bash
         run: |
           set -euo pipefail
-          packages=(build-essential ca-certificates curl zstd)
+          packages=(build-essential ca-certificates curl)
           dpkg -s "${packages[@]}" > /dev/null 2>&1 && exit 0
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
@@ -112,21 +106,11 @@ jobs:
           rustup toolchain install
           version=$(sed -nE 's/^nextest-version = \{ required = "([^"]+)".*/\1/p' .config/nextest.toml)
           test -n "$version"
-          # A separate Cargo home keeps the sources of cargo-nextest out of the build cache.
-          CARGO_HOME="$RUNNER_TEMP/tool-home" cargo install \
-            --locked --root "$HOME/.cargo" "cargo-nextest@$version"
+          cargo install --locked "cargo-nextest@$version"
 
-      - name: Restore the Cargo registry and the target directory
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ steps.keys.outputs.build }}
-          restore-keys: ${{ steps.keys.outputs.build-prefix }}
-
+      # CI keeps no cache of target/. It saved 21 of 236 seconds (runs 48195092638
+      # and 48228628345). It also grew at each Cargo.lock change, until it filled
+      # the disk (run 49337804531).
       - name: cargo xtask check
         shell: bash
         run: cargo xtask check
@@ -138,9 +122,3 @@ jobs:
       - name: cargo xtask test on x86_64 musl
         shell: bash
         run: cargo xtask test --target x86_64-unknown-linux-musl
-
-      # xtask removes CARGO_INCREMENTAL, so each build writes incremental data, and
-      # no later run reads it. Its removal makes the saved cache smaller.
-      - name: Remove incremental data before the cache save
-        shell: bash
-        run: find target -type d -name incremental -prune -exec rm -rf {} +
