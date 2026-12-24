@@ -104,7 +104,10 @@ fn each_provider_has_one_aaguid_and_a_name_that_passes_the_text_check() {
         "example.com",
         "https://example.com",
         "Example",
-        [0; 32],
+        super::Keys {
+            challenges: [0; 32],
+            names: [0; 32],
+        },
         crate::limits::Limits::default(),
     )
     .expect("a relying party");

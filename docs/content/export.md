@@ -73,8 +73,9 @@ let moved = ready(import.finish(at(1_800_000_010)))?;
 assert_eq!(moved.authority(), auth.authority());
 ```
 
-1. `auth.export(&recipient, &custody)` seals the site secret of `custody` and the issuer key first. A key that cannot
-   leave its custody (`custody::Error::Bound`) stays behind. Another refusal of a custody is `Error::Custody(error)`,
+1. `auth.export(&recipient, &custody)` seals the site secret of `custody`, the [key of the account
+   names](accounts.md#the-model), and the issuer key first. A key that cannot leave its custody
+   (`custody::Error::Bound`) stays behind. Another refusal of a custody is `Error::Custody(error)`,
    and the site keeps serving. Then the export runs the cut-over: each commit of the site refuses from then on.
 2. `export.next()` gives the next part of the stream, or `None` after the last part. Write each part in order. A part
    holds at most one page of records. `export.fingerprint()` gives the fingerprint of the issuer key, and
@@ -101,7 +102,7 @@ use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::export::{self, Exporter, Importer};
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::RelyingParty;
+use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::store::driver::{self, Driver, Status};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -119,7 +120,8 @@ fn ready<F: Future>(future: F) -> F::Output {
 
 let at = |seconds| Reading::new(Duration::from_secs(seconds), Some(Duration::from_secs(1)), ReadingSource::Caller);
 let authority = Id::new("acme", "auth")?;
-let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
+let keys = Keys { challenges: [3; 32], names: [4; 32] };
+let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 // The key of the source authority. Custody holds it in production. Here rscrypto signs in place of custody.
 let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
     out.fill(7);
@@ -208,6 +210,8 @@ The store holds no plaintext key or provider token. The stream carries the keys 
 its site secret at `auth::site_secret(rp_id)` (`Item::Secret`) in its custody, and its first issuer key at
 `auth::issuer_key(rp_id)` (`Item::Key(Algorithm::MlDsa65EcdsaP256)`) in the custody of its issuer. Both IDs come from the
 relying-party ID, so the destination has the same IDs ([The keys of a site](custody.md#the-keys-of-a-site)).
+The site secret derives the key of the account names, so no custody holds it. `auth.export` seals it at
+`auth::names_key(rp_id)`. An application with its own `RelyingParty` carries its `passkey::Keys` itself.
 
 1. Before the export, the operator of the destination calls `custody.recipient(id, random).await` on the destination
    custody,
@@ -235,7 +239,7 @@ build, with no person:
 
 | Key | What the destination does | What still works |
 | --- | --- | --- |
-| Site secret (`auth::site_secret(rp_id)`) | The custody makes a new secret, and the build writes its check value in place of the earlier one | Each passkey, session, and recovery code: none of them needs the site secret. An open ceremony refuses, as after each move |
+| Site secret (`auth::site_secret(rp_id)`) | The custody makes a new secret, and the build writes its check value in place of the earlier one. The build also keeps the key of the account names of the stream, sealed under the new secret | Each passkey, session, recovery code, and account name. An open ceremony refuses, as after each move |
 | Issuer key (`auth::issuer_key(rp_id)`, or the key of the latest rotation) | The custody of the issuer makes a new key, and the build rotates to it. The store keeps the public key of the stream as the previous key, until one CLI lifetime (`local::CLI_LIFETIME`, 365 days) after the import | Each CLI and agent credential that the earlier key signed, until it ends. Each new credential has the new key |
 
 The previous issuer key verifies only a credential that a record of the store pins. A CLI binding holds its exact
@@ -293,13 +297,13 @@ The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742
 
 | Item | Form |
 | --- | --- |
-| Header | `["rsauthnz.export.4", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
+| Header | `["rsauthnz.export.5", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
 | Record | `["record", key, version, end, data]`, with the end `[seconds, nanoseconds]` or null. The closed mark record comes first, then each record in key order |
 | Entry | `["entry", sequence, data]`: each journal entry after the low-water mark, in the order of the sequences |
 | Key | `["key", id, item, [encapsulation, ciphertext]]`: a custody key sealed to the recipient, or null in place of the array for a key that stays behind. `item` is 0 for a secret, else the number of the algorithm: 1 Ed25519, 2 ES256, 6 ML-DSA-65, 7 ML-DSA-65 + ECDSA P-256, 8 ML-DSA-65 + P-256, 9 SLH-DSA-SHA2-128s |
 | Last | `["signed", manifest, signature]` |
 
-The manifest is `["rsauthnz.export.manifest.4", authority, rp_id, [origin, …], generation, [sequence, link], head,
+The manifest is `["rsauthnz.export.manifest.5", authority, rp_id, [origin, …], generation, [sequence, link], head,
 time, [[kind, count, digest], …], [count, digest], [count, digest]]`. It names the values of the header again, the
 journal head, the latest time of the reading of the export, and the count and the SHA-256 digest of the items of each
 kind, of the journal entries, and of the keys. The key of the header signs it.
@@ -347,7 +351,7 @@ The export refuses with `export::Error`. After an error, start the export or the
 | `Long` | The journal has more than `driver::JOURNAL_ENTRIES_MAX` entries after the mark | Reopen the source, move its mark (`driver.advance(now)`), and run the move again |
 | `Form`, `Manifest` | An item has no valid form, is out of order, or follows the manifest. Or the manifest names other values than the header | Refuse the stream |
 | `Count(kind)`, `Digest(kind)` | The records of a kind, or the journal entries (`None`), differ from the manifest | Refuse the stream |
-| `Keys` | A key ID repeats, the keys pass `Limits::keys`, or the key items differ from the manifest | Refuse the stream, or export each key once |
+| `Keys` | A key ID repeats, the keys pass `Limits::keys`, or the key items differ from the manifest. Or the site secret stays behind with no key of the account names | Refuse the stream, or export each key once |
 | `Incomplete` | The stream ended before its manifest, or a write waits | Read the rest of the stream, and run each write |
 | `Floor` | The reading of the destination is not after the reading of the export, so its replay floor would be lower | Import with a clock that has a bound and is after the export |
 | `Time` | The reading of the export has no bound | Export with a reading that has a bound |

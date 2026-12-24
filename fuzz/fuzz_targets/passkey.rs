@@ -6,7 +6,7 @@
 use libfuzzer_sys::fuzz_target;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::{Assertion, RelyingParty, Response};
+use rsauthnz::passkey::{Assertion, Keys, RelyingParty, Response};
 
 /// The challenge of the ES256 case.
 const CHALLENGE: [u8; 32] = [
@@ -23,7 +23,10 @@ fuzz_target!(|input: &[u8]| {
         "example.org",
         "https://example.org",
         "Example",
-        [3; 32],
+        Keys {
+            challenges: [3; 32],
+            names: [4; 32],
+        },
         Limits::default(),
     )
     .expect("a relying party");

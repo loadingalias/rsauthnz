@@ -21,9 +21,11 @@ journey below and its commit. This page gives the explicit path, on the same mec
   refuse another one with `Error::Name`. A stored display name
   from before the check still reads. An added passkey and a recovery give the stored display name again, so they bound
   only its length, and such an account still recovers.
-- The **directory** is in the store. Each account has one **name record** (`Kind::Name`), whose key holds a digest of
-  the relying party and the name, and one **account record** (`Kind::Account`), with the user handle, the name, and
-  the display name. The commit that makes an account claims its name: the finish of a sign-up
+- The **directory** is in the store. Each account has one **name record** (`Kind::Name`), whose key holds a tag of
+  the name, and one **account record** (`Kind::Account`), with the user handle, the name, and the display name. The tag
+  is HMAC-SHA256 under the **key of the names** (`passkey::Keys::names`), which an `Auth` derives from its site secret.
+  Thus only the key can find an account by its name.
+  The commit that makes an account claims its name: the finish of a sign-up
   ([Register](passkeys.md#register)) and the activation of an invitation. It reads the absence of both records, so
   two servers never give one name to two accounts. Both records are anchors of the restore journal, so a restore
   keeps each name that an acknowledged commit left, and it revives no name that a rename ended ([Restore](restore.md)).
@@ -242,7 +244,7 @@ use core::time::Duration;
 use rsauthnz::account::INVITATION_BYTES;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::{Error, Failure, RelyingParty};
+use rsauthnz::passkey::{Error, Failure, Keys, RelyingParty};
 use rsauthnz::store::driver::Driver;
 use rsauthnz::store::{Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -263,7 +265,8 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 driver.start(now);
 ready(driver.run(&mut memory))?;
-let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
+let keys = Keys { challenges: [3; 32], names: [4; 32] };
+let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 
 // Bob opens the link of an invitation with a value that the store does not hold.
 let refused = ready(rp.activation_options(&mut memory, &[1; INVITATION_BYTES], now, &mut random));

@@ -20,11 +20,12 @@
 //! - **Time.** `Auth` reads the clock of the host at each operation. The build reads it once and refuses a clock with
 //!   no bound ([`Error::Clock`]).
 //! - **Site secret.** The custody keeps one secret of 32 bytes with the ID [`site_secret`] of the site, and makes it at
-//!   the first build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the pairing codes of agents,
-//!   the key of the refresh tokens of the bridge, the keys of the session assertions, the key of the sealed records, and
-//!   a check value from it, each with its own context. The application never holds the secret. The store keeps the check value ([`Kind::Site`]), so
-//!   a server with another secret refuses at build ([`Error::Secret`]), and each server with the same secret finishes
-//!   the challenges of the others. No session and no recovery code needs the secret.
+//!   the first build ([`Custody::secret`]). HKDF-SHA256 derives the key of the challenges, the key of the names, the key
+//!   of the pairing codes of agents, the key of the refresh tokens of the bridge, the keys of the session assertions, the
+//!   key of the sealed records, and a check value from it, each with its own context. The application never holds the
+//!   secret. The store keeps the check value ([`Kind::Site`]), so a server with another secret refuses at build
+//!   ([`Error::Secret`]), and each server with the same secret finishes the challenges of the others. No session and no
+//!   recovery code needs the secret, but the name of an account does ([`passkey::Keys::names`]).
 //! - **Issuer key.** The custody of the issuer ([`Builder::issuer`]) keeps the issuer key, which signs the credentials
 //!   of CLIs and agents, the tokens of the bridge, and the checkpoints of the receipts. The first build makes the key
 //!   [`issuer_key`] of the site. Each custody ID comes from the relying-party ID, so two sites on one custody never share
@@ -149,6 +150,18 @@ pub fn issuer_key(rp_id: &str) -> KeyId {
     KeyId::from_bytes(id)
 }
 
+/// The ID of the key of the names ([`passkey::Keys::names`]) of the [`Auth`] with the relying-party ID `rp_id`, in the
+/// stream and the report of a move ([`Auth::export`]): the first 16 bytes of the SHA-256 digest of
+/// `rsauthnz.site.names.1`, one zero byte, and `rp_id`. No custody holds an item with this ID, because the site secret
+/// derives the key. The destination uses the key of the stream only when the site secret stays behind.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest.
+#[must_use]
+pub fn names_key(rp_id: &str) -> KeyId {
+    let digest = crate::crypto::sha256_parts(&[NAMES_FORM.as_bytes(), b"\0", rp_id.as_bytes()]);
+    KeyId::from_bytes(*digest.first_chunk().expect("a digest has 32 bytes"))
+}
+
 /// The time between two expiry passes.
 pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -164,6 +177,9 @@ pub const ADMISSION: Admission = Admission {
 
 /// The name of the form of the site record and the salt of the keys of the secret.
 const FORM: &str = "rsauthnz.site.1";
+
+/// The domain of the ID of the key of the names in a move, and of the key of its record after one.
+const NAMES_FORM: &str = "rsauthnz.site.names.1";
 
 /// The most attempts of the write of the site keys at a build. A conflict shows that a peer wrote them first.
 const SITE_ATTEMPTS: u32 = 2;
@@ -666,7 +682,7 @@ impl Builder {
         let form = cbor::encode(&form, Limits::FORM).map_err(|_| Error::Passkey(passkey::Error::RelyingParty))?;
         let mut setup = root.child(b"secret\0\0", 0);
         let secret = custody.secret(site_secret(rp_id), &mut setup).await?;
-        let (rp, check, pairing, refresh, assertion_seed) = cleared(|| {
+        let (mut rp, check, pairing, refresh, assertion_seed) = cleared(|| {
             let hkdf = HkdfSha256::new(&form, secret.as_bytes());
             let key = |info: &[u8]| {
                 hkdf.expand_array::<32>(info)
@@ -677,7 +693,10 @@ impl Builder {
                 rp_id,
                 &self.origin,
                 &self.name,
-                key(b"challenge"),
+                passkey::Keys {
+                    challenges: key(b"challenge"),
+                    names: key(b"names"),
+                },
                 self.limits,
             );
             rp.and_then(|rp| rp.with_providers(self.providers)).map(|mut rp| {
@@ -722,17 +741,7 @@ impl Builder {
             .as_ref()
             .map(|IssuerCustody(custody)| (&**custody as &dyn Custody, issuer_key(rp_id)));
         let mut random = root.child(b"issuer\0\0", 0);
-        let keys = site(
-            first,
-            &form,
-            &check,
-            custody,
-            &self.moved,
-            self.limits,
-            now,
-            &mut random,
-        )
-        .await?;
+        let keys = site(first, &form, &check, custody, &self.moved, &mut rp, now, &mut random).await?;
         if let Some(rules) = self.authorization.as_ref().and_then(Authorization::compiled) {
             policy(first, &authority, rules.version(), self.limits, now).await?;
         }
@@ -969,9 +978,11 @@ fn serving<E>(status: Status) -> Result<(), Error<E>> {
 
 /// Checks the keys of the site of `form` in the store: the check value `check` of the site secret, and the issuer
 /// record when the site has the issuer custody `issuer`. It writes each record that the store does not hold: the first
-/// issuer record names the first key of the site ([`issuer_key`]), which the custody opens or makes. After a move whose site key stayed behind
-/// in the custody of the source (`moved`), it writes the check value of the new secret, or it rotates the issuer key:
-/// the key that stayed behind verifies only pinned credentials. Gives the issuer record.
+/// issuer record names the first key of the site ([`issuer_key`]), which the custody opens or makes. After a move whose
+/// site key stayed behind in the custody of the source (`moved`), it writes the check value of the new secret and the key
+/// of the names under the seal of that secret, or it rotates the issuer key: the key that stayed behind verifies only
+/// pinned credentials. The key of the names of such a record replaces the key of `rp`, which the site secret derived.
+/// Gives the issuer record.
 #[expect(
     clippy::too_many_arguments,
     reason = "the build passes each part of the site to one start"
@@ -982,16 +993,19 @@ async fn site<S: Store + Journal>(
     check: &[u8; 32],
     issuer: Option<(&dyn Custody, KeyId)>,
     moved: &Moved,
-    limits: Limits,
+    rp: &mut RelyingParty,
     now: Reading,
     random: &mut ChaCha20Rng,
 ) -> Result<Option<issuer::Keys>, Error<<S as Store>::Error>> {
+    let limits = rp.limits;
+    let seal = rp.seal.clone().ok_or(Error::Secret)?;
     let check_key = Kind::Site.hash_key(&crate::crypto::sha256(form));
+    let names_key = Kind::Site.hash_key(&crate::crypto::sha256_parts(&[NAMES_FORM.as_bytes(), form]));
     let issuer_key = issuer::Keys::key(form);
     for _ in 0..SITE_ATTEMPTS {
-        let [held, named] = driven
+        let [held, held_names, named] = driven
             .store
-            .read_keys([&check_key, &issuer_key])
+            .read_keys([&check_key, &names_key, &issuer_key])
             .await
             .map_err(Error::Store)?;
         let audit = Audit::of(Principal::Workload(site_id()), "site.keys", now);
@@ -1000,10 +1014,29 @@ async fn site<S: Store + Journal>(
         let mut plan = Plan::default();
         let kept = held.as_ref().is_some_and(|record| *record.data == *check);
         if !kept {
-            (held.is_none() || moved.secret).ok_or(Error::Secret)?;
+            (held.is_none() || moved.names.is_some()).ok_or(Error::Secret)?;
             let previous = held.as_ref().map(|record| &record.version);
             let version = driven.driver.allocate_after(previous)?.version(site_id());
             proposal.write(check_key.clone(), previous, version, None, check.as_slice().into())?;
+        }
+        let opened;
+        let names = match (&moved.names, &held_names) {
+            (Some(names), held_names) => {
+                let previous = held_names.as_ref().map(|record| &record.version);
+                let version = driven.driver.allocate_after(previous)?.version(site_id());
+                let data = seal.seal(&names_key, &version, names, random).ok_or(Error::Secret)?;
+                proposal.write(names_key.clone(), previous, version, None, data)?;
+                Some(names)
+            }
+            (None, Some(record)) => {
+                opened = seal.open(&names_key, record).ok_or(Error::Secret)?;
+                Some(&opened)
+            }
+            (None, None) => None,
+        };
+        if let Some(names) = names {
+            rp.names =
+                cleared(|| names.as_bytes().try_into().map(rscrypto::SecretBytes::new)).map_err(|_| Error::Secret)?;
         }
         let mut keys = None;
         if let Some((custody, first)) = issuer {

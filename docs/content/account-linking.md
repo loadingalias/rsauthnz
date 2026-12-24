@@ -16,10 +16,10 @@ The steps below use the explicit API.
 - A **provider link** joins one provider identity to one account. It is a **sign-in method** of the account, as a
   passkey is. A recovery code is no sign-in method.
 - Each link has two records, as an account name has ([Manage accounts](accounts.md#the-model)):
-  - The **pair record** (`Kind::ProviderLink`) holds the account. Its key holds a digest of the relying party, the
-    issuer, and the subject, so one identity names one account. Each link reads the absence of this record in its
-    commit, so two links of one identity commit once, also on two servers. The identity is the owner of its turn
-    ([Run several servers on one store](servers.md)).
+  - The **pair record** (`Kind::ProviderLink`) holds the account. Its key holds a tag of the relying party, the
+    issuer, and the subject under the key of the names ([Manage accounts](accounts.md#the-model)), so one identity
+    names one account. Each link reads the absence of this record in its commit, so two links of one identity commit
+    once, also on two servers. The identity is the owner of its turn ([Run several servers on one store](servers.md)).
   - The **account link** (`Kind::AccountLink`) holds the issuer and the subject under the prefix of the method
     generation of the account, as its passkeys are. `site_rp.links` lists them, and the last-anchor check counts them.
 - Both records are anchors of the restore journal. A restore keeps each link that an acknowledged commit left, and it

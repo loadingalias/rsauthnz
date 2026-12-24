@@ -341,7 +341,7 @@ fn either_recovery_cuts_off_a_connected_cli_and_its_unfinished_approvals() {
             super::RP_ID,
             super::ORIGIN,
             "Other",
-            super::KEY,
+            super::keys(),
             Limits::default(),
         )
         .unwrap();

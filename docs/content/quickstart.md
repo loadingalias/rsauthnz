@@ -331,7 +331,7 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 | Ceremonies | A registration challenge is a pending record for 300 seconds, used once, and the registration requires user verification. A sign-in challenge holds its time under an HMAC tag, writes nothing, and serves one sign-in |
 | Commits | Each ceremony commits its changes and its audit record in one atomic commit. The session cookie comes only after the commit of the sign-in |
 | Lost replies | A commit whose reply is lost is recovered by the driver. The server never signs in a second time by itself. A request that stops during its commit, as when the client disconnects, gets no cookie, and the store never gets its commit again |
-| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the key of the pairing codes, the key of the refresh tokens of the bridge, and the keys of the session assertions. The store keeps a check value, so a server with another secret refuses to start. No session and no recovery code needs the secret |
+| Site secret | 32 bytes in custody. HKDF-SHA256 derives the challenge key, the key of the account names, the key of the pairing codes, the key of the refresh tokens of the bridge, and the keys of the session assertions. The store keeps a check value, so a server with another secret refuses to start. No session and no recovery code needs the secret |
 | Issuer key | An ML-DSA-65 + ECDSA P-256 key in the custody of the issuer (`.issuer(custody)`). It signs the credentials of CLIs and agents and the tokens of the bridge. The store keeps its fingerprint, so a server with another issuer key refuses to start |
 | Sessions | The AAL2 times of NIST SP 800-63B-4: 24 hours from the sign-in, 1 hour with no request. The store keeps only an HMAC tag of the identifier. The browser holds two cookies: `__Host-session`, the identifier, and `__Host-assertion`, a signed assertion of the session, for 60 seconds by default ([Check an application request without a store read](sessions.md#check-an-application-request-without-a-store-read)) |
 | Concurrency | Reads take no lock. Each commit takes one driver of a pool (`Builder::drivers`, default 1). At most 64 requests wait for a driver, and 8 for one passkey; the next one gets `503` |
@@ -346,7 +346,8 @@ the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
 2. Give your storage binding in place of `Memory` ([Write a storage binding](storage-binding.md)). Its conformance
    suite must pass.
 3. Keep the site secret in a custody of the host: the file custody on a protected volume, or the Keychain custody on
-   macOS. Each server of the site uses the same secret. Two sites can use one custody: each site keeps its keys at
+   macOS. Each server of the site uses the same secret. Keep a protected copy: no other secret finds an account by its
+   name. Two sites can use one custody: each site keeps its keys at
    IDs of its own relying-party ID ([The keys of a site](custody.md#the-keys-of-a-site)).
 4. Size the pool and the admission: `.drivers(n)` for a store that takes several writers, and `.admission(…)` for the
    queue, the share of one passkey, and a commit budget ([Admit rsauthnz work](admission.md)).

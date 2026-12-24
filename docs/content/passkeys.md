@@ -54,10 +54,10 @@ additional passkey, the rename and the removal of a passkey, and the fresh user 
 
 ## Register
 
-1. At startup, build one `RelyingParty::new(authority, id, origin, name, key, limits)`. `key` is 32 random bytes
-   that the host keeps secret, the same on each node of the site. A new key ends each open sign-in challenge. An
-   `Auth` derives it from the site secret in custody, so the application never holds it ([What `Auth`
-   does](quickstart.md#what-auth-does)).
+1. At startup, build one `RelyingParty::new(authority, id, origin, name, keys, limits)`. `keys` holds two keys of 32
+   random bytes, the same on each node of the site. A new `challenges` key ends each open challenge. Never change the
+   `names` key: another key finds no account by its name. An `Auth` derives both from the site secret in custody, so
+   the application never holds them ([What `Auth` does](quickstart.md#what-auth-does)).
    `limits` bound the CBOR of each response ([Parser limits](parser-limits.md)).
 2. The application decides that the account can register, for example a new account of an open sign-up, or a
    signed-in account that adds a passkey. Call
@@ -187,7 +187,7 @@ use core::time::Duration;
 use rsauthnz::account::Name;
 use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::{Decision, Error, RelyingParty, Response, User, UserHandle};
+use rsauthnz::passkey::{Decision, Error, Keys, RelyingParty, Response, User, UserHandle};
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -243,9 +243,9 @@ let mut random = ChaCha20Rng::from_seed([7; 32]);
 let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 driver.start(now);
 run(&mut memory, &mut driver)?;
-// Seed the generator from the entropy of the host. The key of the sign-in challenges is a secret of the host too.
-let key = [3; 32];
-let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", key, Limits::default())?;
+// Seed the generator from the entropy of the host. Both keys are secrets of the host too.
+let keys = Keys { challenges: [3; 32], names: [4; 32] };
+let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 
 // 1. A new account draws its user handle, and keeps it for each later passkey.
 let account = Id::new("acme", "alice")?;

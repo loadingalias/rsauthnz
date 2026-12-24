@@ -52,7 +52,7 @@ use rsauthnz::crypto::Authentication;
 use rsauthnz::evidence::{Backup, Evidence, Method};
 use rsauthnz::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::{self, Assertion, Decision, Error, Failure, RelyingParty, Response, User, UserHandle};
+use rsauthnz::passkey::{self, Assertion, Decision, Error, Failure, Keys, RelyingParty, Response, User, UserHandle};
 use rsauthnz::session::{Access, Opened, Opening, Policy, Sessions};
 use rsauthnz::store::driver::{Answer, Driver, Lookup, Plan};
 use rsauthnz::store::{self, Kind, Profile, Record, Store};
@@ -71,23 +71,19 @@ use vectors::Vector;
 const START: Duration = Duration::from_secs(1_800_000_000);
 const RP_ID: &str = "app.example";
 const ORIGIN: &str = "https://app.example";
-/// The HMAC key of the sign-in challenges of the relying party.
-const KEY: [u8; 32] = [3; 32];
 /// The user handle of alice.
 const HANDLE: [u8; 32] = [9; 32];
 
-/// The key of the pending record of the registration challenge `challenge` of [`rp`]: the documented digest of
-/// `["rsauthnz.passkey.registration.2", authority, relying party ID, challenge]`.
-fn ceremony(challenge: &[u8]) -> Key {
+/// The documented digest of the key of a record of [`rp`]: of `[form, authority, relying party ID, value]`.
+fn digest(form: &str, value: &[u8]) -> [u8; 32] {
     let authority = authority();
     let form = Value::Array(vec![
-        Value::Text("rsauthnz.passkey.registration.2"),
+        Value::Text(form),
         authority.to_cbor(),
         Value::Text(RP_ID),
-        Value::Bytes(challenge),
+        Value::Bytes(value),
     ]);
-    let form = cbor::encode(&form, Limits::default()).expect("a form");
-    Kind::Registration.key(&rscrypto::Sha256::digest(&form)).expect("a key")
+    rscrypto::Sha256::digest(&cbor::encode(&form, Limits::default()).expect("a form"))
 }
 
 /// The reading at `seconds` past [`START`], with an uncertainty of one second.
@@ -132,8 +128,15 @@ fn authority() -> Id<Authority> {
     Id::new("acme", "auth").expect("an identifier")
 }
 
+fn keys() -> Keys {
+    Keys {
+        challenges: [3; 32],
+        names: [4; 32],
+    }
+}
+
 fn rp() -> RelyingParty {
-    RelyingParty::new(authority(), RP_ID, ORIGIN, "Acme", KEY, Limits::default()).expect("a relying party")
+    RelyingParty::new(authority(), RP_ID, ORIGIN, "Acme", keys(), Limits::default()).expect("a relying party")
 }
 
 /// The times of the sessions of the tests: a family lives 1,000 seconds, a generation 100 seconds, and a replaced
@@ -279,6 +282,14 @@ impl Site {
     /// Commits the start of a registration of alice, and gives the challenge of its options.
     fn start(&mut self) -> Vec<u8> {
         authenticator::challenge(&self.options_of(&alice(), HANDLE))
+    }
+
+    /// The key of the pending record of the registration challenge `challenge`, which the store holds.
+    fn pending(&mut self, challenge: &[u8]) -> Key {
+        let digest = digest("rsauthnz.passkey.registration.3", challenge);
+        let key = Kind::Registration.key(&digest).expect("a key");
+        assert!(self.node.read(&key).is_some(), "the store holds the ceremony");
+        key
     }
 
     /// Registers a passkey of `algorithm` for alice, with `alg` in its key and the counter `count`.
@@ -468,7 +479,7 @@ fn verify(vector: &Vector, verified: bool) -> Result<(Algorithm, bool, usize), E
         "example.org",
         "https://example.org",
         "Example",
-        KEY,
+        keys(),
         Limits::default(),
     )
     .expect("a relying party");
@@ -589,7 +600,7 @@ fn each_algorithm_of_the_profile_registers_through_the_ceremony() {
         let registration = site.finish(&json, at(1)).expect("a finish");
         assert_eq!(registration.credential().algorithm(), algorithm, "{alg}");
         let (proposal, plan) = registration.propose(Decision::SignUp(&[])).expect("a proposal");
-        let ceremony = ceremony(&challenge);
+        let ceremony = site.pending(&challenge);
         assert!(
             matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)),
             "{alg}"
@@ -767,7 +778,7 @@ fn a_ceremony_commits_once_and_its_challenge_refuses_after_it() {
     let (first_json, second_json, twin_json) = (json(&first), json(&second), json(&twin));
     // Four finishes of one ceremony read its pending record before any one commits: the first response, another
     // passkey, the twin, and the first response again.
-    let ceremony = ceremony(&challenge);
+    let ceremony = site.pending(&challenge);
     let tickets = [&first_json, &second_json, &twin_json, &first_json].map(|json| {
         let (proposal, plan) = site.propose(json, at(1));
         site.node.driver.submit(proposal, plan).expect("a submission")
@@ -809,9 +820,10 @@ fn a_pending_registration_ends_after_its_lifetime() {
 fn a_registration_in_doubt_completes_once_at_restore() {
     let mut site = Site::new();
     let challenge = site.start();
+    let ceremony = site.pending(&challenge);
     let snapshot = site.node.memory.snapshot();
     let passkey = Passkey::new(Algorithm::MlDsa65, -49, 1);
-    let json = Registration::new(&passkey, RP_ID, ORIGIN, challenge.clone()).json();
+    let json = Registration::new(&passkey, RP_ID, ORIGIN, challenge).json();
     let (proposal, plan) = site.propose(&json, at(1));
     let operation = proposal.operation().clone();
     // The commit lands, and its response is lost. Then the store comes back from the snapshot before the commit.
@@ -823,7 +835,6 @@ fn a_registration_in_doubt_completes_once_at_restore() {
 
     // The restored store holds the passkey of alice, and the ceremony is consumed.
     assert!(site.credential(&passkey).is_some());
-    let ceremony = ceremony(&challenge);
     assert_eq!(site.node.read(&ceremony), None);
     let ticket = site.node.driver.lookup(operation).expect("a lookup");
     site.node.run();
@@ -867,7 +878,7 @@ fn a_decision_read_that_changes_before_the_credential_commit_stops_it() {
 fn records_of_one_relying_party_serve_no_other_relying_party_of_the_store() {
     let mut site = Site::new();
     let new = |authority, id, origin| {
-        RelyingParty::new(authority, id, origin, "Other", KEY, Limits::default()).expect("a relying party")
+        RelyingParty::new(authority, id, origin, "Other", keys(), Limits::default()).expect("a relying party")
     };
     let globex = Id::new("globex", "auth").expect("an identifier");
     let others = [
@@ -1002,7 +1013,7 @@ fn a_sign_in_stores_a_new_backup_state() {
 fn a_relying_party_takes_only_an_origin_of_its_id() {
     let authority: Id<Authority> = Id::new("acme", "auth").expect("an identifier");
     let new = |id: &str, origin: &str| {
-        RelyingParty::new(authority.clone(), id, origin, "Acme", KEY, Limits::default()).map(drop)
+        RelyingParty::new(authority.clone(), id, origin, "Acme", keys(), Limits::default()).map(drop)
     };
     for (id, origin) in [
         ("app.example", "https://app.example"),
@@ -1289,8 +1300,11 @@ fn a_challenge_serves_one_sign_in_and_each_other_difference_refuses() {
 
     // A challenge of another key, a changed challenge, and a challenge past its lifetime.
     let authority: Id<Authority> = Id::new("acme", "auth").expect("an identifier");
-    let other =
-        RelyingParty::new(authority, RP_ID, ORIGIN, "Acme", [4; 32], Limits::default()).expect("a relying party");
+    let keys = Keys {
+        challenges: [5; 32],
+        ..keys()
+    };
+    let other = RelyingParty::new(authority, RP_ID, ORIGIN, "Acme", keys, Limits::default()).expect("a relying party");
     let foreign = authenticator::challenge(&other.sign_in_options(at(10), &mut site.random).expect("the options"));
     let mut changed = site.options(at(10));
     changed[0] ^= 1;

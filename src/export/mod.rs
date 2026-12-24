@@ -22,7 +22,8 @@
 //! to the source, and [`Exporter::sealed`] adds it to the stream. A key that cannot leave its custody, such as a key of a
 //! Secure Enclave, stays behind ([`Exporter::stays`]), and the [`Report`] names it. An [`Auth`](crate::auth::Auth)
 //! keeps its site secret at [`site_secret`](crate::auth::site_secret) and its first issuer key at
-//! [`issuer_key`](crate::auth::issuer_key).
+//! [`issuer_key`](crate::auth::issuer_key). A [`RelyingParty`] with no `Auth` needs its [`Keys`](crate::passkey::Keys)
+//! at the destination too.
 //!
 //! The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742)) of bounded items. The first item
 //! names the format, [`FORMAT`]. A reader of a later release keeps each released format.
@@ -39,7 +40,7 @@
 //! use rsauthnz::export::{self, Exporter, Importer};
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::passkey::RelyingParty;
+//! use rsauthnz::passkey::{Keys, RelyingParty};
 //! use rsauthnz::store::driver::{self, Driver, Status};
 //! use rsauthnz::store::{Profile, Store as _};
 //! use rsauthnz::time::{Reading, ReadingSource};
@@ -57,7 +58,8 @@
 //!
 //! let at = |seconds| Reading::new(Duration::from_secs(seconds), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //! let authority = Id::new("acme", "auth")?;
-//! let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
+//! let keys = Keys { challenges: [3; 32], names: [4; 32] };
+//! let rp = RelyingParty::new(authority.clone(), "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 //! // The key of the source authority. Custody holds it in production. Here rscrypto signs in place of custody.
 //! let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
 //!     out.fill(7);
@@ -144,10 +146,10 @@ use crate::time::Reading;
 use crate::transition::Key;
 
 /// The first item of the header of a stream. Its number changes with the form of the stream.
-pub const FORMAT: &str = "rsauthnz.export.4";
+pub const FORMAT: &str = "rsauthnz.export.5";
 
 /// The first item of the manifest, the bytes that the key of the source signs.
-const MANIFEST: &str = "rsauthnz.export.manifest.4";
+const MANIFEST: &str = "rsauthnz.export.manifest.5";
 
 /// The first item of an item of a record.
 const RECORD: &str = "record";
@@ -304,8 +306,8 @@ pub enum Error {
     Started,
     /// The binding gave an output that the export did not ask for.
     Binding,
-    /// A key ID repeats, the keys pass [`Limits::keys`], or their count or digest is not that of the manifest. Refuse the
-    /// stream.
+    /// A key ID repeats, the keys pass [`Limits::keys`], their count or digest is not that of the manifest, or the site
+    /// secret stays behind with no key of the names ([`names_key`](crate::auth::names_key)). Refuse the stream.
     Keys,
 }
 
@@ -340,7 +342,7 @@ impl fmt::Display for Error {
             Self::Occupied => f.write_str("the destination holds another import"),
             Self::Started => f.write_str("a start opened the destination"),
             Self::Binding => f.write_str("the binding gave an output that the export did not ask for"),
-            Self::Keys => f.write_str("the keys repeat an ID, pass the limit, or differ from the manifest"),
+            Self::Keys => f.write_str("the keys repeat an ID, pass the limit, differ from the manifest, or miss one"),
         }
     }
 }

@@ -7,7 +7,7 @@ use core::time::Duration;
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::export::{self, Checked, Error, Exporter, Form, Importer, Report as Counts, form, install};
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::RelyingParty;
+use rsauthnz::passkey::{self, RelyingParty};
 use rsauthnz::store::driver::{self, Lookup, Stamp, Status, execute};
 use rsauthnz::store::{Import, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -222,7 +222,10 @@ fn rp() -> RelyingParty {
         RP_ID,
         &format!("https://{RP_ID}"),
         "Acme",
-        [3; 32],
+        passkey::Keys {
+            challenges: [3; 32],
+            names: [4; 32],
+        },
         Limits::default(),
     )
     .expect("the relying party of the suite is valid")

@@ -25,7 +25,7 @@ use rsauthnz::custody::{Custody, FileCustody, Handle, Isolation, KeyId};
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Error, Failure, HostGrant, Offer, Unlink};
-use rsauthnz::passkey::RelyingParty;
+use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{self, Profile, Store};
@@ -976,7 +976,10 @@ fn a_moved_authority_refuses_a_used_bootstrap_value_and_issues_each_serial_above
         "app.example",
         "https://app.example",
         "Acme",
-        [3; 32],
+        Keys {
+            challenges: [3; 32],
+            names: [4; 32],
+        },
         Limits::default(),
     )
     .unwrap();

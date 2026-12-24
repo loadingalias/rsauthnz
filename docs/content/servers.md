@@ -116,6 +116,12 @@ For an application:
 4. Map `transition::Error::Closed` to its recovery, `Restart`.
 5. Replace a fresh attempt after a missing receipt with `driver.recover(handle, now)`.
 
+## Upgrade to tagged account names
+
+The key of a [name record](accounts.md#the-model) and of a provider pair record holds an HMAC-SHA256 tag. A server from
+before the tag finds no such record, so it can give the name to a second account. Stop each earlier server before the
+first start of a new one. The new servers read both forms: a name gets the tag at its next rename.
+
 ## Cost of each shared operation
 
 | Operation | Primary store | Journal |

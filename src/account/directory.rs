@@ -1,8 +1,10 @@
 //! The directory of accounts: one name record and one account record for each account.
 //!
-//! A name ([`Name`]) finds an account, such as at a recovery. Its record ([`Kind::Name`]) holds the account, at a key of
-//! the relying party and the name. The account record ([`Kind::Account`]) holds the user handle, the name, and the
-//! display name, at a key of the account ([`Account`]).
+//! A name ([`Name`]) finds an account, such as at a recovery. Its record ([`Kind::Name`]) holds the account, at a key
+//! with a tag of the name under [`Keys::names`](crate::passkey::Keys::names). A record from before the tag has a digest
+//! of the name in its key, until the next rename of its account, so each lookup and each claim reads both keys. The
+//! account record ([`Kind::Account`]) holds the user handle, the name, and the display name, at a key of the account
+//! ([`Account`]).
 //!
 //! The commit that makes an account claims its name: the finish of a sign-up and the activation of an invitation. It
 //! reads the absence of both records, so two servers never give one name to two accounts. Both records are anchors, so
@@ -23,7 +25,7 @@ use alloc::string::String;
 
 use rscrypto::ChaCha20Rng;
 
-use super::Fresh;
+use super::{Fresh, either, key_hash};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::passkey::{self, Error, Failure, RelyingParty, User, UserHandle};
@@ -117,15 +119,10 @@ impl Account {
 }
 
 impl RelyingParty {
-    /// The key of the name record of `name`: [`Kind::Name`] with the digest of the CBOR form
+    /// The two keys of the name record of `name` ([`Self::tagged`]), of the CBOR form
     /// `["rsauthnz.account.name.1", authority, relying party ID, name]`.
-    fn name_key(&self, name: &Name) -> Key {
-        Kind::Name.hash_key(&self.name_digest(name))
-    }
-
-    /// The digest of the key of the name record of `name`, which names the owner of its turn.
-    fn name_digest(&self, name: &Name) -> [u8; 32] {
-        self.digest(NAME_FORM, name.0.as_bytes())
+    fn name_keys(&self, name: &Name) -> [Key; 2] {
+        self.tagged(Kind::Name, NAME_FORM, name.0.as_bytes())
     }
 
     /// The key of the account record of `account`.
@@ -135,13 +132,13 @@ impl RelyingParty {
 
     /// The account whose name is `name`, or `None`.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed reads.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed reads in two store calls.
     ///
     /// # Errors
     ///
     /// [`Error::Record`] if a record has no valid form, and [`Failure::Store`] if a read fails.
     pub async fn find<S: Store>(&self, store: &mut S, name: &Name) -> Result<Option<Account>, Failure<S::Error>> {
-        let Some(record) = passkey::read(store, &self.name_key(name)).await? else {
+        let (_, Some(record)) = either(store, self.name_keys(name)).await? else {
             return Ok(None);
         };
         let account = self.name_form(&record.data)?;
@@ -174,17 +171,18 @@ impl RelyingParty {
         store: &mut S,
         name: &Name,
     ) -> Result<Option<AuthorityVersion>, Failure<S::Error>> {
-        let key = self.name_key(name);
-        let [held, dead] = store
-            .read_keys([&key, &store::ended_key(&key)])
+        let [key, earlier] = self.name_keys(name);
+        let [held, held_earlier, dead] = store
+            .read_keys([&key, &earlier, &store::ended_key(&key)])
             .await
             .map_err(Failure::Store)?;
-        held.is_none().ok_or(Error::Taken)?;
+        (held.is_none() && held_earlier.is_none()).ok_or(Error::Taken)?;
         Ok(dead.map(|record| record.version))
     }
 
     /// Adds the claim of the name of `user` by its account to `proposal`, at `version`: the absence of the name record
-    /// and of the account record, and both writes, as anchors of the name and of the account.
+    /// and of the account record, and both writes, as anchors of the name and of the account. No commit writes a name
+    /// record at the earlier key, so the absence that [`Self::free`] read there stays.
     pub(crate) fn claim(
         &self,
         user: &User<'_>,
@@ -192,9 +190,10 @@ impl RelyingParty {
         proposal: &mut Proposal,
         plan: &mut Plan,
     ) -> Result<(), Error> {
-        let (name, account) = (self.name_key(user.name), self.account_key(user.account));
+        let ([name, _], account) = (self.name_keys(user.name), self.account_key(user.account));
+        let role = Role::Name(key_hash(&name));
         for (key, data, role) in [
-            (name, Self::name_data(user), Role::Name(self.name_digest(user.name))),
+            (name, Self::name_data(user), role),
             (
                 account,
                 account_data(user.name, user.display_name, user.handle),
@@ -212,7 +211,7 @@ impl RelyingParty {
     /// Thus a restore completes a rename that a crash left in doubt. The commit reads the absence of the new name, so
     /// another account that takes it first makes the commit conflict.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed reads.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Six keyed reads in three store calls.
     ///
     /// # Errors
     ///
@@ -245,9 +244,8 @@ impl RelyingParty {
             .await?
             .ok_or(Error::Account)?;
         let listed = self.account_form(account, record)?;
-        let held = passkey::read(store, &self.name_key(&listed.name))
-            .await?
-            .ok_or(Error::Record)?;
+        let (earlier, held) = either(store, self.name_keys(&listed.name)).await?;
+        let held = (earlier, held.ok_or(Error::Record)?);
         let user = User {
             account,
             handle: listed.handle,
@@ -257,7 +255,7 @@ impl RelyingParty {
         Ok(self.renamed(fresh, &listed, held, &user, now, random, driver)?)
     }
 
-    /// The proposal of a rename of `listed`, whose name record is `held`, to the names of `user`.
+    /// The proposal of a rename of `listed`, whose name record with its key is `held`, to the names of `user`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the verification, the two records, the names, time, entropy, and the commit driver have distinct roles"
@@ -266,29 +264,28 @@ impl RelyingParty {
         &self,
         fresh: &Fresh,
         listed: &Account,
-        held: Record,
+        (earlier, held): (Key, Record),
         user: &User<'_>,
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan), Error> {
-        let request = Value::Text(user.name.as_str());
+        let ([key, _], account_key) = (self.name_keys(user.name), self.account_key(user.account));
+        let request = Value::Bytes(key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), user.account, RENAME, &request, now)?;
         fresh.gate(&mut proposal)?;
         let mut plan = Plan::default();
         // The new version is above the version of the account record, which a display name can raise.
         let version = self.version(driver.allocate_after(Some(&listed.version))?);
         // The end of the earlier name takes the turn of that name too.
-        let earlier = self.name_key(&listed.name);
         proposal.end(earlier.clone(), held.version.clone())?;
         plan.held.push(Anchor {
+            role: Role::Name(key_hash(&earlier)),
             key: earlier,
-            role: Role::Name(self.name_digest(&listed.name)),
             version: held.version,
             end: held.end,
             data: held.data,
         });
-        let (key, account_key) = (self.name_key(user.name), self.account_key(user.account));
         proposal.write(key.clone(), None, version.clone(), None, Self::name_data(user))?;
         proposal.write(
             account_key.clone(),
@@ -298,7 +295,8 @@ impl RelyingParty {
             account_data(user.name, user.display_name, user.handle),
         )?;
         plan.replaced.push(account_key.clone());
-        plan.anchors.push((key, Role::Name(self.name_digest(user.name))));
+        let role = Role::Name(key_hash(&key));
+        plan.anchors.push((key, role));
         plan.anchors.push((account_key, Role::Account(user.account.clone())));
         Ok((proposal, plan))
     }
@@ -327,13 +325,8 @@ impl RelyingParty {
         let account = access.session().account();
         (listed.account == *account).ok_or(Error::Credential)?;
         let key = self.account_key(account);
-        let mut proposal = self.proposal(
-            OperationId::random(random),
-            account,
-            DISPLAY,
-            &Value::Text(display_name),
-            now,
-        )?;
+        let tag = self.tag(DISPLAY, display_name.as_bytes());
+        let mut proposal = self.proposal(OperationId::random(random), account, DISPLAY, &Value::Bytes(&tag), now)?;
         access.gate(&mut proposal)?;
         let version = self.version(driver.allocate_after(Some(&listed.version))?);
         proposal.write(

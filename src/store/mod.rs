@@ -147,9 +147,9 @@ pub enum Kind {
     /// A credential: a passkey, a CLI credential, or the credential of a workload or an agent.
     Credential = 1,
     /// The record of an issuer-subject pair of an external identity provider: the account that links it, and its user
-    /// handle ([`crate::account::Link`]). Its key holds a digest of the relying party, the issuer, and the subject, so
-    /// one pair names one account. The pair is the owner of its turn, so two accounts never link one pair at one time,
-    /// and a pair can name another account after an unlink.
+    /// handle ([`crate::account::Link`]). Its key holds a tag of the relying party, the issuer, and the subject under
+    /// [`Keys::names`](crate::passkey::Keys::names), so one pair names one account. The pair is the owner of its turn, so
+    /// two accounts never link one pair at one time, and a pair can name another account after an unlink.
     ProviderLink = 2,
     /// A pending passkey registration ceremony. Its consumption pays for an anchor.
     Registration = 3,
@@ -224,10 +224,10 @@ pub enum Kind {
     /// An authorization code of the bearer bridge ([`crate::bridge`]), and after its exchange the mark of its use until
     /// its end. Its consumption pays for no anchor.
     BridgeCode = 31,
-    /// The name record of an account in the directory ([`crate::account::Name`]): the account and the user handle
-    /// that its name finds. Its key holds a digest of the relying party and the name, so it can name a record again,
-    /// for another account after a rename. It is an anchor of the account, and a rename consumes it: its consumption
-    /// pays for the new name.
+    /// The name record of an account in the directory ([`crate::account::Name`]): the account that its name finds. Its
+    /// key holds a tag of the relying party and the name under [`Keys::names`](crate::passkey::Keys::names), so it can
+    /// name a record again, for another account after a rename. It is an anchor of the account, and a rename consumes it:
+    /// its consumption pays for the new name.
     Name = 32,
     /// The account record of an account in the directory ([`crate::account::Account`]): its user handle, its name, and
     /// its display name. It is an
@@ -235,7 +235,8 @@ pub enum Kind {
     Account = 33,
     /// A record of a site ([`crate::auth`]). The key record has the check value of the site secret, a key that the
     /// secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret
-    /// or issuer key differs refuses to start. The stream record of a receiver of security events ([`crate::event`]) has
+    /// or issuer key differs refuses to start. After a move whose site secret stayed behind, another record keeps the
+    /// sealed key of the names ([`names_key`](crate::auth::names_key)). The stream record of a receiver of security events ([`crate::event`]) has
     /// its configuration and its place in the audit log. The head of the log of receipts ([`crate::receipt`]) has the
     /// place of the last append in the audit log, the hashes of the tiles that are not complete, and the last checkpoint.
     Site = 34,

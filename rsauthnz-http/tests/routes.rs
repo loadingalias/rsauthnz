@@ -433,10 +433,10 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     ));
 }
 
-/// Contract: a site moves with one call on each side, and then moves again. The first custody seals the site secret to
-/// the destination. The second keeps it, as a custody of a Secure Enclave does, so the secret stays behind, and the
-/// destination makes a new one. After each move, the session of a browser serves, its passkey signs in, and its
-/// recovery code gives the options of a recovery.
+/// Contract: a site moves with one call on each side, three times. The first custody seals the site secret to the
+/// destination. The second keeps it, as a custody of a Secure Enclave does, so the secret stays behind, and the
+/// destination makes a new one. The third seals that new one. After each move, the session of a browser serves, its
+/// passkey signs in, and its name and its recovery code give the options of a recovery.
 #[test]
 fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     use rsauthnz::auth::site_secret;
@@ -447,7 +447,7 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
         std::fs::create_dir(&dir).expect("a custody directory");
         core::mem::DropGuard::new(dir, |path| std::fs::remove_dir_all(path).expect("remove test custody"))
     };
-    let dirs = [dir("source"), dir("first"), dir("second")];
+    let dirs = [dir("source"), dir("first"), dir("second"), dir("third")];
     let custody = |dir: &std::path::Path| FileCustody::open(dir, Isolation::User).expect("a custody");
     let seconds = Arc::new(AtomicU64::new(1_800_000_000));
     let clock = {
@@ -480,7 +480,11 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     let code = site.post(&mut laptop, "/recovery-code", b"{}");
     let code = code.split('"').nth(3).expect("the code").to_owned();
 
-    let sources: [Box<dyn Custody>; 2] = [Box::new(custody(&dirs[0])), Box::new(Kept(custody(&dirs[1])))];
+    let sources: [Box<dyn Custody>; 3] = [
+        Box::new(custody(&dirs[0])),
+        Box::new(Kept(custody(&dirs[1]))),
+        Box::new(custody(&dirs[2])),
+    ];
     for (step, (source, dir)) in sources.iter().zip(&dirs[1..]).enumerate() {
         let destination = custody(dir);
         let with = KeyId::from_bytes([4; 16]);
@@ -490,16 +494,16 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
         while let Some(part) = ready(export.next()).expect("a part of the stream") {
             stream.extend(part);
         }
-        let stayed: &[_] = if step == 0 {
-            &[]
-        } else {
+        let stayed: &[_] = if step == 1 {
             &[(site_secret(RP_ID), Item::Secret)]
+        } else {
+            &[]
         };
         assert_eq!(export.report().expect("the report").stayed, stayed);
         let pin = export.fingerprint();
         drop(export);
         seconds.fetch_add(10, Ordering::SeqCst);
-        let seed = 2 + u8::try_from(step).expect("two moves");
+        let seed = 2 + u8::try_from(step).expect("three moves");
         let mut import = builder(seed, dir).import(store(), &destination, with, pin);
         for part in stream.chunks(4_096) {
             ready(import.read(part)).expect("the import takes the part");

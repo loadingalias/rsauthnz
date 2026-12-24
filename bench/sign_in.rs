@@ -35,7 +35,7 @@ use rsauthnz::account::Name;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::{Assertion, Decision, RelyingParty, Response, User, UserHandle};
+use rsauthnz::passkey::{Assertion, Decision, Keys, RelyingParty, Response, User, UserHandle};
 use rsauthnz::store::driver::{Answer, Driver, Plan};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
@@ -94,7 +94,11 @@ fn main() {
     driver.start(at(0));
     run(&mut memory, &mut driver);
     let authority = Id::new("acme", "auth").expect("an identifier");
-    let rp = RelyingParty::new(authority, RP_ID, ORIGIN, "Acme", [3; 32], Limits::default()).expect("a relying party");
+    let keys = Keys {
+        challenges: [3; 32],
+        names: [4; 32],
+    };
+    let rp = RelyingParty::new(authority, RP_ID, ORIGIN, "Acme", keys, Limits::default()).expect("a relying party");
 
     // One ES256 passkey of one account, as a synchronized passkey registers it: the counter stays zero.
     let account = Id::new("acme", "alice").expect("an identifier");

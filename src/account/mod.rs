@@ -35,7 +35,7 @@
 //! use rsauthnz::account::INVITATION_BYTES;
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::passkey::{Error, Failure, RelyingParty};
+//! use rsauthnz::passkey::{Error, Failure, Keys, RelyingParty};
 //! use rsauthnz::store::driver::Driver;
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
@@ -56,7 +56,8 @@
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
 //! ready(driver.run(&mut memory))?;
-//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
+//! let keys = Keys { challenges: [3; 32], names: [4; 32] };
+//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 //!
 //! // Bob opens the link of an invitation with a value that the store does not hold.
 //! let refused = ready(rp.activation_options(&mut memory, &[1; INVITATION_BYTES], now, &mut random));
@@ -540,7 +541,8 @@ impl RelyingParty {
             && session.epoch.scope == self.scope(&passkey.handle)
             && session.epoch.credential(passkey.credential.id()) == passkey.key)
             .ok_or(passkey::Error::Credential)?;
-        let request = Value::Array(vec![Value::Bytes(passkey.key.as_bytes()), Value::Text(name)]);
+        let tag = self.tag(RENAME, name.as_bytes());
+        let request = Value::Array(vec![Value::Bytes(passkey.key.as_bytes()), Value::Bytes(&tag)]);
         let mut proposal = self.proposal(OperationId::random(random), &passkey.account, RENAME, &request, now)?;
         access.gate(&mut proposal)?;
         let mut credential = passkey.credential.clone();
@@ -727,6 +729,33 @@ impl Invitation {
             display_name: (*display_name).into(),
         })
     }
+}
+
+impl RelyingParty {
+    /// The two keys of a record of `kind` for `value`, a text that a person can guess: the key with the tag of the CBOR
+    /// form `[form, authority, relying party ID, value]`, and the key with the digest of that form. A record from before
+    /// the tag has the second key. No commit writes a new record there.
+    fn tagged(&self, kind: Kind, form: &str, value: &[u8]) -> [Key; 2] {
+        [self.tag(form, value), self.digest(form, value)].map(|hash| kind.hash_key(&hash))
+    }
+}
+
+/// The record at one of `keys`, the two keys of [`RelyingParty::tagged`], with its key, from one read. With no record, it
+/// gives the first key.
+async fn either<S: Store>(store: &mut S, keys: [Key; 2]) -> Result<(Key, Option<Record>), Failure<S::Error>> {
+    let [held, held_earlier] = store.read_keys(keys.each_ref()).await.map_err(Failure::Store)?;
+    let [key, earlier] = keys;
+    Ok(match (held, held_earlier) {
+        (None, Some(record)) => (earlier, Some(record)),
+        (held, _) => (key, held),
+    })
+}
+
+/// The hash at the end of `key`: the key of a name, of a provider pair, or of a provider link.
+fn key_hash(key: &Key) -> [u8; 32] {
+    *key.as_bytes()
+        .last_chunk()
+        .expect("each of these keys ends with a hash")
 }
 
 /// The cause of a refused [`Fresh::check`].

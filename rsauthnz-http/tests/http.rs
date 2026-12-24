@@ -7,7 +7,7 @@ use http::header::{HeaderMap, HeaderValue};
 use http::{Request, StatusCode, Version};
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
-use rsauthnz::passkey::RelyingParty;
+use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::session::Identifier;
 use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz_http::{
@@ -285,7 +285,10 @@ fn the_related_origins_document_is_the_webauthn_object_of_each_related_origin() 
         "app.example",
         ORIGIN,
         "Acme",
-        [3; 32],
+        Keys {
+            challenges: [3; 32],
+            names: [4; 32],
+        },
         Limits::default(),
     )
     .unwrap()

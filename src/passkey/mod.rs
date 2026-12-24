@@ -1,7 +1,7 @@
 //! Passkeys ([WebAuthn Level 3]): registration and sign-in.
 //!
-//! A [`RelyingParty`] holds the relying party ID, the origin of the site, the authority that owns the records, and the
-//! key of the sign-in challenges. A registration has two commits:
+//! A [`RelyingParty`] holds the relying party ID, the origin of the site, the authority that owns the records, and two
+//! secret keys ([`Keys`]). A registration has two commits:
 //!
 //! 1. [`RelyingParty::start`] proposes the pending registration of an account: a record of the account and its user
 //!    handle, whose key is a digest of the relying party and a new challenge of 32 bytes. The proposal reads each
@@ -51,7 +51,7 @@
 //! use rsauthnz::account::Name;
 //! use rsauthnz::id::{Human, Id};
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::passkey::{Decision, Error, RelyingParty, Response, User, UserHandle};
+//! use rsauthnz::passkey::{Decision, Error, Keys, RelyingParty, Response, User, UserHandle};
 //! use rsauthnz::store::driver::{Answer, Driver, Plan};
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
@@ -107,9 +107,9 @@
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
 //! run(&mut memory, &mut driver)?;
-//! // Seed the generator from the entropy of the host. The key of the sign-in challenges is a secret of the host too.
-//! let key = [3; 32];
-//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", key, Limits::default())?;
+//! // Seed the generator from the entropy of the host. Both keys are secrets of the host too.
+//! let keys = Keys { challenges: [3; 32], names: [4; 32] };
+//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 //!
 //! // 1. A new account draws its user handle, and keeps it for each later passkey.
 //! let account = Id::new("acme", "alice")?;
@@ -287,6 +287,21 @@ const REGISTER: &str = "passkey.register";
 const SIGN_IN: &str = "passkey.sign-in";
 const SIGN_IN_CLONE: &str = "passkey.sign-in.possible-clone";
 
+/// The secret keys of a [`RelyingParty`]: 32 random bytes each, the same on each node that serves the relying party.
+pub struct Keys {
+    /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges. A new key ends each open challenge.
+    pub challenges: [u8; 32],
+    /// The HMAC-SHA256 key of the account names and the provider identities in the keys of their records. A copy of the
+    /// store with no key cannot test a guessed name. Never change it: another key finds no account by its name.
+    pub names: [u8; 32],
+}
+
+impl fmt::Debug for Keys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keys").finish_non_exhaustive()
+    }
+}
+
 /// The relying party of a site.
 #[derive(Debug)]
 pub struct RelyingParty {
@@ -298,8 +313,10 @@ pub struct RelyingParty {
     /// The other origins of the application that use the relying party ID ([`Self::with_related`]).
     related: Vec<String>,
     name: String,
-    /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges.
-    pub(crate) key: SecretBytes<32>,
+    /// The key of the challenges ([`Keys::challenges`]).
+    key: SecretBytes<32>,
+    /// The key of the names ([`Keys::names`]).
+    pub(crate) names: SecretBytes<32>,
     /// The key of the sealed records of a site ([`crate::auth`]).
     pub(crate) seal: Option<alloc::sync::Arc<crate::seal::SiteSeal>>,
     /// Only sites with provider API access read grants during full recovery.
@@ -311,9 +328,7 @@ pub struct RelyingParty {
 
 impl RelyingParty {
     /// The relying party `id` of the site at `origin`, whose records `authority` owns. `name` is the name that an
-    /// authenticator shows. `key` signs the sign-in challenges: 32 random bytes that the host keeps secret, the same on
-    /// each node that serves the relying party. A new key ends each open sign-in challenge. `limits` bound the CBOR of
-    /// each response.
+    /// authenticator shows. The host keeps `keys` secret. `limits` bound the CBOR of each response.
     ///
     /// `id` is a domain name in lowercase, such as `example.com`. `origin` is the origin in the form that a browser
     /// writes in `clientDataJSON`: `https://` and a host that is `id` or a subdomain of it, with a port only when it
@@ -330,7 +345,7 @@ impl RelyingParty {
         id: &str,
         origin: &str,
         name: &str,
-        key: [u8; 32],
+        keys: Keys,
         limits: Limits,
     ) -> Result<Self, Error> {
         domain(id).ok_or(Error::RelyingParty)?;
@@ -349,7 +364,8 @@ impl RelyingParty {
             origin: origin.into(),
             related: Vec::new(),
             name: name.into(),
-            key: SecretBytes::new(key),
+            key: SecretBytes::new(keys.challenges),
+            names: SecretBytes::new(keys.names),
             seal: None,
             provider_api: false,
             limits,
@@ -1143,12 +1159,23 @@ impl RelyingParty {
 
     /// The SHA-256 digest of the CBOR form `[form, authority, relying party ID, value]`.
     pub(crate) fn digest(&self, form: &str, value: &[u8]) -> [u8; 32] {
-        crypto::sha256(&cbor::form([
+        crypto::sha256(&self.form(form, value))
+    }
+
+    /// The HMAC-SHA256 tag of the form of [`Self::digest`] under the key of the names, for a `value` that a person can
+    /// guess.
+    pub(crate) fn tag(&self, form: &str, value: &[u8]) -> [u8; 32] {
+        let form = self.form(form, value);
+        cleared(|| crypto::hmac_sha256(self.names.as_bytes(), &form))
+    }
+
+    fn form(&self, form: &str, value: &[u8]) -> Box<[u8]> {
+        cbor::form([
             Value::Text(form),
             self.authority.to_cbor(),
             Value::Text(&self.id),
             Value::Bytes(value),
-        ]))
+        ])
     }
 }
 

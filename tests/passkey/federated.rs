@@ -7,6 +7,7 @@ use core::time::Duration;
 use core::num::NonZeroUsize;
 use rsauthnz::account::{FRESH_MAX, Fresh, Link, Name};
 
+use rsauthnz::cbor::{self, Value};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::evidence::Method;
@@ -21,8 +22,9 @@ use rsauthnz::passkey::{Error, User, UserHandle};
 use rsauthnz::recovery::Methods;
 use rsauthnz::session::{Access, Check, Opened};
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
+use rsauthnz::store::journal::Role;
 use rsauthnz::store::{Kind, Store as _};
-use rsauthnz::transition::{self, Outcome, Proposal};
+use rsauthnz::transition::{self, Audit, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
 use rscrypto::auth::Ed25519SecretKey;
@@ -573,6 +575,68 @@ fn a_recovery_that_ends_the_other_methods_ends_each_link() {
     assert!(world.links(HANDLE).is_empty());
     let opened = world
         .sign_up(A, "a-1", &bob(), [8; 32], "bob@app.example", 40)
+        .expect("a sign-up");
+    assert_eq!(human(&opened), &Principal::Human(bob()));
+}
+
+/// Contract (A735): an identity whose two records have the untagged digest of the earlier releases in their keys signs
+/// in to its account, and no account links it again. Its unlink frees it.
+#[test]
+fn an_identity_from_before_the_key_of_the_names_keeps_its_account() {
+    let mut world = World::new();
+    let (access, fresh) = world.alice();
+    // An earlier release linked B to alice: the records of its link of A, with the other identity and the digest.
+    let node = &mut world.site.node;
+    let mut first = |kind: Kind| {
+        let prefix = kind.key(&[]).expect("a prefix");
+        let mut records = ready(node.memory.range(&prefix, None, NonZeroUsize::MIN)).expect("a range read");
+        records.pop().expect("a record of the link of A")
+    };
+    let ((_, pair), (link_key, _)) = (first(Kind::ProviderLink), first(Kind::AccountLink));
+    let form = |items| cbor::encode(&Value::Array(items), Limits::default()).expect("a form");
+    let identity = form(vec![Value::Text(B), Value::Text("b-1")]);
+    let digest = super::digest("rsauthnz.oidc.pair.1", &identity);
+    let account = alice();
+    let link = form(vec![
+        Value::Text("rsauthnz.oidc.link.1"),
+        account.to_cbor(),
+        Value::Text(B),
+        Value::Text("b-1"),
+    ]);
+    let audit = Audit {
+        actor: Principal::Human(alice()),
+        action: Id::new("acme", "import").expect("an identifier"),
+        time: at(13),
+    };
+    let operation = OperationId::new(b"an earlier release").expect("an operation");
+    let mut proposal = Proposal::new(operation, audit, &Value::Null, Limits::default()).expect("a proposal");
+    let mut plan = Plan::default();
+    let version = node.driver.allocate().expect("a stamp").version(authority());
+    for (key, data, role) in [
+        (Kind::ProviderLink.key(&digest), pair.data, Role::Provider(digest)),
+        (
+            Key::new(&[&link_key.as_bytes()[..33], &digest].concat()),
+            link.into(),
+            Role::SignIn(alice()),
+        ),
+    ] {
+        let key = key.expect("a key");
+        proposal
+            .write(key.clone(), None, version.clone(), None, data)
+            .expect("a write");
+        plan.anchors.push((key, role));
+    }
+    assert!(matches!(node.commit(proposal, plan), Outcome::Accepted(_)));
+
+    let opened = world.sign_in(B, "b-1", None, 20).expect("a sign-in");
+    assert_eq!(human(&opened), &Principal::Human(alice()));
+    assert_eq!(
+        world.propose_link(&access, &fresh, B, "b-1", 22).err(),
+        Some(Error::Linked)
+    );
+    assert!(matches!(world.unlink(&fresh, B, 24), Ok(Outcome::Accepted(_))));
+    let opened = world
+        .sign_up(B, "b-1", &bob(), [8; 32], "bob@app.example", 26)
         .expect("a sign-up");
     assert_eq!(human(&opened), &Principal::Human(bob()));
 }

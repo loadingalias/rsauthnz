@@ -44,7 +44,7 @@
 //! use rsauthnz::account::Name;
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::Limits;
-//! use rsauthnz::passkey::{Error, Failure, RelyingParty, User, UserHandle};
+//! use rsauthnz::passkey::{Error, Failure, Keys, RelyingParty, User, UserHandle};
 //! use rsauthnz::recovery::Code;
 //! use rsauthnz::store::driver::Driver;
 //! use rsauthnz::store::{Profile, Store};
@@ -66,8 +66,9 @@
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
 //! ready(driver.run(&mut memory))?;
-//! // The host keeps the key of the challenges in its custody.
-//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", [3; 32], Limits::default())?;
+//! // The host keeps both keys in its custody.
+//! let keys = Keys { challenges: [3; 32], names: [4; 32] };
+//! let rp = RelyingParty::new(Id::new("acme", "auth")?, "app.example", "https://app.example", "Acme", keys, Limits::default())?;
 //!
 //! // An email address is no recovery code.
 //! assert_eq!(Code::parse(b"alice@app.example").err(), Some(Error::Code));

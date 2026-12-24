@@ -4,9 +4,11 @@
 //! group of the provider never links, recovers, or authorizes: no operation here takes one. Each link has two records,
 //! as a name of the directory has:
 //!
-//! - The pair record ([`Kind::ProviderLink`]) holds the account and the scope of its user handle, at a key of the
-//!   relying party and the pair. The pair is the owner of its turn, and each link reads the absence of the record in its commit, so one
-//!   pair names one account, also when two servers link it at one time.
+//! - The pair record ([`Kind::ProviderLink`]) holds the account and the scope of its user handle, at a key with a tag of
+//!   the pair under [`Keys::names`](crate::passkey::Keys::names), because a subject can be an email address. A record
+//!   from before the tag has a digest of the pair in its key, until its unlink. The pair is the owner of its turn, and
+//!   each link reads the absence of the record in its commit, so one pair names one account, also when two servers link
+//!   it at one time.
 //! - The account link ([`Kind::AccountLink`]) holds the issuer and the subject under the method generation of the
 //!   account, as its passkeys are. It is a sign-in method: the last-anchor check counts it, and a recovery that ends
 //!   the other sign-in methods ([`Methods::End`](crate::recovery::Methods::End)) ends it too.
@@ -24,14 +26,13 @@
 //! their consumption, so a restore completes one that a crash left in doubt.
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use rscrypto::ChaCha20Rng;
 
-use super::Fresh;
 use super::generation::Epoch;
+use super::{Fresh, either, key_hash};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::oidc::{self, Purpose};
@@ -49,7 +50,7 @@ pub const LINKS_MAX: usize = 16;
 /// The records of one range read of the provider links of an account.
 const LINKS: NonZeroUsize = NonZeroUsize::new(LINKS_MAX).expect("the bound is not zero");
 
-/// The record form of a pair, and the domain of the digest of its key.
+/// The record form of a pair, and the domain of the tag in its key.
 const PAIR_FORM: &str = "rsauthnz.oidc.pair.1";
 
 /// The record form of an account link.
@@ -94,6 +95,11 @@ impl Link {
         token_key(&self.key, &self.record.version)
     }
 
+    /// The key of the pair record of the link.
+    fn pair_key(&self) -> Key {
+        Kind::ProviderLink.hash_key(&key_hash(&self.key))
+    }
+
     /// A link from an older method generation must fail even when the store still holds its anchor.
     pub(crate) fn gate(&self, access: &Access, proposal: &mut Proposal) -> Result<(), Error> {
         let session = access.session();
@@ -125,9 +131,8 @@ fn token_key(link: &Key, version: &AuthorityVersion) -> Key {
         .expect("a key of 65 bytes is valid")
 }
 
-/// The pair record of a provider identity: the digest of its key, its key, and what it names.
+/// The pair record of a provider identity: its key, and what it names.
 struct Pair {
-    digest: [u8; 32],
     key: Key,
     state: State,
 }
@@ -185,7 +190,8 @@ impl RelyingParty {
         let evidence = sign_in.evidence();
         let pair = self.pair(store, &evidence.issuer, &evidence.subject).await?;
         let federated = sign_in.evidence();
-        let request = Value::Array(vec![Value::Text(&federated.issuer), Value::Text(&federated.subject)]);
+        let identity = pair.key.clone();
+        let request = Value::Bytes(identity.as_bytes());
         let operation = OperationId::random(random);
         let (mut proposal, plan, account, epoch) = match (pair.state, sign_in.purpose()) {
             (_, Purpose::Link(_)) => return Err(Error::Purpose.into()),
@@ -327,7 +333,7 @@ impl RelyingParty {
         let links = self.linked(store, &fresh.epoch).await?;
         (links.len() < LINKS_MAX).ok_or(Error::Full)?;
         let federated = sign_in.evidence();
-        let request = Value::Array(vec![Value::Text(&federated.issuer), Value::Text(&federated.subject)]);
+        let request = Value::Bytes(pair.key.as_bytes());
         let mut proposal = self.proposal(OperationId::random(random), account, LINK, &request, federated.time)?;
         fresh.gate(&mut proposal)?;
         let mut plan = Plan::default();
@@ -417,8 +423,7 @@ impl RelyingParty {
             .iter()
             .find(|anchor| anchor.key != link.key)
             .ok_or(Error::Transition(transition::Error::LastAnchor))?;
-        let digest = self.pair_digest(&link.issuer, &link.subject);
-        let pair_key = Kind::ProviderLink.hash_key(&digest);
+        let pair_key = link.pair_key();
         let pair = passkey::read(store, &pair_key).await?.ok_or(Error::Record)?;
         (self.pair_form(&pair.data)?.0 == link.account).ok_or(Error::Record)?;
         let request = Value::Bytes(link.key.as_bytes());
@@ -439,8 +444,8 @@ impl RelyingParty {
             ..Plan::default()
         };
         plan.held.push(Anchor {
+            role: Role::Provider(key_hash(&pair_key)),
             key: pair_key,
-            role: Role::Provider(digest),
             version: pair.version,
             end: pair.end,
             data: pair.data,
@@ -501,20 +506,17 @@ impl RelyingParty {
         Ok(links)
     }
 
-    /// The pair record of the provider identity of `federated`, and what it names.
+    /// The pair record of the provider identity `subject` of `issuer`, and what it names.
     async fn pair<S: Store>(&self, store: &mut S, issuer: &str, subject: &str) -> Result<Pair, Failure<S::Error>> {
-        let digest = self.pair_digest(issuer, subject);
-        let key = Kind::ProviderLink.hash_key(&digest);
-        let Some(record) = passkey::read(store, &key).await? else {
-            return Ok(Pair {
-                digest,
-                key,
-                state: State::Free,
-            });
+        let pair = cbor::form([Value::Text(issuer), Value::Text(subject)]);
+        let (key, record) = either(store, self.tagged(Kind::ProviderLink, PAIR_FORM, &pair)).await?;
+        let Some(record) = record else {
+            let state = State::Free;
+            return Ok(Pair { key, state });
         };
         let (account, scope) = self.pair_form(&record.data)?;
         let epoch = self.epoch_of(store, scope).await?;
-        let link = epoch.link(&digest);
+        let link = epoch.link(&key_hash(&key));
         let state = match passkey::read(store, &link).await? {
             Some(link_record) => State::Linked {
                 record,
@@ -525,7 +527,7 @@ impl RelyingParty {
             },
             None => State::Stale { record, epoch, link },
         };
-        Ok(Pair { digest, key, state })
+        Ok(Pair { key, state })
     }
 
     /// Adds the link of `pair` to `account` in its method generation `epoch` to `proposal`, and gives the version of its
@@ -561,7 +563,8 @@ impl RelyingParty {
             State::Linked { .. } => return Err(Error::Linked),
         };
         let version = self.version(driver.allocate_after(previous.as_ref())?);
-        let link = epoch.link(&pair.digest);
+        let hash = key_hash(&pair.key);
+        let link = epoch.link(&hash);
         let pair_data = cbor::form([Value::Text(PAIR_FORM), account.to_cbor(), Value::Bytes(&epoch.scope)]);
         let link_data = cbor::form([
             Value::Text(LINK_FORM),
@@ -570,7 +573,7 @@ impl RelyingParty {
             Value::Text(&federated.subject),
         ]);
         for (key, previous, data, role) in [
-            (pair.key, previous.as_ref(), pair_data, Role::Provider(pair.digest)),
+            (pair.key, previous.as_ref(), pair_data, Role::Provider(hash)),
             (link, None, link_data, Role::SignIn(account.clone())),
         ] {
             proposal.write(key.clone(), previous, version.clone(), None, data)?;
@@ -578,12 +581,6 @@ impl RelyingParty {
         }
         proposal.credential(("user", account), "provider-link", "create");
         Ok(version)
-    }
-
-    /// The digest of the key of the pair record of `issuer` and `subject`.
-    fn pair_digest(&self, issuer: &str, subject: &str) -> [u8; 32] {
-        let pair = cbor::form([Value::Text(issuer), Value::Text(subject)]);
-        self.digest(PAIR_FORM, &pair)
     }
 
     /// The account and the scope of its user handle of the pair record form `["rsauthnz.oidc.pair.1", account, scope]`.
