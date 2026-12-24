@@ -785,7 +785,8 @@ impl RelyingParty {
             };
             self.claim(&user, &version, &mut proposal, &mut plan)?;
         }
-        enrollments.write(&account, version, Box::default(), &mut proposal, &mut plan)?;
+        let role = Role::AccountState;
+        enrollments.write(&account, role, version, Box::default(), &mut proposal, &mut plan)?;
         Ok(Registration {
             account,
             credential,
@@ -873,8 +874,8 @@ impl RelyingParty {
     /// - [`Error::Challenge`] if the challenge is not one of the key, has ended, is not later than the replay floor,
     ///   or served a sign-in already: start a new ceremony.
     /// - [`Error::Origin`] and [`Error::CrossOrigin`] as for a registration.
-    /// - [`Error::Removed`] if the store has no record of the credential under this relying party and that handle,
-    ///   and a removal ended it ([`RelyingParty::remove`]): tell the provider to forget the passkey.
+    /// - [`Error::Removed`] if a removal ended the passkey ([`RelyingParty::remove`]), or an erasure ended the account of
+    ///   the user handle ([`Records::erase`](crate::account::Records::erase)): tell the provider to forget the passkey.
     /// - [`Error::Credential`] if the assertion has no user handle of 32 bytes, or the store has no record of the
     ///   credential and no removal mark.
     /// - [`Error::Record`] if a record has no valid form, and [`Error::Time`] if `now` has no bound.
@@ -2376,8 +2377,9 @@ pub enum Error {
     Full,
     /// The store has no record of the credential of an assertion, or the assertion names another user handle.
     Credential,
-    /// A removal ended the passkey of an assertion ([`RelyingParty::remove`]), so the server never accepts it again.
-    /// Tell the provider to forget it.
+    /// A removal ended the passkey of an assertion ([`RelyingParty::remove`]), or an erasure ended its account
+    /// ([`Records::erase`](crate::account::Records::erase)), so the server never accepts it again. Tell the provider to
+    /// forget it.
     Removed,
     /// The signature of an assertion does not verify with the key of its credential.
     Signature,
@@ -2474,7 +2476,7 @@ impl fmt::Display for Error {
             Self::NotDiscoverable => f.write_str("the credential is not discoverable"),
             Self::Full => f.write_str("the account has the most passkeys"),
             Self::Credential => f.write_str("the credential is not a passkey of the account"),
-            Self::Removed => f.write_str("a removal ended the passkey"),
+            Self::Removed => f.write_str("a removal or an erasure ended the passkey"),
             Self::Signature => f.write_str("the signature of the assertion does not verify"),
             Self::Record => f.write_str("a record has no valid form"),
             Self::Time(error) => write!(f, "the time reading gave no value: {error}"),

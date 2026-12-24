@@ -174,7 +174,9 @@ In a route of your server, `routes.session(&request).await` gives the session an
 The route set also serves the passkeys, the names, and the recovery of the account. In the page:
 
 ```js
-import { account, addPasskey, renamePasskey, removePasskey, renameAccount, recoveryCode, recover } from "/rsauthnz.js";
+import {
+  account, addPasskey, renamePasskey, removePasskey, renameAccount, recoveryCode, recover, eraseAccount,
+} from "/rsauthnz.js";
 const page = await account();                  // Names, passkeys [{ id, name }], and sessions, or null.
 await addPasskey();                            // Another passkey: needs a sign-in in the last 5 minutes.
 await renamePasskey(page.passkeys[0].id, "Laptop");
@@ -182,6 +184,7 @@ await removePasskey(page.passkeys[1].id);      // Needs a recent sign-in. The pr
 await renameAccount("ally", "Ally");           // A new name needs a recent sign-in. The provider shows the names.
 const code = await recoveryCode();             // Show it once: it ends the earlier code. Needs a recent sign-in.
 await recover("ally", code);                   // On a new device: a new passkey and a session. Each other one ends.
+await eraseAccount("ally");                    // The account ends for good. Needs a recent sign-in.
 ```
 
 A recovery spends its code, so give the person a new code at once. An invitation also needs a policy of your server

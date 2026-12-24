@@ -3,6 +3,19 @@
 // The binding claims durability on a Unix file system only: its durable rename syncs the directory.
 #![cfg(unix)]
 
+// `cfg(test)` marks the shared test modules as test code for Clippy.
+#[cfg(test)]
+#[path = "../../../tests/passkey/authenticator.rs"]
+#[expect(dead_code, reason = "the erasure uses a part of the test authenticator of the core")]
+mod authenticator;
+#[cfg(test)]
+#[path = "../../../tests/support/erasure.rs"]
+mod erasure;
+#[path = "../../../tests/support/person.rs"]
+mod person;
+#[path = "../../../tests/support/vault.rs"]
+mod vault;
+
 use core::assert_matches;
 use core::mem::DropGuard;
 use core::num::NonZeroUsize;
@@ -117,6 +130,12 @@ fn the_binding_without_a_journal_passes_each_case_that_it_selects() {
     assert!(report.failures.is_empty(), "{report}");
     // The guide skips only the restore cases of a binding without a journal, so the commit case runs.
     assert!(!report.skipped.contains(&Case::Commit), "{report}");
+}
+
+#[test]
+fn an_erasure_deletes_the_person_from_the_files_also_after_a_restore() {
+    let root = scratch("erasure");
+    ready(erasure::journey(files(&root)()));
 }
 
 fn floor(after: Mark, value: u64) -> Append {

@@ -400,11 +400,18 @@ impl Submitted {
         }
     }
 
-    /// The last-anchor check, and the check of each new record of a kind whose keys repeat against the facts of the
-    /// journal. Then the end entry, or the commit.
+    /// The check of an anchor change against the entries of its peers, the last-anchor check, and the check of each new
+    /// record of a kind whose keys repeat against the facts of the journal. Then the end entry, or the commit.
     fn check(&mut self, core: &mut Core) -> Result<CommitPhase, Error> {
         let empty = journal::State::default();
         let state = if core.journal { core.history.state()? } else { &empty };
+        if self.turn.is_some()
+            && let Some(proposal) = &self.proposal
+            && journal::overtaken(&self.entries, &self.held, proposal.dependencies(), state)?
+        {
+            self.answer = Some(Outcome::Conflict);
+            return self.releasing(core);
+        }
         if !journal::keeps_anchor(&self.entries, &self.held, state)? {
             self.answer = Some(Outcome::Refused(transition::Error::LastAnchor));
             return self.releasing(core);

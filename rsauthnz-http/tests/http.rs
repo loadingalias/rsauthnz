@@ -338,10 +338,10 @@ fn the_sign_in_of_the_module_tells_the_provider_to_forget_only_a_removed_passkey
     assert!(module.contains(r#"["restart", "check", "verify", "forget"].includes(problem.recovery)"#));
 }
 
-/// A provider keeps offering a passkey until a Signals call reaches it. The removal and the rename of the module give
-/// the provider the result of their commit, so a page needs no Signals call for them.
+/// A provider keeps offering a passkey until a Signals call reaches it. The removal, the rename, and the erasure of the
+/// module give the provider the result of their commit, so a page needs no Signals call for them.
 #[test]
-fn the_removal_and_the_rename_of_the_module_tell_the_provider_after_their_commit() {
+fn the_changes_of_the_module_tell_the_provider_after_their_commit() {
     let response = browser_module();
     let module = str::from_utf8(response.body()).unwrap();
     let (_, remove) = module
@@ -362,6 +362,9 @@ fn the_removal_and_the_rename_of_the_module_tell_the_provider_after_their_commit
     assert!(module.contains(
         r#"signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));"#
     ));
+    assert!(
+        module.contains(r#"signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });"#)
+    );
 }
 
 #[test]

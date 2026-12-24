@@ -18,10 +18,10 @@
 //! verification, and it is at most [`FRESH_MAX`] old at the commit. The sensitive changes are an additional passkey
 //! ([`Decision::Add`](crate::passkey::Decision::Add)), the removal of a passkey ([`RelyingParty::remove`]), a new
 //! recovery code ([`RelyingParty::recovery_code`]), the approval of a CLI
-//! ([`local::Authority::approve`](crate::local::Authority::approve)), and the end of another session of the account
-//! ([`Revoker::Fresh`](crate::session::Revoker::Fresh)), and the link and the unlink of a provider identity
-//! ([`RelyingParty::link`], [`RelyingParty::unlink`]). A rename needs only the session of the account
-//! ([`RelyingParty::rename`]).
+//! ([`local::Authority::approve`](crate::local::Authority::approve)), the end of another session of the account
+//! ([`Revoker::Fresh`](crate::session::Revoker::Fresh)), the link and the unlink of a provider identity
+//! ([`RelyingParty::link`], [`RelyingParty::unlink`]), and the erasure of the account ([`Records::erase`]). A rename of a
+//! passkey needs only the session of the account ([`RelyingParty::rename`]).
 //!
 //! The example asks for the options of an activation on the memory binding of `rsauthnz-conformance`. A value that
 //! is not an open invitation refuses after one keyed read. An issue needs the evidence of a signed-in issuer, and a
@@ -66,10 +66,12 @@
 //! ```
 
 mod directory;
+mod erasure;
 pub(crate) mod generation;
 mod link;
 
 pub use directory::{ACCOUNT_NAME_BYTES_MAX, Account, Name};
+pub use erasure::{ENDS_MAX, Records};
 pub use link::{LINKS_MAX, Link};
 
 use alloc::boxed::Box;
@@ -87,6 +89,7 @@ use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
 use crate::session::{Access, Generation};
 use crate::store::driver::{Driver, Plan};
+use crate::store::journal::Role;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
@@ -486,7 +489,8 @@ impl RelyingParty {
         let record = (credential_key, data);
         let version = self.enroll(passkey, record, &retired, &mut proposal, &mut plan, driver)?;
         self.claim(&invitation.user(), &version, &mut proposal, &mut plan)?;
-        enrollments.write(recipient, version, Box::default(), &mut proposal, &mut plan)?;
+        let role = Role::AccountState;
+        enrollments.write(recipient, role, version, Box::default(), &mut proposal, &mut plan)?;
         Ok(Activation {
             account: invitation.recipient,
             credential,

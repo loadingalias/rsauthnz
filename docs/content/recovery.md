@@ -79,6 +79,10 @@ again.
    Show the user the new passkey. After full recovery, use `signalAccepted` to hide retired passkeys in a synchronized provider.
 7. Make a new recovery code from the new session.
 
+The next commits of the site delete the records of the ended sessions and CLIs, and after a full recovery those of the
+ended passkeys and provider links. `Auth` makes these commits. On the explicit path, submit [`records.purge`
+regularly](accounts.md#erase-an-account).
+
 Recovery advances a durable number for this account and passkey site. A renewal, CLI call, or enrollment finish prepared
 under the old number conflicts if recovery commits first. A stream stops at its next confirmation. Other accounts keep their access.
 
@@ -182,6 +186,8 @@ earlier revision of rsauthnz holds a digest under a recovery key, so it refuses 
 make a new code.
 Clear an old session cookie on the next request and ask the user to sign in once. Ask each account CLI to enroll again.
 Restart pending registration and enrollment requests. Their earlier records did not bind the request to an account recovery number.
+A full recovery of an earlier revision left the records of the passkeys and provider links that it ended. They cannot
+sign in, and no commit deletes them.
 
 ## Support
 

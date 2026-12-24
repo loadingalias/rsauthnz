@@ -206,7 +206,8 @@ pub enum Kind {
     /// [`Recovery::Forget`]. Its key holds the identifier of the credential key,
     /// and it ends after [`REMOVAL_MARK_LIFETIME`](crate::account::REMOVAL_MARK_LIFETIME).
     Removal = 25,
-    /// A durable recovery or enrollment revision of an account.
+    /// A durable recovery or enrollment revision of an account, whose last one an erasure writes, or a pending deletion
+    /// of the records of an ended revision ([`crate::account::Records`]).
     AccountState = 26,
     /// A pending enrollment request of an agent, or a pairing offer of an owner ([`crate::agent`]). Its consumption pays
     /// for no anchor.
@@ -464,8 +465,8 @@ impl Kind {
     ///
     /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the provider links of an
     ///   account ([`Kind::AccountLink`]), its provider grants ([`Kind::ProviderTokens`]), the sessions of a provider
-    ///   subject or session ID ([`Kind::ProviderSession`]), the account revisions
-    ///   ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
+    ///   subject or session ID ([`Kind::ProviderSession`]), the revisions of an account and the pending deletions of a
+    ///   site ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
     /// - 17 bytes: the agents and the grants of an owner ([`Kind::Grant`]) and the sessions of an account
     ///   ([`Kind::Session`]).
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
@@ -1424,9 +1425,10 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 /// - `keys` is the key of each change of the proposal, in order.
 /// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
 /// - `state` is the changed authority of the proposal, in order: `[key, version, data]` for each write of a
-///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a [`Kind::Agent`] record, whose
-///   data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of
-///   the audit log gives the authority at each time ([`crate::grant::History`]).
+///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a
+///   [`Kind::Agent`] record or of the entry of an agent under its owner, whose data can name a person, and
+///   `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of the audit log gives the
+///   authority at each time ([`crate::grant::History`]).
 /// - `events` is each security event of the proposal ([`crate::event`]): the number of its type, then the name and the
 ///   text of each member.
 ///
@@ -1472,10 +1474,9 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
                 .iter()
                 .filter_map(|change| {
                     let kind = Kind::of(change.key())?;
+                    let named = kind == Kind::Agent || crate::grant::is_entry(change.key());
                     let (version, data) = match change {
-                        Change::Write { version, data, .. } if kind != Kind::Agent => {
-                            (version.to_cbor(), Value::Bytes(data))
-                        }
+                        Change::Write { version, data, .. } if !named => (version.to_cbor(), Value::Bytes(data)),
                         Change::Write { version, .. } => (version.to_cbor(), Value::Null),
                         Change::End(_) => (Value::Null, Value::Null),
                     };

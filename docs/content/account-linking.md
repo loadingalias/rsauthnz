@@ -102,9 +102,9 @@ passkey](accounts.md#remove-a-passkey)).
 ## Recovery and restore
 
 - A recovery with `Methods::End` starts a new method generation, so it ends each provider link of the account, such as
-  a link that a thief added ([Recover](recovery.md#recover)). A sign-in of such an identity then refuses with
-  `Error::Unlinked`, and the next link or sign-up of the identity replaces its pair record. `Methods::Keep` keeps the
-  links.
+  a link that a thief added ([Recover](recovery.md#recover)). `Methods::Keep` keeps the links. An
+  [erasure](accounts.md#erase-an-account) of the account ends them too. A sign-in of such an identity then refuses with
+  `Error::Unlinked`, and the identity can link to an account again.
 - A restore keeps each pair record and account link that an acknowledged commit left. It completes a link and a
   sign-up whose response a crash lost, once, before the store serves, under the operation identity of the proposal.
   It opens no session for a completed sign-up: the person signs in again.

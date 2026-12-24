@@ -35,7 +35,7 @@ rename writes together with the name record. Its absence shows that the account 
 sign-up is an anchor of one owner, which the authority-restore model checks, so this model holds only the name.
 
 An erasure of an account needs no action of its own. It consumes the name of the account, and it pays for records at
-keys that only this account has: its last revision and its purge record. Thus it is a rename toward a name that no
+keys that only this account has: its last revision and its pending deletion. Thus it is a rename toward a name that no
 other account can take, and the account starts no operation after it. The searches hold each such rename. `NoRevive`
 then states that no restore gives the name back to the erased account. A claim of the freed name is a claim after a
 rename.
@@ -90,7 +90,8 @@ anchor. In the check of a commit, under the held turns and before the end entry,
 the change creates, and a present one gives `Outcome::Conflict` (`src/store/driver/commit.rs`). The driver gives each
 completion the absence of each anchor of its transition, so the absence of the account record is the owner check. The
 facts apply first, so the account record that an in-doubt rename replaces is absent at its completion
-(`journal::restore`). A rename ends no sign-in method, so the last-anchor check passes it.
+(`journal::restore`). A rename ends no sign-in method, so the last-anchor check passes it. The erasure is in
+`src/account/erasure.rs`.
 
 `tests/passkey/directory.rs` runs the claim race on two servers, the held turn of a name, a rename toward a taken name
 before a crash, the rename that frees a name, the restore, and the in-doubt sign-up and rename.

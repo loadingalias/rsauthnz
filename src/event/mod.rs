@@ -111,6 +111,7 @@ types! {
     RelationChanged = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#relation-changed-1",
     AlgorithmRetired = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#algorithm-retired-1",
     IssuerRotated = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#issuer-rotated-1",
+    AccountPurged = "https://schemas.openid.net/secevent/risc/event-type/account-purged",
 }
 
 /// The URI of each type of event that a receiver can ask for. Each stream also gives the verification event of SSF 1.0

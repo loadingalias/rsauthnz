@@ -13,8 +13,8 @@
 //!   account, as its passkeys are. It is a sign-in method: the last-anchor check counts it, and a recovery that ends
 //!   the other sign-in methods ([`Methods::End`](crate::recovery::Methods::End)) ends it too.
 //!
-//! A pair record whose account link a recovery ended names no account, and the next link or sign-up of the pair
-//! replaces it. The transitions:
+//! A pair record whose account link a recovery or an erasure ended names no account. The deletion after that change ends
+//! it ([`Records::purge`](super::Records::purge)), or the next link or sign-up of the pair replaces it. The transitions:
 //!
 //! 1. [`RelyingParty::provider_sign_in`] signs in to the account that links the pair. For a sign-up of a pair with no
 //!    link, it makes the account, claims its name, and links the pair. Each one opens a session.
@@ -31,7 +31,7 @@ use core::num::NonZeroUsize;
 
 use rscrypto::ChaCha20Rng;
 
-use super::generation::Epoch;
+use super::generation::{Current, Epoch};
 use super::{Fresh, either, key_hash};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id};
@@ -138,6 +138,10 @@ struct Pair {
 }
 
 /// What a pair record names.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each operation takes the state apart at once; a box adds an allocation to each provider sign-in"
+)]
 enum State {
     /// No record.
     Free,
@@ -149,8 +153,8 @@ enum State {
         link: Key,
         link_record: Record,
     },
-    /// A recovery ended the account link: the method generation `epoch` has no link at `link`.
-    Stale { record: Record, epoch: Epoch, link: Key },
+    /// The pair record, whose account link a recovery or an erasure ended.
+    Stale(Record),
 }
 
 impl RelyingParty {
@@ -303,9 +307,9 @@ impl RelyingParty {
 
     /// Proposes the link of the provider identity of `sign_in`, a verified provider sign-in whose intent is a link, to
     /// the account of `fresh`, a fresh user verification of the account that started the link. The commit reads the
-    /// absence of a pair record, or a pair record whose link a recovery ended, so two links of one identity commit once.
-    /// It consumes the login transaction and writes the pair record and the account link, as anchors. Thus a restore
-    /// completes a link that a crash left in doubt. After a lost response, look up the operation of the proposal.
+    /// absence of a pair record, or a pair record whose link ended, so two links of one identity commit once. It consumes
+    /// the login transaction and writes the pair record and the account link, as anchors. Thus a restore completes a link
+    /// that a crash left in doubt. After a lost response, look up the operation of the proposal.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). At most two keyed reads, one account revision lookup, and
     /// one range read of at most [`LINKS_MAX`] links.
@@ -356,8 +360,8 @@ impl RelyingParty {
     }
 
     /// The account that the identity `subject` of the issuer `issuer` signs in to, and the reads that keep its link
-    /// in a commit: the pair record and the account link, each at its version. So an unlink or a recovery before the
-    /// commit makes it conflict. `None` if no link names an account.
+    /// in a commit: the pair record, the account revision, and the account link, each at its version. So an unlink or a
+    /// recovery before the commit makes it conflict. `None` if no link names an account.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). At most three keyed reads.
     ///
@@ -369,23 +373,24 @@ impl RelyingParty {
         store: &mut S,
         issuer: &str,
         subject: &str,
-    ) -> Result<Option<(Id<Human>, [Dependency; 2])>, Failure<S::Error>> {
+    ) -> Result<Option<(Id<Human>, [Dependency; 3])>, Failure<S::Error>> {
         let pair = self.pair(store, issuer, subject).await?;
         Ok(match pair.state {
             State::Linked {
                 record,
                 account,
+                epoch,
                 link,
                 link_record,
-                ..
             } => Some((
                 account,
                 [
                     Dependency::Version(pair.key, record.version),
+                    epoch.dependency(),
                     Dependency::Version(link, link_record.version),
                 ],
             )),
-            State::Free | State::Stale { .. } => None,
+            State::Free | State::Stale(_) => None,
         })
     }
 
@@ -515,7 +520,10 @@ impl RelyingParty {
             return Ok(Pair { key, state });
         };
         let (account, scope) = self.pair_form(&record.data)?;
-        let epoch = self.epoch_of(store, scope).await?;
+        let Current::Live(epoch) = self.current(store, scope).await? else {
+            let state = State::Stale(record);
+            return Ok(Pair { key, state });
+        };
         let link = epoch.link(&key_hash(&key));
         let state = match passkey::read(store, &link).await? {
             Some(link_record) => State::Linked {
@@ -525,15 +533,14 @@ impl RelyingParty {
                 link,
                 link_record,
             },
-            None => State::Stale { record, epoch, link },
+            None => State::Stale(record),
         };
         Ok(Pair { key, state })
     }
 
     /// Adds the link of `pair` to `account` in its method generation `epoch` to `proposal`, and gives the version of its
-    /// writes. The commit reads the absence of the pair record, or the record
-    /// whose link a recovery ended with the method generation of its account, and the absence of the account link. It
-    /// writes both records, as anchors.
+    /// writes. The commit reads the absence of the pair record, or replaces a record whose link ended, and it reads the
+    /// absence of the account link. It writes both records, as anchors.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair, the account, its generation, the identity, the proposal, the plan, and the driver have distinct roles"
@@ -550,13 +557,7 @@ impl RelyingParty {
     ) -> Result<AuthorityVersion, Error> {
         let previous = match pair.state {
             State::Free => None,
-            State::Stale {
-                record,
-                epoch: ended,
-                link,
-            } => {
-                proposal.read(ended.dependency())?;
-                proposal.read(Dependency::Absent(link))?;
+            State::Stale(record) => {
                 plan.replaced.push(pair.key.clone());
                 Some(record.version)
             }

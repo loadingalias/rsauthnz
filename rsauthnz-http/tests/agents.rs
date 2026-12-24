@@ -10,6 +10,8 @@
 mod authenticator;
 #[path = "support/kept.rs"]
 mod kept;
+#[path = "../../tests/support/person.rs"]
+mod person;
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -1293,6 +1295,9 @@ fn a_server_with_another_issuer_key_refuses_to_start() {
     assert_eq!(start(2, &site.dir), Ok(()));
     assert_eq!(start(3, &other), Err(auth::Error::Issuer));
 }
+
+#[path = "agents/account.rs"]
+mod account;
 
 #[path = "agents/hosted.rs"]
 mod hosted;

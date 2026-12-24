@@ -144,7 +144,8 @@ pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -
 ///
 /// It counts the anchors that the journal records as live and that the change does not end: each one of `held`, and
 /// each one of a creation entry of `state`, that no fact of `state` ends. It also counts each anchor that the change
-/// creates when the change consumes the value that pays for it. A recovery value and a CLI credential do not count.
+/// creates when the change consumes the value that pays for it. A recovery value and a CLI credential do not count. The
+/// last revision of an erased account counts, because that account needs no way in.
 /// `held` is each anchor of the owners that the store holds, except an anchor whose commit has no creation entry yet.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -184,6 +185,40 @@ pub fn keeps_anchor(change: &Entries, held: &[Anchor], state: &State) -> Result<
                 .iter()
                 .any(|(key, role)| role.protects() && role.owner() == owner && !ends(key))
     }))
+}
+
+/// Whether an entry of `state` overtook `change`, which read `reads`: it ended the value that the change consumes, an
+/// anchor of `held` that the change read, or the account revision that the change read, or it created the first
+/// revision that the change read as absent.
+///
+/// The commit of such a change conflicts. But a restore could complete it when a crash comes after its end entry and
+/// before the void of that entry. So ask before the end entry, while the change holds the turns of its owners. `state`
+/// knows only the entries after its mark, so a mark moves only past entries that each open proposal saw.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+///
+/// # Errors
+///
+/// [`Error::Versions`] when a fact and a read of one key have versions of two owners.
+pub fn overtaken(change: &Entries, held: &[Anchor], reads: &[Dependency], state: &State) -> Result<bool, Error> {
+    let consumption = change.end.as_ref().and_then(|end| end.consumption.as_ref());
+    let value = consumption.map(|consumption| &consumption.value.key);
+    for read in reads {
+        let late = match read {
+            Dependency::Version(key, version) => {
+                (Some(key) == value
+                    || Kind::of(key) == Some(Kind::AccountState)
+                    || held.iter().any(|anchor| anchor.key == *key))
+                    && state.ends(key, version)?
+            }
+            Dependency::Absent(key) => Kind::of(key) == Some(Kind::AccountState) && state.anchors.contains_key(key),
+            Dependency::Policy(_) => false,
+        };
+        if late {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The reconciliation decision at a start, before the store serves.

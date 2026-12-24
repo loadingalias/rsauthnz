@@ -60,7 +60,7 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 
 pub use rules::{
-    Activation, Completion, Entries, Reconciliation, entries, keeps_anchor, low_water, reconcile, restore,
+    Activation, Completion, Entries, Reconciliation, entries, keeps_anchor, low_water, overtaken, reconcile, restore,
 };
 
 use super::{Kind, Record, Sequence};
@@ -315,6 +315,8 @@ pub enum Role {
     Administrator(Id<Authority>),
     /// The account record of the account in the directory ([`Kind::Account`]). It is no sign-in method.
     Account(Id<Human>),
+    /// The last revision of an erased account ([`Kind::AccountState`]). No record of the account serves after it.
+    Erased(Id<Human>),
     /// The name record of a name in the directory ([`Kind::Name`]), with the digest of its key. The name is the owner of
     /// its turn, so two accounts never change one name at one time. It is no sign-in method.
     Name([u8; 32]),
@@ -356,16 +358,17 @@ impl Role {
             | Self::Cli(account)
             | Self::Recovery(account)
             | Self::AccountState(account)
-            | Self::Account(account) => Owner::Account(account),
+            | Self::Account(account)
+            | Self::Erased(account) => Owner::Account(account),
             Self::Administrator(authority) | Self::Authority(authority) => Owner::Authority(authority),
             Self::Name(digest) => Owner::Name(digest),
             Self::Provider(digest) => Owner::Provider(digest),
         }
     }
 
-    /// Whether the last-anchor check counts the anchor: a sign-in method of an account, or an administrator binding.
+    /// Whether the last-anchor check counts the anchor ([`keeps_anchor`]).
     const fn protects(&self) -> bool {
-        matches!(self, Self::SignIn(_) | Self::Administrator(_))
+        matches!(self, Self::SignIn(_) | Self::Administrator(_) | Self::Erased(_))
     }
 }
 

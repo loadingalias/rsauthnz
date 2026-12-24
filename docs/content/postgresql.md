@@ -214,3 +214,16 @@ A restore of the store database follows the [restore journal](restore.md) rules:
 4. Start one server. Its driver reads the journal and reconciles the store before it serves.
 
 A commit of an earlier start then refuses with `Commit::Superseded`.
+
+## Delete old journal entries
+
+The journal database keeps each entry until you delete it, and an entry can hold a name or a public key. A restore needs
+only the entries after the low-water mark of its snapshot.
+
+1. Start a server, because each start moves the mark of the store. Then take a snapshot.
+2. Delete the snapshots that you do not keep, such as each one from before an [erasure](accounts.md#erase-an-account).
+3. In the oldest snapshot that stays, read the mark:
+   `SELECT data FROM rsauthnz_record WHERE store = $1 AND key = '\x15'`. The data is a CBOR array. Its second item is
+   the sequence of the mark.
+4. In the journal database, delete each entry up to that sequence:
+   `DELETE FROM rsauthnz_journal WHERE store = $1 AND sequence <= $2`. Keep the row of `rsauthnz_journal_head`.

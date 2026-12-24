@@ -44,16 +44,24 @@ impl Node {
 
     /// Submits `proposal`, and runs the driver until the next effect is the commit of the proposal itself.
     pub(super) fn hold(&mut self, proposal: Proposal, plan: Plan) -> Ticket {
+        let (ticket, held) = self.until_commit(proposal, plan);
+        assert!(held, "the driver gave no commit of the proposal");
+        ticket
+    }
+
+    /// Submits `proposal`, and runs the driver until the next effect is the commit of the proposal itself. Gives whether
+    /// the driver gave that commit.
+    pub(super) fn until_commit(&mut self, proposal: Proposal, plan: Plan) -> (Ticket, bool) {
         let operation = proposal.operation().id.clone();
         let ticket = self.driver.submit(proposal, plan).expect("a submission");
         while let Some(effect) = self.driver.effect() {
             if matches!(&effect, Effect::Commit(held, _) if held.operation().id == operation) {
-                return ticket;
+                return (ticket, true);
             }
             let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect));
             self.driver.give(output).expect("the driver takes the output");
         }
-        panic!("the driver gave no commit of the proposal");
+        (ticket, false)
     }
 
     /// Runs the driver, and gives the outcome of `ticket`.

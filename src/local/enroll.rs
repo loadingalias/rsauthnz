@@ -41,7 +41,7 @@ use crate::cli as calls;
 use crate::cose::PublicKey;
 use crate::credential::{Claims, Draft, Serial, Subject, Unsigned};
 use crate::crypto;
-use crate::id::{AuthorityVersion, Human, Id};
+use crate::id::{Authority as AuthorityKind, AuthorityVersion, Human, Id};
 use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::store::driver::{Plan, Stamp};
@@ -176,7 +176,7 @@ impl Finish<'_> {
             anchors: vec![(key, Role::Cli(self.account.clone()))],
             ..Plan::default()
         };
-        let prefix = authority.devices_prefix(&self.account, &self.epoch);
+        let prefix = devices_prefix(&authority.id, &self.account, &self.epoch);
         let device = Device {
             serial: self.serial,
             fingerprint: self.holder,
@@ -197,6 +197,7 @@ impl Finish<'_> {
         }
         self.capacity.revision.write(
             &self.account,
+            Role::AccountState,
             authority.version(&self.serial.0.to_bytes()),
             Box::default(),
             &mut proposal,
@@ -289,6 +290,25 @@ pub struct Device {
 struct Capacity {
     revision: Revision,
     expired: Option<(Key, AuthorityVersion)>,
+}
+
+/// The key of the CLI binding of `account` under `authority`: [`Kind::Credential`] with the SHA-256 digest of the
+/// canonical CBOR form `[ACCOUNT_FORM, authority, account]`, then the bytes `serial` of the serial of its credential.
+pub(crate) fn binding_key(authority: &Id<AuthorityKind>, account: &Id<Human>, serial: &[u8]) -> Key {
+    let prefix = Kind::Credential.form_key([Value::Text(ACCOUNT_FORM), authority.to_cbor(), account.to_cbor()]);
+    Key::new(&[prefix.as_bytes(), serial].concat()).expect("a key of at most 49 bytes is valid")
+}
+
+/// The prefix of the device records of the CLIs of `account` under `authority` in the account revision `epoch`. The bytes
+/// of the serial of a credential follow it.
+pub(crate) fn devices_prefix(authority: &Id<AuthorityKind>, account: &Id<Human>, epoch: &Epoch) -> Key {
+    let scope = crypto::sha256(&cbor::form([
+        Value::Text("rsauthnz.local.devices.1"),
+        authority.to_cbor(),
+        account.to_cbor(),
+        epoch.form(),
+    ]));
+    store::prefix(Kind::Credential, &scope)
 }
 
 fn device_key(prefix: &Key, serial: Serial) -> Key {
@@ -742,27 +762,9 @@ impl Authority {
         })
     }
 
-    /// The prefix of the CLI bindings of `account`: [`Kind::Credential`] with the SHA-256 digest of the canonical
-    /// CBOR form `[ACCOUNT_FORM, authority, account]`.
-    fn account_prefix(&self, account: &Id<Human>) -> Key {
-        Kind::Credential.form_key([Value::Text(ACCOUNT_FORM), self.id.to_cbor(), account.to_cbor()])
-    }
-
-    /// The key of the CLI binding of `account` whose credential has the serial `serial`: the prefix of the account,
-    /// then the bytes of the serial.
+    /// The key of the CLI binding of `account` whose credential has the serial `serial`.
     pub(super) fn account_binding(&self, account: &Id<Human>, serial: Serial) -> Key {
-        Key::new(&[self.account_prefix(account).as_bytes(), &serial.0.to_bytes()].concat())
-            .expect("a key of at most 49 bytes is valid")
-    }
-
-    fn devices_prefix(&self, account: &Id<Human>, epoch: &Epoch) -> Key {
-        let scope = crypto::sha256(&cbor::form([
-            Value::Text("rsauthnz.local.devices.1"),
-            self.id.to_cbor(),
-            account.to_cbor(),
-            epoch.form(),
-        ]));
-        store::prefix(Kind::Credential, &scope)
+        binding_key(&self.id, account, &serial.0.to_bytes())
     }
 
     async fn devices<S: Store>(
@@ -773,7 +775,7 @@ impl Authority {
     ) -> Result<Vec<(Key, Record)>, Failure<S::Error>> {
         let limit = NonZeroUsize::new(ACCOUNT_CLIS_MAX + 1).expect("the device limit is positive");
         let rows = store
-            .range(&self.devices_prefix(account, epoch), None, limit)
+            .range(&devices_prefix(&self.id, account, epoch), None, limit)
             .await
             .map_err(Failure::Store)?;
         (rows.len() <= ACCOUNT_CLIS_MAX).ok_or(Error::Full)?;
@@ -882,7 +884,7 @@ impl Authority {
         let latest = now.latest()?;
         (latest < fresh.deadline()).ok_or(Error::Expired)?;
         let binding = self.account_binding(fresh.account(), serial);
-        let device = device_key(&self.devices_prefix(fresh.account(), &fresh.epoch), serial);
+        let device = device_key(&devices_prefix(&self.id, fresh.account(), &fresh.epoch), serial);
         let [bound, listed] = store.read_keys([&binding, &device]).await.map_err(Failure::Store)?;
         let bound = bound.ok_or(Error::NotEnrolled)?;
         let listed = listed.ok_or(Error::NotEnrolled)?;

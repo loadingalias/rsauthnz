@@ -53,6 +53,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /passkeys/rename` | `{"id":"…","name":"…"}` | `{}` |
 | `POST /passkeys/remove` | `{"id":"…"}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
 | `POST /account/rename` | `{"name":"…","displayName":"…"}` | The names of `GET /session`. A new account name needs a fresh user verification |
+| `POST /account/erase` | `{"name":"…"}` | `{"rpId":…,"userId":…}`, and the cookie ends: the account of the session is [erased for good](accounts.md#erase-an-account). `name` must be the name of the account. Needs a fresh user verification |
 | `POST /invitations` | `{"name":"…"}` | `{"invitation":…}` after the commit: the value for the recipient, in base64url. Needs a policy of invitations |
 | `POST /issuer/rotate` | `{"rotation":"routine"}`, or `{"rotation":"emergency","compromise":"…"}` with the time of compromise in decimal seconds since the Unix epoch | `{}` after the commit of the rotation of the issuer key, with a routine lead of one day ([Rotate the issuer key](custody.md#rotate-the-issuer-key)). Needs a fresh user verification and a permit of `auth::issuer::action()` |
 | `POST /invitation/options` | `{"invitation":"…"}` | The creation options of the first passkey of the invitation |
@@ -402,7 +403,7 @@ A problem body holds only its recovery, never a byte of the request:
 | `Restart` | `409 Conflict` | `{"recovery":"restart"}` | Starts the ceremony again as a new operation |
 | `Lookup` | `500 Internal Server Error` | `{"recovery":"check"}` | Loads the current state, such as the account page. It never sends the request again: the first attempt can have committed |
 | `Verify` | `403 Forbidden` | `{"recovery":"verify"}` | Signs in again with a passkey, then starts the change again ([Fresh user verification](accounts.md#fresh-user-verification)) |
-| `Forget` | `410 Gone` | `{"recovery":"forget"}` | A removal ended the passkey of the sign-in. Tells the provider to forget it, then signs in with another passkey ([Remove a passkey](accounts.md#remove-a-passkey)) |
+| `Forget` | `410 Gone` | `{"recovery":"forget"}` | A removal or an erasure ended the passkey of the sign-in. Tells the provider to forget it, then signs in with another passkey ([Remove a passkey](accounts.md#remove-a-passkey)) |
 | `Refuse` | `403 Forbidden` | `{"recovery":"refuse"}` | Stops this request |
 
 `Lookup` is not `503 Service Unavailable`, because a client can send a request again after a `503`.

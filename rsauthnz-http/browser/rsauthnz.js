@@ -178,6 +178,10 @@ export async function removePasskey(id) {
 export const renameAccount = async (name, displayName) =>
   signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));
 
+/** Erases the account `name` for good, and the provider forgets its passkeys. It needs a recent sign-in. */
+export const eraseAccount = async (name) =>
+  signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });
+
 /** An invitation of a new account with the name `name`: a value for its recipient. */
 export const invite = async (name) => (await change("/invitations", { name })).invitation;
 

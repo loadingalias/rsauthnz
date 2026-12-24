@@ -706,6 +706,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
+ "rscodec",
  "rscrypto",
  "rsnetwork",
  "rspostgres",
@@ -936,6 +937,7 @@ version = "0.0.0"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
+ "rscodec",
  "rscrypto",
 ]
 

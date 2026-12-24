@@ -17,7 +17,8 @@ rules and orders each effect ([The commit driver](#the-commit-driver)). A bindin
 2. Snapshot the complete store state. The mark record of the store (`Kind::Mark`) holds its low-water mark, a
    `journal::Mark`: the sequence and the link of an entry. The state reflects each entry at or below that sequence,
    and the driver writes the record, so each snapshot holds its mark.
-3. Keep each entry after the low-water mark of the oldest snapshot that a restore can still use.
+3. Keep each entry after the low-water mark of the oldest snapshot that a restore can still use. Delete the others: an
+   entry holds the data of the anchors that its commit made, such as a name and a public key.
 4. Treat a failed sync as a crash. Do not retry it.
 
 The journal cannot detect the loss of its own newest entries, and its chain cannot detect a change of its newest
@@ -45,11 +46,11 @@ A partial logout can resume from a snapshot that holds its progress record. Only
 The final page journals the end of that record. Restoring an older snapshot cannot reopen a completed logout.
 Without progress, the new replay floor applies.
 
-An anchor has a `journal::Role`: a sign-in method, a CLI credential, a recovery value, the account state, or the
-account record of an account (`Id<Human>`), an administrator binding of the authority (`Id<Authority>`), or the name
-record of a name of the directory, at the digest of its key ([Manage accounts](accounts.md#the-model)). The owner of
-the role is the owner of its turn. The last-anchor check guards only a sign-in method, a recovery value, and an
-administrator binding.
+An anchor has a `journal::Role`: a sign-in method, a CLI credential, a recovery value, the account state, the last
+revision after an [erasure](accounts.md#erase-an-account), or the account record of an account (`Id<Human>`), an
+administrator binding of the authority (`Id<Authority>`), or the name record of a name of the directory, at the digest
+of its key ([Manage accounts](accounts.md#the-model)). The owner of the role is the owner of its turn. The last-anchor
+check guards only a sign-in method, a recovery value, and an administrator binding.
 
 ## Stored form and chain
 
@@ -119,7 +120,8 @@ whether each operation has an outcome record. Read each key of `history.keys()` 
 | --- | --- | --- |
 | `journal::entries(&proposal, replaced, anchors)` | The proposal, the keys of the writes that replace a dead version, and the role of each anchor that it creates | `Entries`: the end entry, or `None`, and the anchors of the creation entry. `Error::Proposal` for a declaration that names no write, a new provider link, recovery value, or administrator binding with no role, or a commit that consumes two values that pay for an anchor |
 | `Floor::reserve(kind, durable, value, block)` | The durable floor of a counter, the value that a commit allocates, and the block size | The floor entry that must be durable before the commit, or `None` when the floor covers the value. One floor entry covers each block |
-| `journal::keeps_anchor(&change, held, &state)` | The entries of an anchor change, the anchors of its owners that the store holds, and the state of the journal | `true` when each account whose sign-in method or recovery value the change ends keeps a sign-in method, and the authority whose administrator binding it ends keeps another one. It counts the anchors that no fact of the journal ends, and the sign-in methods that the same consuming commit creates. A recovery value and a CLI credential do not count |
+| `journal::keeps_anchor(&change, held, &state)` | The entries of an anchor change, the anchors of its owners that the store holds, and the state of the journal | `true` when each account whose sign-in method or recovery value the change ends keeps a sign-in method, and the authority whose administrator binding it ends keeps another one. It counts the anchors that no fact of the journal ends, and the sign-in methods that the same consuming commit creates. A recovery value and a CLI credential do not count. The last revision of an erased account counts, because that account needs no way in |
+| `journal::overtaken(&change, held, reads, &state)` | The entries of an anchor change, the anchors of its owners that the store holds, the dependencies of the proposal, and the state of the journal | `true` when an entry ended the consumed value, a held anchor, or the account revision that the change read. The driver then gives a conflict and appends no end entry, so no restore completes the change |
 | `state.acknowledges(anchor_commits)` | Each commit of the owner that created an anchor | `true` when each one has its creation entry. Only then is an anchor change of the owner, or a lookup that reports it, acknowledged |
 | `journal::reconcile(&history, &reads, candidates)` | The history after the mark of the current store, its reads, and each anchor commit that has no end entry | `Reconciliation`: the missing creation entries, and a void for each end entry whose fact does not hold. A missing outcome record gives no void |
 | `journal::low_water(&history, &reads)` | The history after an earlier mark, and the reads of the captured state | The low-water mark of the snapshot, across all owners, with its link. The newest floor of each counter stays after the mark |
@@ -282,8 +284,9 @@ no floor entry. A commit goes through these effects:
 
 1. For an anchor change: one commit that writes the held turn of each owner (`Kind::Turn`). A turn of a peer gives
    its help, or `Outcome::Conflict` while the peer can still commit.
-2. For an anchor change: a read of the new journal entries, then the last-anchor check, with no effect. A refusal
-   gives `Outcome::Refused(Error::LastAnchor)`. For a new record of a key that can name a record again, such as a
+2. For an anchor change: a read of the new journal entries, then two checks with no effect. A change that a peer
+   overtook gives `Outcome::Conflict`. The end of the last sign-in method or administrator binding gives
+   `Outcome::Refused(Error::LastAnchor)`. For a new record of a key that can name a record again, such as a
    grant or a passkey: a read of its dead-version record (`Kind::Ended`). A version at or below it gives
    `Outcome::Conflict`, and the commit compares the record. The commit that ends such a key writes the record.
 3. The end entry and one sync.

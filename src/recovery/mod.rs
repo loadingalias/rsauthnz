@@ -422,7 +422,7 @@ impl RelyingParty {
         if methods == Methods::End && self.provider_api {
             Self::end_provider_tokens(store, &epoch, &mut proposal).await?;
         }
-        let next = epoch.advance(self, &account, methods, &mut proposal, &mut plan, driver)?;
+        let next = epoch.advance(self, (&account, &handle), methods, &mut proposal, &mut plan, driver)?;
         let credential_key = next.credential(credential.id());
         proposal.end(key, record.version)?;
         // The new recovery number ends each session of the account.
@@ -465,7 +465,7 @@ impl RelyingParty {
 
     /// The key of the record of the recovery code of the account with the user handle `handle`: [`Kind::Recovery`] with
     /// the SHA-256 digest of the CBOR form `["rsauthnz.recovery.1", authority, relying party ID, user handle]`.
-    fn recovery_key(&self, handle: &UserHandle) -> Key {
+    pub(crate) fn recovery_key(&self, handle: &UserHandle) -> Key {
         Kind::Recovery.hash_key(&self.digest(FORM, &handle.to_bytes()))
     }
 

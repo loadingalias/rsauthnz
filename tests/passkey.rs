@@ -14,6 +14,8 @@ mod directory;
 mod ecdsa;
 #[path = "passkey/enroll.rs"]
 mod enroll;
+#[path = "passkey/erasure.rs"]
+mod erasure;
 #[path = "support/events.rs"]
 mod events;
 #[path = "passkey/export.rs"]
@@ -25,6 +27,8 @@ mod federated;
 mod grant;
 #[path = "support/moved.rs"]
 mod moved;
+#[path = "support/person.rs"]
+mod person;
 #[path = "passkey/recovery.rs"]
 mod recovery;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

@@ -34,6 +34,7 @@
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
 //! | `POST /passkeys/remove` | `{"id":…}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
 //! | `POST /account/rename` | `{"name":…,"displayName":…}` | The names of `GET /session`. A new account name needs a fresh user verification |
+//! | `POST /account/erase` | `{"name":…}` | `{"rpId":…,"userId":…}`, and the cookie ends: the account of the session is erased for good ([`Auth::erase_account`]). The name must be the name of the account. Needs a fresh user verification |
 //! | `POST /invitations` | `{"name":…}` | `{"invitation":…}` after the commit: the value, in base64url, for the recipient |
 //! | `POST /issuer/rotate` | `{"rotation":"routine"}`, or `{"rotation":"emergency","compromise":…}` with the time of compromise in decimal seconds since the Unix epoch | `{}` after the commit of the rotation of the issuer key ([`Auth::rotate_issuer`]). A routine rotation has the lead [`LEAD_DEFAULT`]. Needs a fresh user verification and a permit of [`issuer::action`](rsauthnz::auth::issuer::action) |
 //! | `POST /invitation/options` | `{"invitation":…}` | The creation options of the first passkey of the invitation |
@@ -250,6 +251,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/passkeys/rename" => self.rename_passkey(&request).await,
             "/passkeys/remove" => self.remove_passkey(&request).await,
             "/account/rename" => self.rename_account(&request).await,
+            "/account/erase" => self.erase_account(&request).await,
             "/invitations" => self.invite(&request).await,
             "/issuer/rotate" => self.rotate_issuer(&request).await,
             "/invitation/options" => self.activation_options(&request).await,
@@ -528,6 +530,24 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 object.member("displayName").str(&display_name)
             })
         })
+    }
+
+    /// The erasure of the account of the session, which the body names. So a page of an earlier session never erases the
+    /// account of the current one.
+    async fn erase_account<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
+        let (access, account) = self.session(request).await?;
+        (Name::new(&name)? == *account.name()).ok_or_else(refuse)?;
+        self.auth.erase_account(&access, &account).await.map_err(problem)?;
+        let rp_id = self.auth.relying_party().id();
+        let mut response = reply(|place| {
+            place.object(|object| {
+                object.member("rpId").str(rp_id)?;
+                object.member("userId").base64url(&account.handle().to_bytes())
+            })
+        })?;
+        self.site.clear_session(response.headers_mut(), SESSION);
+        Ok(response)
     }
 
     async fn invite<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {

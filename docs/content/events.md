@@ -147,7 +147,7 @@ sign-out:
 ## Types of event
 
 The site gives the types of [CAEP 1.0](https://openid.net/specs/openid-caep-1_0-final.html) and [RISC
-1.0](https://openid.net/specs/openid-risc-1_0-final.html) for sessions, credentials, and recovery:
+1.0](https://openid.net/specs/openid-risc-1_0-final.html) for sessions, credentials, recovery, and erasure:
 
 | Type | Change |
 | --- | --- |
@@ -156,6 +156,7 @@ The site gives the types of [CAEP 1.0](https://openid.net/specs/openid-caep-1_0-
 | CAEP `credential-change` | A credential of the subject changed. `credential_type` and `change_type` name the change |
 | RISC `recovery-information-changed` | The user made a new recovery code |
 | RISC `recovery-activated` | The user recovered the account. Each other passkey, provider link, session, and CLI of the user ended. The grants of their agents stay |
+| RISC `account-purged` | The user [erased the account](accounts.md#erase-an-account). Each passkey, provider link, session, CLI, agent, and grant of the user ended |
 
 | `credential_type` | Credential | `change_type` |
 | --- | --- | --- |
@@ -192,8 +193,8 @@ children.
 
 ### agents-stopped-1
 
-The user stopped each of their agents with one commit. The subject is the user. End the sessions and decisions of each
-agent of that user.
+The user stopped each of their agents with one commit, or erased the account. The subject is the user. End the sessions
+and decisions of each agent of that user.
 
 ### grant-issued-1
 

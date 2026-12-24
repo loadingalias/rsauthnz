@@ -39,7 +39,8 @@
 //!   leave its custody stays behind, and the destination makes a new one with no person.
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
 //! - **Expiry.** At most once in each [`EXPIRY_INTERVAL`], the next request that takes a driver first runs one expiry
-//!   pass, which removes at most [`EXPIRY_BATCH`] ended records of each kind.
+//!   pass, which removes at most [`EXPIRY_BATCH`] ended records of each kind. Then it runs one commit of the deletion
+//!   that an erasure or a recovery left ([`account::Records::purge`]).
 //!
 //! ```
 //! use core::time::Duration;
@@ -116,7 +117,7 @@ use crate::custody::{self, Custody, KeyId};
 use crate::event::Receiver;
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
 use crate::limits::Limits;
-use crate::passkey::{self, Assertion, Decision, RelyingParty, User};
+use crate::passkey::{self, Assertion, Decision, RelyingParty, User, UserHandle};
 use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Policy, Revoker, Sessions};
 use crate::store::driver::{self, Driver, Plan, Status};
 use crate::store::{self, Journal, Kind, Profile, Store};
@@ -1560,20 +1561,28 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         (&mut driven.store, &mut driven.driver, &mut driven.random)
     }
 
-    /// The work of the driver before a request: a start after a crash stopped it, a raise of the clock record, and an
-    /// expiry pass, each when it is due.
-    async fn prepare(&mut self, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
+    /// Starts the driver when a crash stopped it.
+    async fn serve(&mut self, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
         let auth = self.auth;
-        let inner = &auth.inner;
         let driven = self.driven();
-        driven.random.origin().is_current().ok_or(Error::Fork)?;
-        // A request that stopped while the store worked on an effect of this driver lost its output. The run gives it
-        // as a crash, so the start below settles the cut work before this request.
-        driven.driver.run(&mut driven.store).await?;
         if driven.driver.status() != Status::Serving {
             start(driven, now).await?;
             auth.refresh().await?;
         }
+        Ok(())
+    }
+
+    /// The work of the driver before a request: a start after a crash stopped it, a raise of the clock record, and an
+    /// expiry pass with one commit of a pending deletion, each when it is due.
+    async fn prepare(&mut self, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
+        let inner = &self.auth.inner;
+        let driven = self.driven();
+        driven.random.origin().is_current().ok_or(Error::Fork)?;
+        // A request that stopped while the store worked on an effect of this driver lost its output. The run gives it
+        // as a crash, so the start settles the cut work before this request.
+        driven.driver.run(&mut driven.store).await?;
+        self.serve(now).await?;
+        let driven = self.driven();
         let estimate = now.estimate();
         if driven
             .raised
@@ -1597,8 +1606,40 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         if due && let Ok(instance) = driven.driver.instance() {
             // A failed pass removes nothing that a check still accepts, and the next pass continues.
             let _pass = store::expire(&mut driven.store, now, EXPIRY_BATCH, instance).await;
+            let _pass = self.purge(None, now).await;
+            self.serve(now).await?;
         }
         Ok(())
+    }
+
+    /// One commit of a pending deletion of the site, or of the account with the user handle `of`
+    /// ([`account::Records::purge`]). It takes nothing of [`Admission::budget`]. It gives whether a deletion was pending.
+    async fn purge(&mut self, of: Option<&UserHandle>, now: Reading) -> Result<bool, Error<<S as Store>::Error>> {
+        let records = self.auth.records();
+        let (store, _, random) = self.parts();
+        let Some((proposal, plan)) = records.purge(store, of, now, random).await? else {
+            return Ok(false);
+        };
+        // The next pass continues after a conflict with a pass of another server.
+        self.submit(proposal, plan, now).await?;
+        Ok(true)
+    }
+
+    /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]).
+    async fn submit(
+        &mut self,
+        proposal: Proposal,
+        plan: Plan,
+        now: Reading,
+    ) -> Result<Outcome, Error<<S as Store>::Error>> {
+        let auth = self.auth;
+        let driven = self.driven();
+        let instance = driven.driver.instance().ok();
+        let outcome = driven.driver.commit(&mut driven.store, proposal, plan, now).await?;
+        if driven.driver.instance().ok() != instance {
+            auth.refresh().await?;
+        }
+        Ok(outcome)
     }
 
     /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]), and gives its receipt.
@@ -1617,15 +1658,9 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         plan: Plan,
         now: Reading,
     ) -> Result<Receipt, Error<<S as Store>::Error>> {
-        let auth = self.auth;
-        auth.inner.pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
-        let driven = self.driven();
-        let instance = driven.driver.instance().ok();
-        let outcome = driven.driver.commit(&mut driven.store, proposal, plan, now).await?;
-        if driven.driver.instance().ok() != instance {
-            auth.refresh().await?;
-        }
-        match outcome {
+        let pool = &self.auth.inner.pool;
+        pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
+        match self.submit(proposal, plan, now).await? {
             Outcome::Accepted(receipt) => Ok(receipt),
             Outcome::Refused(transition::Error::Full) => Err(Error::Overload),
             outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),

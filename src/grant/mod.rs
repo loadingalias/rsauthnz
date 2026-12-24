@@ -1123,7 +1123,7 @@ impl Grants {
     ) -> Result<Page, Failure<S::Error>> {
         let (earliest, latest) = (now.earliest()?, now.latest()?);
         let owner = access.session().account();
-        let prefix = store::prefix(Kind::Grant, &locator(&self.authority, owner));
+        let prefix = self.owned(owner);
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
         let anchor = store
             .read(&self.agents.anchor_key(owner))
@@ -1200,6 +1200,18 @@ impl Grants {
             spent.sum = budget::sum(record.as_ref(), self.limits)?.0;
         }
         Ok(Page { agents, next })
+    }
+
+    /// The prefix of the grants of `owner` and of the records that follow each one: the last use, the entry of the
+    /// agent, and the slots of its children.
+    pub(crate) fn owned(&self, owner: &Id<Human>) -> Key {
+        store::prefix(Kind::Grant, &locator(&self.authority, owner))
+    }
+
+    /// The key of the identity record of the agent whose entry is `record` at `key`, or `None` for another record.
+    pub(crate) fn identity_key(&self, key: &Key, record: &Record) -> Option<Key> {
+        let (agent, ..) = is_entry(key).then(|| entry_parse(record, self.limits))??;
+        Some(self.agents.agent_key(&agent))
     }
 
     /// The deadline of `draft` in whole seconds, after the checks of its bounds.
@@ -1386,6 +1398,11 @@ const ENTRY: &[u8] = &[1];
 /// after the grant and its last use.
 pub(crate) fn entry_key(authority: &Id<Authority>, owner: &Id<Human>, agent: &Id<Agent>) -> Key {
     Key::new(&[key(authority, owner, agent).as_bytes(), ENTRY].concat()).expect("a key of 34 bytes is valid")
+}
+
+/// Whether `key` is the key of the entry of an agent under its owner.
+pub(crate) fn is_entry(key: &Key) -> bool {
+    Kind::of(key) == Some(Kind::Grant) && key.as_bytes().get(GRANT_KEY_BYTES..) == Some(ENTRY)
 }
 
 /// The byte after the key of the grant of a parent that starts the key of the slot of a child.

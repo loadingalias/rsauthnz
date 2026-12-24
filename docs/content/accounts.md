@@ -28,7 +28,8 @@ journey below and its commit. This page gives the explicit path, on the same mec
   The commit that makes an account claims its name: the finish of a sign-up
   ([Register](passkeys.md#register)) and the activation of an invitation. It reads the absence of both records, so
   two servers never give one name to two accounts. Both records are anchors of the restore journal, so a restore
-  keeps each name that an acknowledged commit left, and it revives no name that a rename ended ([Restore](restore.md)).
+  keeps each name that an acknowledged commit left, and it revives no name that a rename or an erasure ended
+  ([Restore](restore.md)).
 - An **invitation** lets one recipient activate one account. Its record (`Kind::Invitation`) holds the recipient
   account, its user handle, its name and display name, the issuer, and the action and the resource of the issuer. Its
   key is the SHA-256 digest of the CBOR form `["rsauthnz.invitation.2", authority, relying party ID, value]`. The **invitation value** is
@@ -45,10 +46,9 @@ journey below and its commit. This page gives the explicit path, on the same mec
 - A **fresh user verification** (`Fresh`) is a session whose evidence has user verification and is at most
   `FRESH_MAX` (300 seconds) old. A **sensitive change** needs one: an additional passkey, the removal of a passkey,
   a new recovery code ([Recover an account](recovery.md#make-a-recovery-code)), the approval of a CLI ([Enroll the CLI
-  from a browser](cli.md#enroll-the-cli-from-a-browser)), the link and the unlink of a provider identity, and the end
-  of another session of the account. A new account
-  name that finds the account also needs one ([Rename an account](#rename-an-account)). The rename of a passkey, a new
-  display name, and a sign-out need none.
+  from a browser](cli.md#enroll-the-cli-from-a-browser)), the link and the unlink of a provider identity, the end
+  of another session of the account, a new account name ([Rename an account](#rename-an-account)), and the
+  [erasure](#erase-an-account) of the account. The rename of a passkey, a new display name, and a sign-out need none.
 
 ## Find an account
 
@@ -229,6 +229,42 @@ took first makes the rename conflict with no entry. Thus a crash never leaves a 
 and a restore completes each rename that a crash left in doubt. A new display name alone writes no journal entry, so a
 restore can give an earlier display name.
 
+## Erase an account
+
+`auth.erase_account(&access, &account)` erases the account of the session for good. It needs a [fresh user
+verification](#fresh-user-verification). In the page, call `eraseAccount(name)` of the [browser
+adapter](browser-adapter.md#the-short-path).
+
+1. One commit ends the account: its name, sign-in methods, recovery code, sessions, CLIs, agents, and grants. Another
+   person can then take the name.
+2. More commits delete the records of the account, before the answer. When a crash stops them, the next requests of the
+   site continue.
+
+After a lost response, load the session: an erased account has none. A restore from an earlier snapshot applies the
+erasure again. A sign-in with an erased passkey refuses with `Error::Removed`, so its provider forgets the passkey. An
+open [hold](grants.md#hold-a-budget-for-an-effect-in-your-store) of an agent can still commit its effect for at most
+300 seconds.
+
+These places keep data of the account:
+
+| Place | Data | Until |
+| --- | --- | --- |
+| The [audit log](storage.md#audit-and-outcome-records), and the [receipts](receipts.md) that an auditor holds | The identifier of the account, and the grants of its agents. A record of an earlier release can also hold the name of an agent | The end of their retention |
+| The [restore journal](restore.md#what-the-binding-keeps), and each snapshot of the store | Each record of the account from before the erasure | You delete them |
+| Open ceremonies, enrollments, and approvals | Names and public keys | Their deadline, at most 24 hours |
+| Your application | Its own records, and the tuples of a [stored policy](policy.md) | You delete them |
+
+On the explicit path, make an `account::Records` from the parts of the site:
+
+1. Submit the proposal of `records.erase(&mut store, &fresh, now, &mut random, &mut driver)` with its plan. After a lost
+   response, look up its operation.
+2. Submit the proposal of `records.purge(&mut store, Some(&handle), now, &mut random)`. Do this again until it gives
+   `None`. Each commit ends at most `ENDS_MAX` (32) records.
+3. On each server, also submit the proposal of `records.purge(&mut store, None, now, &mut random)` about once in each
+   second. It continues a deletion that a crash stopped, and it deletes what a [recovery](recovery.md#recover) ended.
+
+Never give the identifier of an erased account to another account.
+
 ## Example
 
 This example is also the example of the `rsauthnz::account` module documentation, and `cargo xtask test` runs it. It
@@ -288,7 +324,8 @@ read the store return `passkey::Failure`. `Fresh::check` refuses with an `accoun
 
 The cost class of `invite`, `rename`, `set_display_name`, `Fresh::check`, and `Activation::propose` is `Parse`. The
 cost class of `find`, `account`, `rename_account`, `activation_options`, `activate`, `passkeys`, and `remove` is
-`Verify`. Activation reads the invitation, recovery revision, and current passkey page.
+`Verify`. The cost class of `Records::erase` and `Records::purge` is `Mutate`.
+Activation reads the invitation, recovery revision, and current passkey page.
 Its finish also reads the enrollment revision. Listing reads the recovery revision and one passkey page. Removal reads one passkey page using fresh verification.
 The application supplies the policy check. [Admit rsauthnz work](admission.md)
 
@@ -302,5 +339,7 @@ frees a name for another account, a rename toward a name that another account to
 before each of these commits, and a sign-up in doubt at a restore. They also cover
 an old and an unverified assertion, the deadline of a verification, the last passkey with a recovery value, two
 concurrent removals, a rename, a sign-in with a removed passkey and its second registration, and the end of another
-session. The [web example](web-example.md) tests the rename of an account and a sign-in with a removed passkey through
-its HTTP API. No real browser or authenticator has run an activation or a Signals call yet.
+session. For an erasure, they scan each record of the store on the memory, file, and PostgreSQL bindings, also after a
+restore and after a stop at each commit. The [web example](web-example.md) tests the rename of an account and a sign-in
+with a removed passkey through its HTTP API. No real browser or authenticator has run an activation or a Signals call
+yet.

@@ -7,8 +7,8 @@ use core::time::Duration;
 
 use rscrypto::{SecretString, SecretVec};
 
-use super::{Auth, Error, Slot, site_id};
-use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name};
+use super::{Auth, Error, Slot, cli, site_id};
+use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Name, Records};
 use crate::authz;
 use crate::id::{Action, Human, Id, Resource};
 use crate::passkey::{self, Decision, Response, UserHandle};
@@ -41,7 +41,20 @@ pub fn invite_resource() -> Id<Resource> {
     site_id()
 }
 
+/// The most commits of the deletion of an account before the answer of [`Auth::erase_account`].
+const PASSES_MAX: usize = 64;
+
 impl<S: Store + Journal + Clone> Auth<S> {
+    /// The parts of the site that hold the records of its accounts.
+    pub(super) fn records(&self) -> Records<'_> {
+        Records {
+            rp: &self.inner.rp,
+            sessions: &self.inner.sessions,
+            clis: cli::authority(),
+            grants: &self.inner.grants,
+        }
+    }
+
     /// The passkeys of `account`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One recovery revision and one page of credentials
@@ -190,6 +203,37 @@ impl<S: Store + Journal + Clone> Auth<S> {
             }
         };
         slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The erasure of `account`, the account of `access`. It needs a fresh user verification, and it cannot be undone. Its
+    /// first commit ends each passkey, provider link, session, CLI, and agent of the account, and frees its name. The next
+    /// commits delete the records of the account before the answer. When one of them fails, the next requests of the site
+    /// continue the deletion, on each server.
+    ///
+    /// Then tell the provider of the passkeys that the account has none (`signalAllAcceptedCredentials`).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The commit of [`Records::erase`], and one commit of
+    /// [`Records::purge`] for each 10 sessions or passkeys: at most 64 before the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Account`] with no fresh user verification, and [`Error::Passkey`] for each refusal of
+    /// [`Records::erase`]. The errors of [`Auth::slot`] and [`Slot::commit`]. After each error, the account is complete or
+    /// erased, never a part of it.
+    pub async fn erase_account(&self, access: &Access, account: &Account) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let (proposal, plan) = self.records().erase(store, &fresh, now, random, driver).await?;
+        slot.commit(proposal, plan, now).await?;
+        for _ in 0..PASSES_MAX {
+            let pass = slot.purge(Some(&account.handle()), self.now()).await;
+            if !matches!(pass, Ok(true)) {
+                break;
+            }
+        }
         Ok(())
     }
 

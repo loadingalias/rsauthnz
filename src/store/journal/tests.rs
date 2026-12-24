@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use super::{
     Anchor, Body, Entries, Error, Fact, Floor, History, Link, Mark, Reads, Role, State, entries, keeps_anchor,
-    low_water, reconcile, replay, restore,
+    low_water, overtaken, reconcile, replay, restore,
 };
 use crate::cbor::Value;
 use crate::crypto;
@@ -835,5 +835,57 @@ fn the_last_anchor_check_counts_journaled_sign_in_methods() {
     for (name, held, bodies, change, expected) in rows {
         let state = replay(history(0, &bodies).entries()).unwrap();
         assert_eq!(keeps_anchor(&change, &held, &state), Ok(expected), "{name}");
+    }
+}
+
+/// An addition of a passkey, which a peer overtook in the journal, conflicts before its end entry: a restore could
+/// complete it for an account that a recovery or an erasure changed. A record that the addition only reads, and an
+/// entry that a void cancels, stop nothing.
+#[test]
+fn a_change_that_an_entry_of_a_peer_overtook_conflicts() {
+    let registration = key(Kind::Registration, "r1");
+    let state = key(Kind::AccountState, "s1");
+    let passkey = key(Kind::Credential, "a1p");
+    let tokens = key(Kind::ProviderTokens, "t1");
+    let added = key(Kind::Credential, "a1n");
+    let read = |at: u8| {
+        let mut proposal = proposal("e-1", &[(&registration, 1)], &[(&added, None, 1)]);
+        for dependency in [
+            Dependency::Version(state.clone(), version(at)),
+            Dependency::Version(passkey.clone(), version(1)),
+            Dependency::Version(tokens.clone(), version(1)),
+        ] {
+            proposal.read(dependency).unwrap();
+        }
+        proposal
+    };
+    let mut first = proposal("e-1", &[(&registration, 1)], &[(&added, None, 1)]);
+    first.read(Dependency::Absent(state.clone())).unwrap();
+    let ends = |record: &Key| vec![(op("p-1"), end(unlink("p-1", record, 1)))];
+    let voided = vec![
+        (op("p-1"), end(unlink("p-1", &state, 1))),
+        (op("p-1"), Body::Void(Sequence(1))),
+    ];
+    let revision = anchor(&state, Role::AccountState(account("a1")));
+    let created = vec![(op("p-1"), Body::Creation(vec![revision]))];
+    let rows = [
+        ("no entry", read(1), vec![], false),
+        ("the consumed value", read(1), ends(&registration), true),
+        ("the account revision", read(1), ends(&state), true),
+        ("a held anchor", read(1), ends(&passkey), true),
+        ("another record", read(1), ends(&tokens), false),
+        ("an entry that a void cancels", read(1), voided, false),
+        ("a later account revision", read(2), ends(&state), false),
+        ("the first account revision", first, created, true),
+    ];
+    let held = [anchor(&passkey, Role::SignIn(account("a1")))];
+    for (name, proposal, bodies, expected) in rows {
+        let change = entries(&proposal, &[], &[(added.clone(), Role::SignIn(account("a1")))]).unwrap();
+        let state = replay(history(0, &bodies).entries()).unwrap();
+        assert_eq!(
+            overtaken(&change, &held, proposal.dependencies(), &state),
+            Ok(expected),
+            "{name}"
+        );
     }
 }

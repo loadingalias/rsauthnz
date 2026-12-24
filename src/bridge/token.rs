@@ -654,8 +654,9 @@ impl Bridge {
     /// Answers the token request `body` of the JWT bearer grant (RFC 7523) with the ID-JAG `id_jag` of a trusted issuer,
     /// which the caller checked ([`crate::oidc::Issuer::verify_id_jag`]), for `owner`, the account that the provider
     /// link of its issuer and subject names (draft-ietf-oauth-identity-assertion-authz-grant-06, section 4.4). `linked`
-    /// are the reads of that link, so an unlink before the commit makes it conflict. The token is an access token that
-    /// the issuer key `issuer` signs, with no refresh token (section 4.4.4).
+    /// are the reads of that link and of the account revision, so an unlink or a recovery before the commit makes it
+    /// conflict. The token is an access token that the issuer key `issuer` signs, with no refresh token
+    /// (section 4.4.4).
     ///
     /// The client is the `client_id` of the ID-JAG, a client with keys: it sends `client_assertion_type`
     /// [`ASSERTION_TYPE`] and a `client_assertion`. A `client_id` in the request must name the same client. The resource
@@ -691,7 +692,7 @@ impl Bridge {
         body: &[u8],
         id_jag: &IdJag,
         owner: &Id<Human>,
-        linked: &[Dependency; 2],
+        linked: &[Dependency; 3],
         anchor: &Anchor,
         proof: Option<&dpop::Proof>,
         document: Option<&Document>,

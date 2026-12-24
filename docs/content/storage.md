@@ -187,7 +187,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Issuer` | An issuer of workload credentials: its authority, its current key and its previous key, its audiences, and its ceiling ([Issue and manage workload credentials](workload.md)) | `None` |
 | `Workload` | The registration of a workload: the workload, its registered proof key, and its generation | `None` |
 | `Removal` | The removal mark of a passkey, at the identifier of its credential key. It ends after 400 days, and a restore can lose it: a sign-in then refuses, which is safe ([Remove a passkey](accounts.md#remove-a-passkey)) | `None` |
-| `AccountState` | The newest recovery revision or enrollment revision of an account | `None` |
+| `AccountState` | The newest recovery revision or enrollment revision of an account. An erasure writes the last recovery revision, with no data. Also a pending deletion of the records that an ended revision holds ([Erase an account](accounts.md#erase-an-account)). It has no end | `None` |
 | `AgentEnrollment` | A pending enrollment request of an agent, which its owner approves in a browser, or a pairing offer of an owner, at the keyed digest of its code ([Enroll an agent](agent-enrollment.md)) | `Pays::Nothing` |
 | `Signature` | The replay record of one accepted HTTP signature of an agent: the share of the agent key in its audience, then the digest of the nonce ([Sign the requests of an agent](http-signatures.md#the-replay-store)) | `None` |
 | `Ended` | The dead version of a key that can name a record again: a grant, an agent identity, an account name, or an anchor. The commit that ends the key writes it, and the commit that creates the key again compares it. Its key is `store::ended_key(&key)`, and it has no end ([Run several servers on one store](servers.md#what-changes-when-servers-share-a-store)) | `None` |
@@ -250,9 +250,9 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `cost` is `[unit, cost]` of an operation that charges a budget (`proposal.cost()`), with the canonical CBOR form of
   the unit. It is null for each other operation.
 - `state` is the changed authority, in order: `[key, version, data]` for each write of a grant, policy, or tuple record,
-  `[key, version, null]` for each write of an agent record, whose data can name a person, and `[key, null, null]` for
-  each end of one. `store::audit_state(&record, limits)` reads the audit time and
-  this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
+  `[key, version, null]` for each write of an agent record or of the entry of an agent under its owner, whose data can
+  name a person, and `[key, null, null]` for each end of one. `store::audit_state(&record, limits)` reads the audit time
+  and this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
 - `events` is each [security event](events.md) of the commit: the number of its type, then the name and the text of each
   member. The number is the place of the type in `event::TYPES`, from 1, or 0 for a verification.
 
@@ -311,6 +311,7 @@ index serves it without a scan of other records. The core reads these prefixes:
 | `Kind::AccountLink` and the digest of the current method generation (33 bytes) | Current provider links of one account and passkey site | [Link provider identities to accounts](account-linking.md) |
 | `Kind::Credential` and the device prefix for the issuer, account, and recovery number (33 bytes) | Connected account CLIs | [List and disconnect a CLI](cli.md#list-and-disconnect-a-cli) |
 | `Kind::AccountState` and the 32-byte scope | Newest account recovery revision or newest passkey or CLI enrollment revision | [Recover](recovery.md#recover) and [enroll a CLI](cli.md) |
+| `Kind::AccountState` and the digest of the passkey site (33 bytes) | The pending deletions of the site | [Erase an account](accounts.md#erase-an-account) |
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
 | `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#the-active-access-page) |
 | `Kind::Issuer.key(&[])` and `Kind::Workload.key(&[])`: the kind byte | The workload issuers and registrations | The issue of a [trust snapshot](trust-snapshots.md) |
@@ -320,7 +321,9 @@ index serves it without a scan of other records. The core reads these prefixes:
 
 Recovery keys end with the bitwise complement of the big-endian revision number. A range of one record gives the newest revision.
 The first recovery also writes a permanent marker for revision zero. Each later recovery replaces the previous revision with a new key.
-Restore can therefore complete a second recovery from a snapshot before either one. Old session and CLI records keep their expiry.
+Restore can therefore complete a second recovery from a snapshot before either one.
+A recovery also writes a pending deletion. The next commits of the site delete the sessions and the CLIs of the previous
+revision, and after a full recovery its passkeys and provider links.
 Full recovery selects a new method generation, so a new passkey prefix and a new provider link prefix. Stored public keys and
 provider links under an earlier prefix cannot sign in.
 

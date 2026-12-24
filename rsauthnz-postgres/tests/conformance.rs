@@ -28,14 +28,26 @@ use rspostgres::tokio::{Client, Connector};
 use rspostgres::{ChannelBinding, Limits, Param, Password, Pool};
 use tokio::time::timeout;
 
+// `cfg(test)` marks the shared test modules as test code for Clippy.
+#[cfg(test)]
+#[path = "../../tests/passkey/authenticator.rs"]
+#[expect(dead_code, reason = "the erasure uses a part of the test authenticator of the core")]
+mod authenticator;
 #[path = "../../rspostgres/tests/cluster/mod.rs"]
 mod cluster;
 #[path = "durability/mod.rs"]
 mod durability;
+#[cfg(test)]
+#[path = "../../tests/support/erasure.rs"]
+mod erasure;
+#[path = "../../tests/support/person.rs"]
+mod person;
 #[path = "../../bench/tenant.rs"]
 mod tenant;
 #[path = "tenants/mod.rs"]
 mod tenants;
+#[path = "../../tests/support/vault.rs"]
+mod vault;
 
 use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
 
@@ -425,6 +437,11 @@ fn postgresql_15_passes_the_conformance_suite() {
 #[test]
 fn postgresql_19_passes_the_conformance_suite() {
     conformance(19);
+}
+
+#[test]
+fn postgresql_19_keeps_an_erasure_also_after_a_restore() {
+    with_bindings(19, async |make| erasure::journey(make()).await);
 }
 
 /// Contract: a commit on one server that took its position in the audit log and has not landed holds back a reader. No

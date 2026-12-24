@@ -164,6 +164,30 @@ impl RelyingParty {
         Ok(Some(self.account_form(account, record)?))
     }
 
+    /// The account record of `account`, and its name record with the key.
+    pub(super) async fn listed<S: Store>(
+        &self,
+        store: &mut S,
+        account: &Id<Human>,
+    ) -> Result<(Account, (Key, Record)), Failure<S::Error>> {
+        let listed = self.account(store, account).await?.ok_or(Error::Account)?;
+        let (key, name) = either(store, self.name_keys(&listed.name)).await?;
+        Ok((listed, (key, name.ok_or(Error::Record)?)))
+    }
+
+    /// Adds the ends of `listed` and of its name record `name` to `proposal`: the account leaves the directory.
+    pub(super) fn unlist(
+        &self,
+        listed: &Account,
+        name: (Key, Record),
+        proposal: &mut Proposal,
+        plan: &mut Plan,
+    ) -> Result<(), Error> {
+        end_name(name, proposal, plan)?;
+        proposal.end(self.account_key(&listed.account), listed.version.clone())?;
+        Ok(())
+    }
+
     /// Refuses `name` when another account holds it, and gives the dead version of its key, in one read. A claim
     /// observes the dead version before its stamp ([`Driver::observe`]), so its commit never refuses its version.
     pub(crate) async fn free<S: Store>(
@@ -240,12 +264,7 @@ impl RelyingParty {
             driver.observe(&dead);
         }
         let account = fresh.account();
-        let record = passkey::read(store, &self.account_key(account))
-            .await?
-            .ok_or(Error::Account)?;
-        let listed = self.account_form(account, record)?;
-        let (earlier, held) = either(store, self.name_keys(&listed.name)).await?;
-        let held = (earlier, held.ok_or(Error::Record)?);
+        let (listed, held) = self.listed(store, account).await?;
         let user = User {
             account,
             handle: listed.handle,
@@ -264,7 +283,7 @@ impl RelyingParty {
         &self,
         fresh: &Fresh,
         listed: &Account,
-        (earlier, held): (Key, Record),
+        held: (Key, Record),
         user: &User<'_>,
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -277,15 +296,7 @@ impl RelyingParty {
         let mut plan = Plan::default();
         // The new version is above the version of the account record, which a display name can raise.
         let version = self.version(driver.allocate_after(Some(&listed.version))?);
-        // The end of the earlier name takes the turn of that name too.
-        proposal.end(earlier.clone(), held.version.clone())?;
-        plan.held.push(Anchor {
-            role: Role::Name(key_hash(&earlier)),
-            key: earlier,
-            version: held.version,
-            end: held.end,
-            data: held.data,
-        });
+        end_name(held, &mut proposal, &mut plan)?;
         proposal.write(key.clone(), None, version.clone(), None, Self::name_data(user))?;
         proposal.write(
             account_key.clone(),
@@ -378,6 +389,19 @@ impl RelyingParty {
             version: record.version,
         })
     }
+}
+
+/// Adds the end of the name record `name` to `proposal`. The change then takes the turn of that name too.
+fn end_name((key, name): (Key, Record), proposal: &mut Proposal, plan: &mut Plan) -> Result<(), Error> {
+    proposal.end(key.clone(), name.version.clone())?;
+    plan.held.push(Anchor {
+        role: Role::Name(key_hash(&key)),
+        key,
+        version: name.version,
+        end: name.end,
+        data: name.data,
+    });
+    Ok(())
 }
 
 /// The data of an account record: `["rsauthnz.account.1", name, display name, user handle]`.

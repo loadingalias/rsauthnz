@@ -3,6 +3,12 @@
 #[path = "passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the short path uses a part of the test authenticator")]
 mod authenticator;
+#[path = "support/erasure.rs"]
+mod erasure;
+#[path = "support/person.rs"]
+mod person;
+#[path = "support/vault.rs"]
+mod vault;
 
 use core::future::poll_fn;
 use core::num::NonZeroUsize;
@@ -15,9 +21,10 @@ use std::sync::{Arc, Mutex};
 use rsauthnz::account::Name;
 use rsauthnz::auth::{Admission, Auth, Error};
 use rsauthnz::crypto::Algorithm;
-use rsauthnz::custody::{self, Custody, Handle, KeyId, Operation, Report};
+use rsauthnz::custody::Custody;
 use rsauthnz::id::AuthorityVersion;
 use rsauthnz::passkey::{self, Assertion, Response};
+use rsauthnz::recovery::Code;
 use rsauthnz::session::{IDENTIFIER_CHARS, Identifier, Opened};
 use rsauthnz::store::journal::Append;
 use rsauthnz::store::{
@@ -27,9 +34,10 @@ use rsauthnz::store::{
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Key, OperationId, Proposal};
 use rsauthnz_conformance::memory::{self, Memory, Schedule};
-use rscrypto::{ChaCha20Rng, SecretBytes};
+use rscrypto::ChaCha20Rng;
 
 use authenticator::{Get, Passkey, Registration};
+use vault::Vault;
 
 const ORIGIN: &str = "https://app.example";
 const RP_ID: &str = "app.example";
@@ -51,56 +59,7 @@ fn poll<T>(future: &mut Pin<Box<dyn Future<Output = T> + '_>>) -> Option<T> {
     }
 }
 
-/// A custody that holds secrets in memory and no key.
-#[derive(Default)]
-struct Vault(Mutex<Vec<(KeyId, [u8; 32])>>);
-
-impl Custody for Vault {
-    fn report(&self) -> Report {
-        Report {
-            owner: "the memory of the test",
-            plaintext: "the test",
-            zeroization: "none",
-            recovery: "none",
-            isolation: custody::Isolation::User,
-        }
-    }
-
-    fn enroll<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
-        Box::pin(async { Err(custody::Error::Algorithm) })
-    }
-
-    fn rotate<'a>(&'a self, _: &'a Handle, _: KeyId, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
-        Box::pin(async { Err(custody::Error::Algorithm) })
-    }
-
-    fn sign<'a>(&'a self, _: &'a Handle, _: Algorithm, _: &'a [u8], _: &'a mut ChaCha20Rng) -> Operation<'a, Vec<u8>> {
-        Box::pin(async { Err(custody::Error::Algorithm) })
-    }
-
-    fn delete(&self, _: KeyId) -> Operation<'_, ()> {
-        Box::pin(async { Err(custody::Error::Unknown) })
-    }
-
-    fn key<'a>(&'a self, _: KeyId, _: Algorithm, _: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
-        Box::pin(async { Err(custody::Error::Algorithm) })
-    }
-
-    fn secret<'a>(&'a self, id: KeyId, random: &'a mut ChaCha20Rng) -> Operation<'a, SecretBytes<32>> {
-        Box::pin(async move {
-            let mut secrets = self.0.lock().expect("the vault");
-            if !secrets.iter().any(|(held, _)| *held == id) {
-                let mut secret = [0; 32];
-                random.fill_bytes(&mut secret);
-                secrets.push((id, secret));
-            }
-            let (_, secret) = secrets.iter().find(|(held, _)| *held == id).expect("the secret");
-            Ok(SecretBytes::new(*secret))
-        })
-    }
-}
-
-/// The memory binding, whose commits wait while the gate is closed. Each other call answers at once.
+/// The memory binding, whose commits wait at a gate. Each other call answers at once.
 #[derive(Clone)]
 struct Held {
     memory: Memory,
@@ -109,8 +68,9 @@ struct Held {
 
 #[derive(Default)]
 struct Gate {
-    closed: bool,
-    /// The commits that reached the gate since it closed.
+    /// The commits that pass before each later one waits, or `None` while the gate is open.
+    passes: Option<usize>,
+    /// The commits that reached the gate since [`Held::pass`].
     arrived: usize,
     /// The operation of each commit that reached the gate.
     sent: Vec<OperationId>,
@@ -125,17 +85,17 @@ impl Held {
         }
     }
 
-    /// Closes the gate, and counts the commits from zero.
-    fn close(&self) {
+    /// Closes the gate after the next `commits` commits, and counts the commits from zero.
+    fn pass(&self, commits: usize) {
         let mut gate = self.gate.lock().expect("the gate");
-        gate.closed = true;
+        gate.passes = Some(commits);
         gate.arrived = 0;
     }
 
     fn open(&self) {
         let waiting = {
             let mut gate = self.gate.lock().expect("the gate");
-            gate.closed = false;
+            gate.passes = None;
             core::mem::take(&mut gate.waiting)
         };
         waiting.into_iter().for_each(Waker::wake);
@@ -174,15 +134,15 @@ impl Store for Held {
     }
 
     async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, memory::Error> {
-        let mut counted = false;
+        let mut number = None;
         poll_fn(|context| {
             let mut gate = self.gate.lock().expect("the gate");
-            if !counted {
-                counted = true;
+            let number = *number.get_or_insert_with(|| {
                 gate.arrived += 1;
                 gate.sent.push(proposal.operation().id.clone());
-            }
-            if gate.closed {
+                gate.arrived
+            });
+            if gate.passes.is_some_and(|passes| number > passes) {
                 gate.waiting.push(context.waker().clone());
                 Poll::Pending
             } else {
@@ -312,7 +272,7 @@ fn two_concurrent_commits_on_a_pool_of_two_both_commit_while_a_read_runs() {
         1,
     )
     .expect("an auth");
-    store.close();
+    store.pass(0);
     let (mut alice, mut bob) = (sign_up(&auth, "alice"), sign_up(&auth, "bob"));
     assert_eq!(poll(&mut alice), None);
     assert_eq!(poll(&mut bob), None);
@@ -337,7 +297,7 @@ fn a_request_after_the_last_waiting_place_refuses_with_overload() {
         ..rsauthnz::auth::ADMISSION
     };
     let auth = build(store.clone(), &Vault::default(), &clock, 1, admission, 1).expect("an auth");
-    store.close();
+    store.pass(0);
     let mut waiting = vec![
         sign_up(&auth, "first"),
         sign_up(&auth, "second"),
@@ -372,7 +332,7 @@ fn a_commit_whose_request_stops_never_reaches_the_store_again() {
         1,
     )
     .expect("an auth");
-    store.close();
+    store.pass(0);
     let mut stopped = sign_up(&auth, "alice");
     assert_eq!(poll(&mut stopped), None);
     assert_eq!(store.arrived(), 1, "the commit reached the store");
@@ -503,11 +463,9 @@ fn a_sign_in_on_one_server_advances_a_passkey_that_the_other_server_wrote_last()
     let second = build(store, &vault, &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("the second server");
     clock.advance(10);
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let options = ready(second.sign_up_options(&Name::new("alice").expect("a name"))).expect("options");
-    let json = Registration::new(&passkey, RP_ID, ORIGIN, authenticator::challenge(&options)).json();
-    ready(second.sign_up(&Response::parse(&json).expect("a response"))).expect("the sign-up on the second server");
+    let name = Name::new("alice").expect("a name");
+    ready(erasure::sign_up(&second, &name, &passkey));
     let version = || {
-        let name = Name::new("alice").expect("a name");
         let rp = first.relying_party();
         let account = ready(rp.find(&mut first.store(), &name))
             .expect("a read")
@@ -575,6 +533,89 @@ fn an_account_from_before_the_key_of_the_names_keeps_its_name() {
     ready(auth.rename_account(&access, &account, &name, "Alice")).expect("a rename");
     assert!(ready(sign_up(&auth, "alice")), "the earlier name is free");
     assert_eq!(user_id_of(&auth, "alice@example.com"), account.handle().to_bytes());
+}
+
+/// Contract (A735): the memory binding keeps the promises of an erasure.
+#[test]
+fn an_erasure_deletes_the_person_from_the_store_also_after_a_restore() {
+    ready(erasure::journey(Memory::new(Schedule::None)));
+}
+
+/// Contract (A735): an erasure whose server stops at any commit leaves the account complete or erased. When it is
+/// erased, the next request of another server deletes the rest of its records.
+#[test]
+fn another_server_completes_an_erasure_that_stopped_after_any_commit() {
+    let mut completed = 0;
+    for commits in 0.. {
+        let (clock, vault) = (Clock::new(), Vault::default());
+        let store = Held::new(memory(&clock));
+        let auth = build(store.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 1).expect("a server");
+        let other = build(store.memory.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("a server");
+        clock.advance(10);
+        let passkey = Passkey::new(Algorithm::Ed25519, -8, 0xa1);
+        ready(erasure::sign_up(&auth, &Name::new("alice").expect("a name"), &passkey));
+        let opened = sign_in(&auth, &passkey, "alice");
+        let (access, account) = ready(auth.session(opened.session.identifier())).expect("the session");
+        let person = [
+            ("credential ID", &passkey.id[..]),
+            ("public key", erasure::public(&passkey)),
+        ];
+
+        store.pass(commits);
+        let mut erase: Pin<Box<dyn Future<Output = _>>> = Box::pin(auth.erase_account(&access, &account));
+        let answered = poll(&mut erase).is_some();
+        drop(erase);
+        clock.advance(60);
+        let left = ready(person::held(&store.memory, &person));
+        if ready(other.session(opened.session.identifier())).is_ok() {
+            assert_eq!(
+                left.len(),
+                person.len(),
+                "the account is complete after {commits} commits"
+            );
+        } else {
+            assert!(ready(sign_up(&other, "bob")));
+            assert_eq!(ready(person::held(&store.memory, &person)), [""; 0]);
+            completed += usize::from(!left.is_empty());
+        }
+        if answered {
+            break;
+        }
+    }
+    assert_ne!(completed, 0, "a stop between the end of the account and the deletion");
+}
+
+/// Contract (A735): a recovery ends each earlier passkey, and the next request of the site deletes its record.
+#[test]
+fn a_recovery_deletes_the_passkeys_that_it_ends() {
+    let clock = Clock::new();
+    let store = memory(&clock);
+    let auth = build(
+        store.clone(),
+        &Vault::default(),
+        &clock,
+        1,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("a server");
+    clock.advance(10);
+    let (lost, new) = (
+        Passkey::new(Algorithm::Ed25519, -8, 0xa1),
+        Passkey::new(Algorithm::Ed25519, -8, 0xa2),
+    );
+    ready(erasure::sign_up(&auth, &Name::new("alice").expect("a name"), &lost));
+    let opened = sign_in(&auth, &lost, "alice");
+    let (access, account) = ready(auth.session(opened.session.identifier())).expect("the session");
+    let code = ready(auth.recovery_code(&access, &account)).expect("a code");
+    let code = Code::parse(code.as_str().as_bytes()).expect("a code");
+    let options = ready(auth.recovery_options(account.name(), &code)).expect("the options");
+    let json = Registration::new(&new, RP_ID, ORIGIN, authenticator::challenge(&options)).json();
+    ready(auth.recover(&Response::parse(&json).expect("a response"))).expect("the recovery");
+    clock.advance(60);
+    assert!(ready(sign_up(&auth, "bob")));
+    let ids = [("the lost passkey", &lost.id[..]), ("the new passkey", &new.id)];
+    assert_eq!(ready(person::held(&store, &ids)), ["the new passkey"]);
 }
 
 /// The sign-in of the account `name` of `auth` with `passkey`.

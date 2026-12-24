@@ -3,6 +3,7 @@
 use alloc::{boxed::Box, vec};
 use core::num::NonZeroUsize;
 
+use super::erasure;
 use crate::cbor::Value;
 use crate::crypto;
 use crate::id::{AuthorityVersion, Human, Id};
@@ -65,9 +66,11 @@ impl Revision {
         Dependency::at(self.previous.clone(), self.version.as_ref())
     }
 
+    /// Adds the end of the revision that [`Self::read`] read and the write of its successor with `role` to `proposal`.
     pub(crate) fn write(
         self,
         account: &Id<Human>,
+        role: fn(Id<Human>) -> Role,
         version: AuthorityVersion,
         data: Box<[u8]>,
         proposal: &mut Proposal,
@@ -80,7 +83,7 @@ impl Revision {
             plan.anchors.push((self.previous, Role::AccountState(account.clone())));
         }
         proposal.write(self.next.clone(), None, version, None, data)?;
-        plan.anchors.push((self.next, Role::AccountState(account.clone())));
+        plan.anchors.push((self.next, role(account.clone())));
         Ok(())
     }
 }
@@ -105,6 +108,11 @@ impl Epoch {
 
     pub(crate) fn dependency(&self) -> Dependency {
         Dependency::at(self.key(), self.version.as_ref())
+    }
+
+    /// Whether the sign-in methods of this revision are those of `other`.
+    pub(crate) fn shares_methods(&self, other: &Self) -> bool {
+        self.methods == other.methods
     }
 
     pub(crate) fn holds(&self, record: Option<&Record>) -> bool {
@@ -180,10 +188,11 @@ impl Epoch {
             .ok_or(Error::Record)?)
     }
 
+    /// Adds the successor of this revision of the account of `owner` to `proposal`: a recovery.
     pub(crate) fn advance(
         &self,
         rp: &RelyingParty,
-        account: &Id<Human>,
+        owner: (&Id<Human>, &UserHandle),
         policy: Methods,
         proposal: &mut Proposal,
         plan: &mut Plan,
@@ -191,19 +200,61 @@ impl Epoch {
     ) -> Result<Self, Error> {
         let serial = driver.allocate_after(self.version.as_ref())?;
         let version = rp.version(serial);
-        let revision = Revision::after(&self.scope, self.number, self.version.clone()).ok_or(Error::Full)?;
-        let next = Self {
-            scope: self.scope,
-            number: revision.number,
-            version: Some(version.clone()),
-            methods: match policy {
-                Methods::Keep => self.methods,
-                Methods::End => serial,
-            },
+        let methods = match policy {
+            Methods::Keep => self.methods,
+            Methods::End => serial,
         };
-        revision.write(account, version, (*next.methods.to_bytes()).into(), proposal, plan)?;
-        Ok(next)
+        let state = (*methods.to_bytes()).into();
+        let number = self.succeed(rp, owner, (Role::AccountState, state), &version, proposal, plan)?;
+        Ok(Self {
+            scope: self.scope,
+            number,
+            version: Some(version),
+            methods,
+        })
     }
+
+    /// Adds the last revision of the account of `owner` to `proposal`: an erasure. It has no data and no successor.
+    pub(super) fn end(
+        &self,
+        rp: &RelyingParty,
+        owner: (&Id<Human>, &UserHandle),
+        proposal: &mut Proposal,
+        plan: &mut Plan,
+        driver: &mut Driver,
+    ) -> Result<(), Error> {
+        let version = rp.version(driver.allocate_after(self.version.as_ref())?);
+        self.succeed(rp, owner, (Role::Erased, Box::default()), &version, proposal, plan)?;
+        Ok(())
+    }
+
+    /// Adds the successor `state` of this revision, its role and its data, and the pending deletion of the records that
+    /// this revision holds. It gives the number of the successor.
+    fn succeed(
+        &self,
+        rp: &RelyingParty,
+        owner: (&Id<Human>, &UserHandle),
+        (role, data): State,
+        version: &AuthorityVersion,
+        proposal: &mut Proposal,
+        plan: &mut Plan,
+    ) -> Result<u64, Error> {
+        let revision = Revision::after(&self.scope, self.number, self.version.clone()).ok_or(Error::Full)?;
+        let number = revision.number;
+        erasure::pend(rp, owner, self, version.clone(), proposal, plan)?;
+        revision.write(owner.0, role, version.clone(), data, proposal, plan)?;
+        Ok(number)
+    }
+}
+
+/// The role of the record of a revision, and its data.
+type State = (fn(Id<Human>) -> Role, Box<[u8]>);
+
+/// The newest revision of an account.
+pub(crate) enum Current {
+    Live(Epoch),
+    /// The last revision of an erased account: its key and its version.
+    Erased(Key, AuthorityVersion),
 }
 
 impl RelyingParty {
@@ -211,27 +262,35 @@ impl RelyingParty {
         self.digest(CREDENTIAL_FORM, &handle.to_bytes())
     }
 
+    /// The current revision of the account with the user handle `handle`. An erased account refuses with
+    /// [`Error::Removed`], so the provider of each of its passkeys forgets the passkey.
     pub(crate) async fn epoch<S: Store>(&self, store: &mut S, handle: &UserHandle) -> Result<Epoch, Failure<S::Error>> {
-        self.epoch_of(store, self.scope(handle)).await
+        match self.current(store, self.scope(handle)).await? {
+            Current::Live(epoch) => Ok(epoch),
+            Current::Erased(..) => Err(Error::Removed.into()),
+        }
     }
 
-    /// The current revision of the account with the scope `scope`.
-    pub(crate) async fn epoch_of<S: Store>(&self, store: &mut S, scope: [u8; 32]) -> Result<Epoch, Failure<S::Error>> {
+    /// The newest revision of the account with the scope `scope`.
+    pub(crate) async fn current<S: Store>(&self, store: &mut S, scope: [u8; 32]) -> Result<Current, Failure<S::Error>> {
         let Some((key, record)) = latest(store, &scope).await.map_err(Failure::Store)? else {
-            return Ok(Epoch {
+            return Ok(Current::Live(Epoch {
                 scope,
                 number: 0,
                 version: None,
                 methods: NO_METHODS,
-            });
+            }));
         };
         let number = number(&key).filter(|number| *number != 0).ok_or(Error::Record)?;
+        if record.data.is_empty() {
+            return Ok(Current::Erased(key, record.version));
+        }
         let methods = Stamp::from_bytes(&record.data).ok_or(Error::Record)?;
-        Ok(Epoch {
+        Ok(Current::Live(Epoch {
             scope,
             number,
             version: Some(record.version),
             methods,
-        })
+        }))
     }
 }

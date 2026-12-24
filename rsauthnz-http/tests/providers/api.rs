@@ -24,8 +24,8 @@ use rsauthnz::transition::Key;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
 
-use super::{A, B, Browser, Builder, FORM, Passkey, Provider, QUERY, Site, builder, ready};
-use crate::Kept;
+use super::{A, B, Browser, Builder, FORM, Passkey, Provider, QUERY, SIGN_UP, Site, builder, ready};
+use crate::{Kept, person};
 
 pub(super) const ACCESS: &str = "77fV0pUT8nGW4RT8KSgq1aMe";
 pub(super) const REFRESH: &str = "5a9zU7c3QoNPx3EvF2yLa8we";
@@ -110,6 +110,48 @@ fn account(auth: &Auth<Memory>, opened: &Opened) -> (Access, Link) {
         .pop()
         .expect("one provider link");
     (access, link)
+}
+
+/// Contract (A735): an erasure deletes the link, the sealed grant, and the provider session of the account, with the
+/// client labels in its sessions. Another person can then sign up with the provider identity.
+#[test]
+fn an_erasure_deletes_the_provider_identity_of_the_account_and_frees_it() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    host.lock().unwrap().sid = Some("provider-session".into());
+    linked(&site, &host, B);
+    let auth = site.routes.auth();
+    let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+    let (access, account) = ready(auth.session(opened.session.identifier())).unwrap();
+    // The link record holds the issuer, and then the subject `user` as a CBOR text of four bytes.
+    let identity = [("provider identity", &b"https://b.example\x64user"[..])];
+    let kinds = [
+        Kind::ProviderLink,
+        Kind::AccountLink,
+        Kind::ProviderTokens,
+        Kind::ProviderSession,
+        Kind::Session,
+        Kind::Credential,
+    ];
+    let count = |kind: Kind| {
+        let page = NonZeroUsize::new(16).expect("a positive page size");
+        let records = ready(auth.store().range(&kind.key(&[]).expect("a prefix"), None, page));
+        records.expect("a read").len()
+    };
+    assert_eq!(ready(person::held(&auth.store(), &identity)), ["provider identity"]);
+    assert_eq!(kinds.map(count), [1, 1, 1, 2, 2, 1]);
+
+    ready(auth.erase_account(&access, &account)).unwrap();
+    assert_eq!(ready(person::held(&auth.store(), &identity)), [""; 0]);
+    assert_eq!(kinds.map(count), [0; 6]);
+
+    let mut browser = Browser::default();
+    let address = site.post(&mut browser, "/provider/sign-up", SIGN_UP);
+    let data = host.lock().unwrap().authorize(&address);
+    site.post(&mut browser, FORM, data.as_bytes());
+    let session = site.send(&mut browser, "GET", "/session", b"");
+    let session = str::from_utf8(session.body()).unwrap();
+    assert!(session.contains(r#""name":"bob""#), "{session}");
 }
 
 #[test]

@@ -386,7 +386,7 @@ impl Sessions {
         let latest = now.latest()?;
         self.confirm(store, access.session(), now).await?;
         let owner = access.session();
-        let prefix = store::prefix(Kind::Session, &self.locator(&owner.epoch));
+        let prefix = self.families(&owner.epoch);
         let records = store.range(&prefix, after, PAGE).await.map_err(Failure::Store)?;
         let next = if records.len() == PAGE_MAX {
             records.last().map(|(key, _)| key.clone())
@@ -402,6 +402,20 @@ impl Sessions {
             }
         }
         Ok(Page { sessions, next })
+    }
+
+    /// The prefix of the families of the account revision `epoch`.
+    pub(crate) fn families(&self, epoch: &Epoch) -> Key {
+        store::prefix(Kind::Session, &self.locator(epoch))
+    }
+
+    /// The keys of the provider entries of the family `record` at `key`. A record with no valid form has none.
+    pub(crate) fn indexes(&self, key: &Key, record: &Record) -> Vec<Key> {
+        let provider = self
+            .session(key.clone(), record)
+            .ok()
+            .and_then(|(session, _)| session.provider);
+        provider.map_or_else(Vec::new, |provider| provider.keys(key).collect())
     }
 
     /// Checks that the family of `session` still holds at `now`: its record is in `store`, and it did not end. A renewal
