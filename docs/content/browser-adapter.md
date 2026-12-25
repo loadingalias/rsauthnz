@@ -48,11 +48,11 @@ With the route set, each journey is one call:
 | `providerSignOut()` | `/provider/sign-out`, then a form POST to the provider | End this session and ask the [provider to sign out](provider-sign-in.md#sign-out-with-a-provider). Register the return address first. |
 | `signOut()` | `/sign-out` | The session ends |
 | `session()` | `GET /session` | `{ rpId, userId, name, displayName }` of the session, or `null` with no session |
-| `sessions()` | `GET /sessions` | The sessions of the account: `{ key, current, started }`, or `[]` with no session |
+| `sessions()` | `GET /sessions` | Each session of the account: `{ key, current, client, started, used }`, or `[]` with no session |
 | `revoke(key)` | `/sessions/revoke` | The session `key` ends. Another session than this one needs a fresh user verification |
 | `asserted(send)` | Application request and, when needed, `POST /sessions/assertion` | Refreshes a browser assertion before use and repeats once after the backend requests a refresh. [Session assertions](sessions.md#check-an-application-request-without-a-store-read) |
 | `renew()` | `/sessions/renew` | A new identifier for this session |
-| `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions, retired }`, each passkey `{ id, name, retired }`, and `retired` the names of the primitives that the site retired, or `null` with no session |
+| `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions, next, retired }`, each passkey `{ id, name, retired }`, the first page of the sessions, `next` when `sessions()` gives more, and `retired` the names of the primitives that the site retired, or `null` with no session |
 | `addPasskey()` | `/passkeys/add/options`, `/passkeys/add/finish` | Another passkey of the account. Needs a fresh user verification |
 | `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name`. The call gives the name in NFC, so the form that the person types does not matter |
 | `removePasskey(id)` | `/passkeys/remove` | The server never accepts the passkey again, and the call tells the provider with `signalDeleted`. Needs a fresh user verification |
@@ -70,7 +70,7 @@ With the route set, each journey is one call:
 | `agentDecline(code)` | `/agents/decline` | The request of the user code ends |
 | `pairingCode()` | `/agents/offer` | A new pairing code, which the person copies into their own agent. Show it once. Needs a fresh user verification |
 | `revokeAgent(agent)` | `/agents/revoke` | The agent and each of its grants end. While an open hold can still commit its effect, it gives `{ until, holds }`: show each hold with its `operation` and its `deadline` |
-| `agents()` | `GET /agents` | The agents of the account: `{ agent, name, route, created, grant }`, with `grant` `{ permissions, deadline, issued, lastUse }`, or `null` for an agent with no access. Each time is in Unix seconds |
+| `agents()` | `GET /agents` | Each agent of the account: `{ agent, workload, name, fingerprint, route, created, grant }`, with `grant` `{ revision, parent, permissions, allowance, deadline, issued, lastUse, spent }`, or `null` for an agent with no access. Show the verified `workload` first. Each time is in Unix seconds |
 | `grant(agent, permissions, deadline)` | `/grants` | The grant of `permissions` (`[{ resource, action, approval }]`) until the `Date` `deadline`. Needs a fresh user verification |
 | `revokeGrant(agent)` | `/grants/revoke` | The grant ends, and the next request of the agent refuses. It gives `{ until, holds }` as `revokeAgent` |
 | `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`, with `client` `{ id, name, described }`. Show the host `described` beside the name of a client of a metadata document. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |

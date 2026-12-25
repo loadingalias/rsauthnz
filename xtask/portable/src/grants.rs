@@ -328,7 +328,7 @@ pub(super) fn run(
         publish,
     ];
     let first = site.grant(at(70).estimate(), &permits)?;
-    let listed = ready(site.auth.agents(&site.access))??;
+    let listed = ready(site.auth.agents(&site.access, None))??;
     expect(
         listed
             .agents

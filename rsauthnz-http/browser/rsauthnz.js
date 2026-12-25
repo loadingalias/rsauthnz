@@ -99,8 +99,8 @@ export async function providerSignOut() {
 /** The account of this session, `{ rpId, userId, name, displayName }`, or `null`. */
 export const session = () => read("/session");
 
-/** The sessions of the account: `{ key, current, started }`, `started` in Unix seconds. */
-export const sessions = async () => (await read("/sessions"))?.sessions ?? [];
+/** The sessions of the account: `{ key, current, client, started, used }`, each time in Unix seconds. */
+export const sessions = () => list("sessions");
 
 /** A different session needs a recent sign-in. */
 export const revoke = (key) => change("/sessions/revoke", { key });
@@ -163,7 +163,7 @@ export const connectProvider = (issuer) => startProvider("/provider/connect", { 
 export const providerLinks = async () => (await read("/provider/links"))?.links ?? [];
 export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink", { issuer, subject });
 
-/** Adds a passkey to the account. It needs a recent sign-in (recovery `verify`). */
+/** Adds a passkey. It needs a recent sign-in (recovery `verify`). */
 export const addPasskey = ({ signal, consent } = {}) =>
   register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish", signal, consent });
 
@@ -179,7 +179,7 @@ export async function removePasskey(id) {
 export const renameAccount = async (name, displayName) =>
   signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));
 
-/** The data of the account, as one object. It needs a recent sign-in. */
+/** The data of the account. It needs a recent sign-in. */
 export async function exportAccount() {
   const page = (after) => post("/account/export", { after }, undefined, "restart");
   const data = await page();
@@ -196,43 +196,41 @@ export async function exportAccount() {
 export const eraseAccount = async (name) =>
   signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });
 
-/** An invitation of a new account `name`: a value for its recipient. */
+/** An invitation of a new account `name`, for its recipient. */
 export const invite = async (name) => (await change("/invitations", { name })).invitation;
 
-/** Makes the account of `invitation` and its first passkey. Then sign in with it. */
+/** Makes the account of `invitation` and its first passkey. Sign in next. */
 export const activate = (invitation, { signal, consent } = {}) =>
   register({ options: "/invitation/options", finish: "/invitation/finish", body: { invitation }, signal, consent });
 
 /** A new recovery code of the account, which ends the earlier one. Show it once. It needs a recent sign-in. */
 export const recoveryCode = async () => (await change("/recovery-code")).code;
 
-/** The CLI of the user code `code`, for the review of the person: `{ name, account, accountId, fingerprint, loopback,
- * approved }`. */
+/** The CLI of the user code `code`: `{ name, account, accountId, fingerprint, loopback, approved }`. */
 export const cliRequest = (code) => change("/cli/request", { code });
 
 /** Approve the reviewed account after a recent sign-in. Follow `redirect` for a local CLI. */
 export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
 
-/** The agent of the user code `code`, for the review of the person: `{ agent, workload, name, fingerprint, route,
- * loopback, approved, created, ends, account, accountId }`. Show the verified `workload` `{ issuer, subject }` first,
- * and the `name` as the claim of the agent. */
+/** The agent of the user code `code`: `{ agent, workload, name, fingerprint, route, loopback, approved, created, ends,
+ * account, accountId, grant }`. Show the verified `workload` first, and the `name` as the claim of the agent. */
 export const agentRequest = (code) => change("/agents/request", { code });
 
 /** Approve the reviewed account after a recent sign-in. Follow `redirect` to the agent. */
 export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
 
-/** Declines the agent of the user code `code`: its request ends. */
+/** Ends the agent request of the user code `code`. */
 export const agentDecline = (code) => change("/agents/decline", { code });
 
-/** A new pairing code, which the person copies into their agent. Show it once. It needs a recent sign-in. */
+/** A new pairing code for an agent of the person. Show it once. It needs a recent sign-in. */
 export const pairingCode = async () => (await change("/agents/offer")).code;
 
 /** Ends the agent `agent` and each of its grants. */
 export const revokeAgent = (agent) => change("/agents/revoke", { agent });
 
-/** The agents of the account: `{ agent, name, route, created, grant }`, with `grant` `{ permissions, deadline,
- * issued, lastUse, spent }`, or null for an agent with no access. Each time is in Unix seconds. */
-export const agents = async () => (await read("/agents"))?.agents ?? [];
+/** The agents of the account: `{ agent, workload, name, fingerprint, route, created, grant }`, with `grant` `{ revision,
+ * parent, permissions, allowance, deadline, issued, lastUse, spent }`, or null for no access. */
+export const agents = () => list("agents");
 
 /** Grants the agent `agent` the `permissions` `[{ resource, action, approval, budget }]` until the Date `deadline`.
  * It needs a recent sign-in. */
@@ -242,16 +240,16 @@ export const grant = (agent, permissions, deadline) =>
 /** Ends the grant of the agent `agent`. */
 export const revokeGrant = (agent) => change("/grants/revoke", { agent });
 
-/** The OAuth request of this consent page: `{ client, resource, requested }`. An invalid request sends the browser back
- * to its client. */
+/** The OAuth request of this consent page: `{ client, resource, requested }`. An invalid one sends the browser back to
+ * its client. */
 export async function authorization(query = location.search) {
   const answer = await change("/oauth/authorization", { query });
   if (answer.redirect) location.assign(answer.redirect);
   return answer;
 }
 
-/** Approves this OAuth request with `permissions` until the Date `deadline`, and sends the browser to the client. It
- * needs a recent sign-in. */
+/** Approves this OAuth request until the Date `deadline`, and sends the browser to the client. It needs a recent
+ * sign-in. */
 export const approveClient = async (permissions, deadline, query = location.search) =>
   location.assign((await change("/oauth/approve", { query, permissions, deadline: seconds(deadline) })).redirect);
 
@@ -265,18 +263,18 @@ const seconds = (date) => Math.floor(date.getTime() / 1000);
  * options }`. Render each field of each `operation` with its label, as text, before the approval. */
 export const approvalReview = (query = location.search) => post("/approvals/review", { query }, undefined, "restart");
 
-/** Approves the operations of `review`, the answer of `approvalReview`, with one passkey: `{ instances }`. */
+/** Approves `review`, the answer of `approvalReview`, with one passkey: `{ instances }`. */
 export async function approvalApprove(review, { signal } = {}) {
   const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(review.options);
   const credential = await navigator.credentials.get({ publicKey, signal });
   return change(`/approvals/approve?set=${review.set}`, credential.toJSON(), { signal });
 }
 
-/** Denies the operations of `review`. Each new request of the agent refuses until the end of its cool-down. */
+/** Denies `review`. Each new request of the agent refuses until the end of its cool-down. */
 export const approvalDeny = (review, { signal } = {}) => change("/approvals/deny", { set: review.set }, { signal });
 
-/** Recovers the account `name` with its recovery code and a new passkey, and signs in. Each other passkey and session
- * ends, and the code too: give the person a new one. */
+/** Recovers the account `name` with a new passkey, and signs in. Each other passkey and session ends, and the code too:
+ * give the person a new one. */
 export const recover = (name, code, { signal, consent } = {}) =>
   register({ options: "/recover/options", finish: "/recover/finish", body: { name, code }, signal, consent });
 
@@ -330,6 +328,13 @@ async function read(path) {
     throw new Problem("restart", 0);
   });
   return response.status === 403 ? null : answer(response);
+}
+
+// The items of each page of a list, or none with no session.
+async function list(name, after = "") {
+  const page = await read(`/${name}${after}`);
+  const items = page?.[name] ?? [];
+  return page?.next ? items.concat(await list(name, `?after=${page.next}`)) : items;
 }
 
 // The JSON of `response`, or its Problem.

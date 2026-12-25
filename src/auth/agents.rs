@@ -26,7 +26,7 @@ use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::session_binding::{Challenge, Connection, Session};
 use crate::store::{Journal, Store};
-use crate::transition::{OperationId, Outcome, Recover as _, Recovery};
+use crate::transition::{Key, OperationId, Outcome, Recover as _, Recovery};
 use rscrypto::SecretString;
 
 impl<S: Store + Journal + Clone> Auth<S> {
@@ -418,19 +418,20 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(grant)
     }
 
-    /// The first page of the agents of the owner, the account of `access`, each with its grant that did not end and its
-    /// last use, or with no grant: the active-access page. Mark each agent with no grant, such as a new one.
+    /// The page after `after`, or the first page, of the agents of the owner, the account of `access`, each with its
+    /// identity, and its grant that did not end and its last use, or no grant: the active-access page. Mark each agent
+    /// with no grant, such as a new one.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of the records of the owner.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Grants::list`](grant::Grants::list).
     ///
     /// # Errors
     ///
     /// [`Error::Grant`] for a record with no valid form, and [`Error::Store`] if the read fails.
-    pub async fn agents(&self, access: &Access) -> Result<Page, Error<<S as Store>::Error>> {
+    pub async fn agents(&self, access: &Access, after: Option<&Key>) -> Result<Page, Error<<S as Store>::Error>> {
         Ok(self
             .inner
             .grants
-            .list(&mut self.store(), access, None, self.now())
+            .list(&mut self.store(), access, after, self.now())
             .await?)
     }
 

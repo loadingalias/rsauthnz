@@ -23,13 +23,13 @@
 //! | Each method on `/provider/api/{name}/{path}` | The body of an agent, of at most [`API_BYTES_MAX`](rsauthnz::oidc::API_BYTES_MAX) bytes | The answer of the provider API at `{path}` with the connection of the owner ([`Auth::provider_call`]) and `Proxy-Status`. When the call needs an approval, `202` with `{"instance","expires","page"}`: call again with the field `Approval-Instance` |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 //! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
-//! | `GET /sessions` | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}]}`: the sessions of the account, each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch |
+//! | `GET /sessions`, or `GET /sessions?after=…` with the `next` of the page before | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}],"next":…}`: one page of the sessions of the account ([`Auth::list`]), each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch. `"next"` is the cursor of the next page, or `null` |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
 //! | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys ([`Auth::backend_keys`]). Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /holds` | CBOR `[credential, proof, call]` of a backend | The hold, or `null`: the hold, the capture, the void, or the lookup of the hold of a budget for an operation of an agent ([`Auth::hold`]). The backend forwards the signed request of the agent as it received it, and its proof covers `call` ([`call_challenge`](rsauthnz::auth::call_challenge)). At most [`HOLD_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
+//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the first page of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
@@ -67,7 +67,7 @@
 //! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
 //! | `POST /agents/revoke` | `{"agent":…}` | `{}`: the agent and each of its grants end. `202` with the answer of `GET /grants/pending` while an open hold of a grant can still commit its effect |
 //! | `POST /agents/stop` | `{}` | `{}`: each agent of the account and each of their grants end in one commit, or `202` as `POST /agents/revoke`. `403` with `{"recovery":"refuse"}` when the account has no agent |
-//! | `GET /agents` | | `{"agents":[{"agent","name","route","created","grant"}]}`: the first page of the agents ([`Auth::agents`]). `grant` is `{"permissions","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
+//! | `GET /agents`, or `GET /agents?after=…` with the `next` of the page before | | `{"agents":[{"agent","workload","name","fingerprint","route","created","grant"}],"next":…}`: one page of the agents ([`Auth::agents`]). `workload` is the verified `{"issuer","subject"}`, or null, and `fingerprint` is null for an OAuth client. `grant` is `{"revision","parent","permissions","allowance","deadline","issued","lastUse","spent"}`, or null for an agent with no access. `parent` is the agent that enrolled a child, or null, and `allowance` is `{"children","depth","approval"}`, or null. `spent` gives the current window of each budget: `{"resource","action","start","end","sum"}` |
 //! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}` | The grant after the commit. Needs a fresh user verification |
 //! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends, or `202` as `POST /agents/revoke` |
 //! | `GET /grants/pending?agent=…` | | `{}` when no effect that the end or the change of the grant of the agent covers can commit, or `202` with `{"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]}`: at most 64 open holds, each operation in base64url, and each time in seconds since the Unix epoch. The application starts no covered effect after `until`, and only its settlement of each covered hold gives `{}`. With no query, of the stop of each agent of the account |
@@ -114,7 +114,7 @@
 
 use core::time::Duration;
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
-use http::{Method, Request, Response, StatusCode};
+use http::{Method, Request, Response, StatusCode, Uri};
 use rsauthnz::account::{self, Account, Name};
 use rsauthnz::agent;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
@@ -394,24 +394,26 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     async fn sessions<B>(&self, request: &Request<B>) -> Answer {
+        let after = after(request)?;
         let (access, _) = self.session(request).await?;
-        let page = self.auth.list(&access).await.map_err(problem)?;
+        let page = self.auth.list(&access, after.as_ref()).await.map_err(problem)?;
         reply(|place| {
             place.object(|object| {
                 object
                     .member("sessions")
-                    .array(|items| sessions(items, &page.sessions, &access))
+                    .array(|items| sessions(items, &page.sessions, &access))?;
+                next(object, page.next.as_ref())
             })
         })
     }
 
     async fn revoke<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let [key] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["key"])?;
-        let bytes = base64url(&key)?;
+        let [session] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["key"])?;
+        let session = key(&session)?;
         let (access, _) = self.session(request).await?;
-        self.auth.revoke(&access, &bytes).await.map_err(problem)?;
+        self.auth.revoke(&access, &session).await.map_err(problem)?;
         let mut response = done();
-        if access.session().key().as_bytes() == bytes {
+        if *access.session().key() == session {
             self.site.clear_session(response.headers_mut(), SESSION);
         }
         Ok(response)
@@ -447,7 +449,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn account_page<B>(&self, request: &Request<B>) -> Answer {
         let (access, account) = self.session(request).await?;
         let passkeys = self.auth.passkeys(&account).await.map_err(problem)?;
-        let page = self.auth.list(&access).await.map_err(problem)?;
+        let page = self.auth.list(&access, None).await.map_err(problem)?;
         let retired = self.auth.retired().await.map_err(problem)?;
         reply(|place| {
             place.object(|object| {
@@ -465,6 +467,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 object
                     .member("sessions")
                     .array(|items| sessions(items, &page.sessions, &access))?;
+                next(object, page.next.as_ref())?;
                 object.member("retired").array(|items| {
                     for retirement in retired.retirements() {
                         items.item().str(retirement.primitive.name())?;
@@ -547,8 +550,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// One page of the data of the account of the session, after the cursor of the body.
     async fn export_account<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [after] = optional_fields(self.site.json_change(request, BODY_BYTES_MAX)?, &FIELDS, ["after"])?;
-        let after = after.map(|after| base64url(&after)).transpose()?;
-        let after = after.map(|after| Key::new(&after)).transpose()?;
+        let after = after.map(|after| key(&after)).transpose()?;
         let (access, account) = self.session(request).await?;
         let export = self.auth.export_account(&access, &account, after.as_ref()).await;
         let export = export.map_err(problem)?;
@@ -573,10 +575,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 object
                     .member("agents")
                     .array(|items| agents::listed(items, &export.agents))?;
-                match &export.next {
-                    Some(next) => object.member("next").base64url(next.as_bytes()),
-                    None => object.member("next").null(),
-                }
+                next(object, export.next.as_ref())
             })
         })
     }
@@ -767,6 +766,29 @@ fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
     let mut bytes = vec![0; Url.decoded_len(text.as_bytes()).map_err(|_| refuse())?];
     Url.decode(text.as_bytes(), &mut bytes).map_err(|_| refuse())?;
     Ok(bytes)
+}
+
+/// The key of the base64url text `text`.
+fn key(text: &str) -> Result<Key, Problem> {
+    Ok(Key::new(&base64url(text)?)?)
+}
+
+/// The value of the parameter `name`, such as `after=`, of the query of `uri`.
+fn parameter<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| pair.strip_prefix(name))
+}
+
+/// The cursor of the query `?after=…` of `request`, or `None` for the first page of a list.
+fn after<B>(request: &Request<B>) -> Result<Option<Key>, Problem> {
+    parameter(request.uri(), "after=").map(key).transpose()
+}
+
+/// The member `next` of a page of a list: the cursor of the page after it, or null.
+fn next(object: &mut json::Object<'_>, next: Option<&Key>) -> Result<(), json::Error> {
+    match next {
+        Some(next) => object.member("next").base64url(next.as_bytes()),
+        None => object.member("next").null(),
+    }
 }
 
 /// The items of `sessions`, from the session of `access`: `{"key":…,"current":…,"client":…,"started":…,"used":…}`.

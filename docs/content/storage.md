@@ -173,7 +173,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Bootstrap` | A bootstrap value of an authority | `Pays::Anchor` |
 | `Administrator` | An administrator binding of an authority. It ends with its CLI credential, so expiry removes it | `None` |
 | `Agent` | An agent identity: its owner, its public key, its name, and the verified workload of a hosted agent ([Enroll an agent](agent-enrollment.md)) | `None` |
-| `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: its name, route, and time of enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
+| `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: the agent and the route of its enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
 | `Approval` | A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent | `Pays::Nothing` |
 | `Replay` | A consumed passkey challenge or the issuer and client digest of a completed logout ID until token expiry | `None` |
 | `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in and the charge of a budget read it as a dependency, and a replay insert reads it in its step | `None` |
@@ -250,8 +250,8 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `cost` is `[unit, cost]` of an operation that charges a budget (`proposal.cost()`), with the canonical CBOR form of
   the unit. It is null for each other operation.
 - `state` is the changed authority, in order: `[key, version, data]` for each write of a grant, policy, or tuple record,
-  `[key, version, null]` for each write of an agent record or of the entry of an agent under its owner, whose data can
-  name a person, and `[key, null, null]` for each end of one. `store::audit_state(&record, limits)` reads the audit time
+  `[key, version, null]` for each write of an agent record, whose data can name a person, and `[key, null, null]` for
+  each end of one. `store::audit_state(&record, limits)` reads the audit time
   and this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
 - `events` is each [security event](events.md) of the commit: the number of its type, then the name and the text of each
   member. The number is the place of the type in `event::TYPES`, from 1, or 0 for a verification.

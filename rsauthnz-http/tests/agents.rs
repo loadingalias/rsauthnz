@@ -719,7 +719,8 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
         site.signed(&key, &credential, request, nonce)
     };
     let first = signed(1);
-    assert_eq!(site.agent(&first), Ok(()));
+    let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
+    let scope = ready(site.routes.agent(&first, &action, &resource)).expect("a scope");
     assert!(site.agent(&first).is_err(), "a signature serves once");
     let bare = Request::get("https://app.example/docs/doc-1")
         .body(Vec::new())
@@ -735,7 +736,11 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
 
     let (status, list) = site.send(&mut browser, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);
-    assert!(list.contains(agent) && list.contains(r#""lastUse":"#), "{list}");
+    let revision = format!(r#""revision":"{}""#, scope.revision());
+    assert!(
+        list.contains(agent) && list.contains(&revision) && list.contains(r#""lastUse":"#),
+        "{list}"
+    );
     site.revoke(
         &mut browser,
         "/grants/revoke",
@@ -827,8 +832,14 @@ fn a_remote_agent_pairs_with_the_code_of_its_owner_and_has_no_access_until_a_gra
     assert_eq!((status, member(&looked, "agent")), (StatusCode::OK, agent));
 
     let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
-    let new = format!(r#"{{"agent":"{agent}","name":"build-agent","route":"pairing""#);
-    assert!(list.contains(&new) && list.contains(r#""grant":null"#), "{list}");
+    let new = format!(r#"{{"agent":"{agent}","workload":null,"name":"build-agent""#);
+    let access = r#""route":"pairing","created":"#;
+    assert!(
+        [new.as_str(), access, r#""grant":null"#]
+            .iter()
+            .all(|part| list.contains(part)),
+        "{list}"
+    );
     assert_eq!(
         site.credential(&key, agent, 1).0,
         StatusCode::FORBIDDEN,
@@ -909,8 +920,8 @@ fn an_agent_with_no_grant_asks_its_owner_and_gets_only_what_the_owner_holds() {
 }
 
 /// Contract: through the routes, the owner grants an agent an allowance, and the agent enrolls a child with its own key
-/// and no prompt of the owner. The child gets a credential of its own. A child past the most live children waits, and
-/// the end of a child by its parent frees its place and ends the access of the child.
+/// and no prompt of the owner. The child gets a credential of its own, and the owner sees its parent. A child past the
+/// most live children waits, and the end of a child by its parent frees its place and ends the access of the child.
 #[test]
 fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
     let site = Site::new("child");
@@ -936,6 +947,19 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
     assert_eq!(status, StatusCode::OK, "{enrolled}");
     let child = member(&enrolled, "agent").to_owned();
     assert_eq!(site.credential(&worker, &child, 2).0, StatusCode::OK);
+    let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
+    let of = |agent: &str| list.split(r#"{"agent":""#).find(|item| item.starts_with(agent));
+    let (above, below) = (of(parent).expect("the parent"), of(&child).expect("the child"));
+    let allowance = r#""allowance":{"children":1,"depth":1,"approval":false}"#;
+    assert!(
+        above.contains(r#""parent":null"#) && above.contains(allowance),
+        "{above}"
+    );
+    let parent_of = format!(r#""parent":"{parent}""#);
+    assert!(
+        below.contains(&parent_of) && below.contains(r#""allowance":null"#),
+        "{below}"
+    );
     let second = site.child_body(&key, parent, &AgentKey::new(11), 3);
     let (status, full) = site.machine("/agents/child", "application/json", second.as_bytes());
     assert_eq!(

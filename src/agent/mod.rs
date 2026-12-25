@@ -826,6 +826,13 @@ impl Identity {
         }
     }
 
+    /// The SHA-256 digest of the public key, as the approval page shows it at the enrollment
+    /// ([`Request::fingerprint`]), or `None` for a client agent of the bearer bridge.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<[u8; 32]> {
+        self.key().map(|key| crypto::sha256(key))
+    }
+
     /// The JSON body of the answer to the finish or to a rotation of the agent: `{"agent","owner","generation"}`, the
     /// text form of each identifier and the generation of the key.
     ///

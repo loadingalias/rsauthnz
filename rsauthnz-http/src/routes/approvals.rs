@@ -17,7 +17,8 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::agents::{grant_body, granted, id, permissions};
 use super::{
-    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, problem, refuse, reply, required, text, texts,
+    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, parameter, problem, refuse, reply, required,
+    text, texts,
 };
 use crate::{Problem, machine_json};
 
@@ -222,9 +223,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The approval of the set of the query `?set=…` by its owner, with the passkey assertion of the body:
     /// `{"instances":[…]}` after its commit, with each approved instance.
     pub(super) async fn approval_approve<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let query = request.uri().query().unwrap_or_default();
-        let set = query.split('&').find_map(|pair| pair.strip_prefix("set="));
-        let set = Set::parse(set.ok_or_else(refuse)?)?;
+        let set = Set::parse(parameter(request.uri(), "set=").ok_or_else(refuse)?)?;
         let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let (access, _) = self.session(request).await?;
         let approved = self.auth.approval_approve(&access, &set, &assertion).await;

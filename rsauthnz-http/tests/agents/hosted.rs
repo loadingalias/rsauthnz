@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use rsauthnz::agent::{Binding, Platform};
 use rsauthnz::jose;
 use rsauthnz::trust::{Freshness, KeySet};
+use rscrypto::Sha256;
 use rscrypto::auth::EcdsaP256SecretKey;
 
 use super::*;
@@ -130,10 +131,10 @@ fn a_hosted_agent_enrolls_with_a_token_of_its_platform_and_the_review_gives_its_
     let (status, finished) = site.machine("/agents/finish", "application/json", finish.as_bytes());
     assert_eq!((status, finished.as_str()), (StatusCode::OK, "{}"));
     let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
-    assert!(
-        list.contains(&format!(r#""agent":"{agent}","name":"builder","route":"workload""#)),
-        "{list}"
-    );
+    let fingerprint = base64url(&Sha256::digest(&key.public));
+    let entry =
+        format!(r#""agent":"{agent}",{workload},"name":"builder","fingerprint":"{fingerprint}","route":"workload""#);
+    assert!(list.contains(&entry), "{list}");
 
     let other = Domain::new(6).svid("spiffe://other.example/ns/ci/sa/builder", &key, 300);
     let crossed = Domain::new(6).svid(WORKLOAD, &key, 300);

@@ -124,7 +124,7 @@ use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Poli
 use crate::store::driver::{self, Driver, Plan, Status};
 use crate::store::{self, Journal, Kind, Profile, Store};
 use crate::time::Reading;
-use crate::transition::{self, Audit, Cause, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
+use crate::transition::{self, Audit, Cause, Key, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
 
 /// The custody ID of the site secret of the [`Auth`] with the relying-party ID `rp_id`: the first 16 bytes of the
 /// SHA-256 digest of `rsauthnz.custody.site-secret.1`, one zero byte, and `rp_id`. Each site has its own ID, so two
@@ -1482,43 +1482,40 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.end(access.session(), Revoker::Own(access)).await
     }
 
-    /// The first page of the sessions of the account of `access`.
+    /// The page after `after`, or the first page, of the sessions of the account of `access`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Sessions::list`].
     ///
     /// # Errors
     ///
     /// The errors of [`Sessions::list`].
-    pub async fn list(&self, access: &Access) -> Result<Page, Error<<S as Store>::Error>> {
+    pub async fn list(&self, access: &Access, after: Option<&Key>) -> Result<Page, Error<<S as Store>::Error>> {
         Ok(self
             .inner
             .sessions
-            .list(&mut self.store(), access, None, self.now())
+            .list(&mut self.store(), access, after, self.now())
             .await?)
     }
 
     /// The end of the session with the key `key` of the account of `access`: the session of `access` with no other
     /// check, and another session with a fresh user verification ([`FRESH_MAX`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Sessions::list`] and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of [`Sessions::find`] and one commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Session`] with [`session::Error::Unknown`] if the first page has no session with the key.
+    /// [`Error::Session`] with [`session::Error::Unknown`] if the account has no live session with the key.
     /// [`Error::Account`] if the end of another session has no fresh user verification. The errors of
     /// [`Auth::sign_out`].
-    pub async fn revoke(&self, access: &Access, key: &[u8]) -> Result<(), Error<<S as Store>::Error>> {
-        let page = self.list(access).await?;
-        let session = page
-            .sessions
-            .iter()
-            .find(|session| session.key().as_bytes() == key)
-            .ok_or(Error::Session(session::Error::Unknown))?;
-        if session.key() == access.session().key() {
-            return self.end(session, Revoker::Own(access)).await;
+    pub async fn revoke(&self, access: &Access, key: &Key) -> Result<(), Error<<S as Store>::Error>> {
+        if key == access.session().key() {
+            return self.sign_out(access).await;
         }
-        let fresh = Fresh::check(access, FRESH_MAX, self.now())?;
-        self.end(session, Revoker::Fresh(&fresh)).await
+        let now = self.now();
+        let session = self.inner.sessions.find(&mut self.store(), access, key, now).await?;
+        let session = session.ok_or(Error::Session(session::Error::Unknown))?;
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        self.end(&session, Revoker::Fresh(&fresh)).await
     }
 
     /// The end of `session` by `by`, in one commit.

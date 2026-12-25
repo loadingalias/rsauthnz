@@ -24,7 +24,9 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
     // The last use of a passkey is a day. The start of a session is the earliest time of a clock with a bound of 1 s.
     let (start, day, opened) = (START + 10, START / 86_400 * 86_400, START + 9);
 
+    let print = |key: &AgentKey| base64url(&Sha256::digest(&key.public));
     let export = site.post(&mut alice, "/account/export", b"{}");
+    let revision = member(&export, "revision");
     let expected = [
         format!(
             r#"{{"form":"rsauthnz.account.export.1","accountId":"{}","#,
@@ -36,20 +38,24 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
         r#""provider":null,"client":"A browser","#.into(),
         format!(r#""created":{start},"used":{day},"synced":true}}],"links":[],"#),
         format!(r#""clis":[{{"serial":"{}","#, base64url(&cli.serial.0.to_bytes())),
-        format!(
-            r#""name":"laptop","fingerprint":"{}","#,
-            base64url(&Sha256::digest(&laptop.public))
-        ),
+        format!(r#""name":"laptop","fingerprint":"{}","#, print(&laptop)),
         format!(r#""expires":{}}}],"#, start + 365 * 86_400),
         format!(
             r#""sessions":[{{"key":"{}","current":true,"client":"A browser","#,
             base64url(access.session().key().as_bytes())
         ),
         format!(r#""started":{opened},"used":{opened}}}],"#),
-        format!(r#""agents":[{{"agent":"{agent}","name":"build-agent","route":"loopback","created":{start},"#),
-        r#""grant":{"permissions":[{"resource":"test:doc-1","action":"test:doc.read","approval":false,"budget":null}],"#
-            .into(),
-        format!(r#""deadline":{},"issued":{start},"lastUse":null,"spent":[]}}}}],"next":null}}"#, START + 3_600),
+        format!(
+            r#""agents":[{{"agent":"{agent}","workload":null,"name":"build-agent","fingerprint":"{}","#,
+            print(&key)
+        ),
+        format!(r#""route":"loopback","created":{start},"grant":{{"revision":"{revision}","parent":null,"#),
+        r#""permissions":[{"resource":"test:doc-1","action":"test:doc.read","approval":false,"budget":null}],"#.into(),
+        r#""allowance":null,"#.into(),
+        format!(
+            r#""deadline":{},"issued":{start},"lastUse":null,"spent":[]}}}}],"next":null}}"#,
+            START + 3_600
+        ),
     ];
     assert_eq!(export, expected.concat());
 
@@ -59,10 +65,22 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
     assert_eq!((status, stale.as_str()), (StatusCode::FORBIDDEN, verify));
 }
 
-/// Contract: the pages of an export give each session and each agent of the account one time. A cursor of another
-/// account gives none of the records of that account.
+/// Each page of a list. `page` gives the page after a cursor, or the first one.
+fn pages(mut page: impl FnMut(Option<&str>) -> String) -> Vec<String> {
+    let mut pages = vec![page(None)];
+    while let Some(last) = pages.last().filter(|page| page.contains(r#""next":""#)) {
+        assert!(pages.len() < 8, "the pages end");
+        let next = page(Some(member(last, "next")));
+        pages.push(next);
+    }
+    pages
+}
+
+/// Contract: the pages of an export, of the sessions, and of the agents give each session and each agent of the account
+/// one time. A cursor of another account gives none of the records of that account. The account can end a session of
+/// each page, and another account cannot.
 #[test]
-fn the_pages_of_an_export_give_each_session_and_agent_of_the_account_once() {
+fn the_pages_of_each_list_give_each_session_and_agent_of_the_account_once() {
     let site = Site::new("export-pages");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
@@ -73,25 +91,47 @@ fn the_pages_of_an_export_give_each_session_and_agent_of_the_account_once() {
         .map(|seed| site.granted(&mut alice, &AgentKey::new(seed), READ).0)
         .collect();
 
-    let mut pages = vec![site.post(&mut alice, "/account/export", b"{}")];
-    while let Some(page) = pages.last().filter(|page| page.contains(r#""next":""#)) {
-        assert!(pages.len() < 8, "the pages end");
-        let next = format!(r#"{{"after":"{}"}}"#, member(page, "next"));
-        pages.push(site.post(&mut alice, "/account/export", next.as_bytes()));
-    }
+    let export = |browser: &mut Browser, after: Option<&str>| {
+        let body = after.map_or_else(|| "{}".into(), |after| format!(r#"{{"after":"{after}"}}"#));
+        site.post(browser, "/account/export", body.as_bytes())
+    };
+    let get = |browser: &mut Browser, path: &str, after: Option<&str>| {
+        let query = after.map_or(String::new(), |after| format!("?after={after}"));
+        site.send(browser, "GET", &format!("{path}{query}"), b"").1
+    };
+    let count = |pages: &[String], text: &str| pages.iter().map(|page| page.matches(text).count()).sum::<usize>();
+    let exported = pages(|after| export(&mut alice, after));
+    assert_eq!(count(&exported, r#""synced":"#), 1);
+    let sessions = pages(|after| get(&mut alice, "/sessions", after));
+    let listed = pages(|after| get(&mut alice, "/agents", after));
     assert!(
-        pages.len() > 2,
+        exported.len() > 2 && sessions.len() > 1 && listed.len() > 1,
         "the sessions and the agents take more than one page each"
     );
-    let all = pages.concat();
-    assert_eq!(all.matches(r#""started":"#).count(), 71);
-    assert!(agents.iter().all(|agent| all.matches(agent.as_str()).count() == 1));
-    assert_eq!(all.matches(r#""synced":"#).count(), 1);
+    for pages in [&exported, &sessions] {
+        assert_eq!(count(pages, r#""started":"#), 71);
+    }
+    for pages in [&exported, &listed] {
+        assert!(
+            agents
+                .iter()
+                .all(|agent| count(pages, &format!(r#""agent":"{agent}""#)) == 1)
+        );
+    }
 
     let (mut bob, _) = site.signed_in("bob", &Passkey::new(Algorithm::Ed25519, -8, 2));
-    for page in &pages[..pages.len() - 1] {
-        let next = format!(r#"{{"after":"{}"}}"#, member(page, "next"));
-        let other = site.post(&mut bob, "/account/export", next.as_bytes());
+    let mut items = sessions.last().expect("a page").split(r#"{"key":""#);
+    let other = items.find(|item| item.contains(r#""current":false"#));
+    let (other, _) = other.and_then(|item| item.split_once('"')).expect("another session");
+    let revoke = format!(r#"{{"key":"{other}"}}"#);
+    let (status, _) = site.send(&mut bob, "POST", "/sessions/revoke", revoke.as_bytes());
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    site.post(&mut alice, "/sessions/revoke", revoke.as_bytes());
+    let left = pages(|after| get(&mut alice, "/sessions", after));
+    assert_eq!(count(&left, r#""started":"#), 70);
+    assert_eq!(count(&left, other), 0);
+    for page in &exported[..exported.len() - 1] {
+        let other = export(&mut bob, Some(member(page, "next")));
         assert!(other.contains(r#""name":"bob""#) && other.ends_with(r#""agents":[],"next":null}"#));
         assert!(!other.contains(r#""current":false"#), "{other}");
     }

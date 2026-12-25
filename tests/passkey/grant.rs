@@ -1033,7 +1033,7 @@ fn a_page_that_ends_within_the_records_of_an_agent_gives_it_on_the_next_page() {
         grantor.issue(&fresh, &read, time(3600), 60);
         core::mem::swap(&mut grantor.agent, agent);
     }
-    let names = |page: &Page| -> Vec<_> { page.agents.iter().map(|listed| listed.agent.clone()).collect() };
+    let names = |page: &Page| -> Vec<_> { page.agents.iter().map(|listed| listed.identity.agent.clone()).collect() };
     // The 64 records end with the entry of the 32nd agent, so that agent waits for the next page.
     let first = grantor.page(&access, None, 61);
     let second = grantor.page(&access, first.next.as_ref(), 61);
@@ -1180,7 +1180,10 @@ fn the_finish_of_an_enrollment_writes_the_identity_and_its_first_grant_in_one_co
             .list(&mut grantor.world.site.node.memory, &access, None, at(44)),
     );
     let page = page.expect("the agents of alice");
-    let listed = page.agents.iter().find(|listed| listed.agent == agent.started.agent);
+    let listed = page
+        .agents
+        .iter()
+        .find(|listed| listed.identity.agent == agent.started.agent);
     let grant = listed
         .and_then(|listed| listed.grant.as_ref())
         .expect("the first grant");

@@ -1424,8 +1424,7 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 /// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
 /// - `state` is the changed authority of the proposal, in order: `[key, version, data]` for each write of a
 ///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a
-///   [`Kind::Agent`] record or of the entry of an agent under its owner, whose data can name a person, and
-///   `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of the audit log gives the
+///   [`Kind::Agent`] record, whose data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of the audit log gives the
 ///   authority at each time ([`crate::grant::History`]).
 /// - `events` is each security event of the proposal ([`crate::event`]): the number of its type, then the name and the
 ///   text of each member.
@@ -1472,9 +1471,10 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
                 .iter()
                 .filter_map(|change| {
                     let kind = Kind::of(change.key())?;
-                    let named = kind == Kind::Agent || crate::grant::is_entry(change.key());
                     let (version, data) = match change {
-                        Change::Write { version, data, .. } if !named => (version.to_cbor(), Value::Bytes(data)),
+                        Change::Write { version, data, .. } if kind != Kind::Agent => {
+                            (version.to_cbor(), Value::Bytes(data))
+                        }
                         Change::Write { version, .. } => (version.to_cbor(), Value::Null),
                         Change::End(_) => (Value::Null, Value::Null),
                     };

@@ -21,7 +21,7 @@ use rsauthnz::event::{
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Kind, Profile::Rfc8259, Slot, Value};
 
-use super::{Answer, BODY_BYTES_MAX, Routes, problem, reply, status, text, texts};
+use super::{Answer, BODY_BYTES_MAX, Routes, parameter, problem, reply, status, text, texts};
 use crate::bridge::bearer_token;
 use crate::{json as json_reply, machine_json};
 
@@ -199,9 +199,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let bad = || auth::Error::Event(Error::Config);
         let unknown = || auth::Error::Event(Error::Unknown);
         let (path, asked) = (uri.path(), asked(body).map_err(|_| bad())?);
-        let mut query = uri.query().unwrap_or_default().split('&');
-        let id = asked.stream.as_deref();
-        let id = id.or_else(|| query.find_map(|pair| pair.strip_prefix("stream_id=")));
+        let id = asked.stream.as_deref().or_else(|| parameter(uri, "stream_id="));
         let change = match (path, method) {
             (POLL, &Method::POST) => {
                 let polled = self.auth.poll_events(receiver, &asked.answered, asked.events_max);

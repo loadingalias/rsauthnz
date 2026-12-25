@@ -229,13 +229,14 @@ Thus a restore from a snapshot before a renewal ends that family, and no generat
 
 - **Sign out:** call `sessions.revoke(access.session(), Revoker::Own(&access), &[], now, &mut random)`, submit the
   proposal, and clear the cookie. A sign-out needs no fresh user verification.
-- **List:** `sessions.list(&mut store, &access, after, now)` confirms the session, then reads one `Page` of at most
+- **List:** `auth.list(&access, after)`, or `sessions.list(&mut store, &access, after, now)`, confirms the session, then reads one `Page` of at most
   `PAGE_MAX` (64) records: each session of the account that did not end. `page.next` is the key after which the next
   page starts, or `None`. Each `Session` gives its `key()`, its `evidence()`, its `client()` label
   ([Names on the account page](accounts.md#names-on-the-account-page)), `started()`, `issued()` (its last use within
   half the idle time), `end()`, and `expires()`. The active-access page also lists the grants of the account to its agents
   ([The active-access page](grants.md#the-active-access-page)).
-- **Revoke:** give a listed session to `sessions.revoke` with its `Revoker`. The end of another session of the
+- **Revoke:** give a listed session to `sessions.revoke` with its `Revoker`. `sessions.find(&mut store, &access, &key,
+  now)` gives the session of a key that the page sends back, or `None`, also for a key of another account. The end of another session of the
   account, such as the session of a lost laptop, is a sensitive change: give `Revoker::Fresh(&fresh)`, a fresh user
   verification of the account ([Manage accounts](accounts.md#fresh-user-verification)). The commit reads the session
   of the verification at its version, and it refuses after the end of the verification. `Revoker::Other(principal)`

@@ -6,7 +6,9 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 
 use http::{Request, Response};
-use rsauthnz::agent::{Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, UserCode};
+use rsauthnz::agent::{
+    Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, UserCode, Workload,
+};
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
@@ -20,8 +22,8 @@ use rsauthnz::{cose, credential, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{
-    Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, fields_within, members, problem, refuse, reply, required,
-    text, texts,
+    Answer, BODY_BYTES_MAX, Routes, after, base64url, done, fields, fields_within, members, next, parameter, problem,
+    refuse, reply, required, text, texts,
 };
 use crate::bridge::{
     RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
@@ -212,13 +214,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| {
             place.object(|out| {
                 out.member("agent").str(&shown.agent.to_string())?;
-                match &shown.workload {
-                    Some(workload) => out.member("workload").object(|item| {
-                        item.member("issuer").str(workload.issuer())?;
-                        item.member("subject").str(workload.subject())
-                    })?,
-                    None => out.member("workload").null()?,
-                }
+                workload(out, shown.workload.as_ref())?;
                 out.member("name").str(&shown.name)?;
                 out.member("fingerprint").base64url(&shown.fingerprint)?;
                 out.member("route").str(route(shown.route()))?;
@@ -285,12 +281,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
         acked(self.auth.stop_agents(&access).await.map_err(problem)?)
     }
 
-    /// The agents of the account, each with its grant, the last use of the grant, and the current window of each budget,
-    /// or with no grant.
+    /// One page of the agents of the account, each with its grant, the last use of the grant, and the current window of
+    /// each budget, or with no grant.
     pub(super) async fn list_agents<B>(&self, request: &Request<B>) -> Answer {
+        let after = after(request)?;
         let (access, _) = self.session(request).await?;
-        let page = self.auth.agents(&access).await.map_err(problem)?;
-        reply(|place| place.object(|out| out.member("agents").array(|items| listed(items, &page.agents))))
+        let page = self.auth.agents(&access, after.as_ref()).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("agents").array(|items| listed(items, &page.agents))?;
+                next(out, page.next.as_ref())
+            })
+        })
     }
 
     /// The grant of permissions to an agent of the account until a deadline, with a fresh user verification.
@@ -354,12 +356,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The acknowledgement of the end or the change of the grant of the agent of the query `?agent=…`, or of the stop of
     /// each agent of the account with no query.
     pub(super) async fn pending<B>(&self, request: &Request<B>) -> Answer {
-        let query = request.uri().query().unwrap_or_default();
-        let agent = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("agent="))
-            .map(id)
-            .transpose()?;
+        let agent = parameter(request.uri(), "agent=").map(id).transpose()?;
         let (access, _) = self.session(request).await?;
         acked(self.auth.pending(&access, agent.as_ref()).await.map_err(problem)?)
     }
@@ -531,21 +528,52 @@ pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
     Id::new(namespace, value).map_err(|_| refuse())
 }
 
-/// The items of `agents`: `{"agent":…,"name":…,"route":…,"created":…,"grant":…}`. The grant is null, or
-/// `{"permissions":…,"deadline":…,"issued":…,"lastUse":…,"spent":…}`.
+/// The member `workload` of `object`: the verified workload `{"issuer":…,"subject":…}`, or null.
+fn workload(object: &mut json::Object<'_>, workload: Option<&Workload>) -> Result<(), json::Error> {
+    let Some(workload) = workload else {
+        return object.member("workload").null();
+    };
+    object.member("workload").object(|out| {
+        out.member("issuer").str(workload.issuer())?;
+        out.member("subject").str(workload.subject())
+    })
+}
+
+/// The items of `agents`: `{"agent":…,"workload":…,"name":…,"fingerprint":…,"route":…,"created":…,"grant":…}`. The
+/// fingerprint is null for an OAuth client. The grant is null, or `{"revision":…,"parent":…,"permissions":…,
+/// "allowance":…,"deadline":…,"issued":…,"lastUse":…,"spent":…}`.
 pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(), json::Error> {
     for listed in agents {
+        let agent = &listed.identity;
         items.item().object(|item| {
-            item.member("agent").str(&listed.agent.to_string())?;
-            item.member("name").str(&listed.name)?;
+            item.member("agent").str(&agent.agent.to_string())?;
+            workload(item, agent.workload.as_ref())?;
+            item.member("name").str(&agent.name)?;
+            match agent.fingerprint() {
+                Some(fingerprint) => item.member("fingerprint").base64url(&fingerprint)?,
+                None => item.member("fingerprint").null()?,
+            }
             item.member("route").str(route(listed.route))?;
-            item.member("created").u64(listed.created.as_secs())?;
+            item.member("created").u64(agent.created.as_secs())?;
             let Some(grant) = &listed.grant else {
                 return item.member("grant").null();
             };
             item.member("grant").object(|out| {
+                out.member("revision").str(&grant.revision.to_string())?;
+                match grant.chain.last() {
+                    Some(parent) => out.member("parent").str(&parent.agent.to_string())?,
+                    None => out.member("parent").null()?,
+                }
                 out.member("permissions")
                     .array(|items| permissions(items, &grant.permissions))?;
+                match grant.allowance {
+                    Some(allowance) => out.member("allowance").object(|out| {
+                        out.member("children").u64(allowance.children.into())?;
+                        out.member("depth").u64(allowance.depth.into())?;
+                        out.member("approval").bool(allowance.approval == Approval::Required)
+                    })?,
+                    None => out.member("allowance").null()?,
+                }
                 out.member("deadline").u64(grant.deadline.as_secs())?;
                 out.member("issued").u64(grant.issued.as_secs())?;
                 match grant.last_use {

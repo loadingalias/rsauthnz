@@ -486,15 +486,19 @@ the store and serve nothing.
 The active-access page of the owner shows the sessions and the agents together:
 
 - The sessions: `sessions.list(store, &access, after, now)` ([Sign out, list, and revoke](sessions.md#sign-out-list-and-revoke)).
-- The agents: `grants.list(store, &access, after, now)`. It gives one `Page` of the agents of the owner, each a
-  `Listed` with its `agent`, `name`, `route`, `created`, and `grant`. `grant` is the grant that did not end, with its
-  audiences, permissions, deadline, revision, `last_use`, and `spent` ([Inspect a budget](#inspect-a-budget)), or
-  `None`: the agent has no access. `last_use` is the
-  start of the window of the last recorded use of the current revision, or `None`: a change shows no use until the
-  next one. One range read gives at most `PAGE_MAX` (64) records: for each agent, its grant, the last use of the grant,
-  and its entry, next to each other. A full page that ends within the records of an agent leaves that agent to the
-  next page. `page.next` is the key after which the next page starts, or `None`. Then the list reads the window
-  record of each budget on the page, at most `store::READ_KEYS_MAX` (20) keys in each store call.
+- The agents: `auth.agents(&access, after)`, or `grants.list(store, &access, after, now)`. It gives one `Page` of the
+  agents of the owner, each a `Listed` with its `identity`, its `route`, and its `grant`. Show the verified `workload`
+  of the identity first, then its `fingerprint()`, and its `name` as the claim of the agent. `grant` is the grant that
+  did not end, with its audiences, permissions, allowance, deadline, revision, `last_use`, and `spent` ([Inspect a
+  budget](#inspect-a-budget)), or `None`: the agent has no access. The last link of its `chain` names the parent of a
+  child. `last_use` is the start of the window of the last recorded use of the current revision, or `None`: a change
+  shows no use until the next one.
+
+One range read gives at most `PAGE_MAX` (64) records: for each agent, its grant, the last use of the grant, its entry,
+and the slots of its children, next to each other. A full page that ends within the records of an agent leaves that
+agent to the next page. `page.next` is the key after which the next page starts, or `None`. Then the list reads the
+identity of each agent and the window record of each budget on the page, at most `store::READ_KEYS_MAX` (20) keys in
+each store call.
 
 Each commit that binds an agent identity also writes its entry under its owner, on each route of
 [Enroll an agent](agent-enrollment.md#choose-a-route) and for each client of the bearer bridge. A revocation of the
@@ -553,7 +557,6 @@ records each rule, tuple, and link change with its data.
 | `agents.end_child(store, &end, now)`, `auth.agent_end_child(&end)` | `(Proposal, Plan)` of the end of a child by its parent, or its commit |
 | `agent::child_statement(&authority, &parent, &key, name, &draft)`, `agent::end_statement(&authority, &parent, &child)` | The bytes that the proof of the parent binds |
 | `agents.stop(store, &access, now, random)`, `auth.stop_agents(&access)` | `(Proposal, Plan)` of the one stop of the owner; `Error::NotEnrolled` when the owner has no agent |
-| `grants.list(store, &access, after, now)` | The `Page` of the agents of the owner, each with its grant or none |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
 | `scope.enforce(store, &action, &resource, &policy, now)` | Checks the scope again at one use, such as one chunk of a stream |
 | `Budget::new(unit, limit, window)` | The budget of a permission ([Set a budget](#set-a-budget)) |
@@ -574,7 +577,7 @@ records each rule, tuple, and link change with its data.
 | `grants.profile(key, &audience)` | The `credential::Profile` that verifies the agent credentials at the audience, also in an `httpsig::Profile` |
 | `usage.note(&scope, now)` | A `LastUse` at most once for each revision in each window |
 | `grants.record(store, &last_use, now)` | `Option<(Proposal, Plan)>` of the record of a last use |
-| `grants.list(store, &access, after, now)` | One `Page` of the grants of the owner, with their last uses |
+| `grants.list(store, &access, after, now)`, `auth.agents(&access, after)` | One `Page` of the agents of the owner, each with its identity, and its grant with its last use, or none |
 
 The cost class of each operation that reads the store is `Verify` ([Admit rsauthnz work](admission.md)). An issue
 makes two keyed lookups and one policy decision for each permission of the draft. A credential request makes two
@@ -585,7 +588,7 @@ enrollment of a child checks one composite proof and makes three reads. A hold a
 one read and one commit, a capture one read and one commit, and a void two reads and one commit. An issue with
 a new budget reads the replay floor too. `usage.note` is one lookup in memory, and a record of
 a last use is one keyed lookup. A revocation makes one keyed lookup, and a listing one range read of at most 64
-records and one store call for each four budgets on the page. Run the signature of custody in the `External` cost class.
+records and one store call for each 20 identities and budgets on the page. Run the signature of custody in the `External` cost class.
 
 ## Errors
 

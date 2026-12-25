@@ -392,13 +392,42 @@ impl Sessions {
         };
         let mut sessions = Vec::with_capacity(records.len());
         for (key, record) in &records {
-            let (session, _) = self.session(key.clone(), record)?;
-            // Two accounts can share a locator only by a collision of 128 bits: the record names its account.
-            if session.account() == owner.account() && session.epoch == owner.epoch && latest < session.end {
-                sessions.push(session);
-            }
+            sessions.extend(self.sibling(owner, key, record, latest)?);
         }
         Ok(Page { sessions, next })
+    }
+
+    /// The session with the key `key` of the account of `access`, as [`Self::list`] gives it, or `None`. The key can come
+    /// from a request.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] if the record has no valid form, and [`Error::Time`] if `now` has no bound. [`Failure::Store`]
+    /// if the read fails.
+    pub async fn find<S: Store>(
+        &self,
+        store: &mut S,
+        access: &Access,
+        key: &Key,
+        now: Reading,
+    ) -> Result<Option<Session>, Failure<S::Error>> {
+        let (owner, latest) = (access.session(), now.latest()?);
+        if !key.as_bytes().starts_with(self.families(&owner.epoch).as_bytes()) {
+            return Ok(None);
+        }
+        let record = store.read(key).await.map_err(Failure::Store)?;
+        let session = record.map(|record| self.sibling(owner, key, &record, latest));
+        Ok(session.transpose()?.flatten())
+    }
+
+    /// The session of `record` at `key`, or `None` if it ended at `latest`, or is not of the account of `owner`. Two
+    /// accounts can share a locator only by a collision of 128 bits: the record names its account.
+    fn sibling(&self, owner: &Session, key: &Key, record: &Record, latest: Duration) -> Result<Option<Session>, Error> {
+        let (session, _) = self.session(key.clone(), record)?;
+        let live = session.account() == owner.account() && session.epoch == owner.epoch && latest < session.end;
+        Ok(live.then_some(session))
     }
 
     /// The prefix of the families of the account revision `epoch`.
