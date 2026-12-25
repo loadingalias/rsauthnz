@@ -174,7 +174,7 @@ of the operation. The routes need the issuer key and the authorization policy of
    ```rust
    let declared = auth.operation_type(&Id::new("bank", "payment")?, 1)?;
    let operation = Operation::new(declared, vec![FieldValue::Number(cents), FieldValue::Text(payee.into())])?;
-   let mut scope = routes.agent(&request, &action, &resource).await?;
+   let mut scope = routes.agent_limited(&request, &action, &resource).await?; // The route serves the limits of the owner.
    if let Some((unit, cost)) = operation.cost() {
        auth.charge(&mut scope, unit, cost).await.map_err(routes::problem)?; // A permission with a budget.
    }
@@ -185,9 +185,15 @@ of the operation. The routes need the issuer key and the authorization policy of
    slot.commit(proposal, Plan::default(), now).await.map_err(routes::problem)?;
    ```
 
-   `id` is a new `OperationId` of the operation. The audit keeps the canonical form of the operation. Build the
-   operation from what the route executes, never from the text or the claim of the agent. A changed operation refuses
-   with `Error::Approval(approval::Error::Operation)`.
+   `id` is a new `OperationId` of the operation. The audit binds the SHA-256 digest of the request, so of the canonical
+   form of the operation. Build the operation from what the route executes, never from the text or the claim of the
+   agent. A changed operation refuses with `Error::Approval(approval::Error::Operation)`.
+
+   For an operation whose effect commits in your own store, give the approval to the hold in place of this step:
+   `auth.hold(&mut scope, id, request, unit, cost, deadline, Some((&instance, &operation)))`
+   ([Hold a budget for an effect in your store](grants.md#hold-a-budget-for-an-effect-in-your-store)). A backend in
+   another process gives the text of the instance and `operation.form()` in its call
+   ([Check and hold from a backend in another process](grants.md#check-and-hold-from-a-backend-in-another-process)).
 
 ### List what waits for the owner
 

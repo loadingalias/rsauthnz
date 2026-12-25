@@ -13,7 +13,7 @@ use rsauthnz::cose::{self, PublicKey};
 use rsauthnz::credential::{self, Released};
 use rsauthnz::evidence::Evidence;
 use rsauthnz::httpsig::{
-    AcceptError, Checked, Draft, Error, Failure, Field, LIFETIME_DEFAULT, Profile, Request, Signed,
+    AcceptError, Body, Checked, Draft, Error, Failure, Field, LIFETIME_DEFAULT, Profile, Request, Signed,
 };
 use rsauthnz::store::driver::Plan;
 use rsauthnz::store::{self, Capacity, Progress};
@@ -68,7 +68,7 @@ impl Sent {
             path: self.path,
             query: self.query,
             fields,
-            body: &self.body,
+            body: Body::Bytes(&self.body),
         }
     }
 

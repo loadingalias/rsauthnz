@@ -440,17 +440,10 @@ impl Grantor {
         })
     }
 
-    /// Enforces `scope` on the read of `repo-x` at `seconds`.
+    /// Enforces `scope` on its action and its resource at `seconds`.
     fn enforce(&mut self, scope: &Granted, seconds: u64) -> Result<(), Error> {
-        let (action, resource) = (action("repo.read"), resource("repo-x"));
-        let enforce = scope.enforce(
-            &mut self.world.site.node.memory,
-            &action,
-            &resource,
-            &self.policy,
-            at(seconds),
-        );
-        ready(enforce).map_err(refused)
+        let store = &mut self.world.site.node.memory;
+        ready(scope.enforce(store, scope.action(), scope.resource(), &self.policy, at(seconds))).map_err(refused)
     }
 
     /// The proposal of the revocation of the grant by the human of `access` at `seconds`.

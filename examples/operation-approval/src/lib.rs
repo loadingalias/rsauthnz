@@ -340,7 +340,7 @@ impl Bank {
         let operation = payment.operation(declared)?;
         let action: Id<Action> = Id::new(SEND.0, SEND.1).map_err(|_| refuse())?;
         let resource: Id<Resource> = Id::new(ACCOUNT.0, ACCOUNT.1).map_err(|_| refuse())?;
-        let mut scope = self.routes.agent(&request, &action, &resource).await?;
+        let mut scope = self.routes.agent_limited(&request, &action, &resource).await?;
         // The cost is the amount of the payment that executes, never a claim of the agent.
         let (unit, cents) = operation.cost().ok_or_else(refuse)?;
         auth.charge(&mut scope, unit, cents).await.map_err(routes::problem)?;

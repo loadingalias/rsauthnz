@@ -90,7 +90,7 @@ pub use response::{
     waiting,
 };
 pub use routes::Routes;
-pub use signature::{add_signature, signature_draft, verify_signature};
+pub use signature::{BodyDigest, SignedBody, add_signature, signature_draft, verify_signature};
 
 /// The site that the binding serves: its origin, the `SameSite` value of its cookies, and the address of the metadata
 /// of its protected resource, if the site is one ([`Problem::Unauthorized`]).
@@ -350,7 +350,7 @@ pub enum Refusal {
     Cookie,
     /// The target of a redirect is not a path of the site.
     Redirect,
-    /// The call of a backend to `POST /holds` has no valid form, or its workload credential or its proof refuses. No
+    /// The call of a backend to `POST /backend` has no valid form, or its workload credential or its proof refuses. No
     /// refusal of an agent has this status, so the backend never takes it for one.
     Backend,
 }

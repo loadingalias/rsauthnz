@@ -6,7 +6,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use rsauthnz::credential;
-use rsauthnz::httpsig::{Error, Field, Profile, Request};
+use rsauthnz::httpsig::{Body, Error, Field, Profile, Request};
 use rsauthnz::id::Id;
 use rsauthnz_fuzz::{drawn, issuer, now};
 
@@ -37,7 +37,7 @@ fuzz_target!(|data: &[u8]| {
         path: "/",
         query: None,
         fields: &fields,
-        body,
+        body: Body::Bytes(body),
     };
     let checked = profile.verify(&request, now());
     if fields[0].1.trim_ascii().len() > limits.bytes {

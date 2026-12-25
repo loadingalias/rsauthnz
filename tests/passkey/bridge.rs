@@ -9,7 +9,7 @@ use rsauthnz::bridge::{
     self, Bridge, Client, Document, Documents, Error as BridgeError, Exchange, Format, Refusal, Resource, Scope, Token,
 };
 use rsauthnz::credential::{Claims, Draft as CredentialDraft, Serial, Subject};
-use rsauthnz::grant::{Budget, Draft, Error, Grants, Permission, Window};
+use rsauthnz::grant::{Approval, Budget, Draft, Error, Grants, Permission, Window};
 use rsauthnz::id::{Agent, Id};
 use rsauthnz::jose::dpop::Proof;
 use rsauthnz::jose::{self, Kind as JwtKind};
@@ -1294,9 +1294,9 @@ fn introspection_names_the_dpop_key_of_a_reference_token() {
 }
 
 impl Mcp {
-    /// Changes the grant of the client agent `agent` at `at_audience` at `seconds`: alice adds the write of `repo-x`,
-    /// with a budget, to its read.
-    fn budgeted(&mut self, agent: &Id<Agent>, at_audience: &str, seconds: u64) {
+    /// Changes the grant of the client agent `agent` at `at_audience` at `seconds`: alice adds the write of `repo-x`
+    /// with a budget, and its release with an approval of each operation, to its read.
+    fn limited(&mut self, agent: &Id<Agent>, at_audience: &str, seconds: u64) {
         let budget = Budget::new(
             Id::new("iso4217", "EUR").expect("an identifier"),
             NonZeroU64::new(100).expect("a limit"),
@@ -1306,10 +1306,14 @@ impl Mcp {
             budget: Some(budget),
             ..permission("repo-x", "repo.write")
         };
+        let release = Permission {
+            approval: Approval::Required,
+            ..permission("repo-x", "repo.release")
+        };
         let (_, fresh) = self.grantor.world.session();
         let draft = Draft {
             audiences: &[audience(at_audience)],
-            permissions: &[permission("repo-x", "repo.read"), write],
+            permissions: &[permission("repo-x", "repo.read"), write, release],
             deadline: time(3600),
             allowance: None,
         };
@@ -1332,15 +1336,17 @@ impl Mcp {
     }
 }
 
-/// Contract: a JWT access token and the introspection of a reference token name no action with a budget. Their
-/// resource server commits no charge through the store of the authority, so it never admits such an action.
+/// Contract: a JWT access token and the introspection of a reference token name no action with a budget or an approval
+/// of each operation. Their resource server commits no charge and consumes no approval through the store of the
+/// authority, so it never admits such an action.
 #[test]
-fn a_jwt_and_an_introspection_name_no_action_with_a_budget() {
+fn a_jwt_and_an_introspection_name_no_action_with_a_budget_or_an_approval_mark() {
     let mut mcp = Mcp::new();
-    mcp.grantor.policy.held.push((resource("repo-x"), action("repo.write")));
+    let held = ["repo.write", "repo.release"].map(|name| (resource("repo-x"), action(name)));
+    mcp.grantor.policy.held.extend(held);
     let (token, agent) = mcp.connect(REPORTS, time(3600), 30);
     let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
-    mcp.budgeted(&agent, "reports", 40);
+    mcp.limited(&agent, "reports", 40);
     let refreshed = mcp.refreshed(&member(&json, "refresh_token"), 100);
     let profile = jose::Profile::new(
         rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
@@ -1357,15 +1363,21 @@ fn a_jwt_and_an_introspection_name_no_action_with_a_budget() {
         .expect("a JWT access token");
     assert_eq!(verified.claims().scope.as_deref(), Some("repo.read"));
     let payload = core::str::from_utf8(verified.jws().payload()).expect("UTF-8");
-    assert!(!payload.contains("repo.write"), "{payload}");
+    assert!(
+        !payload.contains("repo.write") && !payload.contains("repo.release"),
+        "{payload}"
+    );
 
     let (token, agent) = mcp.connect(DOCS, time(3600), 110);
     let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
-    mcp.budgeted(&agent, "docs", 120);
+    mcp.limited(&agent, "docs", 120);
     let refreshed = mcp.refreshed(&member(&json, "refresh_token"), 121);
     let answer = mcp
         .introspect(Some((DOCS, DOCS_SECRET)), &member(&refreshed, "access_token"), 122)
         .expect("an answer");
     assert!(answer.contains(r#""scope":"repo.read""#), "{answer}");
-    assert!(!answer.contains("repo.write"), "{answer}");
+    assert!(
+        !answer.contains("repo.write") && !answer.contains("repo.release"),
+        "{answer}"
+    );
 }

@@ -41,8 +41,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The request of an agent for the approval of one typed operation,
     /// `{"resource","action","type","version","values"}`, with each value of `values` a string under the name of its
     /// field, and a number in its decimal digits: the check of each value against its kind ([`Operation::new`]), the
-    /// checks of [`Routes::agent`] for the action on the resource of the body, then the instance after its commit, with
-    /// the address of the approval page.
+    /// checks of [`Routes::agent_limited`] for the action on the resource of the body, then the instance after its commit,
+    /// with the address of the approval page.
     pub(super) async fn approval_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = ApprovalBody::read(machine_json(request, BODY_BYTES_MAX)?)?;
         let (resource, action) = (id::<Resource>(&body.resource)?, id::<Action>(&body.action)?);
@@ -50,7 +50,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             .auth
             .operation_type(&id::<OperationType>(&body.kind)?, body.version)?;
         let operation = body.operation(declared)?;
-        let scope = self.agent(request, &action, &resource).await?;
+        let scope = self.agent_limited(request, &action, &resource).await?;
         let instance = self.auth.approval_request(&scope, &operation).await.map_err(problem)?;
         self.asked(&instance)
     }

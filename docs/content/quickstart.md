@@ -291,9 +291,12 @@ each route of your API, one call checks the request of an agent and gives its gr
 let granted = routes.agent(&request, &Id::new("app", "notes.read")?, &Id::new("app", "notes")?).await?;
 ```
 
+It refuses an action that the owner limits with a budget or an approval of each operation. A route that serves those
+limits calls `routes.agent_limited` ([Check each request](grants.md#check-each-request)).
+
 An agent on a TLS connection of your own protocol proves its key once for the connection:
 `auth.native_session(challenge, &connection, &credential, &proof)`. Then check each action with
-`auth.native_agent(&session, &action, &resource)` ([Authenticate an agent on a TLS
+`auth.agent(session.evidence(), &action, &resource)` ([Authenticate an agent on a TLS
 connection](native-sessions.md#establish-the-session-through-auth)).
 
 An agent on the computer of its owner enrolls on the loopback route: it sends its key to `/agents/enroll` and opens

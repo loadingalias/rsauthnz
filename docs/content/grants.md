@@ -202,7 +202,7 @@ key, add each other key of the issuer with `profile.with_key(key, until)`.
 ## Check each request
 
 An agent can prove its key once on a native TLS connection or sign each HTTP request.
-The native server keeps the evidence on the connection, and checks it before each action with `auth.native_agent`.
+The native server keeps the evidence on the connection, and checks it before each action with `auth.agent`.
 [Authenticate an agent on a TLS connection](native-sessions.md).
 For HTTP, verify the signature of each request. [Sign the requests of an agent](http-signatures.md).
 The credential format also supports a verifier-issued challenge. [Prove possession](credential-format.md#prove-possession).
@@ -210,6 +210,18 @@ The credential format also supports a verifier-issued challenge. [Prove possessi
 the scope at each use, and an operation that commits takes its proposal from the scope. A revocation, a change, a key
 rotation, or a policy change stops the work at its next use and refuses a later commit.
 [Check the request of an agent](authorization.md#check-the-request-of-an-agent) gives the steps and the refusals.
+
+With `Auth`, one call checks a request and gives its scope. Select it by what the route does with a limit of the owner:
+
+- `routes.agent(&request, &action, &resource).await?` for each route that charges no cost and takes no approval, such as
+  a read. It refuses an action that the owner limits with a budget or an approval of each operation
+  (`Error::Limited`), because the route would ignore the limit.
+- `routes.agent_limited(&request, &action, &resource).await?` for a route that serves both limits: it
+  [charges the cost](#charge-each-operation) and [consumes the approval](operation-approval.md#run-the-approved-operation),
+  or it [takes a hold](#hold-a-budget-for-an-effect-in-your-store).
+
+`auth.agent(&evidence, &action, &resource)` and `auth.agent_limited` are the same calls for evidence that you have, such as
+that of a native session (`session.evidence()`).
 
 A reader with a signed grant snapshot can verify possession and check the current owner policy offline.
 It checks again before each release of data. A budget or an approval requires an online commit.
@@ -259,7 +271,8 @@ Each operation of a permission with a budget states its cost. The route states t
 executes, never the claim of the agent. With a [typed operation](operation-approval.md#declare-a-type-of-operation),
 the cost is the value of the cost field of its type: `operation.cost()` gives the unit and the value.
 
-1. Check the request of the agent: `let mut scope = authz::check_agent(...).await?`. `scope.budget()` gives the
+1. Check the request of the agent: `let mut scope = routes.agent_limited(...).await?`, or `authz::check_agent(...)` on
+   the explicit path. `scope.budget()` gives the
    budget of the permission.
 2. Charge the cost: `scope.charge(store, &unit, cost, now).await?`, or `auth.charge(&mut scope, &unit, cost).await?`
    on the short path. The check reads the record of the window that holds the earliest time of `now`, and the replay
@@ -299,11 +312,12 @@ charge, and the budget stays as strict as the effects.
 1. Check the request of the agent, as in step 1 of [Charge each operation](#charge-each-operation).
 2. Write the `operation` identity to your store, so that you can settle the hold after a crash. The identity is yours,
    and one identity holds once. Then take the hold right before your commit:
-   `auth.hold(&mut scope, operation, request, &unit, cost, deadline).await?` charges the cost and gives a `Hold`.
-   `deadline` is `DEADLINE_DEFAULT` (60 seconds), or at most `DEADLINE_MAX` (300 seconds). `hold.deadline` is never
-   after the end of the window of the budget or of the scope. It is the time since the Unix epoch, in whole seconds.
-   An operation that needs an approval refuses with `transition::Error::Approval`. Consume the approval
-   ([Run the approved operation](operation-approval.md#run-the-approved-operation)), and call it again with this scope.
+   `auth.hold(&mut scope, operation, request, &unit, cost, deadline, approval).await?` charges the cost and gives a
+   `Hold`. `deadline` is `DEADLINE_DEFAULT` (60 seconds), or at most `DEADLINE_MAX` (300 seconds). `hold.deadline` is
+   never after the end of the window of the budget or of the scope. It is the time since the Unix epoch, in whole
+   seconds. `approval` is `None`, or `Some((&instance, &approved))`: the instance that the agent names, and the
+   [typed operation](operation-approval.md#declare-a-type-of-operation) that you execute. An operation that needs an
+   approval consumes it in the commit of the hold, and refuses with `transition::Error::Approval` without one.
 3. When `hold.settlement` is `Open`, run one transaction of your store: check `hold.deadline` by your own clock with
    its bound, and write the effect and your receipt. Keep the facts of the hold in the receipt: `operation`, `agent`,
    `owner`, `revision`, `policy`, `approver`, `unit`, `amount`, and `deadline`. After its settlement, the hold stays
@@ -317,7 +331,8 @@ charge, and the budget stays as strict as the effects.
 ```rust
 use rsauthnz::grant::{DEADLINE_DEFAULT, Refusal};
 
-let hold = auth.hold(&mut scope, operation.clone(), request, &unit, cost, DEADLINE_DEFAULT).await?;
+let approval = instance.as_ref().map(|instance| (instance, &approved));
+let hold = auth.hold(&mut scope, operation.clone(), request, &unit, cost, DEADLINE_DEFAULT, approval).await?;
 // For an open hold, the application checks `hold.deadline` and commits the release and its receipt in one transaction.
 // Else it commits a refusal under the key of the receipt.
 if release_committed(&hold) {
@@ -337,8 +352,9 @@ if release_committed(&hold) {
   `None`. A hold that arrives later counts nothing, and its `settlement` is `Voided`.
 - **A repeated call gives the first outcome.** A second `auth.hold`, `auth.capture`, or `auth.void` of one operation
   gives the same hold with its current settlement, also when the first hold took the last units or the approval. A
-  capture after a void, or a void after a capture, refuses with `Error::Settled`. Another request with the same
-  identity refuses with `transition::Error::Reuse`.
+  capture after a void, or a void after a capture, refuses with `Error::Settled`. Another request, or another approved
+  operation, with the same identity refuses with `transition::Error::Reuse`. So give the approval again in a repeated
+  call.
 - **A lost reply is an unknown outcome.** `auth.hold_outcome(&operation).await?` gives the hold and its
   `settlement` (`Open`, `Captured`, or `Voided`), or `None`.
 - **A hold that no one settles stays open.** It counts until the window ends, and each acknowledgement that covers it
@@ -373,26 +389,35 @@ proposal, or no proposal after an earlier settlement. After a void with no hold,
 `grant::hold::read(store, &operation, limits)` reads a hold. `grants.ack(store, owner, agent, now)` gives the `Ack` of
 a revocation or a change of the grant of `agent`, or of a stop with `None`.
 
-#### Hold from a backend in another process
+### Check and hold from a backend in another process
 
-A backend that does not run `Auth`, such as the backend of an application on a managed service, calls `POST /holds`
+A backend that does not run `Auth`, such as the backend of an application on a managed service, calls `POST /backend`
 of the [HTTP binding](http-binding.md). It forwards the signed request of the agent as it received it: the method,
-the target, each header, and the body. The route verifies the signature of the agent and takes its replay record, as
-the route of the application does. So a backend cannot spend the budget of an agent with no request of that agent, and
-a request whose signed parts changed refuses.
+the target, each header, and the SHA-256 digest of the body. The body stays at the backend, so an upload can have any
+size. The route verifies the signature of the agent and takes its replay record, as the route of the application does.
+So a backend cannot spend the budget of an agent with no request of that agent, and a request whose signed parts
+changed refuses.
+
+| Call | Use | Answer |
+| --- | --- | --- |
+| `["check", method, target, headers, digest, action, resource]` | A route that holds nothing, such as a read. It refuses an action that the owner limits, as `routes.agent` does | `{"agent","owner","revision"}` |
+| `["precheck", …]` with the same members | A request that comes before its operation, such as an upload. It admits a limited action, and serves no limit: the hold of the operation does | `{"agent","owner","revision"}` |
+| `["hold", …, operation, unit, cost, deadline, approval]` after the same members | The operation: the hold of its cost, for `deadline` seconds | The hold |
+| `["capture", operation]`, `["void", operation, refusal]` | The settlement after your commit | The hold, or `null` for a void of no hold |
+| `["lookup", operation]` | The outcome after a lost answer | The hold, or `null` |
 
 1. Configure `Builder::assertions` and `Builder::workloads`, as for the keys of session assertions. The backend has a
    workload credential for the assertion audience.
-2. Encode the call as CBOR: `["hold", method, target, headers, body, action, resource, operation, unit, cost,
-   deadline]`, with each header as `[name, value]` and `deadline` in seconds. The other calls are `["capture",
-   operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
+2. Encode the call as CBOR, with each header as `[name, value]`. `approval` is `null`, or `[instance, form]`: the text of
+   the instance that the agent names, and `approved.form()` of the typed operation that you execute. The site declares
+   its type.
 3. Sign a proof of possession with the key of the credential over `rsauthnz::auth::call_challenge(&call)`. The proof
    serves only that call.
-4. Send `[credential, proof, call]` as `application/cbor`, at most 64 KiB. For `cbor::encode`, set `limits.bytes` and
-   `limits.string_bytes` to that size. The answer is the hold as JSON, or `null` for a lookup or a void of no hold. Its
-   `revision` is the text of the stamp of the grant revision: the clock, a dot, and the identity, such as `"42.7"`.
-5. After a lost answer, send the hold again with a new signed request of the agent. The route gives the first hold of
-   the operation.
+4. Send `[credential, proof, call]` as `application/cbor`, at most 64 KiB (`routes::BACKEND_BYTES_MAX`). For
+   `cbor::encode`, set `limits.bytes` and `limits.string_bytes` to that size. The answer is JSON. Its `revision` is the
+   text of the stamp of the grant revision: the clock, a dot, and the identity, such as `"42.7"`.
+5. After a lost answer to a hold, send it again with a new signed request of the agent, and with the same approval. The
+   route gives the first hold of the operation.
 6. `400` refuses your backend: the form of its call, its credential, or its proof. No refusal of an agent has this
    status. Correct the backend, and answer the agent with `503`. Give the agent each other refusal of its request.
 
@@ -413,11 +438,15 @@ a request whose signed parts changed refuses.
 `Spent` with the `resource`, the `action`, the `start` and the `end` of the window that holds the earliest time of the
 reading, and the `sum` of its committed charges.
 
-### Paths with no charge
+### Paths that serve no limit
 
-A path that commits no charge through the store of the authority never admits an action with a budget. A JWT access
-token of the bearer bridge, and the introspection of a reference token, name no such action
-([Formats and the revocation window](bearer-bridge.md#formats-and-the-revocation-window)).
+A path that commits nothing through the store of the authority never admits an action that the owner limits with a
+budget or an approval of each operation:
+
+- `routes.agent`, `auth.agent`, and each use of a scope (`scope.enforce`) refuse with `Error::Limited`.
+- A check of an offline grant refuses with `trust::OfflineError::Online`.
+- A JWT access token of the bearer bridge, and the introspection of a reference token, name no such action
+  ([Formats and the revocation window](bearer-bridge.md#formats-and-the-revocation-window)).
 
 ## Record last use
 
@@ -558,11 +587,13 @@ records each rule, tuple, and link change with its data.
 | `agent::child_statement(&authority, &parent, &key, name, &draft)`, `agent::end_statement(&authority, &parent, &child)` | The bytes that the proof of the parent binds |
 | `agents.stop(store, &access, now, random)`, `auth.stop_agents(&access)` | `(Proposal, Plan)` of the one stop of the owner; `Error::NotEnrolled` when the owner has no agent |
 | `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now)` | The `Granted` scope of one request of the agent |
+| `routes.agent(&request, &action, &resource)`, `auth.agent(&evidence, &action, &resource)` | The same scope with `Auth`, for a path that serves no limit of the owner |
+| `routes.agent_limited(&request, &action, &resource)`, `auth.agent_limited(&evidence, &action, &resource)` | The same scope with `Auth`, for a path that charges the cost and consumes the approval |
 | `scope.enforce(store, &action, &resource, &policy, now)` | Checks the scope again at one use, such as one chunk of a stream |
 | `Budget::new(unit, limit, window)` | The budget of a permission ([Set a budget](#set-a-budget)) |
 | `scope.charge(store, &unit, cost, now)`, `auth.charge(&mut scope, &unit, cost)` | Puts the charge of the cost into the scope, after the check of the rest of the window |
 | `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner. A permission with a budget needs its charge, and an operation that needs an approval needs its consumption ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
-| `scope.hold(operation, request, deadline, now)`, `auth.hold(&mut scope, operation, request, &unit, cost, deadline)` | The hold of the budget of an operation whose effect commits in your store: `(Proposal, Hold)` of a charged scope, or the charge and the committed `Hold` ([Hold a budget](#hold-a-budget-for-an-effect-in-your-store)) |
+| `scope.hold(operation, request, deadline, now)`, `auth.hold(&mut scope, operation, request, &unit, cost, deadline, approval)` | The hold of the budget of an operation whose effect commits in your store: `(Proposal, Hold)` of a charged scope, or the charge and the committed `Hold` ([Hold a budget](#hold-a-budget-for-an-effect-in-your-store)) |
 | `auth.capture(&operation)`, `auth.void(&operation, refusal)` | The settlement of a hold by the application: the `Hold` after it |
 | `hold::settle(store, &operation, settle, actor, now, limits)` | `(Hold, Option<Proposal>)` of a capture or a void, with no proposal after an earlier one |
 | `auth.hold_outcome(&operation)`, `hold::read(store, &operation, limits)` | The `Hold` of an operation with its settlement, or `None` |
@@ -623,6 +654,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Expired` | The deadline of the grant passed, or the deadline of the scope of a request: the end of the permit of the owner or of the credential | The owner can approve a new revision, or the agent gets a new credential |
 | `Error::Audience` | The grant does not name the audience | Refuse |
 | `Error::Permission` | The grant does not name the action on the resource, or the operation of a scope is another action or resource | Refuse |
+| `Error::Limited` | The owner limits the action with a budget or an approval of each operation, and the path serves no limit: `auth.agent`, or `scope.enforce` with no charge or no approval | Refuse. A route that serves the limits calls `auth.agent_limited` |
 | `Error::Policy` | The grant binds another policy version. At a use of a scope, also a change of a record that the decision of the policy read | The owner can approve a new revision. After a changed record, check again |
 | `Error::Undecided(cause)` | The check cannot finish the decision of the policy: `Store` for an offline check that needs a record, and `Bound` for a decision over its bounds ([Decide from records of the store](authorization.md#decide-from-records-of-the-store)) | Refuse |
 | `Error::Lifetime` | The lifetime of a credential request is past 1 hour or under one second | Ask for another lifetime, or for the default |

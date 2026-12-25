@@ -15,7 +15,7 @@ grant does not name stops the agent at its next request, also in the middle of a
 The example claims no compliance with a regulation of health data.
 
 The record is on the short path: one `Auth` and its [route set](http-binding.md#the-route-set), and
-`auth.native_session` with `auth.native_agent` on the bedside port. It keeps each account, grant, and chart entry in
+`auth.native_session` with `auth.agent` on the bedside port. It keeps each account, grant, and chart entry in
 memory, so a restart of the record loses them. Its site secret and its issuer key stay in file custody in
 `.rsauthnz-health-record` in your home directory. The agent keeps its key and its identity in `.rsauthnz-ward-agent`
 in your home directory.

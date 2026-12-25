@@ -5,8 +5,50 @@ use core::time::Duration;
 use http::Request;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use rsauthnz::cose::TrustedKey;
-use rsauthnz::httpsig::{self, Checked, Draft, Error, NONCE_BYTES, Profile, Signed};
+use rsauthnz::httpsig::{self, Body, Checked, Draft, Error, NONCE_BYTES, Profile, Signed};
+use rsauthnz::limits::Limits;
 use rsauthnz::time::Reading;
+
+/// The body of the request of an agent: each type that gives its bytes, or a [`BodyDigest`].
+pub trait SignedBody {
+    /// The body, whose digest the signature covers.
+    fn covered(&self) -> Body<'_>;
+}
+
+impl<B: AsRef<[u8]>> SignedBody for B {
+    fn covered(&self) -> Body<'_> {
+        Body::Bytes(self.as_ref())
+    }
+}
+
+/// The SHA-256 digest of a body that is not in memory, such as an upload ([`Body::Digest`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BodyDigest(pub [u8; 32]);
+
+impl BodyDigest {
+    /// The digest that the `Content-Digest` field of `headers` states. Check the request with it as the body, and read
+    /// the bytes only after the check. Then compare it with the digest of the bytes before they take effect: the
+    /// signature covers only the digest.
+    ///
+    /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Field`] for a missing field or one with no valid form, and [`Error::Digest`] for one with no digest of
+    /// SHA-256.
+    pub fn stated(headers: &HeaderMap) -> Result<Self, Error> {
+        let value = headers
+            .get("content-digest")
+            .ok_or(Error::Field(httpsig::Field::ContentDigest))?;
+        httpsig::content_digest(value.as_bytes(), &Limits::default()).map(Self)
+    }
+}
+
+impl SignedBody for BodyDigest {
+    fn covered(&self) -> Body<'_> {
+        Body::Digest(self.0)
+    }
+}
 
 /// The draft of the signature of the request `request` of an agent by its key `key`, the `cnf` key of `credential`,
 /// as [`Draft::new`] gives it. Custody signs `draft.to_be_signed()`, and [`Draft::finish`] gives the fields that
@@ -17,7 +59,7 @@ use rsauthnz::time::Reading;
 /// # Errors
 ///
 /// Each error of [`Draft::new`].
-pub fn signature_draft<B: AsRef<[u8]>>(
+pub fn signature_draft<B: SignedBody>(
     key: &TrustedKey,
     credential: &[u8],
     request: &Request<B>,
@@ -50,7 +92,7 @@ pub fn add_signature(headers: &mut HeaderMap, signed: &Signed) {
 /// # Errors
 ///
 /// Each error of [`Profile::verify`].
-pub fn verify_signature<B: AsRef<[u8]>>(
+pub fn verify_signature<B: SignedBody>(
     profile: &Profile,
     request: &Request<B>,
     now: Reading,
@@ -68,13 +110,13 @@ fn fields(headers: &HeaderMap) -> Vec<(&str, &[u8])> {
 }
 
 /// The parts of `request` that a signature covers, with its `fields`.
-fn parts<'a, B: AsRef<[u8]>>(request: &'a Request<B>, fields: &'a [(&'a str, &'a [u8])]) -> httpsig::Request<'a> {
+fn parts<'a, B: SignedBody>(request: &'a Request<B>, fields: &'a [(&'a str, &'a [u8])]) -> httpsig::Request<'a> {
     let uri = request.uri();
     httpsig::Request {
         method: request.method().as_str(),
         path: uri.path(),
         query: uri.query(),
         fields,
-        body: request.body().as_ref(),
+        body: request.body().covered(),
     }
 }

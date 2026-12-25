@@ -12,6 +12,7 @@ use rsauthnz::agent::{
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
+use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{self, Ack, Allowance, Approval, Budget, Draft, Listed, Permission, Spent, Window};
 use rsauthnz::id::{Action, Audience, Id, Kind, Resource};
 use rsauthnz::jose::dpop::{self, Proof};
@@ -29,7 +30,7 @@ use crate::bridge::{
     RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
     token_error,
 };
-use crate::{Problem, json as json_reply, machine_json, verify_signature, waiting};
+use crate::{Problem, SignedBody, json as json_reply, machine_json, verify_signature, waiting};
 
 /// The path of the approval page of an agent, which the application serves: the agent opens it with its user code.
 pub const AGENT_PAGE: &str = "/agent";
@@ -82,7 +83,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// comes as a bearer token, or with the `DPoP` scheme and a DPoP proof of the key that binds it (RFC 9449), which
     /// the check takes for the method of the request and the origin of the site with the path. The replay insert of a
     /// signature or a proof comes first. Call it before the work of the route, also before an effect outside the
-    /// store.
+    /// store. The request of an upload that is not in memory has a [`BodyDigest`](crate::BodyDigest) as its body.
+    ///
+    /// It refuses an action that the owner limits with a budget or an approval of each operation, because a route that
+    /// does not serve the limit would ignore it. A route that serves both calls [`Self::agent_limited`].
     ///
     /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks of the signature, the token, or the proof,
     /// the replay insert, and the reads of the grant.
@@ -93,12 +97,39 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// with a DPoP proof that refuses or a token that binds another key: its response names the resource metadata of
     /// the site. [`Problem::Busy`] if the store has no room for the record of a proof now. The [`Problem`] of each
     /// other refusal.
-    pub async fn agent<B: AsRef<[u8]>>(
+    pub async fn agent<B: SignedBody>(
         &self,
         request: &Request<B>,
         action: &Id<Action>,
         resource: &Id<Resource>,
     ) -> Result<Granted, Problem> {
+        let evidence = self.evidence(request).await?;
+        self.auth.agent(&evidence, action, resource).await.map_err(problem)
+    }
+
+    /// The scope of [`Self::agent`], also for an action that the owner limits. The route charges the cost of the operation
+    /// and consumes its approval, or takes a hold ([`Auth::agent_limited`](rsauthnz::auth::Auth::agent_limited)).
+    ///
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks and the reads of [`Self::agent`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::agent`], other than for a limited action.
+    pub async fn agent_limited<B: SignedBody>(
+        &self,
+        request: &Request<B>,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Problem> {
+        let evidence = self.evidence(request).await?;
+        self.auth
+            .agent_limited(&evidence, action, resource)
+            .await
+            .map_err(problem)
+    }
+
+    /// The evidence of the agent of `request`: its signature or its token.
+    async fn evidence<B: SignedBody>(&self, request: &Request<B>) -> Result<Evidence, Problem> {
         if let Some(token) = dpop_token(request) {
             // The URI of the request is the origin of the site and the path: a proxy can change the authority.
             let uri = format!("{}{}", self.auth.relying_party().origin(), request.uri().path());
@@ -108,7 +139,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 .ok_or(dpop::Error::Malformed)
                 .and_then(|text| Proof::check(text, method, &uri, Some(token), self.auth.now(), &mut budget));
             let proof = proof.map_err(|_| Problem::Unauthorized { token: true })?;
-            let checked = self.auth.dpop_agent(token, &proof, action, resource).await;
+            let checked = self.auth.dpop_agent(token, &proof).await;
             return checked.map_err(|error| match error {
                 auth::Error::Bridge(bridge::Error::ProofBusy) => Problem::Busy,
                 auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
@@ -116,7 +147,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             });
         }
         if let Some(bearer) = bearer_token(request) {
-            let checked = self.auth.bearer_agent(bearer, action, resource).await;
+            let checked = self.auth.bearer_agent(bearer).await;
             return checked.map_err(|error| match error {
                 auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
                 error => problem(error),
@@ -135,7 +166,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             }
             checked => checked?,
         };
-        self.auth.signed_agent(checked, action, resource).await.map_err(problem)
+        self.auth.signed_agent(checked).await.map_err(problem)
     }
 
     /// A new enrollment request of a local agent: the device authorization response.

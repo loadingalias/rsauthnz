@@ -473,9 +473,9 @@ impl Operation {
         })
     }
 
-    /// The operation of the canonical form `form` of a record, whose type has the descriptor `descriptor`, or `None`
-    /// for bytes that are not the forms of a valid operation of that type.
-    pub(super) fn parse(form: &[u8], descriptor: &[u8]) -> Option<Self> {
+    /// The operation of the canonical form `form`, whose type `declared` gives for its identifier and its version, or
+    /// `None` for bytes that are not the form of a valid operation of that type.
+    pub(crate) fn parse(form: &[u8], declared: impl FnOnce(Id<OperationType>, u64) -> Option<Type>) -> Option<Self> {
         let value = cbor::decode(form, Limits::default()).ok()?;
         let Value::Array(items) = &value else {
             return None;
@@ -490,7 +490,7 @@ impl Operation {
         else {
             return None;
         };
-        let kind = Type::parse(Id::from_cbor(id).ok()?, *version, descriptor)?;
+        let kind = declared(Id::from_cbor(id).ok()?, *version)?;
         (kind.digest == **digest).then_some(())?;
         let values = values
             .iter()

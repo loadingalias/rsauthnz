@@ -162,7 +162,7 @@ the tuple of another person stops no grant.
 | `auth.check(&evidence, &action, &resource).await` | The check of a person or a workload. It gives the `Checked` scope |
 | `auth.enforce(&scope, &action, &resource).await` | Each use of the scope. It reads the records of the decision again, and refuses after a change of one |
 | `scope.gate(&mut proposal)` | Adds the records of the decision to the reads of a commit |
-| `routes.agent(&request, &action, &resource).await` | The check of the request of an agent, with no change ([Check each request](grants.md#check-each-request)) |
+| `routes.agent(&request, &action, &resource).await`, `routes.agent_limited(…)` | The check of the request of an agent, with no change ([Check each request](grants.md#check-each-request)) |
 
 A grant keeps only the actions that its owner holds at its issue. Each request of the agent asks the policy for its
 owner again, so the agent loses an action when its owner loses the relation.

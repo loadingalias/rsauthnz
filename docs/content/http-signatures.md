@@ -59,7 +59,8 @@ signatures: the signatures of RFC 9421 Appendix B.2.6 and B.3 verify over their 
   ([Get an agent credential](grants.md#get-an-agent-credential)). The agent key is in custody ([Custody](custody.md)).
 - At the server: the public key of the issuer of the authority, and the audience of the server, such as `acme:api`.
 - The body of the request in memory, which the framework read within its body limit. The content digest needs each
-  byte of the body before the operation runs.
+  byte of the body before the operation runs. For a body that is too large for memory,
+  [check the upload before you read it](#check-an-upload-before-you-read-it).
 - The store of the authority of the server, which is the replay store of its audience ([The replay
   store](#the-replay-store)). Each server of the audience uses the same store.
 
@@ -104,6 +105,9 @@ A host with no `http` values builds an `httpsig::Request`: the method, the path,
 a value, and the body. The agent signs it with `httpsig::Draft::new`, and the server verifies it with
 `profile.verify(&request, now)`.
 
+With `Auth`, `routes.agent(&request, &action, &resource).await?` does steps 2 and 3 in one call
+([Check each request](grants.md#check-each-request)).
+
 `verify` runs each cheap check first. The two signature checks come last: the credential, then the request, each with
 its own budget of `Limits::signature_checks`. A request that fails a check inserts no replay record, so a forged
 request takes no room in the share of the agent. A handler that returns `Result<Response<Vec<u8>>, Problem>` converts
@@ -116,6 +120,19 @@ evidence, and the proposal of a `Pending` scope holds the insert. Select the pat
 - A request whose effects are all in its commit calls `check_agent`. Its commit refuses a repetition.
 - A request with an effect outside the store, such as a call to another service, calls `accept` before that effect.
   The insert is then complete, so its proposal from `authz::check_agent` needs no replay insert.
+
+### Check an upload before you read it
+
+The signature covers the digest of the body, not the bytes. So a server can refuse an upload before it reads the body:
+
+1. Take the digest that the request states: `let digest = rsauthnz_http::BodyDigest::stated(request.headers())?`.
+2. Check the request with the digest in place of the body: `routes.agent(&request, &action, &resource).await?`, or
+   `verify_signature`, with a `Request<BodyDigest>` of the same method, target, and fields.
+3. Read the body with a limit into a temporary place, and compute its SHA-256 digest.
+4. Compare it with `digest.0` before the bytes take effect. Refuse the upload when they differ: the agent did not sign
+   these bytes.
+
+A host with no `http` values gives `httpsig::Body::Digest` of `httpsig::content_digest(value, &limits)?`.
 
 ## The replay store
 
@@ -226,6 +243,7 @@ The caller can submit the signed request for verification again while its window
 | `httpsig::Profile::new(credential_profile)` | The verifier of the audience of the credential profile |
 | `profile.with_window(window_max, skew)` | The verifier with another window and skew |
 | `rsauthnz_http::verify_signature(&profile, &request, now)` | The `httpsig::Checked` signature of an `http::Request` |
+| `rsauthnz_http::BodyDigest::stated(&headers)`, `httpsig::content_digest(value, &limits)` | The digest of the body that `Content-Digest` states, for the check of an upload |
 | `profile.verify(&request, now)` | The `httpsig::Checked` signature of an `httpsig::Request` |
 | `checked.accept(store).await` | The `Evidence` of the agent, after the replay insert |
 | `checked.check_agent(&grants, store, &action, &resource, &policy, now).await` | The `httpsig::Pending` scope of a request that commits |
@@ -234,7 +252,7 @@ The caller can submit the signed request for verification again while its window
 
 The cost class of a draft is `Parse`, and of `finish` and a verification is `Verify`
 ([Admit rsauthnz work](admission.md)). A draft makes one SHA-256 digest of the body. A verification makes one SHA-256
-digest of the body and two composite signature checks. `accept` is one replay insert, of the class `Mutate`.
+digest of a body in memory and two composite signature checks. `accept` is one replay insert, of the class `Mutate`.
 `check_agent` is one keyed read of the replay floor and the check of `authz::check_agent`, of the class `Verify`.
 `propose` is of the class `Parse`. A proposal that cannot take the replay insert, for example at
 `Limits::dependencies`, refuses with its `transition::Error`.

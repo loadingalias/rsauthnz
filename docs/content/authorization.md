@@ -256,7 +256,8 @@ agent never asserts its own owner.
    A signed request that commits a transition does step 2 with `checked.check_agent`, so its proposal holds the
    replay insert.
 2. Call `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now).await`. It gives a
-   `Granted` scope, or a `grant::Failure`.
+   `Granted` scope, or a `grant::Failure`. With `Auth`, call `routes.agent` or `auth.agent`
+   ([Check each request](grants.md#check-each-request)).
 3. At each use, call `scope.enforce(store, &action, &resource, &policy, now).await`. For a streamed response, call it
    before each chunk. To show the last use on the active-access page, note the scope after the check
    ([Record last use](grants.md#record-last-use)).
@@ -299,11 +300,12 @@ earliest of the grant deadline, the end of the permit of the owner, and the end 
 threshold. `needs_approval()` says whether the operation needs an approval of the owner.
 
 `Granted::enforce` keeps no copy of the state. It refuses another action or resource with `Permission`, another
-policy version with `Policy`, and a time at or after the deadline with `Expired`. Then it reads the identity, the
-grant, and each record of the decision of the policy again with one `Store::read_keys`. It refuses with `NotEnrolled`
-after a revocation of the agent, `Key` after a rotation, `NoGrant` after a revocation of the grant, `Revision` after a
-change, and `Policy` after a change of a record of the decision. Thus pending work and a streamed response stop at
-their next use.
+policy version with `Policy`, and a time at or after the deadline with `Expired`. It refuses with `Limited` when the
+owner limits the action with a budget or an approval, and the scope holds no charge or no approval of its operation.
+Then it reads the identity, the grant, and each record of the decision of the policy again with one
+`Store::read_keys`. It refuses with `NotEnrolled` after a revocation of the agent, `Key` after a rotation, `NoGrant`
+after a revocation of the grant, `Revision` after a change, and `Policy` after a change of a record of the decision.
+Thus pending work and a streamed response stop at their next use.
 
 `Granted::propose` gives a proposal whose audit names the agent as its actor, its owner as a separate field
 ([Audit and outcome records](storage.md#audit-and-outcome-records)), and the action of the scope. Its request is

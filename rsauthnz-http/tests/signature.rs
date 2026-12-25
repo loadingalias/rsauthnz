@@ -14,12 +14,13 @@ use rsauthnz::id::Id;
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz_http::{add_signature, signature_draft, verify_signature};
+use rsauthnz_http::{BodyDigest, add_signature, signature_draft, verify_signature};
 
 /// The agent signs a change with an absolute target, and the server receives it with an origin-form target and `Host`
 /// over HTTP/1.1, and with the authority of its target over HTTP/2. Each verifies. A proxy that sends the name of the
 /// upstream as `Host`, as nginx does by default, or another authority, or no `Host`, changes no covered part, so the
-/// request verifies too. Another query refuses.
+/// request verifies too. Another query refuses. The server can check an upload before it reads the body: the digest that
+/// the request states verifies in place of the bytes, and a digest that the agent did not sign refuses.
 #[test]
 fn a_signed_request_verifies_over_each_http_version_and_after_a_proxy_changes_its_authority() {
     let now = Reading::new(
@@ -90,6 +91,14 @@ fn a_signed_request_verifies_over_each_http_version_and_after_a_proxy_changes_it
     for request in &proxied {
         let _checked = verify_signature(&profile, request, now).expect("a check");
     }
+    let digest = BodyDigest::stated(http1.headers()).expect("a digest");
+    assert_eq!(digest.0, rscrypto::Sha256::digest(&body));
+    let _checked = verify_signature(&profile, &http1.map(|_| digest), now).expect("a check");
+    let mut altered = http2.map(|_| BodyDigest([0; 32]));
+    assert_eq!(verify_signature(&profile, &altered, now).err(), Some(Error::Digest));
+    let stated = format!("sha-256=:{}=:", "A".repeat(43));
+    altered.headers_mut().insert("content-digest", stated.parse().unwrap());
+    assert_eq!(verify_signature(&profile, &altered, now).err(), Some(Error::Signature));
     let other_path = received("/repos/repo-x/labels?ref=dev", Version::HTTP_11, &["api.example"]);
     assert_eq!(
         verify_signature(&profile, &other_path, now).err(),

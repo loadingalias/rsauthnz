@@ -36,6 +36,20 @@ impl<S: Store + Journal + Clone> Auth<S> {
         found.ok_or(approval::Error::Type)
     }
 
+    /// The operation of the canonical form `form` ([`Operation::form`]) of a declared type, such as the one that a backend
+    /// in another process executes.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). The search of [`Self::operation_type`], and one decoding.
+    ///
+    /// # Errors
+    ///
+    /// [`approval::Error::Type`] for bytes that are not the form of an operation of a type that the site declares with the
+    /// same version and the same descriptor.
+    pub fn operation(&self, form: &[u8]) -> Result<Operation, approval::Error> {
+        let declared = |id, version| self.operation_type(&id, version).ok().cloned();
+        Operation::parse(form, declared).ok_or(approval::Error::Type)
+    }
+
     /// The address of the approval page ([`Builder::approval_page`](super::Builder::approval_page)). The owner opens it
     /// with `?instance=` and the text of the identity of an instance, and `&instance=` for each other one of a set, or
     /// with `?request=` and the text of the identity of a grant request.

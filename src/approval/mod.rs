@@ -306,7 +306,8 @@ impl Request {
             action: id(action)?,
             resource: id(resource)?,
             expires: Duration::from_secs(*expires),
-            operation: Operation::parse(operation, descriptor).ok_or(Error::Form)?,
+            operation: Operation::parse(operation, |id, version| Type::parse(id, version, descriptor))
+                .ok_or(Error::Form)?,
         })
     }
 }

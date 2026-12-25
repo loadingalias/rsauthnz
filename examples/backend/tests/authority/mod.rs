@@ -1,6 +1,6 @@
 //! A workload authority for the tests of a backend: its store and commit driver, its issuer key, the root of its
-//! snapshots, and the credentials of its workloads. The journey of the backend example and the hold routes of
-//! `rsauthnz-http` share it.
+//! snapshots, and the credentials of its workloads. The journey of the backend example and the tests of the backend
+//! route of `rsauthnz-http` share it.
 
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -44,7 +44,6 @@ const FRESHNESS: Freshness = Freshness {
     retry: Duration::from_secs(60),
 };
 
-/// The output of a future of the memory binding and of the route set in process, which is ready at its first poll.
 /// The authority of the snapshots, and the authority that issues the workload credentials.
 fn domain() -> Id<Authority> {
     id("trust")

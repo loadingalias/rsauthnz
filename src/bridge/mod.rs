@@ -24,8 +24,9 @@
 //! as `client_id`, and the granted resource actions in `authorization_details`. That verifier has no store, so its
 //! residual revocation window is the lifetime of the token. The bridge issues no ID token and runs no federation.
 //!
-//! A JWT or a reference token names no action with a budget ([`grant::Budget`]): its resource server commits no charge
-//! through the store of the authority. Only a native token, which the application checks, names such an action.
+//! A JWT or a reference token names no action with a budget ([`grant::Budget`]) or an approval mark
+//! ([`grant::Approval`]): its resource server commits no charge and consumes no approval through the store of the
+//! authority. Only a native token, which the application checks, names such an action.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -727,10 +728,10 @@ fn id<K: IdKind>(text: &str) -> Option<Id<K>> {
 }
 
 /// The permissions of `permissions` that a token of `format` names. A native token names each one: the application
-/// checks it and commits each charge through the store of the authority. A JWT or a reference token names only those
-/// with no budget: its resource server commits no charge there.
+/// checks it, and commits each charge and each approval through the store of the authority. A JWT or a reference token
+/// names only those with no budget and no approval mark: its resource server commits nothing there.
 fn named(permissions: &[Permission], format: Format) -> Vec<Permission> {
-    let named = |permission: &&Permission| format == Format::Native || permission.budget.is_none();
+    let named = |permission: &&Permission| format == Format::Native || !permission.limited();
     permissions.iter().filter(named).cloned().collect()
 }
 

@@ -291,18 +291,21 @@ impl Granted {
     /// algorithm, or a change of a record of the decision then stops the work at its next use. The scope keeps no copy of
     /// the state, so each call reads it from one store state ([`Store::read_keys`]).
     ///
+    /// A use of an action that the owner limits needs the charge ([`Self::charge`]) and the approval
+    /// ([`Approvals::consume`](crate::approval::Approvals::consume)) of its operation in the scope, as a commit does.
+    ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of four keys and of the keys of the decision. A
     /// child adds one read of the grant of each ancestor.
     ///
     /// # Errors
     ///
-    /// [`Error::Permission`] for another action or resource, [`Error::Policy`] for another policy version,
-    /// [`Error::Expired`] if `now` permits a time at or after the deadline, and [`Error::Time`] if `now` has no known
-    /// bound. [`Error::NotEnrolled`] if the identity ended or its owner stopped its agents, [`Error::Key`] if a rotation
-    /// changed it,
-    /// [`Error::NoGrant`] if the grant ended, and [`Error::Revision`] if a change replaced it. [`Error::Retired`] if
-    /// the authority retired an algorithm of the request, and [`Error::Policy`] if a record of the decision changed:
-    /// check again. [`Failure::Store`] if the read fails.
+    /// [`Error::Permission`] for another action or resource, [`Error::Limited`] for a limit of the owner that the scope
+    /// does not serve, [`Error::Policy`] for another policy version, [`Error::Expired`] if `now` permits a time at or
+    /// after the deadline, and [`Error::Time`] if `now` has no known bound. [`Error::NotEnrolled`] if the identity ended
+    /// or its owner stopped its agents, [`Error::Key`] if a rotation changed it, [`Error::NoGrant`] if the grant ended,
+    /// and [`Error::Revision`] if a change replaced it. [`Error::Retired`] if the authority retired an algorithm of the
+    /// request, and [`Error::Policy`] if a record of the decision changed: check again. [`Failure::Store`] if the read
+    /// fails.
     pub async fn enforce<S: Store>(
         &self,
         store: &mut S,
@@ -312,6 +315,7 @@ impl Granted {
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
         (*action == self.action && *resource == self.resource).ok_or(Error::Permission)?;
+        self.ready().map_err(|_| Error::Limited)?;
         (*policy.version() == self.policy).ok_or(Error::Policy)?;
         (now.latest()? < self.deadline).ok_or(Error::Expired)?;
         let joined = [&self.identity.0, &self.grant.0, &self.retired.0, &self.anchor.0];
@@ -399,6 +403,14 @@ impl Granted {
         Ok(())
     }
 
+    /// Refuses a scope that does not serve each limit of the owner: a permission with a budget and no charge in the
+    /// scope, or an operation that needs an approval and no consumption in the scope.
+    pub(crate) fn ready(&self) -> Result<(), transition::Error> {
+        let budgeted = self.budget.is_some() || self.chain.iter().any(|ancestor| ancestor.budget.is_some());
+        (!budgeted || !self.charges.is_empty()).ok_or(transition::Error::Cost)?;
+        (!self.needs_approval() || self.consumption.is_some()).ok_or(transition::Error::Approval)
+    }
+
     /// The proposal of an operation of the agent that commits, with the operation identity `operation` and the request
     /// `request` of the application. The audit names the agent as the actor, its owner as a separate field, and the
     /// action of the scope. The commit reads the identity, the grant, and the policy version of the check, so a
@@ -427,8 +439,7 @@ impl Granted {
         request: Value<'_>,
         now: Reading,
     ) -> Result<Proposal, transition::Error> {
-        (!self.budgeted() || !self.charges.is_empty()).ok_or(transition::Error::Cost)?;
-        (!self.needs_approval() || self.consumption.is_some()).ok_or(transition::Error::Approval)?;
+        self.ready()?;
         let mut proposal = self.proposal(operation, self.action.clone(), request, now)?;
         if let Some(consumption) = &self.consumption {
             consumption.apply(&mut proposal)?;
@@ -515,11 +526,6 @@ impl Granted {
     #[must_use]
     pub fn cost(&self) -> Option<u64> {
         self.charges.first().map(|charge| charge.cost)
-    }
-
-    /// Whether a grant of the chain has a budget of the permission, so each operation states its cost.
-    fn budgeted(&self) -> bool {
-        self.budget.is_some() || self.chain.iter().any(|ancestor| ancestor.budget.is_some())
     }
 
     /// The proposal of [`Self::propose`] whose audit names `action`, such as the approval request of the operation.

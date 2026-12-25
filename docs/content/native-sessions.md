@@ -23,13 +23,13 @@ The credential is the one that the agent gets from `/agents/credential` for the 
 
    ```rust
    let session = auth.native_session(challenge, &Tls(&server), &credential, &signature).await?;
-   let granted = auth.native_agent(&session, &action, &resource).await?;
+   let granted = auth.agent(session.evidence(), &action, &resource).await?;
    ```
 
 `native_session` refuses with `auth::Error::Credential` for a credential that does not verify, and with
 `auth::Error::Native` for a proof that refuses, such as a proof for another connection or after the deadline of the
 challenge. After a credential of an issuer key that this server did not load yet, it reads the issuer record once and
-checks again. `native_agent` reads the identity, the grant, and the policy at each call. A revocation, the end of the
+checks again. `agent` reads the identity, the grant, and the policy at each call. A revocation, the end of the
 grant, or a permission that the owner lost refuses the next use with `auth::Error::Grant`. To renew on the same
 connection, give `session.renewal(until, random)` to `native_session`, and keep the new session.
 [Run the native agent example](native-agent-example.md) shows a server and an agent on the bedside port of a health
@@ -91,7 +91,7 @@ connection derives nothing (`Error::Closed`). A QUIC connection has no half-clos
 before either end closes. This QUIC test and the four TLS tests pass on macOS arm64, and on Ubuntu 26.04 x86_64 and
 aarch64, each with glibc and with musl.
 
-`Auth::native_session` and `Auth::native_agent` run in the journeys of the native agent example on macOS arm64: an
+`Auth::native_session` and `Auth::agent` run in the journeys of the native agent example on macOS arm64: an
 open, a renewal after a change of the grant, a refusal after a revocation, and a refusal at the end of the grant. After a
 routine rotation of the issuer key, a server that has not read the new record opens a session with a credential of the
 new key.

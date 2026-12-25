@@ -1,8 +1,10 @@
 //! The holds of a budget for an operation whose effect commits in a store of the application ([`crate::grant::hold`]).
 
+use alloc::vec;
 use core::time::Duration;
 
 use super::{Auth, Error, site_id};
+use crate::approval::{InstanceId, Operation};
 use crate::authz::Granted;
 use crate::cbor::Value;
 use crate::grant;
@@ -21,8 +23,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// of the hold in its receipt. Then settle the hold with [`Auth::capture`] or [`Auth::void`], also after a crash: the
     /// hold stays open until then, and each revocation that covers it waits.
     ///
-    /// An operation that needs an approval of the owner refuses with [`transition::Error::Approval`]. Consume the
-    /// approval ([`Auth::approval_consume`]), and call it again with the same scope.
+    /// `approval` is the instance that the agent names, with the typed operation that the application builds from its own
+    /// inputs. The hold consumes the approval ([`Auth::approval_consume`]) when the operation needs one, and it refuses
+    /// without one. The request of the hold then includes the typed operation, so its identity serves no other one.
     ///
     /// Commit the effect only for a hold whose settlement is [`Settlement::Open`]. A repeated call for the same request
     /// gives the hold of the first one with its current settlement, also when that hold took the last units or the
@@ -30,15 +33,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// reply is an unknown outcome: call it again, or look the hold up with [`Auth::hold_outcome`], and never hold again
     /// under another identity.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of [`Granted::charge`], one commit, and one read.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of [`Granted::charge`], one commit, and one read. An
+    /// approval adds the read of [`Auth::approval_consume`].
     ///
     /// # Errors
     ///
     /// [`Error::Grant`] for each refusal of [`Granted::charge`] and [`Granted::hold`], such as [`grant::Error::Spent`].
+    /// [`Error::Approval`] for each refusal of [`Auth::approval_consume`], such as the approval of another operation.
     /// [`Error::Transition`] with [`transition::Error::Reuse`] when another request has the identity, and with
     /// [`transition::Error::Voided`] after a void with no hold when the budget has no room. The errors of [`Auth::slot`]
     /// and [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent operation of the window.
     /// [`Error::Store`] if a read fails.
+    #[expect(clippy::too_many_arguments, reason = "each argument is one fact of the hold")]
     pub async fn hold(
         &self,
         scope: &mut Granted,
@@ -47,10 +53,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
         unit: &Id<Unit>,
         cost: u64,
         deadline: Duration,
+        approval: Option<(&InstanceId, &Operation)>,
     ) -> Result<Hold, Error<<S as Store>::Error>> {
         let now = self.now();
-        let charged = self.charge(scope, unit, cost).await;
-        match charged.and_then(|()| Ok(scope.hold(operation.clone(), request.clone(), deadline, now)?)) {
+        let mut checked = self.charge(scope, unit, cost).await;
+        let mut request = request;
+        if let Some((instance, approved)) = approval {
+            request = Value::Array(vec![request, Value::Bytes(approved.form())]);
+            if checked.is_ok() && scope.needs_approval() {
+                checked = self.approval_consume(scope, instance, approved).await;
+            }
+        }
+        match checked.and_then(|()| Ok(scope.hold(operation.clone(), request.clone(), deadline, now)?)) {
             Ok((proposal, hold)) => {
                 let committed = self.take(None, now).await?.commit(proposal, Plan::default(), now).await;
                 // The void came before the hold, which thus counts nothing.
@@ -62,7 +76,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             }
             // The first hold of a repeated call can have taken the last units or the approval. It committed before the
             // read that refused, so a lookup after the refusal finds it, also when the two calls ran at the same time.
-            Err(Error::Grant(refused)) => {
+            Err(refused @ (Error::Grant(_) | Error::Approval(_))) => {
                 let first = self.store().outcome(&operation).await.map_err(Error::Store)?;
                 let repeated = scope.proposal(operation.clone(), scope.action().clone(), request, now)?;
                 if let Outcome::Refused(error) = first.ok_or(refused)?.answer(repeated.operation()) {

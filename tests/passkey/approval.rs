@@ -1011,7 +1011,8 @@ fn after_a_restore_the_agent_asks_again() {
 /// Contract: with a threshold, an operation whose cost is over it needs an approval of the owner, and the cost is the
 /// value of the cost field of its type. The approval binds the cost: an approval of one cost does not serve an
 /// operation of another cost, and the charge of the operation is the cost field of the approved operation. An operation
-/// at the threshold or under it needs no approval.
+/// at the threshold or under it needs no approval. A use of the scope with no commit, such as a streamed response, also
+/// refuses until the scope holds the charge and the approval that its owner asks for.
 #[test]
 fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
     let above = Permission {
@@ -1019,8 +1020,11 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
         ..super::budgets::pay(1_000, Window::Grant)
     };
     let mut grantor = Grantor::payer(above, time(3600));
+    let unpaid = grantor.check("api", "acct-1", "pay", 31).expect("a scope");
+    assert_eq!(grantor.enforce(&unpaid, 31), Err(grant::Error::Limited));
     let small = grantor.charged(50, 31).expect("a charge");
     assert!(!small.needs_approval());
+    assert_eq!(grantor.enforce(&small, 31), Ok(()));
     assert_eq!(
         grantor.ask(&small, &payment(50), MINUTE, 31).err(),
         Some(approval::Error::NotRequired)
@@ -1029,6 +1033,7 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
 
     let mut large = grantor.charged(60, 32).expect("a charge");
     assert!(large.needs_approval());
+    assert_eq!(grantor.enforce(&large, 32), Err(grant::Error::Limited));
     let operation = OperationId::new(b"pay-2").expect("an operation identity");
     assert_eq!(
         large.propose(operation, Value::Null, at(32)).err(),
@@ -1054,6 +1059,7 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
     grantor
         .consume(&mut large, &instance.id, &payment(60), 34)
         .expect("a consumption");
+    assert_eq!(grantor.enforce(&large, 34), Ok(()));
     assert!(matches!(grantor.paid(&large, "pay-2", 34), Outcome::Accepted(_)));
 }
 

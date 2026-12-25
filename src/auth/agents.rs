@@ -512,108 +512,84 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(scope.charge(&mut self.store(), unit, cost, self.now()).await?)
     }
 
-    /// The scope of the request of an agent with the HTTP message signature `checked`, for `action` on `resource`.
-    /// The replay insert of the signature comes first, so the signature serves once, and then the check of the agent,
-    /// its grant, and the authorization policy. Use it for a request that commits nothing, or whose effect is outside
-    /// the store, before that effect.
+    /// The evidence of the agent of a request with the HTTP message signature `checked`, for [`Auth::agent`]. The replay
+    /// insert of the signature comes first, so the signature serves once.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The replay insert and the reads of
-    /// [`check_agent`](authz::check_agent).
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One replay insert.
     ///
     /// # Errors
     ///
-    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Overload`] if the share of the agent key or the
-    /// replay store is full of live records ([`httpsig::Error::Full`]). [`Error::Signature`] for each other refusal of
-    /// the replay insert, or [`Error::Outcome`] with [`Recovery::Refuse`] if its outcome is unknown. [`Error::Grant`]
-    /// for each refusal of the check.
-    pub async fn signed_agent(
-        &self,
-        checked: httpsig::Checked,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
-    ) -> Result<Granted, Error<<S as Store>::Error>> {
-        let evidence = checked.accept(&mut self.store()).await.map_err(|error| match error {
+    /// [`Error::Overload`] if the share of the agent key or the replay store is full of live records
+    /// ([`httpsig::Error::Full`]). [`Error::Signature`] for each other refusal of the insert, or [`Error::Outcome`] with
+    /// [`Recovery::Refuse`] if its outcome is unknown.
+    pub async fn signed_agent(&self, checked: httpsig::Checked) -> Result<Evidence, Error<<S as Store>::Error>> {
+        checked.accept(&mut self.store()).await.map_err(|error| match error {
             httpsig::AcceptError::Refused(httpsig::Error::Full) => Error::Overload,
             httpsig::AcceptError::Refused(error) => Error::Signature(error),
             httpsig::AcceptError::Unknown(_) => Error::Outcome(Recovery::Refuse),
-        })?;
-        self.check_agent(&evidence, action, resource).await
+        })
     }
 
-    /// The scope of the request of a client agent of the bearer bridge with the access token `token`, for `action` on
-    /// `resource`. The token names the audience of the site; the check reads the current grant, so a revocation refuses
-    /// the next request.
+    /// The evidence of the client agent of the bearer bridge with the access token `token`, for [`Auth::agent`]. The
+    /// token names the audience of the site.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The check of the token and the reads of
-    /// [`check_agent`](authz::check_agent).
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, and after an unknown `kid` at most one
+    /// keyed lookup.
     ///
     /// # Errors
     ///
     /// [`Error::NoBridge`] if no resource of the bridge has the audience of the site with the native format.
-    /// [`Error::Bridge`] for a token that does not verify. [`Error::Grant`] for each refusal of the check.
-    pub async fn bearer_agent(
-        &self,
-        token: &str,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
-    ) -> Result<Granted, Error<<S as Store>::Error>> {
+    /// [`Error::Bridge`] for a token that does not verify, and [`Error::Store`] if the lookup fails.
+    pub async fn bearer_agent(&self, token: &str) -> Result<Evidence, Error<<S as Store>::Error>> {
         let now = self.now();
         let check = |loaded: &issuer::Loaded| {
             let profile = loaded.bearer.as_ref().ok_or(Error::NoBridge)?;
             let mut budget = SignatureBudget::new(&self.inner.limits);
             bridge::bearer(token, profile, now, &mut budget).map_err(Error::Bridge)
         };
-        let evidence = match check(&*self.verifiers()?) {
+        match check(&*self.verifiers()?) {
             Err(Error::Bridge(bridge::Error::Credential(error)))
                 if issuer::unknown(&error) && self.reload_issuer().await? =>
             {
-                check(&*self.verifiers()?)?
+                check(&*self.verifiers()?)
             }
-            evidence => evidence?,
-        };
-        self.check_agent(&evidence, action, resource).await
+            evidence => evidence,
+        }
     }
 
-    /// The scope of the request of a client agent of the bearer bridge with the access token `token` that a DPoP key
-    /// binds, and the DPoP proof `proof` of the request, for `action` on `resource`. The caller checked the proof for
-    /// the method and the URI of the request and for `token` ([`dpop::Proof::check`]). The token must bind the key of
-    /// the proof, and the replay insert of the proof comes before the check of the grant ([`bridge::dpop`]).
+    /// The evidence of the client agent of the bearer bridge with the access token `token` that a DPoP key binds, for
+    /// [`Auth::agent`]. The caller checked the DPoP proof `proof` of the request for its method and its URI and for
+    /// `token` ([`dpop::Proof::check`]). The token must bind the key of the proof, and the replay insert of the proof
+    /// comes first ([`bridge::dpop`]).
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of [`Auth::bearer_agent`] and one replay insert.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The check of [`Auth::bearer_agent`] and one replay insert.
     ///
     /// # Errors
     ///
     /// [`Error::NoBridge`] if no resource of the bridge has the audience of the site with the native format.
     /// [`Error::Bridge`] for a token that does not verify or binds another key, and for a proof that was used before.
-    /// [`Error::Grant`] for each refusal of the check, and [`Error::Store`] if the insert fails.
-    pub async fn dpop_agent(
-        &self,
-        token: &str,
-        proof: &dpop::Proof,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
-    ) -> Result<Granted, Error<<S as Store>::Error>> {
+    /// [`Error::Store`] if the insert fails.
+    pub async fn dpop_agent(&self, token: &str, proof: &dpop::Proof) -> Result<Evidence, Error<<S as Store>::Error>> {
         let now = self.now();
         let dpop = async |loaded: &issuer::Loaded| {
             let profile = loaded.bearer.as_ref().ok_or(Error::NoBridge)?;
             let mut budget = SignatureBudget::new(&self.inner.limits);
             Ok::<_, Error<_>>(bridge::dpop(&mut self.store(), token, proof, profile, now, &mut budget).await)
         };
-        let evidence = match dpop(&*self.verifiers()?).await? {
+        Ok(match dpop(&*self.verifiers()?).await? {
             Err(bridge::Failure::Refused(bridge::Error::Credential(error)))
                 if issuer::unknown(&error) && self.reload_issuer().await? =>
             {
                 dpop(&*self.verifiers()?).await??
             }
             evidence => evidence?,
-        };
-        self.check_agent(&evidence, action, resource).await
+        })
     }
 
     /// The native session of an agent on a TLS connection: the agent credential `credential` for the audience of the
     /// site, checked with the issuer keys of this server, and the `proof` of the agent for `challenge` on `connection`
     /// ([`Challenge::verify`]). A renewal on the same connection takes the challenge of [`Session::renewal`]. The
-    /// session holds no authority: check each action with [`Auth::native_agent`].
+    /// session holds no authority: check each action with [`Auth::agent`] and [`Session::evidence`].
     ///
     /// Bound the credential to [`credential::MAX_BYTES`](crate::credential::MAX_BYTES) and the proof to
     /// [`PROOF_BYTES_MAX`](crate::session_binding::PROOF_BYTES_MAX) before you read them from the connection.
@@ -649,22 +625,56 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .map_err(Error::Native)
     }
 
-    /// The scope of the agent of the native session `session` for `action` on `resource`, under its grant and the
-    /// authorization policy. Call it before each use on the connection: a revocation, the end of the grant, or a lost
-    /// permission of the owner refuses the next use.
+    /// The scope of the agent of `evidence` for `action` on `resource`, under its grant and the authorization policy.
+    /// Call it before the work of each request, also before an effect outside the store, and before each use on a native
+    /// connection ([`Session::evidence`]): a revocation, the end of the grant, or a lost permission of the owner refuses
+    /// the next one. It refuses an action that the owner limits with a budget or an approval of each operation, because a
+    /// path that does not serve the limit would ignore it. A path that serves both calls [`Auth::agent_limited`].
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`check_agent`](authz::check_agent).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Auth::agent_limited`], and [`Error::Grant`] with [`grant::Error::Limited`] for a limited action.
+    pub async fn agent(
+        &self,
+        evidence: &Evidence,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<Granted, Error<<S as Store>::Error>> {
+        let scope = self.agent_limited(evidence, action, resource).await?;
+        scope.ready().map_err(|_| grant::Error::Limited)?;
+        Ok(scope)
+    }
+
+    /// The scope of [`Auth::agent`], also for an action that the owner limits. The path charges the cost of the operation
+    /// that it executes ([`Auth::charge`]) and consumes its approval ([`Auth::approval_consume`]), and then commits its
+    /// proposal ([`Granted::propose`]). Or it takes a hold, which does both ([`Auth::hold`]). A proposal, a hold, and a use
+    /// of the scope ([`Granted::enforce`]) refuse without them.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`check_agent`](authz::check_agent).
     ///
     /// # Errors
     ///
     /// [`Error::NoPolicy`] with no authorization policy. [`Error::Grant`] for each refusal of the check.
-    pub async fn native_agent(
+    pub async fn agent_limited(
         &self,
-        session: &Session,
+        evidence: &Evidence,
         action: &Id<Action>,
         resource: &Id<Resource>,
     ) -> Result<Granted, Error<<S as Store>::Error>> {
-        self.check_agent(session.evidence(), action, resource).await
+        let policy = &*self.authorization().await?;
+        let mut store = self.store();
+        let check = authz::check_agent(
+            &self.inner.grants,
+            &mut store,
+            evidence,
+            action,
+            resource,
+            policy,
+            self.now(),
+        );
+        Ok(check.await?)
     }
 
     /// The resource of the bridge that is the site: its audience is [`audience`](super::audience), and its tokens have the
@@ -957,26 +967,5 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(bridge
             .introspect(&mut store, authorization, body, policy, self.now())
             .await?)
-    }
-
-    /// The check of the agent of `evidence` for `action` on `resource`, under its grant and the authorization policy.
-    async fn check_agent(
-        &self,
-        evidence: &Evidence,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
-    ) -> Result<Granted, Error<<S as Store>::Error>> {
-        let policy = &*self.authorization().await?;
-        let mut store = self.store();
-        let check = authz::check_agent(
-            &self.inner.grants,
-            &mut store,
-            evidence,
-            action,
-            resource,
-            policy,
-            self.now(),
-        );
-        Ok(check.await?)
     }
 }

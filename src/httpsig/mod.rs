@@ -114,17 +114,46 @@ pub struct Request<'a> {
     /// (RFC 9421 section 2.1).
     pub fields: &'a [(&'a str, &'a [u8])],
     /// The body.
-    pub body: &'a [u8],
+    pub body: Body<'a>,
 }
 
-// The path, the query, a field, and the body can hold a secret. Thus the output shows only the method and lengths.
+// The path, the query, a field, and the body can hold a secret. Thus the output shows only the method and the lengths.
 impl fmt::Debug for Request<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Request")
             .field("method", &self.method)
             .field("fields", &self.fields.len())
-            .field("body_len", &self.body.len())
+            .field("body", &self.body)
             .finish_non_exhaustive()
+    }
+}
+
+/// The body of a request, whose digest the signature covers.
+#[derive(Clone, Copy)]
+pub enum Body<'a> {
+    /// The bytes.
+    Bytes(&'a [u8]),
+    /// The SHA-256 digest of bytes that the caller does not hold in memory, such as an upload. A verifier takes it from
+    /// the request ([`content_digest`]), so it checks the request before it reads the bytes. Then it compares the
+    /// digest with that of the bytes before they take effect.
+    Digest([u8; 32]),
+}
+
+impl fmt::Debug for Body<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes(bytes) => write!(f, "Bytes(len {})", bytes.len()),
+            Self::Digest(_) => f.write_str("Digest"),
+        }
+    }
+}
+
+impl Body<'_> {
+    fn digest(self) -> [u8; 32] {
+        match self {
+            Self::Bytes(bytes) => crypto::sha256(bytes),
+            Self::Digest(digest) => digest,
+        }
     }
 }
 
@@ -173,7 +202,7 @@ impl Draft {
     /// The draft of the signature of `request` by the agent key `key`, the `cnf` key of `credential`. The signature has
     /// the nonce `nonce`, `created` at the whole seconds of `now.estimate()`, and `expires` `lifetime` later, in whole
     /// seconds. Make each nonce from fresh randomness of the agent, such as `rscrypto::ChaCha20Rng`. The draft
-    /// computes the content digest of the body, and it covers `content-type` when `request` has it.
+    /// covers the digest of the body, and `content-type` when `request` has it.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest of the body.
     ///
@@ -197,7 +226,7 @@ impl Draft {
             .checked_add(lifetime.as_secs())
             .filter(|&expires| expires > created && expires <= INTEGER_MAX)
             .ok_or(Error::Window)?;
-        let content_digest = format!("sha-256=:{}:", base64(&crypto::sha256(request.body)));
+        let content_digest = format!("sha-256=:{}:", base64(&request.body.digest()));
         let credential = format!(":{}:", base64(credential));
         let content_type = combined(request.fields, CONTENT_TYPE);
         let mut input = format!(r#"{LABEL}=("@method" "@path" "@query" "{CONTENT_DIGEST}""#);
@@ -475,17 +504,29 @@ fn covered(components: &[Item<'_>], content_type: bool) -> Result<(), Error> {
     (components.len() == required.len() && each).ok_or(Error::Components)
 }
 
-/// Checks that the `sha-256` member of `Content-Digest` is the SHA-256 digest of the body of `request`.
-fn digest(request: &Request<'_>, limits: &Limits) -> Result<(), Error> {
+/// The SHA-256 digest of a body that `value`, the value of its `Content-Digest` field, states ([`Body::Digest`]).
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+///
+/// # Errors
+///
+/// [`Error::Field`] with [`Field::ContentDigest`] for a value with no valid form or over `limits`, and
+/// [`Error::Digest`] for one with no digest of SHA-256.
+pub fn content_digest(value: &[u8], limits: &Limits) -> Result<[u8; 32], Error> {
     let malformed = |_| Error::Field(Field::ContentDigest);
-    let digests = field(request, CONTENT_DIGEST, Field::ContentDigest)?;
-    let digests = sf::dictionary(&digests, limits).map_err(malformed)?;
+    let digests = sf::dictionary(value, limits).map_err(malformed)?;
     let (_, member) = digests
         .iter()
         .find(|(key, _)| *key == b"sha-256")
         .ok_or(Error::Digest)?;
     let digest = bytes(member, 32).map_err(malformed)?;
-    (*digest == crypto::sha256(request.body)).ok_or(Error::Digest)
+    digest.try_into().map_err(|_| Error::Digest)
+}
+
+/// Checks that `Content-Digest` states the digest of the body of `request`.
+fn digest(request: &Request<'_>, limits: &Limits) -> Result<(), Error> {
+    let stated = content_digest(&field(request, CONTENT_DIGEST, Field::ContentDigest)?, limits)?;
+    (stated == request.body.digest()).ok_or(Error::Digest)
 }
 
 /// The bytes of `member`, a byte sequence with no parameter, if it has at most `bytes_max` bytes.

@@ -11,7 +11,7 @@ use crate::cbor::Value;
 use crate::cose::PublicKey;
 use crate::custody::Handle;
 use crate::evidence::Evidence;
-use crate::grant::{self, Approval, Grant, Grants};
+use crate::grant::{self, Grant, Grants};
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
 use crate::retire::{self, Retired};
@@ -182,7 +182,7 @@ impl Trust {
         let (permission, end) = member
             .grant
             .permission(artifact, action, resource, &decision, now, view.latest)?;
-        (permission.budget.is_none() && permission.approval == Approval::NotRequired).ok_or(OfflineError::Online)?;
+        (!permission.limited()).ok_or(OfflineError::Online)?;
         Ok(Read {
             agent: &member.grant.agent,
             owner: &member.grant.owner,

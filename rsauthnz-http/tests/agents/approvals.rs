@@ -45,7 +45,7 @@ pub(super) fn publish(release: &str, price: u64) -> String {
 }
 
 /// The publication of [`publish`], as the route of the application builds it from its own inputs.
-fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> Operation {
+pub(super) fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> Operation {
     let declared = auth
         .operation_type(&id::<OperationType>("test:publish"), 1)
         .expect("the declared type");
@@ -59,6 +59,10 @@ fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> 
 
 /// The permission of an approval of the read of `doc-1`.
 pub(super) const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:doc.read","approval":true}"#;
+
+/// The permission of the read of `doc-1` with a budget of 1000 cents of EUR, and an approval of each cost over 50.
+pub(super) const THRESHOLD: &str =
+    r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":1000,"threshold":50}}"#;
 
 impl Site {
     /// The answer to the approval request `body` of the agent with `key` and `credential`, signed with the nonce `nonce`.
@@ -187,7 +191,7 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         .expect("a request");
     let request = site.signed(&key, &credential, request, 2);
     let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-    let mut scope = ready(site.routes.agent(&request, &action, &resource)).expect("a scope");
+    let mut scope = ready(site.routes.agent_limited(&request, &action, &resource)).expect("a scope");
     let auth = site.routes.auth();
     let id = InstanceId::parse(&instance).expect("an identity");
     let changed = ready(auth.approval_consume(&mut scope, &id, &published(auth, "8", 0)));
@@ -345,16 +349,15 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
 /// Contract: through the routes, the owner grants a budget with a threshold, and the route charges the cost of each
 /// operation. An operation at the threshold commits with no approval. An operation over it asks with a typed operation
 /// whose cost field holds its cost, the review shows that field, and the approval serves the operation whose charge is
-/// that cost. A hold asks for the approval, and a repeated call gives the first hold with no second approval. The
-/// agents page gives the spent sum.
+/// that cost. The hold of that operation consumes the approval, a repeated call gives the first hold with no second
+/// approval, and another operation gets nothing under the same identity. The agents page gives the spent sum.
 #[test]
 fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with_its_cost() {
     let site = publishing("budget");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
     let key = AgentKey::new(9);
-    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":1000,"threshold":50}}"#;
-    let (_, credential) = site.granted(&mut alice, &key, budget);
+    let (_, credential) = site.granted(&mut alice, &key, THRESHOLD);
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
     let (action, resource, eur) = (
@@ -369,7 +372,7 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
             .body(Vec::new())
             .expect("a request");
         let request = site.signed(&key, &credential, request, nonce);
-        ready(site.routes.agent(&request, &action, &resource)).expect("a scope")
+        ready(site.routes.agent_limited(&request, &action, &resource)).expect("a scope")
     };
     let operation = |name: &str| OperationId::new(name.as_bytes()).expect("an operation identity");
     let (mut small, now) = (scope(1), site.now());
@@ -381,13 +384,13 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
     ready(committed).expect("the commit of the operation");
     drop(slot);
 
-    let hold = |scope: &mut Granted| {
-        let held = auth.hold(scope, operation("publish-2"), Value::Null, &eur, 60, DEADLINE_DEFAULT);
-        ready(held)
+    let hold = |scope: &mut Granted, approval| {
+        let (publication, deadline) = (operation("publish-2"), DEADLINE_DEFAULT);
+        ready(auth.hold(scope, publication, Value::Null, &eur, 60, deadline, approval))
     };
     let mut large = scope(2);
     let refused = grant::Error::Transition(transition::Error::Approval);
-    assert_eq!(hold(&mut large), Err(auth::Error::Grant(refused)));
+    assert_eq!(hold(&mut large, None), Err(auth::Error::Grant(refused)));
     assert!(large.needs_approval());
     let (_, asked) = site.ask(&key, &credential, publish("7", 60), 3);
     let instance = member(&asked, "instance");
@@ -406,10 +409,12 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
         format!(r#"{{"instances":["{instance}"]}}"#)
     );
     let id = InstanceId::parse(instance).expect("an identity");
-    ready(auth.approval_consume(&mut large, &id, &published(auth, "7", 60))).expect("a consumption");
-    let held = hold(&mut large).expect("a hold");
+    let [approved, other] = ["7", "8"].map(|release| published(auth, release, 60));
+    let held = hold(&mut large, Some((&id, &approved))).expect("a hold");
     assert!(held.approver.is_some());
-    assert_eq!(hold(&mut scope(4)), Ok(held));
+    assert_eq!(hold(&mut scope(4), Some((&id, &approved))), Ok(held));
+    let reused = Err(auth::Error::Transition(transition::Error::Reuse));
+    assert_eq!(hold(&mut scope(5), Some((&id, &other))), reused);
 
     let (status, list) = site.send(&mut alice, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);

@@ -228,6 +228,14 @@ pub struct Permission {
     pub budget: Option<Budget>,
 }
 
+impl Permission {
+    /// Whether the owner limits each operation, with a budget or with an approval, so that the operation needs a commit
+    /// through the store of the authority.
+    pub(crate) fn limited(&self) -> bool {
+        self.budget.is_some() || self.approval != Approval::NotRequired
+    }
+}
+
 /// The current window of the budget of one permission of a grant ([`Grants::list`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spent {
@@ -1522,6 +1530,10 @@ pub enum Error {
     Audience,
     /// The grant does not name the action on the resource.
     Permission,
+    /// The owner limits the action with a budget or an approval of each operation, and the path of the request serves
+    /// no such limit: [`Auth::agent`](crate::auth::Auth::agent), or a use of a scope with no charge or no approval
+    /// ([`Granted::enforce`](crate::authz::Granted::enforce)).
+    Limited,
     /// The grant binds another policy version: a relevant policy change stopped it. The owner can approve a new
     /// revision. A use of a scope also gives it after a change of a record that the decision of the policy read: check
     /// again.
@@ -1616,6 +1628,9 @@ impl fmt::Display for Error {
             Self::Expired => f.write_str("the deadline of the grant passed"),
             Self::Audience => f.write_str("the grant does not name the audience"),
             Self::Permission => f.write_str("the grant does not name the action on the resource"),
+            Self::Limited => {
+                f.write_str("the owner limits the action, and the path charges no cost or takes no approval")
+            }
             Self::Policy => f.write_str("the grant binds another policy version"),
             Self::Undecided(cause) => cause.fmt(f),
             Self::Record => f.write_str("a grant record has no valid form"),

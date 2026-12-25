@@ -175,7 +175,7 @@ fn a_server_that_has_not_read_a_rotation_opens_a_native_session_with_a_credentia
     let session = ready(auth.native_session(challenge, &Exporter, &new, &proof));
     let session = session.expect("the peer reads the record, and accepts the new key");
     let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-    ready(auth.native_agent(&session, &action, &resource)).unwrap();
+    ready(auth.agent(session.evidence(), &action, &resource)).unwrap();
 }
 
 /// Contract: after an emergency rotation through the route set, each server refuses a bearer token and an agent

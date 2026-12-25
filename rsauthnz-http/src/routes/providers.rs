@@ -136,7 +136,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         (body.len() <= oidc::API_BYTES_MAX).ok_or(Refusal::BodyBytes)?;
         let action = Id::new(PROVIDER, method).map_err(|_| refuse())?;
         let resource = Id::new(PROVIDER, issuer.id()).map_err(|_| refuse())?;
-        let scope = self.agent(request, &action, &resource).await?;
+        let scope = self.agent_limited(request, &action, &resource).await?;
         let fields = request.headers().iter();
         let fields: Vec<_> = fields
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
