@@ -40,7 +40,7 @@ pub const AGE_MAX: Duration = Duration::from_secs(60);
 pub const SKEW: Duration = Duration::from_secs(30);
 
 /// Whether a proof issued at `issued` is in the window at the latest time `latest`: not later than `latest` plus
-/// [`SKEW`], and less than [`AGE_MAX`] plus [`SKEW`] before it. The proof of a workload key request uses it too.
+/// [`SKEW`], and less than [`AGE_MAX`] plus [`SKEW`] before it. The proof of the call of a backend uses it too.
 pub(crate) fn fresh(issued: Duration, latest: Duration) -> bool {
     issued <= latest.saturating_add(SKEW) && latest < issued.saturating_add(AGE_MAX).saturating_add(SKEW)
 }

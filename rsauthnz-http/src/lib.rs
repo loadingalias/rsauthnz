@@ -16,8 +16,9 @@
 //!   ([`rsauthnz::session`]) in a cookie, with the base64url of data-independent timing.
 //! - [`machine_json`] and [`machine_cbor`] admit the JSON or CBOR body of a client that is no browser, such as an agent
 //!   ([`rsauthnz::agent`]) or a CLI, only with no cookie and no field that a browser sends.
-//! - [`signature_draft`], [`add_signature`], and [`verify_signature`] sign the request of an agent and verify it
-//!   ([`rsauthnz::httpsig`]).
+//! - [`sign_request`] and [`verify_signature`] sign the request of an agent and verify it ([`rsauthnz::httpsig`]).
+//! - [`Backend`] gives the checks and the holds of an [`Auth`](rsauthnz::auth::Auth) to an application in another
+//!   process.
 //! - [`bridge`] serves the endpoints of the bearer bridge ([`rsauthnz::bridge`]) and reads the bearer token of a
 //!   resource server.
 //!
@@ -73,6 +74,7 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod backend;
 pub mod bridge;
 mod cookie;
 mod response;
@@ -84,13 +86,14 @@ use core::fmt;
 use http::Request;
 use http::header::{AsHeaderName, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, ORIGIN};
 
+pub use backend::{Backend, Caller};
 pub use cookie::CookieName;
 pub use response::{
     Problem, RELATED_ORIGINS, TYPES, approval_component, browser_module, json, problem, redirect, related_origins,
     waiting,
 };
 pub use routes::Routes;
-pub use signature::{BodyDigest, SignedBody, add_signature, signature_draft, verify_signature};
+pub use signature::{BodyDigest, SignedBody, add_signature, sign_request, signature_draft, verify_signature};
 
 /// The site that the binding serves: its origin, the `SameSite` value of its cookies, and the address of the metadata
 /// of its protected resource, if the site is one ([`Problem::Unauthorized`]).
@@ -100,8 +103,7 @@ pub struct Site {
     origin: HeaderValue,
     same_site: SameSite,
     assertion_domain: Option<Box<str>>,
-    /// The address of the protected resource metadata of the site (RFC 9728), which the route set takes from its
-    /// bearer bridge.
+    /// The address of the metadata of the protected resource of the site ([`Site::resource`]).
     metadata: Option<Box<str>>,
 }
 
@@ -139,15 +141,18 @@ impl Site {
         })
     }
 
-    /// The site with the address `metadata` of its protected resource metadata.
-    pub(crate) fn with_metadata(mut self, metadata: Option<Box<str>>) -> Self {
-        self.metadata = metadata;
+    /// The site whose protected resource is `uri`, such as the MCP endpoint `https://app.example/mcp`. The challenge of
+    /// [`Problem::Unauthorized`] then names the metadata of the resource (RFC 9728, section 3.1): its well-known path
+    /// goes between the host and the path of `uri`. The route set takes the resource of its bridge. Set it for a
+    /// [`Backend`], whose bridge is in another process.
+    ///
+    /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+    #[must_use]
+    pub fn resource(mut self, uri: &str) -> Self {
+        let (host, path) = split_host(uri);
+        let path = if path == "/" { "" } else { path };
+        self.metadata = Some(format!("https://{host}{}{path}", bridge::RESOURCE_METADATA).into());
         self
-    }
-
-    /// The address of the protected resource metadata of the site, if the site is a protected resource.
-    pub(crate) fn metadata(&self) -> Option<&str> {
-        self.metadata.as_deref()
     }
 
     /// The site with cookies of `same_site`.
@@ -280,6 +285,12 @@ fn json_media(value: &[u8]) -> bool {
     };
     media.trim_ascii().eq_ignore_ascii_case(b"application/json")
         && parameter.is_none_or(|parameter| parameter.trim_ascii().eq_ignore_ascii_case(b"charset=utf-8"))
+}
+
+/// The host of the `https://` URI `uri` with its port, and the rest of `uri` from its path or its query.
+fn split_host(uri: &str) -> (&str, &str) {
+    let rest = uri.strip_prefix("https://").unwrap_or(uri);
+    rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()))
 }
 
 /// The origin `text` in the form that a browser sends: lowercase, with no final `/`, and with no default port. `None`

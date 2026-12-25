@@ -575,8 +575,8 @@ impl Builder {
 
     /// The workload authority of hosted agents and backends: a hosted agent enrolls with a workload credential of this
     /// library that `issuer` issued for `audience`, and a proof by its registered key ([`Workload::credential`]). A
-    /// backend in another process gets the assertion keys with a credential of `issuer` for the assertion audience
-    /// ([`Auth::backend_keys`]). The snapshots of `trust` admit the credential, so a rotation, a recovery, or a
+    /// backend in another process proves each call with a credential of `issuer` for the assertion audience
+    /// ([`Auth::backend`]). The snapshots of `trust` admit the credential, so a rotation, a recovery, or a
     /// revocation ends it at the next snapshot. `fetch` fetches a snapshot of the authority, as [`Builder::platform`]
     /// fetches a key set.
     ///
@@ -1737,10 +1737,9 @@ pub enum Error<E> {
     NoBridge,
     /// A request with a workload that the `Auth` does not trust: no platform has the issuer of its token or of the
     /// workload to approve ([`Builder::platform`]), the `Auth` has no workload authority ([`Builder::workloads`]), or the
-    /// snapshot of the authority does not admit its credential for the assertion keys of a backend
-    /// ([`Auth::backend_keys`]).
+    /// snapshot of the authority does not admit the credential of a backend ([`Auth::backend`]).
     Workload,
-    /// No fresh snapshot of the workload authority serves the assertion keys of a backend now. Ask again later.
+    /// No fresh snapshot of the workload authority serves now. Ask again later.
     Trust(crate::trust::Error),
     /// The session serves no request: it is unknown, ended, or reused, or its account is not in the directory. Clear
     /// its cookie.

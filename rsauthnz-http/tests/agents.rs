@@ -217,6 +217,15 @@ fn clock(seconds: &Arc<AtomicU64>) -> impl Fn() -> Reading + Clone + Send + Sync
 /// whose resource `MCP` is the site.
 fn builder(seed: u8, issuer: impl Custody + 'static) -> auth::Builder {
     let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");
+    let build = Auth::builder(ORIGIN, "Example")
+        .random(ChaCha20Rng::from_seed([seed; 32]))
+        .authorization(Docs { version })
+        .issuer(issuer);
+    bridged(build, MCP)
+}
+
+/// The builder `build` with a bridge whose resource `uri` is the site.
+fn bridged(build: auth::Builder, uri: &str) -> auth::Builder {
     let client = Client {
         id: CLIENT.into(),
         name: "An MCP client".into(),
@@ -224,7 +233,7 @@ fn builder(seed: u8, issuer: impl Custody + 'static) -> auth::Builder {
         jwks: None,
     };
     let resource = BridgeResource {
-        uri: MCP.into(),
+        uri: uri.into(),
         audience: auth::audience(),
         format: Format::Native,
     };
@@ -232,11 +241,7 @@ fn builder(seed: u8, issuer: impl Custody + 'static) -> auth::Builder {
         name: "doc.read".into(),
         action: id("test:doc.read"),
     };
-    Auth::builder(ORIGIN, "Example")
-        .random(ChaCha20Rng::from_seed([seed; 32]))
-        .authorization(Docs { version })
-        .issuer(issuer)
-        .bridge(vec![client], vec![resource], vec![scope])
+    build.bridge(vec![client], vec![resource], vec![scope])
 }
 
 /// The directory of the custody of the site `name` of this process.
@@ -1338,6 +1343,9 @@ mod hosted;
 mod approvals;
 #[path = "agents/holds.rs"]
 mod holds;
+
+#[path = "agents/backend.rs"]
+mod backend;
 
 #[path = "agents/mcp.rs"]
 mod mcp;

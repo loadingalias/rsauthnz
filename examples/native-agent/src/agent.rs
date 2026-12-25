@@ -12,15 +12,12 @@ use std::path::Path;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, header};
 use rsauthnz::auth;
-use rsauthnz::cose::{Key, PublicKey, TrustedKey};
-use rsauthnz::credential::ProofDraft;
-use rsauthnz::crypto::Algorithm;
+use rsauthnz::credential::prove;
 use rsauthnz::custody::Custody as _;
 use rsauthnz::grant;
 use rsauthnz::id::{Agent as AgentId, Id};
-use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::session_binding::to_be_signed;
-use rsauthnz_http::{add_signature, signature_draft};
+use rsauthnz_http::sign_request;
 use rsauthnz_rsnetwork::Tls;
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
@@ -385,28 +382,6 @@ impl Agent {
         &self.id
     }
 
-    /// The key of the agent, which verifies its proofs and signatures.
-    fn trusted(&self) -> Result<TrustedKey, Error> {
-        let public = self.keys.handle.public_key();
-        let public = public
-            .as_slice()
-            .try_into()
-            .map_err(|_| "the agent key is not a composite key")?;
-        let key = Key {
-            kid: None,
-            alg: None,
-            public: PublicKey::MlDsa65EcdsaP256(public),
-        };
-        Ok(TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key)?)
-    }
-
-    /// The signature of `message` by the agent key in custody.
-    async fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
-        let Keys { custody, handle } = &self.keys;
-        let signature = custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random);
-        Ok(signature.await?)
-    }
-
     /// The credential of the agent under its grant, which the record gives for a proof by the current key. It lives at
     /// most 15 minutes, and never past the end of the grant: [`Self::renew`] drops it.
     async fn credential(&mut self) -> Result<Vec<u8>, Error> {
@@ -415,12 +390,10 @@ impl Agent {
         }
         let audience = auth::audience();
         let statement = grant::statement(&auth::authority(), &self.id, &audience, None);
-        let trusted = self.trusted()?;
         let mut nonce = [0; 32];
         self.random.fill_bytes(&mut nonce);
-        let draft = ProofDraft::new(&trusted, &statement, &audience, &nonce, (self.clock)())?;
-        let signature = self.sign(&draft.to_be_signed()).await?;
-        let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
+        let (Keys { custody, handle }, now) = (&self.keys, (self.clock)());
+        let proof = prove(custody, handle, &statement, &audience, &nonce, now, &mut self.random).await?;
         let (agent, audience) = (self.id.to_string(), audience.to_string());
         let (nonce, proof) = (base64url(&nonce)?, base64url(&proof)?);
         let body = object(&[
@@ -467,14 +440,17 @@ impl Agent {
     ) -> Result<Request<Vec<u8>>, Error> {
         let credential = self.credential().await?;
         let mut request = request(method, path, body)?;
-        let trusted = self.trusted()?;
-        let mut nonce = [0; 16];
-        self.random.fill_bytes(&mut nonce);
-        let now = (self.clock)();
-        let draft = signature_draft(&trusted, &credential, &request, &nonce, SIGNATURE_LIFETIME, now)?;
-        let signature = self.sign(draft.to_be_signed()).await?;
-        let signed = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
-        add_signature(request.headers_mut(), &signed);
+        let (Keys { custody, handle }, now, random) = (&self.keys, (self.clock)(), &mut self.random);
+        sign_request(
+            custody,
+            handle,
+            &credential,
+            &mut request,
+            SIGNATURE_LIFETIME,
+            now,
+            random,
+        )
+        .await?;
         Ok(request)
     }
 
@@ -569,7 +545,8 @@ impl Bedside<'_> {
             return Err("the record sent no challenge".into());
         };
         let instance: [u8; 32] = instance.try_into().map_err(|_| "a challenge instance has 32 bytes")?;
-        let trusted = self.agent.trusted()?;
+        let Keys { custody, handle } = &self.agent.keys;
+        let trusted = handle.trusted().ok_or("the agent key signs no proof")?;
         let input = to_be_signed(
             &Tls(self.link.stream()),
             &bedside_profile(),
@@ -577,7 +554,8 @@ impl Bedside<'_> {
             credential,
             &trusted,
         )?;
-        let signature = self.agent.sign(&input).await?;
+        let signature = custody.sign(handle, handle.algorithm(), &input, &mut self.agent.random);
+        let signature = signature.await?;
         let len = u32::try_from(credential.len())?;
         let proof = [&len.to_be_bytes(), credential, &signature].concat();
         self.link.send(Frame::Proof, &proof).await?;

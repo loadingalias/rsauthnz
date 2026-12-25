@@ -97,8 +97,8 @@ A [local authority](local-authority.md) runs in the Worker with no daemon and no
 3. Enroll the key of the client in custody. Then call `authority.bootstrap` with the value and the public key of the
    client, have custody sign `pending.to_be_signed()` with the issuer key, and commit the proposal of `pending.finish`.
    Only the receipt of the accepted commit gives the ML-DSA-65 + ECDSA P-256 CLI credential.
-4. For each call, take a challenge with `authority.challenge`, prove the key with `cli::prove(&custody, …).await`, and commit
-   the proposal of `authority.admit`. `Admission::release` gives the admitted call and its next challenge.
+4. For each call, take a challenge with `authority.challenge`, prove the key with `credential::prove(&custody, …).await`,
+   and commit the proposal of `authority.admit`. `Admission::release` gives the admitted call and its next challenge.
 
 The [cases](#the-cases) show the refusals: a grant of another origin, a consumed value, a changed credential, and a
 composite signature with one invalid half. A finish with no signature, or with the signature of another key, refuses

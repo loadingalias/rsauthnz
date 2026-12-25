@@ -149,7 +149,11 @@ impl fmt::Debug for Body<'_> {
 }
 
 impl Body<'_> {
-    fn digest(self) -> [u8; 32] {
+    /// The SHA-256 digest of the body.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn digest(self) -> [u8; 32] {
         match self {
             Self::Bytes(bytes) => crypto::sha256(bytes),
             Self::Digest(digest) => digest,

@@ -33,6 +33,7 @@
 
 - [Mount the HTTP binding](http-binding.md)
 - [Use the browser adapter](browser-adapter.md)
+- [Check and hold from a backend in another process](backend.md)
 - [Authorize an operation](authorization.md)
 - [Store the policy as data](policy.md)
 - [Answer the decisions of another service](http-binding.md#answer-the-decisions-of-another-service)

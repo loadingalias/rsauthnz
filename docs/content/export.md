@@ -248,9 +248,9 @@ move, so the client asks its owner again for a token ([Bearer bridge](bearer-bri
 
 After the import, do these steps outside the library:
 
-1. When the site secret stayed behind, the keys of the session assertions change. Each backend fetches its key set
-   again with `POST /sessions/keys` before it checks an assertion of the destination
-   ([Check in a backend in another process](sessions.md#check-in-a-backend-in-another-process)).
+1. When the site secret stayed behind, the keys of the session assertions change. In each
+   [backend in another process](backend.md#check-the-request-of-a-browser), make a new `Backend`, such as with a restart.
+   It gets the keys of the destination at its first request.
 2. When the issuer key stayed behind, give the new public key of the issuer to each verifier outside the site that
    holds the earlier key, as you gave it that key: a `Format::Jwt` resource server, and a host that checks agent grants
    offline. `auth.issuer_keys().await` gives each key of the issuer record with `public_key()`. An offline host can

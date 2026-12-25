@@ -193,8 +193,8 @@ unlink.
 An unlink is a call of the CLI of an administrator, with its own proof:
 
 1. The CLI asks for a challenge (`authority.challenge`), as for each call ([CLI credential](cli.md)).
-2. The CLI makes `Unlink::new(challenge, operation, administrator, limits)`, and proves `unlink.call()` with
-   `cli::prove`. The proof binds the challenge, the operation, and the administrator whose binding ends.
+2. The CLI makes `Unlink::new(challenge, operation, administrator, limits)`, and proves `unlink.call().binding()` with
+   `credential::prove`. The proof binds the challenge, the operation, and the administrator whose binding ends.
 3. The authority makes the same `Unlink` from what it received, and calls
    `authority.unlink(store, credential, proof, &unlink, now, random)`. It gives `(Proposal, Plan, Admission)`.
 4. Submit the proposal with the plan. One commit consumes the challenge and ends the binding.

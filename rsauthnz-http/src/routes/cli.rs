@@ -180,7 +180,7 @@ pub(super) fn input<const N: usize, B: AsRef<[u8]>>(request: &Request<B>) -> Res
 }
 
 /// The CBOR answer `value`. A route writes it after its commit, so a refused encode gives [`Recovery::Lookup`].
-fn output(value: &Value<'_>) -> Answer {
+pub(super) fn output(value: &Value<'_>) -> Answer {
     let body = cbor::encode(value, Limits::default()).map_err(|_| Problem::Recovery(Recovery::Lookup))?;
     Ok(cbor_reply(body))
 }

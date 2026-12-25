@@ -1,18 +1,13 @@
 //! The holds of a budget through `Auth`, for an application whose effect commits in its own store: the hold, the
-//! capture or the void of the application, and the lookup after a lost reply. Then the route of a backend in another
-//! process, which also checks the requests of agents.
+//! capture or the void of the application, and the lookup after a lost reply.
 
-use http::HeaderValue;
 use rsauthnz::authz::Granted;
-use rsauthnz::cbor;
 use rsauthnz::grant::{Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, Refusal, Settlement};
 use rsauthnz::id::{Agent, Principal, Unit};
 use rsauthnz::store;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::{self, Audit, Proposal};
-use rsauthnz_http::routes::BACKEND_BYTES_MAX;
 
-use super::approvals::{PERMISSIONS, THRESHOLD, approval, publish, publish_type, published};
 use super::*;
 
 /// The permission of the agent: a budget of 100 EUR for the read of `test:doc-1`.
@@ -21,16 +16,16 @@ const BUDGET: &str =
 
 /// A site whose agent has the budget [`BUDGET`], and the application behind its route, which commits each effect in its
 /// own store.
-struct Shop {
-    site: Site,
+pub(super) struct Shop {
+    pub(super) site: Site,
     alice: Browser,
     key: AgentKey,
-    agent: Id<Agent>,
-    credential: Vec<u8>,
+    pub(super) agent: Id<Agent>,
+    pub(super) credential: Vec<u8>,
 }
 
 impl Shop {
-    fn new(site: Site) -> Self {
+    pub(super) fn new(site: Site) -> Self {
         let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
         let key = AgentKey::new(9);
         let (agent, credential) = site.granted(&mut alice, &key, BUDGET);
@@ -45,18 +40,22 @@ impl Shop {
         }
     }
 
-    fn auth(&self) -> &Auth<Memory> {
+    pub(super) fn auth(&self) -> &Auth<Memory> {
         self.site.routes.auth()
     }
 
-    /// The scope of a new signed request of the agent with a nonce of the byte `nonce`.
-    fn scope(&self, nonce: u8) -> Granted {
-        let request = Request::post("https://app.example/docs/doc-1/publish")
-            .body(Vec::new())
+    /// A new signed request of the agent with a nonce of the byte `nonce`.
+    pub(super) fn request(&self, nonce: u8) -> Request<Vec<u8>> {
+        let request = Request::post("https://app.example/docs/doc-1/publish?release=1")
+            .body(b"release 1".to_vec())
             .expect("a request");
-        let request = self.site.signed(&self.key, &self.credential, request, nonce);
+        self.site.signed(&self.key, &self.credential, request, nonce)
+    }
+
+    /// The scope of the request [`Self::request`].
+    fn scope(&self, nonce: u8) -> Granted {
         let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
-        ready(self.site.routes.agent_limited(&request, &action, &resource)).expect("a scope")
+        ready(self.site.routes.agent_limited(&self.request(nonce), &action, &resource)).expect("a scope")
     }
 
     /// The hold of `cost` for the operation `name` of a new signed request, with the request `request`.
@@ -79,11 +78,11 @@ impl Shop {
     }
 }
 
-fn operation(name: &str) -> OperationId {
+pub(super) fn operation(name: &str) -> OperationId {
     OperationId::new(name.as_bytes()).expect("an operation identity")
 }
 
-fn refusal(reference: &str) -> Refusal {
+pub(super) fn refusal(reference: &str) -> Refusal {
     Refusal::new(reference.as_bytes()).expect("a refusal")
 }
 
@@ -253,259 +252,4 @@ fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
     assert_eq!(ready(auth.policy_pending()), pending);
     ready(auth.capture(&open.operation)).expect("a capture");
     assert_eq!(ready(auth.policy_pending()), Ok(Ack::Done));
-}
-
-#[path = "../../../examples/backend/tests/authority/mod.rs"]
-mod authority;
-
-const TARGET: &str = "https://app.example/docs/doc-1/publish";
-
-/// The CBOR form of the call of a backend with the members `call`.
-fn form(call: Vec<Value<'_>>) -> Vec<u8> {
-    let mut limits = Limits::default();
-    (limits.bytes, limits.string_bytes) = (BACKEND_BYTES_MAX, BACKEND_BYTES_MAX);
-    cbor::encode(&Value::Array(call), limits).expect("a CBOR form")
-}
-
-/// The call `name` that forwards the signed request `request` of an agent for the read of `test:doc-1`, with the
-/// members `rest`.
-fn forwarding(name: &str, request: &Request<Vec<u8>>, rest: Vec<Value<'_>>) -> Vec<u8> {
-    let headers = request.headers().iter();
-    let headers = headers.map(|(name, value)| {
-        let pair = vec![Value::Text(name.as_str()), Value::Bytes(value.as_bytes())];
-        Value::Array(pair)
-    });
-    let digest = rscrypto::Sha256::digest(request.body());
-    let mut call = vec![
-        Value::Text(name),
-        Value::Text(request.method().as_str()),
-        Value::Text(TARGET),
-        Value::Array(headers.collect()),
-        Value::Bytes(&digest),
-        Value::Text("test:doc.read"),
-        Value::Text("test:doc-1"),
-    ];
-    call.extend(rest);
-    form(call)
-}
-
-/// The call `hold` of `cost` cents of EUR for the operation `operation` with the approval `approval`.
-fn hold_call(request: &Request<Vec<u8>>, operation: &[u8], cost: u64, approval: Value<'_>) -> Vec<u8> {
-    let rest = vec![
-        Value::Bytes(operation),
-        Value::Text("iso4217:EUR"),
-        Value::Unsigned(cost),
-        Value::Unsigned(DEADLINE_DEFAULT.as_secs()),
-        approval,
-    ];
-    forwarding("hold", request, rest)
-}
-
-/// The backend of the application in another process: its key and its workload credential.
-struct Backend {
-    holder: authority::Signer,
-    credential: Vec<u8>,
-}
-
-impl Backend {
-    /// The backend, and the site `name` that admits it and declares [`publish_type`].
-    fn new(name: &str) -> (Self, Site) {
-        let start = Reading::new(
-            Duration::from_secs(START),
-            Some(Duration::from_secs(1)),
-            ReadingSource::Caller,
-        );
-        let holder = authority::Signer::new(9);
-        let audience = Id::new("acme", "app").expect("an audience");
-        let mut workloads = authority::WorkloadAuthority::new(&holder.public, vec![audience.clone()], start);
-        let credential = workloads.credential("backend", audience.clone(), &holder.public, start);
-        let site = Site::with(name, |build| {
-            let build = build
-                .operation(publish_type())
-                .assertions(audience, Duration::from_secs(60));
-            workloads.configure(build, move || start)
-        });
-        (Self { holder, credential }, site)
-    }
-
-    /// The body of `POST /backend` for `call`: the workload credential `credential`, and the proof of the backend over
-    /// the challenge of `proved` at `now`. A test gives a `proved` that differs from `call` to reuse a proof.
-    fn body(&self, credential: &[u8], proved: &[u8], call: &[u8], now: Reading) -> Vec<u8> {
-        let audience = Id::new("acme", "app").expect("an audience");
-        let challenge = rsauthnz::auth::call_challenge(proved);
-        let key = authority::trusted(&self.holder.public);
-        let draft = ProofDraft::new(&key, credential, &audience, &challenge, now).expect("a proof draft");
-        let signature = self.holder.sign(&draft.to_be_signed());
-        let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()));
-        let proof = proof.expect("a proof");
-        form(vec![Value::Bytes(credential), Value::Bytes(&proof), Value::Bytes(call)])
-    }
-
-    /// The answer of `site` to `call` of the backend.
-    fn call(&self, site: &Site, call: &[u8]) -> (StatusCode, String) {
-        let body = self.body(&self.credential, call, call, site.now());
-        site.machine("/backend", "application/cbor", &body)
-    }
-}
-
-/// Contract: a backend of the application in another process, such as the backend of a managed service, holds,
-/// captures, and looks up a hold through `POST /backend`. It forwards the signed request of the agent as it received
-/// it, so it cannot spend the budget of an agent with no request of that agent: a forwarded request whose covered parts
-/// changed refuses, and a repeated one refuses at its replay record. A new request for the same operation gives the
-/// first hold, also when the budget has no room for its cost twice. Only the workload credential of the backend
-/// settles, and its proof serves only the call that it covers. A refusal of the backend itself has the status `400`,
-/// which no refusal of an agent has, so the backend never tells an agent that its grant refuses. A body that fills
-/// `BACKEND_BYTES_MAX` passes, and a longer one refuses with `413`.
-#[test]
-fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the_agent() {
-    let (backend, site) = Backend::new("hold-routes");
-    let shop = Shop::new(site);
-    let site = &shop.site;
-    let signed = |nonce| {
-        let request = Request::post(TARGET).body(b"release 1".to_vec()).expect("a request");
-        site.signed(&shop.key, &shop.credential, request, nonce)
-    };
-    let hold = |request: &Request<Vec<u8>>, operation: &[u8], cost| {
-        backend.call(site, &hold_call(request, operation, cost, Value::Null))
-    };
-
-    let request = signed(1);
-    let (status, held) = hold(&request, b"release-1", 60);
-    assert_eq!(status, StatusCode::OK, "{held}");
-    assert!(
-        held.contains(r#""amount":60"#) && held.contains(r#""settlement":"open""#),
-        "{held}"
-    );
-    // The agent repeats the operation in a new request, and a second charge of 60 of the 100 units refuses.
-    assert_eq!(hold(&signed(4), b"release-1", 60), (StatusCode::OK, held));
-    // The same signed request again, for another operation: its replay record refuses it.
-    let (status, _) = hold(&request, b"release-2", 10);
-    assert_eq!(status, StatusCode::FORBIDDEN, "a repeated signed request of the agent");
-    // A covered part of a new signed request changed on its way: the body.
-    let mut altered = signed(2);
-    *altered.body_mut() = b"release 2".to_vec();
-    let (status, _) = hold(&altered, b"release-3", 10);
-    assert_eq!(status, StatusCode::FORBIDDEN, "a forwarded request whose body changed");
-
-    let [capture, lookup, unknown] =
-        ["capture", "lookup", "settle"].map(|name| form(vec![Value::Text(name), Value::Bytes(b"release-1")]));
-    let now = site.now();
-    let late = now.estimate().checked_sub(Duration::from_secs(121)).expect("a time");
-    let late = Reading::new(late, now.bound(), ReadingSource::Caller);
-    let (own, post) = (&backend.credential, |body: &[u8]| {
-        site.machine("/backend", "application/cbor", body)
-    });
-    for (refused, body) in [
-        // The proof of the lookup serves no capture, and the credential of the agent settles nothing.
-        ("a proof of another call", backend.body(own, &lookup, &capture, now)),
-        (
-            "the credential of an agent",
-            backend.body(&shop.credential, &capture, &capture, now),
-        ),
-        ("a stale proof", backend.body(own, &capture, &capture, late)),
-        ("a call with no valid form", backend.body(own, &unknown, &unknown, now)),
-        ("a body with no valid form", b"capture".to_vec()),
-    ] {
-        let answer = (StatusCode::BAD_REQUEST, r#"{"recovery":"refuse"}"#.to_owned());
-        assert_eq!(post(&body), answer, "{refused}");
-    }
-    let (status, captured) = backend.call(site, &capture);
-    assert_eq!(status, StatusCode::OK, "{captured}");
-    assert!(captured.contains(r#""settlement":"captured""#), "{captured}");
-    assert_eq!(backend.call(site, &lookup), (StatusCode::OK, captured));
-    // A void with the refusal of the application.
-    let (status, held) = hold(&signed(3), b"release-4", 10);
-    assert_eq!(status, StatusCode::OK, "{held}");
-    let void = form(vec![
-        Value::Text("void"),
-        Value::Bytes(b"release-4"),
-        Value::Bytes(b"refusal:release-4"),
-    ]);
-    let (status, voided) = backend.call(site, &void);
-    assert!(
-        status == StatusCode::OK && voided.contains(r#""settlement":"voided""#),
-        "{voided}"
-    );
-    // A field of the request fills the bound of the whole body. The size of a signature varies, so 32 bytes stay free.
-    let sized = |nonce, bytes| {
-        let mut request = signed(nonce);
-        let fill = HeaderValue::try_from("a".repeat(bytes)).expect("a field");
-        request.headers_mut().insert("x-fill", fill);
-        let call = hold_call(&request, b"release-5", 10, Value::Null);
-        backend.body(own, &call, &call, now)
-    };
-    let (status, held) = post(&sized(6, BACKEND_BYTES_MAX - 32 - sized(5, 0).len()));
-    assert_eq!(status, StatusCode::OK, "{held}");
-    let (status, _) = post(&vec![0; BACKEND_BYTES_MAX + 1]);
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-}
-
-/// Contract: a backend in another process checks the signed request of an agent for a route that holds nothing. The
-/// answer names the agent, its owner, and the revision of its grant, as a hold does, and a repeated request refuses at
-/// its replay record. `check` refuses an action that the owner limits with a budget or approves each time, because the
-/// call commits no charge and consumes no approval. `precheck` admits it, for a request that comes before the
-/// operation, such as an upload. The hold of the operation takes the approval with the typed operation that the backend
-/// executes: it refuses with no approval, and for another operation than the approved one. A repeated call gives the
-/// first hold, and never for another operation, whose content the owner did not see.
-#[test]
-fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner_approved() {
-    let (backend, site) = Backend::new("backend-checks");
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let (mut alice, handle) = site.signed_in("alice", &passkey);
-    let free = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
-    let [free, marked, priced] = [(7, free), (8, PERMISSIONS), (9, THRESHOLD)].map(|(seed, permissions)| {
-        let key = AgentKey::new(seed);
-        let (agent, credential) = site.granted(&mut alice, &key, permissions);
-        (key, agent, credential)
-    });
-    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
-    site.advance(60);
-    let signed = |(key, _, credential): &(AgentKey, String, Vec<u8>), nonce| {
-        let request = Request::post(TARGET).body(b"release 7".to_vec()).expect("a request");
-        site.signed(key, credential, request, nonce)
-    };
-    let check = |name, request: &Request<Vec<u8>>| backend.call(&site, &forwarding(name, request, Vec::new()));
-    let request = signed(&free, 1);
-    let (status, facts) = check("check", &request);
-    assert_eq!(status, StatusCode::OK, "{facts}");
-    assert_eq!(member(&facts, "agent"), free.1);
-    assert_eq!(check("check", &request).0, StatusCode::FORBIDDEN, "a repeated request");
-    for (agent, nonce) in [(&marked, 2), (&priced, 4)] {
-        assert_eq!(check("check", &signed(agent, nonce)).0, StatusCode::FORBIDDEN);
-        assert_eq!(check("precheck", &signed(agent, nonce + 1)).0, StatusCode::OK);
-    }
-
-    let (_, asked) = site.ask(&priced.0, &priced.2, publish("7", 60), 6);
-    let instance = member(&asked, "instance");
-    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
-    let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
-    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
-    site.post(&mut alice, &approve, &by_alice);
-    let hold = |nonce, release: Option<&str>| {
-        let executed = release.map(|release| published(site.routes.auth(), release, 60));
-        let approval = executed.as_ref().map_or(Value::Null, |executed| {
-            Value::Array(vec![Value::Text(instance), Value::Bytes(executed.form())])
-        });
-        backend.call(&site, &hold_call(&signed(&priced, nonce), b"release-7", 60, approval))
-    };
-    let (status, refused) = hold(7, None);
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(refused.contains("#approval-required"), "{refused}");
-    assert_eq!(
-        hold(8, Some("8")).0,
-        StatusCode::FORBIDDEN,
-        "the approval of another operation"
-    );
-    let (status, held) = hold(9, Some("7"));
-    assert_eq!(status, StatusCode::OK, "{held}");
-    let (_, facts) = check("precheck", &signed(&priced, 10));
-    for name in ["agent", "owner", "revision"] {
-        assert_eq!(member(&held, name), member(&facts, name));
-    }
-    assert_eq!(hold(11, Some("7")), (StatusCode::OK, held));
-    assert_eq!(
-        hold(12, Some("8")).0,
-        StatusCode::FORBIDDEN,
-        "another operation in the hold of the approved one"
-    );
 }

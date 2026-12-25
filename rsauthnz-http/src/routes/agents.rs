@@ -30,7 +30,7 @@ use crate::bridge::{
     RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
     token_error,
 };
-use crate::{Problem, SignedBody, json as json_reply, machine_json, verify_signature, waiting};
+use crate::{Problem, SignedBody, json as json_reply, machine_json, split_host, verify_signature, waiting};
 
 /// The path of the approval page of an agent, which the application serves: the agent opens it with its user code.
 pub const AGENT_PAGE: &str = "/agent";
@@ -83,9 +83,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The scope of the request of an agent for `action` on `resource`, for a route of the application: an HTTP message
     /// signature of an enrolled agent, or the token of a client of the bridge, for the audience of the site. A token
     /// comes as a bearer token, or with the `DPoP` scheme and a DPoP proof of the key that binds it (RFC 9449), which
-    /// the check takes for the method of the request and the origin of the site with the path. The replay insert of a
-    /// signature or a proof comes first. Call it before the work of the route, also before an effect outside the
-    /// store. The request of an upload that is not in memory has a [`BodyDigest`](crate::BodyDigest) as its body.
+    /// the check takes for the method of the request and the origin of the resource of the bridge with the path. The
+    /// replay insert of a signature or a proof comes first. Call it before the work of the route, also before an effect
+    /// outside the store. The request of an upload that is not in memory has a [`BodyDigest`](crate::BodyDigest) as its
+    /// body.
     ///
     /// It refuses an action that the owner limits with a budget or an approval of each operation, because a route that
     /// does not serve the limit would ignore it. A route that serves both calls [`Self::agent_limited`].
@@ -133,8 +134,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The evidence of the agent of `request`: its signature or its token.
     async fn evidence<B: SignedBody>(&self, request: &Request<B>) -> Result<Evidence, Problem> {
         if let Some(token) = dpop_token(request) {
-            // The URI of the request is the origin of the site and the path: a proxy can change the authority.
-            let uri = format!("{}{}", self.auth.relying_party().origin(), request.uri().path());
+            let resource = self.auth.resource().ok_or(Problem::Unauthorized { token: true })?;
+            // The URI of the request is the origin of the resource and the path: a proxy can change the authority.
+            let uri = format!("https://{}{}", split_host(&resource.uri).0, request.uri().path());
             let mut budget = SignatureBudget::new(&self.auth.limits());
             let method = request.method().as_str();
             let proof = dpop_proof(request)
@@ -524,14 +526,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(json_reply(bridge.server_metadata(&authorize, &token)))
     }
 
-    /// The protected resource metadata of a resource of the bridge (RFC 9728): its path follows
-    /// [`RESOURCE_METADATA`].
+    /// The protected resource metadata of a resource of the bridge (RFC 9728) at the path `path` of its address: the
+    /// resource that is the site, whose host can be another one, or a resource at the origin of the site.
     pub(super) fn resource_metadata(&self, path: &str) -> Answer {
         let bridge = self.auth.bridge().map_err(problem)?;
-        let suffix = path.strip_prefix(RESOURCE_METADATA).ok_or_else(refuse)?;
-        let uri = format!("{}{suffix}", self.auth.relying_party().origin());
-        let resource = bridge.resource(&uri).ok_or_else(refuse)?;
-        Ok(json_reply(bridge.resource_metadata(resource)))
+        let address = self.site.metadata.as_deref();
+        let resource = if address.is_some_and(|address| split_host(address).1 == path) {
+            self.auth.resource()
+        } else {
+            let suffix = path.strip_prefix(RESOURCE_METADATA).ok_or_else(refuse)?;
+            bridge.resource(&format!("{}{suffix}", self.auth.relying_party().origin()))
+        };
+        Ok(json_reply(bridge.resource_metadata(resource.ok_or_else(refuse)?)))
     }
 }
 
@@ -541,19 +547,6 @@ pub(super) fn metadata_path(path: &str) -> bool {
         || path
             .strip_prefix(RESOURCE_METADATA)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// The address of the protected resource metadata of the resource `uri` (RFC 9728, section 3.1): the well-known path
-/// goes between the host and the path of the resource.
-pub(super) fn metadata_address(uri: &str) -> Box<str> {
-    let rest = uri.strip_prefix("https://").unwrap_or(uri);
-    let (host, path) = rest.split_once('/').map_or((rest, ""), |(host, path)| (host, path));
-    let path = if path.is_empty() {
-        String::new()
-    } else {
-        format!("/{path}")
-    };
-    format!("https://{host}{RESOURCE_METADATA}{path}").into_boxed_str()
 }
 
 /// The answer `{"redirect":…}`: the page sends the browser to the client.

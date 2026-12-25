@@ -14,14 +14,10 @@ use bytes::Bytes;
 use http::{Request, StatusCode, header};
 use rsauthnz::approval::LIFETIME_MAX;
 use rsauthnz::auth;
-use rsauthnz::cose::{Key, PublicKey, TrustedKey};
-use rsauthnz::credential::ProofDraft;
-use rsauthnz::crypto::Algorithm;
-use rsauthnz::custody::Custody as _;
+use rsauthnz::credential::prove;
 use rsauthnz::grant;
 use rsauthnz::id::{Agent as AgentId, Id};
-use rsauthnz::limits::{Limits, SignatureBudget};
-use rsauthnz_http::{add_signature, signature_draft};
+use rsauthnz_http::sign_request;
 use rscodec::base64::Profile::Url;
 use rscodec::json;
 use rscrypto::ChaCha20Rng;
@@ -218,28 +214,6 @@ impl Agent {
         })
     }
 
-    /// The key of the agent, which verifies its proofs and signatures.
-    fn trusted(&self) -> Result<TrustedKey, Error> {
-        let public = self.keys.handle.public_key();
-        let public = public
-            .as_slice()
-            .try_into()
-            .map_err(|_| "the agent key is not a composite key")?;
-        let key = Key {
-            kid: None,
-            alg: None,
-            public: PublicKey::MlDsa65EcdsaP256(public),
-        };
-        Ok(TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key)?)
-    }
-
-    /// The signature of `message` by the agent key in custody.
-    async fn sign(&mut self, message: &[u8]) -> Result<Vec<u8>, Error> {
-        let Keys { custody, handle } = &self.keys;
-        let signature = custody.sign(handle, Algorithm::MlDsa65EcdsaP256, message, &mut self.random);
-        Ok(signature.await?)
-    }
-
     /// The credential of the agent under its grant: the bank checks a proof by the current key.
     async fn credential(&mut self) -> Result<Vec<u8>, Error> {
         if let Some(credential) = &self.credential {
@@ -247,12 +221,10 @@ impl Agent {
         }
         let audience = auth::audience();
         let statement = grant::statement(&auth::authority(), &self.id, &audience, None);
-        let trusted = self.trusted()?;
         let mut nonce = [0; 32];
         self.random.fill_bytes(&mut nonce);
-        let draft = ProofDraft::new(&trusted, &statement, &audience, &nonce, (self.clock)())?;
-        let signature = self.sign(&draft.to_be_signed()).await?;
-        let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
+        let (Keys { custody, handle }, now) = (&self.keys, (self.clock)());
+        let proof = prove(custody, handle, &statement, &audience, &nonce, now, &mut self.random).await?;
         let (agent, audience) = (self.id.to_string(), audience.to_string());
         let (nonce, proof) = (base64url(&nonce)?, base64url(&proof)?);
         let body = object(&[
@@ -274,20 +246,17 @@ impl Agent {
     async fn signed(&mut self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
         let credential = self.credential().await?;
         let mut request = json_request(path, body)?;
-        let trusted = self.trusted()?;
-        let mut nonce = [0; 16];
-        self.random.fill_bytes(&mut nonce);
-        let draft = signature_draft(
-            &trusted,
+        let (Keys { custody, handle }, now, random) = (&self.keys, (self.clock)(), &mut self.random);
+        sign_request(
+            custody,
+            handle,
             &credential,
-            &request,
-            &nonce,
+            &mut request,
             SIGNATURE_LIFETIME,
-            (self.clock)(),
-        )?;
-        let signature = self.sign(draft.to_be_signed()).await?;
-        let signed = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
-        add_signature(request.headers_mut(), &signed);
+            now,
+            random,
+        )
+        .await?;
         self.client.send(request).await
     }
 

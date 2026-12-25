@@ -671,7 +671,7 @@ impl Authority {
     }
 
     /// Admits the remote call `call` with the CLI credential `credential` and the proof `proof` of the possession of
-    /// its `cnf` key over the request binding of `call` ([`cli::prove`]). The credential must be the credential of a
+    /// its `cnf` key over the request binding of `call` ([`credential::prove`]). The credential must be the credential of a
     /// live binding, an administrator binding or a CLI binding of an account ([`enroll`]), and the challenge of `call`
     /// the pending challenge of that binding, before its end. Thus a remote call refuses before its CLI enrolls, after
     /// an unlink of the binding, and with a challenge that a call consumed or a restore ended. [`Admitted::holder`]
@@ -712,7 +712,7 @@ impl Authority {
     }
 
     /// The unlink of the binding of the administrator of `unlink`, by the administrator of the CLI credential
-    /// `credential`, whose proof `proof` signs the call of `unlink` ([`Unlink::call`], [`cli::prove`]). The proof binds
+    /// `credential`, whose proof `proof` signs the call of `unlink` ([`Unlink::call`], [`credential::prove`]). The proof binds
     /// the challenge, the operation, and the administrator of the unlink, so a proof of another call refuses. One
     /// commit consumes the challenge, as an admission does ([`Self::admit`]), and ends the binding: an anchor change
     /// with the last-anchor check. Its plan holds each administrator binding, so the commit driver refuses the unlink
@@ -1316,13 +1316,13 @@ impl Unlink {
         operation: OperationId,
         administrator: Id<Human>,
         limits: Limits,
-    ) -> Result<Self, cli::Error> {
+    ) -> Result<Self, transition::Error> {
         let request = Value::Array(vec![Value::Text(UNLINK_FORM), administrator.to_cbor()]);
         let call = Call::new(challenge, operation, &request, limits)?;
         Ok(Self { call, administrator })
     }
 
-    /// The call of the unlink, which the CLI proves ([`cli::prove`]).
+    /// The call of the unlink, which the CLI proves ([`credential::prove`]).
     #[must_use]
     pub const fn call(&self) -> &Call {
         &self.call

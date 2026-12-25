@@ -62,16 +62,26 @@ fn a_resource_server_reads_one_bearer_token_and_names_its_metadata_in_the_challe
     }
 
     let metadata = "https://mcp.acme.test/.well-known/oauth-protected-resource/mcp";
-    let none = unauthorized(metadata, false);
+    let none = unauthorized(Some(metadata), false);
     assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         none.headers()["www-authenticate"],
         r#"Bearer resource_metadata="https://mcp.acme.test/.well-known/oauth-protected-resource/mcp", DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#
     );
     assert_eq!(
-        unauthorized(metadata, true).headers()["www-authenticate"],
+        unauthorized(Some(metadata), true).headers()["www-authenticate"],
         r#"Bearer resource_metadata="https://mcp.acme.test/.well-known/oauth-protected-resource/mcp", error="invalid_token", DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#
     );
+    // A site that is no protected resource has no metadata.
+    for (token, challenge) in [
+        (false, r#"Bearer, DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#),
+        (
+            true,
+            r#"Bearer error="invalid_token", DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#,
+        ),
+    ] {
+        assert_eq!(unauthorized(None, token).headers()["www-authenticate"], challenge);
+    }
 }
 
 /// A refusal before the client is known shows the code with `400`, and each later refusal redirects to the client

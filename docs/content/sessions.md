@@ -137,68 +137,9 @@ The assertion contains the public family key and a digest of the generation. The
 
 ### Check in a backend in another process
 
-A backend in another process gets the keys of the assertion audience from `POST /sessions/keys` of the route set. It
-proves itself with a workload credential, so the route adds no new secret. The route reads no store record and writes
-nothing. Then the backend checks each assertion with no store read and no network call.
-
-Before you start:
-
-- The workload authority issues the backend a workload credential for the assertion audience, with the registered key
-  of the backend as its `cnf` key ([Issue and manage workload credentials](workload.md)). The issuer must list that
-  audience. The default audience is `rsauthnz:site`.
-- The `Auth` trusts the snapshots of that authority: `Builder::workloads(trust, issuer, audience, fetch)`
-  ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)). The same configuration serves
-  [hosted agents](agent-enrollment.md#serve-the-workload-route-through-auth). Their credentials name another audience.
-
-In the backend:
-
-1. Make a proof with the registered key in custody:
-   `ProofDraft::new(&key, &credential, &audience, assertion::KEYS_CHALLENGE, now)`. Sign `draft.to_be_signed()` in
-   custody, and call `draft.finish(&signature, &mut budget)`.
-2. Send the CBOR array `[credential, proof]` of two byte strings to `POST /sessions/keys` over TLS, with
-   `Content-Type: application/cbor`. Send no cookie, no `Origin`, and no `Sec-Fetch-Site` field.
-3. Read the body of the `200 OK` answer with `assertion::Keys::from_bytes(&body)?`. It has at most
-   `assertion::KEYS_BYTES_MAX` (82) bytes.
-4. Keep the set until the latest time of the clock reaches `keys.refresh_at()`, then fetch again. A set that is still
-   due after a fetch comes from an `Auth` whose clock is behind: wait one second, and fetch again. After a move of the
-   site whose site secret stayed behind, fetch again at once: the keys of the destination differ
-   ([Keys that stay behind](export.md#keys-that-stay-behind)).
-5. Before any effect of a request, call `site.assertion(request.headers(), &keys, now)` with the `Site` of the route
-   set, as in step 3 above. For `Problem::RefreshAssertion`, answer `401` with `{"recovery":"refresh"}`.
-
-`examples/backend` is a backend of these steps: `Backend::check` fetches the keys when they are due, at most once
-each second, and checks the assertion. Its fetch is a function of the host, which posts the body with its own HTTP
-client. `cargo xtask test -p backend` runs its journey through the route set across a UTC midnight, with the clock of
-the backend 1 second ahead of the clock of the site.
-
-Each UTC day has its own key. A set holds the key of the day, and one adjacent key:
-
-| Time of the fetch | Adjacent key | `refresh_at()` |
-| --- | --- | --- |
-| Less than one assertion lifetime after midnight | The previous day | The end of that lifetime |
-| From `assertion::NEXT_LEAD` (5 minutes) before midnight | The next day | One lifetime after that midnight |
-| Each other time | None | 5 minutes before the next midnight |
-
-The backend thus has the key of the next day before the `Auth` signs with it. A backend whose clock runs ahead of the
-clock of the `Auth` refuses no assertion before its end. It fetches about twice a day, and once at its start.
-
-The proof binds the credential, the assertion audience, the challenge of the route, and its `iat`. The route accepts
-an `iat` at most 30 seconds after the latest time of the clock of the `Auth`, and less than 90 seconds before it: the
-window of a DPoP proof. A copy of a request body gets the keys again within that window, so keep request bodies out of
-logs.
-
-| Answer | Cause | Response |
-| --- | --- | --- |
-| `200 OK`, `application/octet-stream` | The key set | Install it |
-| `403` with `{"recovery":"refuse"}` | `auth::Error::Workload`: no workload authority, an issuer that the snapshot does not hold or that has no assertion audience, or a credential that the snapshot does not admit, such as a revoked one. `auth::Error::Credential`: a credential of another audience, another key, or a proof with `credential::Error::Stale`. Or the body is not the CBOR array | Correct the credential, the clock, or the body. Do not send the request again at once |
-| `503` with `Retry-After: 1` and `{"recovery":"restart"}` | `auth::Error::Trust`: no fresh snapshot of the workload authority serves now | Send a new request later |
-| `400`, `413`, or `415` | The request has a cookie, or its body is too long or has another media type | Correct the request |
-
-The key set is a secret of the site: it can make an assertion for each account of its audience. Keep it in memory
-only, and never log it. Its form is the version 1, the epoch and the lifetime in nanoseconds as big-endian 64-bit
-numbers, the adjacent day (0 for none, 1 for the previous day, 2 for the next day), the current key, and the adjacent
-key. A revocation of the backend stops the next delivery, after the `Auth` installs a snapshot issued after the
-revocation. The keys that the backend holds stay valid until the end of their day.
+A backend in another process checks the assertion with `rsauthnz_http::Backend`. The client gets the keys from the
+`Auth` about twice each day. Each other check makes no store read and no network call
+([Check and hold from a backend in another process](backend.md#check-the-request-of-a-browser)).
 
 ## Renew
 
@@ -340,7 +281,3 @@ The tests on this Mac (macOS aarch64) run on the memory binding. They cover the 
 renewals, the grace time, and the reuse. They also cover the lifetime, the listing, the revocation of a session with an
 open stream, and a lost renewal response. A restore from a snapshot before a renewal and a dump of the store have tests
 too. No real browser has run a session of rsauthnz yet.
-
-The key route runs on this Mac in process, through the route set on the memory binding, with file custody. The tests
-cover a backend through one UTC midnight, a credential of another audience, a stale proof, a proof from the future, and
-a credential of an unregistered workload. No backend has fetched keys over a network yet.

@@ -18,7 +18,6 @@ use crate::authz::{self, Checked, Stated};
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, Id, Principal, Resource};
 use crate::limits::SignatureBudget;
-use crate::session::{self, assertion};
 use crate::store::{Journal, Store};
 use crate::time::Reading;
 use crate::trust::{self, Refresh, Ticket, Trust};
@@ -128,35 +127,13 @@ pub fn call_challenge(call: &[u8]) -> [u8; 32] {
 }
 
 impl<S: Store + Journal + Clone> Auth<S> {
-    /// The assertion keys of the `Auth` for a backend in another process, after [`Auth::backend`] with
-    /// [`assertion::KEYS_CHALLENGE`].
-    ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of [`Auth::backend`], and at most two HKDF
-    /// derivations. No store read.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Auth::backend`].
-    pub async fn backend_keys(
-        &self,
-        credential: &[u8],
-        proof: &[u8],
-    ) -> Result<assertion::Keys, Error<<S as Store>::Error>> {
-        self.backend(credential, proof, assertion::KEYS_CHALLENGE).await?;
-        let assertions = self.inner.sessions.assertions.as_ref();
-        let assertions = assertions.expect("the short path configures its assertion issuer");
-        assertions
-            .keys(self.now())
-            .map_err(|error| Error::Session(session::Error::Time(error)))
-    }
-
-    /// Checks a call of a backend of the application in another process. The backend gives its workload credential
-    /// `credential` for the assertion audience ([`Builder::assertions`](super::Builder::assertions)) from the workload
-    /// authority ([`Builder::workloads`](super::Builder::workloads)). It also gives a proof `proof` by the `cnf` key of
-    /// the credential over `challenge`, whose `iat` is in the window of a DPoP proof: bind `challenge` to the call, such
-    /// as the digest of its body, so a proof serves no other call. A fresh snapshot of the authority must admit the
-    /// credential, so a revocation ends the access of the backend at the next snapshot. The request that finds the
-    /// snapshot due fetches it first.
+    /// Checks the call `call` of a backend of the application in another process. The backend gives its workload
+    /// credential `credential` for the assertion audience ([`Builder::assertions`](super::Builder::assertions)) from the
+    /// workload authority ([`Builder::workloads`](super::Builder::workloads)). It also gives a proof `proof` by the `cnf`
+    /// key of the credential over [`call_challenge`] of `call`, whose `iat` is in the window of a DPoP proof. So give the
+    /// exact bytes that the backend sent, with each value that the call uses. A fresh snapshot of the authority must
+    /// admit the credential, so a revocation ends the access of the backend at the next snapshot. The request that finds
+    /// the snapshot due fetches it first.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The signature checks of the credential and of the proof.
     /// No store read.
@@ -171,7 +148,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         &self,
         credential: &[u8],
         proof: &[u8],
-        challenge: &[u8],
+        call: &[u8],
     ) -> Result<(), Error<<S as Store>::Error>> {
         let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
         let refreshed = workloads.trust.refresh(|| self.now()).await;
@@ -188,7 +165,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let profile = profile.map_err(|_| Error::Workload)?;
         let verified = profile.verify(credential, now, &mut SignatureBudget::new(&limits))?;
         view.admits(&verified).map_err(|_| Error::Workload)?;
-        verified.fresh_possession(proof, challenge, now, &mut SignatureBudget::new(&limits))?;
+        let budget = &mut SignatureBudget::new(&limits);
+        verified.fresh_possession(proof, &call_challenge(call), now, budget)?;
         Ok(())
     }
 

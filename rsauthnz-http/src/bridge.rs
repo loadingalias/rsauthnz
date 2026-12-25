@@ -151,11 +151,11 @@ pub fn dpop_proof<B>(request: &Request<B>) -> Option<&str> {
 }
 
 /// The `401 Unauthorized` response of a resource server (RFC 9728, section 5.1), with the challenge of
-/// [`bridge::challenge`]: the address `metadata` of the protected resource metadata, and `invalid_token` when the
-/// request had a token. A `metadata` address with a byte that a field value cannot have gives the bare `Bearer`
-/// challenge.
+/// [`bridge::challenge`]: the address `metadata` of the protected resource metadata, if the site has one, and
+/// `invalid_token` when the request had a token. A `metadata` address with a byte that a field value cannot have
+/// gives the bare `Bearer` challenge.
 #[must_use]
-pub fn unauthorized(metadata: &str, token: bool) -> Response<Vec<u8>> {
+pub fn unauthorized(metadata: Option<&str>, token: bool) -> Response<Vec<u8>> {
     let mut response = Response::new(Vec::new());
     *response.status_mut() = StatusCode::UNAUTHORIZED;
     response.headers_mut().insert(CACHE_CONTROL, NO_STORE);

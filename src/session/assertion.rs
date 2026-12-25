@@ -39,11 +39,6 @@ const KEYS_HEAD: usize = 1 + 8 + 8 + 1;
 /// The most bytes of the form of a key set ([`Keys::to_bytes`]): its head, the current key, and an adjacent key.
 pub const KEYS_BYTES_MAX: usize = KEYS_HEAD + 2 * 32;
 
-/// The challenge that the proof of a key request binds ([`crate::credential::ProofDraft::new`]). The proof also binds
-/// the workload credential and the assertion audience. Its `iat` makes it fresh, in the window of a DPoP proof
-/// ([`crate::jose::dpop::AGE_MAX`] and [`crate::jose::dpop::SKEW`]).
-pub const KEYS_CHALLENGE: &[u8] = b"rsauthnz.session.keys.1";
-
 fn epoch(time: Duration) -> u64 {
     time.as_secs() / EPOCH_SECS
 }
@@ -78,7 +73,7 @@ impl Issuer {
         })
     }
 
-    /// The audience of each assertion, and of the workload credential of a key request.
+    /// The audience of each assertion, and of the workload credential of a backend.
     pub(crate) const fn audience(&self) -> &Id<Audience> {
         &self.audience
     }
@@ -239,7 +234,7 @@ impl Keys {
         bytes
     }
 
-    /// The key set of the form of [`Self::to_bytes`], which a backend gets from the key route of the HTTP binding.
+    /// The key set of the form of [`Self::to_bytes`], which a backend gets from the HTTP binding.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). No allocation.
     ///

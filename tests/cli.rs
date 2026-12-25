@@ -17,13 +17,13 @@ use core::time::Duration;
 use std::assert_matches;
 use std::path::PathBuf;
 
-use rsauthnz::cbor::Value;
-use rsauthnz::cli::{self, Call, Challenge};
+use rsauthnz::cbor::{self, Value};
+use rsauthnz::cli::{CHALLENGE_LIFETIME, Call, Challenge};
 use rsauthnz::credential::{self, Serial};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, FileCustody, Handle, Isolation, KeyId};
 use rsauthnz::id::Id;
-use rsauthnz::limits::Limits;
+use rsauthnz::limits::{Limit, Limits};
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Error, Failure, HostGrant, Offer, Unlink};
 use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::store::driver::Stamp;
@@ -331,12 +331,12 @@ impl<'c> World<'c> {
 
     /// The proof of `call` by the CLI key `key` in custody.
     fn prove(&mut self, key: &Handle, credential: &[u8], call: &Call) -> Vec<u8> {
-        ready(cli::prove(
+        ready(credential::prove(
             self.custody,
             key,
             credential,
             &self.grant.origin,
-            call,
+            call.binding(),
             now(),
             &mut self.random,
         ))
@@ -672,7 +672,7 @@ fn a_bootstrap_or_an_admission_after_its_deadline_does_not_commit() {
     let first = call(world.challenge(&auth, "alice", now()), "call-1", "status");
     let proof = world.prove(&key, &credential, &first);
     let (proposal, admission) = world.admit(&auth, &credential, &proof, &first, now()).unwrap();
-    world.memory.set_clock(at(cli::CHALLENGE_LIFETIME));
+    world.memory.set_clock(at(CHALLENGE_LIFETIME));
     let outcome = world.commit((proposal, Plan::default()));
     assert_matches!(outcome, Outcome::Refused(transition::Error::Expired));
     assert!(admission.release(&outcome).is_none());
@@ -793,7 +793,7 @@ fn a_call_request_past_the_limits_refuses() {
     let deeper = Value::Array(vec![request]);
     assert_eq!(
         Call::new(challenge, op("call-1"), &deeper, limits),
-        Err(cli::Error::Request)
+        Err(transition::Error::Request(cbor::Error::Limit(Limit::Depth)))
     );
     let audit = transition::Audit {
         actor: rsauthnz::id::Principal::Human(Id::new("acme", "alice").unwrap()),
@@ -802,9 +802,7 @@ fn a_call_request_past_the_limits_refuses() {
     };
     assert_matches!(
         Proposal::new(op("op-1"), audit, &deeper, limits),
-        Err(transition::Error::Request(rsauthnz::cbor::Error::Limit(
-            rsauthnz::limits::Limit::Depth
-        )))
+        Err(transition::Error::Request(cbor::Error::Limit(Limit::Depth)))
     );
 }
 
@@ -888,16 +886,16 @@ fn a_root_key_refuses_as_an_issuer_key_and_as_a_cli_key() {
     let call = call(Challenge::from_bytes([1; 32]), "call-1", "status");
     let mut random = ChaCha20Rng::from_seed([6; 32]);
     assert_matches!(
-        ready(cli::prove(
+        ready(credential::prove(
             &files.custody,
             &root,
             b"",
             &audience,
-            &call,
+            call.binding(),
             now(),
             &mut random
         )),
-        Err(cli::Error::Credential(credential::Error::Profile))
+        Err(credential::Error::Profile)
     );
 }
 

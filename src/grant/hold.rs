@@ -58,7 +58,7 @@ const PAGES_MAX: usize = 64;
 pub const REFUSAL_BYTES_MAX: usize = 256;
 
 /// The first item of the record form of a hold, and the domain of its key.
-const FORM: &str = "rsauthnz.hold.2";
+const FORM: &str = "rsauthnz.hold.3";
 
 /// The settlement of a hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,6 +144,70 @@ pub struct Hold {
     pub settlement: Settlement,
 }
 
+impl Hold {
+    /// The CBOR form of the hold, in its record and in the answer to a backend: `[operation, agent, owner, revision,
+    /// policy, approver or null, unit, amount, deadline, settlement]`. The deadline is in seconds, and the settlement is
+    /// 0 for open, 1 for captured, and 2 for voided.
+    #[must_use]
+    pub fn to_cbor(&self) -> Value<'_> {
+        Value::Array(vec![
+            Value::Bytes(self.operation.as_bytes()),
+            self.agent.to_cbor(),
+            self.owner.to_cbor(),
+            self.revision.to_cbor(),
+            self.policy.to_cbor(),
+            self.approver.as_ref().map_or(Value::Null, Id::to_cbor),
+            self.unit.to_cbor(),
+            Value::Unsigned(self.amount),
+            Value::Unsigned(self.deadline.as_secs()),
+            Value::Unsigned(self.settlement.number()),
+        ])
+    }
+
+    /// Reads the CBOR form of a hold ([`Self::to_cbor`]).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for another form.
+    pub fn from_cbor(value: &Value<'_>) -> Result<Self, Error> {
+        let Value::Array(items) = value else {
+            return Err(Error::Record);
+        };
+        let [
+            Value::Bytes(operation),
+            agent,
+            owner,
+            revision,
+            policy,
+            approver,
+            unit,
+            Value::Unsigned(amount),
+            Value::Unsigned(deadline),
+            Value::Unsigned(settlement),
+        ] = items.as_slice()
+        else {
+            return Err(Error::Record);
+        };
+        Ok(Self {
+            operation: OperationId::new(operation).map_err(|_| Error::Record)?,
+            agent: id(agent)?,
+            owner: id(owner)?,
+            revision: Stamp::from_cbor(revision).ok_or(Error::Record)?,
+            policy: AuthorityVersion::from_cbor(policy).map_err(|_| Error::Record)?,
+            approver: match approver {
+                Value::Null => None,
+                approver => Some(id(approver)?),
+            },
+            unit: id(unit)?,
+            amount: *amount,
+            deadline: Duration::from_secs(*deadline),
+            settlement: Settlement::from_number(*settlement).ok_or(Error::Record)?,
+        })
+    }
+}
+
 /// The record of a hold, and where its grant and each grant of its chain are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
@@ -164,7 +228,7 @@ pub(crate) struct Counted {
 }
 
 /// The key of the record of the hold of `operation`: [`Kind::Hold`] with the SHA-256 digest of
-/// `["rsauthnz.hold.2", operation]`.
+/// `["rsauthnz.hold.3", operation]`.
 pub(crate) fn key(operation: &OperationId) -> Key {
     Kind::Hold.form_key([Value::Text(FORM), Value::Bytes(operation.as_bytes())])
 }
@@ -207,11 +271,9 @@ impl Held {
         Ok(())
     }
 
-    /// The record form: `["rsauthnz.hold.2", operation, settlement, window or null, grant, agent, owner, revision,
-    /// policy owner, policy coordinate, approver or null, unit, amount, deadline, ancestors]`. The ancestors of the hold
-    /// of a child are `[[grant, revision, window or null], ...]`.
+    /// The record form: `["rsauthnz.hold.3", hold, grant, window or null, ancestors]`. The ancestors of the hold of a
+    /// child are `[[grant, revision, window or null], ...]`.
     fn data(&self) -> Box<[u8]> {
-        let hold = &self.hold;
         let ancestors = self.ancestors.iter().map(|link| {
             Value::Array(vec![
                 Value::Bytes(link.grant.as_bytes()),
@@ -221,19 +283,9 @@ impl Held {
         });
         cbor::form([
             Value::Text(FORM),
-            Value::Bytes(hold.operation.as_bytes()),
-            Value::Unsigned(hold.settlement.number()),
-            window_form(self.own.window.as_ref()),
+            self.hold.to_cbor(),
             Value::Bytes(self.own.grant.as_bytes()),
-            hold.agent.to_cbor(),
-            hold.owner.to_cbor(),
-            hold.revision.to_cbor(),
-            hold.policy.owner().to_cbor(),
-            Value::Bytes(hold.policy.coordinate()),
-            hold.approver.as_ref().map_or(Value::Null, Id::to_cbor),
-            hold.unit.to_cbor(),
-            Value::Unsigned(hold.amount),
-            Value::Unsigned(hold.deadline.as_secs()),
+            window_form(self.own.window.as_ref()),
             Value::Array(ancestors.collect()),
         ])
     }
@@ -246,40 +298,15 @@ impl Held {
         };
         let [
             Value::Text(FORM),
-            Value::Bytes(operation),
-            Value::Unsigned(settlement),
-            window,
+            hold,
             Value::Bytes(grant),
-            agent,
-            owner,
-            revision,
-            policy_owner,
-            Value::Bytes(coordinate),
-            approver,
-            unit,
-            Value::Unsigned(amount),
-            Value::Unsigned(deadline),
+            window,
             Value::Array(ancestors),
         ] = items.as_slice()
         else {
             return Err(Error::Record);
         };
-        let approver = match approver {
-            Value::Null => None,
-            approver => Some(id(approver)?),
-        };
-        let hold = Hold {
-            operation: OperationId::new(operation).map_err(|_| Error::Record)?,
-            agent: id(agent)?,
-            owner: id(owner)?,
-            revision: Stamp::from_cbor(revision).ok_or(Error::Record)?,
-            policy: AuthorityVersion::new(id(policy_owner)?, coordinate).map_err(|_| Error::Record)?,
-            approver,
-            unit: id(unit)?,
-            amount: *amount,
-            deadline: Duration::from_secs(*deadline),
-            settlement: Settlement::from_number(*settlement).ok_or(Error::Record)?,
-        };
+        let hold = Hold::from_cbor(hold)?;
         let own = Counted {
             grant: Key::new(grant).map_err(|_| Error::Record)?,
             revision: hold.revision,
@@ -465,7 +492,7 @@ fn writes(record: &Record) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(coordinate))
 }
 
-/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.2",
+/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.3",
 /// action, operation]`. A repeated settlement has the same identity, so the store answers it from its outcome record.
 fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
     OperationId::of([

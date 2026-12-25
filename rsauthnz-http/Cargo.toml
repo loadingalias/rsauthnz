@@ -16,6 +16,8 @@ http = "1.5"
 rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
 # The JSON of the bodies and the answers of the route set, and the base64url of a session key.
 rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json"] }
+# The generator of each signature of a backend, which its custody takes.
+rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng"] }
 
 [dev-dependencies]
 # The file custody of the site secret of the route tests.

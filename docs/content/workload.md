@@ -111,7 +111,7 @@ The workload renews its credential at `credential.renew_at()`: half its lifetime
 2. The workload makes the binding of the challenge to its request:
    `workload::binding(challenge, &operation, &issuer_authority, &workload, &audience, None)`.
 3. The workload signs a proof of possession of its key over that binding, for its credential and its audience
-   (`credential::ProofDraft`, [Prove possession](credential-format.md#prove-possession)).
+   (`credential::prove`, [Prove possession](credential-format.md#prove-possession)).
 4. The issuer service makes the `Request` with `By::Renew { credential, proof, challenge }`, the same operation, and
    the same audience. Then it follows the steps of [Issue the first credential](#issue-the-first-credential) from
    step 3.
@@ -143,7 +143,8 @@ The workload replaces its registered key with a new key that it holds.
    key signs the choice of the new key.
 4. The workload makes the key binding: `let key_binding = workload::key_binding(&workload, &new_key)`.
 5. The workload signs a proof by its new key over the key binding and the binding of the second challenge, for the
-   audience of the request: `ProofDraft::new(&new_key, &key_binding, &audience, &bound, now)`, where `bound` is
+   audience of the request:
+   `credential::prove(&custody, &new_handle, &key_binding, &audience, &bound, now, &mut random).await`. `bound` is
    `workload::binding(new_challenge, &operation, &issuer_authority, &workload, &audience, Some(&new_key))`.
 6. The issuer service makes the `Request` with `By::Renew { .. }` and
    `replace: Some(Replace { key: new_key, proof, challenge: new_challenge })`.

@@ -26,8 +26,7 @@
 //! | `GET /sessions`, or `GET /sessions?after=…` with the `next` of the page before | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}],"next":…}`: one page of the sessions of the account ([`Auth::list`]), each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch. `"next"` is the cursor of the next page, or `null` |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
 //! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
-//! | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys ([`Auth::backend_keys`]). Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
-//! | `POST /backend` | CBOR `[credential, proof, call]` of a backend in another process | The check of the signed request of an agent, as `{"agent","owner","revision"}`, or the hold of a budget for its operation ([`Auth::hold`]), the capture, the void, or the lookup of a hold, or `null` for no hold. The backend forwards the fields of the request as it received them, with the digest of the body, and its proof covers `call` ([`call_challenge`](rsauthnz::auth::call_challenge)). At most [`BACKEND_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
+//! | `POST /backend` | CBOR `[credential, proof, call]` of a backend in another process | The answer to the call, in CBOR: the assertion keys, the check of the request of an agent, or the hold of a budget for its operation, its capture, its void, or its lookup. [`Backend`](crate::Backend) is the client. At most [`BACKEND_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
 //! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the first page of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
@@ -122,7 +121,6 @@ use rsauthnz::account::{self, Account, Activity, Name};
 use rsauthnz::agent;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::auth::{self, Auth};
-use rsauthnz::cbor::Value;
 use rsauthnz::client::Client;
 use rsauthnz::custody;
 use rsauthnz::evidence::Backup;
@@ -138,7 +136,7 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 mod agents;
 mod approvals;
 mod audit;
-mod backend;
+pub(crate) mod backend;
 mod cli;
 mod decisions;
 mod events;
@@ -163,7 +161,7 @@ pub const SESSION: CookieName = CookieName::new("session").expect("a token");
 const MEMBERS_MAX: u32 = 8;
 
 /// The limits of a JSON body of a route: one object of string members.
-const FIELDS: json::Limits = json::Limits {
+pub(crate) const FIELDS: json::Limits = json::Limits {
     input_bytes_max: 4 * 1024,
     depth_max: 1,
     string_bytes_max: 1024,
@@ -196,8 +194,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///
     /// [`Error::Origin`] for an invalid site or a provider redirect outside `/provider/callback/{name}` on the site.
     pub fn new(auth: Auth<S>) -> Result<Self, Error> {
-        let metadata = auth.resource().map(|resource| agents::metadata_address(&resource.uri));
-        let site = Site::new(auth.relying_party().origin())?.with_metadata(metadata);
+        let mut site = Site::new(auth.relying_party().origin())?;
+        if let Some(resource) = auth.resource() {
+            site = site.resource(&resource.uri);
+        }
         providers::check_callbacks(&auth)?;
         Ok(Self { auth, site })
     }
@@ -205,8 +205,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The routes with the site `site`, such as one with `SameSite=Strict` cookies.
     #[must_use]
     pub fn with_site(mut self, site: Site) -> Self {
-        let metadata = self.site.metadata().map(Into::into);
-        self.site = site.with_metadata(metadata);
+        let metadata = self.site.metadata.take();
+        self.site = Site { metadata, ..site };
         self
     }
 
@@ -254,7 +254,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/sessions" if get => self.sessions(&request).await,
             "/sessions/revoke" => self.revoke(&request).await,
             "/sessions/assertion" => self.refresh_assertion(&request).await,
-            "/sessions/keys" => self.backend_keys(&request).await,
             "/backend" => self.backend(&request).await,
             "/sessions/renew" => self.renew(&request).await,
             "/account" if get => self.account_page(&request).await,
@@ -447,15 +446,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.site
             .write_assertion(response.headers_mut(), Some(&assertion), self.auth.now());
         Ok(response)
-    }
-
-    /// The assertion keys of a backend in another process: `[credential, proof]` gives the key set.
-    async fn backend_keys<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let [Value::Bytes(credential), Value::Bytes(proof)] = cli::input(request)? else {
-            return Err(refuse());
-        };
-        let keys = self.auth.backend_keys(credential, proof).await.map_err(problem)?;
-        Ok(crate::response::octets(keys.to_bytes()))
     }
 
     async fn renew<B>(&self, request: &Request<B>) -> Answer {
@@ -733,7 +723,7 @@ fn fields_within<const N: usize>(body: &[u8], limits: &json::Limits, names: [&st
 
 /// The string members `names` that the JSON object `body` has within `limits`, whose `members_max` is at most
 /// [`MEMBERS_MAX`], in their order.
-fn optional_fields<const N: usize>(
+pub(crate) fn optional_fields<const N: usize>(
     body: &[u8],
     limits: &json::Limits,
     names: [&str; N],

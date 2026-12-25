@@ -35,8 +35,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
 
 use rsauthnz::cbor::Value;
-use rsauthnz::cli::{self, Call, Challenge};
-use rsauthnz::credential::Serial;
+use rsauthnz::cli::{Call, Challenge};
+use rsauthnz::credential::{Serial, prove};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 use rsauthnz::id::Id;
@@ -209,12 +209,12 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
         }
     };
     let first = Call::new(challenge, OperationId::new(b"call-1")?, &Value::Text("status"), limits)?;
-    let proof = ready(cli::prove(
+    let proof = ready(prove(
         &custody,
         &key,
         &credential,
         origin,
-        &first,
+        first.binding(),
         now,
         &mut random,
     ))?;
@@ -237,12 +237,12 @@ fn steps(dir: &Path, mut random: ChaCha20Rng) -> Result<(), Failure> {
     // 8. The next call uses the challenge that the commit of call 1 wrote, with no new issue.
     let challenge = admitted.next();
     let second = Call::new(challenge, OperationId::new(b"call-2")?, &Value::Text("deploy"), limits)?;
-    let proof = ready(cli::prove(
+    let proof = ready(prove(
         &custody,
         &key,
         &credential,
         origin,
-        &second,
+        second.binding(),
         now,
         &mut random,
     ))?;

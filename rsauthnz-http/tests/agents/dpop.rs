@@ -5,6 +5,9 @@ use rscrypto::auth::Ed25519SecretKey;
 
 use super::*;
 
+/// The MCP endpoint of these tests, at another host than the `Auth`.
+const MCP: &str = "https://mcp.example/mcp";
+
 /// The proof of `key` for `method` to `uri` with the `jti` `jti` at the time of `site`, with the `ath` of `token`.
 fn proof(site: &Site, key: &Ed25519SecretKey, method: &str, uri: &str, token: Option<&str>, jti: &str) -> String {
     let x = base64url(&key.public_key().to_bytes());
@@ -20,10 +23,11 @@ fn proof(site: &Site, key: &Ed25519SecretKey, method: &str, uri: &str, token: Op
 
 /// Contract: through the route set, a client that sends a DPoP proof to the token endpoint gets a token of the type
 /// `DPoP`. The site accepts the token only with the `DPoP` scheme and a new proof of the same key: as a bearer token it
-/// refuses with a challenge that names the DPoP algorithms, and a proof of another key or a repeated proof refuses.
+/// refuses with a challenge that names the DPoP algorithms, and a proof of another key or a repeated proof refuses. The
+/// resource can be at another host than the `Auth`: a proof names that host, and the route set serves its metadata.
 #[test]
 fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key() {
-    let site = Site::new("dpop");
+    let site = Site::with("dpop", |build| bridged(build, MCP));
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     // The memory binding refuses each proof from before its start plus the skew and twice the bound.
     site.advance(60);
@@ -67,10 +71,13 @@ fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key(
     let response = refused.response(site.routes.site());
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let challenge = response.headers()["www-authenticate"].to_str().expect("a challenge");
-    assert!(
-        challenge.contains(r#"DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#),
-        "{challenge}"
+    assert_eq!(
+        challenge,
+        r#"Bearer resource_metadata="https://mcp.example/.well-known/oauth-protected-resource/mcp", error="invalid_token", DPoP algs="ES256 Ed25519 EdDSA ML-DSA-65""#
     );
+    let metadata = "/.well-known/oauth-protected-resource/mcp";
+    let (status, metadata) = site.send(&mut Browser::default(), "GET", metadata, b"");
+    assert_eq!((status, member(&metadata, "resource")), (StatusCode::OK, MCP));
 
     let first = proof(&site, &key, "GET", MCP, Some(token), "r-1");
     assert_eq!(site.agent(&call("DPoP", Some(&first))), Ok(()));
@@ -89,7 +96,7 @@ fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key(
 /// new proof.
 #[test]
 fn a_token_request_at_a_full_replay_share_gets_503_and_no_token() {
-    let site = Site::new("dpop-full");
+    let site = Site::with("dpop-full", |build| bridged(build, MCP));
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     // The memory binding refuses each proof from before its start plus the skew and twice the bound.
     site.advance(60);

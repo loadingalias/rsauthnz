@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rsauthnz::authz::{self, Permit, Policy, Refusal, Request, Requirements};
 use rsauthnz::cbor::{self, Value};
-use rsauthnz::cli::{self, Call, Challenge};
+use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::cose::{self, Key, PublicKey, Sign1, TrustedKey};
 use rsauthnz::credential::{self, Claims, Draft, ProofDraft, Serial, Subject as CredentialSubject};
 use rsauthnz::crypto::Algorithm;
@@ -886,12 +886,12 @@ impl Local {
             Limits::default(),
         )
         .map_err(|error| format!("the call: {error}"))?;
-        let proof = ready(cli::prove(
+        let proof = ready(credential::prove(
             &self.custody,
             key,
             credential,
             &self.grant.origin,
-            &call,
+            call.binding(),
             self.now,
             &mut self.random,
         ))?

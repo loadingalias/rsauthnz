@@ -206,8 +206,8 @@ On the short path, `Auth` checks the workload, and `POST /agents/enroll` takes t
    the trust domain of `sub` for a JWT-SVID. Give one platform for each issuer.
 2. For workload credentials of rsauthnz, give the trust of the snapshots of the workload authority, the issuer of the
    credentials, and the audience of the site: `.workloads(trust, issuer, audience, fetch)`
-   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)). The same authority serves the assertion keys
-   of a [backend](sessions.md#check-in-a-backend-in-another-process), with a credential for the assertion audience.
+   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)). The same authority serves a
+   [backend in another process](backend.md), with a credential for the assertion audience.
 3. Write each `fetch` as a function that gives a future of `Option<Vec<u8>>`: the complete body that the host fetched
    over TLS, within its own body limit and deadline, or `None` for a failure. Fetch from the address that you configure
    for the issuer, never from an address in a token. Log the failure in the fetch, because `Auth` sees only `None`.
@@ -283,9 +283,9 @@ of the profile and the `sub` of the token. For a JWT-SVID, `sub` is a SPIFFE ID 
 A workload with a workload credential of rsauthnz ([Issue and manage workload credentials](workload.md)) gives the credential and
 a proof by its registered key.
 
-1. The credential has the audience of this authority. The workload signs a proof with its registered key:
-   `credential::ProofDraft::new(&registered, credential, &audience, &Workload::challenge(&key), now)`. The challenge
-   binds the SHA-256 digest of the agent key, so the proof starts the enrollment of that key only.
+1. The credential has the audience of this authority. The workload signs a proof with its registered key in custody:
+   `credential::prove(&custody, &handle, &credential, &audience, &Workload::challenge(&key), now, &mut random).await`. The
+   challenge binds the SHA-256 digest of the agent key, so the proof starts the enrollment of that key only.
 2. The agent sends the base64url of both:
 
    ```json

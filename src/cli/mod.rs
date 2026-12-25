@@ -1,9 +1,9 @@
 //! CLI credentials: the possession of the key of a headless CLI on each call.
 //!
-//! A CLI keeps its key in custody ([`Custody`]) and holds a CLI credential whose `cnf` key is that key. The credential
-//! is no secret. Each call proves the possession of the key over a one-use challenge of the authority, the operation
-//! identity of the call, and its request. Thus a captured call cannot repeat, and a proof for one request refuses for
-//! another.
+//! A CLI keeps its key in custody ([`Custody`](crate::custody::Custody)) and holds a CLI credential whose `cnf` key is
+//! that key. The credential is no secret. Each call proves the possession of the key over a one-use challenge of the
+//! authority, the operation identity of the call, and its request. Thus a captured call cannot repeat, and a proof for
+//! one request refuses for another.
 //!
 //! 1. The CLI draws a key ID, records it, and enrolls its key in custody before it submits a bootstrap value
 //!    ([`local::Authority::bootstrap`]). Thus a bootstrap that commits binds a key that the CLI has, also when the
@@ -12,9 +12,9 @@
 //! 2. For its first call, the CLI asks the authority for a [`Challenge`] ([`local::Authority::challenge`]). A
 //!    challenge is valid for [`CHALLENGE_LIFETIME`]. A binding has at most one. While it is valid, a request gives
 //!    that challenge and commits nothing, so a request of another caller does not change it.
-//! 3. The CLI makes the [`Call`]: the challenge, an operation identity, and its request as a CBOR value. [`prove`]
-//!    signs the proof in custody. The CLI sends its credential, the proof, the challenge, the operation, and the
-//!    request.
+//! 3. The CLI makes the [`Call`]: the challenge, an operation identity, and its request as a CBOR value.
+//!    [`credential::prove`](crate::credential::prove) signs the proof of its [`Call::binding`] in custody. The CLI sends
+//!    its credential, the proof, the challenge, the operation, and the request.
 //! 4. The authority makes the same [`Call`] from what it received, and admits the call
 //!    ([`local::Authority::admit`]). The commit of the admission consumes the challenge and writes the next one, which
 //!    the admitted call gives ([`local::Admitted::next`]). The CLI uses it for its next call, with no issue. After a
@@ -31,8 +31,8 @@
 //! use core::time::Duration;
 //!
 //! use rsauthnz::cbor::Value;
-//! use rsauthnz::cli::{self, Call, Challenge};
-//! use rsauthnz::credential::Serial;
+//! use rsauthnz::cli::{Call, Challenge};
+//! use rsauthnz::credential::{self, Serial};
 //! use rsauthnz::crypto::Algorithm;
 //! use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 //! use rsauthnz::id::Id;
@@ -113,7 +113,8 @@
 //! };
 //! for (operation, target) in [(&b"call-1"[..], "status"), (b"call-2", "deploy")] {
 //!     let call = Call::new(challenge, OperationId::new(operation)?, &Value::Text(target), Limits::default())?;
-//!     let proof = ready(cli::prove(&custody, &key, &credential, &grant.origin, &call, now, &mut random))?;
+//!     let binding = call.binding();
+//!     let proof = ready(credential::prove(&custody, &key, &credential, &grant.origin, binding, now, &mut random))?;
 //!
 //!     // 4. The authority makes the call again from what it received, and admits it in one commit.
 //!     let (proposal, admission) = ready(authority.admit(&mut memory, &credential, &proof, &call, now, &mut random))?;
@@ -140,21 +141,17 @@
 //! [`local::Admitted::next`]: crate::local::Admitted::next
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
 
 use crate::cbor::{self, Value};
-use crate::credential::{self, ProofDraft};
 use crate::crypto;
-use crate::custody::{self, Custody, Handle};
-use crate::id::{Audience, Authority, Human, Id};
-use crate::limits::{Limits, SignatureBudget};
+use crate::id::{Authority, Human, Id};
+use crate::limits::{Limit, Limits};
 use crate::store::{Kind, Record};
-use crate::time::Reading;
-use crate::transition::{Key, OperationId};
+use crate::transition::{Error, Key, OperationId};
 
 /// The lifetime of a challenge: 60 seconds from its issue. A call at or after its end refuses.
 pub const CHALLENGE_LIFETIME: Duration = Duration::from_secs(60);
@@ -226,13 +223,14 @@ impl Call {
         request: &Value<'_>,
         limits: Limits,
     ) -> Result<Self, Error> {
-        let request = cbor::encode(request, limits).map_err(|_| Error::Request)?;
+        let request = cbor::encode(request, limits).map_err(Error::Request)?;
         let prefix = cbor::prefix(&[
             Value::Text(CALL_FORM),
             Value::Bytes(&challenge.0),
             Value::Bytes(operation.as_bytes()),
         ]);
-        (prefix.len() + request.len() <= limits.bytes).ok_or(Error::Request)?;
+        let fits = prefix.len() + request.len() <= limits.bytes;
+        fits.ok_or(Error::Request(cbor::Error::Limit(Limit::Bytes)))?;
         Ok(Self {
             challenge,
             binding: crypto::sha256_parts(&[&prefix, &request]),
@@ -266,37 +264,6 @@ impl fmt::Debug for Call {
             .field("operation", &self.operation)
             .finish_non_exhaustive()
     }
-}
-
-/// The proof of `call` by the key of `handle` in `custody`: the `cnf` key of `credential`, the CLI credential of the
-/// authority with the audience `audience`. The proof binds the exact bytes of `credential`, `audience`, and the request
-/// binding of `call` ([`ProofDraft`]). Custody signs it with `random`, and the proof refuses unless the signature
-/// verifies with the key of `handle`. Only custody holds the key.
-///
-/// Cost class: [`External`](crate::limits::Class::External). One custody signature and one signature check.
-///
-/// # Errors
-///
-/// [`Error::Custody`] if custody refuses to sign. [`Error::Credential`] if `handle` is a trust-root key, if the proof
-/// can be longer than [`credential::MAX_BYTES`], or if the signature does not verify with the key of `handle`.
-pub async fn prove(
-    custody: &dyn Custody,
-    handle: &Handle,
-    credential: &[u8],
-    audience: &Id<Audience>,
-    call: &Call,
-    now: Reading,
-    random: &mut ChaCha20Rng,
-) -> Result<Vec<u8>, Error> {
-    let key = handle.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
-    let draft = ProofDraft::new(&key, credential, audience, &call.binding, now)?;
-    let signature = custody
-        .sign(handle, handle.algorithm(), &draft.to_be_signed(), random)
-        .await?;
-    // A composite signature costs two checks: the budget of the default limits.
-    draft
-        .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
-        .map_err(Error::Credential)
 }
 
 /// The key of the challenge record of the CLI credential of `subject` from `issuer`: [`Kind::SignIn`] with the SHA-256
@@ -333,33 +300,6 @@ pub(crate) fn challenge(record: &Record, limits: Limits) -> Option<Challenge> {
     };
     Some(Challenge((*bytes).try_into().ok()?))
 }
-
-/// The cause of a refused call of a CLI. No error holds a secret.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The request has no CBOR encoding, or the form of the call is longer than its bound. Give the digest of a long
-    /// content in the request, not the content.
-    Request,
-    /// Custody refused to sign. The error gives the recovery.
-    Custody(custody::Error),
-    /// The proof refused: it can be longer than its bound, or the signature of custody does not verify with the key
-    /// of the handle. A refused signature shows a fault of custody or another key.
-    Credential(credential::Error),
-}
-
-crate::store::converts!(Error: Custody(custody::Error), Credential(credential::Error));
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Request => f.write_str("the request of the call has no encoding within its bound"),
-            Self::Custody(error) => write!(f, "custody refused to sign: {error}"),
-            Self::Credential(error) => write!(f, "the proof refused: {error}"),
-        }
-    }
-}
-
-impl core::error::Error for Error {}
 
 #[cfg(test)]
 mod tests;

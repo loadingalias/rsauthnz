@@ -5,9 +5,12 @@ use core::time::Duration;
 use http::Request;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 use rsauthnz::cose::TrustedKey;
+use rsauthnz::credential;
+use rsauthnz::custody::{Custody, Handle};
 use rsauthnz::httpsig::{self, Body, Checked, Draft, Error, NONCE_BYTES, Profile, Signed};
-use rsauthnz::limits::Limits;
+use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::time::Reading;
+use rscrypto::ChaCha20Rng;
 
 /// The body of the request of an agent: each type that gives its bytes, or a [`BodyDigest`].
 pub trait SignedBody {
@@ -50,9 +53,40 @@ impl SignedBody for BodyDigest {
     }
 }
 
+/// Signs `request` of an agent with the key of `handle` in `custody`, the `cnf` key of `credential`, and adds the four
+/// fields of the signature. `random` gives its nonce, so sign each request just before you send it, and never send a
+/// signed request again.
+///
+/// Cost class: [`External`](rsauthnz::limits::Class::External). One custody signature and one signature check.
+///
+/// # Errors
+///
+/// Each error of [`Draft::new`]. [`Error::Credential`] if custody refuses to sign, or if `handle` is not the key of a
+/// credential of this library ([`Handle::trusted`]). [`Error::Signature`] for a signature that does not verify, which
+/// shows a fault of custody.
+pub async fn sign_request<B: SignedBody>(
+    custody: &dyn Custody,
+    handle: &Handle,
+    credential: &[u8],
+    request: &mut Request<B>,
+    lifetime: Duration,
+    now: Reading,
+    random: &mut ChaCha20Rng,
+) -> Result<(), Error> {
+    let key = handle.trusted().ok_or(credential::Error::Profile)?;
+    let mut nonce = [0; NONCE_BYTES];
+    random.fill_bytes(&mut nonce);
+    let draft = signature_draft(&key, credential, request, &nonce, lifetime, now)?;
+    let signature = custody.sign(handle, handle.algorithm(), draft.to_be_signed(), random);
+    let signature = signature.await.map_err(credential::Error::from)?;
+    let signed = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))?;
+    add_signature(request.headers_mut(), &signed);
+    Ok(())
+}
+
 /// The draft of the signature of the request `request` of an agent by its key `key`, the `cnf` key of `credential`,
-/// as [`Draft::new`] gives it. Custody signs `draft.to_be_signed()`, and [`Draft::finish`] gives the fields that
-/// [`add_signature`] adds.
+/// as [`Draft::new`] gives it, for a key in no [`Custody`]. The holder signs `draft.to_be_signed()`, and
+/// [`Draft::finish`] gives the fields that [`add_signature`] adds.
 ///
 /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
 ///

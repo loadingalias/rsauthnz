@@ -86,7 +86,7 @@ stops, removes its key directory, and exits with status 1 and the error.
 | 3 | CLI | `custody.enroll` for the CLI key, before the CLI submits the value | [Enroll the CLI](cli.md#enroll-the-cli) |
 | 4 | Authority | `Bootstrap::parse`, `authority.bootstrap`, `custody.sign` with the issuer key, `pending.finish`, then the commit. The receipt gives the CLI credential | [Enroll the CLI](cli.md#enroll-the-cli) |
 | 5 | Authority | `authority.bootstrap` with the same value refuses with `local::Error::Unknown` | [Errors](local-authority.md#errors) |
-| 6 | Both | `authority.challenge`, `Call::new`, `cli::prove`, `authority.admit`, the commit, `admission.release` | [Make a call](cli.md#make-a-call) |
+| 6 | Both | `authority.challenge`, `Call::new`, `credential::prove`, `authority.admit`, the commit, `admission.release` | [Make a call](cli.md#make-a-call) |
 | 7 | Authority | `authority.admit` with the proof of call 1 refuses with `local::Error::Challenge` | [Errors](cli.md#errors) |
 | 8 | Both | `Call::new` with `admitted.next()`, with no new issue | [Make a call](cli.md#make-a-call) |
 | 9 | Both | `custody.delete` for each key, then the removal of the key directory | [Custody](custody.md) |

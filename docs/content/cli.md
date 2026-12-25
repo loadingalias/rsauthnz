@@ -22,7 +22,7 @@ and a proof for one request refuses for another.
   application defines, such as its action, its target, and the digest of its content. Its request binding is the
   SHA-256 digest of `["rsauthnz.cli.call.1", challenge, operation, request]`. The proof binds it in place of a
   challenge of the verifier. `Call::new` encodes the request within the `limits` that you give it, and a request past
-  them refuses with `cli::Error::Request`.
+  them refuses with `transition::Error::Request`.
 - An **admission** (`Admission`) is the proposal of a call before its commit. The commit consumes the challenge and
   writes the next one. Only the accepted commit gives the admitted call (`Admitted`), with the challenge of the next
   call.
@@ -131,9 +131,9 @@ Either account recovery policy disconnects all earlier CLIs and ends their unfin
 2. The CLI makes the call with `Call::new(challenge, operation, &request, limits)`. Draw a new operation identity for
    each call, and keep it until the call has an outcome.
 3. The CLI signs the proof in custody with
-   `cli::prove(custody, &handle, &credential, &audience, &call, now, random).await`. The audience is the origin of the
-   authority. The CLI sends the credential, the proof, the challenge, the
-   operation identity, and the request.
+   `credential::prove(custody, &handle, &credential, &audience, call.binding(), now, random).await`. The audience is the
+   origin of the authority. The CLI sends the credential, the proof, the challenge, the operation identity, and the
+   request.
 4. The authority makes the same call from the values that it received, with `Call::new`. Then
    `authority.admit(store, &credential, &proof, &call, now, random)` gives the proposal and the admission.
 5. The authority adds the reads and the changes of the call to the proposal, and submits it with an empty `Plan`. The
@@ -160,8 +160,8 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use rsauthnz::cbor::Value;
-use rsauthnz::cli::{self, Call, Challenge};
-use rsauthnz::credential::Serial;
+use rsauthnz::cli::{Call, Challenge};
+use rsauthnz::credential::{self, Serial};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 use rsauthnz::id::Id;
@@ -242,7 +242,8 @@ let mut challenge = match ready(authority.challenge(&mut memory, &alice, now, &m
 };
 for (operation, target) in [(&b"call-1"[..], "status"), (b"call-2", "deploy")] {
     let call = Call::new(challenge, OperationId::new(operation)?, &Value::Text(target), Limits::default())?;
-    let proof = ready(cli::prove(&custody, &key, &credential, &grant.origin, &call, now, &mut random))?;
+    let binding = call.binding();
+    let proof = ready(credential::prove(&custody, &key, &credential, &grant.origin, binding, now, &mut random))?;
 
     // 4. The authority makes the call again from what it received, and admits it in one commit.
     let (proposal, admission) = ready(authority.admit(&mut memory, &credential, &proof, &call, now, &mut random))?;
@@ -263,14 +264,14 @@ proof with another request, another operation, or no proof refuses with `local::
 
 ## Select the custody of the CLI key
 
-`cli::prove` takes a `&dyn Custody` and a handle. The core has no default custody. The CLI selects it:
+`credential::prove` takes a `&dyn Custody` and a handle. The core has no default custody. The CLI selects it:
 
 - On a Mac with a Secure Enclave, use `EnclaveCustody`: the P-256 half of the CLI key never leaves the enclave, and
   no dialog shows ([Use the enclave custody](custody.md#use-the-enclave-custody)). On another Mac, use
   `KeychainCustody`, unless the CLI runs with no user session ([Select a custody](custody.md#select-a-custody)).
 - On Linux and Windows, use `FileCustody`, in a directory that only the account of the CLI uses.
 
-The key never leaves custody. The CLI gives `cli::prove` the handle only, and custody signs the bytes of the proof.
+The key never leaves custody. The CLI gives `credential::prove` the handle only, and custody signs the bytes of the proof.
 [The custody report](custody.md#the-custody-report) states the owner of the key, its plaintext lifetime, its
 zeroization, its recovery, and the isolation that the OS enforces.
 
@@ -316,7 +317,7 @@ zeroization, its recovery, and the isolation that the OS enforces.
 | `authority.challenge(store, &administrator, now, random, operation)` | Authority | `Offer::Open(challenge)` while the binding holds a valid challenge, with no commit. Else `Offer::New(proposal, plan)`: the receipt gives the 32 bytes of the new challenge |
 | `Challenge::from_bytes(bytes)`, `challenge.to_bytes()` | Both | The challenge, and its bytes |
 | `Call::new(challenge, operation, &request, limits)` | Both | `Call` |
-| `cli::prove(custody, &handle, &credential, &audience, &call, now, random).await` | CLI | The bytes of the proof |
+| `credential::prove(custody, &handle, &credential, &audience, call.binding(), now, random).await` | CLI | The bytes of the proof |
 | `authority.admit(store, &credential, &proof, &call, now, random)` | Authority | `(Proposal, Admission)` |
 | `admission.release(&outcome)` | Authority | `Some(Admitted)` for the accepted commit of the proposal, else `None` |
 | `admitted.subject()`, `admitted.holder()`, `admitted.evidence()`, `admitted.next()` | Authority | The human of the credential, its `local::Holder` (`Administrator` or `Account`), the evidence of the possession, and the challenge of the next call. Give an administrator call only to `Holder::Administrator` |
@@ -332,9 +333,9 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
 
 | Error | Cause | Recovery |
 | --- | --- | --- |
-| `cli::Error::Request` | The request has no CBOR encoding, or the form of the call is longer than `Limits::bytes` | Give the digest of a long content in the request, not the content |
-| `cli::Error::Custody` | Custody refused to sign | Follow the recovery of the `custody::Error` |
-| `cli::Error::Credential` | The proof can be longer than its bound, or the signature of custody does not verify with the key of the handle | A refused signature shows a fault of custody or another key |
+| `transition::Error::Request` | The request of `Call::new` has no CBOR encoding, or the form of the call is longer than `Limits::bytes` | Give the digest of a long content in the request, not the content |
+| `credential::Error::Custody` | Custody refused to sign the proof | Follow the recovery of the `custody::Error` |
+| Each other `credential::Error` of `credential::prove` | The proof can be longer than its bound, or the signature of custody does not verify with the key of the handle ([Errors](credential-format.md#errors)) | A refused signature shows a fault of custody or another key |
 | `local::Error::Challenge` | The binding holds no pending challenge, another one, or one whose end passed | Refuse the call. The CLI asks for a new challenge, and makes a new call |
 | `local::Error::Retired` | The authority retired each component of the CLI key or of the issuer key. The admission reads the retired set with the challenge ([Retire a broken algorithm](algorithm-retirement.md)) | Refuse the call. The CLI enrolls again with a key of an accepted algorithm |
 | `local::Error::IssuerRetired` | An emergency rotation retired the issuer key of the CLI credential, and the credential is from its time of compromise or later ([Rotate the issuer key](custody.md#rotate-the-issuer-key)) | Refuse the call. The CLI enrolls again |

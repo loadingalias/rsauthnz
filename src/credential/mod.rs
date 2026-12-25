@@ -137,9 +137,12 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
+use rscrypto::ChaCha20Rng;
+
 use crate::cbor::{self, Value};
 use crate::cose::{self, Confirmation, Key as CoseKey, PublicKey, Sign1, TrustedKey};
 use crate::crypto::{self, Algorithm, Authentication, Report};
+use crate::custody::{self, Custody, Handle};
 use crate::evidence::{Artifact, Evidence, Method};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Purpose, Workload};
 use crate::jose::dpop;
@@ -667,6 +670,33 @@ impl ProofDraft {
     }
 }
 
+/// The proof of possession of `credential` for `challenge` at the verifier `audience` ([`ProofDraft`]), which custody
+/// signs with the key of `handle`, the `cnf` key of `credential`. The proof refuses unless the signature verifies with
+/// that key. Only custody holds the key.
+///
+/// Cost class: [`External`](crate::limits::Class::External). One custody signature and one signature check.
+///
+/// # Errors
+///
+/// [`Error::Profile`] if `handle` is not the key of an artifact of this format ([`Handle::trusted`]), and
+/// [`Error::Custody`] if custody refuses to sign. Each error of [`ProofDraft::new`] and [`ProofDraft::finish`]: a
+/// signature that does not verify shows a fault of custody or another key.
+pub async fn prove(
+    custody: &dyn Custody,
+    handle: &Handle,
+    credential: &[u8],
+    audience: &Id<Audience>,
+    challenge: &[u8],
+    now: Reading,
+    random: &mut ChaCha20Rng,
+) -> Result<Vec<u8>, Error> {
+    let key = handle.trusted().ok_or(Error::Profile)?;
+    let draft = ProofDraft::new(&key, credential, audience, challenge, now)?;
+    let message = draft.to_be_signed();
+    let signature = custody.sign(handle, handle.algorithm(), &message, random).await?;
+    draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))
+}
+
 /// A trusted verification profile of credentials and receipts: the issuer key, the issuer, the audience, and the
 /// purpose that the application fixes before it reads an artifact. The algorithm of the issuer key is the profile that
 /// the audience declares. An artifact of another algorithm refuses, and no other key is tried.
@@ -982,8 +1012,8 @@ impl<'a> Verified<'a, '_> {
     }
 
     /// The evidence of [`Self::possession`] for a proof whose `iat` is in the DPoP window at `now`
-    /// ([`dpop::AGE_MAX`] and [`dpop::SKEW`]). A request with a fixed challenge, such as the key request of a backend,
-    /// is fresh only by this window.
+    /// ([`dpop::AGE_MAX`] and [`dpop::SKEW`]). A request whose challenge no verifier issued, such as the call of a
+    /// backend, is fresh only by this window.
     ///
     /// # Errors
     ///
@@ -1263,6 +1293,8 @@ pub enum Error {
     /// The COSE layer refused: the decode, the issuer, the audience, the validity interval, the key, the signature, or
     /// the signature budget.
     Cose(cose::Error),
+    /// Custody refused to sign a proof ([`prove`]). The error gives the recovery.
+    Custody(custody::Error),
     /// The key is a trust-root key, which this format refuses, or the `cnf` key has another [`Authentication`] class
     /// than the issuer key.
     Profile,
@@ -1281,19 +1313,21 @@ pub enum Error {
     /// The proof does not bind the credential, the audience of the profile, and the challenge, or it has another
     /// claim.
     Proof,
-    /// The `iat` of a proof with a fixed challenge is outside the window of a fresh proof.
+    /// The `iat` of a proof whose challenge no verifier issued, such as the proof of the call of a backend, is outside
+    /// the window of a fresh proof.
     Stale,
     /// The artifact or the proof is not in the exact form of this format: another tag, another protected or
     /// unprotected bucket, or another encoding of its claims, such as an `aud` array or a float time.
     Form,
 }
 
-crate::store::converts!(Error: Cose(cose::Error));
+crate::store::converts!(Error: Cose(cose::Error), Custody(custody::Error));
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cose(error) => write!(f, "the COSE layer refused the credential: {error}"),
+            Self::Custody(error) => write!(f, "custody refused to sign: {error}"),
             Self::Profile => {
                 f.write_str("the key is a trust-root key, or its class is not the class of the issuer key")
             }

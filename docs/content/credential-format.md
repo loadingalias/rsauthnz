@@ -279,10 +279,12 @@ current permission. Keep the evidence with the claims that a later authorization
 A credential is not a bearer token. Its holder proves possession of the `cnf` key for each check:
 
 1. The verifier issues a challenge for one proof.
-2. The holder calls `ProofDraft::new(&holder_key, &credential, &audience, &challenge, now)`. It refuses a
-   credential or a challenge longer than 8,192 bytes with `Error::Size`, before it reads them. Custody signs
-   `draft.to_be_signed()` with the `cnf` key, and `draft.finish(&signature, &mut budget)` gives the proof. A proof
-   gives no authority, so `finish` gives its bytes at once.
+2. The holder calls
+   `credential::prove(&custody, &handle, &credential, &audience, &challenge, now, &mut random).await` with the handle of
+   the `cnf` key in custody. It refuses a credential or a challenge longer than 8,192 bytes with `Error::Size`, before it
+   reads them. A proof gives no authority, so the call gives its bytes at once. For a key in no custody,
+   `ProofDraft::new(&holder_key, &credential, &audience, &challenge, now)` gives a draft. Sign `draft.to_be_signed()`, and
+   `draft.finish(&signature, &mut budget)` gives the proof.
 3. The verifier calls `verified.possession(&proof, &challenge, now, &mut budget)`. Give a new budget for the
    proof, because it is a separate artifact.
 4. The verifier consumes the challenge in the transition that uses the evidence.
@@ -321,6 +323,7 @@ claims or the key.
 | Error | Cause |
 | --- | --- |
 | `Cose(cose::Error)` | The COSE layer refused: the decode, the issuer, the audience, the validity interval, a key, the `kid`, the signature, or the signature budget. [Verify COSE and CWT artifacts](verification.md#errors) gives each cause |
+| `Custody(custody::Error)` | Custody refused to sign a proof. Follow the recovery of the [custody error](custody.md#errors) |
 | `Profile` | A key is the SLH-DSA trust-root key, the `cnf` key has another authentication than the issuer key, or a key of `with_key` has another algorithm than the current key |
 | `Size` | The artifact or proof is longer than 8,192 bytes, a draft can be longer, or a proof draft has a credential or a challenge longer than 8,192 bytes |
 | `Claims` | A claim is missing, has the wrong form, or is not a claim of this format |
@@ -328,7 +331,7 @@ claims or the key.
 | `Validity` | The validity interval of a draft is empty: `expires` is not after `iat` and `not_before` |
 | `NoConfirmation` | The artifact has no `cnf` key, so it cannot prove possession |
 | `Proof` | The proof does not bind the credential, the audience, and the challenge in the encoding of `ProofDraft::new`, or it has another claim |
-| `Stale` | The `iat` of a proof with a fixed challenge, such as the key request of a [backend](sessions.md#check-in-a-backend-in-another-process), is more than 30 seconds after the clock of the verifier, or 90 seconds or more before it |
+| `Stale` | The `iat` of a proof whose challenge no verifier issued, such as the proof of the call of a [backend](backend.md#call-the-route-from-another-language), is more than 30 seconds after the clock of the verifier, or 90 seconds or more before it |
 | `Form` | The artifact or the proof is not in the exact form of this format: another tag, another protected or unprotected bucket, or another encoding of its claims, such as an `aud` array or a float time |
 
 ## Limits

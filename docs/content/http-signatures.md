@@ -70,14 +70,16 @@ The agent signs each request just before it sends it.
 
 1. Build the `http::Request` with its target, such as `https://api.example.com/repos/repo-x/labels?ref=main`, its
    fields, and its body.
-2. Make 16 random bytes from the entropy source of the agent: the nonce. Use a new nonce for each request.
-3. Call `rsauthnz_http::signature_draft(&agent_key, &credential, &request, &nonce, httpsig::LIFETIME_DEFAULT, now)`.
-   `agent_key` is the trusted key of the agent: the `cnf` key of `credential`. The lifetime is in whole seconds, and
-   `LIFETIME_DEFAULT` is 60 seconds.
-4. Custody signs `draft.to_be_signed()` with the agent key. `draft.finish(&signature, &mut budget)` verifies the
-   signature with the agent key, and gives the `Signed` fields.
-5. Call `rsauthnz_http::add_signature(request.headers_mut(), &signed)`. It adds the four fields, each in place of each
-   field of its name, and marks each one sensitive. Send the request.
+2. Call `rsauthnz_http::sign_request(&custody, &handle, &credential, &mut request, httpsig::LIFETIME_DEFAULT, now,
+   &mut random).await?`. `handle` is the handle of the agent key in custody: the `cnf` key of `credential`. The lifetime
+   is in whole seconds, and `LIFETIME_DEFAULT` is 60 seconds. `random` gives the nonce of the signature. The call adds
+   the four fields, each in place of each field of its name, and marks each one sensitive.
+3. Send the request one time. For another request, also with the same content, sign again.
+
+For a key in no custody, `rsauthnz_http::signature_draft(&agent_key, &credential, &request, &nonce, lifetime, now)`
+takes a nonce of 16 new random bytes. Sign `draft.to_be_signed()` with the agent key.
+`draft.finish(&signature, &mut budget)` gives the `Signed` fields, and
+`rsauthnz_http::add_signature(request.headers_mut(), &signed)` adds them.
 
 Refresh the credential at its `renew_at` ([Get an agent credential](grants.md#get-an-agent-credential)). A request
 signed with a credential of the key that a rotation replaced refuses at the grant check.
@@ -167,7 +169,7 @@ shows it ([Make a transition](transitions.md)).
 
 ## Size of a request
 
-Each request carries one signature and one credential. `add_signature` marks the fields sensitive, so an HTTP/2 or
+Each request carries one signature and one credential. The binding marks the fields sensitive, so an HTTP/2 or
 HTTP/3 encoder that keeps the mark never indexes them, and each request sends them again. Measured on a signed `POST`
 with a JSON body, with an agent credential of the tests (the issuer `acme:agents`, the audience `acme:api`, and an
 agent identifier of 22 characters):
@@ -220,7 +222,7 @@ The caller can submit the signed request for verification again while its window
 | `Expired` | The latest time of the verifier can be at or after `expires`, or the clock of the replay store reached `expires` plus the skew at the insert |
 | `Digest` | `Content-Digest` has no `sha-256` member, or it is not the digest of the body |
 | `Value` | A covered value has a byte that is not visible ASCII, or a derived value is empty |
-| `Credential(error)` | The credential refused ([Errors](credential-format.md#errors)). A credential of another audience refuses with `credential::Error::Cose(cose::Error::Audience)` |
+| `Credential(error)` | The credential refused ([Errors](credential-format.md#errors)). A credential of another audience refuses with `credential::Error::Cose(cose::Error::Audience)`. For the agent, `credential::Error::Custody` shows that its custody refused to sign |
 | `Signature` | The `cnf` key of the credential did not sign the request, or a covered component changed |
 | `Limit(limit)` | A signature check costs more than its budget |
 | `Time(error)` | The reading of the time has no bound |
@@ -234,9 +236,10 @@ The caller can submit the signed request for verification again while its window
 
 | Operation | Result |
 | --- | --- |
+| `rsauthnz_http::sign_request(&custody, &handle, &credential, &mut request, lifetime, now, &mut random).await` | Signs an `http::Request` with the key of `handle` in custody, and adds the four fields |
 | `rsauthnz_http::signature_draft(&key, &credential, &request, &nonce, lifetime, now)` | The `httpsig::Draft` of an `http::Request` |
 | `httpsig::Draft::new(&key, &credential, &request, &nonce, lifetime, now)` | The draft of an `httpsig::Request` |
-| `draft.to_be_signed()` | The signature base, which custody signs |
+| `draft.to_be_signed()` | The signature base, which the agent key signs |
 | `draft.finish(&signature, &mut budget)` | The `Signed` fields, after the check of the signature |
 | `rsauthnz_http::add_signature(headers, &signed)` | Adds the four fields to an `http::HeaderMap` |
 | `signed.fields()` | Each field: its name and its value |

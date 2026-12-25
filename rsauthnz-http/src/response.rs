@@ -1,11 +1,12 @@
 //! The responses of the binding. Each one has `Cache-Control: no-store`, and a problem body holds only its recovery.
 
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER};
+use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{Response, StatusCode};
 use rsauthnz::agent::POLL_INTERVAL;
 use rsauthnz::passkey::RelyingParty;
 use rsauthnz::transition::{Cause, Recover, Recovery};
 
+use crate::routes::{FIELDS, optional_fields};
 use crate::{CookieName, Error, Refusal, Site};
 
 /// The `Cache-Control` value of each response of the binding.
@@ -18,15 +19,6 @@ const PROBLEM: HeaderValue = HeaderValue::from_static("application/problem+json"
 #[must_use]
 pub fn json(body: Vec<u8>) -> Response<Vec<u8>> {
     response(StatusCode::OK, HeaderValue::from_static("application/json"), body)
-}
-
-/// A `200 OK` response with the binary `body`, such as the assertion keys of a backend.
-pub(crate) fn octets(body: Vec<u8>) -> Response<Vec<u8>> {
-    response(
-        StatusCode::OK,
-        HeaderValue::from_static("application/octet-stream"),
-        body,
-    )
 }
 
 /// A `200 OK` response with the CBOR `body`, such as the answer of a CLI route.
@@ -142,14 +134,19 @@ pub const TYPES: &str = "https://github.com/loadingalias/rsauthnz/blob/main/docs
 /// current state, such as the account page. It never sends the request again: the first attempt can have committed.
 #[must_use]
 pub fn problem(recovery: Recovery) -> Response<Vec<u8>> {
-    let (status, body): (_, &[u8]) = match recovery {
-        Recovery::Restart => (StatusCode::CONFLICT, br#"{"recovery":"restart"}"#),
-        Recovery::Lookup => (StatusCode::INTERNAL_SERVER_ERROR, br#"{"recovery":"check"}"#),
-        Recovery::Verify => (StatusCode::FORBIDDEN, br#"{"recovery":"verify"}"#),
-        Recovery::Forget => (StatusCode::GONE, br#"{"recovery":"forget"}"#),
-        Recovery::Refuse => (StatusCode::FORBIDDEN, br#"{"recovery":"refuse"}"#),
-    };
-    response(status, PROBLEM, body.to_vec())
+    let (status, name) = named(recovery);
+    response(status, PROBLEM, format!(r#"{{"recovery":"{name}"}}"#).into_bytes())
+}
+
+/// The status of a recovery, and its name in a problem body.
+const fn named(recovery: Recovery) -> (StatusCode, &'static str) {
+    match recovery {
+        Recovery::Restart => (StatusCode::CONFLICT, "restart"),
+        Recovery::Lookup => (StatusCode::INTERNAL_SERVER_ERROR, "check"),
+        Recovery::Verify => (StatusCode::FORBIDDEN, "verify"),
+        Recovery::Forget => (StatusCode::GONE, "forget"),
+        Recovery::Refuse => (StatusCode::FORBIDDEN, "refuse"),
+    }
 }
 
 impl Refusal {
@@ -224,6 +221,9 @@ pub enum Problem {
     RefreshAssertion,
     /// The host has no room for the request now. Nothing committed, so the client can send the request again later.
     Busy,
+    /// The `Auth` refused this [`Backend`](crate::Backend) itself: its credential, its key, or its clock. The request of
+    /// the client is not the cause, so the response is the one of [`Problem::Busy`]. Log it, and correct the backend.
+    Backend,
     /// A request to a protected resource of the site had no valid credential of an agent: `401 Unauthorized` with the
     /// challenge of RFC 9728, which names the resource metadata of the site, and `invalid_token` when the request had
     /// a bearer token ([`crate::bridge::unauthorized`]).
@@ -236,8 +236,8 @@ pub enum Problem {
 impl Problem {
     /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`Problem::SignedOut`] the
     /// response of [`Recovery::Refuse`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
-    /// [`Problem::Busy`] gives `503` with `Retry-After: 1` and the body of [`Recovery::Restart`]. [`Problem::Unauthorized`]
-    /// gives `401` with the challenge of the site.
+    /// [`Problem::Busy`] and [`Problem::Backend`] give `503` with `Retry-After: 1` and the body of [`Recovery::Restart`].
+    /// [`Problem::Unauthorized`] gives `401` with the challenge of the site.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
         match self {
@@ -257,7 +257,7 @@ impl Problem {
             Self::RefreshAssertion => {
                 response(StatusCode::UNAUTHORIZED, PROBLEM, br#"{"recovery":"refresh"}"#.to_vec())
             }
-            Self::Busy => {
+            Self::Busy | Self::Backend => {
                 let mut response = problem(Recovery::Restart);
                 *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
                 response
@@ -265,8 +265,39 @@ impl Problem {
                     .insert(RETRY_AFTER, HeaderValue::from_static("1"));
                 response
             }
-            Self::Unauthorized { token } => crate::bridge::unauthorized(site.metadata().unwrap_or_default(), token),
+            Self::Unauthorized { token } => crate::bridge::unauthorized(site.metadata.as_deref(), token),
         }
+    }
+
+    /// The problem of `response` ([`Self::response`]) to a call of a backend, or `None` for the response of another
+    /// server, such as a proxy. A cause that this version does not know gives its recovery.
+    pub(crate) fn of(response: &Response<Vec<u8>>) -> Option<Self> {
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            let challenge = response.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?;
+            let token = challenge.contains("invalid_token");
+            return challenge.starts_with("Bearer").then_some(Self::Unauthorized { token });
+        }
+        let [name, kind] = optional_fields(response.body(), &FIELDS, ["recovery", "type"]).ok()?;
+        let recovery = [
+            Recovery::Restart,
+            Recovery::Lookup,
+            Recovery::Verify,
+            Recovery::Forget,
+            Recovery::Refuse,
+        ];
+        let recovery = recovery
+            .into_iter()
+            .find(|known| name.as_deref() == Some(named(*known).1))?;
+        let cause = kind.as_deref().and_then(|kind| kind.strip_prefix(TYPES));
+        let cause = Cause::ALL.into_iter().find(|known| cause == Some(known.name()));
+        Some(match (status, cause) {
+            (StatusCode::SERVICE_UNAVAILABLE, _) => Self::Busy,
+            (StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE, _) => Self::Backend,
+            (StatusCode::PAYLOAD_TOO_LARGE, _) => Self::Refusal(Refusal::BodyBytes),
+            (_, Some(cause)) => Self::Caused(recovery, cause),
+            (_, None) => Self::Recovery(recovery),
+        })
     }
 }
 

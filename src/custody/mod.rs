@@ -455,7 +455,8 @@ impl Handle {
 
     /// The trusted key of the public key, which checks the artifacts that the key signs, or `None` for a key that
     /// signs no artifact of this crate: an SLH-DSA key, and the key of a client of another service.
-    pub(crate) fn trusted(&self) -> Option<TrustedKey> {
+    #[must_use]
+    pub fn trusted(&self) -> Option<TrustedKey> {
         let bytes = self.key.to_bytes();
         let public = match self.algorithm() {
             Algorithm::MlDsa65Ed25519 => bytes.as_slice().try_into().map(PublicKey::MlDsa65Ed25519).ok(),

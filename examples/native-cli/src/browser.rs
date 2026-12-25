@@ -15,8 +15,8 @@ use bytes::Bytes;
 use http::{Request, header};
 use rsauthnz::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use rsauthnz::cbor::{self, Value};
-use rsauthnz::cli::{self, Call, Challenge};
-use rsauthnz::credential::Serial;
+use rsauthnz::cli::{Call, Challenge};
+use rsauthnz::credential::{Serial, prove};
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::local::enroll::{CliId, ENROLLMENT_LIFETIME};
@@ -456,12 +456,12 @@ async fn status(
         &Value::Text("status"),
         Limits::default(),
     )?;
-    let proof = cli::prove(
+    let proof = prove(
         &keys.custody,
         &keys.handle,
         credential,
         &Id::new("rsauthnz", "site")?,
-        &call,
+        call.binding(),
         clock(),
         random,
     )

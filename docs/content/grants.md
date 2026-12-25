@@ -164,10 +164,10 @@ A first credential and a refresh are the same request. The agent proves its curr
 credential and no challenge from the server.
 
 1. The agent makes 32 random bytes: its nonce. The nonce names the operation of the request.
-2. The agent makes a proof of possession of its current key with `credential::ProofDraft::new(&agent_key, &statement,
-   &audience, &nonce, now)` ([Prove possession](credential-format.md#prove-possession)). `statement` is
-   `grant::statement(&authority, &agent, &audience, lifetime)`. Its custody signs `draft.to_be_signed()`, and
-   `draft.finish(&signature, &mut budget)` gives the proof.
+2. The agent makes a proof of possession of its current key in custody:
+   `credential::prove(&custody, &handle, &statement, &audience, &nonce, now, &mut random).await`
+   ([Prove possession](credential-format.md#prove-possession)). `statement` is
+   `grant::statement(&authority, &agent, &audience, lifetime)`.
 3. The agent sends the body. `lifetime` is optional, in whole seconds:
 
    ```json
@@ -395,35 +395,10 @@ a revocation or a change of the grant of `agent`, or of a stop with `None`.
 
 ### Check and hold from a backend in another process
 
-A backend that does not run `Auth`, such as the backend of an application on a managed service, calls `POST /backend`
-of the [HTTP binding](http-binding.md). It forwards the signed request of the agent as it received it: the method,
-the target, each header, and the SHA-256 digest of the body. The body stays at the backend, so an upload can have any
-size. The route verifies the signature of the agent and takes its replay record, as the route of the application does.
-So a backend cannot spend the budget of an agent with no request of that agent, and a request whose signed parts
-changed refuses.
-
-| Call | Use | Answer |
-| --- | --- | --- |
-| `["check", method, target, headers, digest, action, resource]` | A route that holds nothing, such as a read. It refuses an action that the owner limits, as `routes.agent` does | `{"agent","owner","revision"}` |
-| `["precheck", …]` with the same members | A request that comes before its operation, such as an upload. It admits a limited action, and serves no limit: the hold of the operation does | `{"agent","owner","revision"}` |
-| `["hold", …, operation, unit, cost, deadline, approval]` after the same members | The operation: the hold of its cost, for `deadline` seconds | The hold |
-| `["capture", operation]`, `["void", operation, refusal]` | The settlement after your commit | The hold, or `null` for a void of no hold |
-| `["lookup", operation]` | The outcome after a lost answer | The hold, or `null` |
-
-1. Configure `Builder::assertions` and `Builder::workloads`, as for the keys of session assertions. The backend has a
-   workload credential for the assertion audience.
-2. Encode the call as CBOR, with each header as `[name, value]`. `approval` is `null`, or `[instance, form]`: the text of
-   the instance that the agent names, and `approved.form()` of the typed operation that you execute. The site declares
-   its type.
-3. Sign a proof of possession with the key of the credential over `rsauthnz::auth::call_challenge(&call)`. The proof
-   serves only that call.
-4. Send `[credential, proof, call]` as `application/cbor`, at most 64 KiB (`routes::BACKEND_BYTES_MAX`). For
-   `cbor::encode`, set `limits.bytes` and `limits.string_bytes` to that size. The answer is JSON. Its `revision` is the
-   text of the stamp of the grant revision: the clock, a dot, and the identity, such as `"42.7"`.
-5. After a lost answer to a hold, send it again with a new signed request of the agent, and with the same approval. The
-   route gives the first hold of the operation.
-6. `400` refuses your backend: the form of its call, its credential, or its proof. No refusal of an agent has this
-   status. Correct the backend, and answer the agent with `503`. Give the agent each other refusal of its request.
+A backend that does not run the `Auth`, such as the backend of an application on a managed service, uses
+`rsauthnz_http::Backend`. Its methods do the steps above, each with one call to the `Auth`. A call for an agent carries
+the request of the agent, so a backend cannot spend the budget of an agent with no request of that agent
+([Check and hold from a backend in another process](backend.md)).
 
 ### Change a budget
 

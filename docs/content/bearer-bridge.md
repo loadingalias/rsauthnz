@@ -271,9 +271,12 @@ clients, the scopes, and the type of the authorization details. With `Documents:
 `grant_types_supported` and `urn:ietf:params:oauth:grant-profile:id-jag` in `authorization_grant_profiles_supported`.
 The resource metadata names the issuer as its authorization server.
 
-A resource answers a request with no valid token with `rsauthnz_http::bridge::unauthorized(metadata_url, had_token)`:
-`401 Unauthorized` and `WWW-Authenticate: Bearer resource_metadata="<metadata_url>"`, with `error="invalid_token"`
-when the request had a token.
+On the short path, the route set serves both documents. Your resource can be at another host than the `Auth`, such as
+`https://mcp.example/mcp`. Then send each `GET` of the path of its metadata at that host to the route set.
+
+A resource answers a request with no valid token with
+`rsauthnz_http::bridge::unauthorized(Some(metadata_url), had_token)`: `401 Unauthorized` and
+`WWW-Authenticate: Bearer resource_metadata="<metadata_url>"`, with `error="invalid_token"` when the request had a token.
 
 ## Serve the authorization endpoint
 
@@ -437,7 +440,7 @@ let builder = builder.enterprise(Enterprise {
 ## Check a request at the resource
 
 1. Read the token with `rsauthnz_http::bridge::bearer_token(&request)`: the text after `Bearer ` of one
-   `Authorization` field. No token gets `unauthorized(metadata_url, false)`.
+   `Authorization` field. No token gets `unauthorized(Some(metadata_url), false)`.
 2. Verify it with the profile of the resource:
    `bridge::bearer(token, &bridge.profile(issuer_key, resource)?, now, &mut budget)`. It gives the `Evidence` of a
    bearer token (`Method::Bearer`).
@@ -494,10 +497,10 @@ thief who has no key.
    `bridge::dpop(store, token, &proof, &profile, now, &mut budget).await` checks that the token binds the key of the
    proof, inserts the record of the proof, and gives the `Evidence`. Give it to `authz::check_agent`.
 
-The URI of a check is the origin of your configuration and the path of the request, never the `Host` of the request,
-which a proxy can change. A proof has `typ` `dpop+jwt`, its key in `jwk`, the method in `htm`, the URI in `htu`, an
-`iat` at most 60 seconds old (`dpop::AGE_MAX`) and at most 30 seconds ahead (`dpop::SKEW`), a `jti`, and at the
-resource the digest of the token in `ath`. The bridge accepts `ES256`, `Ed25519`, `EdDSA`, and `ML-DSA-65`
+The URI of a check is the origin of the resource in your configuration and the path of the request. It is never the
+`Host` of the request, which a proxy can change. A proof has `typ` `dpop+jwt`, its key in `jwk`, the method in `htm`,
+the URI in `htu`, an `iat` at most 60 seconds old (`dpop::AGE_MAX`) and at most 30 seconds ahead (`dpop::SKEW`), a
+`jti`, and at the resource the digest of the token in `ath`. The bridge accepts `ES256`, `Ed25519`, `EdDSA`, and `ML-DSA-65`
 (`dpop::ALGORITHMS`) and names them in its metadata. A proof of ES256 or Ed25519 gives no post-quantum guarantee.
 
 Each proof serves once. At the token endpoint, the commit of the token inserts its record, so a request that does
@@ -568,7 +571,7 @@ token, or a byte of the request.
 | `bridge::bearer(token, &profile, now, &mut budget)` | The `Evidence` of a native token that no key binds |
 | `bridge::dpop(store, token, &proof, &profile, now, &mut budget).await` | The `Evidence` of a native token that the key of `proof` binds, after the replay insert of the proof |
 | `bridge.server_metadata(authorize_url, token_url)`, `bridge.resource_metadata(resource)` | The metadata documents |
-| `bridge::challenge(metadata_url, had_token)` | The value of `WWW-Authenticate` |
+| `bridge::challenge(Some(metadata_url), had_token)` | The value of `WWW-Authenticate`. `None` is for a site with no metadata |
 
 `authorization`, `document_url`, the releases, and the metadata are in the `Parse` cost class. `Document::parse` is in
 the `Verify` class: one bounded JSON read, the text check of the name, and the check of each P-256 key. `approve`,

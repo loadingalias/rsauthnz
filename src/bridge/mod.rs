@@ -28,7 +28,9 @@
 //! ([`grant::Approval`]): its resource server commits no charge and consumes no approval through the store of the
 //! authority. Only a native token, which the application checks, names such an action.
 
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -519,22 +521,20 @@ impl Bridge {
 }
 
 /// The value of the `WWW-Authenticate` field of a refusal of a resource server (RFC 9728, section 5.1): the `Bearer`
-/// scheme with the address `metadata` of the protected resource metadata, and the error `invalid_token` when the
-/// request had a token, then the `DPoP` scheme with its algorithms (RFC 9449, section 7.1).
+/// scheme with the address `metadata` of the protected resource metadata, if the site has one, and the error
+/// `invalid_token` when the request had a token, then the `DPoP` scheme with its algorithms (RFC 9449, section 7.1).
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
-pub fn challenge(metadata: &str, token: bool) -> String {
-    let mut value = String::from("Bearer resource_metadata=\"");
-    value.push_str(metadata);
-    value.push('"');
-    if token {
-        value.push_str(", error=\"invalid_token\"");
-    }
-    value.push_str(", DPoP algs=\"");
-    value.push_str(&dpop::ALGORITHMS.join(" "));
-    value.push('"');
-    value
+pub fn challenge(metadata: Option<&str>, token: bool) -> String {
+    let metadata = metadata.map(|address| format!(" resource_metadata=\"{address}\""));
+    let error = token.then(|| " error=\"invalid_token\"".to_owned());
+    let bearer: Vec<String> = metadata.into_iter().chain(error).collect();
+    format!(
+        "Bearer{}, DPoP algs=\"{}\"",
+        bearer.join(","),
+        dpop::ALGORITHMS.join(" ")
+    )
 }
 
 /// The evidence of the native access token `token`, the text after `Bearer ` of the `Authorization` field of a request,
