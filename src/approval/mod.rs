@@ -1073,6 +1073,7 @@ impl Approvals {
         });
         let value = Value::Array(vec![Value::Bytes(&challenge), Value::Array(instances.collect())]);
         let mut proposal = Proposal::new(self.operation(&challenge), audit, &value, limits)?;
+        proposal.decided = Some(agent);
         let decided = decisions
             .iter()
             .flat_map(|(_, _, decision)| authz::dependencies(&decision.reads));
@@ -1151,6 +1152,7 @@ impl Approvals {
         let audit = Audit::of(Principal::Human(owner.clone()), DENY_ACTION, now);
         let value = Value::Array(held.iter().map(|pending| Value::Bytes(pending.id.as_bytes())).collect());
         let mut proposal = Proposal::new(self.denial(ids), audit, &value, self.grants.limits)?;
+        proposal.decided = Some(agent.clone());
         // A denial in a live cool-down writes a later version of its record: the count of the read version, plus one.
         let previous = cooling.as_ref().map(|record| &record.version);
         let count = previous.map_or(Some(0), AuthorityVersion::count);

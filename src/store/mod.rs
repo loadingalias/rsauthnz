@@ -287,6 +287,11 @@ pub enum Kind {
     /// the level and the index of the tile, four and eight big-endian bytes. An append writes it once, and it ends
     /// after each audit record that it covers. The head of the log is a [`Kind::Site`] record.
     Tile = 46,
+    /// One committed change of the access of an account ([`crate::account::Activity`]), until
+    /// [`ACTIVITY_LIFETIME`](crate::account::ACTIVITY_LIFETIME) or the erasure of the account. Its key holds the digest
+    /// of the account and the complement of the time, so one range gives the newest change of an account first. It is not
+    /// an anchor.
+    Activity = 47,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -301,7 +306,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -347,6 +352,7 @@ impl Kind {
         Self::Tuple,
         Self::Audit,
         Self::Tile,
+        Self::Activity,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -395,7 +401,8 @@ impl Kind {
             | Self::ProviderSession
             | Self::Tuple
             | Self::Audit
-            | Self::Tile => None,
+            | Self::Tile
+            | Self::Activity => None,
         }
     }
 
@@ -464,7 +471,8 @@ impl Kind {
     /// - 33 bytes: the passkeys and the CLI devices of an account ([`Kind::Credential`]), the provider links of an
     ///   account ([`Kind::AccountLink`]), its provider grants ([`Kind::ProviderTokens`]), the sessions of a provider
     ///   subject or session ID ([`Kind::ProviderSession`]), the revisions of an account and the pending deletions of a
-    ///   site ([`Kind::AccountState`]), and the administrator bindings of an authority ([`Kind::Administrator`]).
+    ///   site ([`Kind::AccountState`]), the administrator bindings of an authority ([`Kind::Administrator`]), and the
+    ///   activity of an account ([`Kind::Activity`]).
     /// - 17 bytes: the agents and the grants of an owner ([`Kind::Grant`]) and the sessions of an account
     ///   ([`Kind::Session`]).
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
@@ -486,7 +494,8 @@ impl Kind {
             | Self::AccountState
             | Self::Administrator
             | Self::ProviderTokens
-            | Self::ProviderSession => Some(33),
+            | Self::ProviderSession
+            | Self::Activity => Some(33),
             Self::Grant | Self::Session => Some(17),
             Self::Intent | Self::Turn | Self::Issuer | Self::Workload | Self::OpenHold | Self::Audit => Some(1),
             Self::ProviderLink

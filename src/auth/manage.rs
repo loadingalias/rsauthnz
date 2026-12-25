@@ -8,7 +8,7 @@ use core::time::Duration;
 use rscrypto::{SecretString, SecretVec};
 
 use super::{Auth, Error, Slot, cli, site_id};
-use crate::account::{self, Account, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Link, Name, Records};
+use crate::account::{self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Link, Name, Records};
 use crate::authz;
 use crate::grant::Listed;
 use crate::id::{Action, Human, Id, Resource};
@@ -60,6 +60,8 @@ pub struct AccountExport {
     pub sessions: Vec<Session>,
     /// The agents, each with its grant that did not end.
     pub agents: Vec<Listed>,
+    /// The activity, the newest first.
+    pub activity: Vec<Activity>,
     /// The key after which the next page starts, or `None` on the last page.
     pub next: Option<Key>,
 }
@@ -226,13 +228,29 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(())
     }
 
+    /// The activity of the account of `access`, the newest first: the page after `after`, or the first page, of at most
+    /// 64 changes, and the key after which the next page starts. A site keeps each change for
+    /// [`ACTIVITY_LIFETIME`](account::ACTIVITY_LIFETIME).
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most 64 records.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] if a record has no valid form, and [`Error::Store`] if the read fails.
+    pub async fn activity(
+        &self,
+        access: &Access,
+        after: Option<&Key>,
+    ) -> Result<(Vec<Activity>, Option<Key>), Error<<S as Store>::Error>> {
+        Ok(account::activity(&mut self.store(), access.session().account(), after).await?)
+    }
+
     /// The page after `after`, or the first page, of the data that the site holds about `account`, the account of
-    /// `access`. It needs a fresh user verification. The names are those of `account`. The history of the account comes
-    /// from the audit log of the site.
+    /// `access`. It needs a fresh user verification. The names are those of `account`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Auth::passkeys`],
-    /// [`Auth::provider_links`], and [`Auth::clis`] for the first page, and of at most one page of sessions and one page
-    /// of agents ([`Auth::list`], [`Auth::agents`]).
+    /// [`Auth::provider_links`], and [`Auth::clis`] for the first page, and of at most one page of sessions, one page of
+    /// agents, and one page of activity ([`Auth::list`], [`Auth::agents`], [`Auth::activity`]).
     ///
     /// # Errors
     ///
@@ -257,14 +275,19 @@ impl<S: Store + Journal + Clone> Auth<S> {
             };
         }
         let mut store = self.store();
-        if after.and_then(Kind::of) != Some(Kind::Grant) {
+        let part = after.and_then(Kind::of);
+        if !matches!(part, Some(Kind::Grant | Kind::Activity)) {
             let page = self.inner.sessions.list(&mut store, access, after, now).await?;
             (export.sessions, export.next) = (page.sessions, page.next);
             after = None;
         }
-        if export.next.is_none() {
+        if export.next.is_none() && part != Some(Kind::Activity) {
             let page = self.inner.grants.list(&mut store, access, after, now).await?;
             (export.agents, export.next) = (page.agents, page.next);
+            after = None;
+        }
+        if export.next.is_none() {
+            (export.activity, export.next) = self.activity(access, after).await?;
         }
         Ok(export)
     }

@@ -227,15 +227,51 @@ took first makes the rename conflict with no entry. Thus a crash never leaves a 
 and a restore completes each rename that a crash left in doubt. A new display name alone writes no journal entry, so a
 restore can give an earlier display name.
 
+## Show the activity of an account
+
+The activity gives each change of the access of an account, the newest first, so the person finds a change that they did
+not make. `auth.activity(&access, after)` gives a page of at most 64 changes, and the key after which the next page
+starts. In the page, call `activity()` of the [browser adapter](browser-adapter.md#the-short-path):
+
+```json
+{"activity":[{"action":"rsauthnz:passkey.sign-in","time":1800000000,"client":"Chrome on macOS","agent":null}],"next":null}
+```
+
+- `time` is in seconds since the Unix epoch.
+- `client` is the browser of the session that made the change. It is `null` for a change that no session of the account
+  made, such as a sign-out at the provider.
+- `agent` is the identifier of the agent that the change concerns, as in `agents()`, or `null`.
+- `action` is the action of the [audit record](storage.md#audit-and-outcome-records) of the change:
+
+| Action after `rsauthnz:` | Change |
+| --- | --- |
+| `passkey.sign-in`, `oidc.sign-in` | A sign-in with a passkey, or with a provider |
+| `session.revoke`, `session.reuse`, `oidc.logout` | The end of a session: by the person, after a second use of an old cookie, or by the provider |
+| `passkey.register`, `invitation.activate`, `passkey.remove` | A new passkey, or the end of one |
+| `oidc.sign-up`, `oidc.link`, `oidc.unlink` | A new provider link, or the end of one |
+| `recovery.issue`, `recovery.use` | A new recovery code, or a recovery |
+| `cli.bind`, `cli.disconnect` | A new CLI, or the end of one |
+| `agent.enroll`, `agent.pair`, `agent.child`, `agent.rotate` | A new agent, a new child of an agent, or a new key |
+| `agent.revoke`, `agent.child.end`, `agent.stop`, `bridge.reuse` | The end of an agent, of a child, or of each agent, or the end of a client after a second use of its token |
+| `grant.issue`, `grant.change`, `grant.revoke`, `bridge.approve`, `bridge.token` | A grant of an agent, or of an OAuth client that the person or the policy approved |
+| `approval.approve`, `approval.deny` | The decision on a request of an agent |
+
+`passkey.sign-in` and `approval.approve` have the suffix `.possible-clone` when the signature counter shows that the
+passkey can be a [copy](passkeys.md#sign-in). Show an action that the page does not know as its text.
+
+The commit of a change writes its record, so the activity holds each change that committed and no other one. A request of
+an agent, a renewal, and a new name write none. A record ends after `account::ACTIVITY_LIFETIME` (90 days), or with the
+erasure of the account. A restore gives the activity of its snapshot. For a longer history, read the audit log.
+
 ## Export an account
 
 `auth.export_account(&access, &account, after)` gives one page of the data that the site holds about the account: its
-passkeys, provider links, CLIs, sessions, and agents with their grants. It needs a [fresh user
-verification](#fresh-user-verification). Start with `None`, and then give the `next` of the page before. In the browser,
-`exportAccount()` of the [browser adapter](browser-adapter.md#the-short-path) gives each page in one object.
+passkeys, provider links, CLIs, sessions, agents with their grants, and [activity](#show-the-activity-of-an-account). It
+needs a [fresh user verification](#fresh-user-verification). Start with `None`, and then give the `next` of the page
+before. In the browser, `exportAccount()` of the [browser adapter](browser-adapter.md#the-short-path) gives each page in
+one object.
 
-An export holds no secret and no digest of one. The history of the account is in the [audit
-log](storage.md#audit-and-outcome-records). On the explicit path, read the same lists: `rp.passkeys`, `rp.links`,
+An export holds no secret and no digest of one. On the explicit path, read the same lists: `rp.passkeys`, `rp.links`,
 `authority.account_clis`, `sessions.list`, and `grants.list`.
 
 ## Erase an account

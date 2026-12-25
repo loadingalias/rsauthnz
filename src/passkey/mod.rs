@@ -1146,6 +1146,7 @@ impl RelyingParty {
         let version = self.version(driver.allocate()?);
         proposal.write(key.clone(), None, version.clone(), None, data)?;
         proposal.credential(("user", account), credential.kind(), "create");
+        proposal.client = Some(credential.client());
         plan.anchors.push((key, Role::SignIn(account.clone())));
         Ok(version)
     }

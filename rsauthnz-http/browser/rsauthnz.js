@@ -73,9 +73,12 @@ export async function register({ options, finish, body = {}, conditional = false
   return post(finish, credential.toJSON(), signal, "check");
 }
 
+// The passkey of the routes `path`/options and `path`/finish.
+const registerAt = (path, body, { signal, consent } = {}) =>
+  register({ options: `${path}/options`, finish: `${path}/finish`, body, signal, consent });
+
 /** Create an account with its first passkey. Sign in next. */
-export const signUp = (name, { signal, consent } = {}) =>
-  register({ options: "/sign-up/options", finish: "/sign-up/finish", body: { name }, signal, consent });
+export const signUp = (name, options) => registerAt("/sign-up", { name }, options);
 
 export const signOut = () => change("/sign-out");
 
@@ -129,6 +132,9 @@ export async function asserted(send) {
 /** The account page, or `null` without a session. */
 export const account = () => read("/account");
 
+/** A page of the changes of the account, the newest first: `{ activity, next }`. */
+export const activity = (after) => read("/activity", after);
+
 // A link or an unlink needs a recent sign-in.
 const startProvider = async (path, body) => location.assign((await change(path, body)).address);
 /** @returns {Promise<"browser-unsupported" | "provider-unsupported" | "fedcm">} */
@@ -166,8 +172,7 @@ export const providerLinks = async () => (await read("/provider/links"))?.links 
 export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink", { issuer, subject });
 
 /** Adds a passkey. It needs a recent sign-in (recovery `verify`). */
-export const addPasskey = ({ signal, consent } = {}) =>
-  register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish", signal, consent });
+export const addPasskey = (options) => registerAt("/passkeys/add", {}, options);
 
 export const renamePasskey = (id, name) => change("/passkeys/rename", { id, name: name.normalize("NFC") });
 
@@ -186,10 +191,9 @@ export async function exportAccount() {
   const page = (after) => post("/account/export", { after }, undefined, "restart");
   const data = await page();
   while (data.next) {
-    const { sessions, agents, next } = await page(data.next);
-    data.sessions.push(...sessions);
-    data.agents.push(...agents);
-    data.next = next;
+    const more = await page(data.next);
+    for (const name of ["sessions", "agents", "activity"]) data[name].push(...more[name]);
+    data.next = more.next;
   }
   return data;
 }
@@ -202,8 +206,7 @@ export const eraseAccount = async (name) =>
 export const invite = async (name) => (await change("/invitations", { name })).invitation;
 
 /** Makes the account of `invitation` and its first passkey. Sign in next. */
-export const activate = (invitation, { signal, consent } = {}) =>
-  register({ options: "/invitation/options", finish: "/invitation/finish", body: { invitation }, signal, consent });
+export const activate = (invitation, options) => registerAt("/invitation", { invitation }, options);
 
 /** A new recovery code of the account, which ends the earlier one. Show it once. It needs a recent sign-in. */
 export const recoveryCode = async () => (await change("/recovery-code")).code;
@@ -281,8 +284,7 @@ export const approvalDeny = (review, { signal } = {}) => change("/approvals/deny
 
 /** Recovers the account `name` with a new passkey, and signs in. Each other passkey and session ends, and the code too:
  * give the person a new one. */
-export const recover = (name, code, { signal, consent } = {}) =>
-  register({ options: "/recover/options", finish: "/recover/finish", body: { name, code }, signal, consent });
+export const recover = (name, code, options) => registerAt("/recover", { name, code }, options);
 
 /** POST JSON once. A lost response gives a Problem with recovery "check". */
 export function change(path, body = {}, { signal } = {}) {
@@ -329,18 +331,18 @@ async function post(path, body, signal, lost, redirect) {
 }
 
 // A read: its JSON, or `null` with no session.
-async function read(path) {
-  const response = await fetch(path, { credentials: "same-origin" }).catch(() => {
+async function read(path, after) {
+  const response = await fetch(after ? `${path}?after=${after}` : path, { credentials: "same-origin" }).catch(() => {
     throw new Problem("restart", 0);
   });
   return response.status === 403 ? null : answer(response);
 }
 
 // The items of each page of a list, or none with no session.
-async function list(name, after = "") {
-  const page = await read(`/${name}${after}`);
+async function list(name, after) {
+  const page = await read(`/${name}`, after);
   const items = page?.[name] ?? [];
-  return page?.next ? items.concat(await list(name, `?after=${page.next}`)) : items;
+  return page?.next ? items.concat(await list(name, page.next)) : items;
 }
 
 // The JSON of `response`, or its Problem.

@@ -263,11 +263,19 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
     let (approve, challenge) = approval(reviewed);
     let assertion = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
     site.post(&mut alice, &approve, &assertion);
+    let decided = site.now().estimate().as_secs();
+    site.advance(1);
     site.post(&mut alice, "/grant-requests/deny", request.as_bytes());
     assert_eq!(
         list(&mut alice),
         format!(r#"{{"approvals":[{second},{third}],"requests":[]}}"#)
     );
+    let decisions = [("approval.deny", decided + 1), ("approval.approve", decided)].map(|(action, time)| {
+        format!(r#"{{"action":"rsauthnz:{action}","time":{time},"client":"A browser","agent":"{agent}"}}"#)
+    });
+    let activity = site.send(&mut alice, "GET", "/activity", b"").1;
+    let newest = format!(r#"{{"activity":[{},"#, decisions.join(","));
+    assert!(activity.starts_with(&newest), "{activity}");
     site.advance(approval::LIFETIME_MAX.as_secs());
     assert_eq!(list(&mut alice), nothing);
 }

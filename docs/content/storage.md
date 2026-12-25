@@ -206,6 +206,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `OpenHold` | The entry of one open hold under one grant that it counts in, with the data of its `Hold` record. Its key holds the key of the grant, then the key of the hold. It has no end: the settlement of the hold removes it ([A revocation waits for each open hold](grants.md#a-revocation-waits-for-each-open-hold)) | `None` |
 | `Tuple` | A record of a stored policy, such as a tuple or a link of [`rsauthnz-policy`](policy.md#record-forms). A decision reads it by its key. Its key can name a record again after a removal. It is not an anchor: a restore keeps no record of the kind from after its snapshot, and brings back no removed one | `None` |
 | `Tile` | 256 hashes of the log of [receipts](receipts.md), side by side. An append writes a complete tile one time. It ends after each audit record that it covers | `None` |
+| `Activity` | One change of the access of an account. Its key holds a digest of the account, then the complement of the time. It ends after 90 days, or with the erasure of the account ([Show the activity of an account](accounts.md#show-the-activity-of-an-account)) | `None` |
 
 `consumption()` states what the consumption of a one-use record pays for. The restore journal records a
 consumption that pays for an anchor, and a restore completes it when it is in doubt. A consumption that pays for
@@ -306,12 +307,13 @@ index serves it without a scan of other records. The core reads these prefixes:
 | The kind byte of `Kind::Administrator` and the SHA-256 digest of a local authority: 33 bytes | The administrator bindings of the authority | The report, the issue, and the unlink of a [local authority](local-authority.md), and its open after a restore lost its record |
 | That prefix and the SHA-256 digest of the authority and an administrator: 65 bytes | The bindings of the administrator | The bootstrap, the challenge, and the recovery of a credential of a [local authority](local-authority.md) |
 | `Kind::Credential` and the current passkey prefix (33 bytes) | Current passkeys of one account and passkey site | [Manage passkeys](accounts.md) |
-| `Kind::ProviderSession` and a subject or session ID digest for the issuer and client (33 bytes) | At most 21 entries per read, including one to detect another page | [Back-channel logout](provider-sign-in.md#accept-a-signed-logout) |
+| `Kind::ProviderSession` and a subject or session ID digest for the issuer and client (33 bytes) | At most 16 entries per read, including one to detect another page | [Back-channel logout](provider-sign-in.md#accept-a-signed-logout) |
 | `Kind::ProviderTokens` and the digest of the current method generation (33 bytes) | Up to 16 provider grants of one account | [Full recovery](account-linking.md#recovery-and-restore) |
 | `Kind::AccountLink` and the digest of the current method generation (33 bytes) | Current provider links of one account and passkey site | [Link provider identities to accounts](account-linking.md) |
 | `Kind::Credential` and the device prefix for the issuer, account, and recovery number (33 bytes) | Connected account CLIs | [List and disconnect a CLI](cli.md#list-and-disconnect-a-cli) |
 | `Kind::AccountState` and the 32-byte scope | Newest account recovery revision or newest passkey or CLI enrollment revision | [Recover](recovery.md#recover) and [enroll a CLI](cli.md) |
 | `Kind::AccountState` and the digest of the passkey site (33 bytes) | The pending deletions of the site | [Erase an account](accounts.md#erase-an-account) |
+| `Kind::Activity` and a digest of an account (33 bytes) | The changes of the access of the account, the newest first | [Show the activity of an account](accounts.md#show-the-activity-of-an-account) |
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
 | `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#the-active-access-page) |
 | `Kind::OpenHold` and the key of a grant (33 bytes), or its first 16 bytes, the locator of the owner | The open holds of a grant, or of each grant of an owner | [The acknowledgement of a revocation, a change, or a stop](grants.md#a-revocation-waits-for-each-open-hold) |
@@ -330,8 +332,9 @@ Full recovery selects a new method generation, so a new passkey prefix and a new
 provider links under an earlier prefix cannot sign in.
 
 `kind.prefix_bytes()` gives the bytes of the shortest prefix that the core reads of each kind, or `None` for a kind
-that it reads with no range: 33 for `Credential`, `AccountLink`, `ProviderTokens`, `ProviderSession`, `AccountState`, and `Administrator`, 17 for `Grant` and `Session`,
-and 1, the whole kind, for `Intent`, `Turn`, `Issuer`, `Workload`, `OpenHold`, and `Audit`. No range read of the core reads a shorter
+that it reads with no range: 33 for `Credential`, `AccountLink`, `ProviderTokens`, `ProviderSession`, `AccountState`,
+`Administrator`, and `Activity`, 17 for `Grant` and `Session`, and 1, the whole kind, for `Intent`, `Turn`, `Issuer`,
+`Workload`, `OpenHold`, and `Audit`. No range read of the core reads a shorter
 prefix, except an authority export, which reads each kind whole. A store that partitions its keys can use the first
 `prefix_bytes` bytes of each key of a kind as its partition key, and the whole key for a kind with `None`. Then each
 range read of the core reads one partition, except an export. A binding can also spread a kind with 1 over more

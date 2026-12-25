@@ -721,7 +721,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The final commit consumes the token even when no sessions remain.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh), one possible key refresh and
-    /// 16 pages. Each page reads at most 21 index entries and ends at most 20 families.
+    /// 16 pages. Each page reads at most 16 index entries and ends at most 15 families.
     ///
     /// # Errors
     ///

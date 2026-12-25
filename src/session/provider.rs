@@ -129,8 +129,8 @@ impl Sessions {
         target: &Target,
         proposal: &mut Proposal,
     ) -> Result<bool, Failure<S::Error>> {
-        // One family and two entries per session. Reserve the floor, progress and replay reads.
-        let size = (self.limits.dependencies.saturating_sub(3) / 3).min(store::READ_KEYS_MAX);
+        // One family, two entries and one activity per session. Reserve the floor, progress and replay reads.
+        let size = (self.limits.dependencies.saturating_sub(3) / 4).min(store::READ_KEYS_MAX);
         let limit = NonZeroUsize::new(size + 1).expect("one extra entry shows whether a page follows");
         (size != 0).ok_or(Error::Capacity)?;
         let (digest, subject) = match target {

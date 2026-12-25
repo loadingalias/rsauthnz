@@ -65,11 +65,14 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
+mod activity;
 mod directory;
 mod erasure;
 pub(crate) mod generation;
 mod link;
 
+pub use activity::{ACTIVITY_LIFETIME, Activity};
+pub(crate) use activity::{list as activity, note};
 pub use directory::{ACCOUNT_NAME_BYTES_MAX, Account, Name};
 pub use erasure::{ENDS_MAX, Records};
 pub use link::{LINKS_MAX, Link};
@@ -84,6 +87,7 @@ use rscrypto::ChaCha20Rng;
 
 use crate::authz::{self, Policy};
 use crate::cbor::{self, Value};
+use crate::client::Client;
 use crate::crypto;
 use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
@@ -136,6 +140,7 @@ pub struct Fresh {
     session: Key,
     version: AuthorityVersion,
     account: Id<Human>,
+    client: Client,
     deadline: Duration,
 }
 
@@ -168,6 +173,7 @@ impl Fresh {
             session: session.key().clone(),
             version: session.version().clone(),
             account: session.account().clone(),
+            client: session.client(),
             deadline,
         })
     }
@@ -196,6 +202,7 @@ impl Fresh {
         proposal.read(self.epoch.dependency())?;
         proposal.read(Dependency::Version(self.session.clone(), self.version.clone()))?;
         proposal.until(self.deadline);
+        proposal.client = Some(self.client);
         Ok(())
     }
 }

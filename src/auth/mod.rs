@@ -1666,7 +1666,8 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
     }
 
     /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]), and gives its receipt.
-    /// A commit over the budget of [`Admission::budget`] refuses before the store does work for it.
+    /// The commit also writes the [activity](account::Activity) of its account. A commit over the budget of
+    /// [`Admission::budget`] refuses before the store does work for it.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The commit, and after a lost reply a start and a recovery.
     ///
@@ -1678,12 +1679,13 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
     /// outcome that stays unknown.
     pub async fn commit(
         &mut self,
-        proposal: Proposal,
+        mut proposal: Proposal,
         plan: Plan,
         now: Reading,
     ) -> Result<Receipt, Error<<S as Store>::Error>> {
         let pool = &self.auth.inner.pool;
         pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
+        account::note(&mut proposal)?;
         match self.submit(proposal, plan, now).await? {
             Outcome::Accepted(receipt) => Ok(receipt),
             Outcome::Refused(transition::Error::Full) => Err(Error::Overload),

@@ -140,7 +140,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (store, driver, _) = slot.parts();
         let approvals = self.approvals();
         let approve = approvals.approve(store, &self.inner.rp, set, assertion, policy, now, driver);
-        let (proposal, plan, approved) = approve.await?;
+        let (mut proposal, plan, approved) = approve.await?;
+        proposal.client = Some(access.session().client());
         let account = access.session().account();
         let owner = approved
             .iter()
@@ -167,7 +168,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut slot = self.take(None, now).await?;
         let (store, _, _) = slot.parts();
         let owner = access.session().account();
-        let (proposal, plan) = self.approvals().deny(store, owner, ids, now).await?;
+        let (mut proposal, plan) = self.approvals().deny(store, owner, ids, now).await?;
+        proposal.client = Some(access.session().client());
         slot.commit(proposal, plan, now).await?;
         Ok(())
     }

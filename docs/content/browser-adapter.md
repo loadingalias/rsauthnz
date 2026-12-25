@@ -53,6 +53,7 @@ With the route set, each journey is one call:
 | `asserted(send)` | Application request and, when needed, `POST /sessions/assertion` | Refreshes a browser assertion before use and repeats once after the backend requests a refresh. [Session assertions](sessions.md#check-an-application-request-without-a-store-read) |
 | `renew()` | `/sessions/renew` | A new identifier for this session |
 | `account()` | `GET /account` | `{ rpId, userId, name, displayName, passkeys, sessions, next, retired }`, each passkey `{ id, name, retired }`, the first page of the sessions, `next` when `sessions()` gives more, and `retired` the names of the primitives that the site retired, or `null` with no session |
+| `activity(after)` | `GET /activity` | The newest [changes of the access](accounts.md#show-the-activity-of-an-account) of the account: `{ activity, next }`, each change `{ action, time, client, agent }`, or `null` with no session. Give `next` for the page after it |
 | `addPasskey()` | `/passkeys/add/options`, `/passkeys/add/finish` | Another passkey of the account. Needs a fresh user verification |
 | `renamePasskey(id, name)` | `/passkeys/rename` | The passkey `id` has the name `name`. The call gives the name in NFC, so the form that the person types does not matter |
 | `removePasskey(id)` | `/passkeys/remove` | The server never accepts the passkey again, and the call tells the provider with `signalDeleted`. Needs a fresh user verification |

@@ -117,7 +117,7 @@
 use core::time::Duration;
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode, Uri};
-use rsauthnz::account::{self, Account, Name};
+use rsauthnz::account::{self, Account, Activity, Name};
 use rsauthnz::agent;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::auth::{self, Auth};
@@ -257,6 +257,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/holds" => self.holds(&request).await,
             "/sessions/renew" => self.renew(&request).await,
             "/account" if get => self.account_page(&request).await,
+            "/activity" if get => self.activity(&request).await,
             "/passkeys/add/options" => self.add_passkey_options(&request).await,
             "/passkeys/add/finish" => self.add_passkey(&request).await,
             "/passkeys/rename" => self.rename_passkey(&request).await,
@@ -407,6 +408,19 @@ impl<S: Store + Journal + Clone> Routes<S> {
                     .member("sessions")
                     .array(|items| sessions(items, &page.sessions, &access))?;
                 next(object, page.next.as_ref())
+            })
+        })
+    }
+
+    async fn activity<B>(&self, request: &Request<B>) -> Answer {
+        let after = after(request)?;
+        let (access, _) = self.session(request).await?;
+        let page = self.auth.activity(&access, after.as_ref()).await;
+        let (changes, after) = page.map_err(problem)?;
+        reply(|place| {
+            place.object(|object| {
+                object.member("activity").array(|items| activity(items, &changes))?;
+                next(object, after.as_ref())
             })
         })
     }
@@ -579,6 +593,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 object
                     .member("agents")
                     .array(|items| agents::listed(items, &export.agents))?;
+                object
+                    .member("activity")
+                    .array(|items| activity(items, &export.activity))?;
                 next(object, export.next.as_ref())
             })
         })
@@ -809,6 +826,23 @@ fn sessions(items: &mut json::Array<'_>, sessions: &[Session], access: &Access) 
     Ok(())
 }
 
+/// The items of `changes`: `{"action":…,"time":…,"client":…,"agent":…}`. The last two are null for a change with none.
+fn activity(items: &mut json::Array<'_>, changes: &[Activity]) -> Result<(), json::Error> {
+    for change in changes {
+        items.item().object(|item| {
+            item.member("action").str(&change.action.to_string())?;
+            item.member("time").u64(change.time.as_secs())?;
+            let mut label = |name, label: Option<String>| match label {
+                Some(label) => item.member(name).str(&label),
+                None => item.member(name).null(),
+            };
+            label("client", change.client.map(|client| client.to_string()))?;
+            label("agent", change.agent.as_ref().map(ToString::to_string))
+        })?;
+    }
+    Ok(())
+}
+
 /// The client label of the `User-Agent` field of `request`: [`Client::UNKNOWN`] for no field, or a field that names no
 /// browser and no system of the set.
 fn client<B>(request: &Request<B>) -> Client {
@@ -838,7 +872,7 @@ fn done() -> Response<Vec<u8>> {
 /// A JSON answer that `value` writes. It writes again into a buffer of twice the size until the answer fits
 /// [`REPLY_BYTES_MAX`]. A route writes it after its commit, so a refused write gives [`Recovery::Lookup`].
 fn reply(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
-    let mut out = vec![0; 64 * 1024];
+    let mut out = vec![0; 4 * 1024];
     loop {
         match json::write(&mut out, &value) {
             Ok(len) => {

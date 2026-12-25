@@ -151,6 +151,12 @@ impl Event {
         self.kind == kind as usize
     }
 
+    /// The text of the member `name`.
+    pub(crate) fn member(&self, name: &str) -> Option<&str> {
+        let member = self.members.iter().find(|(member, _)| **member == *name);
+        member.map(|(_, text)| &**text)
+    }
+
     /// The form of the event in the audit record: the array of the number of its type, then each name and text.
     pub(crate) fn to_cbor(&self) -> Value<'_> {
         let members = self.members.iter().flat_map(|(name, text)| [&**name, &**text]);

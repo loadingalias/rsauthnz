@@ -10,8 +10,8 @@ use super::*;
 const READ: &str = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
 
 /// Contract: an export needs a fresh user verification. It has the documented form with each item of the account: the
-/// names, the passkeys, the connected CLIs, the sessions, and the agents with their grants. It holds no other member,
-/// so no secret of the account, such as its recovery code.
+/// names, the passkeys, the connected CLIs, the sessions, the agents with their grants, and the activity. It holds no
+/// other member, so no secret of the account, such as its recovery code.
 #[test]
 fn an_export_has_each_item_of_the_account_and_no_secret() {
     let site = Site::new("export");
@@ -54,11 +54,29 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
         r#""permissions":[{"resource":"test:doc-1","action":"test:doc.read","approval":false,"budget":null}],"#.into(),
         r#""allowance":null,"#.into(),
         format!(
-            r#""deadline":{},"issued":{start},"lastUse":null,"spent":[]}}}}],"next":null}}"#,
+            r#""deadline":{},"issued":{start},"lastUse":null,"spent":[]}}}}],"#,
             START + 3_600
         ),
     ];
-    assert_eq!(export, expected.concat());
+    let (items, activity) = export.split_once(r#""activity":["#).expect("the activity");
+    assert_eq!(items, expected.concat());
+    // The clock of this journey stands still, so its changes have no order.
+    let activity = activity.strip_suffix(r#"}],"next":null}"#).expect("the last page");
+    let mut activity: Vec<_> = activity.split("},").collect();
+    activity.sort_unstable();
+    let (browser, none, of) = (r#""A browser""#, "null", format!(r#""{agent}""#));
+    let changes = [
+        ("agent.enroll", none, of.as_str()),
+        ("cli.bind", none, none),
+        ("grant.issue", browser, &of),
+        ("passkey.register", browser, none),
+        ("passkey.sign-in", browser, none),
+        ("recovery.issue", browser, none),
+    ];
+    let changes = changes.map(|(action, client, agent)| {
+        format!(r#"{{"action":"rsauthnz:{action}","time":{start},"client":{client},"agent":{agent}"#)
+    });
+    assert_eq!(activity, changes);
 
     site.advance(301);
     let (status, stale) = site.send(&mut alice, "POST", "/account/export", b"{}");
@@ -77,11 +95,11 @@ fn pages(mut page: impl FnMut(Option<&str>) -> String) -> Vec<String> {
     pages
 }
 
-/// Contract: the pages of an export, of the sessions, and of the agents give each session and each agent of the account
-/// one time. A cursor of another account gives none of the records of that account. The account can end a session of
-/// each page, and another account cannot.
+/// Contract: the pages of an export, of the sessions, of the agents, and of the activity give each session, each agent,
+/// and each change of the account one time. A cursor of another account gives none of the records of that account. The
+/// account can end a session of each page, and another account cannot.
 #[test]
-fn the_pages_of_each_list_give_each_session_and_agent_of_the_account_once() {
+fn the_pages_of_each_list_give_each_item_of_the_account_once() {
     let site = Site::new("export-pages");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
@@ -105,18 +123,22 @@ fn the_pages_of_each_list_give_each_session_and_agent_of_the_account_once() {
     assert_eq!(count(&exported, r#""synced":"#), 1);
     let sessions = pages(|after| get(&mut alice, "/sessions", after));
     let listed = pages(|after| get(&mut alice, "/agents", after));
+    let activity = pages(|after| get(&mut alice, "/activity", after));
     assert!(
-        exported.len() > 2 && sessions.len() > 1 && listed.len() > 1,
-        "the sessions and the agents take more than one page each"
+        exported.len() > 3 && sessions.len() > 1 && listed.len() > 1 && activity.len() > 1,
+        "each list takes more than one page"
     );
     for pages in [&exported, &sessions] {
         assert_eq!(count(pages, r#""started":"#), 71);
+    }
+    for pages in [&exported, &activity] {
+        assert_eq!(count(pages, r#""action":"rsauthnz:passkey.sign-in""#), 71);
     }
     for pages in [&exported, &listed] {
         assert!(
             agents
                 .iter()
-                .all(|agent| count(pages, &format!(r#""agent":"{agent}""#)) == 1)
+                .all(|agent| count(pages, &format!(r#""agent":"{agent}","workload""#)) == 1)
         );
     }
 
@@ -133,14 +155,14 @@ fn the_pages_of_each_list_give_each_session_and_agent_of_the_account_once() {
     assert_eq!(count(&left, other), 0);
     for page in &exported[..exported.len() - 1] {
         let other = export(&mut bob, Some(member(page, "next")));
-        assert!(other.contains(r#""name":"bob""#) && other.ends_with(r#""agents":[],"next":null}"#));
-        assert!(!other.contains(r#""current":false"#), "{other}");
+        assert!(other.contains(r#""name":"bob""#) && other.ends_with(r#""next":null}"#));
+        assert!(!other.contains(r#""current":false"#) && !other.contains(r#""agent":""#));
     }
 }
 
 /// Contract: an erasure needs a fresh user verification and the name of the account. It signs the browser out, ends the
-/// agents and the CLIs of the account, and leaves no record with the name or the key of one of them. Another account
-/// stays. A restore from a snapshot before the erasure applies it again.
+/// agents and the CLIs of the account, and leaves no activity and no record with the name or the key of one of them.
+/// Another account stays. A restore from a snapshot before the erasure applies it again.
 #[test]
 fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore() {
     let site = Site::new("erase");
@@ -177,6 +199,9 @@ fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore()
 
     let ended = |site: &Site| {
         assert_eq!(ready(person::held(&store, &person)), [""; 0]);
+        let activity = rsauthnz::store::Kind::Activity.key(&[]).expect("a prefix");
+        let left = ready(store.clone().range(&activity, None, NonZeroUsize::MAX)).expect("the activity");
+        assert_eq!(left.len(), 2, "the sign-up and the sign-in of bob");
         let call = site.call(&cli, &laptop, &credential);
         assert_eq!(call, Err(auth::Error::Local(local::Error::NotEnrolled)));
         let refused = (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#.into());

@@ -56,9 +56,10 @@ use core::time::Duration;
 use rscrypto::{ChaCha20Rng, SecretVec};
 
 use crate::cbor::{self, Value};
+use crate::client::Client;
 use crate::crypto;
 use crate::event::{Event, Type};
-use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Unit};
+use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::{Limit, Limits};
 use crate::store::{self, Kind, Record};
 use crate::time::Reading;
@@ -499,6 +500,12 @@ pub struct Proposal {
     changes: Vec<Change>,
     /// The security events of the transition, which the audit record keeps ([`crate::event`]).
     pub(crate) events: Vec<Event>,
+    /// The browser of the session of the person who acts, for the activity of the account
+    /// ([`Activity`](crate::account::Activity)).
+    pub(crate) client: Option<Client>,
+    /// The agent whose request the owner who acts approves or denies. The decision has no event, so the activity of the
+    /// account takes it from here.
+    pub(crate) decided: Option<Id<Agent>>,
     intents: Vec<Intent>,
     artifact: Option<Prepared>,
     deadline: Option<Duration>,
@@ -541,6 +548,8 @@ impl Proposal {
             dependencies: Vec::new(),
             changes: Vec::new(),
             events: Vec::new(),
+            client: None,
+            decided: None,
             intents: Vec::new(),
             artifact: None,
             deadline: None,
@@ -763,6 +772,8 @@ impl Proposal {
             dependencies: Vec::new(),
             changes: Vec::new(),
             events: Vec::new(),
+            client: None,
+            decided: None,
             intents: Vec::new(),
             artifact: None,
             deadline: None,

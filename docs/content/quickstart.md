@@ -176,9 +176,11 @@ The route set also serves the passkeys, the names, and the recovery of the accou
 
 ```js
 import {
-  account, addPasskey, renamePasskey, removePasskey, renameAccount, recoveryCode, recover, exportAccount, eraseAccount,
+  account, activity, addPasskey, renamePasskey, removePasskey, renameAccount, recoveryCode, recover, exportAccount,
+  eraseAccount,
 } from "/rsauthnz.js";
 const page = await account();                  // Names, passkeys [{ id, name }], and sessions, or null.
+const changes = (await activity()).activity;   // The newest changes: [{ action, time, client, agent }].
 await addPasskey();                            // Another passkey: needs a sign-in in the last 5 minutes.
 await renamePasskey(page.passkeys[0].id, "Laptop");
 await removePasskey(page.passkeys[1].id);      // Needs a recent sign-in. The provider forgets the passkey.

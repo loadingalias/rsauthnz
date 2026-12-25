@@ -12,6 +12,7 @@
 //! writes a pending deletion too, so the records that it ended go the same way.
 
 use alloc::boxed::Box;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
@@ -19,7 +20,7 @@ use core::num::NonZeroUsize;
 use rscrypto::ChaCha20Rng;
 
 use super::generation::{Current, Epoch};
-use super::{Fresh, key_hash};
+use super::{Fresh, activity, key_hash};
 use crate::cbor::{self, Value};
 use crate::event::Type;
 use crate::grant::Grants;
@@ -120,9 +121,9 @@ impl Records<'_> {
     /// - the sessions and the CLIs of the ended revision,
     /// - the passkeys, the provider links, and the provider grants of the ended revision, when the current revision has
     ///   other sign-in methods, and
-    /// - after an erasure, the recovery code, the agents, and the grants of the account.
+    /// - after an erasure, the recovery code, the agents, the grants, and the activity of the account.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). At most 13 bounded reads and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). At most 14 bounded reads and one commit.
     ///
     /// # Errors
     ///
@@ -182,6 +183,8 @@ impl Records<'_> {
             let grants = self.grants.owned(&account);
             let identity = |key: &_, record: &_| self.grants.identity_key(key, record).map(|key| (key, None));
             sweep.range(store, &grants, identity).await?;
+            let activity = activity::prefix(&account.to_string());
+            sweep.range(store, &activity, |_, _| []).await?;
         }
         let indexes = |key: &_, record: &_| {
             let indexes = self.sessions.indexes(key, record);

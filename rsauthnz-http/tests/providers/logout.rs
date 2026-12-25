@@ -211,9 +211,9 @@ fn interrupted_subject_logout_resumes_only_the_same_token_after_restart_and_cons
         ready(auth.backchannel_logout(B, token.as_bytes())),
         Err(Error::Overload)
     ));
-    assert_eq!(records(&auth, Kind::Session).len(), 21);
+    assert_eq!(records(&auth, Kind::Session).len(), 26);
     assert_eq!(records(&auth, Kind::Replay).len(), before);
-    assert_eq!(records(&auth, Kind::ProviderSession).len(), 43);
+    assert_eq!(records(&auth, Kind::ProviderSession).len(), 53);
     let partial = auth.store().snapshot();
     drop(auth);
     site.seconds.fetch_add(10, Ordering::SeqCst);

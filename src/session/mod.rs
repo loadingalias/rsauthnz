@@ -357,6 +357,8 @@ impl Sessions {
         let audit = Audit::of(actor, REVOKE, now);
         let request = self.request(&session.key);
         let mut proposal = Proposal::new(OperationId::random(random), audit, &request, self.limits)?;
+        // A sign-out: the session that ends is the one that acts.
+        proposal.client = Some(session.client);
         if let Some(fresh) = fresh {
             fresh.gate(&mut proposal)?;
         }
@@ -542,6 +544,7 @@ impl Sessions {
         }
         let name = jose::encode(key.as_bytes());
         proposal.event(Type::SessionEstablished, &[("user", account), ("session", &name)]);
+        proposal.client = Some(client);
         proposal.write(key, None, version, Some(end), data)?;
         Ok(Opening {
             operation: proposal.operation().id.clone(),
@@ -978,6 +981,7 @@ impl Access {
             self.session.version.clone(),
         ))?;
         proposal.until(self.deadline);
+        proposal.client = Some(self.session.client);
         Ok(())
     }
 

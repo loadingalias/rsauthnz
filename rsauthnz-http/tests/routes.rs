@@ -238,8 +238,9 @@ fn passkey<'p>(page: &'p str, provider: &str) -> &'p str {
 
 /// Contract (A234): the account page names each passkey and each session apart with no name to type: a passkey by the
 /// provider of its AAGUID, or by the browser of its registration when the AAGUID names no provider, and a session by the
-/// browser of its sign-in. A removal of the passkey of one provider removes that passkey. The AAGUIDs and the names are
-/// those of the community list `passkeydeveloper/passkey-authenticator-aaguids`.
+/// browser of its sign-in. A removal of the passkey of one provider removes that passkey. The activity of the account
+/// gives each of these changes with its time and its browser, the newest first. The AAGUIDs and the names are those of
+/// the community list `passkeydeveloper/passkey-authenticator-aaguids`.
 #[test]
 fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_removes_that_one() {
     let dir = std::env::temp_dir().join(format!("rsauthnz-http-names-{}", std::process::id()));
@@ -255,9 +256,10 @@ fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_r
         let mut registration = Registration::new(passkey, RP_ID, ORIGIN, challenge);
         registration.aaguid = aaguid.to_be_bytes();
         site.post(browser, &format!("{path}/finish"), &registration.json());
+        site.seconds.fetch_add(1, Ordering::SeqCst)
     };
     let apple = Passkey::new(Algorithm::Ed25519, -8, 1);
-    register(&mut laptop, "/sign-up", &apple, 0xfbfc3007_154e_4ecc_8c0b_6e020557d7bd);
+    let start = register(&mut laptop, "/sign-up", &apple, 0xfbfc3007_154e_4ecc_8c0b_6e020557d7bd);
     let account = ready(
         site.routes
             .auth()
@@ -266,7 +268,9 @@ fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_r
     );
     let handle = account.expect("a read").expect("the account").handle().to_bytes();
     site.sign_in(&mut laptop, &apple, handle);
+    site.seconds.fetch_add(1, Ordering::SeqCst);
     site.sign_in(&mut phone, &apple, handle);
+    site.seconds.fetch_add(1, Ordering::SeqCst);
     let google = Passkey::new(Algorithm::Ed25519, -8, 2);
     register(
         &mut phone,
@@ -309,6 +313,21 @@ fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_r
     let page = String::from_utf8(site.send(&mut laptop, "GET", "/account", b"").into_body()).expect("text");
     assert!(!page.contains("Google Password Manager"), "{page}");
     assert!(page.contains(r#""provider":"Apple Passwords""#), "{page}");
+
+    let changes = [
+        ("passkey.remove", "Safari on macOS"),
+        ("passkey.register", "Safari on macOS"),
+        ("passkey.register", "Chrome on Android"),
+        ("passkey.sign-in", "Chrome on Android"),
+        ("passkey.sign-in", "Safari on macOS"),
+        ("passkey.register", "Safari on macOS"),
+    ];
+    let changes = (start..start + 6).rev().zip(changes).map(|(time, (action, client))| {
+        format!(r#"{{"action":"rsauthnz:{action}","time":{time},"client":"{client}","agent":null}}"#)
+    });
+    let changes = changes.collect::<Vec<_>>().join(",");
+    let activity = String::from_utf8(site.send(&mut laptop, "GET", "/activity", b"").into_body()).expect("text");
+    assert_eq!(activity, format!(r#"{{"activity":[{changes}],"next":null}}"#));
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 

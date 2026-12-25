@@ -365,9 +365,9 @@ in the byte order of the keys. With `None`, it starts at the prefix. It gives fe
 and never a record of another prefix. The keys of one prefix are one range of the key order, so an ordered index
 reads them without a scan of other records.
 
-[`Kind::prefix_bytes`] gives the bytes of the shortest prefix that the core reads of each kind: 33 for the
-credentials, account states, and administrator bindings, 17 for the grants and sessions, and the kind byte alone for
-the intents, owner turns, issuers, workloads, open holds, and the audit log. A store that partitions its keys can use
+[`Kind::prefix_bytes`] gives the bytes of the shortest prefix that the core reads of each kind, such as 33 for the
+credentials and the activity of an account, 17 for the grants and sessions, and the kind byte alone for the intents,
+owner turns, issuers, workloads, open holds, and the audit log. A store that partitions its keys can use
 the first `prefix_bytes` bytes of each key as its partition key. Then each range of the core reads one partition. Only
 an authority export reads each kind whole, so read each partition of the kind in turn and merge the records in key
 order. The `Range` case of the suite reads a prefix of each length that `prefix_bytes` gives.

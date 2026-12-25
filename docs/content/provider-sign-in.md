@@ -162,7 +162,7 @@ The memory store sets this floor on every start. It can refuse a valid logout du
 
 A `sid` selects only sessions of that provider session ID. A supplied `sub` must agree.
 Only a token without `sid` can select all sessions of its `sub`. Both lookups stay within one issuer and client.
-Each commit revokes at most 20 local sessions. One delivery can commit up to 16 pages.
+Each commit revokes at most 15 local sessions. One delivery can commit up to 16 pages.
 The last commit consumes `jti` until expiry, even when no session matches.
 
 The response has an empty body. HTTP 200 means completion. HTTP 400 means refusal or incomplete work.
