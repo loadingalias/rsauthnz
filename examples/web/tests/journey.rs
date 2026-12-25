@@ -9,6 +9,8 @@
 #[expect(dead_code, reason = "the journeys use a part of the test authenticator of the core")]
 mod authenticator;
 
+#[path = "journey/keycloak.rs"]
+mod keycloak;
 mod support;
 
 use std::io::{Read as _, Write as _};

@@ -6,6 +6,8 @@ on the same `Auth`. A person signs up with a passkey, signs in, names, adds, and
 sessions, invites a new account, and recovers the account with a code. A person can also approve a native CLI. The page calls the server through the [browser
 adapter](browser-adapter.md).
 
+The [Keycloak journey](#sign-in-with-keycloak) links a provider to a passkey account.
+
 The code of the example is in `examples/web/`: `src/lib.rs` holds `router` and `App`, and `www/` holds the pages. To
 start a server of your own, start from the code of the [quickstart](quickstart.md#the-server).
 
@@ -243,6 +245,33 @@ application as a `Send` future. The language proves that a future is `Send` for 
 names it in one line. The binaries give it the memory binding. CLI credential issuance also reads the issuer key from
 file custody, and the `Auth` keeps its site secret in the same key directory. [Write a storage binding](storage-binding.md).
 
+## Sign in with Keycloak
+
+This [journey](../../examples/web/tests/journey/keycloak.rs) links a provider to a passkey account. It starts a
+temporary Keycloak 26.8.2 realm in Docker and drives the router in process. A form client completes the pages of
+Keycloak, so you need no browser and no developer account.
+
+1. Prepare Docker, Python 3.10 or later, and OpenSSL 3 or later. On Linux, use a disposable host with `sudo -n docker`.
+   On macOS, start Docker Desktop. The macOS path has no recorded run.
+2. Keep the loopback port 8443 free, and run one provider example at a time.
+3. Run the journey from the root of the repository:
+
+   ```sh
+   cargo xtask test -p web --test journey --run-ignored only -E 'test(keycloak::)'
+   ```
+
+| Step | Result |
+| --- | --- |
+| Register a passkey for `alice@example.invalid`, and sign in with it | The owner has a session |
+| Sign in with the same verified email at Keycloak | The site refuses the identity. It makes no link and no session |
+| Call `/provider/link` from the session of the owner, and complete the [callback](provider-sign-in.md#handle-the-callback) | The account has a link to the issuer and the subject |
+| Sign in with Keycloak in a second browser | Both sessions open the same account |
+| End the session at Keycloak | The [signed logout](provider-sign-in.md#accept-a-signed-logout) ends the provider session. The session of the passkey stays |
+| Lose the reply of the store to one more sign-in | The site looks up the outcome, and the browser gets its session. The audit log has one new sign-in |
+
+For your own provider, give `App::build` an `Auth` builder with its registration.
+After an interrupted run, remove the container that `docker ps -a --filter name=rsauthnz-keycloak-` shows.
+
 ## Check the example
 
 ```sh
@@ -258,9 +287,8 @@ The limit tests use a store that does not answer until the test releases it. The
 credential, the commit budget, and the expiry pass. One test stops the server with a request in flight: the request
 gets its response, and then the server stops.
 
-Four more runs put a load on the example and measure it. They are ignored tests, so the command above skips them and
-its summary names 4 skipped. [Check a host at its limits](host-limits.md) gives their commands, their bounds, and the
-observed results.
+The command skips the [Keycloak journey](#sign-in-with-keycloak) and four load tests.
+[Check a host at its limits](host-limits.md) gives the commands, the bounds, and the results of the load tests.
 
 ## Check a browser and passkey provider
 

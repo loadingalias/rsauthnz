@@ -1,5 +1,6 @@
 //! A native CLI signs calls with its key in file custody. The `enroll` command asks for browser approval.
-//! The `status` command signs a call for the approved account.
+//! The `status` command signs a call for the approved account. The `keycloak` command signs in with a provider in the
+//! device flow.
 //!
 //! With no arguments, the program runs a headless bootstrap. The local owner opens the authority and issues a one-use
 //! bootstrap value. The CLI enrolls its key in custody and submits the value with its public key. The CLI then is the
@@ -18,6 +19,7 @@
 #![feature(random)]
 
 mod browser;
+mod device;
 #[path = "../../shared/keys.rs"]
 mod keys;
 
@@ -56,6 +58,9 @@ fn main() -> Result<(), Failure> {
         Ok::<_, !>(())
     });
     if let Some(command) = env::args_os().nth(1) {
+        if command == "keycloak" {
+            return device::run(random);
+        }
         return browser::run(&command, env::args_os().skip(2), random);
     }
     let dir = env::temp_dir().join(format!("rsauthnz-native-cli-{}", process::id()));

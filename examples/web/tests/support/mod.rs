@@ -31,6 +31,7 @@ pub(crate) struct Site {
 pub(crate) struct Browser {
     pub(crate) cookie: Option<String>,
     pub(crate) assertion: Option<String>,
+    pub(crate) provider: Option<String>,
 }
 
 /// A response: its status and its body.
@@ -60,6 +61,17 @@ impl Site {
         store: S,
         memory: Memory,
     ) -> (Self, Arc<web::App<S>>) {
+        let builder = rsauthnz::auth::Auth::builder(origin, "Web example");
+        Self::configured(origin, start, store, memory, builder)
+    }
+
+    pub(crate) fn configured<S: Subject + web::Binding>(
+        origin: &str,
+        start: u64,
+        store: S,
+        memory: Memory,
+        builder: rsauthnz::auth::Builder,
+    ) -> (Self, Arc<web::App<S>>) {
         let seconds = Arc::new(AtomicU64::new(start));
         let clock = Arc::clone(&seconds);
         let clock: web::Clock = Arc::new(move || {
@@ -77,7 +89,8 @@ impl Site {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let app = web::App::new(origin, store, clock, ChaCha20Rng::from_seed([5; 32]), &issuer_dir).expect("the app");
+        let app =
+            web::App::build(builder, store, clock, ChaCha20Rng::from_seed([5; 32]), &issuer_dir).expect("the app");
         let app = Arc::new(app);
         let site = Self {
             origin: origin.to_owned(),
@@ -101,9 +114,22 @@ impl Site {
             .uri(path)
             .header("origin", &self.origin)
             .header("sec-fetch-site", "same-origin")
-            .header("content-type", "application/json");
-        if let Some(cookie) = &browser.cookie {
-            request = request.header("cookie", format!("__Host-session={cookie}"));
+            .header(
+                "content-type",
+                if path.starts_with("/provider/callback/") {
+                    "application/octet-stream"
+                } else if path.starts_with("/provider/backchannel-logout/") {
+                    "application/x-www-form-urlencoded"
+                } else {
+                    "application/json"
+                },
+            );
+        let cookies = [("session", &browser.cookie), ("provider", &browser.provider)]
+            .into_iter()
+            .filter_map(|(name, value)| value.as_ref().map(|text| format!("__Host-{name}={text}")))
+            .collect::<Vec<_>>();
+        if !cookies.is_empty() {
+            request = request.header("cookie", cookies.join("; "));
         }
         let request = request.body(Body::from(body.to_vec())).expect("a request");
         let response = self.router.clone().oneshot(request).await.expect("a response");
@@ -114,6 +140,7 @@ impl Site {
             let target = match name {
                 "__Host-session" => &mut browser.cookie,
                 "__Host-assertion" => &mut browser.assertion,
+                "__Host-provider" => &mut browser.provider,
                 _ => continue,
             };
             *target = (!set.contains("Max-Age=0")).then(|| value.to_owned());

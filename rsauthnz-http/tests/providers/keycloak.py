@@ -1,5 +1,6 @@
 """HTTPS host for the opt-in Keycloak test. All application data travels on private pipes."""
 
+import base64
 import json
 import os
 import secrets
@@ -8,13 +9,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from html.parser import HTMLParser
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
 
 
@@ -22,7 +24,12 @@ IMAGE = "quay.io/keycloak/keycloak@sha256:8671e6d0c04be1cbad611282a4f01180c548af
 ORIGIN = "https://127.0.0.1:8443"
 ISSUER = ORIGIN + "/realms/example"
 LIMIT = 128 * 1024
-DOCKER = ["sudo", "-n", "docker"]
+DESKTOP = sys.platform == "darwin"
+DOCKER = ["docker"] if DESKTOP or os.geteuid() == 0 else ["sudo", "-n", "docker"]
+SITE = "https://localhost:9443"
+CALLBACK = SITE + "/provider/callback/keycloak"
+BACKCHANNEL = "/provider/backchannel-logout/keycloak"
+EMAIL = "alice@example.invalid"
 
 
 class Callback(BaseHTTPRequestHandler):
@@ -35,6 +42,28 @@ class Callback(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.server.query = target.query.encode()
+        self.send_response(204)
+        self.end_headers()
+
+
+class Logout(BaseHTTPRequestHandler):
+    """Forward only the complete, unmodified form from the configured HTTPS listener."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length", "0"))
+        if (self.path != BACKCHANNEL or not 0 < size <= LIMIT
+                or self.headers.get_content_type() != "application/x-www-form-urlencoded"):
+            self.send_error(400)
+            return
+        self.connection.settimeout(10)
+        form = self.rfile.read(size)
+        if len(form) != size:
+            self.send_error(400)
+            return
+        self.server.form = form
         self.send_response(204)
         self.end_headers()
 
@@ -95,8 +124,7 @@ def loopback_query(listener, target):
         return listener.query
 
 
-def authorize(context, listener, url, redirect, password, code=None):
-    browser = client(context, browser=True)
+def authorize(browser, listener, url, redirect, password, code=None):
     data = None
     signed_in = False
     for step in range(1, 13):
@@ -133,7 +161,32 @@ def authorize(context, listener, url, redirect, password, code=None):
     raise ValueError("too many browser steps")
 
 
-def serve(context, listener, loopback, directory, password, secret):
+def logout(browser, receiver):
+    # End the SSO session at the provider so that Keycloak issues its own signed logout.
+    url = ISSUER + "/protocol/openid-connect/logout"
+    status, _, page = fetch(browser, url)
+    confirm = Form(page)
+    if status != 200 or not confirm.action or "session_code" not in confirm.fields:
+        raise ValueError("missing Keycloak logout confirmation")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(fetch, browser, urljoin(url, confirm.action), urlencode(confirm.fields).encode())
+        receiver.handle_request()
+        status, _, _ = pending.result()
+    if status not in (200, 302, 303) or not receiver.form:
+        raise ValueError("missing signed back-channel logout")
+    return receiver.form
+
+
+def check_email(reply):
+    # Verify the fixture precondition only. The Rust client verifies the original ID token.
+    payload = json.loads(reply)["id_token"].split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=="))
+    if claims.get("email") != EMAIL or claims.get("email_verified") is not True:
+        raise ValueError("the provider must assert the matching verified email")
+
+
+def serve(context, listener, receiver, loopback, directory, password, secret):
+    browser = None
     backend = client(context)
     config = {"custody": str(directory), "loopback": loopback, "registration": secret}
     for _ in range(64):
@@ -151,11 +204,16 @@ def serve(context, listener, loopback, directory, password, secret):
             reply = config[op].encode()
         elif op in ("GET", "POST"):
             status, _, reply = fetch(backend, url, body if op == "POST" else None)
+            if status == 200 and op == "POST" and parse_qs(body).get(b"redirect_uri") == [CALLBACK.encode()]:
+                check_email(reply)
         elif op in ("web", "native"):
             start = json.loads(body)["address"] if op == "web" else body.decode()
-            reply = authorize(context, listener, start, url, password)
+            browser = client(context, browser=True)
+            reply = authorize(browser, listener, start, url, password)
+        elif op == "logout" and browser:
+            reply = logout(browser, receiver)
         elif op == "verify":
-            reply = authorize(context, listener, url, None, password, body.decode())
+            reply = authorize(client(context, browser=True), listener, url, None, password, body.decode())
         else:
             raise ValueError("unexpected host operation")
         sys.stdout.buffer.write(f"{status} {len(reply)}\n".encode() + reply)
@@ -163,7 +221,9 @@ def serve(context, listener, loopback, directory, password, secret):
     raise ValueError("too many host requests")
 
 
-def run(root, listener):
+def run(root, listener, receiver):
+    target = "host.docker.internal" if DESKTOP else "127.0.0.1"
+    destination = f"https://{target}:{receiver.server_port}{BACKCHANNEL}"
     listener.authority = f"127.0.0.1:{listener.server_port}"
     listener.timeout = 5
     loopback = "http://" + listener.authority + "/native"
@@ -174,32 +234,43 @@ def run(root, listener):
     realm = {
         "realm": "example", "enabled": True, "sslRequired": "all",
         "users": [{"username": "alice", "enabled": True, "emailVerified": True,
-                   "firstName": "Test", "lastName": "User", "email": "alice@example.invalid",
+                   "firstName": "Test", "lastName": "User", "email": EMAIL,
                    "credentials": [{"type": "password", "value": password, "temporary": False}]}],
         "clients": [
             {"clientId": "native", "publicClient": True, "standardFlowEnabled": True,
              "redirectUris": [loopback, "https://app.example/native"],
              "attributes": {"pkce.code.challenge.method": "S256", "oauth2.device.authorization.grant.enabled": "true"}},
             {"clientId": "web", "secret": secret, "publicClient": False, "standardFlowEnabled": True,
-             "redirectUris": ["https://app.example/provider/callback/a", "https://app.example/provider/callback/b"]},
+             "redirectUris": ["https://app.example/provider/callback/a", "https://app.example/provider/callback/b", CALLBACK],
+             "frontchannelLogout": False, "attributes": {"backchannel.logout.url": destination,
+                                                          "backchannel.logout.session.required": "true"}},
         ],
     }
     (root / "realm.json").write_text(json.dumps(realm))
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-                    "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:host.docker.internal",
                     "-keyout", str(root / "key.pem"), "-out", str(root / "cert.pem")],
                    check=True, stderr=subprocess.DEVNULL)
     context = ssl.create_default_context(cafile=str(root / "cert.pem"))
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root / "cert.pem", root / "key.pem")
+    receiver.socket = tls.wrap_socket(receiver.socket, server_side=True)
+    receiver.timeout = 20
+    receiver.form = None
     volumes = []
     for source, dest in [("cert.pem", "cert.pem"), ("key.pem", "key.pem"), ("realm.json", "data/import/example-realm.json")]:
         # The private temporary directory encloses the three read-only mounts.
         (root / source).chmod(0o644)
         volumes.extend(["-v", f"{root / source}:/opt/keycloak/{dest}:ro"])
     name = f"rsauthnz-keycloak-{os.getpid()}"
+    # Docker Desktop routes the host name to the Mac. On Linux both ends use the host loopback.
+    network = ["-p", "127.0.0.1:8443:8443"] if DESKTOP else ["--network=host"]
+    bind = [] if DESKTOP else ["--http-host=127.0.0.1"]
     try:
         subprocess.run([*DOCKER, "run", "--detach", "--name", name, "--log-driver=none",
-                        "-p", "127.0.0.1:8443:8443", *volumes, IMAGE,
-                        "start-dev", "--hostname=" + ORIGIN, "--http-enabled=false", "--import-realm",
+                        *network, *volumes, IMAGE,
+                        "start-dev", *bind, "--hostname=" + ORIGIN, "--http-enabled=false", "--import-realm",
+                        "--truststore-paths=/opt/keycloak/cert.pem",
                         "--https-certificate-file=/opt/keycloak/cert.pem", "--https-certificate-key-file=/opt/keycloak/key.pem"],
                        stdout=subprocess.DEVNULL, check=True, timeout=240)
         backend = client(context)
@@ -212,11 +283,12 @@ def run(root, listener):
             time.sleep(1)
         else:
             raise TimeoutError("provider startup")
-        serve(context, listener, loopback, directory, password, secret)
+        serve(context, listener, receiver, loopback, directory, password, secret)
     finally:
         subprocess.run([*DOCKER, "rm", "-f", name], stdout=subprocess.DEVNULL, check=True, timeout=30)
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Callback) as server:
-        run(Path(tmp), server)
+    with (tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Callback) as server,
+          HTTPServer(("127.0.0.1", 0), Logout) as receiver):
+        run(Path(tmp), server, receiver)

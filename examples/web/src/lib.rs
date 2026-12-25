@@ -96,6 +96,21 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         random: ChaCha20Rng,
         directory: &std::path::Path,
     ) -> Result<Self, String> {
+        Self::build(Auth::builder(origin, "Web example"), store, clock, random, directory)
+    }
+
+    /// The application of [`Self::new`] on an `Auth` builder of the caller, such as one with identity providers.
+    ///
+    /// # Errors
+    ///
+    /// The causes of [`Self::new`], and a registered provider that cannot start.
+    pub fn build(
+        builder: auth::Builder,
+        store: S,
+        clock: Clock,
+        random: ChaCha20Rng,
+        directory: &std::path::Path,
+    ) -> Result<Self, String> {
         let custody = Arc::new(custody(directory)?);
         let admission = Admission {
             waiting_max: PENDING_MAX,
@@ -111,7 +126,7 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
             version,
             expires: clock().estimate() + Duration::from_secs(30 * 24 * 60 * 60),
         };
-        let build = Auth::builder(origin, "Web example")
+        let build = builder
             .policy(SESSION_POLICY)
             .authorization(invitations)
             .drivers(DRIVERS)

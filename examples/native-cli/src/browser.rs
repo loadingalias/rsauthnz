@@ -33,7 +33,8 @@ use super::{Failure, clock, keys::Keys};
 const BODY_MAX: usize = 16 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const USAGE: &str = "Use native-cli enroll DIRECTORY NAME [PORT] [--device-code] or native-cli status DIRECTORY.";
+const USAGE: &str =
+    "Use native-cli enroll DIRECTORY NAME [PORT] [--device-code], native-cli status DIRECTORY, or native-cli keycloak.";
 /// The path of the loopback address of the CLI.
 const LOOPBACK_PATH: &str = "/approved";
 /// The most bytes of the request head that the listener reads.

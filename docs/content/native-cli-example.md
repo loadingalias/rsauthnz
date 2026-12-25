@@ -1,7 +1,7 @@
 # Run the native CLI example
 
 The native CLI can ask a person to approve its key in a browser. It then signs a `status` call for that account.
-It also runs a headless bootstrap for the first administrator.
+It can also [sign in with Keycloak](#sign-in-with-keycloak) or run a headless bootstrap for the first administrator.
 
 ## Connect a CLI to your account
 
@@ -111,6 +111,25 @@ example removes the empty directory. After a failure, the example removes the di
 If that removal also fails, for example on a file system that became read-only, the error names the directory and
 both causes. Then remove the directory by hand, because key files can remain in it. After a panic, the example
 removes the directory with no further error.
+
+## Sign in with Keycloak
+
+The [device example](../../examples/native-cli/src/device.rs) signs up and signs in with a provider, with no browser on
+the device. [Prepare the provider](web-example.md#sign-in-with-keycloak), and run the example:
+
+```sh
+cargo run --locked -p native-cli --features native-custody -- keycloak
+```
+
+It prints two lines:
+
+```text
+Device sign-up completed. The CLI closed the first session.
+Device sign-in opened the same account. The CLI closed the session and removed the realm.
+```
+
+A form client acts for the person at the verification page. In your CLI,
+[show the address and the code to the person](provider-sign-in.md#sign-in-without-a-browser-on-the-device).
 
 ## Test the example
 

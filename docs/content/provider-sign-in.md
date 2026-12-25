@@ -7,6 +7,9 @@ Your host sends each request with a deadline and returns a complete response or 
 The engine verifies the provider. The site commits the sign-in, the sign-up, or the link, which consumes the
 transaction ([Link provider identities to accounts](account-linking.md)).
 
+Examples with a local Keycloak: the [web journey](web-example.md#sign-in-with-keycloak) and the
+[device sign-in of a CLI](native-cli-example.md#sign-in-with-keycloak).
+
 For a CLI, use [native sign-in](#sign-in-from-a-native-application) or [device sign-in](#sign-in-without-a-browser-on-the-device).
 
 ## The short path
@@ -981,9 +984,7 @@ An [HTTP form client](../../rsauthnz-http/tests/providers/keycloak.py) completed
 Device sign-in opened the same account as loopback sign-up. Web sign-up passed with query and `form_post` callbacks.
 The test checks the claimed HTTPS address. Check the application association on the operating system separately.
 
-To run this test, use a disposable Linux host with Python 3, OpenSSL and Docker.
-The test needs `sudo -n docker` and a free loopback port 8443.
-It pulls the pinned image, creates a temporary realm and removes the container after the test.
+To run this test, [prepare the provider](web-example.md#sign-in-with-keycloak).
 
 ```sh
 cargo xtask test -p rsauthnz-http --test routes --run-ignored only -E 'test(=providers::keycloak::keycloak_accepts_native_device_query_and_form_post_sign_in)'
