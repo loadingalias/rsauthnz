@@ -30,6 +30,7 @@ pub struct UserInfo<'a> {
     issuer: &'a Issuer,
     url: &'a str,
     authorization: SecretVec,
+    tokens: Option<api::Tokens>,
     transaction: Transaction,
 }
 
@@ -54,7 +55,7 @@ impl RelyingParty {
         .ok_or(Error::Config)?;
         issuer.subject_check = Some(SubjectCheck {
             url: super::address(url, super::Part::Endpoint)?,
-            scope: api::request_scope(scopes),
+            scope: issuer.request_scope(scopes),
         });
         Ok(())
     }
@@ -89,6 +90,7 @@ impl Exchange {
             issuer,
             url: &check.url,
             authorization,
+            tokens: None,
             transaction: self.transaction,
         })
     }
@@ -117,6 +119,7 @@ impl Exchange {
         Ok(UserInfo {
             issuer,
             url,
+            tokens: self.kept(issuer, &reply)?,
             authorization: bearer(reply)?,
             transaction: self.transaction,
         })
@@ -136,7 +139,7 @@ impl UserInfo<'_> {
         self.authorization.as_bytes()
     }
 
-    /// Take the complete response of this GET. The sign-in keeps no access token.
+    /// Take the complete response of this GET. Only an API sign-in keeps its tokens.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). At most [`USER_INFO_BYTES_MAX`] bytes.
     ///
@@ -146,7 +149,11 @@ impl UserInfo<'_> {
     /// [`Error::Claims`] for a missing or invalid account ID, or [`Error::Expired`] at the deadline.
     pub fn finish(self, fetched: Result<Fetched<'_>, FetchError>, now: Reading) -> Result<SignIn, Error> {
         self.issuer.user_endpoint.is_some().ok_or(Error::Config)?;
-        self.transaction.verify(self.issuer, UserReply(body(fetched)?), now)
+        let sign_in = self.transaction.verify(self.issuer, UserReply(body(fetched)?), now)?;
+        Ok(SignIn {
+            tokens: self.tokens,
+            ..sign_in
+        })
     }
 
     pub(crate) fn confirm(self, login: SignIn, fetched: Fetched<'_>, now: Reading) -> Result<SignIn, Error> {

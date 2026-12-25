@@ -11,7 +11,7 @@ use rscodec::json::{self, Profile::IJson, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretVec};
 
 use super::{
-    CONFIG_BYTES_MAX, Endpoints, Error, FetchError, Issuer, NONCE_BYTES_MAX, Presented, Protection, Purpose,
+    CONFIG_BYTES_MAX, Endpoints, Error, Exchange, FetchError, Issuer, NONCE_BYTES_MAX, Presented, Protection, Purpose,
     RelyingParty, Request, SLOTS, TOKEN_RESPONSE, TlsIdentity, ascii, base64url, required, text,
 };
 use crate::cbor::{self, Value};
@@ -59,7 +59,6 @@ impl RelyingParty {
         let issuer = &mut self.issuers[index];
         (issuer.api.is_none()
             && issuer.subject_check.is_none()
-            && issuer.user_endpoint.is_none()
             && valid(scopes)
             && origin.len() <= CONFIG_BYTES_MAX
             && passkey::origin_host(origin, false).is_some())
@@ -97,25 +96,11 @@ impl Profile {
         .ok_or(Error::Api)
     }
 
-    pub(super) fn purpose(&self, scopes: &[&str]) -> Result<Purpose, Error> {
-        self.allow(scopes)?;
-        Ok(Purpose::Api {
-            scope: request_scope(scopes),
-            profile: self.id,
-        })
-    }
-
     pub(super) fn check(&self, scope: &str, profile: &[u8; 32]) -> Result<(), Error> {
         (self.id == *profile).ok_or(Error::Api)?;
-        let mut parts = scope.split(' ');
-        (parts.next() == Some("openid")).ok_or(Error::Api)?;
-        self.allow(&parts.take(SCOPES_MAX + 1).collect::<Vec<_>>())
+        let scopes = scope.split_ascii_whitespace().filter(|scope| *scope != "openid");
+        self.allow(&scopes.take(SCOPES_MAX + 1).collect::<Vec<_>>())
     }
-}
-
-/// The `scope` parameter: `openid`, then `scopes`.
-pub(super) fn request_scope(scopes: &[&str]) -> Box<str> {
-    [&["openid"], scopes].concat().join(" ").into()
 }
 
 #[derive(Default)]
@@ -192,8 +177,9 @@ impl<'a> Reply<'a> {
     ) -> Result<Tokens, Error> {
         if let Some(granted) = &self.scope {
             // Refuse a changed set of API scopes, including a different set after a refresh. Their order has no meaning.
+            // RFC 6749 puts a space between two scopes, and GitHub puts a comma.
             let [wanted, granted] = [scope, granted.as_str()].map(|scopes| {
-                let scopes = scopes.split_ascii_whitespace();
+                let scopes = scopes.split([' ', ',']).filter(|scope| !scope.is_empty());
                 let mut api: Vec<_> = scopes.filter(|scope| !OPENID_SCOPES.contains(scope)).collect();
                 api.sort_unstable();
                 api
@@ -220,6 +206,17 @@ impl<'a> Reply<'a> {
             .concat();
             Ok(Tokens(SecretVec::from_vec(data)))
         })
+    }
+}
+
+impl Exchange {
+    /// The tokens of `reply` that an API sign-in keeps. Another sign-in keeps none.
+    pub(super) fn kept(&self, issuer: &Issuer, reply: &Reply<'_>) -> Result<Option<Tokens>, Error> {
+        let Purpose::Api { scope, profile } = &self.transaction.purpose else {
+            return Ok(None);
+        };
+        issuer.api()?.check(scope, profile)?;
+        reply.tokens(profile, scope, self.requested, None).map(Some)
     }
 }
 
@@ -276,10 +273,30 @@ impl Issuer {
         self.api.as_ref().ok_or(Error::Api)
     }
 
+    pub(super) fn purpose(&self, scopes: &[&str]) -> Result<Purpose, Error> {
+        let api = self.api()?;
+        api.allow(scopes)?;
+        Ok(Purpose::Api {
+            scope: self.request_scope(scopes),
+            profile: api.id,
+        })
+    }
+
+    /// The `scope` parameter for `scopes`. An OpenID provider also gets `openid`.
+    pub(super) fn request_scope(&self, scopes: &[&str]) -> Box<str> {
+        let open_id = self.user_endpoint.is_none().then_some("openid");
+        [open_id.as_slice(), scopes].concat().join(" ").into()
+    }
+
     /// The registered origin of the provider API, or `None` with no registration.
     #[must_use]
     pub fn api_origin(&self) -> Option<&str> {
         self.api.as_ref().map(|api| &*api.origin)
+    }
+
+    /// The registered scopes of the provider API.
+    pub fn api_scopes(&self) -> impl Iterator<Item = &str> {
+        self.api.iter().flat_map(|api| &api.scopes).map(|scope| &**scope)
     }
 
     pub(super) async fn proof(

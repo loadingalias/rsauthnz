@@ -181,6 +181,7 @@ impl RelyingParty {
     /// - [`Error::Purpose`] for a transaction of a link: commit it with [`Self::link`].
     /// - [`Error::Unlinked`] for a sign-in of an identity that no account links: offer a sign-up or a link. An email
     ///   address of the provider that matches an account name links nothing.
+    /// - [`Error::Linked`] for an API sign-in to another account than the one of `replaces`.
     /// - [`Error::Taken`] if another account holds the name of a sign-up, also an account that claimed it after the start.
     /// - [`Error::Record`] if a record has no valid form, [`Error::Driver`] if the driver does not serve,
     ///   [`Error::Session`] for the new session, and [`Error::Transition`] for the proposal. [`Failure::Store`] if a
@@ -212,6 +213,10 @@ impl RelyingParty {
                 },
                 _,
             ) => {
+                // A connection never moves the browser to another account.
+                let kept =
+                    sign_in.tokens.is_none() || replaces.is_none_or(|access| *access.session().account() == account);
+                kept.ok_or(Error::Linked)?;
                 let mut proposal = self.proposal(operation, &account, SIGN_IN, &request, federated.time)?;
                 proposal.read(epoch.dependency())?;
                 proposal.read(Dependency::Version(pair.key, record.version))?;

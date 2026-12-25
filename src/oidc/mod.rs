@@ -1692,7 +1692,7 @@ impl RelyingParty {
         }
         let (actor, purpose) = match intent {
             Intent::SignIn(site) => (site, Purpose::SignIn),
-            Intent::Api(site, scopes) => (site, issuer.api()?.purpose(scopes)?),
+            Intent::Api(site, scopes) => (site, issuer.purpose(scopes)?),
             Intent::SignUp(site, user) => {
                 passkey::name_valid(user.display_name).map_err(|_| Error::Name)?;
                 let purpose = Purpose::SignUp {
@@ -1967,8 +1967,10 @@ impl Issuer {
     ) -> Vec<(&'static str, Param)> {
         let text = |value: &str| Param::Text(value.into());
         let challenge = binding.challenge();
+        let open_id = self.user_endpoint.is_none();
         let scope = match purpose {
             Purpose::Api { scope, .. } => &**scope,
+            _ if !open_id => "",
             _ => self.subject_check.as_ref().map_or("openid", |check| &check.scope),
         };
         let mut parameters = vec![
@@ -1979,14 +1981,16 @@ impl Issuer {
             ("code_challenge", text(ascii(&challenge))),
             ("code_challenge_method", text("S256")),
         ];
-        if self.user_endpoint.is_none() {
+        if !scope.is_empty() {
             parameters.push(("scope", text(scope)));
-            parameters.push(("nonce", text(ascii(&binding.value(NONCE)))));
         }
-        if matches!(purpose, Purpose::Api { .. }) {
-            parameters.push(("prompt", text("consent")));
+        if open_id {
+            parameters.push(("nonce", text(ascii(&binding.value(NONCE)))));
+            if matches!(purpose, Purpose::Api { .. }) {
+                parameters.push(("prompt", text("consent")));
+            }
             // Google gives a refresh token only for this parameter, not for the scope `offline_access`.
-            if *self.id == *profiles::GOOGLE {
+            if matches!(purpose, Purpose::Api { .. }) && *self.id == *profiles::GOOGLE {
                 parameters.push(("access_type", text("offline")));
             }
         }
@@ -2779,7 +2783,6 @@ impl Exchange {
         if self.expected.is_some() {
             self.transaction.ran |= Protection::MutualTls.bit();
         }
-        let purpose = &self.transaction.purpose;
         let source = if issuer.subject_check.is_some() {
             api::Source::UserInfo
         } else {
@@ -2788,10 +2791,7 @@ impl Exchange {
         let reply = api::Reply::read(fetched.body, source)?;
         let token = cleared(|| api::secret(reply.id_token.ok_or(Error::Token)?))?;
         let mut sign_in = self.transaction.verify(issuer, IdToken(token), now)?;
-        if let Purpose::Api { scope, profile } = purpose {
-            issuer.api()?.check(scope, profile)?;
-            sign_in.tokens = Some(reply.tokens(profile, scope, self.requested, None)?);
-        }
+        sign_in.tokens = self.kept(issuer, &reply)?;
         let header = issuer
             .subject_check
             .as_ref()

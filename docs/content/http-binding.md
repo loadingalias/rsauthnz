@@ -29,11 +29,12 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 | `POST /provider/sign-up` | `{"issuer":"…","name":"…"}` | `{"address":"…"}` and the [provider cookie](provider-sign-in.md#the-short-path) |
 | `POST /provider/sign-in` or `POST /provider/link` | `{"issuer":"…"}` | The same address and cookie format. A link needs fresh verification |
+| `POST /provider/connect` | `{"issuer":"…"}` | The same address and cookie format, for the consent to the [provider API](provider-sign-in.md#request-provider-api-access) |
 | `POST /provider/fedcm/options` | `{"issuer":"…"}` | The cookie and [FedCM](provider-sign-in.md#sign-in-with-fedcm) options `{configURL, clientId, params: {nonce, max_age}}` or a redirect `{"address":"…"}` |
 | `POST /provider/fedcm/finish` | Same-origin `application/jwt`, one ID token of at most 16 KiB | `{}` and the session cookie after the commit |
 | `GET /provider/callback/{name}` or `POST /provider/callback/{name}` | Query or form from the provider | A callback page. A form needs the authorization endpoint origin. Neither request commits a change |
 | `GET /rsauthnz-provider.js` | | The script of the callback page |
-| `POST /provider/callback/{name}` | Same-origin `application/octet-stream` from that page | `{}` after the commit. A sign-in or sign-up sets the session cookie. A link keeps it |
+| `POST /provider/callback/{name}` | Same-origin `application/octet-stream` from that page | `{}` after the commit. A sign-in, sign-up or API consent sets the session cookie. A link keeps it |
 | `POST /provider/sign-out` | Same-origin `{}` | The [logout endpoint and four form fields](provider-sign-in.md#send-the-person-to-the-provider) after local revocation. Keep the body secret. |
 | `GET /provider/logged-out` | Returned state | The page checks the state in this tab. |
 | `GET /rsauthnz-logout.js` | | The logout return script. |

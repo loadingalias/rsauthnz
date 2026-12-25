@@ -42,6 +42,7 @@ With the route set, each journey is one call:
 | `providerSignUp(issuer, name)` | `/provider/sign-up` | Go to the [provider](quickstart.md#sign-in-with-a-provider). A linked identity signs in to its account |
 | `providerSignIn(issuer)` | `/provider/sign-in` or `/provider/fedcm/options` and `/provider/fedcm/finish` | Sign in with a linked identity. See [FedCM and redirect results](provider-sign-in.md#sign-in-with-fedcm) |
 | `linkProvider(issuer)` | `/provider/link` | Go to the provider to link an identity. Needs fresh verification |
+| `connectProvider(issuer)` | `/provider/connect` | Go to the provider for the consent to its [API](provider-sign-in.md#request-provider-api-access). The identity needs a link |
 | `providerLinks()` | `GET /provider/links` | An array of `{ issuer, subject }`, or `[]` with no session |
 | `unlinkProvider(link)` | `/provider/unlink` | Remove a listed link after fresh verification. The last sign-in method stays |
 | `providerSignOut()` | `/provider/sign-out`, then a form POST to the provider | End this session and ask the [provider to sign out](provider-sign-in.md#sign-out-with-a-provider). Register the return address first. |

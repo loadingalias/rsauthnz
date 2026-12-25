@@ -4,8 +4,9 @@
 use core::cell::Cell;
 
 use http::Response;
-use rsauthnz::auth::{PROVIDER, ProviderAction, ProviderReply, ProviderRequest};
-use rsauthnz::oidc::{self, API_BYTES_MAX, ApiCall, Callback, Config, FetchError, Security, TokenBinding};
+use http::header::{CONTENT_TYPE, COOKIE, SET_COOKIE};
+use rsauthnz::auth::{PROVIDER, ProviderReply, ProviderRequest};
+use rsauthnz::oidc::{self, API_BYTES_MAX, ApiCall, Config, FetchError, Security, TokenBinding};
 use rsauthnz::session::Identifier;
 use rsauthnz_http::routes::SESSION;
 
@@ -14,13 +15,18 @@ use super::provider::{B, config, field, id_token, set};
 use super::*;
 
 const API: &str = "https://api.example";
+const GITHUB: &str = "https://github.com";
 const CHECK: &[u8] = br#"{"recovery":"check"}"#;
 
-/// The provider: it binds each token to a DPoP key. Its API asks for a nonce in the proof first (RFC 9449, section 9),
-/// then keeps the call and gives `reply` one time. With no reply, it loses the answer.
+/// The provider `issuer`. `B` binds each token to a DPoP key, and its API asks for a nonce in the proof first (RFC 9449,
+/// section 9). The API keeps the call and gives `reply` one time. With no reply, it loses the answer.
 #[derive(Default)]
 struct Provider {
-    nonce: String,
+    issuer: &'static str,
+    /// The page with the address of the last sign-in.
+    start: String,
+    /// The scopes of the replies of GitHub.
+    scope: &'static str,
     refreshes: usize,
     delay: bool,
     calls: Vec<String>,
@@ -30,19 +36,22 @@ struct Provider {
 impl Provider {
     fn send(&mut self, request: ProviderRequest<'_>, now: u64) -> Result<ProviderReply, FetchError> {
         let body = match request {
+            ProviderRequest::Post(request) if self.issuer == GITHUB => self.github(request.body()),
+            ProviderRequest::UserInfo(_) => r#"{"id":42,"login":"alice"}"#.to_owned(),
             ProviderRequest::Post(request) if request.body().starts_with(b"grant_type=refresh_token&") => {
                 self.refreshes += 1;
                 r#"{"token_type":"DPoP","access_token":"token-2","expires_in":600}"#.to_owned()
             }
             ProviderRequest::Post(_) => {
-                let token = id_token(B, 1, &self.nonce, now, None);
+                let token = id_token(B, 1, &field(&self.start, "nonce"), now, None);
                 format!(
                     r#"{{"token_type":"DPoP","access_token":"token-1","refresh_token":"refresh","expires_in":600,"id_token":"{token}"}}"#
                 )
             }
             ProviderRequest::Api(call, request) => {
-                let claims = request.dpop().expect("a proof").split('.').nth(1).expect("the claims");
-                if !String::from_utf8_lossy(&decoded(claims)).contains(r#""nonce":"fresh""#) {
+                let claims = request.dpop().map(|proof| proof.split('.').nth(1).expect("the claims"));
+                let nonce = |claims| String::from_utf8_lossy(&decoded(claims)).contains(r#""nonce":"fresh""#);
+                if self.issuer == B && !claims.is_some_and(nonce) {
                     return Ok(ProviderReply::new(401, Vec::new(), Some("fresh".into())));
                 }
                 let token = String::from_utf8_lossy(request.authorization(None)?);
@@ -55,6 +64,49 @@ impl Provider {
         };
         Ok(ProviderReply::new(200, body.into_bytes(), None))
     }
+
+    /// The token reply of GitHub to `form`. A refresh takes only the last refresh token.
+    fn github(&mut self, form: &[u8]) -> String {
+        let last = format!("grant_type=refresh_token&refresh_token=ghr_{}&", self.refreshes);
+        if !form.starts_with(b"grant_type=authorization_code&code=one&") && !form.starts_with(last.as_bytes()) {
+            return r#"{"error":"bad_refresh_token"}"#.to_owned();
+        }
+        self.refreshes += 1;
+        let (count, scope) = (self.refreshes, self.scope);
+        format!(
+            r#"{{"access_token":"gho_{count}","expires_in":300,"refresh_token":"ghr_{count}","refresh_token_expires_in":15897600,"scope":"{scope}","token_type":"bearer"}}"#
+        )
+    }
+}
+
+/// The browser goes to the provider through the route `path`, comes back, and keeps a new session. The answer of the
+/// callback has the status.
+fn connect(site: &Site, provider: &Mutex<Provider>, browser: &mut Browser, path: &str) -> StatusCode {
+    let issuer = provider.lock().expect("the provider").issuer;
+    let body = format!(r#"{{"issuer":"{issuer}"}}"#);
+    let start = ready(site.routes.serve(page(browser, "POST", path, body.as_bytes())));
+    let address = str::from_utf8(start.body()).expect("text").to_owned();
+    let state = field(&address, "state");
+    let (callback, form) = if issuer == B {
+        (
+            "/provider/callback/b",
+            format!("state={state}&code=one&iss=https%3A%2F%2Fb.example"),
+        )
+    } else {
+        ("/provider/callback/github", format!("state={state}&code=one"))
+    };
+    provider.lock().expect("the provider").start = address;
+    let mut back = page(browser, "POST", callback, form.as_bytes());
+    let media = "application/octet-stream".parse().expect("a media type");
+    back.headers_mut().insert(CONTENT_TYPE, media);
+    back.headers_mut().append(COOKIE, start.headers()[SET_COOKIE].clone());
+    let back = ready(site.routes.serve(back));
+    for set in back.headers().get_all(SET_COOKIE) {
+        if let Some(session) = set.to_str().expect("text").strip_prefix("__Host-session=") {
+            browser.0 = session.split(';').next().map(str::to_owned);
+        }
+    }
+    back.status()
 }
 
 /// A site whose owner `alice` has a connection to the provider and an agent with one permission for its API.
@@ -67,9 +119,20 @@ struct Broker {
 }
 
 impl Broker {
-    /// The site `name`, whose agent has the permission of `method` with the members `terms`.
+    /// The site `name` with the provider `B`, whose agent has the permission of `method` with the members `terms`.
     fn new(name: &'static str, method: &str, terms: &str) -> Self {
-        let provider = Arc::new(Mutex::new(Provider::default()));
+        let mut broker = Self::linked(B, name, method, terms);
+        assert_eq!(broker.connect("/provider/connect"), StatusCode::OK);
+        broker
+    }
+
+    /// The site of [`Self::new`] with the provider `issuer`, before the connection.
+    fn linked(issuer: &'static str, name: &'static str, method: &str, terms: &str) -> Self {
+        let provider = Provider {
+            issuer,
+            ..Provider::default()
+        };
+        let provider = Arc::new(Mutex::new(provider));
         let host = Arc::clone(&provider);
         let site = Site::with(name, |build| {
             let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");
@@ -85,6 +148,16 @@ impl Broker {
                 },
                 ..config
             };
+            let github = Config::github("client", "https://app.example/provider/callback/github", "secret");
+            let (config, api, scopes) = if issuer == B {
+                (config, API, &["invoices"][..])
+            } else {
+                (
+                    github,
+                    "https://api.github.com",
+                    &["repo", "read:org", "offline_access"][..],
+                )
+            };
             let build = build.authorization(Everything(version));
             let build = build.identity_providers(&[config], keys, move |request| {
                 let mut host = host.lock().expect("the provider");
@@ -98,43 +171,31 @@ impl Broker {
                 }))
             });
             let build = build.expect("the provider");
-            build.provider_api(B, API, &["invoices"]).expect("the API")
+            build.provider_api(issuer, api, scopes).expect("the API")
         });
         let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
         let (mut alice, handle) = site.signed_in("alice", &passkey);
         let key = AgentKey::new(9);
         let permissions = format!(
-            r#"{{"resource":"test:doc-1","action":"test:doc.read"}},{{"resource":"{PROVIDER}:{B}","action":"{PROVIDER}:{method}"{terms}}}"#
+            r#"{{"resource":"test:doc-1","action":"test:doc.read"}},{{"resource":"{PROVIDER}:{issuer}","action":"{PROVIDER}:{method}"{terms}}}"#
         );
         let (_, credential) = site.granted(&mut alice, &key, &permissions);
-        let broker = Self {
+        let mut broker = Self {
             site,
             provider,
             alice: (alice, passkey, handle),
             agent: (key, credential),
             nonce: Cell::new(9),
         };
-        let session = access(&broker.site, &broker.alice.0);
-        broker.connect(ProviderAction::Link(&session), Some(&identifier(&broker.alice.0)));
-        broker.connect(ProviderAction::Api(&["invoices"]), None);
+        assert_eq!(broker.connect("/provider/link"), StatusCode::OK);
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         broker.site.advance(60);
         broker
     }
 
-    /// The owner goes to the provider for `action` and comes back.
-    fn connect(&self, action: ProviderAction<'_>, current: Option<&Identifier>) {
-        let auth = self.site.routes.auth();
-        let start = ready(auth.provider_start(B, action)).expect("a start");
-        self.host().nonce = field(&start.address, "nonce");
-        let state = field(&start.address, "state");
-        let form = format!("state={state}&code=one&iss=https%3A%2F%2Fb.example");
-        let (redirect, form) = (
-            "https://app.example/provider/callback/b",
-            Callback::Form(form.as_bytes()),
-        );
-        let client = rsauthnz::client::Client::UNKNOWN;
-        ready(auth.provider_finish(redirect, form, &start.binding, current, client)).expect("a sign-in");
+    /// The owner goes to the provider through the route `path` ([`connect`]).
+    fn connect(&mut self, path: &str) -> StatusCode {
+        connect(&self.site, &self.provider, &mut self.alice.0, path)
     }
 
     /// The owner ends the connection.
@@ -156,7 +217,8 @@ impl Broker {
 
     /// The signed request of the agent for `target` of the API, with the fields `fields`.
     fn request(&self, method: &str, target: &str, fields: &[(&str, &str)], body: &[u8]) -> Request<Vec<u8>> {
-        let uri = format!("{ORIGIN}/provider/api/b/{target}");
+        let name = if self.host().issuer == B { "b" } else { "github" };
+        let uri = format!("{ORIGIN}/provider/api/{name}/{target}");
         let mut request = Request::builder().method(method).uri(uri);
         for (name, value) in fields {
             request = request.header(*name, *value);
@@ -348,6 +410,40 @@ fn an_expired_token_refreshes_one_time_and_a_slow_api_blocks_no_other_call() {
     let call = |target| format!("GET {API}/{target} [] DPoP token-2 ");
     assert_eq!(broker.calls(), ["invoices", "invoices", "slow"].map(call));
     assert_eq!(broker.host().refreshes, 1);
+}
+
+/// Contract (A749): an agent calls the GitHub API with the connection of its owner, also after the end of each access
+/// token. GitHub gives no ID token. Its reply names the scopes in its own order, with commas, and a refresh ends the
+/// earlier refresh token. A link alone, and a reply that lacks a scope, connect nothing. Another person who connects the
+/// same identity gets neither the account nor another session.
+#[test]
+fn an_agent_calls_github_with_a_connection_that_refreshes_both_tokens() {
+    let mut broker = Broker::linked(GITHUB, "broker-github", "GET", "");
+    assert!(!broker.host().start.contains("scope="));
+    let connect_route = "/provider/connect";
+    for scope in ["", "repo"] {
+        let refused = broker.call("GET", "user", &[], b"", reply(200, "{}"));
+        assert!(seen(&refused).1.contains("#provider-consent"), "{refused:?}");
+        broker.host().scope = scope;
+        assert_eq!(broker.connect(connect_route), StatusCode::FORBIDDEN);
+    }
+    broker.host().scope = "read:org,repo";
+    assert_eq!(broker.connect(connect_route), StatusCode::OK);
+    let asked = "&scope=repo+read%3Aorg+offline_access";
+    assert!(broker.host().start.contains(asked), "{}", broker.host().start);
+
+    for token in ["gho_4", "gho_5", "gho_6"] {
+        let answer = broker.call("GET", "user/repos?page=2", &[], b"", reply(200, "[]"));
+        assert_eq!(seen(&answer), (200, "[]"));
+        let call = format!("GET https://api.github.com/user/repos?page=2 [] Bearer {token} ");
+        assert_eq!(broker.calls(), [call]);
+        broker.site.advance(300);
+    }
+
+    let (mut bob, _) = broker.site.signed_in("bob", &Passkey::new(Algorithm::Ed25519, -8, 2));
+    let refused = connect(&broker.site, &broker.provider, &mut bob, connect_route);
+    let (_, session) = broker.site.send(&mut bob, "GET", "/session", b"");
+    assert_eq!((refused, member(&session, "name")), (StatusCode::FORBIDDEN, "bob"));
 }
 
 /// Contract (A744): a call that needs an approval reaches no provider before its owner approves it. The owner sees the

@@ -70,7 +70,7 @@ Keep the client secret on the server. Check the [test coverage](#support) before
 
 Each named web profile uses an authorization code, `state`, S256 PKCE and client authentication in the POST body.
 These profiles turn off PAR, DPoP, mutual TLS, JAR and JARM. Each OpenID Connect profile also checks a signed nonce.
-The GitHub profile requests no scopes. Never use an email address or login name as the subject.
+The GitHub profile requests scopes only for [API access](#connect-github). Never use an email address or login name as the subject.
 
 For Entra, register a separate callback for each allowed tenant.
 Use `https://login.microsoftonline.com/<tenant-guid>/v2.0` as the issuer. Replace `<tenant-guid>` with the tenant ID.
@@ -179,20 +179,21 @@ The site decides who can call each API operation. A provider grant gives no perm
 1. After `identity_providers`, call `builder.provider_api(issuer, "https://api.example", &["invoices"])?`.
    Register one HTTPS origin per issuer. Omit the path, trailing slash and default port.
    Allow up to 32 distinct OAuth scopes of 1 to 64 bytes each. Omit `openid`.
-   For access after the first token ends, also register the scope `offline_access` at
+   For access after the first token ends, also register the scope `offline_access` at a [GitHub OAuth app](#connect-github),
    [Microsoft Entra](https://learn.microsoft.com/en-us/entra/identity-platform/scopes-oidc#the-offline_access-scope),
    [Okta](https://developer.okta.com/docs/guides/refresh-tokens/main/) and
    [Auth0](https://auth0.com/docs/secure/tokens/refresh-tokens/get-refresh-tokens). Google needs no scope for it.
    With no scope, the provider grants API access by the registration of the client.
    Select [DPoP](#choose-the-client-protections) or a [certificate binding](#use-mutual-tls) when the provider supports it.
-2. Use a site action that checks the request origin. Select the issuer and scopes on the server.
-   Call `auth.provider_start(issuer, ProviderAction::Api(&["invoices"])).await?` with `rsauthnz::auth::ProviderAction`.
-   Give at least one registered scope. For a registration with no scope, give `&[]`.
-   The request includes `openid`, the selected scopes and `prompt=consent`. For Google it also includes
-   [`access_type=offline`](https://developers.google.com/identity/protocols/oauth2/web-server), which gives a refresh token.
-3. Set the [binding cookie](#the-short-path) with `start.binding.encode()`. Stop if the encoding fails.
-   Use `Site::set_cookie` with `CookieName::new("provider")` and `oidc::LOGIN_LIFETIME`.
-   Send the browser to `start.address`. Use the existing callback route or `auth.provider_finish`.
+2. Call `connectProvider(issuer)` of the [browser adapter](browser-adapter.md) from a button. The person gives the consent at the provider.
+   The request asks for each registered scope. An OpenID Connect provider also gets `openid` and `prompt=consent`, and Google gets
+   [`access_type=offline`](https://developers.google.com/identity/protocols/oauth2/web-server) for a refresh token.
+   To ask for fewer scopes, start the sign-in in a site action that checks the request origin:
+   `auth.provider_start(issuer, ProviderAction::Api(&["invoices"])).await?` with `rsauthnz::auth::ProviderAction`.
+   Set the [binding cookie](#the-short-path) with `start.binding.encode()`, `Site::set_cookie`, `CookieName::new("provider")` and
+   `oidc::LOGIN_LIFETIME`. Stop if the encoding fails. Then send the browser to `start.address`.
+3. The callback route saves the tokens and opens a new session of the linked account. For a callback of your own, call
+   `auth.provider_finish`. In a session of another account, the callback refuses and changes nothing.
    The provider must return an access token. A missing `expires_in` gives the token 300 seconds. A zero refuses.
    If it returns `scope`, the API scopes must match the request. The scopes `openid`, `profile`, `email` and
    `offline_access` do not count. Write each scope as the provider returns it, such as `User.Read` at Microsoft Entra.
@@ -211,6 +212,20 @@ The site decides who can call each API operation. A provider grant gives no perm
 The sign-in commit replaces the grant for that link. It seals both tokens with XChaCha20-Poly1305 under a key derived from the site secret.
 The seal binds the record key and version. Unlink and full recovery end local access.
 They cannot retract a request that the site already sent to the provider.
+
+### Connect GitHub
+
+Add `X-GitHub-Api-Version` and a `User-Agent` to each [API request](#the-short-path) in the host function.
+Register the [GitHub profile](#choose-a-web-profile) and its API:
+
+- For an OAuth app, name the scopes:
+  `provider_api("https://github.com", "https://api.github.com", &["repo", "offline_access"])`.
+  With [`offline_access`](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps), the access token
+  has 8 hours and the refresh token has 184 days. Without it, the connection ends after 300 seconds.
+- For a GitHub App, give `&[]`. The permissions of the app limit the access. Keep the expiry of user tokens on.
+
+Register no scope that another one includes, such as `read:user` with `user`. The reply of GitHub names only the wider scope,
+so the consent refuses. A person who removes a scope at GitHub also gets no connection.
 
 ### Refresh a grant
 
@@ -816,7 +831,8 @@ Start with `max_age = None`. OAuth uses the same one-use transaction, callback c
    A 200 response with a positive integer `id` gives a `SignIn`. The subject is the decimal ID.
    A malformed or missing ID gives `Error::Claims`. After a lost response, start a new sign-in.
 4. [Commit the sign-in](#finish-and-commit-the-sign-in). The evidence gives `Assertion::UserInfo`.
-   The engine verified no ID token. It keeps no access token, API grant, logout hint or fresh verification.
+   The engine verified no ID token, and the sign-in gives no logout hint and no fresh verification.
+   Only [API consent](#request-provider-api-access) keeps the tokens.
 
 ## Finish and commit the sign-in
 

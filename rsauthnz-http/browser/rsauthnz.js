@@ -35,7 +35,7 @@ export async function signIn({
     const request = { publicKey, signal };
     let ended;
     if (conditional) {
-      // A conditional request has no timeout, and the challenge ends after `timeout` milliseconds.
+      // A conditional request has no timeout, but its challenge ends.
       const end = new AbortController();
       ended = setTimeout(() => end.abort(), json.timeout || 300000);
       request.mediation = "conditional";
@@ -127,7 +127,7 @@ export async function asserted(send) {
 /** The account page, or `null` without a session. */
 export const account = () => read("/account");
 
-// The provider returns to the callback of this site. A link or an unlink needs a recent sign-in.
+// A link or an unlink needs a recent sign-in.
 const startProvider = async (path, body) => location.assign((await change(path, body)).address);
 /** @returns {Promise<"browser-unsupported" | "provider-unsupported" | "fedcm">} */
 export async function providerSignIn(issuer) {
@@ -159,6 +159,7 @@ export async function providerSignIn(issuer) {
 }
 export const providerSignUp = (issuer, name) => startProvider("/provider/sign-up", { issuer, name });
 export const linkProvider = (issuer) => startProvider("/provider/link", { issuer });
+export const connectProvider = (issuer) => startProvider("/provider/connect", { issuer });
 export const providerLinks = async () => (await read("/provider/links"))?.links ?? [];
 export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink", { issuer, subject });
 

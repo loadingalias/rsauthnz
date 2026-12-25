@@ -10,7 +10,7 @@
 //! | `POST /sign-in/options` | `{}` | The request options, or `503` with `Retry-After` just after a start of the store |
 //! | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 //! | `POST /provider/sign-up` | `{"issuer","name"}` | The binding cookie and `{"address"}` of a provider sign-up |
-//! | `POST /provider/sign-in` or `/provider/link` | `{"issuer"}` | The cookie and address. A link needs fresh verification |
+//! | `POST /provider/sign-in`, `/provider/link` or `/provider/connect` | `{"issuer"}` | The cookie and address. A link needs fresh verification. A connection asks for the registered scopes of the [provider API](rsauthnz::auth::Builder::provider_api) |
 //! | `POST /provider/fedcm/options` | `{"issuer":…}` | The binding cookie and the FedCM options or a redirect address for an issuer without FedCM |
 //! | `POST /provider/fedcm/finish` | The ID token as `application/jwt` | `{}` and the session cookie after a committed sign-in |
 //! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit |
@@ -231,9 +231,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/provider/logged-out" if get => Ok(providers::logged_out()),
             "/provider/sign-out" => self.provider_sign_out(&request).await,
             path if path.starts_with(providers::BACKCHANNEL) => return self.backchannel_logout(&request).await,
-            "/provider/sign-in" | "/provider/sign-up" | "/provider/link" | "/provider/fedcm/options" => {
-                self.provider_start(&request).await
-            }
+            "/provider/sign-in"
+            | "/provider/sign-up"
+            | "/provider/link"
+            | "/provider/connect"
+            | "/provider/fedcm/options" => self.provider_start(&request).await,
             "/provider/fedcm/finish" => self.fedcm_finish(&request).await,
             "/provider/links" if get => self.provider_links(&request).await,
             "/provider/unlink" => self.unlink_provider(&request).await,

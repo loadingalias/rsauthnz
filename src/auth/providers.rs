@@ -229,8 +229,9 @@ impl Builder {
     }
 
     /// Allow scoped provider API sign-in for this issuer. Register one HTTPS origin without a path.
-    /// Each of up to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`.
-    /// For a refresh token, register `offline_access` at Microsoft Entra, Okta or Auth0. Google needs no scope for it.
+    /// Each of up to 32 distinct scopes has 1 to 64 OAuth scope characters. The engine adds `openid`, but not at GitHub.
+    /// For a refresh token, register `offline_access` at a GitHub OAuth app, Microsoft Entra, Okta or Auth0. Google and a
+    /// GitHub App need no scope for it.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///

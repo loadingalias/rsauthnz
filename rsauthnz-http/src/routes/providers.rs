@@ -218,8 +218,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn provider_start<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         (request.method() == Method::POST).ok_or_else(refuse)?;
         let body = self.site.json_change(request, BODY_BYTES_MAX)?;
-        let name;
-        let access;
+        let (name, access, scopes);
         let (issuer, action) = match request.uri().path() {
             "/provider/sign-up" => {
                 let [issuer, value] = fields(body, ["issuer", "name"])?;
@@ -230,6 +229,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 let [issuer] = fields(body, ["issuer"])?;
                 (access, _) = self.session(request).await?;
                 (issuer, ProviderAction::Link(&access))
+            }
+            "/provider/connect" => {
+                let [issuer] = fields(body, ["issuer"])?;
+                let mut issuers = self.auth.identity_providers().iter();
+                let known = issuers.find(|known| *known.id() == *issuer).ok_or_else(refuse)?;
+                scopes = known.api_scopes().collect::<Vec<_>>();
+                (issuer, ProviderAction::Api(&scopes))
             }
             _ => {
                 let [issuer] = fields(body, ["issuer"])?;
