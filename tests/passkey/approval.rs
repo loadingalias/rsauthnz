@@ -233,7 +233,7 @@ impl Grantor {
 
     /// The grant request of the agent for the read of `repo-x` until an hour after the start, with a nonce of the
     /// byte `nonce`, proved by its current key at `seconds`.
-    fn ask_grant(&mut self, nonce: u8, seconds: u64) -> Result<(Proposal, Plan, Asked), approval::Error> {
+    pub(super) fn ask_grant(&mut self, nonce: u8, seconds: u64) -> Result<(Proposal, Plan, Asked), approval::Error> {
         let agent = self.agent.started.agent.clone();
         let (audiences, permissions) = ([audience(API)], [permission("repo-x", "repo.read")]);
         let draft = Draft {

@@ -144,12 +144,14 @@ The owner of the child is the owner of the parent, from the identity of the pare
 
 Each check of a child reads the grant of each ancestor from one store state, and each must have the revision that the
 grant of the child binds. So a change, a revocation, or a stop of an ancestor ends each grant below it in the commit
-that ends the ancestor, and no write goes to each descendant. A child grant never changes. To give other work, the
-parent ends the child with `agents.end_child(store, &end, now)` (`auth.agent_end_child(&end)`), whose proof covers
+that ends the ancestor, and no write goes to each descendant. A child grant never changes: a new grant of the owner for
+a child refuses with `Error::Child`, and so does a grant request of a child. To give other work, the parent ends the
+child with `agents.end_child(store, &end, now)` (`auth.agent_end_child(&end)`), whose proof covers
 `agent::end_statement(&authority, &parent, &child)`, and enrolls a new one. The owner can also revoke a child as each
 agent ([Revoke a grant](#revoke-a-grant)). The end of a child frees its place among the children of its parent, and so
-does the end of its grant at its deadline. After a lost response, send the same enrollment with the same nonce: it is
-the same operation, and it gives the same child.
+does the deadline of its grant. The identity of a child ends at that deadline too, so earlier children do not fill the
+store or the list of the owner. After a lost response, send the same enrollment with the same nonce: it is the same
+operation, and it gives the same child.
 
 A charge of a child counts in its own budget, if it has one, and in the budget of each ancestor that has one for the
 permission, in one commit. So a cost over the rest of one refuses before any effect, also within the budget of the
@@ -652,6 +654,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Owner` | The credential names another owner than the identity of the agent | Refuse |
 | `Error::Key` | The key of the proof is not the current key of the agent: a rotation replaced it | The agent proves its current key |
 | `Error::Holder` | The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the [bearer bridge](bearer-bridge.md) presents a proof of possession, or a client agent asks for an agent credential. Or a credential request has a run for an agent with its own key, or no run for the agent of an approved workload. Or the draft of an agent with no key has an allowance | Refuse |
+| `Error::Child` | The agent is a child of another agent, whose grant never changes ([Let an agent enroll child agents](#let-an-agent-enroll-child-agents)) | The parent ends the child, and enrolls a new one |
 | `Error::Workload` | The token of a run has another issuer, subject, or claim than the approved workload | Compare the claims of the token with the approval ([Correct a run that refuses](agent-enrollment.md#correct-a-run-that-refuses)) |
 | `Error::Revision` | The credential names another revision than the current grant: a change replaced it. For a child, also a change of the grant of an ancestor, which ended the child | The agent gets a credential of the current revision. A child that an ancestor ended stops: its parent enrolls a new one |
 | `Error::Expired` | The deadline of the grant passed, or the deadline of the scope of a request: the end of the permit of the owner or of the credential | The owner can approve a new revision, or the agent gets a new credential |

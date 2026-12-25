@@ -117,10 +117,10 @@ impl Agents {
     ///
     /// One commit writes the identity of the child with its key, owned by the owner of the parent, its entry under the
     /// owner, its grant under the policy version of the grant of the parent with the chain of the parent and the
-    /// parent last, and its slot. It reads the identity and the grant of the parent and of each ancestor at their
-    /// versions, the anchor, and the policy version, so an end or a change of each before it refuses it. The operation
-    /// identity is a digest of the parent and the nonce, and the identifier of the child comes from it. Its audit names
-    /// the parent as the actor, and the owner.
+    /// parent last, and its slot. Each of these records ends at the deadline of the grant, which never changes. The commit
+    /// reads the identity and the grant of the parent and of each ancestor at their versions, the anchor, and the policy
+    /// version, so an end or a change of each before it refuses it. The operation identity is a digest of the parent and
+    /// the nonce, and the identifier of the child comes from it. Its audit names the parent as the actor, and the owner.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check of the proof, three reads: the
     /// identity of the parent, then its grant and the anchor, then the grant of each ancestor and the slots with
@@ -226,6 +226,7 @@ impl Agents {
             generation: 1,
             version: self.version(1, &crypto::sha256(child.key)),
             anchor: anchor.version.clone(),
+            end: Some(deadline),
         };
         self.bind(&mut proposal, &enrolled, Route::Child, &Anchor::Current(anchor.version))?;
         let decided = Decided::child(&child.draft, deadline, &parsed, slot);

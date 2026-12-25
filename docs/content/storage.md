@@ -172,7 +172,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Recovery` | A recovery value | `Pays::Anchor` |
 | `Bootstrap` | A bootstrap value of an authority | `Pays::Anchor` |
 | `Administrator` | An administrator binding of an authority. It ends with its CLI credential, so expiry removes it | `None` |
-| `Agent` | An agent identity: its owner, its public key, its name, and the verified workload of a hosted agent ([Enroll an agent](agent-enrollment.md)) | `None` |
+| `Agent` | An agent identity: its owner, its public key, its name, and the verified workload of a hosted agent ([Enroll an agent](agent-enrollment.md)). The identity of a child ends with its grant, and each other one has no end | `None` |
 | `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: the agent and the route of its enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
 | `Approval` | A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent | `Pays::Nothing` |
 | `Replay` | A consumed passkey challenge or the issuer and client digest of a completed logout ID until token expiry | `None` |
@@ -402,14 +402,14 @@ Capture `driver.instance()?` when scheduling cleanup. Pass that instance through
 If a pass returns `ExpiryError::Superseded`, stop the job. Earlier pages can have completed.
 
 One pass of `store::expire(binding, now, limit, instance)` reads the candidates of each kind that can end
-(`kind.ends()`), and removes them in one `Store::remove` call when there are any. No call goes to the pair records and the account links of providers, agent identities, the replay floor, the
-intents, the policy records, the mark record, the records of local authorities, the issuers, the workload
-registrations, the account states, the owner turns, the dead-version records, or the name and account records, because their records have no end. Each pass removes
-at most `limit` records of each kind whose end is before the earliest time of `now`, so a record that a check can still
-accept stays. The audit log ends in its order: the pass removes a record at its start when that record and the next one
-ended. Thus a reader has the whole retention of the next record to move its cursor. The newest record always stays, so
-the next commit takes the next number. The pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one
-of them. A page of candidates that commits extended removes nothing and ends the pass, so a lagging index does not keep
-the loop of the host running. A reading with no known bound
-gives `ExpiryError::Time` and removes nothing. The host chooses when to run each pass, and its cost class is
-`Mutate` ([Admit rsauthnz work](admission.md)).
+(`kind.ends()`), and removes them in one `Store::remove` call when there are any. No call goes to the pair records and
+the account links of providers, the replay floor, the intents, the policy records, the mark record, the records of local
+authorities, the issuers, the workload registrations, the account states, the owner turns, the dead-version records, or
+the name and account records, because their records have no end. Each pass removes at most `limit` records of each kind
+whose end is before the earliest time of `now`, so a record that a check can still accept stays. The audit log ends in
+its order: the pass removes a record at its start when that record and the next one ended. Thus a reader has the whole
+retention of the next record to move its cursor. The newest record always stays, so the next commit takes the next
+number. The pass gives `Progress::More` when a kind gave `limit` candidates and the removal removed at least one of
+them. A page of candidates that commits extended removes nothing and ends the pass, so a lagging index does not keep the
+loop of the host running. A reading with no known bound gives `ExpiryError::Time` and removes nothing. The host chooses
+when to run each pass, and its cost class is `Mutate` ([Admit rsauthnz work](admission.md)).

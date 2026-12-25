@@ -170,7 +170,7 @@ pub enum Kind {
     Bootstrap = 10,
     /// An administrator binding of an authority. It ends with its CLI credential, so expiry removes it.
     Administrator = 11,
-    /// An agent identity.
+    /// An agent identity. The identity of a child ends with its grant, and each other one has no end.
     Agent = 12,
     /// A grant and its current revision. The last use of the grant and the entry of its agent under the owner follow
     /// the key of the grant, so one range read gives the agents of an owner ([`crate::grant::Grants::list`]).
@@ -444,7 +444,6 @@ impl Kind {
             Self::ProviderLink
                 | Self::AccountLink
                 | Self::ProviderTokens
-                | Self::Agent
                 | Self::ReplayFloor
                 | Self::Intent
                 | Self::Policy

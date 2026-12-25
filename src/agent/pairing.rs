@@ -257,6 +257,7 @@ impl Agents {
             generation: 1,
             version: self.version(1, &crypto::sha256(&*pairing.key)),
             anchor: anchor.version().clone(),
+            end: None,
         };
         let request = Value::Array(vec![Value::Bytes(key.as_bytes()), identity.agent.to_cbor()]);
         let actor = Principal::Human(identity.owner.clone());

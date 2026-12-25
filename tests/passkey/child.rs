@@ -3,6 +3,7 @@
 //! each ancestor.
 
 use rsauthnz::agent::{self, Agents, Child, ChildEnd, child_statement, end_statement};
+use rsauthnz::approval;
 use rsauthnz::grant::hold::{self, Settle};
 use rsauthnz::grant::{Ack, Allowance, Window};
 use rsauthnz::id;
@@ -274,6 +275,40 @@ fn a_hold_of_a_child_counts_in_its_parent_and_the_revocation_of_the_parent_waits
         Outcome::Accepted(_)
     ));
     assert_eq!(pending(&mut grantor, 37), []);
+}
+
+/// Contract: the grant of a child never changes, so each record of the child ends with it. A new grant of the owner for
+/// the child refuses, and so does a grant request of the child. From the deadline, the list of the owner names only the
+/// parent, and expiry leaves no identity of the child, also after a rotation of its key.
+#[test]
+fn the_records_of_a_child_end_with_its_grant_which_never_changes() {
+    let mut grantor = Grantor::new();
+    let parent = grantor.agent.started.agent.clone();
+    let (access, fresh) = grantor.world.session();
+    grantor.delegate(&fresh, &[read()], allowance(1, 1), 30);
+    let child = grantor.child(&parent, 2, 5, &[read()], None, 1, 31).expect("a child");
+    let rotated = grantor.world.rotate(&rotation(&child, 5, 6, 1, [5, 6]), 32);
+    assert!(matches!(rotated, Ok(Outcome::Accepted(_))));
+
+    grantor.act(&child, 6);
+    let longer = grantor.propose(&fresh, &[read()], time(7200), 33);
+    assert_eq!(longer.err(), Some(Error::Child));
+    let asked = grantor.ask_grant(2, 33);
+    assert_eq!(asked.err(), Some(approval::Error::Grant(Error::Child)));
+
+    let mut listed = |seconds| -> Vec<_> {
+        let agents = grantor.listed(&access, seconds).into_iter();
+        agents.map(|listed| listed.identity.agent).collect()
+    };
+    assert!(listed(3_500).contains(&child));
+    assert_eq!(listed(3_700), [parent]);
+    grantor.expire(3_700);
+    let (agents, store) = (
+        Agents::new(authority(), Limits::default()),
+        &mut grantor.world.site.node.memory,
+    );
+    let identity = ready(agents.identity(store, &child)).map_err(agent_refused);
+    assert_eq!(identity.err(), Some(agent::Error::NotEnrolled));
 }
 
 /// Contract: a restore to a snapshot from before the enrollment of a child loses the child whole: its identity, its

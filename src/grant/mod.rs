@@ -703,7 +703,7 @@ impl Grants {
     /// permission, or one named twice, [`Error::Budget`] for a budget that is not valid, and [`Error::Limit`] for more
     /// than the limits permit. [`Error::Floor`] for a new budget that starts at or before the replay floor of the
     /// store. [`Error::NotEnrolled`] if the store holds no identity of `agent`, also for an agent of another owner.
-    /// [`Error::Holder`] for an allowance of an agent that holds no key.
+    /// [`Error::Child`] for a child, and [`Error::Holder`] for an allowance of an agent that holds no key.
     /// [`Error::Authority`] if the owner holds none of the permissions now, and [`Error::Undecided`] for a decision
     /// over the bounds of its steps. [`Error::Record`] for a record with no
     /// valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver does not serve,
@@ -727,6 +727,7 @@ impl Grants {
         let deadline = self.deadline(draft, now)?;
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
+        identity.end.is_none().ok_or(Error::Child)?;
         (identity.key().is_some() || draft.allowance.is_none()).ok_or(Error::Holder)?;
         let (permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
         let principal = Principal::Human(owner.clone());
@@ -1145,6 +1146,8 @@ impl Grants {
                 match key.as_bytes().get(GRANT_KEY_BYTES..) {
                     Some([]) => grant = Some(Grant::parse(record, self.limits).ok_or(Error::Record)?),
                     Some(USE) => used = Some(usage::parse_use(record, self.limits).ok_or(Error::Record)?),
+                    // The records of a child end with its grant, and expiry removes them one by one.
+                    Some(ENTRY) if store::expired(record.end, now) => {}
                     Some(ENTRY) => entry = Some(entry_parse(record, self.limits).ok_or(Error::Record)?),
                     Some([SLOT, _]) => {}
                     _ => return Err(Error::Record.into()),
@@ -1152,7 +1155,9 @@ impl Grants {
             }
             let Some((agent, route)) = entry else {
                 // A last use whose agent ended stays until its own end.
-                grant.is_none().ok_or(Error::Record)?;
+                grant
+                    .is_none_or(|grant| latest >= grant.deadline)
+                    .ok_or(Error::Record)?;
                 continue;
             };
             keys.push(self.agents.agent_key(&agent));
@@ -1432,7 +1437,7 @@ pub(crate) fn slot_parse(data: &[u8]) -> Option<(Stamp, Id<Agent>)> {
 
 /// Adds to `proposal` the entry of the new agent `identity` under its owner, which enrolled on `route`, read as absent,
 /// or at the version `previous` of an entry that a stop of the owner left. Its form is `[ENTRY_FORM, agent, route]`, with
-/// the number of the route. A revocation of the agent ends it.
+/// the number of the route. A revocation of the agent ends it, and the entry of a child ends with its grant.
 pub(crate) fn enter(
     proposal: &mut Proposal,
     authority: &Id<Authority>,
@@ -1446,7 +1451,7 @@ pub(crate) fn enter(
         identity.agent.to_cbor(),
         Value::Unsigned(route.number()),
     ]);
-    proposal.write(key, previous, identity.version.clone(), None, data)
+    proposal.write(key, previous, identity.version.clone(), identity.end, data)
 }
 
 /// The agent and the route of the entry record `record`, or `None` for another form within `limits`.
@@ -1527,6 +1532,9 @@ pub enum Error {
     /// The token of a run has another issuer, subject, or claim than the workload that the owner approved. Compare the
     /// claims of the token with the approval.
     Workload,
+    /// The agent is a child of another agent, and the grant of a child never changes. Its parent ends the child, and
+    /// enrolls a new one ([`Agents::child`]).
+    Child,
     /// The credential names another revision than the current revision of the grant: a change replaced it. The agent
     /// gets a credential of the current revision.
     Revision,
@@ -1633,6 +1641,7 @@ impl fmt::Display for Error {
             Self::Key => f.write_str("the key of the proof is not the current key of the agent"),
             Self::Holder => f.write_str("the proof does not fit the holder of the agent"),
             Self::Workload => f.write_str("the token of the run is not of the approved workload"),
+            Self::Child => f.write_str("the grant of a child agent never changes"),
             Self::Revision => f.write_str("the credential names another revision than the current grant"),
             Self::Expired => f.write_str("the deadline of the grant passed"),
             Self::Audience => f.write_str("the grant does not name the audience"),

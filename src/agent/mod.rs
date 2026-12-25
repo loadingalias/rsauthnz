@@ -821,6 +821,9 @@ pub struct Identity {
     /// The version of the anchor record of the agents of the owner at the enrollment. The one stop of the owner
     /// ([`Agents::stop`]) ends that record, so each identity that binds it refuses from then on.
     pub anchor: AuthorityVersion,
+    /// The end of the record of a child: the deadline of its grant, which never changes ([`Agents::child`]). `None` for
+    /// each other agent.
+    pub end: Option<Duration>,
 }
 
 impl Identity {
@@ -935,6 +938,7 @@ impl Identity {
             generation: record.version.count()?,
             version: record.version.clone(),
             anchor: AuthorityVersion::from_cbor(anchor).ok()?,
+            end: record.end,
         })
     }
 
@@ -1407,6 +1411,7 @@ impl Agents {
             generation: 1,
             version: self.version(1, &crypto::sha256(&*pending.key)),
             anchor: anchor.version().clone(),
+            end: None,
         };
         self.bind(&mut proposal, &enrolled, route, &anchor)?;
         if let Some(grant) = grant {
@@ -1508,7 +1513,7 @@ impl Agents {
             key.clone(),
             Some(&record.version),
             identity.version.clone(),
-            None,
+            identity.end,
             identity.form(),
         )?;
         proposal.event(
@@ -1657,6 +1662,7 @@ impl Agents {
             version: AuthorityVersion::new(self.authority.clone(), &coordinate)
                 .expect("a coordinate of 48 bytes is valid"),
             anchor: anchor.version().clone(),
+            end: None,
         }
     }
 
@@ -1802,7 +1808,7 @@ impl Agents {
             self.agent_key(&identity.agent),
             previous.map(|[version, _]| version),
             identity.version.clone(),
-            None,
+            identity.end,
             identity.form(),
         )?;
         // The end or a change of the grant of a parent ends its children, so a receiver of events must know the parent.
