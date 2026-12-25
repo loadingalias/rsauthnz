@@ -8,6 +8,7 @@ use rsauthnz::id::{Agent, Principal, Unit};
 use rsauthnz::store;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::{self, Audit, Proposal};
+use rsauthnz_http::routes::HOLD_BYTES_MAX;
 
 use super::*;
 
@@ -45,22 +46,33 @@ impl Shop {
         self.site.routes.auth()
     }
 
-    /// The scope of a new signed request of the agent with a nonce of the byte `nonce`, after the charge of `cost`.
-    fn charged(&self, nonce: u8, cost: u64) -> Result<Granted, auth::Error<memory::Error>> {
+    /// The scope of a new signed request of the agent with a nonce of the byte `nonce`.
+    fn scope(&self, nonce: u8) -> Granted {
         let request = Request::post("https://app.example/docs/doc-1/publish")
             .body(Vec::new())
             .expect("a request");
         let request = self.site.signed(&self.key, &self.credential, request, nonce);
         let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
-        let mut scope = ready(self.site.routes.agent(&request, &action, &resource)).expect("a scope");
-        ready(self.auth().charge(&mut scope, &id::<Unit>("iso4217:EUR"), cost))?;
-        Ok(scope)
+        ready(self.site.routes.agent(&request, &action, &resource)).expect("a scope")
     }
 
-    /// The hold of `cost` for the operation `name` of a new signed request.
+    /// The hold of `cost` for the operation `name` of a new signed request, with the request `request`.
+    fn hold_for(
+        &self,
+        nonce: u8,
+        name: &str,
+        request: Value<'_>,
+        cost: u64,
+    ) -> Result<Hold, auth::Error<memory::Error>> {
+        let (mut scope, operation, unit) = (self.scope(nonce), operation(name), id::<Unit>("iso4217:EUR"));
+        ready(
+            self.auth()
+                .hold(&mut scope, operation, request, &unit, cost, DEADLINE_DEFAULT),
+        )
+    }
+
     fn hold(&self, nonce: u8, name: &str, cost: u64) -> Result<Hold, auth::Error<memory::Error>> {
-        let scope = self.charged(nonce, cost)?;
-        ready(self.auth().hold(&scope, operation(name), Value::Null, DEADLINE_DEFAULT))
+        self.hold_for(nonce, name, Value::Null, cost)
     }
 }
 
@@ -73,8 +85,9 @@ fn refusal(reference: &str) -> Refusal {
 }
 
 /// Contract: through `Auth`, a repeated hold, capture, or void of one operation gives the first outcome, and the
-/// lookup gives the hold and its settlement, as the receipt of the application needs after a lost reply. A void after
-/// a capture refuses, and the capture keeps the charge. The identity gives nothing to another request.
+/// lookup gives the hold and its settlement, as the receipt of the application needs after a lost reply. A repeated
+/// hold also gives it when the budget has no room for its cost, and the identity gives nothing to another request. A
+/// void after a capture refuses, and the capture keeps the charge.
 #[test]
 fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
     let shop = Shop::new(Site::new("holds"));
@@ -84,13 +97,17 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
         (held.amount, held.settlement, held.approver.is_none()),
         (60, Settlement::Open, true)
     );
-    // A second hold of the identity, from a new request, gives the first hold, and counts nothing more.
-    assert_eq!(shop.hold(2, "release-1", 40), Ok(held));
-    let other = shop.charged(3, 40).expect("a charge");
-    assert_eq!(
-        ready(auth.hold(&other, release.clone(), Value::Text("release 2"), DEADLINE_DEFAULT)),
-        Err(auth::Error::Transition(transition::Error::Reuse))
-    );
+    for nonce in [2, 5] {
+        // A second hold of the identity, from a new request, gives the first hold, and counts nothing more.
+        assert_eq!(shop.hold(nonce, "release-1", 40), Ok(held.clone()));
+        assert_eq!(
+            shop.hold_for(nonce + 1, "release-1", Value::Text("release 2"), 40),
+            Err(auth::Error::Transition(transition::Error::Reuse))
+        );
+        // This hold takes the last 40 units, so each charge of the second pass refuses.
+        shop.hold(nonce + 2, "release-2", 40)
+            .expect("the hold of the last units");
+    }
 
     let captured = ready(auth.capture(&release)).expect("a capture");
     assert_eq!(captured.settlement, Settlement::Captured);
@@ -99,9 +116,11 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
         ready(auth.void(&release, refusal("refusal:release-1"))),
         Err(auth::Error::Grant(grant::Error::Settled))
     );
-    assert_eq!(ready(auth.hold_outcome(&release)), Ok(Some(captured)));
-    // The capture kept the charge: 60 of 100 units, so 41 more refuse.
-    assert_eq!(shop.charged(4, 41).err(), Some(auth::Error::Grant(grant::Error::Spent)));
+    assert_eq!(ready(auth.hold_outcome(&release)), Ok(Some(captured.clone())));
+    assert_eq!(shop.hold(8, "release-1", 40), Ok(captured));
+    // The capture kept the charge.
+    let spent = Err(auth::Error::Grant(grant::Error::Spent));
+    assert_eq!(shop.hold(9, "release-3", 1), spent);
 }
 
 /// Contract: two calls of one operation at the same time, on two servers, give one hold: the hold that the store
@@ -111,16 +130,17 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
 fn two_holds_of_one_operation_at_the_same_time_give_the_hold_of_the_store() {
     let shop = Shop::new(Site::new("hold-race"));
     let (auth, peer) = (shop.auth(), shop.site.peer(2, |build| build));
-    let scopes = [1, 2].map(|nonce| shop.charged(nonce, 10).expect("a charge"));
+    let (mut scopes, unit) = ([1, 2].map(|nonce| shop.scope(nonce)), id::<Unit>("iso4217:EUR"));
+    let [first, second] = &mut scopes;
     // The first call waits for the driver of its server, and the call on the other server commits.
     let slot = ready(auth.slot()).expect("the driver");
-    let mut waiting = pin!(auth.hold(&scopes[0], operation("release-1"), Value::Null, DEADLINE_MAX));
+    let mut waiting = pin!(auth.hold(first, operation("release-1"), Value::Null, &unit, 10, DEADLINE_MAX));
     let polled = waiting.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(polled.is_pending());
     let held = peer
         .routes
         .auth()
-        .hold(&scopes[1], operation("release-1"), Value::Null, DEADLINE_DEFAULT);
+        .hold(second, operation("release-1"), Value::Null, &unit, 10, DEADLINE_DEFAULT);
     let held = ready(held).expect("a hold");
     drop(slot);
     assert_eq!(ready(waiting), Ok(held));
@@ -243,7 +263,9 @@ fn backend_call(
     call: &Value<'_>,
     now: Reading,
 ) -> Vec<u8> {
-    let encode = |value: &Value<'_>| cbor::encode(value, Limits::default()).expect("a CBOR form");
+    let mut limits = Limits::default();
+    (limits.bytes, limits.string_bytes) = (HOLD_BYTES_MAX, HOLD_BYTES_MAX);
+    let encode = |value: &Value<'_>| cbor::encode(value, limits).expect("a CBOR form");
     let (proved, call) = (encode(proved), encode(call));
     let audience = Id::new("acme", "app").expect("an audience");
     let challenge = rsauthnz::auth::call_challenge(&proved);
@@ -289,8 +311,11 @@ fn hold_call<'a>(request: &'a Request<Vec<u8>>, target: &'a str, operation: &'a 
 /// Contract: a backend of the application in another process, such as the backend of a managed service, holds,
 /// captures, and looks up a hold through `POST /holds`. It forwards the signed request of the agent as it received it,
 /// so it cannot spend the budget of an agent with no request of that agent: a forwarded request whose covered parts
-/// changed refuses, and a repeated one refuses at its replay record. Only the workload credential of the backend
-/// settles, and its proof serves only the call that it covers.
+/// changed refuses, and a repeated one refuses at its replay record. A new request for the same operation gives the
+/// first hold, also when the budget has no room for its cost twice. Only the workload credential of the backend
+/// settles, and its proof serves only the call that it covers. A refusal of the backend itself has the status `400`,
+/// which no refusal of an agent has, so the backend never tells an agent that its grant refuses. A body that fills
+/// `HOLD_BYTES_MAX` passes, and a longer one refuses with `413`.
 #[test]
 fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the_agent() {
     let start = Reading::new(
@@ -315,10 +340,11 @@ fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the
         )
     };
     let target = "https://app.example/docs/doc-1/publish";
-    let signed = |nonce: u8| {
-        let request = Request::post(target).body(b"release 1".to_vec()).expect("a request");
+    let signed_with = |nonce: u8, body: Vec<u8>| {
+        let request = Request::post(target).body(body).expect("a request");
         site.signed(&shop.key, &shop.credential, request, nonce)
     };
+    let signed = |nonce| signed_with(nonce, b"release 1".to_vec());
     let post = |body: Vec<u8>| site.machine("/holds", "application/cbor", &body);
 
     let request = signed(1);
@@ -329,32 +355,55 @@ fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the
         held.contains(r#""amount":60"#) && held.contains(r#""settlement":"open""#),
         "{held}"
     );
+    // The agent repeats the operation in a new request, and a second charge of 60 of the 100 units refuses.
+    let request_2 = signed(4);
+    let repeated = hold_call(&request_2, target, b"release-1", 60);
+    assert_eq!(
+        post(backend_call(&credential, &holder, &repeated, &repeated, now())),
+        (StatusCode::OK, held)
+    );
     // The same signed request again, for another operation: its replay record refuses it.
     let again = hold_call(&request, target, b"release-2", 10);
     let (status, _) = post(backend_call(&credential, &holder, &again, &again, now()));
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "a repeated signed request of the agent took a second hold"
-    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "a repeated signed request of the agent");
     // A covered part of a new signed request changed on its way: the body.
     let mut altered = signed(2);
     *altered.body_mut() = b"release 2".to_vec();
     let altered = hold_call(&altered, target, b"release-3", 10);
     let (status, _) = post(backend_call(&credential, &holder, &altered, &altered, now()));
-    assert_ne!(
-        status,
-        StatusCode::OK,
-        "a forwarded request whose body changed took a hold"
-    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "a forwarded request whose body changed");
 
     let capture = Value::Array(vec![Value::Text("capture"), Value::Bytes(b"release-1")]);
     // The proof of the lookup serves no capture, and the credential of the agent settles nothing.
     let lookup = Value::Array(vec![Value::Text("lookup"), Value::Bytes(b"release-1")]);
-    let (status, _) = post(backend_call(&credential, &holder, &lookup, &capture, now()));
-    assert_ne!(status, StatusCode::OK, "a proof of another call captured a hold");
-    let (status, _) = post(backend_call(&shop.credential, &holder, &capture, &capture, now()));
-    assert_ne!(status, StatusCode::OK, "the credential of an agent captured a hold");
+    let late = Reading::new(
+        now().estimate().checked_sub(Duration::from_secs(121)).unwrap(),
+        now().bound(),
+        ReadingSource::Caller,
+    );
+    let unknown = Value::Array(vec![Value::Text("settle"), Value::Bytes(b"release-1")]);
+    for (refused, body) in [
+        (
+            "a proof of another call",
+            backend_call(&credential, &holder, &lookup, &capture, now()),
+        ),
+        (
+            "the credential of an agent",
+            backend_call(&shop.credential, &holder, &capture, &capture, now()),
+        ),
+        (
+            "a stale proof",
+            backend_call(&credential, &holder, &capture, &capture, late),
+        ),
+        (
+            "a call with no valid form",
+            backend_call(&credential, &holder, &unknown, &unknown, now()),
+        ),
+        ("a body with no valid form", b"capture".to_vec()),
+    ] {
+        let answer = (StatusCode::BAD_REQUEST, r#"{"recovery":"refuse"}"#.to_owned());
+        assert_eq!(post(body), answer, "{refused}");
+    }
     let (status, captured) = post(backend_call(&credential, &holder, &capture, &capture, now()));
     assert_eq!(status, StatusCode::OK, "{captured}");
     assert!(captured.contains(r#""settlement":"captured""#), "{captured}");
@@ -375,4 +424,14 @@ fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the
         status == StatusCode::OK && voided.contains(r#""settlement":"voided""#),
         "{voided}"
     );
+    // The body of the agent fills the bound of the whole body. The size of a signature varies, so 32 bytes stay free.
+    let sized = |nonce, bytes| {
+        let request = signed_with(nonce, vec![0; bytes]);
+        let call = hold_call(&request, target, b"release-5", 10);
+        backend_call(&credential, &holder, &call, &call, now())
+    };
+    let (status, held) = post(sized(6, HOLD_BYTES_MAX - 32 - sized(5, 0).len()));
+    assert_eq!(status, StatusCode::OK, "{held}");
+    let (status, _) = post(vec![0; HOLD_BYTES_MAX + 1]);
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }

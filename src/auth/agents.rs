@@ -494,7 +494,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Charges `cost` in the smallest step of `unit` to the budget of the permission of `scope`, with the store of the
     /// `Auth` ([`Granted::charge`]): the cost of the operation that the route executes. Then propose the operation with
     /// [`Granted::propose`], and commit it on a slot ([`Auth::slot`]). For an effect outside the store, commit the
-    /// charge before the effect.
+    /// charge before the effect. For an effect in a store of the application, call only [`Auth::hold`], which charges.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Granted::charge`].
     ///

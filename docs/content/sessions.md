@@ -190,9 +190,9 @@ logs.
 | Answer | Cause | Response |
 | --- | --- | --- |
 | `200 OK`, `application/octet-stream` | The key set | Install it |
-| `403` with `{"recovery":"refuse"}` | `auth::Error::Workload`: no workload authority, an issuer that the snapshot does not hold or that has no assertion audience, or a credential that the snapshot does not admit, such as a revoked one. `auth::Error::Credential`: a credential of another audience, another key, or a proof with `credential::Error::Stale` | Correct the credential or the clock. Do not send the request again at once |
+| `403` with `{"recovery":"refuse"}` | `auth::Error::Workload`: no workload authority, an issuer that the snapshot does not hold or that has no assertion audience, or a credential that the snapshot does not admit, such as a revoked one. `auth::Error::Credential`: a credential of another audience, another key, or a proof with `credential::Error::Stale`. Or the body is not the CBOR array | Correct the credential, the clock, or the body. Do not send the request again at once |
 | `503` with `Retry-After: 1` and `{"recovery":"restart"}` | `auth::Error::Trust`: no fresh snapshot of the workload authority serves now | Send a new request later |
-| `400`, `413`, or `415` | The body is not the CBOR array, is too long, or has another media type | Correct the request |
+| `400`, `413`, or `415` | The request has a cookie, or its body is too long or has another media type | Correct the request |
 
 The key set is a secret of the site: it can make an assertion for each account of its audience. Keep it in memory
 only, and never log it. Its form is the version 1, the epoch and the lifetime in nanoseconds as big-endian 64-bit

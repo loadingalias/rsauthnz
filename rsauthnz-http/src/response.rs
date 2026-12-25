@@ -160,14 +160,14 @@ impl Refusal {
     /// | [`Refusal::Method`], [`Refusal::Origin`], [`Refusal::FetchSite`] | `403 Forbidden` |
     /// | [`Refusal::ContentType`] | `415 Unsupported Media Type` |
     /// | [`Refusal::BodyBytes`] | `413 Content Too Large` |
-    /// | [`Refusal::Cookie`], [`Refusal::Redirect`] | `400 Bad Request` |
+    /// | [`Refusal::Cookie`], [`Refusal::Redirect`], [`Refusal::Backend`] | `400 Bad Request` |
     #[must_use]
     pub fn response(self) -> Response<Vec<u8>> {
         let status = match self {
             Self::Method | Self::Origin | Self::FetchSite => StatusCode::FORBIDDEN,
             Self::ContentType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Self::BodyBytes => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Cookie | Self::Redirect => StatusCode::BAD_REQUEST,
+            Self::Cookie | Self::Redirect | Self::Backend => StatusCode::BAD_REQUEST,
         };
         response(status, PROBLEM, br#"{"recovery":"refuse"}"#.to_vec())
     }

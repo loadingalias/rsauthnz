@@ -296,13 +296,14 @@ registry. The hold counts against the budget as a charge does. Your application 
 and settles the hold: a capture makes it a charge, and a void returns its amount. So a refused operation keeps no
 charge, and the budget stays as strict as the effects.
 
-1. Check the request of the agent and charge the cost, as in [Charge each operation](#charge-each-operation). Consume
-   the approval of an operation that needs one.
+1. Check the request of the agent, as in step 1 of [Charge each operation](#charge-each-operation).
 2. Write the `operation` identity to your store, so that you can settle the hold after a crash. The identity is yours,
    and one identity holds once. Then take the hold right before your commit:
-   `auth.hold(&scope, operation, request, deadline).await?` gives a `Hold`. `deadline` is `DEADLINE_DEFAULT`
-   (60 seconds), or at most `DEADLINE_MAX` (300 seconds). `hold.deadline` is never after the end of the window of the
-   budget or of the scope. It is the time since the Unix epoch, in whole seconds.
+   `auth.hold(&mut scope, operation, request, &unit, cost, deadline).await?` charges the cost and gives a `Hold`.
+   `deadline` is `DEADLINE_DEFAULT` (60 seconds), or at most `DEADLINE_MAX` (300 seconds). `hold.deadline` is never
+   after the end of the window of the budget or of the scope. It is the time since the Unix epoch, in whole seconds.
+   An operation that needs an approval refuses with `transition::Error::Approval`. Consume the approval
+   ([Run the approved operation](operation-approval.md#run-the-approved-operation)), and call it again with this scope.
 3. When `hold.settlement` is `Open`, run one transaction of your store: check `hold.deadline` by your own clock with
    its bound, and write the effect and your receipt. Keep the facts of the hold in the receipt: `operation`, `agent`,
    `owner`, `revision`, `policy`, `approver`, `unit`, `amount`, and `deadline`. After its settlement, the hold stays
@@ -316,8 +317,7 @@ charge, and the budget stays as strict as the effects.
 ```rust
 use rsauthnz::grant::{DEADLINE_DEFAULT, Refusal};
 
-auth.charge(&mut scope, &unit, cost).await?;
-let hold = auth.hold(&scope, operation.clone(), request, DEADLINE_DEFAULT).await?;
+let hold = auth.hold(&mut scope, operation.clone(), request, &unit, cost, DEADLINE_DEFAULT).await?;
 // For an open hold, the application checks `hold.deadline` and commits the release and its receipt in one transaction.
 // Else it commits a refusal under the key of the receipt.
 if release_committed(&hold) {
@@ -336,8 +336,9 @@ if release_committed(&hold) {
   also when you do not know its hold. With no hold in the store, the void closes the operation identity and gives
   `None`. A hold that arrives later counts nothing, and its `settlement` is `Voided`.
 - **A repeated call gives the first outcome.** A second `auth.hold`, `auth.capture`, or `auth.void` of one operation
-  gives the same hold with its current settlement. A capture after a void, or a void after a capture, refuses with
-  `Error::Settled`. Another request with the same identity refuses with `transition::Error::Reuse`.
+  gives the same hold with its current settlement, also when the first hold took the last units or the approval. A
+  capture after a void, or a void after a capture, refuses with `Error::Settled`. Another request with the same
+  identity refuses with `transition::Error::Reuse`.
 - **A lost reply is an unknown outcome.** `auth.hold_outcome(&operation).await?` gives the hold and its
   `settlement` (`Open`, `Captured`, or `Voided`), or `None`.
 - **A hold that no one settles stays open.** It counts until the window ends, and each acknowledgement that covers it
@@ -387,9 +388,13 @@ a request whose signed parts changed refuses.
    operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
 3. Sign a proof of possession with the key of the credential over `rsauthnz::auth::call_challenge(&call)`. The proof
    serves only that call.
-4. Send `[credential, proof, call]` as `application/cbor`. The answer is the hold as JSON, or `null` for a lookup or a
-   void of no hold. Its `revision` is the text of the stamp of the grant revision: the clock, a dot, and the
-   identity, such as `"42.7"`.
+4. Send `[credential, proof, call]` as `application/cbor`, at most 64 KiB. For `cbor::encode`, set `limits.bytes` and
+   `limits.string_bytes` to that size. The answer is the hold as JSON, or `null` for a lookup or a void of no hold. Its
+   `revision` is the text of the stamp of the grant revision: the clock, a dot, and the identity, such as `"42.7"`.
+5. After a lost answer, send the hold again with a new signed request of the agent. The route gives the first hold of
+   the operation.
+6. `400` refuses your backend: the form of its call, its credential, or its proof. No refusal of an agent has this
+   status. Correct the backend, and answer the agent with `503`. Give the agent each other refusal of its request.
 
 ### Change a budget
 
@@ -554,7 +559,7 @@ records each rule, tuple, and link change with its data.
 | `Budget::new(unit, limit, window)` | The budget of a permission ([Set a budget](#set-a-budget)) |
 | `scope.charge(store, &unit, cost, now)`, `auth.charge(&mut scope, &unit, cost)` | Puts the charge of the cost into the scope, after the check of the rest of the window |
 | `scope.propose(operation, request, now)` | The proposal of an operation of the agent, whose audit names the agent and its owner. A permission with a budget needs its charge, and an operation that needs an approval needs its consumption ([Run the approved operation](operation-approval.md#run-the-approved-operation)) |
-| `scope.hold(operation, request, deadline, now)`, `auth.hold(&scope, operation, request, deadline)` | The hold of the budget of an operation whose effect commits in your store: `(Proposal, Hold)`, or the committed `Hold` ([Hold a budget](#hold-a-budget-for-an-effect-in-your-store)) |
+| `scope.hold(operation, request, deadline, now)`, `auth.hold(&mut scope, operation, request, &unit, cost, deadline)` | The hold of the budget of an operation whose effect commits in your store: `(Proposal, Hold)` of a charged scope, or the charge and the committed `Hold` ([Hold a budget](#hold-a-budget-for-an-effect-in-your-store)) |
 | `auth.capture(&operation)`, `auth.void(&operation, refusal)` | The settlement of a hold by the application: the `Hold` after it |
 | `hold::settle(store, &operation, settle, actor, now, limits)` | `(Hold, Option<Proposal>)` of a capture or a void, with no proposal after an earlier one |
 | `auth.hold_outcome(&operation)`, `hold::read(store, &operation, limits)` | The `Hold` of an operation with its settlement, or `None` |

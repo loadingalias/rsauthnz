@@ -7,53 +7,72 @@ use crate::authz::Granted;
 use crate::cbor::Value;
 use crate::grant;
 use crate::grant::hold::{self, Ack, Hold, Refusal, Settle, Settlement};
-use crate::id::{Agent, Id, Principal};
+use crate::id::{Agent, Id, Principal, Unit};
 use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
-use crate::transition::{self, OperationId};
+use crate::transition::{self, OperationId, Outcome};
 
 impl<S: Store + Journal + Clone> Auth<S> {
-    /// Takes the hold of the budget of the operation `operation` of `scope`, with the request `request` of the
-    /// application, until `deadline` after now ([`Granted::hold`]). Charge the cost first ([`Auth::charge`]), and
-    /// consume an approval that the cost needs, as for an operation that commits here. Then commit the effect in the
-    /// store of the application, in a transaction that checks [`Hold::deadline`] by its own clock with its bound, and keep
-    /// the facts of the hold in its receipt. Then settle the hold with [`Auth::capture`] or [`Auth::void`], also after a
-    /// crash: the hold stays open until then, and each revocation that covers it waits.
+    /// Takes the hold of the cost `cost` in the smallest step of `unit` for the operation `operation` of `scope`, with
+    /// the request `request` of the application, until `deadline` after now. It charges the budget of the permission
+    /// ([`Granted::charge`]) and commits the hold ([`Granted::hold`]). Then commit the effect in the store of the
+    /// application, in a transaction that checks [`Hold::deadline`] by its own clock with its bound, and keep the facts
+    /// of the hold in its receipt. Then settle the hold with [`Auth::capture`] or [`Auth::void`], also after a crash: the
+    /// hold stays open until then, and each revocation that covers it waits.
     ///
-    /// Commit the effect only for a hold whose settlement is [`Settlement::Open`]. A repeated call gives the hold of the
-    /// first one with its current settlement, and after a void the settlement is [`Settlement::Voided`], also when the
-    /// void came before the hold. A lost reply is an unknown outcome: look the hold up with [`Auth::hold_outcome`], and
-    /// never hold again under another identity.
+    /// An operation that needs an approval of the owner refuses with [`transition::Error::Approval`]. Consume the
+    /// approval ([`Auth::approval_consume`]), and call it again with the same scope.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One commit and one read.
+    /// Commit the effect only for a hold whose settlement is [`Settlement::Open`]. A repeated call for the same request
+    /// gives the hold of the first one with its current settlement, also when that hold took the last units or the
+    /// approval. After a void the settlement is [`Settlement::Voided`], also when the void came before the hold. A lost
+    /// reply is an unknown outcome: call it again, or look the hold up with [`Auth::hold_outcome`], and never hold again
+    /// under another identity.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of [`Granted::charge`], one commit, and one read.
     ///
     /// # Errors
     ///
-    /// [`Error::Grant`] for each refusal of [`Granted::hold`], such as [`grant::Error::HoldDeadline`]. The errors of
-    /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent operation of the
-    /// window, and [`transition::Error::Reuse`] when another request has the identity. [`Error::Store`] if the read
-    /// fails.
+    /// [`Error::Grant`] for each refusal of [`Granted::charge`] and [`Granted::hold`], such as [`grant::Error::Spent`].
+    /// [`Error::Transition`] with [`transition::Error::Reuse`] when another request has the identity, and with
+    /// [`transition::Error::Voided`] after a void with no hold when the budget has no room. The errors of [`Auth::slot`]
+    /// and [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent operation of the window.
+    /// [`Error::Store`] if a read fails.
     pub async fn hold(
         &self,
-        scope: &Granted,
+        scope: &mut Granted,
         operation: OperationId,
         request: Value<'_>,
+        unit: &Id<Unit>,
+        cost: u64,
         deadline: Duration,
     ) -> Result<Hold, Error<<S as Store>::Error>> {
         let now = self.now();
-        let (proposal, hold) = scope.hold(operation, request, deadline, now)?;
-        let committed = self.take(None, now).await?.commit(proposal, Plan::default(), now).await;
-        match committed {
-            // An earlier call of the identity can have committed first, so the store gives the hold.
-            Ok(_) => Ok(self.hold_outcome(&hold.operation).await?.ok_or(grant::Error::NoHold)?),
-            // The void came before the hold, which thus counts nothing.
-            Err(Error::Transition(transition::Error::Voided)) => Ok(Hold {
-                settlement: Settlement::Voided,
-                ..hold
-            }),
-            Err(error) => Err(error),
+        let charged = self.charge(scope, unit, cost).await;
+        match charged.and_then(|()| Ok(scope.hold(operation.clone(), request.clone(), deadline, now)?)) {
+            Ok((proposal, hold)) => {
+                let committed = self.take(None, now).await?.commit(proposal, Plan::default(), now).await;
+                // The void came before the hold, which thus counts nothing.
+                if matches!(committed, Err(Error::Transition(transition::Error::Voided))) {
+                    let settlement = Settlement::Voided;
+                    return Ok(Hold { settlement, ..hold });
+                }
+                committed?;
+            }
+            // The first hold of a repeated call can have taken the last units or the approval. It committed before the
+            // read that refused, so a lookup after the refusal finds it, also when the two calls ran at the same time.
+            Err(Error::Grant(refused)) => {
+                let first = self.store().outcome(&operation).await.map_err(Error::Store)?;
+                let repeated = scope.proposal(operation.clone(), scope.action().clone(), request, now)?;
+                if let Outcome::Refused(error) = first.ok_or(refused)?.answer(repeated.operation()) {
+                    return Err(Error::Transition(error));
+                }
+            }
+            Err(error) => return Err(error),
         }
+        // An earlier call of the identity can have committed first, so the store gives the hold.
+        Ok(self.hold_outcome(&operation).await?.ok_or(grant::Error::NoHold)?)
     }
 
     /// Captures the hold of `operation` after the application committed its effect: the hold becomes a charge. Only the

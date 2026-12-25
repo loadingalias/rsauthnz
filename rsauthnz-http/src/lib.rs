@@ -350,6 +350,9 @@ pub enum Refusal {
     Cookie,
     /// The target of a redirect is not a path of the site.
     Redirect,
+    /// The call of a backend to `POST /holds` has no valid form, or its workload credential or its proof refuses. No
+    /// refusal of an agent has this status, so the backend never takes it for one.
+    Backend,
 }
 
 impl fmt::Display for Refusal {
@@ -362,6 +365,7 @@ impl fmt::Display for Refusal {
             Self::BodyBytes => "the body is longer than its bound",
             Self::Cookie => "a cookie of the site is repeated or not valid",
             Self::Redirect => "the redirect target is not a path of the site",
+            Self::Backend => "the credential, the proof, or the form of the call of the backend is not valid",
         })
     }
 }

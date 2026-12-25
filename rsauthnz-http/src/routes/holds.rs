@@ -6,18 +6,27 @@ use core::time::Duration;
 use http::Request;
 use rsauthnz::auth::call_challenge;
 use rsauthnz::cbor::{self, Value};
-use rsauthnz::grant::{Hold, Refusal, Settlement};
+use rsauthnz::grant::{self, Hold, Settlement};
+use rsauthnz::id::{Id, Kind};
 use rsauthnz::limits::Limits;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::OperationId;
 
-use super::agents::id;
-use super::{Answer, Routes, problem, refuse, reply};
-use crate::machine_cbor;
+use super::{Answer, Routes, agents, problem, reply};
+use crate::{Problem, Refusal, machine_cbor};
 
 /// The most bytes of the body of `POST /holds`: the signed request of the agent, with its composite signature and
 /// credential, the credential and the proof of the backend, and the body of the request of the agent.
 pub const HOLD_BYTES_MAX: usize = 64 * 1024;
+
+/// The refusal of the backend itself: the form of its call, its credential, or its proof.
+const fn refuse() -> Problem {
+    Problem::Refusal(Refusal::Backend)
+}
+
+fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
+    agents::id(text).map_err(|_| refuse())
+}
 
 impl<S: Store + Journal + Clone> Routes<S> {
     /// A call of a backend of the application on the holds of a budget. The body is the CBOR array `[credential,
@@ -30,9 +39,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// - `["capture", operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
     ///
     /// The answer is the hold, or `null` for a lookup or a void of no hold ([`rsauthnz::auth::Auth::void`]).
+    /// [`Refusal::Backend`] refuses the call, the credential, or the proof of the backend.
     pub(super) async fn holds<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let mut limits = Limits::default();
-        limits.bytes = HOLD_BYTES_MAX;
+        // The call is one byte string, and it holds the body of the agent.
+        (limits.bytes, limits.string_bytes) = (HOLD_BYTES_MAX, HOLD_BYTES_MAX);
         let body = cbor::decode(machine_cbor(request, HOLD_BYTES_MAX)?, limits).map_err(|_| refuse())?;
         let Value::Array(body) = body else {
             return Err(refuse());
@@ -41,7 +52,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
             return Err(refuse());
         };
         let checked = self.auth.backend(credential, proof, &call_challenge(call)).await;
-        checked.map_err(problem)?;
+        checked.map_err(|error| match problem(error) {
+            Problem::Busy => Problem::Busy,
+            _ => refuse(),
+        })?;
         let Value::Array(call) = cbor::decode(call, limits).map_err(|_| refuse())? else {
             return Err(refuse());
         };
@@ -74,15 +88,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
                     forwarded = forwarded.header(*name, *value);
                 }
                 let forwarded = forwarded.body(*body).map_err(|_| refuse())?;
+                let (held, unit, deadline) = (operation(held)?, id(unit)?, Duration::from_secs(*deadline));
                 let mut scope = self.agent(&forwarded, &id(action)?, &id(resource)?).await?;
-                self.auth.charge(&mut scope, &id(unit)?, *cost).await.map_err(problem)?;
-                let deadline = Duration::from_secs(*deadline);
-                let held = self.auth.hold(&scope, operation(held)?, Value::Text(target), deadline);
-                Some(held.await.map_err(problem)?)
+                let target = Value::Text(target);
+                let held = self.auth.hold(&mut scope, held, target, &unit, *cost, deadline).await;
+                Some(held.map_err(problem)?)
             }
             [Value::Text("capture"), held] => Some(self.auth.capture(&operation(held)?).await.map_err(problem)?),
             [Value::Text("void"), held, Value::Bytes(refusal)] => {
-                let refusal = Refusal::new(refusal).map_err(|_| refuse())?;
+                let refusal = grant::Refusal::new(refusal).map_err(|_| refuse())?;
                 self.auth.void(&operation(held)?, refusal).await.map_err(problem)?
             }
             [Value::Text("lookup"), held] => self.auth.hold_outcome(&operation(held)?).await.map_err(problem)?,
