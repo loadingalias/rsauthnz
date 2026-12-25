@@ -5,12 +5,14 @@
 (* one stop: one owner action revokes each agent and the grant at once.    *)
 (* Task A726 adds the hold of a budget, for an effect that commits in a    *)
 (* store of the application: the hold counts against the budget, the       *)
-(* application commits or refuses before its deadline, and then captures   *)
-(* or voids the hold. Task A727 adds the acknowledgement of a change that  *)
-(* ends what a hold checked: it comes only after each such hold settled or *)
-(* passed its deadline. Task A740 adds child grants: a parent agent        *)
-(* enrolls a child with a grant within its own, and each check reads each  *)
-(* grant of the chain up to the grant of the owner.                        *)
+(* application commits the effect or a refusal, and then captures or voids *)
+(* the hold. Task A727 adds the acknowledgement of a change that ends what *)
+(* a hold checked. Task A751 lets it come only after each such hold        *)
+(* settled: the application checks the deadline of the hold in the         *)
+(* transaction of the effect, but that transaction can commit later. Task  *)
+(* A740 adds child grants: a parent agent enrolls a child with a grant     *)
+(* within its own, and each check reads each grant of the chain up to the  *)
+(* grant of the owner.                                                     *)
 (*                                                                         *)
 (* Promise: an operation commits only while its agent is live, within its  *)
 (* grant and before the grant deadline, and within the current authority   *)
@@ -28,8 +30,9 @@
 (* A void returns the amount of a hold whose operation still commits, and  *)
 (* a second operation spends it. The human sees the revocation             *)
 (* acknowledged, and the application then commits the effect of a hold     *)
-(* that the revoked grant took. A grandparent ends, and a grandchild       *)
-(* whose check reads only its parent still acts.                           *)
+(* that the revoked grant took, also after a pause past the deadline of    *)
+(* the hold. A grandparent ends, and a grandchild whose check reads only   *)
+(* its parent still acts.                                                  *)
 (*                                                                         *)
 (* Approval, request loss, and the restore of approvals are in             *)
 (* Approval.tla.                                                           *)
@@ -87,10 +90,12 @@ AllFresh == [ag |-> TRUE, gr |-> TRUE, pol |-> TRUE]
 \* whether its commit took the hold, the state of the operation in the store
 \* of the application, and whether the deadline of the hold passed, and the
 \* grant revision and the policy version that its check read (A727). These
-\* two are 0 with no hold and with no acknowledgement.
+\* two are 0 with no hold and with no acknowledgement. In the state
+\* "checked", the transaction of the application passed its check of the
+\* deadline and did not commit yet (A751).
 OpSt  == {"idle", "checked", "closed"}
 Views == {"none", "ok", "no", "conflict", "revoked", "held"}
-AppSt == {"none", "committed", "refused"}
+AppSt == {"none", "checked", "committed", "refused"}
 OpRec == [st : OpSt, req : Req \cup {None}, fresh : Fresh \cup {None},
           view : Views, w : Wins \cup {None}, cost : 0..MaxCost, read : [Agents -> Nat],
           hold : BOOLEAN, taken : BOOLEAN, app : AppSt, late : BOOLEAN,
@@ -118,7 +123,7 @@ VARIABLES
   ended,    \* the last grant revision that a revocation or a change ended; 0 is none (A727)
   ackRev,   \* the last ended revision whose end rsauthnz acknowledged
   ackPol,   \* the last policy version whose change rsauthnz acknowledged
-  fence,    \* the holds that a restore can have lost: taken and live at a restore
+  fence,    \* the holds that a restore can have lost: CanLand at a restore
   kid,      \* the child grant of each agent (A740)
   kidEnd,   \* the child grants that a revocation ended
   kidAck    \* the ended child grants whose end rsauthnz acknowledged
@@ -393,12 +398,24 @@ GrantRevoke ==
   /\ UNCHANGED <<pol, auth, ownN, agent, held, kid>>
   /\ UNCHANGED budgetVars /\ UNCHANGED <<ackRev, ackPol, fence, kidEnd, kidAck>>
 
+\* Time can pass the deadline of the hold of o while the application can start
+\* the effect, or while the hold is open. After that, no step of the design
+\* reads the deadline, so `late` keeps its value: a hold that is captured and
+\* late was captured after its deadline.
+HasDeadline(o) == op[o].taken /\ (op[o].app = "none" \/ hrec[o] = "open")
+
+\* The application can still commit the effect of the hold of o: its
+\* transaction checked the deadline and did not commit yet, or it can still
+\* pass that check.
+CanLand(o) == \/ op[o].app = "checked"
+              \/ op[o].taken /\ op[o].app = "none" /\ ~op[o].late
+
 \* The deadline of a hold is at most the grant deadline and the end of its
 \* window, so each of them is past the deadline of the hold. Known-bad
 \* "unclampedGrant" and "unclampedWindow": a hold keeps the deadline that the
 \* application asked for, past the grant deadline or past the end of its window.
 LateHolds(passed(_), unclamped) ==
-  [o \in Ops |-> IF op[o].taken /\ passed(o) /\ Bad # unclamped
+  [o \in Ops |-> IF HasDeadline(o) /\ passed(o) /\ Bad # unclamped
                  THEN [op[o] EXCEPT !.late = TRUE]
                  ELSE op[o]]
 
@@ -461,8 +478,8 @@ KidDeadline(c) ==
 \* The binding's clock passes the end of its window. The expiry pass removes
 \* the record of each window that ended.
 \* The deadline of a hold is at most the end of its window, so a hold of a
-\* window that ended is past its deadline. The hold records of the window end
-\* with it.
+\* window that ended is past its deadline. Its record stays until its
+\* settlement (A751).
 Tick ==
   /\ Budget /\ clk <= NWin
   /\ clk' = clk + 1
@@ -479,8 +496,8 @@ Tick ==
 \* "noFloor" records no floor. A hold record of the snapshot is the record
 \* or an earlier state of it: a hold that the snapshot has not, or a capture
 \* or a void that it has not. The application keeps its own store. A727: each
-\* hold that was taken and live at the restore joins the fence, because the
-\* store can have lost its record.
+\* hold whose effect can still commit joins the fence, because the store can
+\* have lost its record.
 Earlier(h) == CASE h = "none" -> {"none"}
                 [] h = "open" -> {"open", "none"}
                 [] OTHER      -> {h, "open", "none"}
@@ -496,7 +513,7 @@ Restore ==
        /\ \A o \in Ops : r[o] \in Earlier(hrec[o])
        /\ hrec' = r
   /\ rN' = rN + 1
-  /\ fence' = IF Acks THEN fence \cup {o \in Ops : op[o].taken /\ ~op[o].late} ELSE fence
+  /\ fence' = IF Acks THEN fence \cup {o \in Ops : CanLand(o)} ELSE fence
   /\ UNCHANGED <<pol, auth, ownN, agent, grant, op, held, charged, clk, kid>>
   /\ UNCHANGED <<ended, ackRev, ackPol, kidEnd, kidAck>>
 
@@ -572,33 +589,44 @@ Commit(o) ==
   /\ UNCHANGED ackVars
 
 -----------------------------------------------------------------------------
-(* Holds (A726). The application owns the effect and its store. It commits *)
-(* the effect before the deadline of the hold, or it refuses the operation *)
-(* so that it can never commit. Then it settles the hold: a capture after  *)
-(* its commit, or a void after its refusal, also after the deadline. Only   *)
-(* the application settles, and the window record of the hold must live.   *)
+(* Holds (A726). The application owns the effect and its store. One        *)
+(* transaction of that store checks the deadline of the hold and commits   *)
+(* the effect, or the application refuses the operation so that it can     *)
+(* never commit. No store bounds the time between the check and the        *)
+(* commit, so they are two steps (A751). Then the application settles the  *)
+(* hold: a capture after its commit, or a void after its refusal, at any   *)
+(* time. Only the application settles.                                     *)
 
-\* The application commits the effect in its own store, before the deadline
-\* of the hold: the effect of the operation in the world, which counts in the
-\* budget of each grant of the chain. The application knows only the
-\* deadline: it reads no change of the store of the authority.
-AppCommit(o) ==
+\* The transaction of the application checks the deadline of the hold. It
+\* knows only that deadline: it reads no change of the store of the
+\* authority.
+AppCheck(o) ==
   /\ op[o].taken /\ op[o].app = "none" /\ ~op[o].late
+  /\ held' = [held EXCEPT !.inGrant = @ /\ \A g \in Chain(op[o].req.ag) : ~Own(g).late,
+                          !.budget = @ /\ clk <= op[o].w]
+  /\ op' = [op EXCEPT ![o].app = "checked"]
+  /\ UNCHANGED <<pol, auth, ownN, agent, grant, kid>>
+  /\ UNCHANGED budgetVars /\ UNCHANGED ackVars
+
+\* That transaction commits, also after the deadline: the effect of the
+\* operation in the world, which counts in the budget of each grant of the
+\* chain.
+AppCommit(o) ==
+  /\ op[o].app = "checked"
   /\ LET c  == op[o].cost
-         ch == Chain(op[o].req.ag)
-         ck == KeysOf(o, ch)
-     IN /\ held' = [held EXCEPT !.inGrant = @ /\ \A g \in ch : ~Own(g).late,
-                                !.budget = @ /\ (\A k \in ck : charged[k] + c <= Limit)
-                                             /\ clk <= op[o].w,
+         ck == KeysOf(o, Chain(op[o].req.ag))
+     IN /\ held' = [held EXCEPT !.budget = @ /\ (\A k \in ck : charged[k] + c <= Limit),
                                 !.acked = @ /\ ~Acked(o)]
         /\ charged' = [k \in Keys |-> IF k \in ck THEN charged[k] + c ELSE charged[k]]
   /\ op' = [op EXCEPT ![o].app = "committed"]
   /\ UNCHANGED <<pol, auth, ownN, agent, grant, spent, clk, floor, rN, hrec, kid>>
   /\ UNCHANGED ackVars
 
-\* The application commits a refusal, so the operation can never commit.
+\* The application commits a refusal, so the operation can never commit: the
+\* effect and the refusal write one record of its store, so a transaction in
+\* flight then aborts.
 AppRefuse(o) ==
-  /\ op[o].taken /\ op[o].app = "none"
+  /\ op[o].taken /\ op[o].app \in {"none", "checked"}
   /\ op' = [op EXCEPT ![o].app = "refused"]
   /\ UNCHANGED <<pol, auth, ownN, agent, grant, held, kid>>
   /\ UNCHANGED budgetVars /\ UNCHANGED ackVars
@@ -606,7 +634,7 @@ AppRefuse(o) ==
 \* The deadline that the application set passes before the end of the window
 \* and the grant deadline.
 HoldLate(o) ==
-  /\ op[o].taken /\ ~op[o].late
+  /\ HasDeadline(o) /\ ~op[o].late
   /\ op' = [op EXCEPT ![o].late = TRUE]
   /\ UNCHANGED <<pol, auth, ownN, agent, grant, held, kid>>
   /\ UNCHANGED budgetVars /\ UNCHANGED ackVars
@@ -614,7 +642,7 @@ HoldLate(o) ==
 \* A capture makes the hold a charge: the sum already counts it. Known-bad
 \* "captureUnfenced": a capture before the application commits.
 Capture(o) ==
-  /\ hrec[o] = "open" /\ clk <= op[o].w
+  /\ hrec[o] = "open"
   /\ Bad = "captureUnfenced" \/ op[o].app = "committed"
   /\ hrec' = [hrec EXCEPT ![o] = "captured"]
   /\ spent' = IF Bad = "chargeAtCapture"
@@ -625,9 +653,11 @@ Capture(o) ==
   /\ UNCHANGED ackVars
 
 \* A void returns the amount of the hold, with the application's refusal as
-\* its evidence. Known-bad "voidUnfenced": a void before the refusal.
+\* its evidence. After the end of the window, its budget record is gone, so
+\* the void returns nothing. Known-bad "voidUnfenced": a void before the
+\* refusal.
 Void(o) ==
-  /\ hrec[o] = "open" /\ clk <= op[o].w
+  /\ hrec[o] = "open"
   /\ Bad = "voidUnfenced" \/ op[o].app = "refused"
   /\ hrec' = [hrec EXCEPT ![o] = "voided"]
   /\ spent' = IF Bad = "chargeAtCapture" THEN spent
@@ -640,19 +670,22 @@ Void(o) ==
 -----------------------------------------------------------------------------
 (* Acknowledgements (A727). A revocation of a grant or of its agent, the   *)
 (* one stop, a change of the grant, and a relevant policy change each      *)
-(* commit at once. rsauthnz acknowledges each one later, when no hold that *)
-(* it affects can still commit: each such hold settled or passed its       *)
-(* deadline. Until then, its reply names each such hold. A740: a change of *)
-(* a grant affects each hold of each agent below it.                       *)
+(* commit at once. rsauthnz acknowledges each one later, when each hold    *)
+(* that it affects settled (A751). Until then, its reply names each such   *)
+(* hold. A740: a change of a grant affects each hold of each agent below   *)
+(* it.                                                                     *)
 
-\* rsauthnz sees the hold of o as open: its record is open, and its deadline
-\* has not passed by the clock of the binding with its bound.
-Open(o) == hrec[o] = "open" /\ ~op[o].late
+\* rsauthnz sees the hold of o as open until its settlement. Known-bad
+\* "ackAtDeadline": a hold that passed its deadline is no longer open.
+Open(o) == hrec[o] = "open" /\ (Bad = "ackAtDeadline" => ~op[o].late)
 
 \* A restore can lose the record of a hold, so rsauthnz cannot name it. It
 \* waits until each hold that a restore can have lost passed its deadline.
-\* Known-bad "noRestoreWait": the acknowledgement ignores the restore.
-Fenced == Bad = "noRestoreWait" \/ \A o \in fence : op[o].late
+\* The application excludes a commit of such a hold that is still in flight
+\* then: after a restore, it first commits an outcome for each operation that
+\* has none (README, Assumptions). Known-bad "noRestoreWait": the
+\* acknowledgement ignores the restore.
+Fenced == Bad = "noRestoreWait" \/ \A o \in fence : ~CanLand(o)
 
 \* The acknowledgement of the end of each revision up to `ended`. Known-bad
 \* "ackEarly": it ignores the open holds. Known-bad "ackChild": it waits only
@@ -668,8 +701,8 @@ AckEnd ==
   /\ UNCHANGED budgetVars /\ UNCHANGED <<ended, ackPol, fence, kidEnd, kidAck>>
 
 \* A740: the acknowledgement of the end of the child grant c, after each hold
-\* whose check read it settled or passed its deadline: each hold of c and of
-\* each agent below it. Known-bad "ackChild": only the holds of c.
+\* whose check read it settled: each hold of c and of each agent below it.
+\* Known-bad "ackChild": only the holds of c.
 AckKid(c) ==
   /\ c \in kidEnd \ kidAck
   /\ \A o \in Ops : (op[o].taken /\ IF Bad = "ackChild" THEN op[o].req.ag = c
@@ -698,7 +731,8 @@ Next ==
   \/ \E c \in Agents : KidRevoke(c) \/ KidDeadline(c) \/ AckKid(c)
   \/ Tick \/ Restore
   \/ \E o \in Ops : Submit(o) \/ Commit(o)
-  \/ \E o \in Ops : AppCommit(o) \/ AppRefuse(o) \/ HoldLate(o) \/ Capture(o) \/ Void(o)
+  \/ \E o \in Ops : AppCheck(o) \/ AppCommit(o) \/ AppRefuse(o)
+  \/ \E o \in Ops : HoldLate(o) \/ Capture(o) \/ Void(o)
   \/ AckEnd \/ AckPolicy
 
 Spec == Init /\ [][Next]_vars
@@ -721,12 +755,14 @@ RevokedNoAccess == held.live
 EffectiveAccess == held.owner
 
 \* Each accepted operation is within the grant's audiences, resources,
-\* actions, and deadline.
+\* actions, and deadline. For a hold, the application checks the deadline of
+\* the hold before the grant deadline.
 WithinGrant == held.inGrant
 
 \* In each window of a budget, the committed charges never pass its limit, and
 \* no commit charges a window that the binding's clock passed. The effect of a
-\* hold is a charge of its window when the application commits it.
+\* hold is a charge of its window when the application commits it, and the
+\* application checks the deadline of the hold in that window.
 BudgetHolds == held.budget
 
 \* A capture makes a charge only of an operation that the application did not
@@ -779,8 +815,8 @@ NotVoidRoom ==
      /\ o1 # o2 /\ hrec[o1] = "voided" /\ op[o2].taken
      /\ Key(o1) = Key(o2) /\ op[o1].cost + op[o2].cost > Limit
 
-\* rsauthnz acknowledges a revocation while a hold that it covers is still
-\* open after its deadline: a late capture can still settle it (A727).
-NotAckLate == ~\E o \in Ops : hrec[o] = "open" /\ op[o].late /\ op[o].rev <= ackRev
+\* rsauthnz acknowledges a revocation after a late capture of a hold that it
+\* covers: the settlement of an application after a crash (A751).
+NotAckLate == ~\E o \in Ops : hrec[o] = "captured" /\ op[o].late /\ op[o].rev <= ackRev
 
 =============================================================================

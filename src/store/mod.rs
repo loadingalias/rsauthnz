@@ -263,13 +263,14 @@ pub enum Kind {
     AccountLink = 39,
     /// The hold of the budget of one operation whose effect commits in a store of the application
     /// ([`crate::grant::hold`]): its facts, the record of the window that it counts in, and its settlement. Its key holds
-    /// a digest of the operation identity. It ends with its window, and it is not an anchor, so a restore can lose it or
-    /// give an earlier settlement: the replay floor then refuses each charge of its window.
+    /// a digest of the operation identity. An open hold has no end, and a settled one ends after the outcome retention. It
+    /// is not an anchor, so a restore can lose it or give an earlier settlement: the replay floor then refuses each charge
+    /// of its window.
     Hold = 40,
-    /// The entry of one open hold under the grant of its agent ([`crate::grant::hold`]): the operation, the revision
-    /// of the grant, and the deadline. Its key holds the 32 bytes of the key of the grant and the 32 bytes of the key
-    /// of the hold, so one range gives the open holds of an agent, of an owner, or of the site. It ends at the
-    /// deadline of the hold, and the settlement of the hold ends it before. It is not an anchor.
+    /// The entry of one open hold under the grant of its agent ([`crate::grant::hold`]), with the data of its
+    /// [`Kind::Hold`] record. Its key holds the 32 bytes of the key of the grant and the 32 bytes of the key of the hold,
+    /// so one range gives the open holds of an agent, of an owner, or of the site. It has no end: the settlement of the
+    /// hold removes it. It is not an anchor.
     OpenHold = 41,
     /// The sealed credentials of one provider link. A refresh reservation has no credentials.
     ProviderTokens = 42,
@@ -455,6 +456,7 @@ impl Kind {
                 | Self::Account
                 | Self::Site
                 | Self::Retired
+                | Self::OpenHold
         )
     }
 
@@ -472,8 +474,8 @@ impl Kind {
     /// - 1 byte, the whole kind: the effect intents at a start ([`Kind::Intent`]), the owner turns at a move of the mark
     ///   ([`Kind::Turn`]), and the issuers and workloads of a trust snapshot ([`Kind::Issuer`], [`Kind::Workload`]).
     ///   These reads are rare, so a binding can also serve them from each place in turn. The open holds of the site
-    ///   ([`Kind::OpenHold`]) at a policy lookup: each entry ends within [`DEADLINE_MAX`](crate::grant::DEADLINE_MAX),
-    ///   so the kind is small, and a revocation reads the longer prefix of an owner (17 bytes) or a grant (33 bytes).
+    ///   ([`Kind::OpenHold`]) at a policy lookup: the application settles each hold, so the kind is small, and a
+    ///   revocation reads the longer prefix of an owner (17 bytes) or a grant (33 bytes).
     ///   The audit log ([`Kind::Audit`]), in the order of its commits ([`settled`], [`expire`]). A receipt
     ///   ([`crate::receipt`]) reads the longer prefix of one position (17 bytes).
     ///

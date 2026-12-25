@@ -156,6 +156,21 @@ restore, an outcome lookup that finds no record gives an unknown outcome.
 
 The history holds each entry after the mark in memory, so the cost of a restore is linear in those entries.
 
+## Settle the holds of an application
+
+The journal has no entry of a [hold](grants.md#hold-a-budget-for-an-effect-in-your-store), because a hold removes no
+authority. So a restore can lose the record of a hold, or bring back a settled hold as open. An application that takes
+holds does these steps after a restore of this store, before it serves:
+
+1. For each operation of its own store with no outcome, it commits a refusal under the key of the receipt. A
+   transaction from before the restore can then commit no effect.
+2. It captures the hold of each effect that committed, and it voids each operation that it refused. A capture of a lost
+   hold refuses with `Error::NoHold`. Nothing is left to settle, because the replay floor refuses each charge of its
+   window.
+
+No reply names a lost hold. So without the first step, a revocation can give `Ack::Done` 300 seconds after the replay
+floor while a transaction from before the restore can still commit.
+
 ## Upgrade an alpha store
 
 Call `driver.start(now)` on the existing store. The driver reads the alpha mark and its journal.

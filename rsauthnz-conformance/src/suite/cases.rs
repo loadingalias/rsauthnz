@@ -691,19 +691,17 @@ pub(super) async fn budget_charge<S: Subject>(mut binding: S) -> Checked {
 pub(super) async fn hold<S: Subject>(mut binding: S) -> Checked {
     let instance = start(&mut binding).await?;
     // The key of a grant: 16 bytes of its owner, then 16 bytes of its agent. The index entry of an open hold: the kind
-    // `OpenHold`, the key of its grant, and 32 bytes of its hold. It ends at the deadline of the hold.
+    // `OpenHold`, the key of its grant, and 32 bytes of its hold. An open hold has no end.
     let grant = |owner: u8, agent: u8| [[owner; 16], [agent; 16]].concat();
     let prefix = |bytes: &[u8]| Kind::OpenHold.key(bytes).expect("a key of at most 65 bytes");
     let entry = |grant: &[u8], hold: u8| prefix(&[grant, &[hold; 32]].concat());
-    let deadline = Duration::from_secs(1_030);
     // A hold: the charge of its window at `from`, or its absence, and the record of the hold and its entry, each new.
     let hold = |name: &str, window: &Key, from: Option<u64>, entry: &Key| {
         let build = match from {
             Some(from) => Build::new(name).replaces(window, from, from + 1),
             None => Build::new(name).writes(window, 1),
         };
-        let build = build.writes(&key(Kind::Hold, name), 1);
-        build.writes_until(entry, 1, Some(deadline)).done()
+        build.writes(&key(Kind::Hold, name), 1).writes(entry, 1).done()
     };
     let (ours, other, stranger) = (grant(1, 1), grant(1, 2), grant(2, 1));
     let window = key(Kind::Budget, "h-w");
@@ -745,8 +743,9 @@ pub(super) async fn hold<S: Subject>(mut binding: S) -> Checked {
         ranged(&mut binding, &prefix(&[]), None, all).await?.len() == 3,
         "the range of the entries of the site did not give each open hold",
     )?;
+    let end = Duration::from_secs(1_030);
     let settle = Build::new("h-5")
-        .replaces(&key(Kind::Hold, name), 1, 2)
+        .write(&key(Kind::Hold, name), Some(1), 2, Some(end))
         .ends(&held, 1)
         .done();
     ensure(
@@ -757,24 +756,20 @@ pub(super) async fn hold<S: Subject>(mut binding: S) -> Checked {
         ranged(&mut binding, &prefix(&ours), None, all).await?.is_empty(),
         "a settled hold stayed in the range of its grant",
     )?;
-    let after = deadline.saturating_add(Duration::from_secs(1));
-    let ended = binding.candidates(Kind::OpenHold, after, all).await;
+    let after = end.saturating_add(Duration::from_secs(1));
+    let ended = binding.candidates(Kind::Hold, after, all).await;
     let ended = ended.map_err(failed("candidates"))?;
     ensure(
-        ended.len() == 2,
-        "a read of candidates did not give each entry after its deadline",
+        ended == [key(Kind::Hold, name)],
+        "a read of candidates did not give only the settled hold after its end",
     )?;
     let removed = binding
         .remove(&ended, after, instance)
         .await
         .map_err(failed("remove"))?;
     ensure(
-        removed == Expiry::Removed(2),
-        "expiry did not remove each entry after its deadline",
-    )?;
-    ensure(
-        ranged(&mut binding, &prefix(&[]), None, all).await?.is_empty(),
-        "an entry stayed in the range of the site after its expiry",
+        removed == Expiry::Removed(1),
+        "expiry did not remove the settled hold after its end",
     )
 }
 

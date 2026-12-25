@@ -1582,8 +1582,8 @@ pub enum Error {
     /// The deadline of a hold is longer than [`DEADLINE_MAX`], or it leaves no time: the window of the budget or the
     /// grant ends before the latest time of the reading.
     HoldDeadline,
-    /// The store holds no hold of the operation: no hold was taken, or the window of its budget ended. A void refuses
-    /// with it only when an operation that is not a hold has the identity.
+    /// The store holds no hold of the operation: no hold was taken, its record ended after its settlement, or a restore
+    /// lost it. A void refuses with it only when an operation that is not a hold has the identity.
     NoHold,
     /// The hold was settled the other way: a capture after a void, or a void after a capture.
     Settled,

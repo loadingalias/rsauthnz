@@ -17,9 +17,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Takes the hold of the budget of the operation `operation` of `scope`, with the request `request` of the
     /// application, until `deadline` after now ([`Granted::hold`]). Charge the cost first ([`Auth::charge`]), and
     /// consume an approval that the cost needs, as for an operation that commits here. Then commit the effect in the
-    /// store of the application only before [`Hold::deadline`], by its own clock with its bound, and keep the facts of
-    /// the hold in its receipt: the record of the hold ends with the window of the budget. Then settle the hold with
-    /// [`Auth::capture`] or [`Auth::void`].
+    /// store of the application, in a transaction that checks [`Hold::deadline`] by its own clock with its bound, and keep
+    /// the facts of the hold in its receipt. Then settle the hold with [`Auth::capture`] or [`Auth::void`], also after a
+    /// crash: the hold stays open until then, and each revocation that covers it waits.
     ///
     /// Commit the effect only for a hold whose settlement is [`Settlement::Open`]. A repeated call gives the hold of the
     /// first one with its current settlement, and after a void the settlement is [`Settlement::Voided`], also when the
@@ -95,8 +95,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.settle(operation, Settle::Void(refusal)).await
     }
 
-    /// The hold of `operation`, with its settlement, or `None` when the store holds none: no hold was taken, or the
-    /// window of its budget ended.
+    /// The hold of `operation`, with its settlement, or `None` when the store holds none: no hold was taken, its record
+    /// ended after its settlement, or a restore lost it.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One read.
     ///
@@ -108,12 +108,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The acknowledgement of the end or the change of the grant of `agent` by its owner, the account of `access`, or of
-    /// the stop of each agent of the owner with `None` ([`Ack`]): [`Ack::Done`], or each open hold that the change
-    /// covers and the time until which a covered effect can still commit. A revocation and a stop give it at once, and
-    /// this lookup gives it again, such as after a grant change.
+    /// the stop of each agent of the owner with `None`: [`Ack::Done`] when the application settled each hold that the
+    /// change covers, or [`Ack::Pending`] with the open ones. A revocation and a stop give it at once, and this lookup
+    /// gives it again, such as after a grant change.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of the grant, one range read of at most
-    /// [`PENDING_MAX`](crate::grant::PENDING_MAX) entries, and the read of the replay floor.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of the grant, and the reads of [`Ack`].
     ///
     /// # Errors
     ///
@@ -130,8 +129,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The acknowledgement of the current version of the authorization policy: each open hold of the site that checked
     /// an earlier version ([`Ack`]). After a policy change, show it to the administrator who made it.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most
-    /// [`PENDING_MAX`](crate::grant::PENDING_MAX) entries, and the read of the replay floor.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Ack`].
     ///
     /// # Errors
     ///

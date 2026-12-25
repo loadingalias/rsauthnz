@@ -4,13 +4,19 @@
 use rsauthnz::authz::Granted;
 use rsauthnz::cbor;
 use rsauthnz::grant::{Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, Refusal, Settlement};
-use rsauthnz::id::{Agent, Unit};
-use rsauthnz::transition;
+use rsauthnz::id::{Agent, Principal, Unit};
+use rsauthnz::store;
+use rsauthnz::store::driver::Plan;
+use rsauthnz::transition::{self, Audit, Proposal};
 
 use super::*;
 
-/// A site whose agent has a budget of 100 EUR for the read of `test:doc-1`, and the application behind its route, which
-/// commits each effect in its own store.
+/// The permission of the agent: a budget of 100 EUR for the read of `test:doc-1`.
+const BUDGET: &str =
+    r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
+
+/// A site whose agent has the budget [`BUDGET`], and the application behind its route, which commits each effect in its
+/// own store.
 struct Shop {
     site: Site,
     alice: Browser,
@@ -23,9 +29,7 @@ impl Shop {
     fn new(site: Site) -> Self {
         let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
         let key = AgentKey::new(9);
-        let budget =
-            r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
-        let (agent, credential) = site.granted(&mut alice, &key, budget);
+        let (agent, credential) = site.granted(&mut alice, &key, BUDGET);
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         site.advance(60);
         Self {
@@ -144,11 +148,11 @@ fn a_hold_after_the_void_of_its_operation_is_voided_and_counts_nothing() {
     );
 }
 
-/// Contract (`Ack_bad` of a publication model): the revocation of a grant with an open hold replies
+/// Contract (`Ack_bad` and `Pause_bad` of a publication model): the revocation of a grant with an open hold replies
 /// `Pending` with that hold and its deadline, so the human does not see the revocation as complete while the
-/// application can still commit the effect. After the capture, and after the deadline of an unsettled hold, the lookup
-/// replies `Done`. A new memory store loses its records at each start, so its acknowledgements wait 300 s after the
-/// replay floor of the start.
+/// application can still commit the effect. Time settles no hold: a transaction that checked the deadline can commit
+/// long after it, so the lookup still names the hold, and it replies `Done` only after the settlement. A new memory
+/// store loses its records at each start, so its acknowledgements wait 300 s after the replay floor of the start.
 #[test]
 fn a_revocation_waits_for_each_open_hold_of_the_grant() {
     let shop = Shop::new(Site::new("hold-acks"));
@@ -168,6 +172,7 @@ fn a_revocation_waits_for_each_open_hold_of_the_grant() {
         until: open.deadline,
     });
     assert_eq!(ready(auth.revoke_grant(&access, agent)), pending);
+    shop.site.advance(2 * DEADLINE_MAX.as_secs());
     assert_eq!(ready(auth.pending(&access, Some(agent))), pending);
     // The late capture of the application settles the hold, and the revocation is complete.
     ready(auth.capture(&open.operation)).expect("a capture");
@@ -176,31 +181,54 @@ fn a_revocation_waits_for_each_open_hold_of_the_grant() {
 
 /// Contract (`Policy_bad` of a publication model): after a policy change, the acknowledgement names each
 /// open hold that checked the earlier version, so the administrator does not see the change as complete while the
-/// application can still commit such an effect. A hold of the current version does not hold it up. The change is a
-/// server of the same store that starts with the next version.
+/// application can still commit such an effect. The holds of the current version do not hold it up. On a busy site, they
+/// fill a page of the read, and the acknowledgement still finds the earlier hold behind them. The change is a commit of
+/// the next version and a server that has it, where the owner grants the agent again.
 #[test]
 fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
-    let shop = Shop::new(Site::new("policy-acks"));
+    let site = Site::new("policy-acks");
     // The floor of the start: past it, only open holds keep an acknowledgement pending.
-    shop.site.advance(DEADLINE_MAX.as_secs());
-    let open = shop.hold(1, "release-1", 10).expect("a hold");
-    assert_eq!(
-        ready(shop.auth().policy_pending()),
-        Ok(Ack::Done),
-        "a hold of the current version"
-    );
+    site.advance(DEADLINE_MAX.as_secs());
+    let shop = Shop::new(site);
+    // The digest of this operation sorts its entry after the entries of the later holds.
+    let open = shop.hold(83, "release-83", 10).expect("a hold");
 
-    // The policy change: a server of the same store with the next version.
-    let version = AuthorityVersion::new(auth::authority(), &[2]).expect("a version");
-    let changed = shop.site.peer(2, |build| build.authorization(Docs { version }));
-    let changed = changed.routes.auth();
+    let [earlier, version] = [1, 2].map(|n| AuthorityVersion::new(auth::authority(), &[n]).expect("a version"));
+    let now = shop.site.now();
+    let audit = Audit {
+        actor: Principal::Workload(id("test:console")),
+        action: id("test:policy.change"),
+        time: now,
+    };
+    let change = Proposal::new(operation("policy-2"), audit, &Value::Null, Limits::default());
+    let (mut change, policy) = (change.expect("a proposal"), store::policy_key(&auth::authority()));
+    let write = change.write(
+        policy,
+        Some(&earlier),
+        version.clone(),
+        None,
+        Box::from(*b"rsauthnz.policy.1"),
+    );
+    write.expect("the write of the version");
+    let mut slot = ready(shop.auth().slot()).expect("a slot");
+    ready(slot.commit(change, Plan::default(), now)).expect("the policy change");
+    drop(slot);
+    let site = shop.site.peer(2, |build| build.authorization(Docs { version }));
+    let mut shop = Shop { site, ..shop };
+    let agent = shop.agent.to_string();
+    shop.credential = shop.site.grant(&mut shop.alice, &shop.key, &agent, BUDGET, 6);
+    for nonce in 1..=64 {
+        shop.hold(nonce, &format!("release-{nonce}"), 1).expect("a hold");
+    }
+
+    let auth = shop.auth();
     let pending = Ok(Ack::Pending {
         holds: vec![open.clone()],
         until: open.deadline,
     });
-    assert_eq!(ready(changed.policy_pending()), pending);
-    ready(changed.capture(&open.operation)).expect("a capture");
-    assert_eq!(ready(changed.policy_pending()), Ok(Ack::Done));
+    assert_eq!(ready(auth.policy_pending()), pending);
+    ready(auth.capture(&open.operation)).expect("a capture");
+    assert_eq!(ready(auth.policy_pending()), Ok(Ack::Done));
 }
 
 #[path = "../../../examples/backend/tests/authority/mod.rs"]

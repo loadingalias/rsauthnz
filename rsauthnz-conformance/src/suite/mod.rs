@@ -194,8 +194,9 @@ pub enum Case {
     /// The hold of a budget ([`rsauthnz::grant::hold`]) and its index entry, in the shapes that the core writes. Two
     /// concurrent holds of the last units of one window give one commit and one conflict, so an open hold counts. A
     /// range read of the entries of one grant, of one owner, and of the site gives only the open holds there, as an
-    /// acknowledgement reads them ([`rsauthnz::grant::Ack`]). A settlement ends the entry of its hold, and expiry removes
-    /// each entry after the deadline of its hold. Properties: `BudgetHolds` and `AckHolds` of the `grant-approval` model.
+    /// acknowledgement reads them ([`rsauthnz::grant::Ack`]). A settlement ends the entry of its hold and gives its record
+    /// an end, and expiry then removes that record and no open hold. Properties: `BudgetHolds` and `AckHolds` of the
+    /// `grant-approval` model.
     Holds,
     /// A grant change and a revocation of the grant race. The revocation writes the revocation record, and the change
     /// reads its absence, so only the check of that absence refuses the later one. Snapshot isolation permits this

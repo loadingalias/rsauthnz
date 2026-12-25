@@ -1,9 +1,11 @@
 //! The holds of a budget for an operation whose effect commits in a store of the application, such as a release of a
 //! package registry: the histories of a publication model on the memory binding. A hold counts against
-//! the budget, the application commits or refuses before its deadline, and then it captures or voids the hold.
+//! the budget, the application checks its deadline and commits the effect or a refusal, and then it captures or voids
+//! the hold.
 
 use rsauthnz::grant::hold::{self, Settle};
 use rsauthnz::grant::{DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PERIOD_MIN, Refusal, Settlement, Window};
+use rsauthnz::store::Retention;
 
 use super::budgets::pay;
 use super::*;
@@ -234,24 +236,45 @@ fn a_void_that_races_its_hold_conflicts_and_then_returns_the_amount() {
     assert_eq!(grantor.spent(&access, 43).0.sum, 0);
 }
 
-/// Contract: the deadline fences only the commit of the application. A capture after the deadline settles the hold, as
-/// the settlement of the application after a crash needs, while the window of the budget lives.
+/// Contract: time settles no hold. A hold stays open after its deadline, after the window of its budget, and after an
+/// expiry pass, so the application still settles it after a crash and a long stop. A settled hold ends after the outcome
+/// retention of the store, so the store does not grow with each operation.
 #[test]
-fn a_capture_after_the_deadline_settles_the_hold() {
-    let mut grantor = Grantor::payer(pay(100, Window::Period(HOUR)), time(7200));
-    let scope = grantor.charged(60, 40).expect("a charge");
-    let (_, hold) = grantor.held(&scope, "release-1", DEADLINE_DEFAULT, 40);
-    // The earliest time of the reading at 40 is 39.
-    assert_eq!(hold.deadline, time(99));
+fn a_hold_stays_open_until_its_settlement_and_then_ends_after_the_retention() {
+    let mut grantor = Grantor::payer(pay(100, Window::Period(PERIOD_MIN)), time(7200));
+    let retention = Retention {
+        audit: Duration::MAX,
+        outcome: HOUR,
+    };
+    grantor.world.site.node.memory = grantor.world.site.node.memory.clone().with_retention(retention);
+    let settles = [("release-1", Settle::Capture), ("release-2", refusal("refusal:2"))];
+    let open = [("release-1", 30), ("release-2", 30)].map(|(name, cost)| {
+        let scope = grantor.charged(cost, 40).expect("a charge");
+        let (outcome, hold) = grantor.held(&scope, name, DEADLINE_DEFAULT, 40);
+        assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
+        hold
+    });
+
+    // The window of the budget ends at 89.
     grantor.world.site.node.memory.set_clock(at(600));
-    let captured = grantor.settled("release-1", Settle::Capture, 600).expect("a capture");
-    assert_eq!(captured.settlement, Settlement::Captured);
+    grantor.expire(600);
+    for ((name, settle), open) in settles.into_iter().zip(open) {
+        assert_eq!(grantor.hold_of(name), Some(open));
+        grantor.settled(name, settle, 600).expect("a settlement");
+    }
+    grantor.expire(600 + 3600);
+    assert!(grantor.hold_of("release-1").is_some() && grantor.hold_of("release-2").is_some());
+    grantor.expire(603 + 3600);
+    assert_eq!(
+        (grantor.hold_of("release-1"), grantor.hold_of("release-2")),
+        (None, None)
+    );
 }
 
-/// Contract: a hold lasts at most five minutes, and never past the end of its window or of the scope, so each effect
-/// commits in its window. A deadline over the most refuses, and so does a hold whose window leaves no time.
+/// Contract: the deadline of a hold is at most five minutes away, and never past the end of its window or of the scope,
+/// so each effect starts in its window. A deadline over the most refuses, and so does a hold whose window leaves no time.
 #[test]
-fn a_hold_lasts_at_most_five_minutes_and_never_past_its_window() {
+fn the_deadline_of_a_hold_is_at_most_five_minutes_away_and_never_past_its_window() {
     let mut grantor = Grantor::payer(pay(100, Window::Period(PERIOD_MIN)), time(7200));
     let scope = grantor.charged(10, 40).expect("a charge");
     let over = scope.hold(

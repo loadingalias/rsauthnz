@@ -545,15 +545,21 @@ impl Site {
         let finish = format!(r#"{{"user_code":"{code}","device_code":"{device}","redirect_code":"{redirect}"}}"#);
         let (status, finished) = self.machine("/agents/finish", "application/json", finish.as_bytes());
         assert_eq!((status, finished.as_str()), (StatusCode::OK, "{}"));
+        let credential = self.grant(browser, key, agent, permissions, 5);
+        (agent.to_owned(), credential)
+    }
 
+    /// The bytes of the credential of `agent` with the key `key` and a nonce of the byte `nonce`, after its owner, of
+    /// `browser`, grants it the permission items `permissions` until an hour after the start.
+    fn grant(&self, browser: &mut Browser, key: &AgentKey, agent: &str, permissions: &str, nonce: u8) -> Vec<u8> {
         let deadline = START + 3_600;
         let draft = format!(r#"{{"agent":"{agent}","deadline":{deadline},"permissions":[{permissions}]}}"#);
         let granted = self.post(browser, "/grants", draft.as_bytes());
         assert!(granted.contains(r#""action":"test:doc.read""#), "{granted}");
 
-        let (status, released) = self.credential(key, agent, 5);
+        let (status, released) = self.credential(key, agent, nonce);
         assert_eq!(status, StatusCode::OK, "{released}");
-        (agent.to_owned(), decoded(member(&released, "credential")))
+        decoded(member(&released, "credential"))
     }
 
     /// `request`, signed by the agent key `key` with its credential `credential` and a nonce of the byte `nonce`.

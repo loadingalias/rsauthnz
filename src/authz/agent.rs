@@ -441,16 +441,16 @@ impl Granted {
 
     /// The proposal of the hold of the budget of an operation whose effect commits in a store of the application
     /// ([`grant::hold`]): the proposal of [`Self::propose`], with its checks and the charge of its window, and the write
-    /// of the record of the hold. An open hold counts against the budget as a charge does. The application commits the
-    /// effect in its own store only before the deadline of the hold, or it commits a refusal, and then it settles the
-    /// hold ([`hold::settle`]). The commit of the proposal reads the absence of the record of the hold, so the
-    /// operation identity holds once, and it writes the index entry of the open hold ([`hold::Ack`]).
+    /// of the record of the hold. An open hold counts against the budget as a charge does. The application checks the
+    /// deadline of the hold and commits the effect in one transaction of its own store, or it commits a refusal, and
+    /// then it settles the hold ([`hold::settle`]). The commit of the proposal reads the absence of the record of the
+    /// hold, so the operation identity holds once, and it writes the index entry of the open hold ([`hold::Ack`]).
     ///
     /// The deadline is `deadline` after the earliest time of `now`, at most [`grant::DEADLINE_MAX`]: take the hold
     /// right before the commit of the application, and [`grant::DEADLINE_DEFAULT`] is enough for one transaction. It
-    /// is never after the end of the window or of the scope, and it is in whole seconds. Each effect then commits in its
+    /// is never after the end of the window or of the scope, and it is in whole seconds. Each effect then starts in its
     /// window and before the grant deadline. The proposal commits only before the deadline too, so a late copy of it
-    /// never holds. The record of the hold ends with the window.
+    /// never holds. The record of the hold stays until its settlement.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -500,7 +500,7 @@ impl Granted {
             .iter()
             .map(|ancestor| counted(&ancestor.grant, ancestor.revision, &ancestor.budget))
             .collect();
-        Held::new(hold.clone(), own, ancestors).open(&mut proposal, hold::version(&self.grant.1, 1), end)?;
+        Held::new(hold.clone(), own, ancestors).open(&mut proposal, hold::version(&self.grant.1, 1))?;
         Ok((proposal, hold))
     }
 

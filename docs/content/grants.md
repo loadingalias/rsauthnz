@@ -298,15 +298,17 @@ charge, and the budget stays as strict as the effects.
 
 1. Check the request of the agent and charge the cost, as in [Charge each operation](#charge-each-operation). Consume
    the approval of an operation that needs one.
-2. Take the hold right before your commit: `auth.hold(&scope, operation, request, deadline).await?` gives a `Hold`.
-   The `operation` identity is yours, and one identity holds once. `deadline` is `DEADLINE_DEFAULT` (60 seconds), or
-   at most `DEADLINE_MAX` (300 seconds). The hold never ends after the window of the budget or the scope, and
-   `hold.deadline` is the time since the Unix epoch, in whole seconds.
-3. In one transaction of your store, commit the effect only when `hold.settlement` is `Open`, and only before
-   `hold.deadline`, by your own clock with its bound. Keep the facts of the hold in your receipt: `operation`,
-   `agent`, `owner`, `revision`, `policy`, `approver`, `unit`, `amount`, and `deadline`. The record of the hold ends
-   with the window of the budget.
-4. If the effect cannot commit, commit a refusal instead, so the operation can never commit.
+2. Write the `operation` identity to your store, so that you can settle the hold after a crash. The identity is yours,
+   and one identity holds once. Then take the hold right before your commit:
+   `auth.hold(&scope, operation, request, deadline).await?` gives a `Hold`. `deadline` is `DEADLINE_DEFAULT`
+   (60 seconds), or at most `DEADLINE_MAX` (300 seconds). `hold.deadline` is never after the end of the window of the
+   budget or of the scope. It is the time since the Unix epoch, in whole seconds.
+3. When `hold.settlement` is `Open`, run one transaction of your store: check `hold.deadline` by your own clock with
+   its bound, and write the effect and your receipt. Keep the facts of the hold in the receipt: `operation`, `agent`,
+   `owner`, `revision`, `policy`, `approver`, `unit`, `amount`, and `deadline`. After its settlement, the hold stays
+   only for the outcome retention of the store of the authority, and at least 300 seconds.
+4. If the effect did not commit, commit a refusal instead. Give the receipt and the refusal the same unique key, such
+   as the operation identity. Then only one of them can commit, also when the transaction of step 3 is still open.
 5. Settle the hold: `auth.capture(&operation).await?` after the effect, or
    `auth.void(&operation, Refusal::new(reference)?).await?` after the refusal. `reference` names your refusal record,
    in 1 to `REFUSAL_BYTES_MAX` (256) bytes. The request binding of the void covers it.
@@ -316,7 +318,8 @@ use rsauthnz::grant::{DEADLINE_DEFAULT, Refusal};
 
 auth.charge(&mut scope, &unit, cost).await?;
 let hold = auth.hold(&scope, operation.clone(), request, DEADLINE_DEFAULT).await?;
-// For an open hold, the application commits the release and its receipt before `hold.deadline`, or it commits a refusal.
+// For an open hold, the application checks `hold.deadline` and commits the release and its receipt in one transaction.
+// Else it commits a refusal under the key of the receipt.
 if release_committed(&hold) {
     auth.capture(&operation).await?;
 } else {
@@ -325,9 +328,10 @@ if release_committed(&hold) {
 ```
 
 - **Only your application settles.** The audit of a capture or a void names your site, never an agent.
-- **A settlement can be late.** The deadline fences only your commit. A capture or a void after the deadline settles
-  the hold, while the window of its budget lives. So after a crash, capture the hold of each effect that committed,
-  and void the hold of each operation that you refused.
+- **Settle each hold, also after a crash.** `hold.deadline` is the last time to start the effect, and your transaction
+  can commit later. So time settles no hold: it stays open until you capture or void it, also after its deadline and
+  after the window of its budget. After a crash, capture the hold of each effect that committed. For each other
+  operation, commit the refusal of step 4 first, and then void.
 - **Void each operation that you refuse.** A hold can arrive late, or its reply can be lost. So void the operation
   also when you do not know its hold. With no hold in the store, the void closes the operation identity and gives
   `None`. A hold that arrives later counts nothing, and its `settlement` is `Voided`.
@@ -336,29 +340,37 @@ if release_committed(&hold) {
   `Error::Settled`. Another request with the same identity refuses with `transition::Error::Reuse`.
 - **A lost reply is an unknown outcome.** `auth.hold_outcome(&operation).await?` gives the hold and its
   `settlement` (`Open`, `Captured`, or `Voided`), or `None`.
-- **No one settles, so it stays counted.** An open hold counts until the window ends.
+- **A hold that no one settles stays open.** It counts until the window ends, and each acknowledgement that covers it
+  waits.
 
 #### A revocation waits for each open hold
 
 A revocation commits at once, and the next check of the agent refuses. An open hold of the grant can still commit its
-effect in your store until its deadline. So `revoke_grant`, `revoke_agent`, and `stop_agents` give an `Ack`:
+effect in your store. So `revoke_grant`, `revoke_agent`, and `stop_agents` give an `Ack`:
 
-- `Ack::Done`: no covered effect can commit any more.
-- `Ack::Pending { holds, until }`: show the owner each hold with its `deadline`. After `until`, no covered effect
-  commits. A reply names at most `PENDING_MAX` (64) holds.
+- `Ack::Done`: no covered effect can commit any more, because you settled each covered hold.
+- `Ack::Pending { holds, until }`: show the owner each hold with its `operation` and its `deadline`. A reply names at
+  most `PENDING_MAX` (64) holds. After `until`, you start no covered effect. An effect that started before it can
+  still commit, so the wait ends only with the settlement.
+
+A failure of your application thus delays `Done`, and it never makes a false `Done`. Settle right after your commit or
+your refusal, and run the settlement again after a crash. To end the wait at once, commit the refusal of step 4 for each
+named operation that has no receipt, and then settle each one.
 
 `auth.pending(&access, Some(&agent)).await?` gives the reply again, such as after a capture or a grant change, and
 `auth.pending(&access, None)` after a stop. `auth.policy_pending().await?` names each open hold that checked an
 earlier version of your policy. The HTTP routes answer `202` with the holds while the reply is `Pending`
 (`GET /grants/pending?agent=…`).
 
-A restore can lose the record of an open hold. Thus for 300 seconds after a replay floor, such as the start of a
-memory store, each reply is `Pending`, also with no named hold.
+A restore can lose the record of an open hold, and then no reply names it. Thus for 300 seconds after a replay floor,
+such as the start of a memory store, each reply is `Pending`, also with no named hold. After a restore, close the
+operations with no outcome before you serve ([Restore](restore.md#settle-the-holds-of-an-application)).
 
 On the explicit path, `scope.hold(operation, request, deadline, now)` gives the proposal and the hold, and
 `grant::hold::settle(store, &operation, settle, actor, now, limits)` gives the hold after the settlement and its
 proposal, or no proposal after an earlier settlement. After a void with no hold, it gives no hold.
-`grant::hold::read(store, &operation, limits)` reads a hold.
+`grant::hold::read(store, &operation, limits)` reads a hold. `grants.ack(store, owner, agent, now)` gives the `Ack` of
+a revocation or a change of the grant of `agent`, or of a stop with `None`.
 
 #### Hold from a backend in another process
 
@@ -432,7 +444,8 @@ verification.
 
 The commit ends the grant at the revision that it read, so a change that read the same revision conflicts. A
 revocation by another human refuses with `Error::NoGrant`. A revocation of the agent (`agents.revoke`) ends its grant
-in the same commit.
+in the same commit. An open hold can still commit its effect after it
+([A revocation waits for each open hold](#a-revocation-waits-for-each-open-hold)).
 
 ## Stop each agent at once
 
@@ -454,6 +467,8 @@ with its identity, its grant, and the retired set, in one store call, so a reque
 - The first trust snapshot after the stop signs no grant for each agent, so an offline verifier refuses within its
   stated window.
 - A pending approval of an agent of the owner refuses at its approval.
+- An open hold can still commit its effect, so the reply waits for it
+  ([A revocation waits for each open hold](#a-revocation-waits-for-each-open-hold)).
 - The restore journal keeps the stop, as it keeps each revocation, so a restore from an older snapshot revives no
   agent.
 
@@ -584,7 +599,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Spent` | The cost is over the rest of the budget in its window. Nothing is charged | Refuse. The next window has the full limit, or the owner raises the limit |
 | `Error::Restored` | The window started at or before the replay floor of a restore, which can have lost charges of it | Refuse until the window ends |
 | `Error::HoldDeadline` | The deadline of a hold is over `DEADLINE_MAX`, or the window or the scope ends before the latest time of the reading | Ask for a shorter deadline, or hold in the next window |
-| `Error::NoHold` | A capture found no hold of the operation: none was taken, or the window of its budget ended. Or an operation that is not a hold has the identity | Refuse. A hold of an ended window has nothing left to settle |
+| `Error::NoHold` | A capture found no hold of the operation: none was taken, its record ended after the settlement, or a restore lost it. Or an operation that is not a hold has the identity | Refuse. Nothing is left to settle, and your receipt shows the effect |
 | `Error::Settled` | The hold was settled the other way: a capture after a void, or a void after a capture | Refuse. `auth.hold_outcome` gives the settlement |
 | `Error::Refusal` | The refusal of a void names no reference, or more than `REFUSAL_BYTES_MAX` bytes | Give the reference of the refusal that the application committed |
 | `Error::NotEnrolled` | The store holds no identity of the agent, or the agent has another owner | Refuse |
@@ -625,8 +640,10 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 - The approval mark is in the grant and in the check. A scope of a permission with the mark proposes an operation only
   with the consumption of a one-use approval ([Approve the operations of an agent](operation-approval.md)).
 - A permission has at most one budget, in one unit. A budget limits what commits, not the rate of requests.
-- A hold lasts at most `DEADLINE_MAX` (300 seconds), the longest lifetime of a session assertion. Take it right
-  before your commit: no operation renews a hold.
+- The deadline of a hold is at most `DEADLINE_MAX` (300 seconds) away, the longest lifetime of a session assertion.
+  Take the hold right before your commit: no operation renews it.
+- An acknowledgement has no longest wait: it is `Done` after the settlement of each covered hold. It reads at most
+  4,096 open holds, and with more open holds that the change does not cover, it stays `Pending`.
 - A host records last use at the start of a window. The page can thus show a use up to one granularity before the
   latest one, and a restore from an older snapshot can show an earlier one. Last use gives no authority.
 
@@ -649,6 +666,8 @@ clock of the binding, a change of the limit and of the unit, a revocation, and a
 with an expiry pass. They cover a restore from an older snapshot, a new budget at the replay floor of a restore, a
 lost reply of a charge, the audit of a charge alone, and a threshold. The conformance case `BudgetCharge` passes on
 the memory binding ([Conformance](conformance.md)). The hold tests cover an open hold that counts, two holds of
-the last units, a void with no refusal and a void that returns its amount once, a capture and a void that race, a
-capture after the deadline, the deadline at its most and at the end of its window, and a repeated hold. Through `Auth`,
-they cover a repeated hold, capture, and void, and the lookup of a hold.
+the last units, a void with no refusal and a void that returns its amount once, a capture and a void that race, and a
+void before its hold. They also cover a settlement after the window of the budget and an expiry pass, the deadline at
+its most and at the end of its window, and a repeated hold. Through `Auth`, they cover a repeated hold, capture, and
+void, the lookup of a hold, and two holds of one operation at the same time. They also cover a revocation and a policy
+change that wait for a hold long after its deadline.

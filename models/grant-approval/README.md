@@ -5,7 +5,9 @@ the operation commit. They gate agent revocation and the grant checks (A404–A4
 operation approval (A501–A503). Task A443 adds the budget of a permission and the approval
 threshold of a budget, which gate budgets in grants (A444) and the threshold of typed operations
 (A507). Task A739 adds the approval of a set of operations with one assertion, and task A740 adds
-the child grants of a parent agent. Each gates its code. They check the design, not the Rust code.
+the child grants of a parent agent. Task A751 lets an acknowledgement wait for the settlement of
+each hold, also after the deadline of the hold. Each gates its code. They check the design, not
+the Rust code.
 
 | Module | Concern |
 | --- | --- |
@@ -40,15 +42,17 @@ the child grants of a parent agent. Each gates its code. They check the design, 
   operations each see room in one window, and both commit past its limit.
 - **Holds** (`GrantAccess.tla`, A726). An operation whose effect commits in a store of the
   application takes a hold of its budget in place of a charge. In each window, the effects of the
-  holds and the charges never pass the limit, also with concurrent holds, voids, and a restore. Each
-  effect commits before the end of its window and before the grant deadline. A capture makes a
-  charge only of an operation that the application did not refuse. A concrete failure: a void
-  returns the amount of a hold whose operation still commits, and a second hold spends it.
-- **Acknowledgement** (`GrantAccess.tla`, A727). After rsauthnz acknowledges a revocation, a grant
-  change, or a relevant policy change, no hold that the change covers opens, and the application
-  commits the effect of none. The acknowledgement waits until each such hold settled or passed its
-  deadline. A concrete failure: the human sees a revocation acknowledged, and the application then
-  commits the effect of a hold that the revoked grant took.
+  holds and the charges never pass the limit, also with concurrent holds, voids, and a restore. The
+  transaction of each effect checks the deadline of its hold before the end of its window and
+  before the grant deadline, and it can commit later (A751). A capture makes a charge only of an
+  operation that the application did not refuse. A concrete failure: a void returns the amount of a
+  hold whose operation still commits, and a second hold spends it.
+- **Acknowledgement** (`GrantAccess.tla`, A727, A751). After rsauthnz acknowledges a revocation, a
+  grant change, or a relevant policy change, no hold that the change covers opens, and the
+  application commits the effect of none. The acknowledgement waits until the application settled
+  each such hold, for as long as that takes. A concrete failure: a transaction of the application
+  checks the deadline of a hold and pauses. The human sees a revocation of the grant acknowledged
+  after that deadline, and the transaction then commits the effect.
 - **Threshold** (`Approval.tla`). An operation whose cost is over the threshold of its budget
   commits only with a consumed approval of that exact operation. A concrete failure: an agent
   states a low cost for an operation over the threshold, and the operation commits with no
@@ -112,8 +116,7 @@ behavior of the model, and a property of the model holds for the design.
   `NoAcksState`: each acknowledgement variable keeps its first value, so the profile fails when the
   checker does not apply the replacement. Its known-bad variant
   `GrantAccess.HoldsOps3Void_bad.cfg` still fails. With `Holds = FALSE`, `Acks` is `FALSE`, so each
-  profile with no hold keeps its states: each main profile with no hold has the state count of the
-  record of 2026-12-08.
+  profile with no hold keeps its states ([Evidence record](#evidence-record)).
 - The threshold only refuses commits. A commit over the threshold with no approval refuses with
   view `no`, and `CancelOp` makes the same state. In the correct model, `claim` is always `FALSE`
   and `held.threshold` is always `TRUE`. So each state of a profile with `Over = {d2}` is a state
@@ -138,14 +141,14 @@ behavior of the model, and a property of the model holds for the design.
 | --- | --- | --- |
 | `GrantAccess` | `RevokedNoAccess` | A revoked agent has no access: at each commit, the agent and each agent above it (A740) are active |
 | `GrantAccess` | `EffectiveAccess` | At each commit, the owner holds the permission now, and each grant of the chain binds the current policy version |
-| `GrantAccess` | `WithinGrant` | At each commit, each grant of the chain is active and before its deadline, and it names the audience, resource, and action |
+| `GrantAccess` | `WithinGrant` | At each commit, each grant of the chain is active and before its deadline, and it names the audience, resource, and action. A751: the application checks the deadline of a hold before the deadline of each grant of its chain |
 | `Approval` | `ApprovalBinding` | Each consumed approval has an assertion whose card lists its own instance (identity, nonce, and request), its own request (agent and digest), and the current grant revision |
 | `Approval` | `ApprovalOnce` | Consumption and the operation commit together, at most once: one assertion pays for at most one effect through each instance that it lists (A739) |
 | `Approval` | `RestoreRejects` | Restore rejects old pending approvals: no instance of an earlier store instance is pending or approved |
 | `Approval` | `OutcomeOnce` | A lost response permits an outcome lookup without a second effect: each identity has at most one effect, and an `ok` answer has one |
-| `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window. A726: the same at each effect of a hold, when the application commits it. A740: the same in the budget of each grant of the chain |
+| `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window. A726: the effect of a hold is a charge of its window when the application commits it, and the application checks the deadline of the hold before the end of that window (A751). A740: the same in the budget of each grant of the chain |
 | `GrantAccess` | `CaptureHasEffect` | A726: no captured hold is of an operation that the application refused |
-| `GrantAccess` | `AckHolds` | A727: after rsauthnz acknowledges the end of a grant revision or a policy change, no hold whose check read that revision or an earlier policy version opens, and the application commits the effect of none. A740: the same for the end of a child grant, and for each hold whose chain holds the ended grant |
+| `GrantAccess` | `AckHolds` | A727: after rsauthnz acknowledges the end of a grant revision or a policy change, no hold whose check read that revision or an earlier policy version opens, and the application commits the effect of none, also not in a transaction that checked the deadline before (A751). A740: the same for the end of a child grant, and for each hold whose chain holds the ended grant |
 | `Approval` | `ThresholdHolds` | A443: each commit of an operation over the threshold consumed an approval whose request binds that operation, and so its cost |
 | `Approval` | `DenialFinal` | A514: no approval approves an instance that its owner denied, so a denied instance pays for no effect |
 
@@ -177,14 +180,16 @@ change it either.
 | `GrantAccess!Submit` | The agent request check, which reads its dependencies: each agent and each grant of its chain (A740). With a budget, it reads the record of the window that holds the earliest time of its reading in each budget of its chain, and a cost over the rest of one refuses before any effect | A406, A444, A740 |
 | `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline. With a budget: the binding's clock against the end of the window, the budget floor, the version or absence of each budget record of the chain, and the write of each new sum | A406, A444, A740 |
 | `GrantAccess!Tick` | The binding's clock passes the end of a window, and the expiry pass removes the budget records of that window | A444 |
-| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound. Each hold that was taken and live joins `fence`: the restore can have lost its record | A444, A726, A727 (restore: A007) |
+| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound. Each hold whose effect can still commit joins `fence`: the restore can have lost its record | A444, A726, A727 (restore: A007) |
 | `GrantAccess!Commit` of a hold | The hold: the checks and the sum of a charge, and the write of the hold record, with no effect | A726 |
-| `GrantAccess!AppCommit`, `AppRefuse` | The application commits the effect in its own store before the deadline of the hold, or commits a refusal | A726 (the application) |
+| No action: a checked operation takes no further step | The void of an operation with no hold closes its identity, so no hold of it commits | A750 |
+| `GrantAccess!AppCheck`, `AppCommit` | One transaction of the application in its own store: the check of the deadline of the hold, and then the commit of the effect, at any later time | A726, A751 (the application) |
+| `GrantAccess!AppRefuse` | The application commits a refusal. It writes the record that the effect writes, so an open transaction of the effect then aborts | A726, A751 (the application) |
 | `GrantAccess!HoldLate` | The deadline that the application set passes. `Tick` and `Deadline` also pass it: it is at most the end of the window and the grant deadline | A726 |
-| `GrantAccess!Capture`, `Void` | The settlement of the application: a capture after its commit, or a void with its refusal, which returns the amount, also after the deadline, while the window record lives | A726 |
-| `GrantAccess!AckEnd` | The acknowledgement of a revocation of a grant or of its agent, of the one stop, or of a grant change: the reply `Done`. It comes after each hold of an ended revision settled or passed its deadline, also each hold of an agent below it (A740). Until then, the reply is `Pending` with each open hold | A727, A740 |
-| `GrantAccess!AckKid` | The acknowledgement of the revocation of a child grant or of its agent, after each hold of the child and of each agent below it settled or passed its deadline | A740 |
-| `GrantAccess!AckPolicy` | The acknowledgement of a relevant policy change, after each hold whose check read an earlier policy version settled or passed its deadline | A727 |
+| `GrantAccess!Capture`, `Void` | The settlement of the application, at any time: a capture after its commit, or a void with its refusal, which returns the amount while the window record lives | A726, A751 |
+| `GrantAccess!AckEnd` | The acknowledgement of a revocation of a grant or of its agent, of the one stop, or of a grant change: the reply `Done`. It comes after the settlement of each hold of an ended revision, also each hold of an agent below it (A740). Until then, the reply is `Pending` with each open hold | A727, A740, A751 |
+| `GrantAccess!AckKid` | The acknowledgement of the revocation of a child grant or of its agent, after the settlement of each hold of the child and of each agent below it | A740, A751 |
+| `GrantAccess!AckPolicy` | The acknowledgement of a relevant policy change, after the settlement of each hold whose check read an earlier policy version | A727, A751 |
 | `Approval!GrantChange` | A human-approved grant change (environment) | A405 |
 | `Approval!Request` | The approval request: a pending instance with a fresh nonce | A501 |
 | `Approval!Sign` | The human's passkey assertion with user verification over the challenge of a set of pending instances of one agent, after the card lists each operation. A set of one instance is the approval of one operation | A502, A739 |
@@ -222,6 +227,10 @@ change it either.
   store. The policy record is an anchor of the authority, so a restore keeps the policy version. A
   restore brings back no removed tuple. It can lose a tuple from after its snapshot, which is an
   `OwnerChange`.
+- The receipt and the refusal of an operation have one key in the store of the application, so only
+  one of them commits. After a restore of the store of the authority, the application commits a
+  refusal for each operation that has no outcome, before rsauthnz acknowledges a change. So no
+  effect of a lost hold is in flight when the wait of `Fenced` ends (A751).
 - The binding's clock never goes back, and an honest reading holds the true time within its bound.
   `store-clock` checks the clock record of a store with conditional writes. A restore reads a clock,
   so its budget floor is at or after the true time of the restore.
@@ -441,9 +450,18 @@ every reduction, because each profile uses all of them.
   clock ahead of the true time only refuses more commits. This could hide a failure that needs two
   times inside one window. No guard reads a time inside a window.
 - **The expiry pass runs with the tick** (`GrantAccess`). The record of a window goes when the
-  clock passes its end. After that, only a commit reads it, and the clock refuses that commit
-  first. A restore leaves it at 0. This could hide a removal that lands while its window is open.
-  The design removes a record only after its window ends.
+  clock passes its end. After that, a commit reads it, and the clock refuses that commit first. A
+  void reads it too, and it returns nothing (A751). In the design, a void before the expiry pass
+  lowers a sum that no charge can use. A restore leaves it at 0. This could hide a removal that
+  lands while its window is open. The design removes a record only after its window ends.
+- **The deadline of a hold stops** (`GrantAccess`, A751). `HasDeadline` stops the time of a hold
+  that is not open, after the application started the effect or refused it. It could hide a step
+  that reads the deadline after that. None exists: only `AppCheck` and `Fenced` read it, for an
+  operation whose effect the application can still start.
+- **The record of a settled hold stays** (`GrantAccess`, A751). The design removes it after the
+  outcome retention, at least 300 s. It could hide a second hold of the operation after that. A
+  copy of the proposal of a hold commits only before the deadline of the hold, at most 300 s after
+  its reading, so none commits after the removal.
 - **The sum in place of the version of a budget record** (`GrantAccess`). Each charge adds a
   positive cost, so in one store instance the sum of a record only goes up, and an equal sum is
   the same version. A restore can return a record to a sum that a check read in another branch of
@@ -584,22 +602,24 @@ These readings of the design are recorded for the design owner.
    The model keeps one limit, because no commit reads an earlier one.
 8. The route states the cost from the operation that it executes. The digest of an approval binds
    that cost, so an approval of one cost does not pay for another.
-9. The deadline of a hold is at most the end of its window and the grant deadline (A726). Else an
-   effect commits after its window ended, or after the grant ended: `ClampWindow_bad` and
-   `ClampGrant_bad` fail.
-10. A capture or a void settles a hold also after its deadline, while its window record lives (the
-   user, 2026-12-12). The deadline fences only the commit of the application. So a settlement after
-   a crash captures the hold of an effect that committed before the deadline
+9. The deadline of a hold is at most the end of its window and the grant deadline (A726). Else the
+   transaction of an effect starts after its window ended, or after the grant ended:
+   `ClampWindow_bad` and `ClampGrant_bad` fail.
+10. A capture or a void settles a hold at any time: after its deadline (the user, 2026-12-12), and
+   after its window (A751, 2026-12-24). So the record of an open hold stays until its settlement,
+   and a settlement after a crash captures the hold of an effect that committed
    (`LateCapture_reach`). A restore can return a hold record to an earlier state, and a void then
    returns its amount again. The budget floor refuses each new charge of that window, so the
    amount gives no room.
-11. An acknowledgement waits only for the commit of the application, which the deadline of a hold
-   fences (A727). A hold that is open after its deadline does not delay the acknowledgement, and a
-   late capture still settles it (`AckLate_reach`). A restore can lose the record of an open hold,
-   so rsauthnz cannot name that hold. After a restore, each acknowledgement also waits until each
-   hold that the restore can have lost passed its deadline. `RestoreWait_bad` has no such wait, and
-   it fails. [AUTH Budgets] states this wait as 300 s after the replay floor (the user,
-   2026-12-13).
+11. An acknowledgement waits for the settlement of each hold that it covers (A751, 2026-12-24). The
+   application checks the deadline of a hold in the transaction of the effect, but no store bounds
+   the time from that check to the commit. So the deadline shows no outcome. `Pause_bad` takes a
+   hold past its deadline as settled, as A727 did, and it fails. A stopped application thus delays
+   the acknowledgement, and the reply names each open hold. A restore can lose the record of an
+   open hold, so rsauthnz cannot name that hold. After a restore, each acknowledgement also waits
+   until each hold that the restore can have lost passed its deadline, and the application excludes
+   an effect in flight ([Assumptions](#assumptions)). `RestoreWait_bad` has no such wait, and it
+   fails. [AUTH Budgets] states this wait as 300 s after the replay floor (the user, 2026-12-13).
 12. The approval of a set approves each instance of the set that is still pending, and refuses only
    when none is (A739): an instance that ended or changed refuses its own operation and no other.
    `SetPartial_reach` reaches such an approval.
@@ -648,6 +668,7 @@ Each variant changes one rule of the correct model and must violate its one prop
 | `GrantAccess.ClampGrant_bad` | A hold keeps the deadline that the application asked for, past the grant deadline | `WithinGrant` |
 | `GrantAccess.Ack_bad` | The acknowledgement of the end of a grant revision ignores the open holds | `AckHolds` |
 | `GrantAccess.Policy_bad` | The acknowledgement of a policy change ignores the open holds | `AckHolds` |
+| `GrantAccess.Pause_bad` | The acknowledgement of the end of a grant revision takes a hold past its deadline as settled (the wrong implementation of A751), so a paused transaction still commits its effect | `AckHolds` |
 | `GrantAccess.RestoreWait_bad` | After a restore, an acknowledgement does not wait for the holds that the restore can have lost | `AckHolds` |
 | `GrantAccess.HoldsOps3Void_bad` | The change of `Void_bad`, with three operations and no acknowledgement: the known-bad variant under the replacement of `GrantAccess.HoldsOps3.cfg` | `BudgetHolds` |
 | `GrantAccess.ParentOnly_bad` | The check of a request reads only the grant of its agent and of its parent (the wrong implementation of A740), so a grandchild acts after its grandparent ends | `WithinGrant` |
@@ -677,47 +698,59 @@ nonce of each instance that it lists (A739).
 | `Approval.SetWork_reach` | One assertion pays for the effects of two listed instances (A739) |
 | `Approval.SetPartial_reach` | An instance of a set is denied before the approval of the set, and another instance of the set pays for an effect (A739) |
 | `GrantAccess.GrandChild_reach` | An operation of a grandchild passes its check, and its commit would pass (A740) |
-| `GrantAccess.AckLate_reach` | rsauthnz acknowledges a revocation while a hold that it covers is open after its deadline, so a late capture can still settle it (A727) |
+| `GrantAccess.AckLate_reach` | rsauthnz acknowledges a revocation after a late capture of a hold that it covers: the settlement of an application after a crash (A727, A751) |
 
 ## Evidence record
 
-A739 and A740 (2026-12-20): one run checked each of the 79 profiles one time, with `cargo xtask model` and each
-profile file named: the 17 `Approval` profiles on one host and the 62 `GrantAccess` profiles on another, at the same
-files. Each gave its required verdict: the 38 main profiles passed, the 30 `_bad` profiles violated their property,
-and the 11 `_reach` profiles reached their target. Each profile printed
-`sha256:d8973add1805c15146a58be7b62d836759236ef2adeee50f2e40d815a67e2491 (82 files)`. The checkers were temurin-jre
-21.0.13.1+2 (Linux aarch64), tla2tools 1.8.0+7c00e6c4f31e (the v1.8.0 release jar of 2026-12-16, rev 7c00e6c), and
-apalache 0.63.0 (not used), each checked against its published SHA-256. The `GrantAccess` profiles ran on EC2
-c8g.4xlarge (16 vCPUs, 32 GiB), and the `Approval` profiles on EC2 m8g.4xlarge (16 vCPUs, 64 GiB), both Graviton4 with
-Ubuntu 26.04, in us-east-2, through `dev-machine`. TLC ran with one worker for each core.
+Each row of the last table is the last run of its profile, and each profile gave its required verdict. The 38 main
+profiles passed with no state left on the queue. The 31 `_bad` profiles violated their property, and the 11 `_reach`
+profiles reached their target. The records before A751 are in `git show 4310e16:models/grant-approval/README.md`.
 
-The extensions change no earlier state. Each of the 22 main `GrantAccess` profiles of the A727 record has its
-distinct states and its depth: with `MaxDepth` = 0, no child grant exists. Each `Approval` profile with sets of one
-(`Approval.Rev3.cfg`, `Approval.Threshold.cfg`, and `ApprovalSnapshotNumber.cfg`) has the distinct states and the
-depth of the record of 2026-12-08. Each state of `Approval.tla` now costs more time, because each step quantifies over
-each set of instances, so those three profiles took 14 to 27 minutes, against 8 to 17 minutes before.
+| Run | Profiles | Digest of the model files | tla2tools | Host |
+| --- | --- | --- | --- | --- |
+| A751, 2026-12-24 | The 63 `GrantAccess` profiles | `sha256:7a258600d2a49a40d5b853a6afdd428a25ddecd1245770b408eee1f302bf3b23 (83 files)` | 1.8.0+cc8aa015febd (TLC2 Version 2026.12.24.201134, rev cc8aa01) | EC2 m8g.4xlarge (64 GiB) for the 20 profiles with holds, and c8g.4xlarge (32 GiB) for the others |
+| A739 and A740, 2026-12-20 | The 17 `Approval` profiles | `sha256:d8973add1805c15146a58be7b62d836759236ef2adeee50f2e40d815a67e2491 (82 files)` | 1.8.0+7c00e6c4f31e (TLC2 Version 2026.12.16.022133, rev 7c00e6c) | EC2 m8g.4xlarge (64 GiB) |
 
-Three earlier sizes were too large, and the runs were stopped. `Approval.cfg` with two agents and sets of two had 34.2
-million distinct states after 23 minutes, with 12.9 million on its queue. So each profile with sets has one agent
-([Bounds](#bounds), data independence). `GrantAccess.ChainHolds.cfg` with two operations had 23.6 million after 10
+Each run used `cargo xtask model` with each profile file named, through `dev-machine`. Each host was a Graviton4 host
+with 16 vCPUs and Ubuntu 26.04, in us-east-2. TLC ran with one worker for each core. The other checkers were
+temurin-jre 21.0.13.1+2 (Linux aarch64) and apalache 0.63.0, which no profile here uses. Each download matched its
+published SHA-256. A751 changed no file that an `Approval` profile reads, so those profiles did not run again.
+
+Where a change adds no state, the counts agree with the earlier records:
+
+- A751 splits the commit of an effect, so only the 6 main profiles with holds have more states. Each of the 28 main
+  `GrantAccess` profiles with no hold has the distinct states and the depth of its run before A751.
+- Each `Approval` profile with sets of one (`Approval.Rev3.cfg`, `Approval.Threshold.cfg`, and
+  `ApprovalSnapshotNumber.cfg`) has the distinct states and the depth of the record of 2026-12-08, from before the
+  sets. In that record, `Approval.cfg` has 17,223,996 states, the count of `ApprovalSnapshotNumber.cfg`.
+
+Three larger sizes did not finish, and they set the bounds of A739 and A740. `Approval.cfg` with two agents and sets of
+two had 34.2 million distinct states after 23 minutes, with 12.9 million on its queue. So each profile with sets has one
+agent ([Bounds](#bounds), data independence). `GrantAccess.ChainHolds.cfg` with two operations had 23.6 million after 10
 minutes, and its queue grew. So it has one operation ([Bounds](#bounds), projection of operations). `GrantAccess.Chain4.cfg`
-with an owner change had 24.0 million after 13 minutes, and its queue grew. So it has none. Before each final profile
-was fixed, `GrantAccess.Chain.cfg` with two operations passed with 14,756,584 states, the count of the final
-`GrantAccess.ChainOps2.cfg`.
+with an owner change had 24.0 million after 13 minutes, and its queue grew. So it has none.
 
-Each trace of a new known-bad variant or witness was read against the task text. In `Approval.OtherInst_bad`, the
-human signs the card of `i1`, and the approval of `i2`, whose request is equal, accepts that assertion. In
-`Approval.SetMember_bad`, one assertion approves the set of `i1` and `i2`, and an operation with the request of `i2`
-consumes the approval of `i1`. In `Approval.SetWork_reach`, one assertion approves the set of `i1` and `i2`, and two
-operations commit. In `Approval.SetPartial_reach`, `i1` ends after the signature of the set, the approval approves
-`i2` alone, and its operation commits. In `GrantAccess.ParentOnly_bad`, the owner grants `g1`, `g1` enrolls `g2`, `g2`
-enrolls `g3`, the grant of the owner is revoked, and an operation of `g3` commits. In `GrantAccess.KidRevision_bad`,
-`g2` enrolls `g3`, a change of the grant of `g2` no longer holds the request of `g3`, and the operation of `g3`
-commits. In `GrantAccess.ChildCharge_bad`, the child charges one unit to its own budget alone, the parent charges two,
-and the window of the parent holds three units under a limit of two. In `GrantAccess.AckChild_bad`, a hold of the
-child opens, the owner stops each agent, rsauthnz acknowledges the stop, and the application commits the effect of
-the hold. In `GrantAccess.GrandChild_reach`, an operation of `g3` passes its check under the chain of `g1`, `g2`, and
-`g3`. A `_bad` or `_reach` profile stops at its violation, so its count changes with the order of the workers.
+These traces were read against the rule of their profile:
+
+| Variant or witness | Trace |
+| --- | --- |
+| `GrantAccess.Pause_bad` | A hold opens, and the owner stops each agent. The application checks the deadline, and then the deadline passes. rsauthnz acknowledges the stop, and the effect commits after it |
+| `GrantAccess.RestoreWait_bad` | A hold opens, the owner stops each agent, and a restore loses the record of the hold. The application checks the deadline, rsauthnz acknowledges the stop, and the effect commits after it |
+| `GrantAccess.AckLate_reach` | A hold opens, and the owner stops each agent. The effect commits after the deadline, the application captures the hold, and rsauthnz acknowledges the stop |
+| `GrantAccess.LateCapture_reach` | The application checks the deadline of a hold, and then the deadline passes. The effect commits, and the capture settles the hold |
+| `GrantAccess.Void_bad` | A void returns two units before the refusal, and the effect of that hold still commits. Another operation takes two more units under a limit of two |
+| `Approval.OtherInst_bad` | The human signs the card of `i1`. The approval of `i2`, whose request is equal, accepts that assertion |
+| `Approval.SetMember_bad` | One assertion approves the set of `i1` and `i2`. An operation with the request of `i2` consumes the approval of `i1` |
+| `Approval.SetWork_reach` | One assertion approves the set of `i1` and `i2`, and two operations commit |
+| `Approval.SetPartial_reach` | `i1` ends after the signature of the set. The approval approves `i2` alone, and its operation commits |
+| `GrantAccess.ParentOnly_bad` | The owner grants `g1`, `g1` enrolls `g2`, and `g2` enrolls `g3`. The grant of the owner is revoked, and an operation of `g3` commits |
+| `GrantAccess.KidRevision_bad` | `g2` enrolls `g3`. A change of the grant of `g2` no longer holds the request of `g3`, and the operation of `g3` commits |
+| `GrantAccess.ChildCharge_bad` | The child charges one unit to its own budget alone, and the parent charges two. The window of the parent holds three units under a limit of two |
+| `GrantAccess.AckChild_bad` | A hold of the child opens, and the owner stops each agent. rsauthnz acknowledges the stop, and the application commits the effect of the hold |
+| `GrantAccess.GrandChild_reach` | An operation of `g3` passes its check under the chain of `g1`, `g2`, and `g3` |
+
+A `_bad` or `_reach` profile stops at its violation, so its count changes with the order of the workers. The time is the
+time of the checker process.
 
 | Profile | Result | Distinct states | Depth | Time |
 | --- | --- | --- | --- | --- |
@@ -738,97 +771,12 @@ the hold. In `GrantAccess.GrandChild_reach`, an operation of `g3` passes its che
 | `Approval.cfg` | ok | 13,720,168 | 25 | 5 min 54 s |
 | `ApprovalSnapshotNumber.Restore2_bad.cfg` | `OutcomeOnce` violated | 81,672 | 12 | 2 s |
 | `ApprovalSnapshotNumber.cfg` | ok | 17,223,996 | 23 | 13 min 25 s |
-| `GrantAccess.AckChild_bad.cfg` | `AckHolds` violated | 57,672 | 10 | 6 s |
-| `GrantAccess.AckLate_reach.cfg` | target reached | 20,148 | 9 | 1 s |
-| `GrantAccess.Ack_bad.cfg` | `AckHolds` violated | 21,235 | 9 | 1 s |
+| `GrantAccess.AckChild_bad.cfg` | `AckHolds` violated | 142,789 | 11 | 10 s |
+| `GrantAccess.AckLate_reach.cfg` | target reached | 389,023 | 12 | 3 s |
+| `GrantAccess.Ack_bad.cfg` | `AckHolds` violated | 64,496 | 10 | 1 s |
 | `GrantAccess.Acts3.cfg` | ok | 59,672 | 12 | 3 s |
 | `GrantAccess.Agents3.cfg` | ok | 76,426 | 13 | 4 s |
-| `GrantAccess.Allowance_bad.cfg` | `BudgetHolds` violated | 12,621 | 9 | 1 s |
-| `GrantAccess.Auds3.cfg` | ok | 85,486 | 12 | 4 s |
-| `GrantAccess.Budget.cfg` | ok | 19,403 | 12 | 1 s |
-| `GrantAccess.BudgetLimit3.cfg` | ok | 40,259 | 12 | 1 s |
-| `GrantAccess.BudgetOps3.cfg` | ok | 118,591 | 14 | 2 s |
-| `GrantAccess.BudgetPerms2.cfg` | ok | 38,134 | 12 | 1 s |
-| `GrantAccess.BudgetRestore2.cfg` | ok | 33,445 | 13 | 1 s |
-| `GrantAccess.BudgetRev3.cfg` | ok | 35,799 | 13 | 1 s |
-| `GrantAccess.BudgetWin3.cfg` | ok | 52,271 | 13 | 2 s |
-| `GrantAccess.Capture_bad.cfg` | `CaptureHasEffect` violated | 8,915 | 8 | 1 s |
-| `GrantAccess.Chain.cfg` | ok | 2,385,288 | 16 | 28 s |
-| `GrantAccess.Chain4.cfg` | ok | 20,984,150 | 19 | 17 min 17 s |
-| `GrantAccess.ChainActs2.cfg` | ok | 8,031,448 | 16 | 2 min 57 s |
-| `GrantAccess.ChainAuds3.cfg` | ok | 10,160,970 | 16 | 3 min 39 s |
-| `GrantAccess.ChainBudget.cfg` | ok | 623,218 | 15 | 27 s |
-| `GrantAccess.ChainHolds.cfg` | ok | 2,020,114 | 18 | 52 s |
-| `GrantAccess.ChainOps2.cfg` | ok | 14,756,584 | 18 | 4 min 55 s |
-| `GrantAccess.ChainOwn2.cfg` | ok | 3,121,744 | 17 | 40 s |
-| `GrantAccess.ChainPerms2.cfg` | ok | 13,473,944 | 16 | 2 min 43 s |
-| `GrantAccess.ChainPol3.cfg` | ok | 5,627,040 | 17 | 1 min 7 s |
-| `GrantAccess.ChainRess3.cfg` | ok | 2,810,976 | 16 | 1 min 19 s |
-| `GrantAccess.ChainRev3.cfg` | ok | 10,397,800 | 17 | 2 min 1 s |
-| `GrantAccess.CheckRead_bad.cfg` | `BudgetHolds` violated | 3,222 | 9 | 1 s |
-| `GrantAccess.ChildCharge_bad.cfg` | `BudgetHolds` violated | 12,412 | 9 | 2 s |
-| `GrantAccess.ClampGrant_bad.cfg` | `WithinGrant` violated | 7,194 | 9 | 1 s |
-| `GrantAccess.ClampWindow_bad.cfg` | `BudgetHolds` violated | 10,752 | 9 | 1 s |
-| `GrantAccess.GrandChild_reach.cfg` | target reached | 3,185 | 9 | 1 s |
-| `GrantAccess.Holds.cfg` | ok | 19,698,040 | 20 | 1 min 34 s |
-| `GrantAccess.HoldsLimit3.cfg` | ok | 53,810,305 | 20 | 4 min 24 s |
-| `GrantAccess.HoldsOps3.cfg` | ok | 14,529,309 | 21 | 2 min 37 s |
-| `GrantAccess.HoldsOps3Void_bad.cfg` | `BudgetHolds` violated | 93,797 | 10 | 2 s |
-| `GrantAccess.HoldsRestore2.cfg` | ok | 39,743,324 | 21 | 5 min 13 s |
-| `GrantAccess.HoldsWin3.cfg` | ok | 47,641,448 | 21 | 4 min 45 s |
-| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 3,291 | 9 | 1 s |
-| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 1,273 | 8 | 1 s |
-| `GrantAccess.KidRevision_bad.cfg` | `WithinGrant` violated | 8,001 | 9 | 1 s |
-| `GrantAccess.LastUnit_reach.cfg` | target reached | 971 | 7 | 1 s |
-| `GrantAccess.LateCapture_reach.cfg` | target reached | 24,693 | 9 | 1 s |
-| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 598 | 8 | 1 s |
-| `GrantAccess.NoFloor_bad.cfg` | `BudgetHolds` violated | 5,838 | 10 | 1 s |
-| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 2,094 | 8 | 1 s |
-| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 987 | 8 | 1 s |
-| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 1,174 | 8 | 1 s |
-| `GrantAccess.Ops3.cfg` | ok | 203,212 | 14 | 7 s |
-| `GrantAccess.Own2.cfg` | ok | 105,570 | 13 | 3 s |
-| `GrantAccess.ParentOnly_bad.cfg` | `WithinGrant` violated | 28,256 | 10 | 1 s |
-| `GrantAccess.Perms2.cfg` | ok | 177,708 | 12 | 4 s |
-| `GrantAccess.Pol3.cfg` | ok | 96,222 | 13 | 3 s |
-| `GrantAccess.Policy_bad.cfg` | `AckHolds` violated | 34,177 | 9 | 1 s |
-| `GrantAccess.Ress3.cfg` | ok | 59,672 | 12 | 3 s |
-| `GrantAccess.RestoreWait_bad.cfg` | `AckHolds` violated | 68,443 | 10 | 2 s |
-| `GrantAccess.Rev3.cfg` | ok | 107,752 | 13 | 3 s |
-| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,693 | 8 | 1 s |
-| `GrantAccess.StopUnread_bad.cfg` | `RevokedNoAccess` violated | 2,240 | 8 | 1 s |
-| `GrantAccess.VoidRoom_reach.cfg` | target reached | 58,462 | 9 | 1 s |
-| `GrantAccess.Void_bad.cfg` | `BudgetHolds` violated | 58,736 | 10 | 1 s |
-| `GrantAccess.cfg` | ok | 50,952 | 12 | 2 s |
-
-The A739 and A740 run replaces the `GrantAccess` record of A727 and the `Approval` record of 2026-12-08 below.
-
-A727 (2026-12-13): one run checked each of the 45 `GrantAccess` profiles one time on a remote host, with `cargo
-xtask model` and each profile file named. Each gave its required verdict: the 22 main profiles passed, the 17 `_bad`
-profiles violated their property, and the 6 `_reach` profiles reached their target. Each profile printed
-`sha256:3887706ec39a83e7907fcd2e251b13a58330fe39495158c7c7009e0bac30999f (62 files)`. The checkers were temurin-jre
-21.0.13.1+2 (Linux aarch64), tla2tools 1.8.0+3ebc60cede06, and apalache 0.63.0 (not used), on EC2 c8g.4xlarge
-(16 vCPUs, 32 GiB), Ubuntu 26.04, through `dev-machine`. TLC ran with one worker for each core. `Approval.tla` did
-not change, and its profiles did not run.
-
-Each of the 17 main profiles with no hold has the distinct states and the depth of the record of 2026-12-08. A
-`_bad` or `_reach` profile stops at its violation, so its count changes with the order of the workers. The time is
-the time of the checker process.
-
-An earlier run of the same day checked the 43 profiles before the `Acks` replacement, with tla2tools
-1.8.0+308bdb6df1b3. Each of its 21 main profiles had the distinct states and the depth of this run.
-
-This run replaces the record of A726 (2026-12-12), whose files printed
-`sha256:24d668ebb8b84825e0b88faa791eae014490906c9671f3862cd0b95e11478d5a (53 files)`. That record kept no state
-counts, and its count of 35 `GrantAccess` profiles does not agree with the 36 profiles of its files.
-
-| Profile | Result | Distinct states | Depth | Time |
-| --- | --- | --- | --- | --- |
-| `GrantAccess.AckLate_reach.cfg` | target reached | 16,083 | 9 | 1 s |
-| `GrantAccess.Ack_bad.cfg` | `AckHolds` violated | 15,912 | 9 | 1 s |
-| `GrantAccess.Acts3.cfg` | ok | 59,672 | 12 | 2 s |
-| `GrantAccess.Agents3.cfg` | ok | 76,426 | 13 | 2 s |
-| `GrantAccess.Allowance_bad.cfg` | `BudgetHolds` violated | 12,472 | 9 | 1 s |
+| `GrantAccess.Allowance_bad.cfg` | `BudgetHolds` violated | 52,361 | 9 | 1 s |
 | `GrantAccess.Auds3.cfg` | ok | 85,486 | 12 | 3 s |
 | `GrantAccess.Budget.cfg` | ok | 19,403 | 12 | 1 s |
 | `GrantAccess.BudgetLimit3.cfg` | ok | 40,259 | 12 | 1 s |
@@ -836,116 +784,53 @@ counts, and its count of 35 `GrantAccess` profiles does not agree with the 36 pr
 | `GrantAccess.BudgetPerms2.cfg` | ok | 38,134 | 12 | 1 s |
 | `GrantAccess.BudgetRestore2.cfg` | ok | 33,445 | 13 | 1 s |
 | `GrantAccess.BudgetRev3.cfg` | ok | 35,799 | 13 | 1 s |
-| `GrantAccess.BudgetWin3.cfg` | ok | 52,271 | 13 | 1 s |
-| `GrantAccess.Capture_bad.cfg` | `CaptureHasEffect` violated | 9,298 | 9 | 1 s |
-| `GrantAccess.CheckRead_bad.cfg` | `BudgetHolds` violated | 2,906 | 8 | 1 s |
-| `GrantAccess.ClampGrant_bad.cfg` | `WithinGrant` violated | 7,418 | 9 | 1 s |
-| `GrantAccess.ClampWindow_bad.cfg` | `BudgetHolds` violated | 7,400 | 8 | 1 s |
-| `GrantAccess.Holds.cfg` | ok | 19,698,040 | 20 | 1 min 17 s |
-| `GrantAccess.HoldsLimit3.cfg` | ok | 53,810,305 | 20 | 3 min 41 s |
-| `GrantAccess.HoldsOps3.cfg` | ok | 14,529,309 | 21 | 2 min 8 s |
-| `GrantAccess.HoldsOps3Void_bad.cfg` | `BudgetHolds` violated | 109,797 | 9 | 2 s |
-| `GrantAccess.HoldsRestore2.cfg` | ok | 39,743,324 | 21 | 4 min 29 s |
-| `GrantAccess.HoldsWin3.cfg` | ok | 47,641,448 | 21 | 3 min 59 s |
-| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 2,864 | 9 | 1 s |
-| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 1,674 | 8 | 1 s |
-| `GrantAccess.LastUnit_reach.cfg` | target reached | 1,118 | 8 | 1 s |
-| `GrantAccess.LateCapture_reach.cfg` | target reached | 25,463 | 9 | 1 s |
-| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 690 | 8 | 1 s |
-| `GrantAccess.NoFloor_bad.cfg` | `BudgetHolds` violated | 5,172 | 9 | 1 s |
-| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 2,038 | 8 | 1 s |
-| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 1,195 | 7 | 1 s |
-| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 1,380 | 8 | 1 s |
-| `GrantAccess.Ops3.cfg` | ok | 203,212 | 14 | 5 s |
-| `GrantAccess.Own2.cfg` | ok | 105,570 | 13 | 2 s |
-| `GrantAccess.Perms2.cfg` | ok | 177,708 | 12 | 3 s |
-| `GrantAccess.Pol3.cfg` | ok | 96,222 | 13 | 2 s |
-| `GrantAccess.Policy_bad.cfg` | `AckHolds` violated | 42,819 | 9 | 1 s |
-| `GrantAccess.Ress3.cfg` | ok | 59,672 | 12 | 2 s |
-| `GrantAccess.RestoreWait_bad.cfg` | `AckHolds` violated | 40,970 | 9 | 1 s |
-| `GrantAccess.Rev3.cfg` | ok | 107,752 | 13 | 2 s |
-| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,522 | 8 | 1 s |
-| `GrantAccess.StopUnread_bad.cfg` | `RevokedNoAccess` violated | 2,198 | 9 | 1 s |
-| `GrantAccess.VoidRoom_reach.cfg` | target reached | 68,103 | 10 | 1 s |
-| `GrantAccess.Void_bad.cfg` | `BudgetHolds` violated | 65,490 | 9 | 1 s |
-| `GrantAccess.cfg` | ok | 50,952 | 12 | 1 s |
-
-One run checked each of the 42 profiles one time, with `cargo xtask model grant-approval` on a remote host, on
-2026-12-08 (A514 and A447). Each profile had a cap of 3,600 seconds. A first run of `Approval.cfg` on the maintainer Mac,
-with a set of denied challenges as a history variable, passed that cap with more than 15 million states. The model now
-records the denial as one fact of `held`, as the other properties do.
-
-- Source: the current 45 model files. Each profile printed
-  `sha256:be386c80953a533c8cf8db50e0c5441c66f35e852c0953758a888b16b5716a68 (45 files)`.
-- Checkers: temurin-jre 21.0.13.1+2 (Linux aarch64), tla2tools 1.8.0+ee917f66ce5c (TLC2 Version 2026.12.06.053005,
-  rev ee917f6), and apalache 0.63.0 (not used by these profiles). TLC ran with one worker for each core.
-- Host: EC2 c8g.4xlarge (16 vCPUs, 32 GiB), Ubuntu 26.04 (aarch64), in us-east-2, through `dev-machine`.
-
-| Profile | Result | Distinct states | Depth | Time |
-| --- | --- | --- | --- | --- |
-| `Approval.ApproveDenied_bad.cfg` | `DenialFinal` violated | 343 | 7 | 1 s |
-| `Approval.ApprovedWork_reach.cfg` | target reached | 1,912 | 10 | 1 s |
-| `Approval.ClaimCost_bad.cfg` | `ThresholdHolds` violated | 1,406 | 8 | 1 s |
-| `Approval.Denied_reach.cfg` | target reached | 99 | 8 | 1 s |
-| `Approval.NoIdentity_bad.cfg` | `OutcomeOnce` violated | 15,783 | 10 | 1 s |
-| `Approval.OtherInst_bad.cfg` | `ApprovalBinding` violated | 3,488 | 9 | 1 s |
-| `Approval.RestoreKeeps_bad.cfg` | `RestoreRejects` violated | 234 | 7 | 1 s |
-| `Approval.Rev3.cfg` | ok | 33,810,105 | 24 | 16 min 45 s |
-| `Approval.Separate_bad.cfg` | `ApprovalOnce` violated | 19,945 | 10 | 1 s |
-| `Approval.StaleApproval_bad.cfg` | `ApprovalBinding` violated | 2,822 | 9 | 1 s |
-| `Approval.Threshold.cfg` | ok | 34,427,864 | 23 | 9 min 2 s |
-| `Approval.cfg` | ok | 17,223,996 | 23 | 8 min 17 s |
-| `ApprovalSnapshotNumber.Restore2_bad.cfg` | `OutcomeOnce` violated | 601,511 | 12 | 10 s |
-| `ApprovalSnapshotNumber.cfg` | ok | 17,223,996 | 23 | 8 min 16 s |
-| `GrantAccess.Acts3.cfg` | ok | 59,672 | 12 | 2 s |
-| `GrantAccess.Agents3.cfg` | ok | 76,426 | 13 | 2 s |
-| `GrantAccess.Auds3.cfg` | ok | 85,486 | 12 | 2 s |
-| `GrantAccess.Budget.cfg` | ok | 19,403 | 12 | 1 s |
-| `GrantAccess.BudgetLimit3.cfg` | ok | 40,259 | 12 | 1 s |
-| `GrantAccess.BudgetOps3.cfg` | ok | 118,591 | 14 | 2 s |
-| `GrantAccess.BudgetPerms2.cfg` | ok | 38,134 | 12 | 1 s |
-| `GrantAccess.BudgetRestore2.cfg` | ok | 33,445 | 13 | 1 s |
-| `GrantAccess.BudgetRev3.cfg` | ok | 35,799 | 13 | 1 s |
-| `GrantAccess.BudgetWin3.cfg` | ok | 52,271 | 13 | 1 s |
-| `GrantAccess.CheckRead_bad.cfg` | `BudgetHolds` violated | 3,871 | 9 | 1 s |
-| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 2,991 | 9 | 1 s |
-| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 1,744 | 8 | 1 s |
-| `GrantAccess.LastUnit_reach.cfg` | target reached | 1,308 | 8 | 1 s |
-| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 715 | 7 | 1 s |
-| `GrantAccess.NoFloor_bad.cfg` | `BudgetHolds` violated | 5,324 | 9 | 1 s |
-| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 1,984 | 8 | 1 s |
-| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 1,083 | 7 | 1 s |
-| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 1,455 | 8 | 1 s |
-| `GrantAccess.Ops3.cfg` | ok | 203,212 | 14 | 4 s |
-| `GrantAccess.Own2.cfg` | ok | 105,570 | 13 | 2 s |
-| `GrantAccess.Perms2.cfg` | ok | 177,708 | 12 | 3 s |
-| `GrantAccess.Pol3.cfg` | ok | 96,222 | 13 | 2 s |
-| `GrantAccess.Ress3.cfg` | ok | 59,672 | 12 | 2 s |
-| `GrantAccess.Rev3.cfg` | ok | 107,752 | 13 | 2 s |
-| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,599 | 8 | 1 s |
-| `GrantAccess.StopUnread_bad.cfg` | `RevokedNoAccess` violated | 2,629 | 9 | 1 s |
-| `GrantAccess.cfg` | ok | 50,952 | 12 | 1 s |
-
-Each positive search completed with 0 states left on the queue. `ApprovalSnapshotNumber.cfg` gives the state count of
-`Approval.cfg`, as [Known-bad variants](#known-bad-variants) requires. The denial raises each state count of
-`Approval.tla`: the declared profile has 17,223,996 states, against 11,210,056 in the A443 evidence. Each regular
-profile of `GrantAccess.tla` gives the state count of the A443 evidence: the end state of a stop is a state that single
-revocations reach, so the stop adds steps and no state, and some searches end one step earlier. The state count of
-a violation depends on the order of the workers, so it can differ between runs. The output and each trace of the run
-are under `target/model/grant-approval/<profile>/` of the checkout that ran it.
-
-Each trace of a known-bad variant or a witness was read against the task text. Each shows its named failure or target.
-For example, `StaleApproval_bad` approves under revision 1, changes the grant, and then commits with the stale approval.
-`IssuedAuth_bad` issues the grant, removes the granted permission from the owner, and commits. In `CheckRead_bad`, two
-operations each read an empty window, and they commit one and two units under a limit of two. In `NoFloor_bad`, a
-restore lowers a window that a commit charged and records no floor, so a second commit brings the window to three units.
-In `ClaimCost_bad`, the agent states a low cost for the operation over the threshold, names no approval, and commits. In
-`LastUnit_reach`, one commit spends both units of a window. In the trace of `ApprovalSnapshotNumber.Restore2_bad`, a
-restore gives the number 1, and an operation of that store instance commits with a lost response. A second restore from
-a snapshot of the first store instance gives the number 1 again and removes the outcome record. The retry finds no
-record under the current number, so the operation commits a second time.
-
-The traces of the three profiles of A514 and A447 show their failure or target. In `Approval.ApproveDenied_bad`, the
-owner signs, then denies, and the approval approves the denied instance. In `GrantAccess.StopUnread_bad`, an operation
-of the agent is checked, the owner stops each agent, and the operation still commits. In `Approval.Denied_reach`, an
-instance is requested and denied.
+| `GrantAccess.BudgetWin3.cfg` | ok | 52,271 | 13 | 2 s |
+| `GrantAccess.Capture_bad.cfg` | `CaptureHasEffect` violated | 7,967 | 8 | 1 s |
+| `GrantAccess.Chain.cfg` | ok | 2,385,288 | 16 | 28 s |
+| `GrantAccess.Chain4.cfg` | ok | 20,984,150 | 19 | 17 min 3 s |
+| `GrantAccess.ChainActs2.cfg` | ok | 8,031,448 | 16 | 2 min 48 s |
+| `GrantAccess.ChainAuds3.cfg` | ok | 10,160,970 | 16 | 3 min 42 s |
+| `GrantAccess.ChainBudget.cfg` | ok | 623,218 | 15 | 26 s |
+| `GrantAccess.ChainHolds.cfg` | ok | 2,536,642 | 18 | 54 s |
+| `GrantAccess.ChainOps2.cfg` | ok | 14,756,584 | 18 | 4 min 50 s |
+| `GrantAccess.ChainOwn2.cfg` | ok | 3,121,744 | 17 | 41 s |
+| `GrantAccess.ChainPerms2.cfg` | ok | 13,473,944 | 16 | 2 min 40 s |
+| `GrantAccess.ChainPol3.cfg` | ok | 5,627,040 | 17 | 1 min 5 s |
+| `GrantAccess.ChainRess3.cfg` | ok | 2,810,976 | 16 | 1 min 15 s |
+| `GrantAccess.ChainRev3.cfg` | ok | 10,397,800 | 17 | 2 min 2 s |
+| `GrantAccess.CheckRead_bad.cfg` | `BudgetHolds` violated | 2,913 | 8 | 1 s |
+| `GrantAccess.ChildCharge_bad.cfg` | `BudgetHolds` violated | 11,146 | 9 | 2 s |
+| `GrantAccess.ClampGrant_bad.cfg` | `WithinGrant` violated | 6,856 | 8 | 1 s |
+| `GrantAccess.ClampWindow_bad.cfg` | `BudgetHolds` violated | 7,394 | 9 | 1 s |
+| `GrantAccess.GrandChild_reach.cfg` | target reached | 3,053 | 9 | 1 s |
+| `GrantAccess.Holds.cfg` | ok | 29,918,296 | 21 | 2 min 16 s |
+| `GrantAccess.HoldsLimit3.cfg` | ok | 82,047,881 | 21 | 6 min 15 s |
+| `GrantAccess.HoldsOps3.cfg` | ok | 38,837,662 | 24 | 6 min 34 s |
+| `GrantAccess.HoldsOps3Void_bad.cfg` | `BudgetHolds` violated | 263,061 | 10 | 3 s |
+| `GrantAccess.HoldsRestore2.cfg` | ok | 65,205,070 | 22 | 8 min 2 s |
+| `GrantAccess.HoldsWin3.cfg` | ok | 79,159,224 | 22 | 7 min 12 s |
+| `GrantAccess.IssuedAuth_bad.cfg` | `EffectiveAccess` violated | 1,794 | 8 | 1 s |
+| `GrantAccess.IssuedPolicy_bad.cfg` | `EffectiveAccess` violated | 1,721 | 8 | 1 s |
+| `GrantAccess.KidRevision_bad.cfg` | `WithinGrant` violated | 5,774 | 10 | 1 s |
+| `GrantAccess.LastUnit_reach.cfg` | target reached | 985 | 8 | 1 s |
+| `GrantAccess.LateCapture_reach.cfg` | target reached | 76,452 | 9 | 2 s |
+| `GrantAccess.NarrowGrant_reach.cfg` | target reached | 642 | 8 | 1 s |
+| `GrantAccess.NoFloor_bad.cfg` | `BudgetHolds` violated | 3,933 | 9 | 1 s |
+| `GrantAccess.NoLifecycle_bad.cfg` | `RevokedNoAccess` violated | 2,019 | 8 | 1 s |
+| `GrantAccess.NoRestrict_bad.cfg` | `WithinGrant` violated | 982 | 7 | 1 s |
+| `GrantAccess.NoRevision_bad.cfg` | `WithinGrant` violated | 1,273 | 9 | 1 s |
+| `GrantAccess.Ops3.cfg` | ok | 203,212 | 14 | 7 s |
+| `GrantAccess.Own2.cfg` | ok | 105,570 | 13 | 3 s |
+| `GrantAccess.ParentOnly_bad.cfg` | `WithinGrant` violated | 39,942 | 11 | 1 s |
+| `GrantAccess.Pause_bad.cfg` | `AckHolds` violated | 151,404 | 11 | 2 s |
+| `GrantAccess.Perms2.cfg` | ok | 177,708 | 12 | 4 s |
+| `GrantAccess.Pol3.cfg` | ok | 96,222 | 13 | 3 s |
+| `GrantAccess.Policy_bad.cfg` | `AckHolds` violated | 164,217 | 10 | 2 s |
+| `GrantAccess.Ress3.cfg` | ok | 59,672 | 12 | 3 s |
+| `GrantAccess.RestoreWait_bad.cfg` | `AckHolds` violated | 142,297 | 10 | 2 s |
+| `GrantAccess.Rev3.cfg` | ok | 107,752 | 13 | 3 s |
+| `GrantAccess.RevocationRace_reach.cfg` | target reached | 1,536 | 8 | 1 s |
+| `GrantAccess.StopUnread_bad.cfg` | `RevokedNoAccess` violated | 2,304 | 8 | 1 s |
+| `GrantAccess.VoidRoom_reach.cfg` | target reached | 64,099 | 9 | 1 s |
+| `GrantAccess.Void_bad.cfg` | `BudgetHolds` violated | 159,641 | 11 | 2 s |
+| `GrantAccess.cfg` | ok | 50,952 | 12 | 2 s |

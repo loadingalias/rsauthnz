@@ -3,24 +3,25 @@
 //!
 //! A hold takes the place of the charge of such an operation ([`Granted::hold`](crate::authz::Granted::hold)). It
 //! checks the grant, the policy, any approval, and the budget, as a charge does, and an open hold counts against the
-//! budget. The application then commits the effect in its own store before the deadline of the hold, or it commits a
-//! refusal, so that the operation can never commit. Then it settles the hold ([`settle`]): a capture makes the hold a
-//! charge, and a void, with the refusal as its evidence, returns its amount. A hold that no one settles stays counted.
+//! budget. The application then checks the deadline of the hold and commits the effect in one transaction of its own
+//! store, or it commits a refusal, so that the operation can never commit. Then it settles the hold ([`settle`]): a
+//! capture makes the hold a charge, and a void, with the refusal as its evidence, returns its amount. A hold that no one
+//! settles stays counted and open.
 //!
 //! The reply of a hold can be lost, so the application can refuse an operation whose hold the store does not have, or
 //! does not have yet. A void then closes the operation identity, as a recovery of the commit driver does
 //! (`models/outcome-resolution`), so a late hold of the operation never commits.
 //!
-//! The deadline fences only the commit of the application. A capture or a void settles the hold at each time while
-//! its record lives, which is as long as the window of its budget: a settlement after a crash captures the hold of an
-//! effect that committed before the deadline. The record of a hold ([`Kind::Hold`]) holds the facts that a receipt of
-//! the application keeps ([`Hold`]).
+//! Only the settlement shows the outcome of the effect. The deadline does not, because the transaction of the
+//! application can commit long after it checked the deadline. So the record of a hold ([`Kind::Hold`]) stays until its
+//! settlement, also after the window of its budget, and the application settles each hold also after a crash. The record
+//! holds the facts that a receipt of the application keeps ([`Hold`]).
 //!
-//! A revocation, a grant change, or a policy change commits at once, and its acknowledgement ([`Ack`]) waits for each
-//! open hold that it covers: that hold settles or passes its deadline. Each open hold has an index entry under the key
-//! of its grant ([`Kind::OpenHold`]), so one range read finds the holds of a grant, of an owner, or of the site. A hold of
-//! a child also counts in the budget of each ancestor that has one, and it has an index entry under the grant of each
-//! ancestor, so the acknowledgement of the end of an ancestor waits for it.
+//! A revocation, a grant change, or a policy change commits at once, and its acknowledgement ([`Ack`]) waits for the
+//! settlement of each open hold that it covers. Each open hold has an index entry under the key of its grant
+//! ([`Kind::OpenHold`]), so one range read finds the holds of a grant, of an owner, or of the site. A hold of a child also
+//! counts in the budget of each ancestor that has one, and it has an index entry under the grant of each ancestor, so
+//! the acknowledgement of the end of an ancestor waits for it.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -40,14 +41,18 @@ use crate::transition::{Audit, CLOSED, Dependency, Key, OperationId, Proposal, V
 /// The deadline of a hold when the application states none.
 pub const DEADLINE_DEFAULT: Duration = Duration::from_secs(60);
 
-/// The longest deadline of a hold: the longest lifetime of a session assertion, so a revocation that waits for the
-/// holds that it affects waits at most this long.
+/// The longest deadline of a hold: the longest lifetime of a session assertion. Later than this after a revocation, the
+/// application starts no effect of an open hold.
 pub const DEADLINE_MAX: Duration = Duration::from_secs(300);
 
 /// The most holds that one [`Ack::Pending`] names: one range page.
 pub const PENDING_MAX: usize = 64;
 
 const PENDING: core::num::NonZeroUsize = core::num::NonZeroUsize::new(PENDING_MAX).expect("a page holds a hold");
+
+/// The most range pages that one acknowledgement reads. A page can hold only holds that the change does not cover, such
+/// as the holds of the current policy version.
+const PAGES_MAX: usize = 64;
 
 /// The most bytes of the reference of a [`Refusal`].
 pub const REFUSAL_BYTES_MAX: usize = 256;
@@ -132,8 +137,8 @@ pub struct Hold {
     pub unit: Id<Unit>,
     /// The amount, in the smallest step of the unit.
     pub amount: u64,
-    /// The deadline, as the time since the Unix epoch in whole seconds: commit the effect only before it, by the clock
-    /// of the store of the application, with its bound.
+    /// The deadline, as the time since the Unix epoch in whole seconds. The transaction of the effect checks it by the
+    /// clock of the store of the application, with its bound.
     pub deadline: Duration,
     /// The settlement.
     pub settlement: Settlement,
@@ -192,13 +197,12 @@ impl Held {
         self.links().map(|link| self.entry(&link.grant))
     }
 
-    /// Adds the record of the open hold and its index entries to `proposal`: each is new, and each entry ends at the
-    /// deadline. The record ends at `end`, the end of the earliest window.
-    pub(crate) fn open(&self, proposal: &mut Proposal, version: AuthorityVersion, end: Duration) -> Result<(), Error> {
+    /// Adds the record of the open hold and its index entries to `proposal`: each is new, and has no end before the
+    /// settlement.
+    pub(crate) fn open(&self, proposal: &mut Proposal, version: AuthorityVersion) -> Result<(), Error> {
         let data = self.data();
-        let entries = self.entries().map(|entry| (entry, self.hold.deadline));
-        for (key, end) in [(key(&self.hold.operation), end)].into_iter().chain(entries) {
-            proposal.write(key, None, version.clone(), Some(end), data.clone())?;
+        for key in core::iter::once(key(&self.hold.operation)).chain(self.entries()) {
+            proposal.write(key, None, version.clone(), None, data.clone())?;
         }
         Ok(())
     }
@@ -330,7 +334,8 @@ pub(crate) fn version(owner: &AuthorityVersion, writes: u64) -> AuthorityVersion
     AuthorityVersion::new(owner.owner().clone(), &writes.to_be_bytes()).expect("an 8-byte coordinate is valid")
 }
 
-/// The hold of `operation`, or `None` when the store holds none: no hold was taken, or its window ended.
+/// The hold of `operation`, or `None` when the store holds none: no hold was taken, its record ended after its
+/// settlement, or a restore lost it.
 ///
 /// Cost class: [`Verify`](crate::limits::Class::Verify). One read.
 ///
@@ -361,15 +366,14 @@ pub enum Settle {
 /// The settlement of the hold of `operation` by `actor`, the application: a capture, or a void with its refusal.
 ///
 /// A void of an operation with no hold closes the operation identity, so a later hold of it refuses with
-/// [`transition::Error::Voided`](crate::transition::Error::Voided). The closure lasts for the outcome retention of the
-/// store, and at least for [`DEADLINE_MAX`], the longest time that a copy of the hold can still commit.
+/// [`transition::Error::Voided`](crate::transition::Error::Voided). The settled record and the closure last for the
+/// outcome retention of the store, and at least for [`DEADLINE_MAX`], the longest time that a copy of the hold can still
+/// commit.
 ///
-/// The proposal reads the record of the hold at its version, writes its settlement, ends its index entry, and ends at
-/// the end of the record, so a settlement after the end of the window refuses. A void also reads the record of the
-/// window at its version, or
-/// its absence, and writes the sum less the amount, so a void and a charge of the window conflict. The audit names
-/// `actor`, and its request is `[operation, reference]`, with the reference of the refusal of a void: the operation
-/// links it to the audit of the hold, which names the agent and the owner.
+/// The proposal reads the record of the hold at its version, writes its settlement, and ends its index entry. A void also
+/// reads the record of the window at its version, or its absence, and writes the sum less the amount, so a void and a
+/// charge of the window conflict. The audit names `actor`, and its request is `[operation, reference]`, with the reference
+/// of the refusal of a void: the operation links it to the audit of the hold, which names the agent and the owner.
 ///
 /// It gives the hold after the settlement, or `None` after a void of no hold, and the proposal to commit on a driver.
 /// After a settlement of the same kind that committed before, it gives the same hold and no proposal, so nothing commits
@@ -404,12 +408,13 @@ pub async fn settle<S: Store>(
     let request = Value::Array(vec![Value::Bytes(operation.as_bytes()), reference]);
     let audit = Audit::of(actor, action, now);
     let mut proposal = Proposal::new(settlement_id(operation, action), audit, &request, limits)?;
+    let retention = store.declaration().retention.outcome.max(DEADLINE_MAX);
+    let end = Some(now.latest()?.saturating_add(retention));
     let Some(record) = record else {
         return match outcome {
             _ if settlement == Settlement::Captured => Err(Error::NoHold.into()),
             None => {
-                let retention = store.declaration().retention.outcome.max(DEADLINE_MAX);
-                proposal.close(operation, VOIDED, Some(now.latest()?.saturating_add(retention)));
+                proposal.close(operation, VOIDED, end);
                 Ok((None, Some(proposal)))
             }
             // An earlier void, or a recovery after a lost reply, closed the operation.
@@ -423,7 +428,6 @@ pub async fn settle<S: Store>(
         done if done == settlement => return Ok((Some(held.hold), None)),
         _ => return Err(Error::Settled.into()),
     }
-    let end = record.end.ok_or(Error::Record)?;
     let writes = writes(&record)?;
     let mut hold = held.hold.clone();
     hold.settlement = settlement;
@@ -432,7 +436,7 @@ pub async fn settle<S: Store>(
         key,
         Some(&record.version),
         version(&record.version, writes.saturating_add(1)),
-        Some(end),
+        end,
         settled.data(),
     )?;
     let entries: Vec<Key> = held.entries().collect();
@@ -440,7 +444,7 @@ pub async fn settle<S: Store>(
     let keys: Vec<&Key> = entries.iter().chain(&windows).collect();
     let records = store::read_many(store, &keys).await.map_err(Failure::Store)?;
     let (entry_records, window_records) = records.split_at(entries.len());
-    // A restore or the deadline can have ended an entry.
+    // An earlier release ended each entry at the deadline of its hold.
     for (entry_key, entry) in entries.into_iter().zip(entry_records) {
         if let Some(entry) = entry {
             proposal.end(entry_key, entry.version.clone())?;
@@ -448,7 +452,8 @@ pub async fn settle<S: Store>(
     }
     if let Settle::Void(_) = settle {
         for (key, window) in windows.into_iter().zip(window_records) {
-            // A window record that a restore lost gives nothing to return: the replay floor refuses each charge of it.
+            // The record of a window goes after its end, and a restore can lose it. Then each charge of the window
+            // refuses, so nothing is left to return.
             let Some(window) = window else {
                 proposal.read(Dependency::Absent(key))?;
                 continue;
@@ -460,7 +465,6 @@ pub async fn settle<S: Store>(
             proposal.change(Dependency::Version(key, window.version.clone()), write)?;
         }
     }
-    proposal.until(end);
     Ok((Some(hold), Some(proposal)))
 }
 
@@ -480,19 +484,21 @@ fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
     ])
 }
 
-/// The acknowledgement of a revocation, a grant change, or a policy change that open holds can follow.
+/// The acknowledgement of a revocation, a grant change, or a policy change that open holds can follow. It reads the
+/// replay floor and the open holds, in pages of [`PENDING_MAX`] until one gives a covered hold, and at most 64 pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ack {
-    /// No covered effect can commit any more.
+    /// No covered effect can commit any more: the application settled each covered hold.
     Done,
-    /// Covered effects can still commit until `until`, as the time since the Unix epoch: each hold of `holds` can
-    /// still settle, and a restore can have lost the record of other holds. Show `holds`, with their deadlines, and
-    /// look up again, or treat the change as acknowledged after `until`.
+    /// A covered effect can still commit, until the application settles each covered hold. Show `holds`, with their
+    /// operations and deadlines, and look up again.
     Pending {
         /// At most [`PENDING_MAX`] open holds that the change covers.
         holds: Vec<Hold>,
-        /// The latest deadline of the covered holds, or [`DEADLINE_MAX`] after the end of the replay floor, or after
-        /// `now` when a full page can leave other holds unnamed.
+        /// The latest deadline of the covered holds, as the time since the Unix epoch: the application starts no covered
+        /// effect after it. It promises no end of the wait, because an effect that started before it can still commit. It
+        /// is [`DEADLINE_MAX`] after the end of the replay floor when a restore can have lost the record of a hold, and
+        /// after `now` when the read can leave holds unnamed.
         until: Duration,
     },
 }
@@ -504,10 +510,9 @@ pub(crate) fn prefix(id: &[u8]) -> Key {
 }
 
 /// The acknowledgement at `now` of a change that covers each open hold of `prefix` that `covers` selects: an open hold
-/// of a grant of the prefix, or of a child of one.
+/// of a grant of the prefix, or of a child of one. The change committed before, so no covered hold opens during the read.
 ///
-/// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PENDING_MAX`] entries, and the
-/// read of the replay floor.
+/// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Ack`].
 ///
 /// # Errors
 ///
@@ -521,30 +526,39 @@ pub(crate) async fn ack<S: Store>(
     limits: Limits,
 ) -> Result<Ack, Failure<S::Error>> {
     let (earliest, latest) = (now.earliest()?, now.latest()?);
-    let entries = store.range(prefix, None, PENDING).await.map_err(Failure::Store)?;
-    let mut holds = Vec::new();
-    for (_, entry) in &entries {
-        let held = Held::read(entry, limits)?;
-        // A hold of a child has an entry under each grant of its chain, so a range can hold it twice.
-        let named = holds.iter().any(|hold: &Hold| hold.operation == held.hold.operation);
-        if held.hold.deadline > earliest && covers(&held) && !named {
-            holds.push(held.hold);
+    let (mut holds, mut after, mut more) = (Vec::<Hold>::new(), None, true);
+    for _ in 0..PAGES_MAX {
+        let entries = store
+            .range(prefix, after.as_ref(), PENDING)
+            .await
+            .map_err(Failure::Store)?;
+        for (_, entry) in &entries {
+            let held = Held::read(entry, limits)?;
+            // A hold of a child has an entry under each grant of its chain, so a range can hold it twice.
+            if covers(&held) && !holds.iter().any(|hold| hold.operation == held.hold.operation) {
+                holds.push(held.hold);
+            }
+        }
+        more = entries.len() == PENDING_MAX;
+        after = entries.into_iter().next_back().map(|(key, _)| key);
+        if !more || !holds.is_empty() {
+            break;
         }
     }
     let [floor] = store.read_keys([&store::floor_key()]).await.map_err(Failure::Store)?;
-    // A floor with no known bound admits no value, so it waits as a full page does.
-    let floor = floor.map(|floor| record::floor_end(&floor.data).unwrap_or(latest));
-    let full = (entries.len() == PENDING_MAX).then_some(latest);
+    // A restore can have lost the record of a hold, so each one that it can have lost passes its deadline first. A floor
+    // with no known bound admits no value, so it waits as unnamed holds do.
+    let floor = floor.map(|floor| {
+        record::floor_end(&floor.data)
+            .unwrap_or(latest)
+            .saturating_add(DEADLINE_MAX)
+    });
+    let unnamed = more.then_some(latest.saturating_add(DEADLINE_MAX));
     let until = holds
         .iter()
         .map(|hold| hold.deadline)
-        .chain(
-            [floor, full]
-                .into_iter()
-                .flatten()
-                .map(|time| time.saturating_add(DEADLINE_MAX)),
-        )
-        .max()
-        .filter(|until| *until > earliest);
+        .chain(floor.filter(|until| *until > earliest))
+        .chain(unnamed)
+        .max();
     Ok(until.map_or(Ack::Done, |until| Ack::Pending { holds, until }))
 }

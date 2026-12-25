@@ -63,11 +63,11 @@ In each window of a budget, the committed charges never pass its limit, also wit
 operations, the charges of child agents, and a restore (`BudgetHolds`). An operation over the threshold of its budget commits
 only with an approval of that exact operation (`ThresholdHolds`). After the acknowledgement of a
 revocation, a grant change, or a policy change, the application commits the effect of no hold that
-the change covers (`AckHolds`).
+the change covers, also not in a transaction that started before (`AckHolds`).
 
 | Module | Checker | Check |
 | --- | --- | --- |
-| `GrantAccess.tla` | TLC | A complete search of grant authority and the request check and commit, at the declared bounds and with each bound raised by one. The budget profiles `GrantAccess.Budget*.cfg` search the budget of each permission with concurrent operations, windows, and a restore, also with each bound raised by one. The hold profiles `GrantAccess.Holds*.cfg` search the holds of a budget and the acknowledgements that wait for them, also with the windows, the limit, and the restores raised by one. With holds, the raise to three operations runs with no acknowledgement, and a written proof gives the bound of operations for `AckHolds`. The chain profiles `GrantAccess.Chain*.cfg` search the child grants of a parent agent: the chain that each check reads, the budgets of a chain, and the acknowledgements that wait for the holds of a child |
+| `GrantAccess.tla` | TLC | A complete search of grant authority and the request check and commit, at the declared bounds and with each bound raised by one. The budget profiles `GrantAccess.Budget*.cfg` search the budget of each permission with concurrent operations, windows, and a restore, also with each bound raised by one. The hold profiles `GrantAccess.Holds*.cfg` search the holds of a budget and the acknowledgements that wait for their settlement, also with the windows, the limit, and the restores raised by one. The application checks the deadline of a hold in one step and commits the effect in a later one, so a pause can pass the deadline. With holds, the raise to three operations runs with no acknowledgement, and a written proof gives the bound of operations for `AckHolds`. The chain profiles `GrantAccess.Chain*.cfg` search the child grants of a parent agent: the chain that each check reads, the budgets of a chain, and the acknowledgements that wait for the holds of a child |
 | `Approval.tla` | TLC | A complete search of one-use approval with the operation commit, request loss, and restore, at the declared bounds, for one instance and for a set of instances that one assertion approves. A written proof shows that two instances check sets of each size. `Approval.Threshold.cfg` adds the threshold of a budget |
 | `ApprovalSnapshotNumber.tla` | TLC | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot. It must fail with two restores and pass with one |
 
@@ -87,7 +87,7 @@ one version of each checker under `~/.local/opt/<name>/<version>/`:
 | Name | Version of the last evidence | Source | Path that the command uses |
 | --- | --- | --- | --- |
 | `temurin-jre` | 21.0.13.1+2 | [Eclipse Temurin](https://adoptium.net/temurin/releases/?version=21) JRE 21 | `bin/java` (on macOS, `Contents/Home/bin/java`) |
-| `tla2tools` | 1.8.0, rev 7c00e6c (TLC2 Version 2026.12.16.022133) | [TLA+ release v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) | `tla2tools.jar` |
+| `tla2tools` | 1.8.0, rev cc8aa01 (TLC2 Version 2026.12.24.201134) | [TLA+ release v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) | `tla2tools.jar` |
 | `apalache` | 0.63.0 | [Apalache release v0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0), `apalache-0.63.0.tgz` without its top directory | `bin/apalache-mc` |
 
 Compare each download with the SHA-256 that its release publishes. The TLA+ project builds the
@@ -168,9 +168,9 @@ models, finishes in seconds. These profiles need a large host (16 vCPUs). Each A
 | `AuthorityInd.Step.apalache` | 61 jobs | 8 minutes on r8g.4xlarge, 16 jobs at a time |
 | `AuthorityIndAnchors.Step.apalache` | 61 jobs | 36 minutes on r8g.4xlarge, 16 jobs at a time |
 | `AuthorityIndProcess.Step.apalache` | 61 jobs | 29 minutes on r8g.4xlarge, 16 jobs at a time |
-| `GrantAccess.Holds.cfg` | 19,698,040 distinct states | 2 minutes on c8g.4xlarge |
-| `GrantAccess.HoldsOps3.cfg` | 14,529,309 distinct states | 3 minutes on c8g.4xlarge |
-| `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, `GrantAccess.HoldsRestore2.cfg` | 39.7 to 53.8 million distinct states | 4 to 5 minutes each on c8g.4xlarge |
+| `GrantAccess.Holds.cfg` | 29,918,296 distinct states | 2 minutes on m8g.4xlarge (64 GiB) |
+| `GrantAccess.HoldsOps3.cfg` | 38,837,662 distinct states | 7 minutes on m8g.4xlarge (64 GiB) |
+| `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, `GrantAccess.HoldsRestore2.cfg` | 65.2 to 82.0 million distinct states | 6 to 8 minutes each on m8g.4xlarge |
 | `GrantAccess.Chain4.cfg` | 20,984,150 distinct states | 17 minutes on c8g.4xlarge |
 | `GrantAccess.ChainOps2.cfg` | 14,756,584 distinct states | 5 minutes on c8g.4xlarge |
 | `GrantAccess.ChainActs2.cfg`, `GrantAccess.ChainAuds3.cfg`, `GrantAccess.ChainRev3.cfg`, `GrantAccess.ChainPerms2.cfg` | 8.0 to 13.5 million distinct states | 2 to 4 minutes each on c8g.4xlarge |
