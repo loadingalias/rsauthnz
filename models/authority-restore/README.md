@@ -2,6 +2,7 @@
 
 Status (2026-12-23, A735): each of the 129 profiles passes at the current files ([Evidence record](#evidence-record)).
 
+The [statecharts](statechart.md) show the shape of each protocol.
 The [shared recovery model](../replica-commit/README.md#shared-recovery) checks owner turns and journal writes across application servers.
 It checks the separate destination fences that establish the crash boundary used here.
 
