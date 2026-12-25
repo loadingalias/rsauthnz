@@ -204,7 +204,7 @@ impl Epoch {
             Methods::Keep => self.methods,
             Methods::End => serial,
         };
-        let state = (*methods.to_bytes()).into();
+        let state = methods.to_bytes().into();
         let number = self.succeed(rp, owner, (Role::AccountState, state), &version, proposal, plan)?;
         Ok(Self {
             scope: self.scope,

@@ -657,8 +657,6 @@ A certificate-bound token uses the `Bearer` scheme. The client treats its conten
 The [resource server checks the token binding](https://www.rfc-editor.org/rfc/rfc8705.html#section-3) against the client certificate.
 The site also checks the certificate before it releases the API header. A replacement certificate requires fresh consent, even with the same key.
 
-When upgrading, replace `dpop: Dpop::Key(&key)` with `token_binding: TokenBinding::Dpop(&key)`.
-Use `TokenBinding::Off` for the previous `Dpop::Off`. Add `presented` to each `Fetched` value.
 For API requests without a client certificate, handle the result of `request.authorization(None)`.
 
 ### Choose the algorithm of the client keys

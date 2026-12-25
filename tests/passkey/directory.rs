@@ -360,11 +360,12 @@ fn account_key(account: &Id<Human>) -> Key {
     Kind::Account.key(&rscrypto::Sha256::digest(&form)).expect("a key")
 }
 
-/// Contract: a display name from before the text check stays usable. The account record of bob, written with
-/// `SPOOFED` before the check, reads. An added passkey and a recovery give the stored display name again, so only its
-/// length bounds it: the start of an added passkey of alice commits, and a recovery passes on to the check of its code.
+/// Contract: a stored display name stays usable at a server that refuses it as a new one, such as a server with earlier
+/// Unicode tables than the writer. The account record of bob with `SPOOFED` reads. An added passkey and a recovery give
+/// the stored display name again, so only its length bounds it: the start of an added passkey of alice commits, and a
+/// recovery passes on to the check of its code.
 #[test]
-fn a_stored_display_name_from_before_the_text_check_stays_usable() {
+fn a_stored_display_name_that_the_text_check_refuses_stays_usable() {
     let mut site = Site::new();
     let key = account_key(&bob());
     let form = Value::Array(vec![
@@ -379,7 +380,7 @@ fn a_stored_display_name_from_before_the_text_check_stays_usable() {
         time: at(0),
     };
     let mut proposal = Proposal::new(
-        OperationId::new(b"account-before-the-check").expect("an operation"),
+        OperationId::new(b"account-of-another-server").expect("an operation"),
         audit,
         &Value::Null,
         Limits::default(),

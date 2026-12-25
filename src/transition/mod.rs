@@ -614,7 +614,7 @@ impl Proposal {
             if version.compare(read) != Ok(Ordering::Greater));
         let again = self.changes.iter().any(|earlier| earlier.key() == change.key());
         let kind = Kind::of(change.key());
-        let committed = matches!(kind, Some(Kind::Audit | Kind::AuditUnordered | Kind::Outcome));
+        let committed = matches!(kind, Some(Kind::Audit | Kind::Outcome));
         (!earlier && !again && !committed).ok_or(Error::Change)?;
         self.read(read)?;
         let event = match kind {

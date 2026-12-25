@@ -58,7 +58,7 @@ const PAGES_MAX: usize = 64;
 pub const REFUSAL_BYTES_MAX: usize = 256;
 
 /// The first item of the record form of a hold, and the domain of its key.
-const FORM: &str = "rsauthnz.hold.1";
+const FORM: &str = "rsauthnz.hold.2";
 
 /// The settlement of a hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,7 +164,7 @@ pub(crate) struct Counted {
 }
 
 /// The key of the record of the hold of `operation`: [`Kind::Hold`] with the SHA-256 digest of
-/// `["rsauthnz.hold.1", operation]`.
+/// `["rsauthnz.hold.2", operation]`.
 pub(crate) fn key(operation: &OperationId) -> Key {
     Kind::Hold.form_key([Value::Text(FORM), Value::Bytes(operation.as_bytes())])
 }
@@ -207,12 +207,19 @@ impl Held {
         Ok(())
     }
 
-    /// The record form: `["rsauthnz.hold.1", operation, settlement, window or null, grant, agent, owner, revision,
-    /// policy owner, policy coordinate, approver or null, unit, amount, deadline]`, and for a hold of a child, `[[grant,
-    /// revision, window or null], ...]` of its ancestors last.
+    /// The record form: `["rsauthnz.hold.2", operation, settlement, window or null, grant, agent, owner, revision,
+    /// policy owner, policy coordinate, approver or null, unit, amount, deadline, ancestors]`. The ancestors of the hold
+    /// of a child are `[[grant, revision, window or null], ...]`.
     fn data(&self) -> Box<[u8]> {
         let hold = &self.hold;
-        let mut items = vec![
+        let ancestors = self.ancestors.iter().map(|link| {
+            Value::Array(vec![
+                Value::Bytes(link.grant.as_bytes()),
+                link.revision.to_cbor(),
+                window_form(link.window.as_ref()),
+            ])
+        });
+        cbor::form([
             Value::Text(FORM),
             Value::Bytes(hold.operation.as_bytes()),
             Value::Unsigned(hold.settlement.number()),
@@ -227,18 +234,8 @@ impl Held {
             hold.unit.to_cbor(),
             Value::Unsigned(hold.amount),
             Value::Unsigned(hold.deadline.as_secs()),
-        ];
-        if !self.ancestors.is_empty() {
-            let ancestors = self.ancestors.iter().map(|link| {
-                Value::Array(vec![
-                    Value::Bytes(link.grant.as_bytes()),
-                    link.revision.to_cbor(),
-                    window_form(link.window.as_ref()),
-                ])
-            });
-            items.push(Value::Array(ancestors.collect()));
-        }
-        cbor::form(items)
+            Value::Array(ancestors.collect()),
+        ])
     }
 
     /// The hold in `record`: the record of a hold, or its index entry.
@@ -246,10 +243,6 @@ impl Held {
         let value = cbor::decode(&record.data, limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = value else {
             return Err(Error::Record);
-        };
-        let (items, ancestors) = match items.as_slice() {
-            [items @ .., Value::Array(ancestors)] if items.len() == 14 => (items, ancestors.as_slice()),
-            items => (items, &[][..]),
         };
         let [
             Value::Text(FORM),
@@ -266,7 +259,8 @@ impl Held {
             unit,
             Value::Unsigned(amount),
             Value::Unsigned(deadline),
-        ] = items
+            Value::Array(ancestors),
+        ] = items.as_slice()
         else {
             return Err(Error::Record);
         };
@@ -444,11 +438,8 @@ pub async fn settle<S: Store>(
     let keys: Vec<&Key> = entries.iter().chain(&windows).collect();
     let records = store::read_many(store, &keys).await.map_err(Failure::Store)?;
     let (entry_records, window_records) = records.split_at(entries.len());
-    // An earlier release ended each entry at the deadline of its hold.
     for (entry_key, entry) in entries.into_iter().zip(entry_records) {
-        if let Some(entry) = entry {
-            proposal.end(entry_key, entry.version.clone())?;
-        }
+        proposal.end(entry_key, entry.as_ref().ok_or(Error::Record)?.version.clone())?;
     }
     if let Settle::Void(_) = settle {
         for (key, window) in windows.into_iter().zip(window_records) {
@@ -474,7 +465,7 @@ fn writes(record: &Record) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(coordinate))
 }
 
-/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.1",
+/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.2",
 /// action, operation]`. A repeated settlement has the same identity, so the store answers it from its outcome record.
 fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
     OperationId::of([

@@ -125,9 +125,9 @@ hosted agent. Such a text must not change what the person sees around it. `rsaut
 
 Call the check before any other work on the text. It refuses, and it never maps or repairs a text. Give the text in
 NFC: normalize it where the person enters it, as the [browser module](browser-adapter.md) does for the names that it
-renames. Each operation of rsauthnz that writes one of these names calls the check, and a stored name from before
-the check still reads. The check is in the cost class `Parse`. Its work is in proportion to the
-length of the text, and it allocates nothing. It normalizes a "Maybe" text one run at a time, in a fixed buffer.
+renames. Each operation of rsauthnz that writes one of these names calls the check one time, before the write.
+A read of a stored name bounds only its length. The check is in the cost class `Parse`. Its work is in proportion to
+the length of the text, and it allocates nothing. It normalizes a "Maybe" text one run at a time, in a fixed buffer.
 
 This example is also the example of the `rsauthnz::text` module documentation, and `cargo xtask test` runs it:
 

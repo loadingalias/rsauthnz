@@ -147,7 +147,6 @@ Only a recovery (`driver.recover(handle, now)`) can establish that a fresh attem
 operation, so the original never commits, and gives `Recovered::Fresh`. Take the handle with
 `driver.handle(&proposal)` before the submission ([Recover a lost reply](servers.md#recover-a-lost-reply)). A later
 copy of a closed operation gives `Refused(Error::Closed)`, whose recovery is `Restart` with a fresh identity.
-When upgrading from an alpha with `Lookup::Absent`, remove its restart branch and handle a missing receipt with `Lookup::Unknown`.
 On a site, the server looks up an unknown outcome itself, because the browser does not know the operation.
 `rsauthnz_http::problem(recovery)` gives the response of each recovery to the browser ([Lost
 responses](http-binding.md#lost-responses)). No outcome gives `Recovery::Verify`: only the gate of a sensitive change

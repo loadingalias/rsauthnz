@@ -337,7 +337,7 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
 | `local::Error::IssuerRetired` | An emergency rotation retired the issuer key of the CLI credential, and the credential is from its time of compromise or later ([Rotate the issuer key](custody.md#rotate-the-issuer-key)) | Refuse the call. The CLI enrolls again |
 | `local::Error::NotEnrolled` | No binding with a valid CLI credential holds the credential, the administrator, or the account and key, or the binding of its serial holds another credential. Also an unlink by the CLI of an account | Refuse the call |
 | `local::Error::Name` | The name of the CLI is empty, longer than 64 bytes, or fails the [text check](parser-limits.md#text-shown-to-a-person) | Give the name in NFC, with no control or format character |
-| `local::Error::Request` | No open request has the user code and the device code: it ended, a finish consumed it, the codes differ, or it has the form of an earlier version | Make a new request |
+| `local::Error::Request` | No open request has the user code and the device code: it ended, a finish consumed it, or the codes differ | Make a new request |
 | `local::Error::Expired` | The end of the request passed | Make a new request |
 | `local::Error::Locked` | The request had `agent::ATTEMPTS_MAX` (5) wrong checks of its user code | Make a new request |
 | `local::Error::Waiting` | No account approved the request yet | Poll again after 5 seconds |
@@ -381,8 +381,6 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
   all run on the computer of the browser can refuse each request with no loopback address.
 - The redirect code is in the address of the loopback redirect, as an OAuth authorization code is in RFC 8252. It is
   one-use, it goes only to the loopback interface, and it admits nothing without the device code.
-- A request pending at an upgrade to the form of this version refuses with `local::Error::Request`, and its CLI makes
-  a new request. A CLI that finished its enrollment keeps its binding.
 - An account recovery ends prior CLI access. The owner can also disconnect one CLI. [List and disconnect a CLI](#list-and-disconnect-a-cli).
 
 ## Support

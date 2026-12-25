@@ -139,8 +139,6 @@ const ENROLLMENT_BODY: json::Limits = json::Limits {
 
 /// The first item of each CBOR form of this module. The number changes with the form.
 const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.4";
-/// The form of a request from before the first grant, which a reader still takes.
-const REQUEST_FORM_3: &str = "rsauthnz.agent.enrollment.3";
 const AGENT_FORM: &str = "rsauthnz.agent.4";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
 const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
@@ -1003,23 +1001,14 @@ impl Pending {
         ])
     }
 
-    /// The request of the record `record`, or `None` for another form within `limits`. A request of the earlier form
-    /// has no first grant.
+    /// The request of the record `record`, or `None` for another form within `limits`.
     fn parse(record: &Record, limits: Limits) -> Option<Self> {
         let value = cbor::decode(&record.data, limits).ok()?;
         let Value::Array(items) = &value else {
             return None;
         };
-        let (items, asked) = match items.as_slice() {
-            [Value::Text(REQUEST_FORM), rest @ .., asked] => (rest, asked),
-            [Value::Text(REQUEST_FORM_3), rest @ ..] => (rest, &Value::Null),
-            _ => return None,
-        };
-        let asked = match asked {
-            Value::Null => None,
-            asked => Some(FirstGrant::parse(asked, limits)?),
-        };
         let [
+            Value::Text(REQUEST_FORM),
             Value::Bytes(check),
             Value::Bytes(device),
             agent,
@@ -1030,9 +1019,14 @@ impl Pending {
             Value::Unsigned(attempts),
             approved,
             workload,
-        ] = items
+            asked,
+        ] = items.as_slice()
         else {
             return None;
+        };
+        let asked = match asked {
+            Value::Null => None,
+            asked => Some(FirstGrant::parse(asked, limits)?),
         };
         let loopback = match loopback {
             Value::Null => None,
@@ -1042,10 +1036,8 @@ impl Pending {
         let approved = match approved {
             Value::Null => None,
             Value::Array(items) => {
-                let (owner, epoch, redirect, decided) = match items.as_slice() {
-                    [owner, epoch, redirect] => (owner, epoch, redirect, &Value::Null),
-                    [owner, epoch, redirect, decided] => (owner, epoch, redirect, decided),
-                    _ => return None,
+                let [owner, epoch, redirect, decided] = items.as_slice() else {
+                    return None;
                 };
                 let redirect = match redirect {
                     Value::Null => None,
@@ -1619,7 +1611,7 @@ impl Agents {
         now: Reading,
         stamp: Stamp,
     ) -> Identity {
-        let coordinate = [&*stamp.to_bytes(), crypto::sha256(client.as_bytes()).as_slice()].concat();
+        let coordinate = [stamp.to_bytes().as_slice(), &crypto::sha256(client.as_bytes())].concat();
         Identity {
             agent: self.client_agent(owner, client),
             owner: owner.clone(),
@@ -1835,7 +1827,7 @@ impl Agents {
                 }
                 let stamp = driver.allocate()?;
                 let owner = crypto::sha256(&cbor::form([Value::Text(ANCHOR_FORM), owner.to_cbor()]));
-                let coordinate = [&*stamp.to_bytes(), owner.as_slice()].concat();
+                let coordinate = [stamp.to_bytes().as_slice(), owner.as_slice()].concat();
                 Anchor::New(
                     AuthorityVersion::new(self.authority.clone(), &coordinate)
                         .expect("a coordinate of 48 bytes is valid"),

@@ -86,21 +86,18 @@ async function load() {
   $("retired").textContent = `This site retired ${account.retired.join(", ")}. A passkey of a retired algorithm `
     + "no longer signs in. If each of your authenticators offers only retired algorithms, you can recover with your "
     + "recovery code, but you cannot add a passkey.";
-  // A name of the owner first, then the provider of the AAGUID, then the browser and the day of the registration. A
-  // passkey from before these fields has no times.
+  // A name of the owner first, then the provider of the AAGUID, then the browser and the day of the registration.
   const names = account.passkeys.map((passkey) => passkey.name || passkey.provider
-    || (passkey.created === null ? "Passkey" : `${passkey.client}, ${day(passkey.created)}`));
+    || `${passkey.client}, ${day(passkey.created)}`);
   $("passkeys").replaceChildren(...account.passkeys.map((passkey, index) => {
     const item = document.createElement("li");
     const name = names[index];
-    const facts = [passkey.synced ? "synced" : "on this device only"];
     // Two passkeys with one name differ by the time of their registration, in UTC as each day of the page.
     const tied = names.indexOf(name) !== names.lastIndexOf(name);
-    if (passkey.created !== null) {
-      facts.push(`added ${tied ? new Date(passkey.created * 1000).toLocaleString(undefined, { timeZone: "UTC", timeZoneName: "short" }) : day(passkey.created)}`);
-    }
-    if (passkey.used !== null) facts.push(`last used ${day(passkey.used)}`);
-    const text = `${name} (${facts.join(", ")})`;
+    const added = tied
+      ? new Date(passkey.created * 1000).toLocaleString(undefined, { timeZone: "UTC", timeZoneName: "short" })
+      : day(passkey.created);
+    const text = `${name} (${passkey.synced ? "synced" : "on this device only"}, added ${added}, last used ${day(passkey.used)})`;
     item.textContent = text + (passkey.retired ? " (retired algorithm: no longer signs in)" : "");
     const rename = document.createElement("button");
     rename.textContent = "Rename";

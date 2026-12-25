@@ -182,8 +182,6 @@ pub enum Kind {
     Replay = 15,
     /// The replay floor of the store. Each replay insert reads it.
     ReplayFloor = 16,
-    /// The audit record of an earlier release, at its operation identity. No commit writes one, and expiry removes it.
-    AuditUnordered = 17,
     /// The outcome record of a commit ([`outcome_record`]). Its key is the operation identity.
     Outcome = 18,
     /// An effect intent that the application did not end yet ([`intent_records`]).
@@ -303,7 +301,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 45] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -320,7 +318,6 @@ impl Kind {
         Self::Approval,
         Self::Replay,
         Self::ReplayFloor,
-        Self::AuditUnordered,
         Self::Outcome,
         Self::Intent,
         Self::Policy,
@@ -374,7 +371,6 @@ impl Kind {
             | Self::Grant
             | Self::Replay
             | Self::ReplayFloor
-            | Self::AuditUnordered
             | Self::Outcome
             | Self::Intent
             | Self::Policy
@@ -505,7 +501,6 @@ impl Kind {
             | Self::Approval
             | Self::Replay
             | Self::ReplayFloor
-            | Self::AuditUnordered
             | Self::Outcome
             | Self::Policy
             | Self::Mark
@@ -595,7 +590,7 @@ pub(crate) fn prefix(kind: Kind, id: &[u8]) -> Key {
 pub struct Instance(pub u64);
 
 /// The sequence of a journal entry. The first entry has sequence 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sequence(pub u64);
 
 /// A durable entry of the restore journal.

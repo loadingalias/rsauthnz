@@ -60,12 +60,11 @@ again.
    account: the code is the proof, so a match of an email address cannot start a recovery.
 2. Read the code with `Code::parse(text)`, and call `rp.recovery_options(&mut store, &user, &code, now, &mut random)`.
    `user` is `account.user()`: the account, its user handle, and the names that the authenticator shows. The call bounds
-   only the length of the stored display name, so an account with a display name from before the [text
-   check](parser-limits.md#text-shown-to-a-person) still recovers. The call computes one keyed hash and makes one keyed
-   read. It refuses with `Error::Code` for each code that is not the code of the
-   account, also for an account with no code. It writes nothing. Send the options with `rsauthnz_http::json`. The
-   page runs `register({ options, finish, body })` of the [browser adapter](browser-adapter.md#register), with the
-   name and the code in `body`.
+   only the length of the stored display name ([The model](accounts.md#the-model)). It computes one keyed hash and
+   makes one keyed read. It refuses with `Error::Code` for each code that is not the code of the account, also for an
+   account with no code. It writes nothing. Send the options with `rsauthnz_http::json`. The page runs
+   `register({ options, finish, body })` of the [browser adapter](browser-adapter.md#register), with the name and the
+   code in `body`.
 3. The browser sends `credential.toJSON()`. Check the request with `site.json_change`, and read the body with
    `Response::parse`.
 4. Call `rp.recover(&mut store, &response, &sessions, methods, now, &mut random, &mut driver)`.
@@ -178,16 +177,6 @@ The cost class of `Code::parse` and `Attempt::propose` is `Parse`. The cost clas
 ([Admit rsauthnz work](admission.md)): one hash and one keyed read, which a flood of guesses pays for each
 attempt. Full recovery reads the code and the newest account revision. Its commit has fixed size for any number of sessions or CLIs.
 Keeping previous passkeys also reads their enrollment revision and one page of at most `CREDENTIALS_MAX` records. Issuing a code reads the current passkeys and the code record. The commit checks the revision of the fresh session.
-
-## Upgrade existing accounts
-
-Keep the passkey authority, relying party ID, and challenge key. Existing passkeys still work. A recovery code from an
-earlier revision of rsauthnz holds a digest under a recovery key, so it refuses with `Error::Code`: ask each user to
-make a new code.
-Clear an old session cookie on the next request and ask the user to sign in once. Ask each account CLI to enroll again.
-Restart pending registration and enrollment requests. Their earlier records did not bind the request to an account recovery number.
-A full recovery of an earlier revision left the records of the passkeys and provider links that it ended. They cannot
-sign in, and no commit deletes them.
 
 ## Support
 

@@ -3,9 +3,9 @@
 Several application servers can each run a commit driver on one store. Each server commits directly to the store,
 and no application service orders their writes. A server that starts or restarts leaves its peers serving.
 
-This page gives the setup, the behavior that changes when servers share a store, the recovery of a lost reply, the
-upgrade from the single-driver contract, and the cost of each shared operation. [Storage contract](storage.md) gives
-the primitives, and [The commit driver](restore.md#the-commit-driver) gives each effect of the driver.
+This page gives the setup, the behavior that changes when servers share a store, the recovery of a lost reply, and
+the cost of each shared operation. [Storage contract](storage.md) gives the primitives, and [The commit
+driver](restore.md#the-commit-driver) gives each effect of the driver.
 
 ## Start a server
 
@@ -31,6 +31,7 @@ The start reads the installed instance (`Store::instance`) and the replay floor:
 | The floor names the installed instance | Joins it with no write of an instance. Each peer keeps serving |
 | No instance yet, or no floor: a new store, or a store that lost its state | Activates a new instance (`Store::start`), reconciles, and publishes the floor |
 | The floor names an earlier instance: an activation or a restore did not finish | Activates a new instance, which fences the worker before it, and resumes its recorded recovery |
+| The mark record has the form of another revision of rsauthnz | Refuses with `Status::Refused(Error::Record)`. The revision that wrote the store still serves it. Make a development store again |
 
 Two starts during one recovery fence each other. Each one resumes from the durable progress of the other, so the
 recovery ends when the starts stop. After a restore of a snapshot, call `driver.restore(now)` on one server. Its new
@@ -94,33 +95,6 @@ operation. A status read never closes an operation, so only recovery gives a fre
 A closed operation never commits: each later copy of its commit finds the closure in the atomic commit check and
 gives `Outcome::Refused(transition::Error::Closed)`, whose recovery is `Restart`. A lookup of a closed operation gives
 `Lookup::Refused(transition::Error::Closed)`.
-
-## Upgrade from the single-driver contract
-
-A store that the single-driver contract wrote needs no migration. Its replay floor names its last instance.
-The new driver joins that instance and reserves its own identity for stamps.
-
-For a binding:
-
-1. Implement `Store::instance`: the installed number, with no write, or `Instance(0)` before the first start. A
-   stopped handle serves again after it ([Write a storage binding](storage-binding.md)).
-2. Stop only the handle of an error, unless the handles share one writer. A failed sync stops each handle.
-3. Run the conformance suite. The case `Servers` runs two drivers on two clones of the binding.
-
-For an application:
-
-1. Give `Driver::new` a random generator: `Driver::new(profile, limits, &mut random)`.
-2. Call `driver.allocate()` with no kind. Give `driver.allocate_after(Some(&previous))` the current version of a record
-   that a commit writes again. Write each stamp in a form with `Stamp::to_bytes` or `Stamp::to_cbor`.
-3. Expect a start to join: it writes no instance, and it reconciles only an activation.
-4. Map `transition::Error::Closed` to its recovery, `Restart`.
-5. Replace a fresh attempt after a missing receipt with `driver.recover(handle, now)`.
-
-## Upgrade to tagged account names
-
-The key of a [name record](accounts.md#the-model) and of a provider pair record holds an HMAC-SHA256 tag. A server from
-before the tag finds no such record, so it can give the name to a second account. Stop each earlier server before the
-first start of a new one. The new servers read both forms: a name gets the tag at its next rename.
 
 ## Cost of each shared operation
 

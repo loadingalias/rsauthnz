@@ -22,14 +22,13 @@ use rsauthnz::account::Name;
 use rsauthnz::auth::{Admission, Auth, Error};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::Custody;
-use rsauthnz::id::AuthorityVersion;
-use rsauthnz::passkey::{self, Assertion, Response};
+use rsauthnz::passkey::{Assertion, Response};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{IDENTIFIER_CHARS, Identifier, Opened};
 use rsauthnz::store::journal::Append;
 use rsauthnz::store::{
-    Commit, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed, Instance, Journal, JournalWrite, Kind,
-    Raise, Record, Sequence, Store,
+    Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Raise, Record,
+    Sequence, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Key, OperationId, Proposal};
@@ -489,50 +488,6 @@ fn a_sign_in_on_one_server_advances_a_passkey_that_the_other_server_wrote_last()
     get.sign_count = 1;
     ready(first.sign_in(Assertion::parse(&get.json()).expect("an assertion"), None)).expect("a sign-in at once");
     assert_eq!(version().compare(&written), Ok(core::cmp::Ordering::Greater));
-}
-
-/// The account records that `text` holds, one in each row: the key, the version, and the data in hexadecimal.
-fn rows(text: &str) -> Vec<(Key, Record)> {
-    let hex = |text: &str| -> Vec<u8> {
-        let digits = text.as_bytes().chunks(2);
-        digits
-            .map(|pair| u8::from_str_radix(str::from_utf8(pair).expect("ASCII"), 16).expect("hexadecimal"))
-            .collect()
-    };
-    let rows = text.lines().filter(|row| !row.starts_with('#'));
-    rows.map(|row| {
-        let parts: [&str; 3] = row.split(' ').collect::<Vec<_>>().try_into().expect("three parts");
-        let [key, version, data] = parts.map(hex);
-        let record = Record {
-            version: AuthorityVersion::new(rsauthnz::auth::authority(), &version).expect("a version"),
-            end: None,
-            data: data.into(),
-        };
-        (Key::new(&key).expect("a key"), record)
-    })
-    .collect()
-}
-
-/// Contract (A735): a server finds an account whose name record has the untagged digest of the earlier releases in its
-/// key. Nobody else takes its name, and its passkey signs in. A rename frees the name.
-#[test]
-fn an_account_from_before_the_key_of_the_names_keeps_its_name() {
-    let clock = Clock::new();
-    let mut store = memory(&clock);
-    let records = rows(include_str!("passkey/unkeyed.txt"));
-    assert_eq!(ready(store.install(&records)), Ok(Installed::Accepted));
-    // The seed 1 made the user handle of the records.
-    let auth = build(store, &Vault::default(), &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("a server");
-    clock.advance(10);
-    let taken = ready(auth.sign_up_options(&Name::new("alice").expect("a name")));
-    assert_eq!(taken.err(), Some(Error::Passkey(passkey::Error::Taken)));
-
-    let opened = sign_in(&auth, &Passkey::new(Algorithm::Ed25519, -8, 1), "alice");
-    let (access, account) = ready(auth.session(opened.session.identifier())).expect("the session");
-    let name = Name::new("alice@example.com").expect("a name");
-    ready(auth.rename_account(&access, &account, &name, "Alice")).expect("a rename");
-    assert!(ready(sign_up(&auth, "alice")), "the earlier name is free");
-    assert_eq!(user_id_of(&auth, "alice@example.com"), account.handle().to_bytes());
 }
 
 /// Contract (A735): the memory binding keeps the promises of an erasure.

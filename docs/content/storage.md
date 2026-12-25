@@ -178,7 +178,6 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Replay` | A consumed passkey challenge or the issuer and client digest of a completed logout ID until token expiry | `None` |
 | `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in and the charge of a budget read it as a dependency, and a replay insert reads it in its step | `None` |
 | `Audit` | The audit record of a commit. Its key is the position of the commit in the audit log: the store instance number and a number, 8 big-endian bytes each, then the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
-| `AuditUnordered` | The audit record of an earlier release, at its operation identity. No commit writes one, and expiry removes it | `None` |
 | `Outcome` | The outcome record of a commit. Its key is the operation identity ([Audit and outcome records](#audit-and-outcome-records)) | `None` |
 | `Intent` | An effect intent that the application did not end yet | `None` |
 | `Policy` | The current policy version of an owner ([Policy records](#policy-records)) | `None` |

@@ -1556,7 +1556,7 @@ impl Reference {
         let digest = crypto::sha256(&self.form());
         AuthorityVersion::new(
             authority.clone(),
-            &[&*self.serial.0.to_bytes(), digest.as_slice()].concat(),
+            &[self.serial.0.to_bytes().as_slice(), digest.as_slice()].concat(),
         )
         .expect("a coordinate of at most 48 bytes is valid")
     }

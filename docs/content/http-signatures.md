@@ -182,8 +182,9 @@ change the order of the fields, and change the case of their names. A proxy can 
 
 ## Errors
 
-`checked.accept(store)` returns `httpsig::AcceptError` on failure. When upgrading a caller, match `AcceptError::Refused(error)` for a confirmed refusal.
-Match `AcceptError::Unknown(cause)` when the binding failed. The store may have written the replay record. Refuse this request and run no application effect.
+`checked.accept(store)` returns `httpsig::AcceptError` on failure. `AcceptError::Refused(error)` is a confirmed refusal.
+`AcceptError::Unknown(cause)` shows that the binding failed, and the store can hold the replay record. Refuse the
+request and run no application effect.
 A standalone insert has no outcome record to look up. A separate application operation uses its own outcome identity.
 
 `Conflict` and `Full` have recovery `Restart`. A conflict describes only this insert attempt.

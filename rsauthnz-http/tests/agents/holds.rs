@@ -211,7 +211,7 @@ fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
     site.advance(DEADLINE_MAX.as_secs());
     let shop = Shop::new(site);
     // The digest of this operation sorts its entry after the entries of the later holds.
-    let open = shop.hold(83, "release-83", 10).expect("a hold");
+    let open = shop.hold(90, "release-90", 10).expect("a hold");
 
     let [earlier, version] = [1, 2].map(|n| AuthorityVersion::new(auth::authority(), &[n]).expect("a version"));
     let now = shop.site.now();

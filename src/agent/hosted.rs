@@ -171,8 +171,8 @@ impl Workload {
         Self::stored(issuer, subject).ok_or(Error::Workload)
     }
 
-    /// The workload of `issuer` and `subject` of a record, each within [`WORKLOAD_BYTES_MAX`]. A workload from before
-    /// the text check reads.
+    /// The workload of `issuer` and `subject` of a record, each within [`WORKLOAD_BYTES_MAX`]. The text check ran
+    /// before the write.
     pub(super) fn stored(issuer: &str, subject: &str) -> Option<Self> {
         let bounded = |text: &str| (1..=WORKLOAD_BYTES_MAX).contains(&text.len());
         (bounded(issuer) && bounded(subject)).then(|| Self {

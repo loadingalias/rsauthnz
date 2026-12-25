@@ -7,10 +7,9 @@ use core::mem;
 use core::time::Duration;
 
 use super::help::{Reserving, Settling};
-use super::record::{self, RestoreMark};
 use super::{
-    AlphaSource, Committing, Core, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing, Scanning,
-    Settled, Status, Writing, release, written,
+    Committing, Core, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing, Scanning, Settled, Status,
+    Writing, record, release, written,
 };
 use crate::event::Type;
 use crate::store::journal::{self, Body, History, Mark, Reads};
@@ -26,7 +25,6 @@ const STALE_PAGES: u32 = 64;
 pub(super) enum Begin {
     Start,
     Restore,
-    Reviewed(AlphaSource),
     /// The cut-over of an export: an activation that ends with the store closed.
     CutOver,
     /// An activation that opens a closed store.
@@ -38,16 +36,6 @@ pub(super) enum Begin {
         mark: Mark,
         head: Mark,
     },
-}
-
-impl Begin {
-    fn source(self) -> Option<AlphaSource> {
-        match self {
-            Self::Start | Self::CutOver | Self::Reopen => None,
-            Self::Restore | Self::Import { .. } => Some(AlphaSource::Snapshot),
-            Self::Reviewed(source) => Some(source),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -146,7 +134,6 @@ impl Start {
             phase: match begin {
                 Begin::Start => StartPhase::Installed,
                 Begin::Restore | Begin::CutOver | Begin::Reopen | Begin::Import { .. } => StartPhase::Instance,
-                Begin::Reviewed(_) => StartPhase::Mark,
             },
             owed: Vec::new(),
             reads: Reads::default(),
@@ -222,25 +209,22 @@ impl Start {
                     None => record::State::default(),
                     Some(record) => record::State::read(&record, core.limits).ok_or(Error::Record)?,
                 };
-                if matches!(self.begin, Begin::Reviewed(_)) && !core.record.ambiguous() {
-                    return Err(Error::Superseded);
-                }
                 // A start of a closed store refuses before it writes, so the export reads a store that no write
                 // changes. A restore keeps it closed. A reopen and the import of its export open it.
                 match (self.begin, core.record.closed) {
-                    (Begin::Start | Begin::Reviewed(_), Some(_)) => return Err(Error::Closed),
+                    (Begin::Start, Some(_)) => return Err(Error::Closed),
                     (Begin::Import { mark, .. }, closed) => {
                         (closed.is_some() && core.record.mark == mark).ok_or(Error::Record)?;
                         core.record.closed = None;
                     }
                     (Begin::Reopen, _) => core.record.closed = None,
-                    (Begin::Start | Begin::Reviewed(_) | Begin::Restore | Begin::CutOver, _) => {}
+                    (Begin::Start | Begin::Restore | Begin::CutOver, _) => {}
                 }
-                if self.joining && core.record.restore == RestoreMark::Instance(core.instance) {
+                if self.joining && core.record.restore == Some(core.instance) {
                     // The replay floor names the restore instance, so its recovery finished.
-                    core.record.restore = RestoreMark::Settled;
+                    core.record.restore = None;
                 }
-                self.phase = if self.joining && core.record.restore != RestoreMark::Settled {
+                self.phase = if self.joining && core.record.restore.is_some() {
                     // An unfinished recovery: activate a new instance, which resumes it.
                     self.joining = false;
                     StartPhase::Instance
@@ -256,20 +240,7 @@ impl Start {
             }
             StartPhase::Journal(refreshing) => refreshing.give(core, output),
             StartPhase::Intents(scanning) => scanning.give(core.limits, output),
-            StartPhase::Reads(reading) => {
-                if core.journal
-                    && core.record.ambiguous()
-                    && let (Some(key), Output::Read(record)) = (reading.keys.front(), &output)
-                    && let Some(sequence) = core.history.alpha_dispute(key, record.as_ref(), self.begin.source())?
-                {
-                    return Err(Error::AlphaReview {
-                        instance: core.instance,
-                        sequence,
-                    });
-                }
-                reading.give(output)
-            }
-            StartPhase::Recheck(reading) => reading.give(output),
+            StartPhase::Reads(reading) | StartPhase::Recheck(reading) => reading.give(output),
             StartPhase::Record(committing)
             | StartPhase::Apply(committing)
             | StartPhase::Release(committing)
@@ -384,7 +355,7 @@ impl Start {
                 }
                 StartPhase::Release(_) => {
                     if self.activation.is_some() {
-                        core.record.restore = RestoreMark::Instance(core.instance);
+                        core.record.restore = Some(core.instance);
                     }
                     if self.begin == Begin::CutOver {
                         core.record.closed = Some(core.instance);
@@ -395,7 +366,7 @@ impl Start {
                 StartPhase::Close(_) if core.record.closed.is_some() => return Err(Error::Closed),
                 StartPhase::Close(_) => self.open(core)?,
                 StartPhase::Open(_) => {
-                    core.record.restore = RestoreMark::Settled;
+                    core.record.restore = None;
                     StartPhase::Settle(Box::new(Settling::new(mem::take(&mut core.abandoned))))
                 }
                 // Each start takes a new identity, so no stamp of an earlier start or instance repeats.
@@ -411,49 +382,32 @@ impl Start {
         }
     }
 
-    /// Select ordinary reconciliation, a recorded restore, or the one-time alpha cleanup from durable evidence.
+    /// Reconcile, start a restore, or resume the recorded one.
     fn prepare(&mut self, core: &mut Core) -> Result<StartPhase, Error> {
-        if self
-            .floor
-            .is_some_and(|floor| core.record.restore == RestoreMark::Instance(floor.instance))
-        {
-            core.record.restore = RestoreMark::Settled;
+        if core.record.restore == self.floor.map(|floor| floor.instance) {
+            core.record.restore = None;
         }
         if !core.journal {
-            (core.record.restore == RestoreMark::Settled).ok_or(Error::Unsupported)?;
+            core.record.restore.is_none().ok_or(Error::Unsupported)?;
             return Self::close(core);
         }
-        let snapshot = self.begin.source() == Some(AlphaSource::Snapshot);
-        if !snapshot {
+        let restores = matches!(self.begin, Begin::Restore | Begin::Import { .. });
+        if !restores {
             self.check(core)?;
-            if core.record.restore == RestoreMark::Settled || self.begin == Begin::Reviewed(AlphaSource::Intact) {
+            if core.record.restore.is_none() {
                 return self.reconcile(core);
             }
         }
         let activation = journal::restore(&core.history, &self.reads)?;
-        let ambiguous = core.record.ambiguous();
-        if ambiguous
-            && !snapshot
-            && let Some(first) = activation.completions.first()
-        {
-            return Err(Error::AlphaReview {
-                instance: core.instance,
-                sequence: first.sequence,
-            });
+        let owed = activation.completions.iter().map(|completion| completion.sequence);
+        let owed = owed.collect();
+        self.activation = Some(activation);
+        if !restores {
+            return Ok(StartPhase::Apply(Committing::new(self.apply(core)?)));
         }
-        if snapshot || ambiguous {
-            core.record.restore = RestoreMark::Instance(core.instance);
-            core.record.owed = activation
-                .completions
-                .iter()
-                .map(|completion| completion.sequence)
-                .collect();
-            self.activation = Some(activation);
-            Ok(StartPhase::Record(core.marking()?))
-        } else {
-            self.activation = Some(activation);
-            Ok(StartPhase::Apply(Committing::new(self.apply(core)?)))
-        }
+        core.record.restore = Some(core.instance);
+        core.record.owed = owed;
+        Ok(StartPhase::Record(core.marking()?))
     }
 
     /// The reads of each key and outcome record that the rules read: those of the journal after the mark, those of
@@ -466,16 +420,9 @@ impl Start {
             .cloned()
             .chain([core.floor_key.clone()])
             .collect();
-        let mut outcomes = core.history.operations();
-        if self.begin == Begin::Reviewed(AlphaSource::Intact) {
-            outcomes.extend(
-                core.history
-                    .entries()
-                    .iter()
-                    .filter_map(|entry| matches!(entry.body, Body::End(_)).then_some(&entry.operation)),
-            );
-        }
-        let operations: Vec<OperationId> = outcomes
+        let operations: Vec<OperationId> = core
+            .history
+            .operations()
             .into_iter()
             .cloned()
             .chain(self.owed.iter().map(|owed| owed.operation.clone()))
@@ -596,19 +543,6 @@ impl Start {
             .map(|owed| (owed.operation.clone(), owed.anchors.clone()))
             .collect();
         let decision = journal::reconcile(&core.history, &self.reads, &candidates)?;
-        if self.begin == Begin::Reviewed(AlphaSource::Intact) {
-            let state = core.history.state()?;
-            for (operation, sequence) in &decision.voids {
-                let committed = self.reads.outcomes.get(operation).ok_or(journal::Error::Unread)?;
-                if *committed || state.acknowledges([operation]) {
-                    return Err(Error::AlphaReview {
-                        instance: core.instance,
-                        sequence: *sequence,
-                    });
-                }
-            }
-            core.record.restore = RestoreMark::Settled;
-        }
         let creations = decision
             .creations
             .into_iter()
@@ -626,7 +560,7 @@ impl Start {
     fn check(&self, core: &mut Core) -> Result<(), Error> {
         let state = core.history.state()?;
         (written(state) <= core.record.written).ok_or(Error::Restored)?;
-        if core.record.restore == RestoreMark::Settled {
+        if core.record.restore.is_none() {
             for anchor in state.anchors().filter(|anchor| anchor.end.is_none()) {
                 let held = self.reads.records.get(&anchor.key).is_some_and(Option::is_some);
                 (held || state.ends(&anchor.key, &anchor.version)?).ok_or(Error::Restored)?;

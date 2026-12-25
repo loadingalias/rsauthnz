@@ -15,11 +15,9 @@ use crate::store::{Instance, Kind, Record, Sequence, audit_record, floor_key};
 use crate::time::{Reading, ReadingSource};
 use crate::transition::{Audit, Key, OperationId, Proposal};
 
-/// The first item of the CBOR form of the mark record. Its number changes with the form.
-const FORM: &str = "rsauthnz.store.mark.3";
-/// The form before the closed state of a cut-over.
-const SECOND_FORM: &str = "rsauthnz.store.mark.2";
-const FIRST_FORM: &str = "rsauthnz.store.mark.1";
+/// The first item of the CBOR form of the mark record. A start refuses a store with another form, so raise the number
+/// with each record form that this version cannot read.
+const FORM: &str = "rsauthnz.store.mark.4";
 
 /// The action of the commit that writes the mark record.
 pub(super) const MARK: &str = "store.mark";
@@ -52,23 +50,15 @@ pub(super) fn bytes_max(limits: Limits) -> usize {
     limits.bytes.max(base.saturating_add(8).saturating_add(keys))
 }
 
-/// A current restore finishes when its replay floor names the same instance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RestoreMark {
-    Settled,
-    Instance(Instance),
-    /// The original alpha format recorded that a restore started. It kept that flag after cleanup.
-    Alpha,
-}
-
 /// The state of the mark record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct State {
     /// The version of the record, or `None` before its first write.
     pub(super) version: Option<AuthorityVersion>,
     /// The low-water mark of the store state.
     pub(crate) mark: Mark,
-    pub(super) restore: RestoreMark,
+    /// The instance of a restore that did not finish. It finishes when the replay floor names the same instance.
+    pub(super) restore: Option<Instance>,
     /// The number of this write of the record. After each write, the driver appends a floor entry of
     /// [`Kind::Mark`] with it, so a journal with a higher number shows a store state older than its journal.
     pub(super) written: u64,
@@ -81,64 +71,39 @@ pub(crate) struct State {
     pub(crate) closed: Option<Instance>,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            version: None,
-            mark: Mark::EMPTY,
-            restore: RestoreMark::Settled,
-            written: 0,
-            owed: Vec::new(),
-            floors: BTreeMap::new(),
-            closed: None,
-        }
-    }
-}
-
 /// The key of the mark record.
 pub(crate) fn mark_key() -> Key {
     Kind::Mark.key(&[]).expect("a key of one byte is valid")
 }
 
 impl State {
-    /// An empty alpha list can describe a settled store or an interrupted restore.
-    pub(super) fn ambiguous(&self) -> bool {
-        self.restore == RestoreMark::Alpha && self.owed.is_empty()
-    }
-
     /// The state of the stored mark record, or `None` for another form within `limits`.
     pub(crate) fn read(record: &Record, limits: Limits) -> Option<Self> {
         let Value::Array(items) = cbor::decode(&record.data, limits).ok()? else {
             return None;
         };
-        let (
-            [
-                Value::Text(form),
-                Value::Unsigned(sequence),
-                Value::Bytes(link),
-                phase,
-                Value::Unsigned(written),
-                Value::Array(owed),
-                Value::Array(floors),
-            ],
-            rest,
-        ) = items.split_first_chunk::<7>()?
+        let [
+            Value::Text(FORM),
+            Value::Unsigned(sequence),
+            Value::Bytes(link),
+            restore,
+            Value::Unsigned(written),
+            Value::Array(owed),
+            Value::Array(floors),
+            closed,
+        ] = items.as_slice()
         else {
             return None;
         };
-        let closed = match (*form, rest) {
-            (FORM, [Value::Null]) | (SECOND_FORM | FIRST_FORM, []) => None,
-            (FORM, [Value::Unsigned(instance)]) => Some(Instance(*instance)),
-            _ => return None,
+        let instance = |value: &Value<'_>| match value {
+            Value::Null => Some(None),
+            Value::Unsigned(instance) => Some(Some(Instance(*instance))),
+            _ => None,
         };
-        let restore = match (*form, phase) {
-            (FORM | SECOND_FORM, Value::Unsigned(instance)) => RestoreMark::Instance(Instance(*instance)),
-            (FORM | SECOND_FORM, Value::Null) | (FIRST_FORM, Value::Bool(false)) if owed.is_empty() => {
-                RestoreMark::Settled
-            }
-            (FIRST_FORM, Value::Bool(true)) => RestoreMark::Alpha,
-            _ => return None,
-        };
+        let (restore, closed) = (instance(restore)?, instance(closed)?);
+        if restore.is_none() && !owed.is_empty() {
+            return None;
+        }
         let owed = owed
             .iter()
             .map(|item| match item {
@@ -179,15 +144,12 @@ impl State {
     /// `None` when `limits` admit no dependency, when the form is longer than `limits.bytes`, or when the stored
     /// version is not a version of the driver. `self` takes the new version, so the next write follows this one.
     pub(super) fn write(&mut self, id: OperationId, now: Reading, limits: Limits) -> Option<Proposal> {
+        let instance = |value: Option<Instance>| value.map_or(Value::Null, |instance| Value::Unsigned(instance.0));
         let form = Value::Array(vec![
             Value::Text(FORM),
             Value::Unsigned(self.mark.sequence.0),
             Value::Bytes(&self.mark.link.0),
-            match self.restore {
-                RestoreMark::Settled => Value::Null,
-                RestoreMark::Instance(instance) => Value::Unsigned(instance.0),
-                RestoreMark::Alpha => return None,
-            },
+            instance(self.restore),
             Value::Unsigned(self.written),
             Value::Array(self.owed.iter().map(|sequence| Value::Unsigned(sequence.0)).collect()),
             Value::Array(
@@ -198,7 +160,7 @@ impl State {
                     })
                     .collect(),
             ),
-            self.closed.map_or(Value::Null, |instance| Value::Unsigned(instance.0)),
+            instance(self.closed),
         ]);
         // The driver reads the record back within `limits`, and `bytes_max` counts on it.
         let data = cbor::encode(&form, limits).ok()?;

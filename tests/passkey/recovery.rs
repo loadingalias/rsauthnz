@@ -14,7 +14,6 @@ use rsauthnz::passkey::{Error, Response, User, UserHandle};
 use rsauthnz::recovery::{Attempt, CODE_CHARS, Code, Methods};
 use rsauthnz::session::{self, Check, Identifier, Opened};
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
-use rsauthnz::store::journal::Role;
 use rsauthnz::store::{
     Commit, Declaration, Expiry, Insert, Inserted, Instance, Journal, Kind, Record, Sequence, Store,
 };
@@ -280,48 +279,6 @@ impl Store for Counting<'_> {
         self.ranges += 1;
         self.memory.range(prefix, after, limit).await
     }
-}
-
-#[test]
-fn upgrade_accepts_the_previous_passkey_at_its_original_key() {
-    let mut site = Site::new();
-    let mut lines = include_str!("upgrade.txt").lines().skip(1);
-    let audit = Audit {
-        actor: Principal::Human(alice()),
-        action: Id::new("acme", "import").unwrap(),
-        time: at(0),
-    };
-    let mut proposal = Proposal::new(
-        OperationId::new(b"restore-sample").unwrap(),
-        audit,
-        &Value::Null,
-        Limits::default(),
-    )
-    .unwrap();
-    let mut plan = Plan::default();
-    for row in lines.by_ref().take(2) {
-        let [key, version, end, data]: [&str; 4] = row.split_ascii_whitespace().collect::<Vec<_>>().try_into().unwrap();
-        let key = Key::new(&hex(key)).unwrap();
-        let end: u64 = end.parse().unwrap();
-        match Kind::of(&key).unwrap() {
-            Kind::Credential => plan.anchors.push((key.clone(), Role::SignIn(alice()))),
-            Kind::Session => (),
-            kind => panic!("unexpected fixture record {kind:?}"),
-        }
-        let version = AuthorityVersion::new(authority(), &hex(version)).unwrap();
-        let end = (end != 0).then_some(Duration::from_secs(end));
-        proposal
-            .write(key, None, version, end, hex(data).into_boxed_slice())
-            .unwrap();
-    }
-    assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
-    let cookie = lines.next().unwrap();
-    assert!(matches!(
-        Identifier::parse(cookie.as_bytes()),
-        Err(session::Error::Identifier)
-    ));
-    let first = Passkey::new(Algorithm::Ed25519, -8, 1);
-    assert_eq!(site.signed_in_with(&first, 21).evidence.method(), Method::Passkey);
 }
 
 #[test]

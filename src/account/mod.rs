@@ -735,26 +735,6 @@ impl Invitation {
     }
 }
 
-impl RelyingParty {
-    /// The two keys of a record of `kind` for `value`, a text that a person can guess: the key with the tag of the CBOR
-    /// form `[form, authority, relying party ID, value]`, and the key with the digest of that form. A record from before
-    /// the tag has the second key. No commit writes a new record there.
-    fn tagged(&self, kind: Kind, form: &str, value: &[u8]) -> [Key; 2] {
-        [self.tag(form, value), self.digest(form, value)].map(|hash| kind.hash_key(&hash))
-    }
-}
-
-/// The record at one of `keys`, the two keys of [`RelyingParty::tagged`], with its key, from one read. With no record, it
-/// gives the first key.
-async fn either<S: Store>(store: &mut S, keys: [Key; 2]) -> Result<(Key, Option<Record>), Failure<S::Error>> {
-    let [held, held_earlier] = store.read_keys(keys.each_ref()).await.map_err(Failure::Store)?;
-    let [key, earlier] = keys;
-    Ok(match (held, held_earlier) {
-        (None, Some(record)) => (earlier, Some(record)),
-        (held, _) => (key, held),
-    })
-}
-
 /// The hash at the end of `key`: the key of a name, of a provider pair, or of a provider link.
 fn key_hash(key: &Key) -> [u8; 32] {
     *key.as_bytes()

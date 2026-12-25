@@ -42,10 +42,7 @@ pub const PAIRING_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const PREFIX: &[u8; 5] = b"pair_";
 
 /// The record form of a pairing offer, and the domain of its key.
-const OFFER_FORM: &str = "rsauthnz.agent.pairing.1";
-
-/// The form of an offer with a first grant, or with null for none.
-const GRANT_OFFER_FORM: &str = "rsauthnz.agent.pairing.2";
+const OFFER_FORM: &str = "rsauthnz.agent.pairing.2";
 
 /// The domain of the operation identity of a pairing.
 const OPERATION_FORM: &str = "rsauthnz.agent.pairing.operation.1";
@@ -201,12 +198,7 @@ impl Agents {
         let mut proposal = self.proposal(OperationId::random(random), actor, OFFER, request, now)?;
         fresh.gate(&mut proposal)?;
         let grant = grant.map_or(Value::Null, Decided::form);
-        let data = cbor::form([
-            Value::Text(GRANT_OFFER_FORM),
-            owner.to_cbor(),
-            fresh.epoch.form(),
-            grant,
-        ]);
+        let data = cbor::form([Value::Text(OFFER_FORM), owner.to_cbor(), fresh.epoch.form(), grant]);
         let version = self.version(1, &crypto::sha256(&data));
         proposal.write(key.clone(), None, version.clone(), Some(end), data)?;
         proposal.prepare(Prepared::new(text, key, version))?;
@@ -333,18 +325,19 @@ fn offer_key(secret: &SecretBytes<32>, domain: &[u8], code: &PairingCode) -> Key
     Kind::AgentEnrollment.hash_key(&crypto::blake3_keyed(secret.as_bytes(), &[domain, code.0.as_bytes()]))
 }
 
-/// The owner and the account revision of the offer record `record`, `["rsauthnz.agent.pairing.1", owner, epoch]`, or
-/// `None` for another form within `limits`.
+/// The owner, the account revision, and the first grant of the offer record `record`, `["rsauthnz.agent.pairing.2",
+/// owner, epoch, first grant or null]`, or `None` for another form within `limits`.
 fn offer_parse(record: &Record, limits: Limits) -> Option<(Id<Human>, Epoch, Option<Decided>)> {
     let value = cbor::decode(&record.data, limits).ok()?;
     let Value::Array(items) = &value else {
         return None;
     };
-    let (owner, epoch, grant) = match items.as_slice() {
-        [Value::Text(OFFER_FORM), owner, epoch] => (owner, epoch, None),
-        [Value::Text(GRANT_OFFER_FORM), owner, epoch, Value::Null] => (owner, epoch, None),
-        [Value::Text(GRANT_OFFER_FORM), owner, epoch, grant] => (owner, epoch, Some(Decided::parse(grant, limits)?)),
-        _ => return None,
+    let [Value::Text(OFFER_FORM), owner, epoch, grant] = items.as_slice() else {
+        return None;
+    };
+    let grant = match grant {
+        Value::Null => None,
+        grant => Some(Decided::parse(grant, limits)?),
     };
     Some((Id::from_cbor(owner).ok()?, Epoch::parse(epoch)?, grant))
 }

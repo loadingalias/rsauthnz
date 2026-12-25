@@ -18,9 +18,9 @@ journey below and its commit. This page gives the explicit path, on the same mec
 - A **display name** and the **name of a passkey** show on pages, so each new one passes the [text
   check](parser-limits.md#text-shown-to-a-person): in NFC, with no bidirectional control or other character of the
   general category C. A sign-up, an invitation, a rename of the account, `set_display_name`, and a rename of a passkey
-  refuse another one with `Error::Name`. A stored display name
-  from before the check still reads. An added passkey and a recovery give the stored display name again, so they bound
-  only its length, and such an account still recovers.
+  refuse another one with `Error::Name`. The check applies one time, before the write. An added passkey and a recovery
+  give the stored display name again and bound only its length. Thus an account also recovers at a server with earlier
+  Unicode tables than the server that wrote the name.
 - The **directory** is in the store. Each account has one **name record** (`Kind::Name`), whose key holds a tag of
   the name, and one **account record** (`Kind::Account`), with the user handle, the name, and the display name. The tag
   is HMAC-SHA256 under the **key of the names** (`passkey::Keys::names`), which an `Auth` derives from its site secret.
@@ -55,8 +55,8 @@ journey below and its commit. This page gives the explicit path, on the same mec
 
 - `rp.find(&mut store, &name)` gives the `Account` whose name is `name`, or `None`, from two keyed reads.
 - `rp.account(&mut store, &account)` gives the `Account` of an account identifier, such as the account of a session,
-  from one keyed read. `None` is an account that is not in the directory, such as one of a store from before the
-  directory. `rename_account` refuses it with `Error::Account`.
+  from one keyed read. `None` is an account that is not in the directory. `rename_account` refuses it with
+  `Error::Account`.
 
 An `Account` gives its `account()`, its `handle()`, its `name()`, and its `display_name()`. `account.user()` gives the
 `User` of a ceremony of the account, such as an additional passkey or a recovery.
@@ -181,9 +181,6 @@ one operating system of a closed set. A field that names none gives `Client::UNK
 never the text of the field. On the explicit path, give the label to the ceremony input before its check:
 `passkey::Response::with_client`, `passkey::Assertion::with_client`, or `oidc::SignIn::with_client`.
 
-A passkey or a session of a record from before these fields has an unknown client, and a passkey has no times until
-its next sign-in. The page then names the passkey only "Passkey".
-
 ## Remove a passkey
 
 Call `rp.remove(&mut store, &fresh, &passkey, now, &mut random, &mut driver)` with a listed `passkey`, and submit
@@ -261,7 +258,7 @@ These places keep data of the account:
 
 | Place | Data | Until |
 | --- | --- | --- |
-| The [audit log](storage.md#audit-and-outcome-records), and the [receipts](receipts.md) that an auditor holds | The identifier of the account, and the grants of its agents. A record of an earlier release can also hold the name of an agent | The end of their retention |
+| The [audit log](storage.md#audit-and-outcome-records), and the [receipts](receipts.md) that an auditor holds | The identifier of the account, and the grants of its agents. | The end of their retention |
 | The [restore journal](restore.md#what-the-binding-keeps), and each snapshot of the store | Each record of the account from before the erasure | You delete them |
 | Open ceremonies, enrollments, and approvals | Names and public keys | Their deadline, at most 24 hours |
 | The [holds](grants.md#hold-a-budget-for-an-effect-in-your-store) of its agents | The identifiers of the account and of the agent, and the amount | Your settlement, and then the retention of the outcome records |

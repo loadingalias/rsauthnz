@@ -274,10 +274,8 @@ const EXTENSIONS: u8 = 0x80;
 /// The record forms.
 const PENDING_FORM: &str = "rsauthnz.passkey.registration.3";
 const SIGN_IN_FORM: &str = "rsauthnz.passkey.sign-in.1";
-/// The domain of the key of a credential record ([`crate::account::generation`]).
-pub(crate) const CREDENTIAL_FORM: &str = "rsauthnz.passkey.credential.2";
-/// The first item of the credential record form.
-const CREDENTIAL_RECORD_FORM: &str = "rsauthnz.passkey.credential.3";
+/// The credential record form, and the domain of the key of its record ([`crate::account::generation`]).
+pub(crate) const CREDENTIAL_FORM: &str = "rsauthnz.passkey.credential.3";
 /// The seconds of one day: a sign-in writes the day of its last use only when the day changes.
 const DAY_SECS: u64 = 24 * 60 * 60;
 
@@ -1609,15 +1607,13 @@ impl Credential {
         self.client
     }
 
-    /// The time of the registration, in whole seconds since the Unix epoch. Zero until the commit of the registration,
-    /// and for a passkey of a record from before the names of the account page.
+    /// The time of the registration, in whole seconds since the Unix epoch. Zero until the commit of the registration.
     #[must_use]
     pub const fn created(&self) -> Duration {
         self.created
     }
 
     /// The start of the day (UTC) of the last sign-in with the passkey, or of its registration, since the Unix epoch.
-    /// Zero for a passkey of a record from before the names of the account page, until its next sign-in.
     #[must_use]
     pub const fn used(&self) -> Duration {
         self.used
@@ -1649,7 +1645,7 @@ impl Credential {
             .cose
             .expect("each algorithm of the profile has a COSE identifier");
         cbor::form([
-            Value::Text(CREDENTIAL_RECORD_FORM),
+            Value::Text(CREDENTIAL_FORM),
             account.to_cbor(),
             Value::Bytes(&handle.0),
             Value::Bytes(&self.id),
@@ -2122,21 +2118,8 @@ impl<'a> Form<'a> {
         let Value::Array(items) = &form else {
             return Err(Error::Record);
         };
-        // A record of the earlier form, from before the names of the account page, has no AAGUID, no times, and no
-        // client label. A consumer of `main` can hold one, so it reads.
-        let (base, named) = match items.as_slice() {
-            [
-                Value::Text(CREDENTIAL_RECORD_FORM),
-                base @ ..,
-                Value::Bytes(aaguid),
-                Value::Unsigned(created),
-                Value::Unsigned(used),
-                Value::Unsigned(client),
-            ] => (base, Some((aaguid, *created, *used, *client))),
-            [Value::Text(CREDENTIAL_FORM), base @ ..] => (base, None),
-            _ => return Err(Error::Record),
-        };
         let [
+            Value::Text(CREDENTIAL_FORM),
             account,
             Value::Bytes(handle),
             Value::Bytes(id),
@@ -2147,16 +2130,13 @@ impl<'a> Form<'a> {
             Value::Bool(backup_state),
             Value::Unsigned(transports),
             Value::Text(name),
-        ] = base
+            Value::Bytes(aaguid),
+            Value::Unsigned(created),
+            Value::Unsigned(used),
+            Value::Unsigned(client),
+        ] = items.as_slice()
         else {
             return Err(Error::Record);
-        };
-        let (aaguid, created, used, client) = match named {
-            Some((aaguid, created, used, client)) => {
-                let aaguid = <[u8; 16]>::try_from(*aaguid).map_err(|_| Error::Record)?;
-                (aaguid, created, used, Client::from_number(client))
-            }
-            None => ([0; 16], 0, 0, Client::UNKNOWN),
         };
         name_length(name)?;
         Ok(Self {
@@ -2172,10 +2152,10 @@ impl<'a> Form<'a> {
             backup: backup(*backup_eligible, *backup_state).ok_or(Error::Record)?,
             transports: u8::try_from(*transports).map_err(|_| Error::Record)?,
             name,
-            aaguid,
-            created: Duration::from_secs(created),
-            used: Duration::from_secs(used),
-            client,
+            aaguid: <[u8; 16]>::try_from(*aaguid).map_err(|_| Error::Record)?,
+            created: Duration::from_secs(*created),
+            used: Duration::from_secs(*used),
+            client: Client::from_number(*client),
         })
     }
 
@@ -2316,8 +2296,8 @@ pub(crate) fn name_valid(name: &str) -> Result<(), Error> {
     text::check(name).map_err(|_| Error::Name)
 }
 
-/// Refuses a stored display name that is empty or longer than [`NAME_BYTES_MAX`]. A name from before the text check
-/// passes, so its account reads, adds a passkey, and recovers.
+/// Refuses a stored display name that is empty or longer than [`NAME_BYTES_MAX`]. The text check ran before the write.
+/// A server with earlier Unicode tables can refuse a character of the name, and the account still recovers there.
 pub(crate) fn name_bounded(name: &str) -> Result<(), Error> {
     (1..=NAME_BYTES_MAX).contains(&name.len()).ok_or(Error::Name)
 }

@@ -19,6 +19,7 @@ use authenticator::{Get, Passkey, Registration};
 use axum::body::{Body, Bytes};
 use http::{Request, StatusCode};
 use rsauthnz::crypto::Algorithm;
+use rsauthnz::session::IDENTIFIER_CHARS;
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
 use support::{Browser, Reply, Site, member};
@@ -121,11 +122,8 @@ async fn a_person_runs_each_step_of_the_journey_through_the_http_api() {
         .register(&mut laptop, ceremony, br#"{"name":"alice"}"#, &first)
         .await;
     assert!(laptop.cookie.is_none(), "a sign-up opens no session");
-    // An upgrade clears the earlier cookie. The user signs in once with the passkey already registered.
-    laptop.cookie = include_str!("../../../tests/passkey/upgrade.txt")
-        .lines()
-        .last()
-        .map(str::to_owned);
+    // A cookie that names no session clears. The user signs in once with the passkey already registered.
+    laptop.cookie = Some("A".repeat(IDENTIFIER_CHARS));
     assert_eq!(site.account(&mut laptop).await.status, StatusCode::FORBIDDEN);
     assert!(laptop.cookie.is_none());
     site.sign_in(&mut laptop, &first, handle).await;

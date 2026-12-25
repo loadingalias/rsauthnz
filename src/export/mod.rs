@@ -26,7 +26,7 @@
 //! at the destination too.
 //!
 //! The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742)) of bounded items. The first item
-//! names the format, [`FORMAT`]. A reader of a later release keeps each released format.
+//! names the format, [`FORMAT`], and an import refuses another one.
 //!
 //! A move from one memory binding to another:
 //!
@@ -146,10 +146,10 @@ use crate::time::Reading;
 use crate::transition::Key;
 
 /// The first item of the header of a stream. Its number changes with the form of the stream.
-pub const FORMAT: &str = "rsauthnz.export.5";
+pub const FORMAT: &str = "rsauthnz.export.6";
 
 /// The first item of the manifest, the bytes that the key of the source signs.
-const MANIFEST: &str = "rsauthnz.export.manifest.5";
+const MANIFEST: &str = "rsauthnz.export.manifest.6";
 
 /// The first item of an item of a record.
 const RECORD: &str = "record";
@@ -217,7 +217,6 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::Agent
         | Kind::Grant
         | Kind::ReplayFloor
-        | Kind::AuditUnordered
         | Kind::Audit
         | Kind::Outcome
         | Kind::Intent

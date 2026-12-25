@@ -112,10 +112,7 @@ pub const PAGE_MAX: usize = 64;
 const PAGE: NonZeroUsize = NonZeroUsize::new(PAGE_MAX).expect("the bound is not zero");
 
 /// The name of the record form, the domain of each digest, and the domain of the tags.
-const FORM: &str = "rsauthnz.session.2";
-/// The first item of the record form of a session family.
-const RECORD_FORM: &str = "rsauthnz.session.3";
-const PROVIDER_FORM: &str = "rsauthnz.session.4";
+const FORM: &str = "rsauthnz.session.5";
 
 /// The audit actions.
 const RENEW: &str = "session.renew";
@@ -577,7 +574,7 @@ impl Sessions {
         ])
     }
 
-    /// Version 3 ends with the client label. Version 4 adds the provider digests.
+    /// The record form: `[FORM, evidence, epoch, started, issued, tag, previous tag or null, client, provider or null]`.
     /// The two times are the starts of the family and generation in nanoseconds since the Unix epoch.
     fn record(
         &self,
@@ -589,8 +586,8 @@ impl Sessions {
         provider: Option<&Provider>,
     ) -> Result<Box<[u8]>, Error> {
         let nanos = |time: Duration| u64::try_from(time.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow));
-        let mut items = vec![
-            Value::Text(if provider.is_some() { PROVIDER_FORM } else { RECORD_FORM }),
+        let items = vec![
+            Value::Text(FORM),
             evidence.to_cbor(),
             epoch.form(),
             Value::Unsigned(nanos(started)?),
@@ -598,10 +595,8 @@ impl Sessions {
             Value::Bytes(tag),
             previous.map_or(Value::Null, |tag| Value::Bytes(tag)),
             Value::Unsigned(client.number()),
+            provider.map_or(Value::Null, Provider::form),
         ];
-        if let Some(provider) = provider {
-            items.push(provider.form());
-        }
         let data = cbor::encode(&Value::Array(items), self.limits).map_err(|_| Error::Record)?;
         Ok(data.into_boxed_slice())
     }
@@ -613,29 +608,23 @@ impl Sessions {
         let Value::Array(items) = &form else {
             return Err(Error::Record);
         };
-        // A record of the earlier form has no client label. A consumer of `main` can hold one until its family ends.
-        let (base, client, provider) = match items.as_slice() {
-            [Value::Text(PROVIDER_FORM), base @ .., Value::Unsigned(client), provider] => (
-                base,
-                Client::from_number(*client),
-                Some(Box::new(Provider::parse(provider)?)),
-            ),
-            [Value::Text(RECORD_FORM), base @ .., Value::Unsigned(client)] => {
-                (base, Client::from_number(*client), None)
-            }
-            [Value::Text(FORM), base @ ..] => (base, Client::UNKNOWN, None),
-            _ => return Err(Error::Record),
-        };
         let [
+            Value::Text(FORM),
             evidence,
             epoch,
             Value::Unsigned(started),
             Value::Unsigned(issued),
             Value::Bytes(tag),
             previous,
-        ] = base
+            Value::Unsigned(client),
+            provider,
+        ] = items.as_slice()
         else {
             return Err(Error::Record);
+        };
+        let provider = match provider {
+            Value::Null => None,
+            provider => Some(Box::new(Provider::parse(provider)?)),
         };
         let previous = match previous {
             Value::Null => None,
@@ -651,7 +640,7 @@ impl Sessions {
             key,
             version: record.version.clone(),
             evidence,
-            client,
+            client: Client::from_number(*client),
             provider,
             started,
             issued,

@@ -29,7 +29,7 @@
 //! | `POST /sessions/keys` | CBOR `[credential, proof]` of a backend | `application/octet-stream`: the assertion keys ([`Auth::backend_keys`]). Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /holds` | CBOR `[credential, proof, call]` of a backend | The hold, or `null`: the hold, the capture, the void, or the lookup of the hold of a budget for an operation of an agent ([`Auth::hold`]). The backend forwards the signed request of the agent as it received it, and its proof covers `call` ([`call_challenge`](rsauthnz::auth::call_challenge)). At most [`HOLD_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use (`null` for a passkey of a record from before these fields), whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
+//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the sessions of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
@@ -483,13 +483,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             None => item.member("provider").null()?,
         }
         item.member("client").str(&credential.client().to_string())?;
-        // A passkey of a record from before the names has no times until its next sign-in.
-        for (member, time) in [("created", credential.created()), ("used", credential.used())] {
-            match time.as_secs() {
-                0 => item.member(member).null()?,
-                secs => item.member(member).u64(secs)?,
-            }
-        }
+        item.member("created").u64(credential.created().as_secs())?;
+        item.member("used").u64(credential.used().as_secs())?;
         item.member("synced").bool(credential.backup() == Backup::BackedUp)
     }
 

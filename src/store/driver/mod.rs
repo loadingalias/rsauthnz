@@ -65,7 +65,6 @@ use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
 
-pub use super::journal::AlphaSource;
 use super::journal::{self, Anchor, Body, History, Mark, Reads};
 use super::{
     Commit, Declaration, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_key, outcome_of,
@@ -371,14 +370,6 @@ pub enum Error {
     Binding,
     /// A storage record has an invalid form or version.
     Record,
-    /// The alpha journal and primary need operator review at `sequence`. Admission stays closed.
-    /// Pass `instance` to [`Driver::resolve_alpha`] after verifying the origin of the primary.
-    AlphaReview {
-        /// The storage instance that fenced writes for this review.
-        instance: Instance,
-        /// The verified journal entry to inspect.
-        sequence: Sequence,
-    },
     /// The store state is older than its journal: a restore made it. Call [`Driver::restore`], not
     /// [`Driver::start`].
     Restored,
@@ -416,7 +407,6 @@ impl Recover for Error {
             | Self::Superseded
             | Self::Binding
             | Self::Record
-            | Self::AlphaReview { .. }
             | Self::Restored => Recovery::Refuse,
         }
     }
@@ -460,11 +450,6 @@ impl fmt::Display for Error {
             Self::Superseded => f.write_str("the storage instance or journal head changed"),
             Self::Binding => f.write_str("the binding gave an output that the driver did not ask for"),
             Self::Record => f.write_str("a storage record has an invalid form or version"),
-            Self::AlphaReview { instance, sequence } => write!(
-                f,
-                "review alpha journal entry {} for storage instance {} before opening admission",
-                sequence.0, instance.0
-            ),
             Self::Restored => f.write_str("the store state is older than its journal: call restore, not start"),
             Self::Closed => f.write_str("the cut-over of an export closed the store"),
             Self::Clock => f.write_str("the clock record of the binding is not ahead of the proposal: raise it again"),
@@ -485,18 +470,12 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    /// The bytes of the stamp: the clock, then the identity, each with the most significant byte first. A value of a
-    /// counter of an earlier form is a stamp with identity 0, and its bytes are the 8 bytes of its clock, so each
-    /// earlier key, version, and artifact stays valid.
+    /// The bytes of the stamp: the clock, then the identity, each with the most significant byte first.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn to_bytes(self) -> StampBytes {
-        let mut bytes = [0; 16];
-        let (clock, identity) = bytes.split_at_mut(8);
-        clock.copy_from_slice(&self.clock.to_be_bytes());
-        identity.copy_from_slice(&self.identity.to_be_bytes());
-        StampBytes(bytes, if self.identity == 0 { 8 } else { 16 })
+    pub fn to_bytes(self) -> [u8; 16] {
+        (u128::from(self.clock) << 64 | u128::from(self.identity)).to_be_bytes()
     }
 
     /// The version of a record of `owner` with the stamp as its coordinate.
@@ -504,7 +483,7 @@ impl Stamp {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn version(self, owner: Id<Authority>) -> AuthorityVersion {
-        AuthorityVersion::new(owner, &self.to_bytes()).expect("a coordinate of 8 or 16 bytes is valid")
+        AuthorityVersion::new(owner, &self.to_bytes()).expect("a coordinate of 16 bytes is valid")
     }
 
     /// Reads the bytes of a stamp ([`Stamp::to_bytes`]), or `None` for another form.
@@ -512,27 +491,22 @@ impl Stamp {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (clock, identity) = match bytes.split_first_chunk::<8>()? {
-            (clock, []) => (clock, 0),
-            (clock, identity) => (clock, u64::from_be_bytes(identity.try_into().ok()?)),
-        };
-        let stamp = Self {
+        let (clock, identity) = bytes.split_first_chunk()?;
+        Some(Self {
             clock: u64::from_be_bytes(*clock),
-            identity,
-        };
-        (bytes.len() == 8 || identity != 0).then_some(stamp)
+            identity: u64::from_be_bytes(identity.try_into().ok()?),
+        })
     }
 
-    /// The CBOR form of the stamp: the array `[clock, identity]`. A value of a counter of an earlier form is a stamp
-    /// with identity 0, and its form is the unsigned integer of its clock, so each earlier record encodes as it did.
+    /// The CBOR form of the stamp: the array `[clock, identity]`.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn to_cbor(self) -> cbor::Value<'static> {
-        match self.identity {
-            0 => cbor::Value::Unsigned(self.clock),
-            identity => cbor::Value::Array(vec![cbor::Value::Unsigned(self.clock), cbor::Value::Unsigned(identity)]),
-        }
+        cbor::Value::Array(vec![
+            cbor::Value::Unsigned(self.clock),
+            cbor::Value::Unsigned(self.identity),
+        ])
     }
 
     /// Reads the CBOR form of a stamp ([`Stamp::to_cbor`]), or `None` for another form.
@@ -540,20 +514,16 @@ impl Stamp {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn from_cbor(value: &cbor::Value<'_>) -> Option<Self> {
-        match value {
-            cbor::Value::Unsigned(clock) => Some(Self {
-                clock: *clock,
-                identity: 0,
-            }),
-            cbor::Value::Array(items) => match items.as_slice() {
-                [cbor::Value::Unsigned(clock), cbor::Value::Unsigned(identity @ 1..)] => Some(Self {
-                    clock: *clock,
-                    identity: *identity,
-                }),
-                _ => None,
-            },
-            _ => None,
-        }
+        let cbor::Value::Array(items) = value else {
+            return None;
+        };
+        let [cbor::Value::Unsigned(clock), cbor::Value::Unsigned(identity)] = items.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            clock: *clock,
+            identity: *identity,
+        })
     }
 }
 
@@ -687,30 +657,14 @@ fn latest(reading: Reading) -> Duration {
     reading.latest().unwrap_or_else(|_| reading.estimate())
 }
 
-/// The text of a stamp, as a JWT `jti` or a JSON member holds it: its clock, then a dot and its identity, or the clock
-/// alone for a value of an earlier form.
+/// The text of a stamp, as a JWT `jti` or a JSON member holds it: its clock, a dot, and its identity.
 impl fmt::Display for Stamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.identity {
-            0 => write!(f, "{}", self.clock),
-            identity => write!(f, "{}.{identity}", self.clock),
-        }
+        write!(f, "{}.{}", self.clock, self.identity)
     }
 }
 
-/// The bytes of a stamp ([`Stamp::to_bytes`]).
-#[derive(Clone, Copy, Debug)]
-pub struct StampBytes([u8; 16], usize);
-
-impl core::ops::Deref for StampBytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.0.get(..self.1).unwrap_or(&self.0)
-    }
-}
-
-/// The clock of a version: its count, as a stamp and a counter of an earlier form begin, or 0 for a shorter coordinate.
+/// The clock of a version: its count, as a stamp begins, or 0 for a shorter coordinate.
 fn clock(version: &AuthorityVersion) -> u64 {
     version.count().unwrap_or(0)
 }
@@ -896,23 +850,6 @@ impl Driver {
     /// Refuses a request after a cut-over closed the store.
     fn open(&self) -> Result<(), Error> {
         (self.core.status != Status::Refused(Error::Closed)).ok_or(Error::Closed)
-    }
-
-    /// Continue the alpha upgrade after an operator verifies the origin of this primary.
-    /// Use the instance from [`Error::AlphaReview`]. The driver checks the records again in that instance.
-    ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One activation in the fenced instance.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Superseded`] if this review has ended or another activation is scheduled.
-    /// Observe [`Driver::status`] after running the effects for the result of verification.
-    pub fn resolve_alpha(&mut self, instance: Instance, source: AlphaSource, now: Reading) -> Result<(), Error> {
-        let current = matches!(self.core.status, Status::Refused(Error::AlphaReview { instance: reviewed, .. }) if reviewed == instance);
-        let starting = self.queue.iter().any(|job| matches!(job.work, Work::Start(_)));
-        (current && !starting).ok_or(Error::Superseded)?;
-        self.begin(now, Begin::Reviewed(source));
-        Ok(())
     }
 
     fn begin(&mut self, now: Reading, begin: Begin) {

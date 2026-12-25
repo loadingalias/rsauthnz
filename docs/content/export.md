@@ -11,10 +11,8 @@ cut-over and the activation of the commit driver ([Move a store](#move-a-store))
 
 ## Before you start
 
-Use export version 4 at both ends. The signed manifest now counts provider session entries and logout progress.
-Import an older stream with its matching version before you upgrade.
-To move again, make a new export with version 4. Never edit the signed stream.
-
+- Run the same revision of rsauthnz at both ends. The first item of the stream names its format (`export::FORMAT`), and
+  an import of another format refuses with `Error::Form`.
 - The source and the destination bindings each keep a restore journal (`Restore::Journal`).
 - The destination binding implements `rsauthnz::store::Import`, and no start opened its store. The
   [memory binding](memory-binding.md) and the file binding of `examples/storage-binding` implement it.
@@ -297,13 +295,13 @@ The stream is a CBOR sequence ([RFC 8742](https://www.rfc-editor.org/rfc/rfc8742
 
 | Item | Form |
 | --- | --- |
-| Header | `["rsauthnz.export.5", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
+| Header | `["rsauthnz.export.6", authority, rp_id, [origin, …], generation, [sequence, link], public_key]`: the authority, the relying-party ID, the origin and each related origin, the instance of the cut-over, the low-water mark, and the public key of the manifest |
 | Record | `["record", key, version, end, data]`, with the end `[seconds, nanoseconds]` or null. The closed mark record comes first, then each record in key order |
 | Entry | `["entry", sequence, data]`: each journal entry after the low-water mark, in the order of the sequences |
 | Key | `["key", id, item, [encapsulation, ciphertext]]`: a custody key sealed to the recipient, or null in place of the array for a key that stays behind. `item` is 0 for a secret, else the number of the algorithm: 1 Ed25519, 2 ES256, 6 ML-DSA-65, 7 ML-DSA-65 + ECDSA P-256, 8 ML-DSA-65 + P-256, 9 SLH-DSA-SHA2-128s |
 | Last | `["signed", manifest, signature]` |
 
-The manifest is `["rsauthnz.export.manifest.5", authority, rp_id, [origin, …], generation, [sequence, link], head,
+The manifest is `["rsauthnz.export.manifest.6", authority, rp_id, [origin, …], generation, [sequence, link], head,
 time, [[kind, count, digest], …], [count, digest], [count, digest]]`. It names the values of the header again, the
 journal head, the latest time of the reading of the export, and the count and the SHA-256 digest of the items of each
 kind, of the journal entries, and of the keys. The key of the header signs it.

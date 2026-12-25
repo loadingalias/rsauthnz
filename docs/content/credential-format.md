@@ -87,7 +87,7 @@ The claims map holds these claims, and no others:
 | 4 | `exp` | `expires` | Whole seconds since the Unix epoch. The artifact is not valid at this time and after it |
 | 5 | `nbf` | `not_before` | Whole seconds since the Unix epoch. Only when `not_before` is set |
 | 6 | `iat` | (`Verified::issued()`) | The whole seconds of the reading at issuance |
-| 7 | `cti` | `serial` | The `Serial`: the 16 bytes of its stamp (`Stamp::to_bytes`). A serial of an earlier release has 8 bytes |
+| 7 | `cti` | `serial` | The `Serial`: the 16 bytes of its stamp (`Stamp::to_bytes`). |
 | 8 | `cnf` | (the key of `Verified::possession`) | A `COSE_Key` member (1) with its `alg`: an `AKP` key (`kty` 7) with `pub` for ML-DSA-65 and the composites, an `OKP` key (`kty` 1) with `crv` 6 and `x` for Ed25519, or an `EC2` key (`kty` 2) with `crv` 1, `x`, and `y` for ES256. Only in a credential. Or for a token that a DPoP key binds (`Draft::bound`), the `jkt` member (323): the 32-byte JWK SHA-256 thumbprint of that key |
 | -65537 | Subject | `subject` | The CBOR form of a `Principal`: `[kind, namespace, value]` |
 | -65538 | Owner | `subject` | The CBOR form of the `Id<Human>` that owns an agent. Only when the subject is an agent |

@@ -5,10 +5,9 @@
 //! as a name of the directory has:
 //!
 //! - The pair record ([`Kind::ProviderLink`]) holds the account and the scope of its user handle, at a key with a tag of
-//!   the pair under [`Keys::names`](crate::passkey::Keys::names), because a subject can be an email address. A record
-//!   from before the tag has a digest of the pair in its key, until its unlink. The pair is the owner of its turn, and
-//!   each link reads the absence of the record in its commit, so one pair names one account, also when two servers link
-//!   it at one time.
+//!   the pair under [`Keys::names`](crate::passkey::Keys::names), because a subject can be an email address. The pair is
+//!   the owner of its turn, and each link reads the absence of the record in its commit, so one pair names one account,
+//!   also when two servers link it at one time.
 //! - The account link ([`Kind::AccountLink`]) holds the issuer and the subject under the method generation of the
 //!   account, as its passkeys are. It is a sign-in method: the last-anchor check counts it, and a recovery that ends
 //!   the other sign-in methods ([`Methods::End`](crate::recovery::Methods::End)) ends it too.
@@ -33,7 +32,7 @@ use core::time::Duration;
 use rscrypto::ChaCha20Rng;
 
 use super::generation::{Current, Epoch};
-use super::{Fresh, either, key_hash};
+use super::{Fresh, key_hash};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::oidc::{self, Purpose};
@@ -522,8 +521,8 @@ impl RelyingParty {
     /// The pair record of the provider identity `subject` of `issuer`, and what it names.
     async fn pair<S: Store>(&self, store: &mut S, issuer: &str, subject: &str) -> Result<Pair, Failure<S::Error>> {
         let pair = cbor::form([Value::Text(issuer), Value::Text(subject)]);
-        let (key, record) = either(store, self.tagged(Kind::ProviderLink, PAIR_FORM, &pair)).await?;
-        let Some(record) = record else {
+        let key = Kind::ProviderLink.hash_key(&self.tag(PAIR_FORM, &pair));
+        let Some(record) = passkey::read(store, &key).await? else {
             let state = State::Free;
             return Ok(Pair { key, state });
         };
