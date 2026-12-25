@@ -69,6 +69,7 @@ const ENROLL: &str = "cli.enroll";
 const CHECK: &str = "cli.code";
 const APPROVE: &str = "cli.approve";
 const BIND: &str = "cli.bind";
+const DECLINE: &str = "cli.decline";
 const DISCONNECT: &str = "cli.disconnect";
 
 /// An enrollment request, as the approval page shows it to a signed-in human ([`Authority::request`]).
@@ -483,6 +484,39 @@ impl Authority {
             proposal.prepare(Prepared::new(redirect.as_bytes().to_vec(), key, version))?;
         }
         let checked = Checked::new(&proposal, Some(pending.loopback));
+        Ok((proposal, Plan::default(), checked))
+    }
+
+    /// Proposes the end of the request of `code` by the signed-in human of `access`, who declines it, also after an
+    /// approval. Then each check, poll, and finish of the request refuses with [`Error::Request`]. A decline needs no
+    /// fresh user verification, and it is also a check of `code`: a wrong code counts and ends nothing.
+    /// [`Checked::release`] of the accepted commit gives `Some(())` for a right code.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Self::request`], and its commit.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::request`].
+    pub async fn decline<S: Store>(
+        &self,
+        store: &mut S,
+        access: &Access,
+        code: &UserCode,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<(Proposal, Plan, Checked<()>), Failure<S::Error>> {
+        let account = access.session().account();
+        let (key, record, pending) = self.pending(store, code, now).await?;
+        if pending.check != *code.check() {
+            let proposal = self.check(key, &record, pending, account, false, now, random)?;
+            let checked = Checked::new(&proposal, None);
+            return Ok((proposal, Plan::default(), checked));
+        }
+        let request = Value::Bytes(key.as_bytes());
+        let mut proposal = self.proposal(OperationId::random(random), account, DECLINE, request, now)?;
+        access.gate(&mut proposal)?;
+        proposal.end(key, record.version)?;
+        let checked = Checked::new(&proposal, Some(()));
         Ok((proposal, Plan::default(), checked))
     }
 

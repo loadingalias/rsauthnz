@@ -92,6 +92,26 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(Some(loopback.redirect(&RedirectCode::from_bytes(code))))
     }
 
+    /// The end of the CLI request `code` by the account of `access`, who declines it. It needs no fresh user
+    /// verification. Then the request refuses each approval, and its CLI gets no credential.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the request and one commit.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::cli_request`].
+    pub async fn cli_decline(&self, access: &Access, code: &UserCode) -> Result<(), Error<<S as Store>::Error>> {
+        let loaded = self.verifiers()?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let (proposal, plan, checked) = loaded.cli.decline(store, access, code, now, random).await?;
+        let receipt = slot.commit(proposal, plan, now).await?;
+        checked
+            .release(&Outcome::Accepted(receipt))
+            .ok_or(Error::Outcome(Recovery::Restart))
+    }
+
     /// A new CLI request of the CLI `name` with the key `holder` (its encoded public key), and the loopback listener of
     /// the CLI if it has one. It gives the user code that the CLI shows to the person, and the device code that only
     /// the CLI keeps.

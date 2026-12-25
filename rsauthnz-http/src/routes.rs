@@ -46,6 +46,7 @@
 //! | `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 //! | `POST /cli/request` | `{"code":…}` | The CLI of the user code for the review: `{"name","account","accountId","fingerprint","loopback","approved"}` |
 //! | `POST /cli/approve` | `{"code":…,"accountId":…}` | `{}`, or `{"redirect":…}` for a loopback CLI. Needs a fresh user verification |
+//! | `POST /cli/decline` | `{"code":…}` | `{}`: the request ends |
 //! | `POST /cli/enroll` | CBOR `[name, holder, loopback or null]` | CBOR `[user code, device code]` |
 //! | `POST /cli/poll` | CBOR `[user code, device code, redirect code or null]` | CBOR null while it waits, or `[account, serial, account name]` |
 //! | `POST /cli/finish` | CBOR `[user code, device code, account, redirect code or null]` | CBOR bytes: the credential of the CLI, after the commit |
@@ -76,6 +77,7 @@
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
+//! | `GET /approvals` | | What waits for the decision of the account, each in the order of its end: `{"approvals":[…],"requests":[…]}`, with at most [`OWNER_PENDING_MAX`](rsauthnz::approval::OWNER_PENDING_MAX) items together. Each approval has the members of an operation of `POST /approvals/review`, and each request has the members of `POST /grant-requests/review` with no `"held"` |
 //! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type under the name of its field | `{"instance","expires","page"}` after the commit of the pending instance, with the address of the approval page for it ([`Auth::approval_page`]). Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
 //! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`. The identity of the instance is a capability for its status |
 //! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","action","resource","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
@@ -271,6 +273,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/recover/finish" => self.recover(&request).await,
             "/cli/request" => self.cli_request(&request).await,
             "/cli/approve" => self.cli_approve(&request).await,
+            "/cli/decline" => self.cli_decline(&request).await,
             "/cli/enroll" => self.cli_enroll(&request).await,
             "/cli/poll" => self.cli_poll(&request).await,
             "/cli/finish" => self.cli_finish(&request).await,
@@ -299,6 +302,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/oauth/authorization" => self.authorization(&request).await,
             "/oauth/approve" => self.approve_client(&request).await,
             "/oauth/deny" => self.deny_client(&request).await,
+            "/approvals" if get => self.approval_list(&request).await,
             "/approvals" => self.approval_request(&request).await,
             "/approvals/status" => self.approval_status(&request).await,
             "/approvals/review" => self.approval_review(&request).await,

@@ -189,6 +189,21 @@ of the operation. The routes need the issuer key and the authorization policy of
    operation from what the route executes, never from the text or the claim of the agent. A changed operation refuses
    with `Error::Approval(approval::Error::Operation)`.
 
+### List what waits for the owner
+
+A page of decisions needs no identity from an agent. `GET /approvals` gives each pending operation and each pending
+[grant request](grants.md#let-an-agent-ask-for-a-grant) of the agents of the signed-in account:
+
+```json
+{"approvals":[{"instance":"…","agent":"…","audience":"…","action":"…","resource":"…","operation":{…},"expires":1800000360}],
+ "requests":[{"request":"…","agent":"…","name":"…","reason":"…","deadline":1800003600,"expires":1800086400,"permissions":[…]}]}
+```
+
+Each kind is in the order of its end. Both kinds share the 16 slots of the owner, so the answer needs no page. An
+approval, a denial, or the end of an item removes it from the list. For the decision, open the review of the item:
+`approvalReview("?instance=" + instance)`, or `POST /grant-requests/review` with its `request`. In process, call
+`auth.approval_list(&access)`.
+
 The sections below give the same steps on the explicit path, with the store and the driver of your application.
 
 ## Ask for an approval
@@ -362,6 +377,7 @@ request with a valid operation of a type with that descriptor, give `Error::Form
 | `auth.approval_request(&scope, &operation).await` | The pending `Instance` after its commit, on the short path |
 | `auth.approval_review(&access, &ids).await` | `(Vec<Instance>, Set)`: each pending instance for its owner, the account of the session, and their set |
 | `auth.approval_approve(&access, &set, &assertion).await` | The `Approved` receipt of each approved instance after the commit of the approval by the owner |
+| `auth.approval_list(&access).await` | `(Vec<Instance>, Vec<Asked>)`: the pending instances and grant requests of the account, each in the order of its end |
 | `auth.approval_deny(&access, &ids).await` | The denial of each pending instance by the owner, the account of the session, after its commit |
 | `approvals.deny(store, &owner, &ids, now).await` | `(Proposal, Plan)`: the proposal that denies each pending instance, ends its slots, and starts the cool-down of its agent |
 | `auth.approval_status(&id).await`, `approvals.status(store, &id, now)` | `Status::Pending` or `Status::Approved`, or `Error::Denied` |

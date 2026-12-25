@@ -195,7 +195,7 @@ that permits it: `Auth::builder(…).authorization(policy)`. Then `invite(name)`
 ([Issue an invitation](accounts.md#issue-an-invitation)).
 
 A CLI of the account needs the issuer key of your server: `Auth::builder(…).issuer(custody)`. Then the person approves
-the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`
+the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`, or declines it with `cliDecline(code)`
 ([Enroll the CLI from a browser](cli.md#enroll-the-cli-from-a-browser)).
 
 ## Sign in with a provider

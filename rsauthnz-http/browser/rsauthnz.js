@@ -1,3 +1,5 @@
+// The guide "Use the browser adapter" gives the route and the answer of each call.
+
 /** Follow `recovery`. For "check", load the current state. Never repeat the request.
  * `status` is 0 without a response. `type` is the optional problem URI. */
 export class Problem extends Error {
@@ -96,10 +98,10 @@ export async function providerSignOut() {
   form.requestSubmit();
 }
 
-/** The account of this session, `{ rpId, userId, name, displayName }`, or `null`. */
+/** The account of this session, or `null`. */
 export const session = () => read("/session");
 
-/** The sessions of the account: `{ key, current, client, started, used }`, each time in Unix seconds. */
+/** The sessions of the account. Each time is in Unix seconds. */
 export const sessions = () => list("sessions");
 
 /** A different session needs a recent sign-in. */
@@ -206,20 +208,22 @@ export const activate = (invitation, { signal, consent } = {}) =>
 /** A new recovery code of the account, which ends the earlier one. Show it once. It needs a recent sign-in. */
 export const recoveryCode = async () => (await change("/recovery-code")).code;
 
-/** The CLI of the user code `code`: `{ name, account, accountId, fingerprint, loopback, approved }`. */
+/** The CLI of a user code. */
 export const cliRequest = (code) => change("/cli/request", { code });
 
 /** Approve the reviewed account after a recent sign-in. Follow `redirect` for a local CLI. */
 export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
 
-/** The agent of the user code `code`: `{ agent, workload, name, fingerprint, route, loopback, approved, created, ends,
- * account, accountId, grant }`. Show the verified `workload` first, and the `name` as the claim of the agent. */
+/** Ends the CLI request of a user code. */
+export const cliDecline = (code) => change("/cli/decline", { code });
+
+/** The agent of a user code. Show the verified `workload` first, and the `name` as the claim of the agent. */
 export const agentRequest = (code) => change("/agents/request", { code });
 
 /** Approve the reviewed account after a recent sign-in. Follow `redirect` to the agent. */
 export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
 
-/** Ends the agent request of the user code `code`. */
+/** Ends the agent request of a user code. */
 export const agentDecline = (code) => change("/agents/decline", { code });
 
 /** A new pairing code for an agent of the person. Show it once. It needs a recent sign-in. */
@@ -228,8 +232,7 @@ export const pairingCode = async () => (await change("/agents/offer")).code;
 /** Ends the agent `agent` and each of its grants. */
 export const revokeAgent = (agent) => change("/agents/revoke", { agent });
 
-/** The agents of the account: `{ agent, workload, name, fingerprint, route, created, grant }`, with `grant` `{ revision,
- * parent, permissions, allowance, deadline, issued, lastUse, spent }`, or null for no access. */
+/** The agents of the account, each with its `grant`, or null for no access. */
 export const agents = () => list("agents");
 
 /** Grants the agent `agent` the `permissions` `[{ resource, action, approval, budget }]` until the Date `deadline`.
@@ -259,8 +262,11 @@ export const denyClient = async (query = location.search) =>
 
 const seconds = (date) => Math.floor(date.getTime() / 1000);
 
-/** The pending approvals of the query of this page, `?instance=` once for each: `{ agent, expires, set, operations,
- * options }`. Render each field of each `operation` with its label, as text, before the approval. */
+/** What waits for the decision of this person: `{ approvals, requests }`. */
+export const approvals = () => read("/approvals");
+
+/** The pending approvals of the query of this page, `?instance=` once for each. Render each field of each `operation`
+ * with its label, as text, before the approval. */
 export const approvalReview = (query = location.search) => post("/approvals/review", { query }, undefined, "restart");
 
 /** Approves `review`, the answer of `approvalReview`, with one passkey: `{ instances }`. */

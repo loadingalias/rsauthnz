@@ -220,6 +220,58 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     assert_eq!(unknown.0, StatusCode::CONFLICT);
 }
 
+/// Contract: an owner finds each operation and each grant request that waits for their decision, with no identity from the
+/// agent, and with what the review of each one shows. Another account finds none. An approval, a denial, and the end
+/// of an operation each end its wait.
+#[test]
+fn an_owner_finds_each_decision_that_waits_and_only_those() {
+    let site = publishing("decisions");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let (mut bob, _) = site.signed_in("bob", &Passkey::new(Algorithm::Ed25519, -8, 2));
+    let key = AgentKey::new(9);
+    let (agent, credential) = site.granted(&mut alice, &key, PERMISSIONS);
+    site.advance(60);
+    let list = |browser: &mut Browser| site.send(browser, "GET", "/approvals", b"").1;
+    let nothing = r#"{"approvals":[],"requests":[]}"#;
+    assert_eq!(list(&mut alice), nothing);
+
+    let mut operations = Vec::new();
+    for release in 1..=3 {
+        let (_, asked) = site.ask(&key, &credential, publish(&release.to_string(), 0), release);
+        let review = format!(r#"{{"query":"?instance={}"}}"#, member(&asked, "instance"));
+        let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
+        let (_, operation) = reviewed.split_once(r#""operations":["#).expect("the operations");
+        let (operation, _) = operation.split_once(r#"],"options""#).expect("the options");
+        operations.push((operation.to_owned(), reviewed));
+        site.advance(1);
+    }
+    let ask = site.ask_body(&key, &agent, 4);
+    let (_, asked) = site.machine("/grant-requests", "application/json", ask.as_bytes());
+    let request = format!(r#"{{"request":"{}"}}"#, member(&asked, "request"));
+    let review = site.post(&mut alice, "/grant-requests/review", request.as_bytes());
+    let (asked, _) = review.split_once(r#","held""#).expect("the held permissions");
+    let [(first, reviewed), (second, _), (third, _)] = operations.as_slice() else {
+        panic!("three operations");
+    };
+    assert_eq!(
+        list(&mut alice),
+        format!(r#"{{"approvals":[{first},{second},{third}],"requests":[{asked}}}]}}"#)
+    );
+    assert_eq!(list(&mut bob), nothing);
+
+    let (approve, challenge) = approval(reviewed);
+    let assertion = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
+    site.post(&mut alice, &approve, &assertion);
+    site.post(&mut alice, "/grant-requests/deny", request.as_bytes());
+    assert_eq!(
+        list(&mut alice),
+        format!(r#"{{"approvals":[{second},{third}],"requests":[]}}"#)
+    );
+    site.advance(approval::LIFETIME_MAX.as_secs());
+    assert_eq!(list(&mut alice), nothing);
+}
+
 /// Contract: an approval page with no `/` at the start of its path would be on another host, and a query or a fragment in
 /// the path would hide the identity of the request. The site refuses each such path at its build.
 #[test]

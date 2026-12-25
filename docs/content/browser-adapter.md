@@ -65,6 +65,7 @@ With the route set, each journey is one call:
 | `recover(name, code)` | `/recover/options`, `/recover/finish` | A new passkey and a session. Each other passkey and session of the account ends, and the code too |
 | `cliRequest(code)` | `/cli/request` | The CLI of the user code, for the review: `{ name, account, accountId, fingerprint, loopback, approved }` |
 | `cliApprove(code, accountId)` | `/cli/approve` | The approval by the reviewed account. `{ redirect }` for a CLI that listens on this computer: send the browser there. Needs a fresh user verification |
+| `cliDecline(code)` | `/cli/decline` | The request of the user code ends |
 | `agentRequest(code)` | `/agents/request` | The agent of the user code, for the review: `{ agent, workload, name, fingerprint, route, loopback, approved, created, ends, account, accountId }`. Show the verified `workload` first, and the `name` as the claim of the agent |
 | `agentApprove(code, accountId)` | `/agents/approve` | The approval by the reviewed account: `{ redirect }` to the listener of the agent, or `{}`. Needs a fresh user verification |
 | `agentDecline(code)` | `/agents/decline` | The request of the user code ends |
@@ -76,6 +77,7 @@ With the route set, each journey is one call:
 | `authorization(query)` | `/oauth/authorization` | On the consent page: the OAuth request, `{ client, resource, requested }`, with `client` `{ id, name, described }`. Show the host `described` beside the name of a client of a metadata document. A request that is not valid sends the browser back to its client. `query` defaults to `location.search` |
 | `approveClient(permissions, deadline, query)` | `/oauth/approve` | The approval with the permissions that the person chose, then the browser goes to the client. Needs a fresh user verification |
 | `denyClient(query)` | `/oauth/deny` | The browser goes to the client with `access_denied` |
+| `approvals()` | `GET /approvals` | What [waits for the decision](operation-approval.md#list-what-waits-for-the-owner) of the person: `{ approvals, requests }`, or `null` with no session |
 | `approvalReview(query)` | `/approvals/review` | On the approval page: the pending instances of `query`, `?instance=` once for each, for their owner: `{ agent, expires, set, operations, options }`, with each operation `{ instance, audience, action, resource, operation, expires }`. `query` defaults to `location.search`. The [approval component](#show-an-approval-with-the-component) renders the card of each `operation`. A page that renders its own cards shows the title, and each field with its label and its value, as text |
 | `approvalApprove(review)` | `/approvals/approve` | The approval of the set of `review` with one passkey assertion and user verification, then `{ instances }`, each approved instance. An instance that ended before the approval gets none |
 | `approvalDeny(review)` | `/approvals/deny` | The denial of the set of `review`, then `{}`. Each new request of its agent refuses until the end of its cool-down |

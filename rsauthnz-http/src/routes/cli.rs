@@ -52,6 +52,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
         }
     }
 
+    /// The end of a CLI request by a person who does not want it.
+    pub(super) async fn cli_decline<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
+        let code = UserCode::parse(&code)?;
+        let (access, _) = self.cli_session(request).await?;
+        self.auth.cli_decline(&access, &code).await.map_err(problem)?;
+        Ok(done())
+    }
+
     /// A new CLI request: `[name, holder, loopback or null]` gives `[user code, device code]`.
     pub(super) async fn cli_enroll<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [Value::Text(name), Value::Bytes(holder), loopback] = input(request)? else {

@@ -50,9 +50,9 @@ On a site of the short path, the route set serves each step below. Give the cust
 `Auth::builder(…).issuer(custody)`. The build opens or makes the issuer key `auth::issuer_key(rp_id)` there, or the key of the
 latest rotation ([Rotate the issuer key](custody.md#rotate-the-issuer-key)), and opens the
 CLI authority `rsauthnz:cli`, whose owner and origin are
-`rsauthnz:site`, so a CLI proves each call for the audience `rsauthnz:site`. The page calls `cliRequest(code)` and
-`cliApprove(code, accountId)` of the [browser adapter](browser-adapter.md#the-short-path), and a route of the
-application admits a call with `auth.admit_cli(credential, proof, &call)` ([The route set](http-binding.md#the-route-set)).
+`rsauthnz:site`, so a CLI proves each call for the audience `rsauthnz:site`. The page calls `cliRequest(code)`, and
+then `cliApprove(code, accountId)` or `cliDecline(code)`, of the [browser adapter](browser-adapter.md#the-short-path). A
+route of the application admits a call with `auth.admit_cli(credential, proof, &call)` ([The route set](http-binding.md#the-route-set)).
 
 1. The CLI draws a key ID, and enrolls its key with
    `custody.enroll(id, Algorithm::MlDsa65EcdsaP256, random).await`.
@@ -71,6 +71,8 @@ application admits a call with `auth.admit_cli(credential, proof, &call)` ([The 
      human compares the fingerprint with the one on the screen of the CLI.
    - `None`: the code is wrong, or the commit did not accept. Show nothing of the request, and ask the human to give
      the code again. A wrong code counts against the bound.
+   A human who did not start the request declines it with `authority.decline(store, &access, &code, now, random)`, and
+   no fresh user verification. Commit it in the same way. Then the request ends, and its CLI gets no credential.
 5. Get fresh verification from the browser session. Allocate `serial` with `driver.allocate()`.
    Commit the proposal and plan from `authority.approve(store, &fresh, &code, Serial(serial), now, random)`.
    `checked.release(&outcome)` gives `Some(None)` when the approval committed, and `None` for a wrong code or another
@@ -304,6 +306,7 @@ zeroization, its recovery, and the isolation that the OS enforces.
 | `agent::UserCode::parse(text)`, `code.text()`, `agent::DeviceCode::from_bytes(bytes)`, `device.as_bytes()` | Both | The codes of a request, and their text and bytes |
 | `authority.request(store, &access, &code, now, random)` | Authority | `(Proposal, Plan, Checked<Request>)`. The `Request` of the approval page has `name`, `fingerprint`, `loopback`, `created`, `ends`, and `approved` |
 | `authority.approve(store, &fresh, &code, serial, now, random)` | Authority | `(Proposal, Plan, Checked<Option<Loopback>>)`: the approval by the account of `fresh`. For a loopback request, the receipt gives the 32 bytes of the `RedirectCode` |
+| `authority.decline(store, &access, &code, now, random)` | Authority | `(Proposal, Plan, Checked<()>)` that ends the request |
 | `checked.release(&outcome)` | Authority | The answer of a right code from the accepted commit of its check, also after a lookup. `None` for a wrong code and each other outcome |
 | `authority.poll(store, &code, &device, redirect, now)` | Authority | `Status::Waiting`, or `Status::Approved(id)` |
 | `authority.finish(store, &code, &device, redirect, &id.account, now)`, then `finish.finish(signature, operation)` | Authority | `(Proposal, Plan)`. The receipt gives the CLI credential |

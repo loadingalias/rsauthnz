@@ -189,16 +189,12 @@ pub fn router<S: Binding>(app: Arc<App<S>>) -> Router {
             page("text/html; charset=utf-8", include_str!("../www/cli.html")),
         )
         .route(
-            "/cli.js",
-            page("text/javascript; charset=utf-8", include_str!("../www/cli.js")),
+            "/request.js",
+            page("text/javascript; charset=utf-8", include_str!("../www/request.js")),
         )
         .route(
             rsauthnz_http::routes::AGENT_PAGE,
             page("text/html; charset=utf-8", include_str!("../www/agent.html")),
-        )
-        .route(
-            "/agent.js",
-            page("text/javascript; charset=utf-8", include_str!("../www/agent.js")),
         )
         .fallback(move |request: AxumRequest| {
             let app = Arc::clone(&app);

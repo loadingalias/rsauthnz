@@ -1,12 +1,12 @@
 //! The approval routes of the route set ([`rsauthnz::approval`]): the request of an agent for the approval of one
 //! operation and its status, and the review, the passkey approval, and the denial of a set of operations by the owner
 //! of the agent. The grant request of an agent with no credential, its status, and the review, the approval, and the
-//! denial of its owner.
+//! denial of its owner. The list of what waits for the decision of an owner.
 
 use http::Request;
 use rsauthnz::approval::{
-    self, Ask, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, Instance, InstanceId, Operation, PENDING_MAX, Set,
-    Status, Type,
+    self, Ask, Asked, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, Instance, InstanceId, Operation, PENDING_MAX,
+    Set, Status, Type,
 };
 use rsauthnz::auth;
 use rsauthnz::grant::Draft;
@@ -81,6 +81,25 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| place.object(|out| out.member("status").str(status)))
     }
 
+    /// What waits for the decision of the account of the session, each in the order of its end:
+    /// `{"approvals":[…],"requests":[…]}`, with the members of [`instance`] and of [`asked`].
+    pub(super) async fn approval_list<B>(&self, request: &Request<B>) -> Answer {
+        let (access, _) = self.session(request).await?;
+        let (instances, requests) = self.auth.approval_list(&access).await.map_err(problem)?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("approvals").array(|items| {
+                    let mut pending = instances.iter();
+                    pending.try_for_each(|pending| items.item().object(|out| instance(out, pending)))
+                })?;
+                out.member("requests").array(|items| {
+                    let mut pending = requests.iter();
+                    pending.try_for_each(|pending| items.item().object(|out| asked(out, pending)))
+                })
+            })
+        })
+    }
+
     /// The pending instances of the query of an approval page, `{"query":"?instance=…&instance=…"}`, for the review of
     /// their owner: each one that is still pending, its set, and the options of the passkey assertion over the challenge
     /// of the set.
@@ -100,17 +119,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 out.member("expires").u64(expires.as_secs())?;
                 out.member("set").str(&set.text())?;
                 out.member("operations").array(|items| {
-                    instances.iter().try_for_each(|instance| {
-                        let request = &instance.request;
-                        items.item().object(|out| {
-                            out.member("instance").str(&instance.id.text())?;
-                            out.member("audience").str(&request.audience.to_string())?;
-                            out.member("action").str(&request.action.to_string())?;
-                            out.member("resource").str(&request.resource.to_string())?;
-                            out.member("operation").object(|out| card(out, &request.operation))?;
-                            out.member("expires").u64(request.expires.as_secs())
-                        })
-                    })
+                    let mut pending = instances.iter();
+                    pending.try_for_each(|pending| items.item().object(|out| instance(out, pending)))
                 })?;
                 out.member("options").object(|options| {
                     options.member("challenge").base64url(&challenge)?;
@@ -182,17 +192,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
-        let (asked, held) = self.auth.grant_request_review(&access, &id).await.map_err(problem)?;
+        let (pending, held) = self.auth.grant_request_review(&access, &id).await.map_err(problem)?;
         reply(|place| {
             place.object(|out| {
-                out.member("request").str(&asked.id.text())?;
-                out.member("agent").str(&asked.agent.to_string())?;
-                out.member("name").str(&asked.name)?;
-                out.member("reason").str(&asked.reason)?;
-                out.member("deadline").u64(asked.deadline.as_secs())?;
-                out.member("expires").u64(asked.expires.as_secs())?;
-                out.member("permissions")
-                    .array(|items| permissions(items, &asked.permissions))?;
+                asked(out, &pending)?;
                 out.member("held").array(|items| permissions(items, &held))
             })
         })
@@ -238,6 +241,31 @@ impl<S: Store + Journal + Clone> Routes<S> {
             })
         })
     }
+}
+
+/// The members of a pending instance: `{"instance","agent","audience","action","resource","operation","expires"}`, with
+/// the [`card`] of its operation.
+fn instance(out: &mut json::Object<'_>, instance: &Instance) -> Result<(), json::Error> {
+    let request = &instance.request;
+    out.member("instance").str(&instance.id.text())?;
+    out.member("agent").str(&request.agent.to_string())?;
+    out.member("audience").str(&request.audience.to_string())?;
+    out.member("action").str(&request.action.to_string())?;
+    out.member("resource").str(&request.resource.to_string())?;
+    out.member("operation").object(|out| card(out, &request.operation))?;
+    out.member("expires").u64(request.expires.as_secs())
+}
+
+/// The members of a pending grant request: `{"request","agent","name","reason","deadline","expires","permissions"}`.
+fn asked(out: &mut json::Object<'_>, asked: &Asked) -> Result<(), json::Error> {
+    out.member("request").str(&asked.id.text())?;
+    out.member("agent").str(&asked.agent.to_string())?;
+    out.member("name").str(&asked.name)?;
+    out.member("reason").str(&asked.reason)?;
+    out.member("deadline").u64(asked.deadline.as_secs())?;
+    out.member("expires").u64(asked.expires.as_secs())?;
+    out.member("permissions")
+        .array(|items| permissions(items, &asked.permissions))
 }
 
 /// The identities of the instances of the query `query` of an approval page, `?instance=…` once for each. Another

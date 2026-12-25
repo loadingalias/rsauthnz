@@ -1,7 +1,8 @@
-//! The export and the erasure of an account by its owner (A735).
+//! The account of a person: its lists, its export, its erasure, and the CLI request that its owner declines.
 
 use rscrypto::Sha256;
 
+use rsauthnz::account::FRESH_MAX;
 use rsauthnz::local;
 
 use super::*;
@@ -187,4 +188,31 @@ fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore()
     ended(&restored);
     let (status, account) = restored.send(&mut bob, "GET", "/session", b"");
     assert_eq!(status, StatusCode::OK, "{account}");
+}
+
+/// Contract: a person ends the request of a CLI that they did not start, with its code and no fresh user verification.
+/// Then the CLI gets no account. A wrong code and a browser with no session end nothing.
+#[test]
+fn a_person_ends_a_cli_request_that_they_did_not_start() {
+    let site = Site::new("decline");
+    let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let auth = site.routes.auth();
+    let (code, device) = ready(auth.cli_enroll(&AgentKey::new(9).public, "laptop", None)).expect("a CLI request");
+    let device = DeviceCode::from_bytes((*device).try_into().expect("a device code of 32 bytes"));
+    site.advance(FRESH_MAX.as_secs() + 1);
+
+    let text = code.text();
+    let (locator, check) = text.split_once('-').expect("two groups");
+    let other = if check.starts_with('B') { "CCCC" } else { "BBBB" };
+    let decline = |browser: &mut Browser, code: &str| {
+        let body = format!(r#"{{"code":"{code}"}}"#);
+        site.send(browser, "POST", "/cli/decline", body.as_bytes()).1
+    };
+    assert_eq!(decline(&mut Browser::default(), &text), r#"{"recovery":"verify"}"#);
+    let wrong = format!("{locator}-{other}");
+    assert_eq!(decline(&mut alice, &wrong), r#"{"recovery":"restart"}"#);
+    assert_eq!(ready(auth.cli_poll(&code, &device, None)), Ok(None));
+    assert_eq!(decline(&mut alice, &text), "{}");
+    let ended = Err(auth::Error::Local(local::Error::Request));
+    assert_eq!(ready(auth.cli_poll(&code, &device, None)), ended);
 }

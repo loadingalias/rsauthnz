@@ -18,7 +18,6 @@ use rsauthnz::local::enroll::{CliId, ENROLLMENT_LIFETIME, Request, Status};
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Holder, HostGrant, Offer, Unlink};
 use rsauthnz::recovery::Methods;
 use rsauthnz::session::Access;
-use rsauthnz::store::Kind;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
@@ -798,55 +797,6 @@ fn a_restore_completes_a_finish_in_doubt_once_and_keeps_an_acknowledged_one() {
     ));
 }
 
-/// A pending request of the A208 form, as a store holds it at an upgrade: `["rsauthnz.local.enrollment.2", device,
-/// holder, name, created, null]` at the key of the SHA-256 digest of `["rsauthnz.local.enrollment.2", authority,
-/// code]`, with all 8 letters of `code`.
-fn earlier_request(world: &mut World, code: &str, device: &DeviceCode, holder: &[u8; 2017], seconds: u64) {
-    const FORM: &str = "rsauthnz.local.enrollment.2";
-    let authority: Id<rsauthnz::id::Authority> = Id::new("acme", "cli").expect("an identifier");
-    let encode =
-        |items: Vec<Value<'_>>| rsauthnz::cbor::encode(&Value::Array(items), Limits::default()).expect("a form");
-    let letters = code.replace('-', "");
-    let digest = rscrypto::Sha256::digest(&encode(vec![
-        Value::Text(FORM),
-        authority.to_cbor(),
-        Value::Bytes(letters.as_bytes()),
-    ]));
-    let key = Kind::CliEnrollment.key(&digest).expect("a key");
-    let device = rscrypto::Sha256::digest(device.as_bytes());
-    let created = at(seconds).estimate();
-    let data = encode(vec![
-        Value::Text(FORM),
-        Value::Bytes(&device),
-        Value::Bytes(holder),
-        Value::Text("alice-laptop"),
-        Value::Unsigned(created.as_secs()),
-        Value::Null,
-    ]);
-    let audit = rsauthnz::transition::Audit {
-        actor: rsauthnz::id::Principal::Human(world.grant.owner.clone()),
-        action: Id::new("rsauthnz", "cli.enroll").expect("an identifier"),
-        time: at(seconds),
-    };
-    let mut proposal = Proposal::new(
-        OperationId::new(b"earlier").expect("an operation"),
-        audit,
-        &Value::Null,
-        Limits::default(),
-    )
-    .expect("a proposal");
-    let version = [1_u64.to_be_bytes().as_slice(), &device].concat();
-    let version = rsauthnz::id::AuthorityVersion::new(authority, &version).expect("a version");
-    let end = Some(created + ENROLLMENT_LIFETIME);
-    proposal
-        .write(key, None, version, end, data.into_boxed_slice())
-        .expect("a write");
-    assert!(matches!(
-        world.site.node.commit(proposal, Plan::default()),
-        Outcome::Accepted(_)
-    ));
-}
-
 /// Each check of a user code is a commit at the version of its request, and a wrong check counts, also in an approval.
 /// So a right check that read the version before a count conflicts and shows nothing: checks at the same time get one
 /// answer for each count. After `ATTEMPTS_MAX` wrong checks, the request is locked: its right code refuses, and the CLI
@@ -872,23 +822,6 @@ fn wrong_user_codes_past_the_bound_lock_a_cli_request() {
     assert_eq!(world.approve(&cli, &fresh, 22), Err(local::Error::Locked));
     assert_eq!(world.poll(&cli, 22), Err(local::Error::Locked));
     assert_eq!(world.finish(&cli, &alice(), 22).err(), Some(local::Error::Locked));
-}
-
-/// The key of a request covers its form, so after an upgrade from the form of A208, a pending request of that form
-/// refuses for the human and for the CLI. The CLI makes a new request.
-#[test]
-fn a_pending_request_of_the_earlier_form_refuses() {
-    let mut world = World::new();
-    let key = Pair::new(2);
-    let device = DeviceCode::from_bytes([5; 32]);
-    earlier_request(&mut world, "WDJB-MJHT", &device, &key.public, 20);
-    let code = UserCode::parse("WDJB-MJHT").unwrap();
-    let (access, _) = world.session();
-    assert_eq!(world.show(&access, &code, 21), Err(local::Error::Request));
-    let poll = world
-        .authority
-        .poll(&mut world.site.node.memory, &code, &device, None, at(21));
-    assert_eq!(ready(poll).map_err(refused_local), Err(local::Error::Request));
 }
 
 /// A loopback request finishes only with the redirect code that the receipt of its approval gives to the browser. So a

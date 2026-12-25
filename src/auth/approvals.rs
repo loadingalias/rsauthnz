@@ -75,6 +75,22 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(instance)
     }
 
+    /// What waits for the decision of the account of `access`: the pending instances and the pending grant requests of its
+    /// agents, each in the order of its end ([`Approvals::list`]).
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The two reads of [`Approvals::list`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Approval`] for a record with no valid form, and [`Error::Store`] if a read fails.
+    pub async fn approval_list(
+        &self,
+        access: &Access,
+    ) -> Result<(Vec<Instance>, Vec<Asked>), Error<<S as Store>::Error>> {
+        let owner = access.session().account();
+        Ok(self.approvals().list(&mut self.store(), owner, self.now()).await?)
+    }
+
     /// The pending instances `ids` of one agent for the review of their owner, the account of `access`, and their set
     /// ([`Approvals::review`]). Show the card of each operation: the title of its type, and each field with its label
     /// and its value. Then ask for a passkey assertion with user verification over `set.challenge()`, and give

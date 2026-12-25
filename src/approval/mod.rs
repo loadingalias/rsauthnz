@@ -87,7 +87,7 @@ use crate::limits::Limits;
 use crate::passkey::{self, Assertion, RelyingParty};
 use crate::retire;
 use crate::store::driver::{Driver, Plan, Stamp};
-use crate::store::{Kind, READ_KEYS_MAX, Record, Store};
+use crate::store::{self, Kind, READ_KEYS_MAX, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Cause, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
@@ -866,6 +866,50 @@ impl Approvals {
         Ok((instances, set))
     }
 
+    /// The pending instances and the pending grant requests of `owner` at `now`, each in the order of its end: what waits
+    /// for the decision of the owner, across its agents. Show the card of each operation. For the challenge of an
+    /// approval, use [`Self::review`].
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of the [`OWNER_PENDING_MAX`] slots of the owner, and
+    /// one read of the records that they name.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a record with no valid form, [`Error::Time`] for a reading with no bound, and
+    /// [`Failure::Store`] if a read fails.
+    pub async fn list<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        now: Reading,
+    ) -> Result<(Vec<Instance>, Vec<Asked>), Failure<S::Error>> {
+        let latest = now.latest()?;
+        let slots = store.read_keys(self.owner_slots(owner).each_ref()).await;
+        let slots = slots.map_err(Failure::Store)?;
+        let named = slots.iter().flatten().map(|slot| slotted(&slot.data));
+        let keys = named.map(|id| Some(self.key(&id?))).collect::<Option<Vec<Key>>>();
+        let keys = keys.ok_or(Error::Record)?;
+        let records = store::read_many(store, &keys.iter().collect::<Vec<_>>()).await;
+        let (mut instances, mut requests) = (Vec::new(), Vec::new());
+        for record in records.map_err(Failure::Store)?.iter().flatten() {
+            if let Some(asked) = Asked::parse(&record.data, self.grants.limits) {
+                requests.push(asked);
+                continue;
+            }
+            match pending(record) {
+                Ok(instance) => instances.push(instance),
+                // An approved instance keeps its slots until its consumption.
+                Err(Error::Instance | Error::Denied) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        instances.retain(|instance| latest < instance.request.expires);
+        instances.sort_by_key(|instance| instance.request.expires);
+        requests.retain(|asked| latest < asked.expires);
+        requests.sort_by_key(|asked| asked.expires);
+        Ok((instances, requests))
+    }
+
     /// Proposes the approval of the set `set` of pending instances of one agent by its owner, with the passkey assertion
     /// `assertion` of the relying party `rp`, at `now`. In order: each instance that is still pending has the digest
     /// that the set names. The assertion is over the challenge of the set, of the origin of `rp`, by a passkey of the
@@ -1398,11 +1442,15 @@ impl Approvals {
             .await
             .map_err(Failure::Store)?;
         let slot = slot.ok_or(Error::Pending)?;
-        let slots = core::array::from_fn(|slot| self.slot_key(OWNER_SLOT_FORM, owner.to_cbor(), slot_index(slot)));
-        let owner_slot = free::<S, OWNER_PENDING_MAX>(store, slots, random)
+        let owner_slot = free(store, self.owner_slots(owner), random)
             .await
             .map_err(Failure::Store)?;
         Ok((slot, owner_slot.ok_or(Error::OwnerPending)?))
+    }
+
+    /// The key of each slot of `owner`.
+    fn owner_slots(&self, owner: &Id<Human>) -> [Key; OWNER_PENDING_MAX] {
+        core::array::from_fn(|slot| self.slot_key(OWNER_SLOT_FORM, owner.to_cbor(), slot_index(slot)))
     }
 
     /// The key of the cool-down record of `agent`: [`Kind::Approval`] with the SHA-256 digest of
@@ -1441,6 +1489,17 @@ fn pending(record: &Record) -> Result<Instance, Error> {
             Error::Record
         }
     })
+}
+
+/// The identity that the record `data` of a slot of an owner names.
+fn slotted(data: &[u8]) -> Option<InstanceId> {
+    let Ok(Value::Array(items)) = cbor::decode(data, Limits::FORM) else {
+        return None;
+    };
+    match items.as_slice() {
+        [Value::Text(OWNER_SLOT_FORM), Value::Bytes(id)] => Some(InstanceId((*id).try_into().ok()?)),
+        _ => None,
+    }
 }
 
 /// Whether `data` is the record of a denial.
