@@ -211,6 +211,7 @@ operation stays in doubt, so the client never starts it again as a new operation
 | `Full` | The replay record of a signature that the proposal writes does not fit the capacity of the store. Nothing committed: sign the request again later | `Restart` |
 | `Agent` | The actor of `Proposal::new` is an agent. Take the proposal from the scope of the request of the agent | `Refuse` |
 | `Closed` | Recovery closed the operation identity after a lost reply. The operation did not commit, and it never commits | `Restart` with a fresh identity |
+| `Voided` | The application [voided](grants.md#hold-a-budget-for-an-effect-in-your-store) the operation before its hold committed. The operation did not commit, and it never commits | `Refuse` |
 
 ## Limits
 

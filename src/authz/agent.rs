@@ -449,7 +449,8 @@ impl Granted {
     /// The deadline is `deadline` after the earliest time of `now`, at most [`grant::DEADLINE_MAX`]: take the hold
     /// right before the commit of the application, and [`grant::DEADLINE_DEFAULT`] is enough for one transaction. It
     /// is never after the end of the window or of the scope, and it is in whole seconds. Each effect then commits in its
-    /// window and before the grant deadline. The record of the hold ends with the window.
+    /// window and before the grant deadline. The proposal commits only before the deadline too, so a late copy of it
+    /// never holds. The record of the hold ends with the window.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -472,6 +473,7 @@ impl Granted {
         let deadline = Duration::from_secs(asked.min(end).min(self.deadline).as_secs());
         (deadline > now.latest()?).ok_or(Error::HoldDeadline)?;
         let mut proposal = self.propose(operation.clone(), request, now)?;
+        proposal.until(deadline);
         let hold = Hold {
             operation,
             agent: self.agent.clone(),

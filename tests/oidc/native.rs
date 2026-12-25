@@ -291,7 +291,7 @@ fn a_device_sign_up_commits_once_and_never_gives_fresh_verification() {
     auth.store().set_clock(at(40));
     assert!(matches!(
         ready(auth.device_poll(&mut second, Client::UNKNOWN)),
-        Err(SiteError::Outcome(rsauthnz::transition::Recovery::Refuse))
+        Err(SiteError::Transition(rsauthnz::transition::Error::Expired))
     ));
     assert_eq!(polls.load(Ordering::Relaxed), 2);
 }

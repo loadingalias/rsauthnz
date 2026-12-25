@@ -28,9 +28,14 @@ impl Grantor {
         (self.world.commit((proposal, Plan::default())), hold)
     }
 
-    /// The hold after the settlement `settle` of the hold of `name` at `seconds`, and its proposal, or none after an
-    /// earlier one.
-    fn settlement(&mut self, name: &str, settle: Settle, seconds: u64) -> Result<(Hold, Option<Proposal>), Error> {
+    /// The hold after the settlement `settle` of the hold of `name` at `seconds`, or none after a void of no hold, and its
+    /// proposal, or none after an earlier one.
+    fn settlement(
+        &mut self,
+        name: &str,
+        settle: Settle,
+        seconds: u64,
+    ) -> Result<(Option<Hold>, Option<Proposal>), Error> {
         let (store, operation) = (&mut self.world.site.node.memory, operation(name));
         let settled = hold::settle(store, &operation, settle, application(), at(seconds), Limits::default());
         ready(settled).map_err(refused)
@@ -46,7 +51,7 @@ impl Grantor {
                 "the settlement did not commit: {outcome:?}"
             );
         }
-        Ok(hold)
+        Ok(hold.expect("the hold of the settlement"))
     }
 
     /// The hold of `name` in the store.
@@ -163,6 +168,70 @@ fn a_capture_and_a_void_of_one_hold_settle_it_once() {
     );
     assert_eq!(grantor.settled("release-1", Settle::Capture, 43), Ok(captured));
     assert_eq!(grantor.spent(&access, 44).0.sum, 70);
+}
+
+/// Contract: the application can refuse an operation before its hold arrives, such as after a lost reply. The void
+/// closes the operation identity, so the late hold refuses and counts nothing. A repeated void commits nothing, and a
+/// capture refuses. With no void, a hold that arrives after its deadline refuses too.
+#[test]
+fn a_hold_that_arrives_after_its_void_or_its_deadline_counts_nothing() {
+    let mut grantor = Grantor::payer(pay(100, Window::Period(HOUR)), time(7200));
+    let (access, _) = grantor.world.session();
+    let scope = grantor.charged(60, 40).expect("a charge");
+    let hold = |name| {
+        scope
+            .hold(operation(name), Value::Null, DEADLINE_DEFAULT, at(40))
+            .expect("a hold")
+            .0
+    };
+    let (late, expired) = (hold("release-1"), hold("release-2"));
+
+    let (held, void) = grantor
+        .settlement("release-1", refusal("refusal:1"), 41)
+        .expect("a void");
+    assert_eq!(held, None);
+    let void = (void.expect("the closure of the operation"), Plan::default());
+    assert!(matches!(grantor.world.commit(void), Outcome::Accepted(_)));
+    assert!(matches!(
+        grantor.world.commit((late, Plan::default())),
+        Outcome::Refused(transition::Error::Voided)
+    ));
+    assert!(matches!(
+        grantor.settlement("release-1", refusal("refusal:1"), 42),
+        Ok((None, None))
+    ));
+    assert_eq!(
+        grantor.settlement("release-1", Settle::Capture, 42).err(),
+        Some(Error::NoHold)
+    );
+
+    // The deadline of the hold is 99, and the scope lasts longer.
+    grantor.world.site.node.memory.set_clock(at(100));
+    assert!(matches!(
+        grantor.world.commit((expired, Plan::default())),
+        Outcome::Refused(transition::Error::Expired)
+    ));
+    assert_eq!(grantor.spent(&access, 100).0.sum, 0);
+}
+
+/// Contract: a void that found no hold conflicts when the hold commits first, and the repeated void returns its amount.
+#[test]
+fn a_void_that_races_its_hold_conflicts_and_then_returns_the_amount() {
+    let mut grantor = Grantor::payer(pay(100, Window::Period(HOUR)), time(7200));
+    let (access, _) = grantor.world.session();
+    let scope = grantor.charged(60, 40).expect("a charge");
+    let (_, void) = grantor
+        .settlement("release-1", refusal("refusal:1"), 41)
+        .expect("a void");
+    assert!(matches!(
+        grantor.held(&scope, "release-1", DEADLINE_DEFAULT, 41).0,
+        Outcome::Accepted(_)
+    ));
+    let void = (void.expect("the closure of the operation"), Plan::default());
+    assert!(matches!(grantor.world.commit(void), Outcome::Conflict));
+    let voided = grantor.settled("release-1", refusal("refusal:1"), 42).expect("a void");
+    assert_eq!(voided.settlement, Settlement::Voided);
+    assert_eq!(grantor.spent(&access, 43).0.sum, 0);
 }
 
 /// Contract: the deadline fences only the commit of the application. A capture after the deadline settles the hold, as

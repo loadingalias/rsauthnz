@@ -302,20 +302,21 @@ charge, and the budget stays as strict as the effects.
    The `operation` identity is yours, and one identity holds once. `deadline` is `DEADLINE_DEFAULT` (60 seconds), or
    at most `DEADLINE_MAX` (300 seconds). The hold never ends after the window of the budget or the scope, and
    `hold.deadline` is the time since the Unix epoch, in whole seconds.
-3. In one transaction of your store, commit the effect only before `hold.deadline`, by your own clock with its bound.
-   Keep the facts of the hold in your receipt: `operation`, `agent`, `owner`, `revision`, `policy`, `approver`,
-   `unit`, `amount`, and `deadline`. The record of the hold ends with the window of the budget.
+3. In one transaction of your store, commit the effect only when `hold.settlement` is `Open`, and only before
+   `hold.deadline`, by your own clock with its bound. Keep the facts of the hold in your receipt: `operation`,
+   `agent`, `owner`, `revision`, `policy`, `approver`, `unit`, `amount`, and `deadline`. The record of the hold ends
+   with the window of the budget.
 4. If the effect cannot commit, commit a refusal instead, so the operation can never commit.
 5. Settle the hold: `auth.capture(&operation).await?` after the effect, or
    `auth.void(&operation, Refusal::new(reference)?).await?` after the refusal. `reference` names your refusal record,
-   in 1 to `REFUSAL_BYTES_MAX` (256) bytes. The audit of the void keeps it.
+   in 1 to `REFUSAL_BYTES_MAX` (256) bytes. The request binding of the void covers it.
 
 ```rust
 use rsauthnz::grant::{DEADLINE_DEFAULT, Refusal};
 
 auth.charge(&mut scope, &unit, cost).await?;
 let hold = auth.hold(&scope, operation.clone(), request, DEADLINE_DEFAULT).await?;
-// The application commits the release and its receipt before `hold.deadline`, or it commits a refusal.
+// For an open hold, the application commits the release and its receipt before `hold.deadline`, or it commits a refusal.
 if release_committed(&hold) {
     auth.capture(&operation).await?;
 } else {
@@ -327,8 +328,12 @@ if release_committed(&hold) {
 - **A settlement can be late.** The deadline fences only your commit. A capture or a void after the deadline settles
   the hold, while the window of its budget lives. So after a crash, capture the hold of each effect that committed,
   and void the hold of each operation that you refused.
+- **Void each operation that you refuse.** A hold can arrive late, or its reply can be lost. So void the operation
+  also when you do not know its hold. With no hold in the store, the void closes the operation identity and gives
+  `None`. A hold that arrives later counts nothing, and its `settlement` is `Voided`.
 - **A repeated call gives the first outcome.** A second `auth.hold`, `auth.capture`, or `auth.void` of one operation
-  gives the same hold. A capture after a void, or a void after a capture, refuses with `Error::Settled`.
+  gives the same hold with its current settlement. A capture after a void, or a void after a capture, refuses with
+  `Error::Settled`. Another request with the same identity refuses with `transition::Error::Reuse`.
 - **A lost reply is an unknown outcome.** `auth.hold_outcome(&operation).await?` gives the hold and its
   `settlement` (`Open`, `Captured`, or `Voided`), or `None`.
 - **No one settles, so it stays counted.** An open hold counts until the window ends.
@@ -352,7 +357,8 @@ memory store, each reply is `Pending`, also with no named hold.
 
 On the explicit path, `scope.hold(operation, request, deadline, now)` gives the proposal and the hold, and
 `grant::hold::settle(store, &operation, settle, actor, now, limits)` gives the hold after the settlement and its
-proposal, or no proposal after an earlier settlement. `grant::hold::read(store, &operation, limits)` reads a hold.
+proposal, or no proposal after an earlier settlement. After a void with no hold, it gives no hold.
+`grant::hold::read(store, &operation, limits)` reads a hold.
 
 #### Hold from a backend in another process
 
@@ -369,9 +375,9 @@ a request whose signed parts changed refuses.
    operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
 3. Sign a proof of possession with the key of the credential over `rsauthnz::auth::call_challenge(&call)`. The proof
    serves only that call.
-4. Send `[credential, proof, call]` as `application/cbor`. The answer is the hold as JSON, or `null` for a lookup of no
-   hold. Its `revision` is the text of the stamp of the grant revision: the clock, a dot, and the identity, such as
-   `"42.7"`.
+4. Send `[credential, proof, call]` as `application/cbor`. The answer is the hold as JSON, or `null` for a lookup or a
+   void of no hold. Its `revision` is the text of the stamp of the grant revision: the clock, a dot, and the
+   identity, such as `"42.7"`.
 
 ### Change a budget
 
@@ -578,7 +584,7 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Spent` | The cost is over the rest of the budget in its window. Nothing is charged | Refuse. The next window has the full limit, or the owner raises the limit |
 | `Error::Restored` | The window started at or before the replay floor of a restore, which can have lost charges of it | Refuse until the window ends |
 | `Error::HoldDeadline` | The deadline of a hold is over `DEADLINE_MAX`, or the window or the scope ends before the latest time of the reading | Ask for a shorter deadline, or hold in the next window |
-| `Error::NoHold` | The store holds no hold of the operation: none was taken, or the window of its budget ended | Refuse. A hold of an ended window has nothing left to settle |
+| `Error::NoHold` | A capture found no hold of the operation: none was taken, or the window of its budget ended. Or an operation that is not a hold has the identity | Refuse. A hold of an ended window has nothing left to settle |
 | `Error::Settled` | The hold was settled the other way: a capture after a void, or a void after a capture | Refuse. `auth.hold_outcome` gives the settlement |
 | `Error::Refusal` | The refusal of a void names no reference, or more than `REFUSAL_BYTES_MAX` bytes | Give the reference of the refusal that the application committed |
 | `Error::NotEnrolled` | The store holds no identity of the agent, or the agent has another owner | Refuse |

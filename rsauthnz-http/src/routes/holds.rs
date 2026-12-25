@@ -29,7 +29,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///   of `unit` until `deadline` seconds after now. The check of the request takes its replay record.
     /// - `["capture", operation]`, `["void", operation, refusal]`, and `["lookup", operation]`.
     ///
-    /// The answer is the hold, or `null` for a lookup of no hold.
+    /// The answer is the hold, or `null` for a lookup or a void of no hold ([`rsauthnz::auth::Auth::void`]).
     pub(super) async fn holds<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let mut limits = Limits::default();
         limits.bytes = HOLD_BYTES_MAX;
@@ -83,7 +83,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             [Value::Text("capture"), held] => Some(self.auth.capture(&operation(held)?).await.map_err(problem)?),
             [Value::Text("void"), held, Value::Bytes(refusal)] => {
                 let refusal = Refusal::new(refusal).map_err(|_| refuse())?;
-                Some(self.auth.void(&operation(held)?, refusal).await.map_err(problem)?)
+                self.auth.void(&operation(held)?, refusal).await.map_err(problem)?
             }
             [Value::Text("lookup"), held] => self.auth.hold_outcome(&operation(held)?).await.map_err(problem)?,
             _ => return Err(refuse()),

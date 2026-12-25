@@ -7,6 +7,10 @@
 //! refusal, so that the operation can never commit. Then it settles the hold ([`settle`]): a capture makes the hold a
 //! charge, and a void, with the refusal as its evidence, returns its amount. A hold that no one settles stays counted.
 //!
+//! The reply of a hold can be lost, so the application can refuse an operation whose hold the store does not have, or
+//! does not have yet. A void then closes the operation identity, as a recovery of the commit driver does
+//! (`models/outcome-resolution`), so a late hold of the operation never commits.
+//!
 //! The deadline fences only the commit of the application. A capture or a void settles the hold at each time while
 //! its record lives, which is as long as the window of its budget: a settlement after a crash captures the hold of an
 //! effect that committed before the deadline. The record of a hold ([`Kind::Hold`]) holds the facts that a receipt of
@@ -31,7 +35,7 @@ use crate::limits::Limits;
 use crate::store::driver::{Stamp, record};
 use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, Dependency, Key, OperationId, Proposal};
+use crate::transition::{Audit, CLOSED, Dependency, Key, OperationId, Proposal, VOIDED};
 
 /// The deadline of a hold when the application states none.
 pub const DEADLINE_DEFAULT: Duration = Duration::from_secs(60);
@@ -58,7 +62,7 @@ pub enum Settlement {
     Open,
     /// The application committed the effect, and the hold is a charge.
     Captured,
-    /// The application committed a refusal, and the void returned the amount.
+    /// The application committed a refusal, so the hold counts nothing.
     Voided,
 }
 
@@ -83,7 +87,7 @@ impl Settlement {
 
 /// The evidence of a void: the statement of the application that it committed the refusal of the operation, so the
 /// operation can never commit. The reference names that refusal in the store of the application, such as the key of its
-/// outcome record. The audit of the void keeps it.
+/// outcome record. The request binding of the void covers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(Box<[u8]>);
 
@@ -356,6 +360,10 @@ pub enum Settle {
 
 /// The settlement of the hold of `operation` by `actor`, the application: a capture, or a void with its refusal.
 ///
+/// A void of an operation with no hold closes the operation identity, so a later hold of it refuses with
+/// [`transition::Error::Voided`](crate::transition::Error::Voided). The closure lasts for the outcome retention of the
+/// store, and at least for [`DEADLINE_MAX`], the longest time that a copy of the hold can still commit.
+///
 /// The proposal reads the record of the hold at its version, writes its settlement, ends its index entry, and ends at
 /// the end of the record, so a settlement after the end of the window refuses. A void also reads the record of the
 /// window at its version, or
@@ -363,16 +371,17 @@ pub enum Settle {
 /// `actor`, and its request is `[operation, reference]`, with the reference of the refusal of a void: the operation
 /// links it to the audit of the hold, which names the agent and the owner.
 ///
-/// It gives the hold after the settlement, and the proposal to commit on a driver. After a settlement of the same kind
-/// that committed before, it gives the hold as it is and no proposal, so nothing commits again. A settlement of the
-/// other kind refuses.
+/// It gives the hold after the settlement, or `None` after a void of no hold, and the proposal to commit on a driver.
+/// After a settlement of the same kind that committed before, it gives the same hold and no proposal, so nothing commits
+/// again. A settlement of the other kind refuses.
 ///
 /// Cost class: [`Verify`](crate::limits::Class::Verify). Two reads.
 ///
 /// # Errors
 ///
-/// [`Error::NoHold`] when the store holds no hold of the operation, [`Error::Settled`] after a settlement of the other
-/// kind, [`Error::Record`] for a record with no valid form, [`Error::Transition`] for an actor that is an agent, and
+/// [`Error::NoHold`] for a capture when the store holds no hold of the operation, and for a void when another operation
+/// has the identity. [`Error::Settled`] after a settlement of the other kind, [`Error::Record`] for a record with no
+/// valid form, [`Error::Transition`] for an actor that is an agent, [`Error::Time`] if `now` has no bound, and
 /// [`Failure::Store`] if a read fails.
 pub async fn settle<S: Store>(
     store: &mut S,
@@ -381,29 +390,40 @@ pub async fn settle<S: Store>(
     actor: Principal,
     now: Reading,
     limits: Limits,
-) -> Result<(Hold, Option<Proposal>), Failure<S::Error>> {
+) -> Result<(Option<Hold>, Option<Proposal>), Failure<S::Error>> {
     let key = key(operation);
-    let [record] = store.read_keys([&key]).await.map_err(Failure::Store)?;
-    let record = record.ok_or(Error::NoHold)?;
-    let held = Held::read(&record, limits)?;
-    let (settlement, action) = match &settle {
-        Settle::Capture => (Settlement::Captured, "hold.capture"),
-        Settle::Void(_) => (Settlement::Voided, "hold.void"),
+    // The hold and its outcome commit together, so one read of both shows whether a hold committed.
+    let [record, outcome] = store
+        .read_keys([&key, &store::outcome_key(operation)])
+        .await
+        .map_err(Failure::Store)?;
+    let (settlement, action, reference) = match &settle {
+        Settle::Capture => (Settlement::Captured, "hold.capture", Value::Null),
+        Settle::Void(refusal) => (Settlement::Voided, "hold.void", Value::Bytes(refusal.reference())),
     };
+    let request = Value::Array(vec![Value::Bytes(operation.as_bytes()), reference]);
+    let audit = Audit::of(actor, action, now);
+    let mut proposal = Proposal::new(settlement_id(operation, action), audit, &request, limits)?;
+    let Some(record) = record else {
+        return match outcome {
+            _ if settlement == Settlement::Captured => Err(Error::NoHold.into()),
+            None => {
+                let retention = store.declaration().retention.outcome.max(DEADLINE_MAX);
+                proposal.close(operation, VOIDED, Some(now.latest()?.saturating_add(retention)));
+                Ok((None, Some(proposal)))
+            }
+            // An earlier void, or a recovery after a lost reply, closed the operation.
+            Some(outcome) if *outcome.data == VOIDED || *outcome.data == CLOSED => Ok((None, None)),
+            Some(_) => Err(Error::NoHold.into()),
+        };
+    };
+    let held = Held::read(&record, limits)?;
     match held.hold.settlement {
         Settlement::Open => {}
-        done if done == settlement => return Ok((held.hold, None)),
+        done if done == settlement => return Ok((Some(held.hold), None)),
         _ => return Err(Error::Settled.into()),
     }
     let end = record.end.ok_or(Error::Record)?;
-    let reference = match &settle {
-        Settle::Capture => Value::Null,
-        Settle::Void(refusal) => Value::Bytes(refusal.reference()),
-    };
-    let request = Value::Array(vec![Value::Bytes(operation.as_bytes()), reference]);
-    let id = settlement_id(operation, action);
-    let audit = Audit::of(actor, action, now);
-    let mut proposal = Proposal::new(id, audit, &request, limits)?;
     let writes = writes(&record)?;
     let mut hold = held.hold.clone();
     hold.settlement = settlement;
@@ -441,7 +461,7 @@ pub async fn settle<S: Store>(
         }
     }
     proposal.until(end);
-    Ok((hold, Some(proposal)))
+    Ok((Some(hold), Some(proposal)))
 }
 
 /// The number of writes of a hold record: the coordinate of its version.

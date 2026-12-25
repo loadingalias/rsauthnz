@@ -67,12 +67,16 @@ use rscrypto::ChaCha20Rng;
 
 pub use super::journal::AlphaSource;
 use super::journal::{self, Anchor, Body, History, Mark, Reads};
-use super::{Commit, Declaration, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_of};
+use super::{
+    Commit, Declaration, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_key, outcome_of,
+};
 use crate::cbor;
 use crate::id::{Authority, AuthorityVersion, Id};
 use crate::limits::{Limit, Limits};
 use crate::time::Reading;
-use crate::transition::{self, Intent, Key, Operation, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
+use crate::transition::{
+    self, CLOSED, Intent, Key, Operation, OperationId, Outcome, Proposal, Receipt, Recover, Recovery,
+};
 use advance::Advance;
 use commit::Submitted;
 use help::{Looking, Recovering};
@@ -657,7 +661,7 @@ impl Core {
     fn closure(&mut self, operation: &OperationId) -> Proposal {
         let id = self.operation();
         let mut proposal = record::proposal(id, record::CLOSE, self.now, self.limits);
-        proposal.close(operation);
+        proposal.close(operation, CLOSED, None);
         proposal
     }
 }
@@ -681,13 +685,6 @@ fn earliest(reading: Reading) -> Duration {
 /// The latest time of `reading`, or its estimate when its bound is unknown, as for [`earliest`].
 fn latest(reading: Reading) -> Duration {
     reading.latest().unwrap_or_else(|_| reading.estimate())
-}
-
-/// The key of the outcome record of `operation`.
-fn outcome_key(operation: &OperationId) -> Key {
-    Kind::Outcome
-        .key(operation.as_bytes())
-        .expect("an operation identity of at most 64 bytes makes a valid key")
 }
 
 /// The text of a stamp, as a JWT `jti` or a JSON member holds it: its clock, then a dot and its identity, or the clock

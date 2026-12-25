@@ -5,12 +5,13 @@ use core::time::Duration;
 use super::{Auth, Error, site_id};
 use crate::authz::Granted;
 use crate::cbor::Value;
-use crate::grant::hold::{self, Ack, Hold, Refusal, Settle};
+use crate::grant;
+use crate::grant::hold::{self, Ack, Hold, Refusal, Settle, Settlement};
 use crate::id::{Agent, Id, Principal};
 use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
-use crate::transition::OperationId;
+use crate::transition::{self, OperationId};
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// Takes the hold of the budget of the operation `operation` of `scope`, with the request `request` of the
@@ -20,17 +21,19 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// the hold in its receipt: the record of the hold ends with the window of the budget. Then settle the hold with
     /// [`Auth::capture`] or [`Auth::void`].
     ///
-    /// A hold of an operation identity that the store holds gives that hold, so a repeated call gives the first
-    /// outcome. A lost reply is an unknown outcome: look the hold up with [`Auth::hold_outcome`], and never hold again
-    /// under another identity.
+    /// Commit the effect only for a hold whose settlement is [`Settlement::Open`]. A repeated call gives the hold of the
+    /// first one with its current settlement, and after a void the settlement is [`Settlement::Voided`], also when the
+    /// void came before the hold. A lost reply is an unknown outcome: look the hold up with [`Auth::hold_outcome`], and
+    /// never hold again under another identity.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One read and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One commit and one read.
     ///
     /// # Errors
     ///
-    /// [`Error::Grant`] for each refusal of [`Granted::hold`], such as [`grant::Error::HoldDeadline`](
-    /// crate::grant::Error::HoldDeadline). The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit), such
-    /// as a conflict with a concurrent operation of the window. [`Error::Store`] if the read fails.
+    /// [`Error::Grant`] for each refusal of [`Granted::hold`], such as [`grant::Error::HoldDeadline`]. The errors of
+    /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent operation of the
+    /// window, and [`transition::Error::Reuse`] when another request has the identity. [`Error::Store`] if the read
+    /// fails.
     pub async fn hold(
         &self,
         scope: &Granted,
@@ -38,14 +41,19 @@ impl<S: Store + Journal + Clone> Auth<S> {
         request: Value<'_>,
         deadline: Duration,
     ) -> Result<Hold, Error<<S as Store>::Error>> {
-        if let Some(hold) = hold::read(&mut self.store(), &operation, self.limits()).await? {
-            return Ok(hold);
-        }
         let now = self.now();
         let (proposal, hold) = scope.hold(operation, request, deadline, now)?;
-        let mut slot = self.take(None, now).await?;
-        slot.commit(proposal, Plan::default(), now).await?;
-        Ok(hold)
+        let committed = self.take(None, now).await?.commit(proposal, Plan::default(), now).await;
+        match committed {
+            // An earlier call of the identity can have committed first, so the store gives the hold.
+            Ok(_) => Ok(self.hold_outcome(&hold.operation).await?.ok_or(grant::Error::NoHold)?),
+            // The void came before the hold, which thus counts nothing.
+            Err(Error::Transition(transition::Error::Voided)) => Ok(Hold {
+                settlement: Settlement::Voided,
+                ..hold
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Captures the hold of `operation` after the application committed its effect: the hold becomes a charge. Only the
@@ -56,25 +64,34 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Grant`] with [`grant::Error::NoHold`](crate::grant::Error::NoHold) when the store holds no hold of
-    /// the operation, and with [`grant::Error::Settled`](crate::grant::Error::Settled) after a void. The errors of
-    /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent void.
+    /// [`Error::Grant`] with [`grant::Error::NoHold`] when the store holds no hold of the operation, and with
+    /// [`grant::Error::Settled`] after a void. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit),
+    /// such as a conflict with a concurrent void.
     pub async fn capture(&self, operation: &OperationId) -> Result<Hold, Error<<S as Store>::Error>> {
-        self.settle(operation, Settle::Capture).await
+        let captured = self.settle(operation, Settle::Capture).await?;
+        Ok(captured.ok_or(grant::Error::NoHold)?)
     }
 
     /// Voids the hold of `operation` after the application committed `refusal`, so the operation can never commit: the
-    /// void returns the amount to the budget. Only the application voids, and the audit names its site, the operation, and
-    /// the reference of the refusal. A void after the deadline of the hold settles it too. A repeated void gives the
-    /// same hold.
+    /// void returns the amount to the budget. Only the application voids, and the audit names its site and the operation.
+    /// A void after the deadline of the hold settles it too. A repeated void gives the same hold.
+    ///
+    /// Void each operation that the application refuses, also one whose hold it does not know, such as after a lost
+    /// reply. When the store holds no hold of the operation, the void closes the operation identity and gives `None`: a
+    /// late hold of the operation then counts nothing ([`hold::settle`]).
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two reads and one commit.
     ///
     /// # Errors
     ///
-    /// As [`Auth::capture`], with [`grant::Error::Settled`](crate::grant::Error::Settled) after a capture, and a
-    /// conflict with a concurrent charge of the window.
-    pub async fn void(&self, operation: &OperationId, refusal: Refusal) -> Result<Hold, Error<<S as Store>::Error>> {
+    /// [`Error::Grant`] with [`grant::Error::Settled`] after a capture, and with [`grant::Error::NoHold`] when an
+    /// operation that is not a hold has the identity. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit), such as a conflict with the hold or a charge of the window at the same time.
+    pub async fn void(
+        &self,
+        operation: &OperationId,
+        refusal: Refusal,
+    ) -> Result<Option<Hold>, Error<<S as Store>::Error>> {
         self.settle(operation, Settle::Void(refusal)).await
     }
 
@@ -126,7 +143,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(hold::ack(&mut self.store(), &hold::prefix(&[]), covers, self.now(), self.limits()).await?)
     }
 
-    async fn settle(&self, operation: &OperationId, settle: Settle) -> Result<Hold, Error<<S as Store>::Error>> {
+    async fn settle(
+        &self,
+        operation: &OperationId,
+        settle: Settle,
+    ) -> Result<Option<Hold>, Error<<S as Store>::Error>> {
         let now = self.now();
         let actor = Principal::Workload(site_id());
         let (hold, proposal) = hold::settle(&mut self.store(), operation, settle, actor, now, self.limits()).await?;

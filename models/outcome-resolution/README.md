@@ -37,6 +37,7 @@ The model follows one operation, its delayed copies, one optional reservation, o
 It treats a primary write as atomic. It assumes a binding has a durable test for retention coverage.
 It does not measure time or the length of a client's wait. The model counts durable effects even when a snapshot loses their records.
 The production driver implements the recovery action (`Driver::recover`). A closure is the outcome record of the identity, so the commit check of the original compares it.
+A void of an operation with no hold closes its identity in the same step (`grant::hold::settle`). That closure lives at least until no copy of the hold can commit.
 The separate model checks settlement of an owner's journal work and fencing at both destinations. [Shared recovery](../replica-commit/README.md#shared-recovery)
 
 ## Evidence

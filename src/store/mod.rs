@@ -978,10 +978,7 @@ pub trait Store {
     /// form gives `None`.
     fn outcome(&mut self, id: &OperationId) -> impl Future<Output = Result<Option<Operation>, Self::Error>> {
         async move {
-            let key = Kind::Outcome
-                .key(id.as_bytes())
-                .expect("an operation identity of at most 64 bytes makes a valid key");
-            let record = self.read(&key).await?;
+            let record = self.read(&outcome_key(id)).await?;
             Ok(record.and_then(|record| outcome_of(id, &record)))
         }
     }
@@ -1376,9 +1373,16 @@ pub fn policy_key(owner: &Id<Authority>) -> Key {
 
 /// The version of each record of `owner` that only the commit writes: an audit or an outcome record. The commit
 /// writes such a record one time, so its version is always the same.
-fn written_once(owner: &str) -> AuthorityVersion {
+pub(crate) fn written_once(owner: &str) -> AuthorityVersion {
     let owner = Id::new("rsauthnz", owner).expect("the owner of a record version is a valid identifier");
     AuthorityVersion::new(owner, &[1]).expect("a one-byte coordinate is valid")
+}
+
+/// The key of the outcome record of `operation`: [`Kind::Outcome`] with the operation identity.
+pub(crate) fn outcome_key(operation: &OperationId) -> Key {
+    Kind::Outcome
+        .key(operation.as_bytes())
+        .expect("an operation identity of at most 64 bytes makes a valid key")
 }
 
 /// The outcome record of `proposal`, which its commit writes. Its key is [`Kind::Outcome`] with the operation identity,
@@ -1389,15 +1393,12 @@ fn written_once(owner: &str) -> AuthorityVersion {
 #[must_use]
 pub fn outcome_record(proposal: &Proposal) -> (Key, Record) {
     let operation = proposal.operation();
-    let key = Kind::Outcome
-        .key(operation.id.as_bytes())
-        .expect("an operation identity of at most 64 bytes makes a valid key");
     let record = Record {
         version: written_once("outcome"),
         end: None,
         data: operation.binding.into(),
     };
-    (key, record)
+    (outcome_key(&operation.id), record)
 }
 
 /// The operation of the outcome record `record` of the operation identity `id`, or `None` when `record` does not have

@@ -15,7 +15,7 @@ use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{AuthorityVersion, Id};
 use crate::limits::Limits;
-use crate::store::{Kind, Record};
+use crate::store::{self, Record};
 use crate::time::Reading;
 use crate::transition::{Dependency, Key, OperationId, Proposal};
 
@@ -145,8 +145,9 @@ impl Turn {
 /// reads the absence of each turn and of the outcome record of the change, so a closure of the change fences it too.
 pub(super) fn reserve(turn: &Turn, now: Reading, limits: Limits) -> Option<Proposal> {
     let mut proposal = record::proposal(turn.attempt.clone(), record::TURN, now, limits);
-    let outcome = Kind::Outcome.key(turn.operation.as_bytes()).ok()?;
-    proposal.read(Dependency::Absent(outcome)).ok()?;
+    proposal
+        .read(Dependency::Absent(store::outcome_key(&turn.operation)))
+        .ok()?;
     for key in &turn.keys {
         proposal
             .write(key.clone(), None, turn.version(), None, turn.form())

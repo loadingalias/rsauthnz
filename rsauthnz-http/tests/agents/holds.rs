@@ -1,74 +1,146 @@
 //! The holds of a budget through `Auth`, for an application whose effect commits in its own store: the hold, the
 //! capture or the void of the application, and the lookup after a lost reply.
 
-use rsauthnz::cbor::{self, Value};
-use rsauthnz::credential::ProofDraft;
-use rsauthnz::grant::{self, Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Refusal, Settlement};
+use rsauthnz::authz::Granted;
+use rsauthnz::cbor;
+use rsauthnz::grant::{Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, Refusal, Settlement};
 use rsauthnz::id::{Agent, Unit};
-use rsauthnz::transition::OperationId;
+use rsauthnz::transition;
 
 use super::*;
 
-/// Contract: through `Auth`, a repeated hold, capture, or void of one operation gives the first outcome, and the
-/// lookup gives the hold and its settlement, as the receipt of the application needs after a lost reply. A void after
-/// a capture refuses, and the capture keeps the charge.
-#[test]
-fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
-    let site = Site::new("holds");
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let (mut alice, _) = site.signed_in("alice", &passkey);
-    let key = AgentKey::new(9);
-    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
-    let (_, credential) = site.granted(&mut alice, &key, budget);
-    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
-    site.advance(60);
-    let (action, resource, eur) = (
-        id::<Action>("test:doc.read"),
-        id::<Resource>("test:doc-1"),
-        id::<Unit>("iso4217:EUR"),
-    );
-    let auth = site.routes.auth();
-    // The route of the application: the check of the signed request of the agent, and the charge of its cost.
-    let scope = |nonce: u8, cost: u64| {
+/// A site whose agent has a budget of 100 EUR for the read of `test:doc-1`, and the application behind its route, which
+/// commits each effect in its own store.
+struct Shop {
+    site: Site,
+    alice: Browser,
+    key: AgentKey,
+    agent: Id<Agent>,
+    credential: Vec<u8>,
+}
+
+impl Shop {
+    fn new(site: Site) -> Self {
+        let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+        let key = AgentKey::new(9);
+        let budget =
+            r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
+        let (agent, credential) = site.granted(&mut alice, &key, budget);
+        // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+        site.advance(60);
+        Self {
+            site,
+            alice,
+            key,
+            agent: id(&agent),
+            credential,
+        }
+    }
+
+    fn auth(&self) -> &Auth<Memory> {
+        self.site.routes.auth()
+    }
+
+    /// The scope of a new signed request of the agent with a nonce of the byte `nonce`, after the charge of `cost`.
+    fn charged(&self, nonce: u8, cost: u64) -> Result<Granted, auth::Error<memory::Error>> {
         let request = Request::post("https://app.example/docs/doc-1/publish")
             .body(Vec::new())
             .expect("a request");
-        let request = site.signed(&key, &credential, request, nonce);
-        let mut scope = ready(site.routes.agent(&request, &action, &resource)).expect("a scope");
-        ready(auth.charge(&mut scope, &eur, cost)).expect("a charge");
-        scope
-    };
-    let operation = OperationId::new(b"release-1").expect("an operation identity");
-    let first = scope(1, 60);
-    let held = ready(auth.hold(&first, operation.clone(), Value::Null, DEADLINE_DEFAULT)).expect("a hold");
+        let request = self.site.signed(&self.key, &self.credential, request, nonce);
+        let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
+        let mut scope = ready(self.site.routes.agent(&request, &action, &resource)).expect("a scope");
+        ready(self.auth().charge(&mut scope, &id::<Unit>("iso4217:EUR"), cost))?;
+        Ok(scope)
+    }
+
+    /// The hold of `cost` for the operation `name` of a new signed request.
+    fn hold(&self, nonce: u8, name: &str, cost: u64) -> Result<Hold, auth::Error<memory::Error>> {
+        let scope = self.charged(nonce, cost)?;
+        ready(self.auth().hold(&scope, operation(name), Value::Null, DEADLINE_DEFAULT))
+    }
+}
+
+fn operation(name: &str) -> OperationId {
+    OperationId::new(name.as_bytes()).expect("an operation identity")
+}
+
+fn refusal(reference: &str) -> Refusal {
+    Refusal::new(reference.as_bytes()).expect("a refusal")
+}
+
+/// Contract: through `Auth`, a repeated hold, capture, or void of one operation gives the first outcome, and the
+/// lookup gives the hold and its settlement, as the receipt of the application needs after a lost reply. A void after
+/// a capture refuses, and the capture keeps the charge. The identity gives nothing to another request.
+#[test]
+fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
+    let shop = Shop::new(Site::new("holds"));
+    let (auth, release) = (shop.auth(), operation("release-1"));
+    let held = shop.hold(1, "release-1", 60).expect("a hold");
     assert_eq!(
         (held.amount, held.settlement, held.approver.is_none()),
         (60, Settlement::Open, true)
     );
     // A second hold of the identity, from a new request, gives the first hold, and counts nothing more.
-    let again = ready(auth.hold(&scope(2, 40), operation.clone(), Value::Null, DEADLINE_DEFAULT)).expect("a hold");
-    assert_eq!(again, held);
-
-    let captured = ready(auth.capture(&operation)).expect("a capture");
-    assert_eq!(captured.settlement, Settlement::Captured);
-    assert_eq!(ready(auth.capture(&operation)), Ok(captured.clone()));
-    let refusal = Refusal::new(b"refusal:release-1").expect("a refusal");
+    assert_eq!(shop.hold(2, "release-1", 40), Ok(held));
+    let other = shop.charged(3, 40).expect("a charge");
     assert_eq!(
-        ready(auth.void(&operation, refusal)),
-        Err(rsauthnz::auth::Error::Grant(grant::Error::Settled))
+        ready(auth.hold(&other, release.clone(), Value::Text("release 2"), DEADLINE_DEFAULT)),
+        Err(auth::Error::Transition(transition::Error::Reuse))
     );
-    assert_eq!(ready(auth.hold_outcome(&operation)), Ok(Some(captured)));
-    // The capture kept the charge: 60 of 100 units, so 41 more refuse.
-    let mut over = {
-        let request = Request::post("https://app.example/docs/doc-1/publish")
-            .body(Vec::new())
-            .expect("a request");
-        let request = site.signed(&key, &credential, request, 3);
-        ready(site.routes.agent(&request, &action, &resource)).expect("a scope")
-    };
+
+    let captured = ready(auth.capture(&release)).expect("a capture");
+    assert_eq!(captured.settlement, Settlement::Captured);
+    assert_eq!(ready(auth.capture(&release)), Ok(captured.clone()));
     assert_eq!(
-        ready(auth.charge(&mut over, &eur, 41)),
-        Err(rsauthnz::auth::Error::Grant(grant::Error::Spent))
+        ready(auth.void(&release, refusal("refusal:release-1"))),
+        Err(auth::Error::Grant(grant::Error::Settled))
+    );
+    assert_eq!(ready(auth.hold_outcome(&release)), Ok(Some(captured)));
+    // The capture kept the charge: 60 of 100 units, so 41 more refuse.
+    assert_eq!(shop.charged(4, 41).err(), Some(auth::Error::Grant(grant::Error::Spent)));
+}
+
+/// Contract: two calls of one operation at the same time, on two servers, give one hold: the hold that the store
+/// keeps, with its amount and its deadline. A caller with a later deadline could commit its effect after the
+/// application settled the operation as late.
+#[test]
+fn two_holds_of_one_operation_at_the_same_time_give_the_hold_of_the_store() {
+    let shop = Shop::new(Site::new("hold-race"));
+    let (auth, peer) = (shop.auth(), shop.site.peer(2, |build| build));
+    let scopes = [1, 2].map(|nonce| shop.charged(nonce, 10).expect("a charge"));
+    // The first call waits for the driver of its server, and the call on the other server commits.
+    let slot = ready(auth.slot()).expect("the driver");
+    let mut waiting = pin!(auth.hold(&scopes[0], operation("release-1"), Value::Null, DEADLINE_MAX));
+    let polled = waiting.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    assert!(polled.is_pending());
+    let held = peer
+        .routes
+        .auth()
+        .hold(&scopes[1], operation("release-1"), Value::Null, DEADLINE_DEFAULT);
+    let held = ready(held).expect("a hold");
+    drop(slot);
+    assert_eq!(ready(waiting), Ok(held));
+}
+
+/// Contract: the application voids an operation that it refused before it knows the hold, such as after a lost reply.
+/// The void gives no hold. A later hold of the operation gives `Voided`, so the application commits no effect, and the
+/// budget counts nothing.
+#[test]
+fn a_hold_after_the_void_of_its_operation_is_voided_and_counts_nothing() {
+    let shop = Shop::new(Site::new("hold-voided"));
+    let auth = shop.auth();
+    for _ in 0..2 {
+        assert_eq!(
+            ready(auth.void(&operation("release-1"), refusal("refusal:late"))),
+            Ok(None)
+        );
+    }
+    let late = shop.hold(1, "release-1", 100).expect("the outcome of the operation");
+    assert_eq!((late.amount, late.settlement), (100, Settlement::Voided));
+    assert_eq!(ready(auth.hold_outcome(&operation("release-1"))), Ok(None));
+    assert_eq!(
+        shop.hold(2, "release-2", 100).map(|hold| hold.settlement),
+        Ok(Settlement::Open)
     );
 }
 
@@ -79,47 +151,27 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
 /// replay floor of the start.
 #[test]
 fn a_revocation_waits_for_each_open_hold_of_the_grant() {
-    let site = Site::new("hold-acks");
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let (mut alice, _) = site.signed_in("alice", &passkey);
-    let key = AgentKey::new(9);
-    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
-    let (agent, credential) = site.granted(&mut alice, &key, budget);
-    let agent = id::<Agent>(&agent);
-    let auth = site.routes.auth();
-    let access = access(&site, &alice);
+    let shop = Shop::new(Site::new("hold-acks"));
+    let (auth, agent) = (shop.auth(), &shop.agent);
+    let access = access(&shop.site, &shop.alice);
     // The floor of the start: no hold, and a covered effect can still commit for 300 s.
-    assert!(matches!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Pending { holds, .. }) if holds.is_empty()));
-    site.advance(DEADLINE_MAX.as_secs());
-    assert_eq!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Done));
+    assert!(matches!(ready(auth.pending(&access, Some(agent))), Ok(Ack::Pending { holds, .. }) if holds.is_empty()));
+    shop.site.advance(DEADLINE_MAX.as_secs());
+    assert_eq!(ready(auth.pending(&access, Some(agent))), Ok(Ack::Done));
 
-    let (action, resource, eur) = (
-        id::<Action>("test:doc.read"),
-        id::<Resource>("test:doc-1"),
-        id::<Unit>("iso4217:EUR"),
-    );
-    let hold = |nonce: u8, name: &[u8]| {
-        let request = Request::post("https://app.example/docs/doc-1/publish")
-            .body(Vec::new())
-            .expect("a request");
-        let request = site.signed(&key, &credential, request, nonce);
-        let mut scope = ready(site.routes.agent(&request, &action, &resource)).expect("a scope");
-        ready(auth.charge(&mut scope, &eur, 10)).expect("a charge");
-        let operation = OperationId::new(name).expect("an operation identity");
-        ready(auth.hold(&scope, operation, Value::Null, DEADLINE_DEFAULT)).expect("a hold")
-    };
-    let (captured, open) = (hold(1, b"release-1"), hold(2, b"release-2"));
+    let hold = |nonce, name| shop.hold(nonce, name, 10).expect("a hold");
+    let (captured, open) = (hold(1, "release-1"), hold(2, "release-2"));
     ready(auth.capture(&captured.operation)).expect("a capture");
 
     let pending = Ok(Ack::Pending {
         holds: vec![open.clone()],
         until: open.deadline,
     });
-    assert_eq!(ready(auth.revoke_grant(&access, &agent)), pending);
-    assert_eq!(ready(auth.pending(&access, Some(&agent))), pending);
+    assert_eq!(ready(auth.revoke_grant(&access, agent)), pending);
+    assert_eq!(ready(auth.pending(&access, Some(agent))), pending);
     // The late capture of the application settles the hold, and the revocation is complete.
     ready(auth.capture(&open.operation)).expect("a capture");
-    assert_eq!(ready(auth.pending(&access, Some(&agent))), Ok(Ack::Done));
+    assert_eq!(ready(auth.pending(&access, Some(agent))), Ok(Ack::Done));
 }
 
 /// Contract (`Policy_bad` of a publication model): after a policy change, the acknowledgement names each
@@ -128,39 +180,20 @@ fn a_revocation_waits_for_each_open_hold_of_the_grant() {
 /// server of the same store that starts with the next version.
 #[test]
 fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
-    let site = Site::new("policy-acks");
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let (mut alice, _) = site.signed_in("alice", &passkey);
-    let key = AgentKey::new(9);
-    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
-    let (_, credential) = site.granted(&mut alice, &key, budget);
+    let shop = Shop::new(Site::new("policy-acks"));
     // The floor of the start: past it, only open holds keep an acknowledgement pending.
-    site.advance(DEADLINE_MAX.as_secs());
-    let auth = site.routes.auth();
-    let request = Request::post("https://app.example/docs/doc-1/publish")
-        .body(Vec::new())
-        .expect("a request");
-    let request = site.signed(&key, &credential, request, 1);
-    let mut scope = ready(site.routes.agent(&request, &id("test:doc.read"), &id("test:doc-1"))).expect("a scope");
-    ready(auth.charge(&mut scope, &id::<Unit>("iso4217:EUR"), 10)).expect("a charge");
-    let operation = OperationId::new(b"release-1").expect("an operation identity");
-    let open = ready(auth.hold(&scope, operation, Value::Null, DEADLINE_DEFAULT)).expect("a hold");
+    shop.site.advance(DEADLINE_MAX.as_secs());
+    let open = shop.hold(1, "release-1", 10).expect("a hold");
     assert_eq!(
-        ready(auth.policy_pending()),
+        ready(shop.auth().policy_pending()),
         Ok(Ack::Done),
         "a hold of the current version"
     );
 
     // The policy change: a server of the same store with the next version.
-    // A peer has a root generator of its own, so its operation identities differ.
-    let custody = Arc::new(FileCustody::open(&site.dir, Isolation::User).expect("the custody of the site"));
     let version = AuthorityVersion::new(auth::authority(), &[2]).expect("a version");
-    let changed = builder(2, Arc::clone(&custody)).authorization(Docs { version }).build(
-        auth.store(),
-        &*custody,
-        clock(&site.seconds),
-    );
-    let changed = ready(changed).expect("a server with the next version");
+    let changed = shop.site.peer(2, |build| build.authorization(Docs { version }));
+    let changed = changed.routes.auth();
     let pending = Ok(Ack::Pending {
         holds: vec![open.clone()],
         until: open.deadline,
@@ -244,12 +277,8 @@ fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the
     let site = Site::with("hold-routes", |build| {
         workloads.configure(build.assertions(audience, Duration::from_secs(60)), move || start)
     });
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let (mut alice, _) = site.signed_in("alice", &passkey);
-    let key = AgentKey::new(9);
-    let budget = r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":100}}"#;
-    let (_, agent_credential) = site.granted(&mut alice, &key, budget);
-    site.advance(60);
+    let shop = Shop::new(site);
+    let site = &shop.site;
     let now = || {
         Reading::new(
             Duration::from_secs(site.seconds.load(Ordering::SeqCst)),
@@ -260,7 +289,7 @@ fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the
     let target = "https://app.example/docs/doc-1/publish";
     let signed = |nonce: u8| {
         let request = Request::post(target).body(b"release 1".to_vec()).expect("a request");
-        site.signed(&key, &agent_credential, request, nonce)
+        site.signed(&shop.key, &shop.credential, request, nonce)
     };
     let post = |body: Vec<u8>| site.machine("/holds", "application/cbor", &body);
 
@@ -296,7 +325,7 @@ fn a_backend_holds_and_captures_through_the_route_with_the_signed_request_of_the
     let lookup = Value::Array(vec![Value::Text("lookup"), Value::Bytes(b"release-1")]);
     let (status, _) = post(backend_call(&credential, &holder, &lookup, &capture, now()));
     assert_ne!(status, StatusCode::OK, "a proof of another call captured a hold");
-    let (status, _) = post(backend_call(&agent_credential, &holder, &capture, &capture, now()));
+    let (status, _) = post(backend_call(&shop.credential, &holder, &capture, &capture, now()));
     assert_ne!(status, StatusCode::OK, "the credential of an agent captured a hold");
     let (status, captured) = post(backend_call(&credential, &holder, &capture, &capture, now()));
     assert_eq!(status, StatusCode::OK, "{captured}");

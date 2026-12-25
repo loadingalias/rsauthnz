@@ -1677,7 +1677,8 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
     ///
     /// [`Error::Overload`] over the budget, and for a new replay record that does not fit
     /// ([`transition::Error::Full`]). [`Error::Driver`] if the driver refuses the proposal or stops.
-    /// [`Error::Outcome`] with the recovery of a conflict, a refusal, or an outcome that stays unknown.
+    /// [`Error::Transition`] for each other refusal, and [`Error::Outcome`] with the recovery of a conflict or of an
+    /// outcome that stays unknown.
     pub async fn commit(
         &mut self,
         proposal: Proposal,
@@ -1689,6 +1690,7 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         match self.submit(proposal, plan, now).await? {
             Outcome::Accepted(receipt) => Ok(receipt),
             Outcome::Refused(transition::Error::Full) => Err(Error::Overload),
+            Outcome::Refused(error) => Err(Error::Transition(error)),
             outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
         }
     }

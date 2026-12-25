@@ -60,7 +60,7 @@ use crate::crypto;
 use crate::event::{Event, Type};
 use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Unit};
 use crate::limits::{Limit, Limits};
-use crate::store::{Kind, Record};
+use crate::store::{self, Kind, Record};
 use crate::time::Reading;
 
 /// The first item of the CBOR form that a request binding digests. Its number changes with the form.
@@ -122,6 +122,10 @@ impl fmt::Debug for OperationId {
 /// copy of the closed operation finds it in its atomic commit and refuses.
 pub(crate) const CLOSED: [u8; 32] = [0; 32];
 
+/// The request binding of the closure that a void writes for an operation with no hold ([`crate::grant::hold::settle`]),
+/// as [`CLOSED`]. It shows that the application refused the operation.
+pub(crate) const VOIDED: [u8; 32] = [1; 32];
+
 /// An operation: its identity and its request binding. The store keeps it as the outcome record of the identity.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Operation {
@@ -141,15 +145,14 @@ impl Operation {
     /// authority, such as the evidence of a sign-in, so no caller can make one without a durable commit.
     #[must_use]
     pub(crate) fn answer(&self, submitted: &Self) -> Outcome {
-        if self.binding == CLOSED {
-            Outcome::Refused(Error::Closed)
-        } else if self == submitted {
-            Outcome::Accepted(Receipt {
+        match self.binding {
+            CLOSED => Outcome::Refused(Error::Closed),
+            VOIDED => Outcome::Refused(Error::Voided),
+            _ if self == submitted => Outcome::Accepted(Receipt {
                 operation: self.id.clone(),
                 artifact: None,
-            })
-        } else {
-            Outcome::Refused(Error::Reuse)
+            }),
+            _ => Outcome::Refused(Error::Reuse),
         }
     }
 }
@@ -201,7 +204,7 @@ impl fmt::Debug for Key {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dependency {
     /// The policy of the owner of the version is at this version: the policy record of the owner
-    /// ([`store::policy_key`](crate::store::policy_key)) is at this version.
+    /// ([`store::policy_key`]) is at this version.
     Policy(AuthorityVersion),
     /// The record is at this version.
     Version(Key, AuthorityVersion),
@@ -767,24 +770,18 @@ impl Proposal {
         }
     }
 
-    /// Adds the closure of `operation`: the read of the absence of its outcome record, and the write of the outcome
-    /// record of [`CLOSED`] with no end. Only the recovery of the commit driver writes an outcome record of another
-    /// operation, so this skips the rule of [`Self::change`], and it adds one read and one change past the limits.
-    pub(crate) fn close(&mut self, operation: &OperationId) {
-        let key = Kind::Outcome
-            .key(operation.as_bytes())
-            .expect("an operation identity of at most 64 bytes makes a valid key");
-        let version = AuthorityVersion::new(
-            Id::new("rsauthnz", "outcome").expect("the owner of a record version is a valid identifier"),
-            &[1],
-        )
-        .expect("a one-byte coordinate is valid");
+    /// Adds the closure `closure` of `operation`, [`CLOSED`] or [`VOIDED`], until `end`: the read of the absence of its
+    /// outcome record, and the write of that record. Only the recovery of the commit driver and a void of no hold write an
+    /// outcome record of another operation, so this skips the rule of [`Self::change`], and it adds one read and one
+    /// change past the limits.
+    pub(crate) fn close(&mut self, operation: &OperationId, closure: [u8; 32], end: Option<Duration>) {
+        let key = store::outcome_key(operation);
         self.dependencies.push(Dependency::Absent(key.clone()));
         self.changes.push(Change::Write {
             key,
-            version,
-            end: None,
-            data: CLOSED.into(),
+            version: store::written_once("outcome"),
+            end,
+            data: closure.into(),
         });
     }
 
@@ -939,6 +936,9 @@ pub enum Error {
     /// Recovery closed the operation identity after a lost reply: the operation did not commit, and it can never
     /// commit. Start the request again with a fresh identity.
     Closed,
+    /// The application voided the operation before its hold committed ([`crate::grant::hold`]): the operation did not
+    /// commit, and it can never commit.
+    Voided,
     /// The permission of the scope needs a one-use approval of its owner, and the scope holds no consumption of one.
     /// Consume the approval of the operation first ([`Approvals::consume`](crate::approval::Approvals::consume)).
     Approval,
@@ -1025,6 +1025,7 @@ impl Recover for Error {
             | Self::LastAnchor
             | Self::Prepared
             | Self::Expired
+            | Self::Voided
             | Self::Agent
             | Self::Approval
             | Self::Cost => Recovery::Refuse,
@@ -1055,6 +1056,7 @@ impl fmt::Display for Error {
             Self::Full => f.write_str("the replay record of the signature does not fit the capacity of the store"),
             Self::Agent => f.write_str("the actor is an agent, which acts only under the scope of its grant"),
             Self::Closed => f.write_str("recovery closed the operation, which did not commit and never commits"),
+            Self::Voided => f.write_str("the application voided the operation, which did not commit and never commits"),
             Self::Approval => f.write_str("the permission needs a one-use approval, and the scope consumes none"),
             Self::Cost => f.write_str("the permission has a budget, and the scope holds no charge of the cost"),
         }
