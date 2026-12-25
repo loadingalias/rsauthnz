@@ -308,7 +308,7 @@ impl Grantor {
             base64url(&proof),
         );
         let body = grant::Body::parse(body.as_bytes()).expect("a body");
-        self.request(body.request(), seconds)
+        self.request(body.request(None), seconds)
     }
 
     /// The credential of `request`, which the authority issues at `seconds` and its commit releases.
@@ -969,6 +969,7 @@ fn an_issue_needs_a_proof_of_the_current_key_over_the_exact_request() {
             audience: &api,
             lifetime: None,
             nonce: &nonce,
+            run: None,
             proof: &prove(holder, &statement, proved, &nonce, 31),
         };
         assert!(matches!(grantor.request(request, 31), Err(Error::Credential(_))));

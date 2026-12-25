@@ -45,3 +45,10 @@ are taken by nature, so the type tells no more than the journey.
 The owner has no connection that a call to the provider can use. No consent exists, an unlink or the provider ended it, or
 the owner has two at the issuer. The recovery is `refuse`. The owner connects the provider again, and then the
 agent sends the call again ([Let an agent call a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api)).
+
+## workload-mismatch
+
+The token of a CI run or of another workload is valid, but it is not of the workload that the owner approved for the agent:
+its issuer, its subject, or a claim is another one. The recovery is `refuse`. Compare the claims of the token with the
+approval in the list of agents. Then correct the workflow, or approve the workload that runs
+([Approve a workload once](agent-enrollment.md#approve-a-workload-once)).

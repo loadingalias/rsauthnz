@@ -977,17 +977,21 @@ pub enum Cause {
     NameTaken,
     /// The site holds no usable API grant of a provider: the owner connects the provider again.
     ProviderConsent,
+    /// The token of a run of a workload is not of the workload that the owner approved: compare its claims with the
+    /// approval.
+    WorkloadMismatch,
 }
 
 impl Cause {
     /// Each cause.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ApprovalRequired,
         Self::ApprovalDenied,
         Self::BudgetSpent,
         Self::GrantEnded,
         Self::NameTaken,
         Self::ProviderConsent,
+        Self::WorkloadMismatch,
     ];
 
     /// The name of the cause, which never changes after the first release.
@@ -1002,6 +1006,7 @@ impl Cause {
             Self::GrantEnded => "grant-ended",
             Self::NameTaken => "name-taken",
             Self::ProviderConsent => "provider-consent",
+            Self::WorkloadMismatch => "workload-mismatch",
         }
     }
 }

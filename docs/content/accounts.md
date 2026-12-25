@@ -251,7 +251,7 @@ starts. In the page, call `activity()` of the [browser adapter](browser-adapter.
 | `oidc.sign-up`, `oidc.link`, `oidc.unlink` | A new provider link, or the end of one |
 | `recovery.issue`, `recovery.use` | A new recovery code, or a recovery |
 | `cli.bind`, `cli.disconnect` | A new CLI, or the end of one |
-| `agent.enroll`, `agent.pair`, `agent.child`, `agent.rotate` | A new agent, a new child of an agent, or a new key |
+| `agent.enroll`, `agent.pair`, `agent.workload`, `agent.child`, `agent.rotate` | A new agent, an approved workload, a new child of an agent, or a new key |
 | `agent.revoke`, `agent.child.end`, `agent.stop`, `bridge.reuse` | The end of an agent, of a child, or of each agent, or the end of a client after a second use of its token |
 | `grant.issue`, `grant.change`, `grant.revoke`, `bridge.approve`, `bridge.token` | A grant of an agent, or of an OAuth client that the person or the policy approved |
 | `approval.approve`, `approval.deny` | The decision on a request of an agent |

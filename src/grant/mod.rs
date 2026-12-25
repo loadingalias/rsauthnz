@@ -47,7 +47,7 @@ use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Cause, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
-pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
+pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, RunToken, purpose, statement};
 pub use self::history::History;
 pub use self::hold::{
     Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PENDING_MAX, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement,
@@ -703,6 +703,7 @@ impl Grants {
     /// permission, or one named twice, [`Error::Budget`] for a budget that is not valid, and [`Error::Limit`] for more
     /// than the limits permit. [`Error::Floor`] for a new budget that starts at or before the replay floor of the
     /// store. [`Error::NotEnrolled`] if the store holds no identity of `agent`, also for an agent of another owner.
+    /// [`Error::Holder`] for an allowance of an agent that holds no key.
     /// [`Error::Authority`] if the owner holds none of the permissions now, and [`Error::Undecided`] for a decision
     /// over the bounds of its steps. [`Error::Record`] for a record with no
     /// valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver does not serve,
@@ -726,6 +727,7 @@ impl Grants {
         let deadline = self.deadline(draft, now)?;
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
+        (identity.key().is_some() || draft.allowance.is_none()).ok_or(Error::Holder)?;
         let (permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
         let principal = Principal::Human(owner.clone());
         let revising = self
@@ -1518,8 +1520,13 @@ pub enum Error {
     /// it. The agent proves its current key.
     Key,
     /// The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the
-    /// bearer bridge presents a proof of possession, or a client agent asks for an agent credential.
+    /// bearer bridge presents a proof of possession, or a client agent asks for an agent credential. Or a run of a
+    /// workload names an agent with its own key, the agent of a workload names no run, or the draft of an agent that
+    /// holds no key has an allowance, which only the proof of a key can use.
     Holder,
+    /// The token of a run has another issuer, subject, or claim than the workload that the owner approved. Compare the
+    /// claims of the token with the approval.
+    Workload,
     /// The credential names another revision than the current revision of the grant: a change replaced it. The agent
     /// gets a credential of the current revision.
     Revision,
@@ -1597,6 +1604,7 @@ impl Recover for Error {
         match self {
             Self::Spent => Some(Cause::BudgetSpent),
             Self::Expired | Self::NoGrant => Some(Cause::GrantEnded),
+            Self::Workload => Some(Cause::WorkloadMismatch),
             Self::Transition(error) => error.cause(),
             _ => None,
         }
@@ -1624,6 +1632,7 @@ impl fmt::Display for Error {
             Self::Owner => f.write_str("the credential names another owner than the identity of the agent"),
             Self::Key => f.write_str("the key of the proof is not the current key of the agent"),
             Self::Holder => f.write_str("the proof does not fit the holder of the agent"),
+            Self::Workload => f.write_str("the token of the run is not of the approved workload"),
             Self::Revision => f.write_str("the credential names another revision than the current grant"),
             Self::Expired => f.write_str("the deadline of the grant passed"),
             Self::Audience => f.write_str("the grant does not name the audience"),

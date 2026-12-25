@@ -7,7 +7,7 @@ use core::time::Duration;
 
 use super::step::{self, Decision, Reads};
 use super::{Policy, Request};
-use crate::agent::Identity;
+use crate::agent::{Holder, Identity};
 use crate::approval::Consumption;
 use crate::bridge;
 use crate::cbor::Value;
@@ -29,13 +29,15 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// gives the checked scope. The evidence is the proof of possession of a credential of the agent
 /// ([`credential::Verified::possession`](crate::credential::Verified::possession)), which names the agent, its owner,
 /// the revision of its grant, and the audience, or the evidence of a bearer token of a client agent of the bearer bridge
-/// ([`bridge::bearer`]). Each holder has one proof: an enrolled agent proves its key with a credential of the
-/// purpose [`grant::purpose`], and a client agent presents a bearer token of the purpose [`bridge::purpose`]. The check reads the identity of the agent and its grant from one store
-/// state ([`Store::read_keys`]), with the records that the first step of the decision of `policy` names
-/// ([`Policy::step`]). A later step reads its keys with each of these keys from one store state again. Then the credential must be of the authority of `grants`, and must name the owner of
-/// the identity and the current revision of the grant. The key that proved the possession must be the current key of
-/// the agent. The grant must name the audience of the credential and the action on the resource, and `policy` must
-/// permit the owner the action on the resource now, under the policy version of the grant. Thus effective access is
+/// ([`bridge::bearer`]). Each holder has one proof: an enrolled agent, or a run of an approved workload, proves its key
+/// with a credential of the purpose [`grant::purpose`], and a client agent presents a bearer token of the purpose
+/// [`bridge::purpose`]. The check reads the identity of the agent and its grant from one store state
+/// ([`Store::read_keys`]), with the records that the first step of the decision of `policy` names ([`Policy::step`]). A
+/// later step reads its keys with each of these keys from one store state again. Then the credential must be of the
+/// authority of `grants`, and must name the owner of the identity and the current revision of the grant. The key that
+/// proved the possession must be the current key of the agent. For the agent of a workload, it is the key of the run that
+/// got the credential. The grant must name the audience of the credential and the action on the resource, and `policy`
+/// must permit the owner the action on the resource now, under the policy version of the grant. Thus effective access is
 /// the grant intersected with the current authority of the owner, and it never exceeds either one. The scope keeps each
 /// record that the decision read, so each use and each commit of the scope refuses after a change of one.
 ///
@@ -107,11 +109,13 @@ pub async fn check_agent<S: Store>(
     // The one stop of the owner ended the anchor record that the identity binds.
     current.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
     let anchor = anchor.ok_or(Error::NotEnrolled)?;
-    match (current.key(), artifact.confirmation) {
-        (Some(key), Some(confirmation)) if claims.purpose == grant::purpose() => {
+    match (&current.holder, artifact.confirmation) {
+        (Holder::Key(key), Some(confirmation)) if claims.purpose == grant::purpose() => {
             (PublicKey::MlDsa65EcdsaP256(key).thumbprint() == confirmation).ok_or(Error::Key)?;
         }
-        (None, None) if claims.purpose == bridge::purpose() => {}
+        // The issue of the credential checked the key and the token of the run.
+        (Holder::Workload, Some(_)) if claims.purpose == grant::purpose() => {}
+        (Holder::Client(_), None) if claims.purpose == bridge::purpose() => {}
         _ => return Err(Error::Holder.into()),
     }
     let record = record.ok_or(Error::NoGrant)?;

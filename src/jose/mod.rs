@@ -644,6 +644,24 @@ impl Jwt {
     pub const fn claims(&self) -> &Claims {
         &self.claims
     }
+
+    /// The text of the claim `name` of the token, or `None` with no such claim, and for a claim that is not a string.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). One read of the payload.
+    #[must_use]
+    pub fn claim(&self, name: &str) -> Option<String> {
+        let mut scratch = [Slot::EMPTY; SLOTS];
+        let claim = json::read(&self.jws.payload, &CLAIMS, IJson, &mut scratch, |reader| {
+            let (mut found, mut members) = (None, reader.value().members()?);
+            while let Some((member, mut value)) = members.next()? {
+                if member == name && value.kind()? == json::Kind::String {
+                    found = Some(value.str()?);
+                }
+            }
+            Ok(found)
+        });
+        text(claim.ok()??).ok()
+    }
 }
 
 /// The registered claims of a JWT that the check reads ([RFC 7519], [RFC 9068]). Each time is in seconds since the Unix

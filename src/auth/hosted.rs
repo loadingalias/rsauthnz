@@ -275,22 +275,14 @@ impl<S: Store + Journal + Clone> Auth<S> {
         bootstrap: &Bootstrap,
         key: &[u8; KEY_BYTES],
     ) -> Result<Workload, Error<<S as Store>::Error>> {
-        let clock = || self.now();
         match bootstrap {
             Bootstrap::Token(token) => {
-                let platforms = &self.inner.platforms;
-                let platform = platforms.iter().find(|platform| platform.read().is_issuer_of(token));
-                let platform = platform.ok_or(Error::Workload)?;
-                let refreshed = platform.refresh(clock).await;
-                let verified = platform.read().verify(token, key, self.now());
-                Ok(verified.map_err(|error| match error {
-                    agent::Error::Trust(error) => agent::Error::Trust(refreshed.err().unwrap_or(error)),
-                    error => error,
-                })?)
+                let verify = |platform: &Platform, now| platform.verify(token, key, now);
+                self.platform(token, verify).await
             }
             Bootstrap::Credential { credential, proof } => {
                 let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
-                let refreshed = workloads.trust.refresh(clock).await;
+                let refreshed = workloads.trust.refresh(|| self.now()).await;
                 let now = self.now();
                 let trust = workloads.trust.read();
                 let view = trust
@@ -302,5 +294,31 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 Ok(Workload::credential(&view, &profile, credential, proof, key, now)?)
             }
         }
+    }
+
+    /// The result of the check `check` of the token `token` by the platform of its issuer. It first fetches the key set
+    /// of the platform when it is due.
+    pub(super) async fn platform<T>(
+        &self,
+        token: &str,
+        check: impl FnOnce(&Platform, Reading) -> Result<T, agent::Error>,
+    ) -> Result<T, Error<<S as Store>::Error>> {
+        let platforms = &self.inner.platforms;
+        let platform = platforms.iter().find(|platform| platform.read().is_issuer_of(token));
+        let platform = platform.ok_or(Error::Workload)?;
+        let refreshed = platform.refresh(|| self.now()).await;
+        let checked = check(&platform.read(), self.now());
+        Ok(checked.map_err(|error| match error {
+            agent::Error::Trust(error) => agent::Error::Trust(refreshed.err().unwrap_or(error)),
+            error => error,
+        })?)
+    }
+
+    /// Whether a platform of the site serves the runs of a workload of `issuer`.
+    pub(super) fn serves(&self, issuer: &str) -> bool {
+        self.inner
+            .platforms
+            .iter()
+            .any(|platform| platform.read().serves(issuer))
     }
 }

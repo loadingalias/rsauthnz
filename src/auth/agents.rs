@@ -11,8 +11,8 @@ use super::documents::Lookup;
 use super::{Auth, Error, issuer, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
-    Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, RedirectCode, Request,
-    Rotation, Started, Status, UserCode,
+    Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, Platform, RedirectCode,
+    Request, Rotation, Standing, Started, Status, UserCode,
 };
 use crate::authz::{self, Granted};
 use crate::bridge::{self, Authorization, Bridge, Token};
@@ -232,6 +232,39 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (proposal, plan, identity) = self.inner.grants.agents.pair(store, pairing, now, driver).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(identity)
+    }
+
+    /// The standing approval `standing` of a workload by the account of `access`, with a fresh user verification
+    /// ([`Agents::workload`](crate::agent::Agents::workload)): one commit writes an agent with no key of its own and its
+    /// grant. It gives the grant after its commit, with the identifier of the agent. Put the identifier into the
+    /// workload, such as a CI workflow: each of its runs then gets a credential for its own key with no other prompt
+    /// ([`Auth::agent_credential`]).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision for each permission, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Workload`] if no platform of the site has the issuer, or its tokens name no key
+    /// ([`Binding::Bearer`](crate::agent::Binding::Bearer)). [`Error::NoPolicy`] with no authorization policy, and
+    /// [`Error::Account`] with no fresh user verification. [`Error::Agent`] for each refusal of
+    /// [`Agents::workload`](crate::agent::Agents::workload). The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_workload(
+        &self,
+        access: &Access,
+        standing: &Standing<'_>,
+    ) -> Result<Grant, Error<<S as Store>::Error>> {
+        self.serves(standing.issuer).ok_or(Error::Workload)?;
+        let policy = &*self.authorization().await?;
+        let now = self.now();
+        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let agents = &self.inner.grants.agents;
+        let approve = agents.workload(store, &fresh, standing, policy, now, random, driver);
+        let (proposal, plan, grant) = approve.await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(grant)
     }
 
     /// The enrollment of the child of `child` by its parent ([`Agents::child`](crate::agent::Agents::child)): one commit
@@ -456,25 +489,37 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The credential of the agent of `body` under its grant, after its commit. The agent proves its current key, so
-    /// it needs no earlier credential. The issuer key signs the credential, which ends at the earlier of its lifetime
-    /// and the grant deadline.
+    /// it needs no earlier credential. A run of a workload that the owner approved ([`Auth::agent_workload`]) proves its
+    /// own key, with a token of a platform ([`Builder::platform`](super::Builder::platform)) for that key. The issuer key
+    /// signs the credential, which ends at the earlier of its lifetime and the grant deadline.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks of
-    /// [`Grants::credential`](grant::Grants::credential), one signature of custody, and one commit.
+    /// [`Grants::credential`](grant::Grants::credential), one signature of custody, and one commit. For a run, the
+    /// signature check of its token, and a fetch of the key set of the platform when it is due.
     ///
     /// # Errors
     ///
-    /// [`Error::NoIssuer`] with no issuer key, and [`Error::NoPolicy`] with no authorization policy. [`Error::Grant`]
+    /// [`Error::NoIssuer`] with no issuer key, and [`Error::NoPolicy`] with no authorization policy. [`Error::Workload`]
+    /// for a token of no platform of the site, and [`Error::Agent`] for each other refusal of the token. [`Error::Grant`]
     /// for each refusal of the request. [`Error::Custody`] if the custody refuses the signature. [`Error::Outcome`]
     /// when the commit gives no credential. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn agent_credential(&self, body: &grant::Body) -> Result<Released, Error<<S as Store>::Error>> {
         self.issuer()?;
         let policy = &*self.authorization().await?;
+        // The fetch of a key set comes before the driver: a fetch holds no place of the pool.
+        let run = match &body.run {
+            Some(run) => {
+                let token = run.token.as_str();
+                let attest = |platform: &Platform, now| platform.attest(token, &run.key, now);
+                Some(self.platform(token, attest).await?)
+            }
+            None => None,
+        };
         let now = self.now();
         let loaded = self.signing(now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();
-        let request = body.request();
+        let request = body.request(run.as_ref());
         let pending = self
             .inner
             .grants

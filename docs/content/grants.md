@@ -173,8 +173,10 @@ credential and no challenge from the server.
     "nonce":"<base64url of 32 bytes>","proof":"<base64url>"}
    ```
 
+   A run of a [workload that its owner approved once](agent-enrollment.md#approve-a-workload-once) proves its own key,
+   and also sends the base64url of the `"key"` and the `"token"` of its platform.
 4. The route reads it with `rsauthnz_http::machine_json` and `grant::Body::parse(body)`, and calls
-   `grants.credential(store, body.request(), &issuer, &policy, now, &mut driver)`. It gives a `grant::Pending`.
+   `grants.credential(store, body.request(None), &issuer, &policy, now, &mut driver)`. It gives a `grant::Pending`.
 5. Custody signs `pending.to_be_signed()` with the issuer key. `pending.finish(&signature, &mut budget)` gives
    `(proposal, plan, awaiting)`.
 6. Submit the proposal with its plan. `awaiting.release(outcome)` gives the credential
@@ -601,7 +603,7 @@ records each rule, tuple, and link change with its data.
 | `scope.agent()`, `scope.owner()`, `scope.revision()`, `scope.audience()`, `scope.action()`, `scope.resource()`, `scope.approval()`, `scope.budget()`, `scope.cost()` | The fields of the scope: the agent, its owner, the revision of the grant, the audience of the credential, the action on the resource, the approval mark, the budget, and the charged cost |
 | `scope.needs_approval()` | Whether the operation needs an approval of the owner: the mark, or a charged cost over the threshold |
 | `grant::statement(&authority, &agent, &audience, lifetime)` | The bytes that the proof of a credential request binds |
-| `grant::Body::parse(json)`, `body.request()` | The JSON body of a credential request, and its `grant::Request` |
+| `grant::Body::parse(json)`, `body.request(run)` | The JSON body of a credential request, and its `grant::Request`, with the checked `agent::Run` of an approved workload or `None` |
 | `grants.credential(store, request, &issuer, &policy, now, &mut driver)` | The `grant::Pending` issue of an agent credential |
 | `pending.finish(&signature, &mut budget)` | `(Proposal, Plan, credential::Awaiting)` |
 | `released.json()` | The answer to the agent |
@@ -649,7 +651,8 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
 | `Error::Issuer` | Another authority issued the credential of the request | Refuse |
 | `Error::Owner` | The credential names another owner than the identity of the agent | Refuse |
 | `Error::Key` | The key of the proof is not the current key of the agent: a rotation replaced it | The agent proves its current key |
-| `Error::Holder` | The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the [bearer bridge](bearer-bridge.md) presents a proof of possession, or a client agent asks for an agent credential | Refuse |
+| `Error::Holder` | The proof does not fit the holder of the agent: an enrolled agent presents a bearer token, a client agent of the [bearer bridge](bearer-bridge.md) presents a proof of possession, or a client agent asks for an agent credential. Or a credential request has a run for an agent with its own key, or no run for the agent of an approved workload. Or the draft of an agent with no key has an allowance | Refuse |
+| `Error::Workload` | The token of a run has another issuer, subject, or claim than the approved workload | Compare the claims of the token with the approval ([Correct a run that refuses](agent-enrollment.md#correct-a-run-that-refuses)) |
 | `Error::Revision` | The credential names another revision than the current grant: a change replaced it. For a child, also a change of the grant of an ancestor, which ended the child | The agent gets a credential of the current revision. A child that an ancestor ended stops: its parent enrolls a new one |
 | `Error::Expired` | The deadline of the grant passed, or the deadline of the scope of a request: the end of the permit of the owner or of the credential | The owner can approve a new revision, or the agent gets a new credential |
 | `Error::Audience` | The grant does not name the audience | Refuse |

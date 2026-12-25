@@ -1,5 +1,6 @@
 //! The workload route of hosted agents: a hosted agent enrolls through the route set with a token of a platform of the
-//! site, and the review of its request gives its verified workload.
+//! site, and the review of its request gives its verified workload. Or its owner approves the workload one time, and
+//! each run gets a credential for its own key.
 
 use std::sync::Mutex;
 
@@ -44,8 +45,13 @@ impl Domain {
 
     /// The JWT-SVID of `sub` for the agent key `key`, which ends `ends` seconds past [`START`].
     fn svid(&self, sub: &str, key: &AgentKey, ends: u64) -> String {
+        self.svid_with(sub, key, ends, "")
+    }
+
+    /// The JWT-SVID of [`Self::svid`] with the claims `more` too.
+    fn svid_with(&self, sub: &str, key: &AgentKey, ends: u64, more: &str) -> String {
         let aud = Binding::Key.audience(AUDIENCE, &key.public);
-        let claims = format!(r#"{{"sub":"{sub}","aud":["{aud}"],"exp":{}}}"#, START + ends);
+        let claims = format!(r#"{{"sub":"{sub}","aud":["{aud}"],"exp":{}{more}}}"#, START + ends);
         let input = jose::signing_input(Algorithm::Es256, Some("jwt-1"), Some("JWT"), claims.as_bytes())
             .expect("a signing input");
         let signature = self.0.try_sign(input.as_bytes()).expect("a signature");
@@ -120,7 +126,7 @@ fn a_hosted_agent_enrolls_with_a_token_of_its_platform_and_the_review_gives_its_
         "/agents/request",
         format!(r#"{{"code":"{code}"}}"#).as_bytes(),
     );
-    let workload = format!(r#""workload":{{"issuer":"{DOMAIN}","subject":"{WORKLOAD}"}}"#);
+    let workload = format!(r#""workload":{{"issuer":"{DOMAIN}","subject":"{WORKLOAD}","claims":{{}}}}"#);
     assert!(
         shown.contains(&workload) && shown.contains(r#""route":"workload""#),
         "{shown}"
@@ -150,6 +156,101 @@ fn a_hosted_agent_enrolls_with_a_token_of_its_platform_and_the_review_gives_its_
         assert_eq!(enroll(&site, &key, token).0, StatusCode::FORBIDDEN, "{case}");
     }
     assert_eq!(bundle.fetches(), 1);
+}
+
+/// Contract: an owner approves a workload one time, and each run of it gets a credential for its own new key with no
+/// other prompt, within the one grant, also at another ref of the approved workflow file. A token of another workflow
+/// file, with no environment, or of another subject refuses with the cause. A token of another key refuses, and so does
+/// a request with no run. The end of the agent ends each run.
+///
+/// A start inside a name refuses at the approval, and so does a start of one part, because each of them also names the
+/// workloads of others. So does an issuer of no platform, and an allowance, which an agent with no key cannot use.
+#[test]
+fn an_owner_approves_a_workload_once_and_each_run_gets_a_credential_for_its_own_key() {
+    let (domain, bundle) = (Domain::new(5), Arc::new(Bundle::default()));
+    bundle.serve(Some(domain.bundle()));
+    let site = site("standing", &bundle);
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let (subject, claims) = (
+        "spiffe://prod.example/ns/ci/*",
+        r#"{"workflow_ref":"octo/app/release.yml@*","environment":"release"}"#,
+    );
+    let approval = |issuer: &str, subject: &str, more: &str| {
+        format!(
+            r#"{{"name":"release","issuer":"{issuer}","subject":"{subject}","claims":{claims},"deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]{more}}}"#,
+            START + 3_600
+        )
+    };
+    let allowance = r#","allowance":{"children":1,"depth":1}"#;
+    for (body, case) in [
+        (
+            approval(DOMAIN, "spiffe://prod.example/ns/ci*", ""),
+            "a start inside a name",
+        ),
+        (approval(DOMAIN, "repo:*", ""), "each repository of a platform"),
+        (approval("spiffe://other.example", subject, ""), "no platform"),
+        (approval(DOMAIN, subject, allowance), "an allowance"),
+    ] {
+        let (status, _) = site.send(&mut browser, "POST", "/agents/workload", body.as_bytes());
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}");
+    }
+    let body = approval(DOMAIN, subject, "");
+    let granted = site.post(&mut browser, "/agents/workload", body.as_bytes());
+    let agent = member(&granted, "agent");
+    let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
+    let entry = format!(
+        r#""agent":"{agent}","workload":{{"issuer":"{DOMAIN}","subject":"{subject}","claims":{claims}}},"name":"release","fingerprint":null,"route":"workload""#
+    );
+    assert!(list.contains(&entry), "{list}");
+
+    let workflow = |file: &str| format!(r#","workflow_ref":"octo/app/{file}""#);
+    let environment = r#","environment":"release""#;
+    let run = |key: &AgentKey, token: &str, nonce: u8| {
+        let run = format!(r#"{{"key":"{}","token":"{token}","#, base64url(&key.public));
+        let body = site.credential_body(key, agent, nonce).replacen('{', &run, 1);
+        site.machine("/agents/credential", "application/json", body.as_bytes())
+    };
+    let runs = [(11, "refs/tags/v1"), (12, "refs/heads/main")].map(|(seed, at)| {
+        let (key, more) = (
+            AgentKey::new(seed),
+            workflow(&format!("release.yml@{at}")) + environment,
+        );
+        let (status, released) = run(&key, &domain.svid_with(WORKLOAD, &key, 300, &more), seed);
+        assert_eq!(status, StatusCode::OK, "{released}");
+        (key, decoded(member(&released, "credential")))
+    });
+
+    let (key, right) = (AgentKey::new(13), workflow("release.yml@refs/tags/v1") + environment);
+    let others = [
+        (WORKLOAD, workflow("other.yml@refs/tags/v1") + environment),
+        (WORKLOAD, workflow("release.yml@refs/tags/v1")),
+        ("spiffe://prod.example/ns/web/sa/app", right.clone()),
+    ];
+    for (nonce, (subject, more)) in (13..).zip(others) {
+        let (status, refused) = run(&key, &domain.svid_with(subject, &key, 300, &more), nonce);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{subject} {more}");
+        assert!(refused.contains("#workload-mismatch"), "{refused}");
+    }
+    let stolen = domain.svid_with(WORKLOAD, &runs[0].0, 300, &right);
+    assert_eq!(run(&key, &stolen, 16).0, StatusCode::FORBIDDEN, "the key of a thief");
+    assert_eq!(site.credential(&key, agent, 17).0, StatusCode::FORBIDDEN, "no run");
+
+    // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+    site.advance(60);
+    let serves = |action: &str, nonce: u8| {
+        runs.each_ref().map(|(key, credential)| {
+            let request = Request::get("https://app.example/docs/doc-1").body(Vec::new());
+            let request = site.signed(key, credential, request.expect("a request"), nonce);
+            ready(site.routes.agent(&request, &id(action), &id("test:doc-1"))).is_ok()
+        })
+    };
+    assert_eq!(serves("test:doc.read", 1), [true; 2]);
+    assert_eq!(serves("test:doc.write", 2), [false; 2], "no wider than the grant");
+    let revoke = format!(r#"{{"agent":"{agent}"}}"#);
+    site.revoke(&mut browser, "/agents/revoke", revoke.as_bytes());
+    assert_eq!(serves("test:doc.read", 3), [false; 2]);
+    let token = domain.svid_with(WORKLOAD, &key, 300, &right);
+    assert_eq!(run(&key, &token, 18).0, StatusCode::FORBIDDEN);
 }
 
 /// Contract: a missing or stale key set refuses with `503`, so the agent asks again later. A failed fetch holds the next

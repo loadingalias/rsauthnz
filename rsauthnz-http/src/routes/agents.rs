@@ -7,7 +7,7 @@ use core::time::Duration;
 
 use http::{Request, Response};
 use rsauthnz::agent::{
-    Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, UserCode, Workload,
+    Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, Standing, UserCode, Workload,
 };
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
@@ -58,11 +58,13 @@ const GRANT: json::Limits = json::Limits {
     number_digits_max: 20,
 };
 
-/// The terms of a grant in a JSON body: the deadline in seconds since the Unix epoch, the permissions, and the allowance.
+/// The terms of a grant in a JSON body: the deadline in seconds since the Unix epoch, the permissions, and the
+/// allowance. For a standing approval, also the claims of the workload.
 pub(super) struct Terms {
     pub(super) deadline: Option<Duration>,
     pub(super) permissions: Vec<Permission>,
     pub(super) allowance: Option<Allowance>,
+    claims: Vec<(String, String)>,
 }
 
 impl Terms {
@@ -336,6 +338,24 @@ impl<S: Store + Journal + Clone> Routes<S> {
         granted(&self.auth.grant(&access, &agent, &draft).await.map_err(problem)?)
     }
 
+    /// The standing approval of a workload by the account, `{"name","issuer","subject","claims":{…},"deadline",
+    /// "permissions"}`, with a fresh user verification: the grant of its agent after the commit,
+    /// `{"agent","permissions","deadline"}`.
+    pub(super) async fn agent_workload<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let body = self.site.json_change(request, BODY_BYTES_MAX)?;
+        let ([name, issuer, subject], body) = grant_body(body, ["name", "issuer", "subject"])?;
+        let (access, _) = self.session(request).await?;
+        let audiences = [auth::audience()];
+        let standing = Standing {
+            name: &name,
+            issuer: &issuer,
+            subject: &subject,
+            claims: &body.claims,
+            draft: body.draft(&audiences).ok_or_else(refuse)?,
+        };
+        granted(&self.auth.agent_workload(&access, &standing).await.map_err(problem)?)
+    }
+
     /// The enrollment of a child by its parent, `{"agent","key","name","deadline","permissions","allowance","nonce",
     /// "proof"}` with the parent as `agent`, whose proof covers [`rsauthnz::agent::child_statement`] for the audience of
     /// the site: the grant of the child after its commit, `{"agent","permissions","deadline"}`.
@@ -559,20 +579,24 @@ pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
     Id::new(namespace, value).map_err(|_| refuse())
 }
 
-/// The member `workload` of `object`: the verified workload `{"issuer":…,"subject":…}`, or null.
+/// The member `workload` of `object`: the workload `{"issuer":…,"subject":…,"claims":{…}}`, or null.
 fn workload(object: &mut json::Object<'_>, workload: Option<&Workload>) -> Result<(), json::Error> {
     let Some(workload) = workload else {
         return object.member("workload").null();
     };
     object.member("workload").object(|out| {
         out.member("issuer").str(workload.issuer())?;
-        out.member("subject").str(workload.subject())
+        out.member("subject").str(workload.subject())?;
+        out.member("claims").object(|out| {
+            let mut claims = workload.claims().iter();
+            claims.try_for_each(|(name, text)| out.member(name).str(text))
+        })
     })
 }
 
 /// The items of `agents`: `{"agent":…,"workload":…,"name":…,"fingerprint":…,"route":…,"created":…,"grant":…}`. The
-/// fingerprint is null for an OAuth client. The grant is null, or `{"revision":…,"parent":…,"permissions":…,
-/// "allowance":…,"deadline":…,"issued":…,"lastUse":…,"spent":…}`.
+/// fingerprint is null for an agent that holds no key: an approved workload, or an OAuth client. The grant is null, or
+/// `{"revision":…,"parent":…,"permissions":…,"allowance":…,"deadline":…,"issued":…,"lastUse":…,"spent":…}`.
 pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(), json::Error> {
     for listed in agents {
         let agent = &listed.identity;
@@ -683,13 +707,13 @@ pub(super) fn grant_body<const N: usize>(body: &[u8], names: [&str; N]) -> Resul
 }
 
 /// The terms of a grant in the JSON object `body`, `{"deadline","permissions":[{"resource","action","approval",
-/// "budget"}],"allowance":{"children","depth","approval"}}`, and its string members `names`, in their order. The optional
-/// budget is `{"unit","limit","period","threshold"}`: no period for the whole grant, and no threshold for none. A
-/// permission with no resource or action, a budget with no unit or limit, a threshold with the approval mark, or a
-/// member of another type refuses.
+/// "budget"}],"allowance":{"children","depth","approval"},"claims":{…}}`, and its string members `names`, in their order.
+/// Each claim of a workload is a string. The optional budget is `{"unit","limit","period","threshold"}`: no period for
+/// the whole grant, and no threshold for none. A permission with no resource or action, a budget with no unit or limit,
+/// a threshold with the approval mark, or a member of another type refuses.
 fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option<String>; N], Terms), Problem> {
     let number = |value: json::Value<'_, '_, '_>| value.number()?.to_u64();
-    let (mut deadline, mut permissions, mut allowance) = (None, Vec::new(), None);
+    let (mut deadline, mut permissions, mut allowance, mut claims) = (None, Vec::new(), None, Vec::new());
     let mut scratch = [Slot::EMPTY; 32];
     let found = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
         texts(reader.value(), names, |key, value| {
@@ -705,6 +729,11 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
                     Ok(())
                 })?;
                 allowance = Some((numbers, approval));
+            } else if *key == "claims" {
+                let mut members = value.members()?;
+                while let Some((name, value)) = members.next()? {
+                    claims.push((text(&name)?, text(&value.str()?)?));
+                }
             } else if *key == "permissions" {
                 let mut elements = value.elements()?;
                 while let Some(element) = elements.next()? {
@@ -776,6 +805,7 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
         deadline,
         permissions: permissions.collect::<Result<_, Problem>>()?,
         allowance,
+        claims,
     };
     Ok((found, terms))
 }

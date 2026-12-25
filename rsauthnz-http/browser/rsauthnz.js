@@ -1,14 +1,11 @@
-// The guide "Use the browser adapter" gives the route and the answer of each call.
+// The guide "Use the browser adapter" gives the route and the answer of each call, and if it needs a recent sign-in.
 
 /** Follow `recovery`. For "check", load the current state. Never repeat the request.
  * `status` is 0 without a response. `type` is the optional problem URI. */
 export class Problem extends Error {
   constructor(recovery, status, type) {
     super(`rsauthnz: ${recovery} (${status})`);
-    this.name = "Problem";
-    this.recovery = recovery;
-    this.status = status;
-    this.type = type;
+    Object.assign(this, { name: "Problem", recovery, status, type });
   }
 }
 
@@ -86,15 +83,9 @@ export const signOut = () => change("/sign-out");
 export async function providerSignOut() {
   const request = await post("/provider/sign-out", {}, undefined, "check", "error");
   sessionStorage.setItem("rsauthnz.logout", request.state);
-  const form = document.createElement("form");
-  form.method = "post";
-  form.action = request.endpoint;
+  const form = Object.assign(document.createElement("form"), { method: "post", action: request.endpoint });
   for (const name of ["id_token_hint", "client_id", "post_logout_redirect_uri", "state"]) {
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = name;
-    input.value = request[name];
-    form.append(input);
+    form.append(Object.assign(document.createElement("input"), { type: "hidden", name, value: request[name] }));
   }
   document.body.append(form);
   addEventListener("pagehide", () => form.remove(), { once: true });
@@ -107,7 +98,6 @@ export const session = () => read("/session");
 /** The sessions of the account. Each time is in Unix seconds. */
 export const sessions = () => list("sessions");
 
-/** A different session needs a recent sign-in. */
 export const revoke = (key) => change("/sessions/revoke", { key });
 
 export const renew = () => change("/sessions/renew");
@@ -135,7 +125,6 @@ export const account = () => read("/account");
 /** A page of the changes of the account, the newest first: `{ activity, next }`. */
 export const activity = (after) => read("/activity", after);
 
-// A link or an unlink needs a recent sign-in.
 const startProvider = async (path, body) => location.assign((await change(path, body)).address);
 /** @returns {Promise<"browser-unsupported" | "provider-unsupported" | "fedcm">} */
 export async function providerSignIn(issuer) {
@@ -171,22 +160,20 @@ export const connectProvider = (issuer) => startProvider("/provider/connect", { 
 export const providerLinks = async () => (await read("/provider/links"))?.links ?? [];
 export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink", { issuer, subject });
 
-/** Adds a passkey. It needs a recent sign-in (recovery `verify`). */
 export const addPasskey = (options) => registerAt("/passkeys/add", {}, options);
 
 export const renamePasskey = (id, name) => change("/passkeys/rename", { id, name: name.normalize("NFC") });
 
-/** Removes the passkey `id`, and the provider forgets it. It needs a recent sign-in. */
+/** Removes the passkey `id`, and the provider forgets it. */
 export async function removePasskey(id) {
   const { rpId } = await change("/passkeys/remove", { id });
   await signalDeleted({ rpId, credentialId: id });
 }
 
-/** A new account name needs a recent sign-in. */
 export const renameAccount = async (name, displayName) =>
   signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));
 
-/** The data of the account. It needs a recent sign-in. */
+/** The data of the account. */
 export async function exportAccount() {
   const page = (after) => post("/account/export", { after }, undefined, "restart");
   const data = await page();
@@ -198,7 +185,7 @@ export async function exportAccount() {
   return data;
 }
 
-/** Erases the account `name` for good, and the provider forgets its passkeys. It needs a recent sign-in. */
+/** Erases the account `name` for good, and the provider forgets its passkeys. */
 export const eraseAccount = async (name) =>
   signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });
 
@@ -208,13 +195,13 @@ export const invite = async (name) => (await change("/invitations", { name })).i
 /** Makes the account of `invitation` and its first passkey. Sign in next. */
 export const activate = (invitation, options) => registerAt("/invitation", { invitation }, options);
 
-/** A new recovery code of the account, which ends the earlier one. Show it once. It needs a recent sign-in. */
+/** A new recovery code of the account, which ends the earlier one. Show it once. */
 export const recoveryCode = async () => (await change("/recovery-code")).code;
 
 /** The CLI of a user code. */
 export const cliRequest = (code) => change("/cli/request", { code });
 
-/** Approve the reviewed account after a recent sign-in. Follow `redirect` for a local CLI. */
+/** Approve the reviewed account. Follow `redirect` for a local CLI. */
 export const cliApprove = (code, accountId) => change("/cli/approve", { code, accountId });
 
 /** Ends the CLI request of a user code. */
@@ -223,14 +210,19 @@ export const cliDecline = (code) => change("/cli/decline", { code });
 /** The agent of a user code. Show the verified `workload` first, and the `name` as the claim of the agent. */
 export const agentRequest = (code) => change("/agents/request", { code });
 
-/** Approve the reviewed account after a recent sign-in. Follow `redirect` to the agent. */
+/** Approve the reviewed account. Follow `redirect` to the agent. */
 export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
 
 /** Ends the agent request of a user code. */
 export const agentDecline = (code) => change("/agents/decline", { code });
 
-/** A new pairing code for an agent of the person. Show it once. It needs a recent sign-in. */
+/** A new pairing code for an agent of the person. Show it once. */
 export const pairingCode = async () => (await change("/agents/offer")).code;
+
+/** Approves each run of a workload, such as a CI workflow, until the Date `deadline`: `{ name, issuer, subject, claims,
+ * permissions, deadline }`. Put the `agent` of the answer into the workflow. */
+export const approveWorkload = ({ deadline, ...workload }) =>
+  change("/agents/workload", { ...workload, deadline: seconds(deadline) });
 
 /** Ends the agent `agent` and each of its grants. */
 export const revokeAgent = (agent) => change("/agents/revoke", { agent });
@@ -238,8 +230,7 @@ export const revokeAgent = (agent) => change("/agents/revoke", { agent });
 /** The agents of the account, each with its `grant`, or null for no access. */
 export const agents = () => list("agents");
 
-/** Grants the agent `agent` the `permissions` `[{ resource, action, approval, budget }]` until the Date `deadline`.
- * It needs a recent sign-in. */
+/** Grants the agent `agent` the `permissions` `[{ resource, action, approval, budget }]` until the Date `deadline`. */
 export const grant = (agent, permissions, deadline) =>
   change("/grants", { agent, permissions, deadline: seconds(deadline) });
 
@@ -254,8 +245,7 @@ export async function authorization(query = location.search) {
   return answer;
 }
 
-/** Approves this OAuth request until the Date `deadline`, and sends the browser to the client. It needs a recent
- * sign-in. */
+/** Approves this OAuth request until the Date `deadline`, and sends the browser to the client. */
 export const approveClient = async (permissions, deadline, query = location.search) =>
   location.assign((await change("/oauth/approve", { query, permissions, deadline: seconds(deadline) })).redirect);
 
@@ -287,24 +277,18 @@ export const approvalDeny = (review, { signal } = {}) => change("/approvals/deny
 export const recover = (name, code, options) => registerAt("/recover", { name, code }, options);
 
 /** POST JSON once. A lost response gives a Problem with recovery "check". */
-export function change(path, body = {}, { signal } = {}) {
-  return post(path, body, signal, "check");
-}
+export const change = (path, body = {}, { signal } = {}) => post(path, body, signal, "check");
 
 // Each signal returns false without the Signals API. Credential IDs use base64url.
-export function signalDeleted({ rpId, credentialId }) {
-  return notify("signalUnknownCredential", { rpId, credentialId });
-}
+export const signalDeleted = ({ rpId, credentialId }) => notify("signalUnknownCredential", { rpId, credentialId });
 
 /** Keep only the listed passkeys of this user. */
-export function signalAccepted({ rpId, userId, credentialIds }) {
-  return notify("signalAllAcceptedCredentials", { rpId, userId, allAcceptedCredentialIds: credentialIds });
-}
+export const signalAccepted = ({ rpId, userId, credentialIds }) =>
+  notify("signalAllAcceptedCredentials", { rpId, userId, allAcceptedCredentialIds: credentialIds });
 
 /** Update the names shown by the provider. */
-export function signalRenamed({ rpId, userId, name, displayName }) {
-  return notify("signalCurrentUserDetails", { rpId, userId, name, displayName });
-}
+export const signalRenamed = ({ rpId, userId, name, displayName }) =>
+  notify("signalCurrentUserDetails", { rpId, userId, name, displayName });
 
 async function notify(method, details) {
   const call = globalThis.PublicKeyCredential?.[method];

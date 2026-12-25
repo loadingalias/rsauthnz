@@ -305,6 +305,8 @@ makes a pairing code on your page, and copies it into the agent, which sends its
 A hosted agent, such as a job in a cluster, sends a token of its workload to `/agents/enroll`, and your page shows the
 verified workload first: give the platform of its tokens with `.platform(platform, fetch)`
 ([Serve the workload route through `Auth`](agent-enrollment.md#serve-the-workload-route-through-auth)).
+A CI workflow makes a new key in each run, so its owner approves it one time with `approveWorkload(…)`
+([Approve a workload once](agent-enrollment.md#approve-a-workload-once)).
 A new agent has no access. The owner grants it access, sees its last use, and ends the grant on your page of active
 access:
 

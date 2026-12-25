@@ -23,7 +23,7 @@ can use:
 | Route | Use it for | What binds the agent to its owner |
 | --- | --- | --- |
 | Loopback | An agent on the computer of its owner, such as a desktop agent | The browser of the owner brings a one-use redirect code to the loopback address of the agent ([Enroll a local agent](#enroll-a-local-agent-with-a-loopback-address)) |
-| Workload | A hosted agent with a workload identity, such as a job in a cluster | The approval page shows the verified workload first ([Bootstrap a hosted agent](#bootstrap-a-hosted-agent-from-its-workload)) |
+| Workload | A hosted agent with a workload identity, such as a job in a cluster | The approval page shows the verified workload first ([Bootstrap a hosted agent](#bootstrap-a-hosted-agent-from-its-workload)). For a job with a new key in each run, such as a CI workflow, the owner approves the workload one time ([Approve a workload once](#approve-a-workload-once)) |
 | Pairing | Each other remote agent. This is the default | The owner makes a pairing code and copies it into the agent ([Pair a remote agent](#pair-a-remote-agent)) |
 | Agent-shown code | Only an agent that cannot take input, after the application turns it on | The owner gives the code that the agent shows, and declines a request that they did not start ([Enroll with the user code](#enroll-with-the-user-code)) |
 
@@ -253,7 +253,7 @@ binding of its tokens to the agent key.
      token for an audience that the caller names, as SPIRE, the metadata server of Google Cloud, and GitHub Actions do.
    - `Binding::Bearer`: the audience of a token is the audience of the platform. A stolen token labels each key until
      the token ends. Use it only for a platform that fixes the audience, such as a managed identity of Azure or a
-     projected service account token of Kubernetes.
+     projected service account token of Kubernetes. It serves no [approval of each run](#approve-a-workload-once).
 4. Make the platform: `Platform { keys, binding }`. On the explicit path, a host with more than one platform selects
    the platform of a request itself, for example by the route of the request. `Auth` selects it by the issuer of the
    token.
@@ -300,6 +300,84 @@ a proof by its registered key.
 
 `Workload::credential` refuses a credential that a rotation, a recovery, or a revocation in the snapshot ended. The
 workload is the authority of the credential and its workload identifier.
+
+## Approve a workload once
+
+A CI job makes a new key in each run. Its owner approves the workload one time, in place of each key: the issuer, the
+subject, and named claims of its tokens, with a grant and its deadline. Each run then gets a credential for its own key
+with no prompt, never wider than the grant. A token of another workload refuses.
+
+This example lets the release workflow of a GitHub repository publish packages.
+
+1. Give the platform to the `Auth` with `Binding::Key` ([Configure a platform](#configure-a-platform)). The issuer of
+   GitHub Actions is `https://token.actions.githubusercontent.com`, with `Algorithm::Rs256`. Its key set is at
+   `https://token.actions.githubusercontent.com/.well-known/jwks`.
+2. The owner approves the workload on your page, after a recent sign-in:
+
+   ```js
+   import { approveWorkload } from "/rsauthnz.js";
+
+   const { agent } = await approveWorkload({
+     name: "release",
+     issuer: "https://token.actions.githubusercontent.com",
+     subject: "repo:octo/app:environment:release",
+     claims: { repository_id: "456789", workflow_ref: "octo/app/.github/workflows/release.yml@*" },
+     permissions: [{ resource: "app:packages", action: "app:package.publish" }],
+     deadline: new Date(Date.now() + 90 * 86_400_000),
+   });
+   ```
+
+3. The owner puts `agent` into the workflow. It is no secret: it gives nothing without a token of the workload.
+4. Give the job the permission `id-token: write` and the environment `release`.
+5. In each run, your program makes a new key. It asks GitHub for a token with the audience
+   `Binding::Key.audience(audience, &key)`: a `GET` of `$ACTIONS_ID_TOKEN_REQUEST_URL&audience=<percent-encoded audience>`
+   with the header `Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN`. The member `value` of the answer is the token.
+6. The program sends the request of [Get an agent credential](grants.md#get-an-agent-credential) with two more members:
+   `"key"`, the base64url of its 2,017-byte public key, and `"token"`, the compact JWT. The key signs the proof.
+7. The program signs each request with its key, as each agent does ([Sign the requests of an
+   agent](http-signatures.md)). For a new credential at `renew_at`, it asks for a new token.
+
+### Name the workload
+
+A token must have the exact subject and the exact text of each claim. Each claim is a string, and an approval has at
+most `CLAIMS_MAX` (8) of them. A text that ends in `*` names each text with that start, because a platform puts the
+branch or the tag at the end. The start has two parts or more, each with a `:`, `/`, or `@` at its end. So `octo/app*`
+refuses, because it also names `octo/app-other`. `repo:*` refuses, because it names each repository of GitHub.
+
+For GitHub Actions, name these three:
+
+- **An environment with a protection rule.** Each person who can push a branch can change the workflow file on that
+  branch. The protection rule decides which branches and tags get the environment.
+- **The workflow file**, with `workflow_ref`. Without it, each workflow of the repository that gets the environment also
+  gets a credential. For a reusable workflow, `job_workflow_ref` names its file.
+- **The identifier of the repository**, with `repository_id`. Another person can take the name of a deleted account and
+  make a repository with the same subject. A repository made after 15 July 2026 has the identifiers in its subject, such
+  as `repo:octo-org@123456/octo-repo@456789:ref:refs/heads/main`.
+
+For SPIFFE, the issuer is the SPIFFE ID of the trust domain, and the subject is the SPIFFE ID of the workload.
+
+### Change or end the approval
+
+The approval is one agent with one grant, and a budget of the grant counts its runs together. `agents()` gives the
+agent with its `workload` and the claims, and with no `fingerprint`. Change the permissions or the deadline with
+`grant(agent, permissions, deadline)`, and end each run with `revokeAgent(agent)`, as for each other agent. To approve
+another workload, make a new approval, and revoke the earlier agent.
+
+In process, call `auth.agent_workload(&access, &standing)` with an `agent::Standing`. On the explicit path, commit the
+proposal of `agents.workload(store, &fresh, &standing, &policy, now, random, &mut driver)`. Check the token of a run with
+`platform.attest(&token, &key, now)`, and give its `Run` to `body.request(Some(&run))`.
+
+An agent of an approved workload has no key of its own. So it has no rotation, no child agent, no offline grant, and no
+[request for a grant](grants.md#let-an-agent-ask-for-a-grant). Its audit records name the agent, not the run.
+
+### Correct a run that refuses
+
+| Answer of `POST /agents/credential` | Cause | Correction |
+| --- | --- | --- |
+| `403` with the type `#workload-mismatch` | The subject or a claim of the token is another one | Compare the claims of the token with the approval |
+| `403` with the type `#grant-ended` | The deadline of the grant passed, or its owner revoked it | The owner gives a new grant |
+| `403` with no type | The token ended, or it names another key or audience. Or the proof is not of the key, or the owner revoked the agent | Ask for a new token for the key of the run |
+| `503` with `Retry-After: 1` | The key set of the platform does not serve now | Send the request again later |
 
 ## Pair a remote agent
 
@@ -352,7 +430,7 @@ It needs a signature by the current key and by the new key, so a party with only
 4. After the commit, the route reads the identity with `agents.identity(store, &agent)`, and answers with
    `identity.json()`: `{"agent":"acme:…","owner":"acme:alice","generation":2}`.
 
-The statement is the canonical CBOR form `["rsauthnz.agent.rotation.1", agent, old, new, generation]`, with the
+The statement is the canonical CBOR form `["rsauthnz.agent.rotation.2", agent, old, new, generation]`, with the
 SHA-256 digest of each key. Each rotation raises the generation, so a statement of an earlier generation never matches
 again, also after a rotation back to an earlier key. After the commit, the old key cannot rotate, and
 `agents.identity` gives the new key, so a check that reads the identity refuses the old key. A credential of the old
@@ -438,8 +516,10 @@ the active-access page ([Let an agent enroll child agents](grants.md#let-an-agen
 | `Enrollment::parse(json)`, `Finish::parse(json)` | Server | The bodies of the agent. `enrollment.bootstrap` holds the workload identity of a hosted agent. `Debug` shows no token |
 | `Platform { keys, binding }`, `platform.verify(&token, &key, now)` | Server | The `Workload` of a token of a configured platform |
 | `Workload::credential(&view, &profile, &credential, &proof, &key, now)` | Server | The `Workload` of a workload credential of rsauthnz |
+| `agents.workload(store, &fresh, &standing, &policy, now, random, &mut driver)`, `auth.agent_workload(&access, &standing)` | Server | `(Proposal, Plan, Grant)` of the [approval of a workload](#approve-a-workload-once) for each of its runs, or the committed grant |
+| `platform.attest(&token, &key, now)` | Server | The `Run` of an approved workload, for its credential request |
 | `binding.audience(audience, &key)`, `Workload::challenge(&key)` | Agent | The audience of a token, and the challenge of a proof, for the agent key |
-| `workload.issuer()`, `workload.subject()` | Server | The verified workload, for the approval page |
+| `workload.issuer()`, `workload.subject()`, `workload.claims()` | Server | The verified workload, for the approval page. Only an approved workload has claims |
 | `started.json(&device, verification)`, `identity.json()` | Server | The JSON answers to the agent |
 | `UserCode::parse(text)`, `code.text()` | Both | The user code, and its text |
 | `DeviceCode::from_bytes(bytes)`, `RedirectCode::from_bytes(bytes)`, `as_bytes()` | Both | The codes, and their bytes. `Debug` shows no code |
@@ -486,7 +566,8 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 | `Error::Token` | The token refuses: `jose::Error::Issuer` for another issuer or trust domain, `Audience` for another agent key, `Expired` past its end, or another `jose::Error` | The agent gets a new token |
 | `Error::Credential` | The workload credential or its proof refuses | Refuse |
 | `Error::Admission` | The trust snapshot does not admit the credential: it has no registration of the workload, or a rotation, a recovery, or a revocation ended the credential | The workload gets a new credential |
-| `Error::Workload` | The issuer or the subject is empty, longer than `WORKLOAD_BYTES_MAX` (2,048 bytes), or fails the [text check](parser-limits.md#text-shown-to-a-person): the approval page shows it first | Refuse |
+| `Error::Workload` | A text of the workload is empty, longer than `WORKLOAD_BYTES_MAX` (2,048 bytes), or fails the [text check](parser-limits.md#text-shown-to-a-person), because a page shows it. Or an approval has a `*` that [Name the workload](#name-the-workload) does not permit, or more than `CLAIMS_MAX` claims. Or the token of a run is of a platform with `Binding::Bearer` | Correct the approval, or enroll each key |
+| `Error::Keyless` | The agent holds no key of its own: an approved workload, or a client of the [bearer bridge](bearer-bridge.md). It has no rotation, no child, and no allowance | Refuse |
 
 ## Limits
 

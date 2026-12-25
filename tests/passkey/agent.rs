@@ -800,7 +800,8 @@ fn a_workload_that_fails_the_text_check_refuses() {
 
 /// A token of another trust domain refuses: one signed by another bundle key, and one that a key of the configured
 /// bundle signs for a workload of another trust domain. A token past its end refuses, and so does a token for another
-/// agent key. A bearer platform takes its fixed audience for each key.
+/// agent key. A bearer platform takes its fixed audience for each key. So it serves no run of an approved workload,
+/// where no person sees the key.
 #[test]
 fn a_token_of_another_trust_domain_for_another_key_or_past_its_end_refuses() {
     let domain = Domain::new(5);
@@ -826,6 +827,7 @@ fn a_token_of_another_trust_domain_for_another_key_or_past_its_end_refuses() {
     let fixed = domain.svid(workload, AUDIENCE, 300, "");
     for agent_key in [key(2), key(3)] {
         bearer.verify(&fixed, &agent_key, at(20)).unwrap();
+        assert_eq!(bearer.attest(&fixed, &agent_key, at(20)).err(), Some(Error::Workload));
     }
     assert_eq!(
         bearer.verify(&stolen, &agent_key, at(20)).err(),

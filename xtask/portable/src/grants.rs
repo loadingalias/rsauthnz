@@ -243,6 +243,7 @@ impl Authority {
             lifetime: None,
             nonce,
             proof: self.proof(&self.holder, &statement, &nonce, random)?,
+            run: None,
         };
         Ok(ready(self.auth.agent_credential(&body))??)
     }

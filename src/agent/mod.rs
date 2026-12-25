@@ -29,6 +29,9 @@
 //! request keeps the verified workload, and the approval page shows it. The workload names no owner: the human still
 //! approves, and the owner comes only from the approval.
 //!
+//! A CI job makes a new key in each run. So its owner approves the workload one time, with a grant
+//! ([`Agents::workload`]), and each run gets a credential for its own key with no other prompt ([`Standing`]).
+//!
 //! An agent rotates its key with signatures by its current key and by its new key ([`Agents::rotate`]). The owner
 //! revokes the agent from a session ([`Agents::revoke`]), and the commit ends the identity. No operation changes the
 //! owner of an identity: the owner revokes it, and a new enrollment gives a new agent identifier. The audit of each
@@ -89,7 +92,7 @@ mod hosted;
 mod pairing;
 
 pub use child::{Child, ChildEnd, child_statement, end_statement};
-pub use hosted::{Binding, Bootstrap, Platform, WORKLOAD_BYTES_MAX, Workload};
+pub use hosted::{Binding, Bootstrap, CLAIMS_MAX, Platform, Run, Standing, WORKLOAD_BYTES_MAX, Workload};
 pub use pairing::{PAIRING_CODE_BYTES, PAIRING_CODE_CHARS, PAIRING_LIFETIME, Pairing, PairingCode};
 
 /// The lifetime of an enrollment request: 10 minutes. An approval gives the agent the same time again to finish.
@@ -138,8 +141,8 @@ const ENROLLMENT_BODY: json::Limits = json::Limits {
 };
 
 /// The first item of each CBOR form of this module. The number changes with the form.
-const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.4";
-const AGENT_FORM: &str = "rsauthnz.agent.4";
+const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.5";
+const AGENT_FORM: &str = "rsauthnz.agent.5";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
 const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
 /// The domain of the identifier of the client agent of an owner and a client.
@@ -786,6 +789,9 @@ pub enum Status {
 pub enum Holder {
     /// An enrolled agent: its composite ML-DSA-65 + ECDSA P-256 public key. Each request proves the possession of it.
     Key(Box<[u8; KEY_BYTES]>),
+    /// The agent of a workload that its owner approved for each run ([`Standing`]), which is [`Identity::workload`]. It
+    /// holds no key: each run proves its own key, with a token of its platform for that key.
+    Workload,
     /// A client agent of the bearer bridge ([`crate::bridge`]): the client identifier of the OAuth client that its owner
     /// approved. It holds no key, so it presents bearer tokens, and it has no rotation.
     Client(Box<str>),
@@ -798,11 +804,12 @@ pub struct Identity {
     pub agent: Id<Agent>,
     /// The human owner: the account of the approval.
     pub owner: Id<Human>,
-    /// What the agent holds to prove its requests: its key, or the OAuth client of a client agent.
+    /// What the agent holds to prove its requests.
     pub holder: Holder,
-    /// The name that the agent gave at its request.
+    /// The name that the agent gave at its request, or that its owner gave to a workload.
     pub name: String,
-    /// The verified workload of the request of a hosted agent, or `None`.
+    /// The verified workload of the request of a hosted agent, or the workload that its owner approved for each run.
+    /// `None` for each other agent.
     pub workload: Option<Workload>,
     /// The time of the finish, as the time since the Unix epoch.
     pub created: Duration,
@@ -817,17 +824,17 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The public key of an enrolled agent, or `None` for a client agent of the bearer bridge.
+    /// The public key of the agent, or `None` for an agent that holds no key.
     #[must_use]
     pub fn key(&self) -> Option<&[u8; KEY_BYTES]> {
         match &self.holder {
             Holder::Key(key) => Some(key),
-            Holder::Client(_) => None,
+            Holder::Workload | Holder::Client(_) => None,
         }
     }
 
     /// The SHA-256 digest of the public key, as the approval page shows it at the enrollment
-    /// ([`Request::fingerprint`]), or `None` for a client agent of the bearer bridge.
+    /// ([`Request::fingerprint`]), or `None` for an agent that holds no key.
     #[must_use]
     pub fn fingerprint(&self) -> Option<[u8; 32]> {
         self.key().map(|key| crypto::sha256(key))
@@ -853,30 +860,34 @@ impl Identity {
         out
     }
 
-    /// The record form of an enrolled agent: `["rsauthnz.agent.4", owner, key, name, created, workload, anchor]`, with
-    /// `created` in whole seconds, `workload` its issuer and its subject, or null, and `anchor` the version of the anchor
-    /// record of the agents of the owner. The record form of a client agent: `["rsauthnz.agent.client.2", owner, client,
-    /// name, created, anchor]`.
+    /// The record form of an enrolled agent: `["rsauthnz.agent.5", owner, key, name, created, workload, anchor]`, with
+    /// `key` null for the agent of an approved workload, `created` in whole seconds, `workload` its form or null, and
+    /// `anchor` the version of the anchor record of the agents of the owner. The record form of a client agent:
+    /// `["rsauthnz.agent.client.2", owner, client, name, created, anchor]`.
     pub(crate) fn form(&self) -> Box<[u8]> {
-        match &self.holder {
-            Holder::Key(key) => cbor::form([
-                Value::Text(AGENT_FORM),
-                self.owner.to_cbor(),
-                Value::Bytes(&**key),
-                Value::Text(&self.name),
-                Value::Unsigned(self.created.as_secs()),
-                workload_form(self.workload.as_ref()),
-                self.anchor.to_cbor(),
-            ]),
-            Holder::Client(client) => cbor::form([
-                Value::Text(CLIENT_FORM),
-                self.owner.to_cbor(),
-                Value::Text(client),
-                Value::Text(&self.name),
-                Value::Unsigned(self.created.as_secs()),
-                self.anchor.to_cbor(),
-            ]),
-        }
+        let key = match &self.holder {
+            Holder::Key(key) => Value::Bytes(&**key),
+            Holder::Workload => Value::Null,
+            Holder::Client(client) => {
+                return cbor::form([
+                    Value::Text(CLIENT_FORM),
+                    self.owner.to_cbor(),
+                    Value::Text(client),
+                    Value::Text(&self.name),
+                    Value::Unsigned(self.created.as_secs()),
+                    self.anchor.to_cbor(),
+                ]);
+            }
+        };
+        cbor::form([
+            Value::Text(AGENT_FORM),
+            self.owner.to_cbor(),
+            key,
+            Value::Text(&self.name),
+            Value::Unsigned(self.created.as_secs()),
+            workload_form(self.workload.as_ref()),
+            self.anchor.to_cbor(),
+        ])
     }
 
     /// The identity of `agent` in the record `record`, or `None` for another form within `limits`. The generation is
@@ -890,19 +901,20 @@ impl Identity {
             [
                 Value::Text(AGENT_FORM),
                 owner,
-                Value::Bytes(key),
+                key,
                 Value::Text(name),
                 Value::Unsigned(created),
                 workload,
                 anchor,
-            ] => (
-                owner,
-                Holder::Key(Box::new((*key).try_into().ok()?)),
-                name,
-                created,
-                workload_parse(workload)?,
-                anchor,
-            ),
+            ] => {
+                let workload = workload_parse(workload)?;
+                let holder = match key {
+                    Value::Bytes(key) => Holder::Key(Box::new((*key).try_into().ok()?)),
+                    Value::Null if workload.is_some() => Holder::Workload,
+                    _ => return None,
+                };
+                (owner, holder, name, created, workload, anchor)
+            }
             [
                 Value::Text(CLIENT_FORM),
                 owner,
@@ -1075,10 +1087,16 @@ impl Pending {
     }
 }
 
-/// The form of the workload `workload` of a record: `[issuer, subject]`, or null.
+/// The form of the workload `workload` of a record: `[issuer, subject, [[claim, text], …]]`, or null.
 fn workload_form(workload: Option<&Workload>) -> Value<'_> {
     workload.map_or(Value::Null, |workload| {
-        Value::Array(vec![Value::Text(workload.issuer()), Value::Text(workload.subject())])
+        let claims = workload.claims().iter();
+        let claims = claims.map(|(name, text)| Value::Array(vec![Value::Text(name), Value::Text(text)]));
+        Value::Array(vec![
+            Value::Text(workload.issuer()),
+            Value::Text(workload.subject()),
+            Value::Array(claims.collect()),
+        ])
     })
 }
 
@@ -1087,7 +1105,16 @@ fn workload_parse(value: &Value<'_>) -> Option<Option<Workload>> {
     match value {
         Value::Null => Some(None),
         Value::Array(items) => match items.as_slice() {
-            [Value::Text(issuer), Value::Text(subject)] => Workload::stored(issuer, subject).map(Some),
+            [Value::Text(issuer), Value::Text(subject), Value::Array(claims)] => {
+                let claims = claims.iter().map(|claim| match claim {
+                    Value::Array(claim) => match claim.as_slice() {
+                        [Value::Text(name), Value::Text(text)] => Some(((*name).into(), (*text).into())),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                Workload::stored(issuer, subject, claims.collect::<Option<_>>()?).map(Some)
+            }
             _ => None,
         },
         _ => None,
@@ -1458,7 +1485,7 @@ impl Agents {
         let anchor = read(store, &anchor_key).await?;
         identity.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
         let anchor = anchor.ok_or(Error::NotEnrolled)?;
-        let current = identity.key().ok_or(Error::Client)?;
+        let current = identity.key().ok_or(Error::Keyless)?;
         (*current != *rotation.key).ok_or(Error::Rotated)?;
         let statement = Rotation::statement(&rotation.agent, current, &rotation.key, identity.generation);
         for (public, signature) in [
@@ -1876,7 +1903,7 @@ impl Agents {
     }
 
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.agent.4", authority, agent]`.
+    /// `["rsauthnz.agent.5", authority, agent]`.
     pub(crate) fn agent_key(&self, agent: &Id<Agent>) -> Key {
         Kind::Agent.form_key([Value::Text(AGENT_FORM), self.authority.to_cbor(), agent.to_cbor()])
     }
@@ -1966,8 +1993,9 @@ pub enum Error {
     Rotated,
     /// A signature of a rotation does not verify with its key over the statement of the current generation.
     Signature,
-    /// The agent is a client agent of the bearer bridge: it holds no key, so it has no rotation.
-    Client,
+    /// The agent is of an approved workload, or a client agent of the bearer bridge. It holds no key, so it has no
+    /// rotation and no child, and its grant has no allowance.
+    Keyless,
     /// A record has no valid form. Restore the store from a snapshot.
     Record,
     /// The reading of the time has no bound, or a time overflows. Use a reading with a bound.
@@ -1985,8 +2013,9 @@ pub enum Error {
     /// The trust snapshot does not admit the workload credential: it has no registration of the workload, or a
     /// rotation, a recovery, or a revocation ended the credential. The workload gets a new credential.
     Admission,
-    /// The issuer or the subject of the workload is empty, longer than [`WORKLOAD_BYTES_MAX`], or fails the [text
-    /// check](crate::text::check).
+    /// A text of the workload is empty, longer than [`WORKLOAD_BYTES_MAX`], or fails the [text
+    /// check](crate::text::check). Or a standing approval has a `*` that [`Standing`] does not permit, or more than
+    /// [`CLAIMS_MAX`] claims, or the token of a run is of a platform whose tokens name no key ([`Binding::Bearer`]).
     Workload,
     /// The reason of the first grant of an enrollment request is empty, longer than
     /// [`TEXT_BYTES_MAX`](crate::approval::TEXT_BYTES_MAX), or fails the [text check](crate::text::check).
@@ -2031,7 +2060,7 @@ impl Recover for Error {
             | Self::NotEnrolled
             | Self::Rotated
             | Self::Signature
-            | Self::Client
+            | Self::Keyless
             | Self::Record
             | Self::Time(_)
             | Self::Trust(_)
@@ -2064,7 +2093,7 @@ impl fmt::Display for Error {
             Self::NotEnrolled => f.write_str("the store holds no identity of the agent"),
             Self::Rotated => f.write_str("the new key is the current key of the agent"),
             Self::Signature => f.write_str("a signature of the rotation does not verify"),
-            Self::Client => f.write_str("a client agent of the bearer bridge holds no key"),
+            Self::Keyless => f.write_str("the agent holds no key of its own"),
             Self::Record => f.write_str("a record of agent enrollment has no valid form"),
             Self::Time(error) => write!(f, "the time refused: {error}"),
             Self::Transition(error) => write!(f, "the proposal refused: {error}"),
@@ -2073,7 +2102,7 @@ impl fmt::Display for Error {
             Self::Token(error) => write!(f, "the workload identity token refused: {error}"),
             Self::Credential(error) => write!(f, "the workload credential refused: {error}"),
             Self::Admission => f.write_str("the trust snapshot does not admit the workload credential"),
-            Self::Workload => f.write_str("the issuer or the subject of the workload is not valid"),
+            Self::Workload => f.write_str("a text or the platform of the workload is not valid"),
             Self::Reason => f.write_str("the reason is empty, too long, or fails the text check"),
             Self::Wider => f.write_str("the grant names more than the request or the grant of the parent"),
             Self::Children => f.write_str("the parent holds the most live children of its allowance"),

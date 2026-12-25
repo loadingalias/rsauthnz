@@ -130,11 +130,12 @@ impl Agents {
     ///
     /// [`Error::Name`] for a name that fails its check, and [`Error::Grant`] with [`grant::Error::Draft`],
     /// [`grant::Error::Deadline`], [`grant::Error::Budget`], or [`grant::Error::Limit`] for a draft out of its bounds.
-    /// [`Error::NotEnrolled`] if the parent has no identity, or its owner stopped its agents. [`Error::Credential`] if
-    /// the proof refuses. [`Error::Grant`] with [`grant::Error::NoGrant`] if the parent or an ancestor has no grant,
-    /// [`grant::Error::Revision`] if a change replaced the grant of an ancestor, and [`grant::Error::Expired`] after the
-    /// deadline of the grant of the parent. [`Error::Wider`] if the parent has no allowance, or the draft names more
-    /// than it admits. [`Error::Children`] if the parent holds the most live children of its allowance.
+    /// [`Error::NotEnrolled`] if the parent has no identity, or its owner stopped its agents. [`Error::Keyless`] for a
+    /// parent that holds no key. [`Error::Credential`] if the proof refuses. [`Error::Grant`] with
+    /// [`grant::Error::NoGrant`] if the parent or an ancestor has no grant, [`grant::Error::Revision`] if a change
+    /// replaced the grant of an ancestor, and [`grant::Error::Expired`] after the deadline of the grant of the parent.
+    /// [`Error::Wider`] if the parent has no allowance, or the draft names more than it admits. [`Error::Children`] if
+    /// the parent holds the most live children of its allowance.
     /// [`Error::Grant`] with [`grant::Error::Floor`] for a new budget at the replay floor. [`Error::Record`] for a
     /// record with no valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver does not
     /// serve, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
@@ -292,7 +293,7 @@ impl Agents {
     ) -> Result<(Identity, Record), Failure<S::Error>> {
         let record = read(store, &self.agent_key(parent)).await?.ok_or(Error::NotEnrolled)?;
         let identity = Identity::parse(parent, &record, self.limits).ok_or(Error::Record)?;
-        let key = identity.key().ok_or(Error::NotEnrolled)?;
+        let key = identity.key().ok_or(Error::Keyless)?;
         let key = CoseKey {
             kid: None,
             alg: None,

@@ -1735,9 +1735,10 @@ pub enum Error<E> {
     /// The `Auth` has no bearer bridge, or no resource of the bridge has the audience of the site
     /// ([`Builder::bridge`]).
     NoBridge,
-    /// A request with a workload that the `Auth` does not trust: no platform has the issuer of its token
-    /// ([`Builder::platform`]), the `Auth` has no workload authority ([`Builder::workloads`]), or the snapshot of the
-    /// authority does not admit its credential for the assertion keys of a backend ([`Auth::backend_keys`]).
+    /// A request with a workload that the `Auth` does not trust: no platform has the issuer of its token or of the
+    /// workload to approve ([`Builder::platform`]), the `Auth` has no workload authority ([`Builder::workloads`]), or the
+    /// snapshot of the authority does not admit its credential for the assertion keys of a backend
+    /// ([`Auth::backend_keys`]).
     Workload,
     /// No fresh snapshot of the workload authority serves the assertion keys of a backend now. Ask again later.
     Trust(crate::trust::Error),

@@ -55,7 +55,7 @@ impl Draft {
     /// Reads the identity, grant, retired algorithms, and the anchor of the agents of the owner in one store operation.
     /// Signs the absence of a grant too, and of an identity whose owner stopped its agents. A child has no offline
     /// grant: the snapshot signs its absence, because a verifier without the store cannot read the grant of each
-    /// ancestor ([`Grant::chain`]).
+    /// ancestor ([`Grant::chain`]). An agent that holds no key of its own has none either ([`Identity::key`]).
     /// The caller authorizes disclosure of this owner's grant to the recipient.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
