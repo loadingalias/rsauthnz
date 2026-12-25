@@ -276,7 +276,7 @@ version repeats one of the source.
 | --- | --- |
 | A passkey, a session, a recovery code, an invitation, a bootstrap value, a grant, an agent | The same. A grant keeps its deadline |
 | A [provider session](provider-sign-in.md#sign-out-with-a-provider) | The indexes and any logout progress keep their deadlines. The original site secret opens the sealed hint. Without it, use local sign-out. |
-| A [provider API grant](provider-sign-in.md#request-provider-api-access) | The destination needs the original site secret, issuer, client, API origin, scopes and any bound DPoP key. The site supplies the provider keys separately. An empty refresh reservation carries no grant. |
+| A [provider API grant](provider-sign-in.md#request-provider-api-access) | The destination needs the original site secret, issuer, client, API origin, scopes and any bound DPoP key. The site supplies the provider keys separately. |
 | A revoked session, an ended grant revision, a used recovery code or bootstrap value | It refuses, as at the source |
 | A sign-in or registration challenge, a provider login, a CLI or agent enrollment, a pairing offer, an operation approval, a bridge code or refresh family | It refuses (`export::Form::Ended`): start the ceremony again. The cut-over settled each consumption in doubt, so none is lost |
 | A signed request or DPoP proof from before the export | It refuses: the replay floor of the activation is after the export |

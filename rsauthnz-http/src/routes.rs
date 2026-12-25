@@ -680,7 +680,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
 /// The problem of a refusal of an [`Auth`], for a route of the application: [`Problem::Busy`] for an overload, an
 /// early sign-in, a custody that cannot serve now, a key set or a snapshot of workload trust that the server cannot use
-/// now, and a provider token that another call refreshes, [`Problem::SignedOut`] with [`SESSION`] for a session that
+/// now, and a provider token whose refresh has no reply yet, [`Problem::SignedOut`] with [`SESSION`] for a session that
 /// does not serve, and else the recovery of the error.
 pub fn problem<E>(error: auth::Error<E>) -> Problem {
     match error {

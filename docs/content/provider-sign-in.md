@@ -230,15 +230,20 @@ so the consent refuses. A person who removes a scope at GitHub also gets no conn
 ### Refresh a grant
 
 The first request after the end of the access token refreshes the grant. Your code calls nothing for it.
-A commit reserves the refresh token before the host sends the refresh.
+A commit reserves the grant for 60 seconds before the host sends the refresh, so one refresh runs at a time.
 Only that reservation can accept the reply, while the link remains current.
 Success replaces the tokens together. If the provider omits a replacement refresh token, the original stays
 ([RFC 6749 section 6](https://www.rfc-editor.org/rfc/rfc6749.html#section-6)).
-Another request during the refresh gives `Refreshing`, for at most 60 seconds. Nothing was sent, so send it again later.
 
-A lost reply gives `RefreshUnknown`. The provider can already have rotated the token, so the site never repeats a refresh.
-An interrupted or refused refresh after reservation requires new consent.
-The same applies when no refresh token exists. A [move without the site secret](export.md#keys-that-stay-behind) also requires new consent.
+A request during these 60 seconds gives `Refreshing`. The API received nothing, so send the request again later.
+A lost reply, an outage or an error such as `invalid_client` keeps the grant. After the 60 seconds, the next request starts
+another refresh with the same refresh token. Keep the deadline of the host function under 60 seconds.
+
+Only the provider ends a refresh token. After `invalid_grant`, or a reply with other scopes, the site ends the grant and gives `Consent`.
+A provider that rotates its refresh tokens can have ended the token of a lost reply. It then refuses the next refresh, and
+its log can report a second use of the token ([RFC 9700 section 4.14.2](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14.2)).
+A grant with no refresh token ends with its access token. A [move without the site secret](export.md#keys-that-stay-behind)
+ends each grant.
 
 ## Let an agent call a provider API
 
@@ -285,7 +290,7 @@ query.
 | `409` | Another commit came first, such as the charge of a parallel call, or the approval ended. The provider received nothing | Sends the call again. For an approval that ended, leaves out `Approval-Instance` |
 | `413` | The body is over 1 MiB | Sends a smaller body |
 | `500` with `{"recovery":"check"}` | The answer is lost, is over 1 MiB, or repeats the token. The provider can have run the call, and the charge stays | Looks up the result at the provider before a call with an effect |
-| `503` with `Retry-After` | Another call refreshes the token. The provider received nothing | Sends the call again |
+| `503` with `Retry-After` | The token waits for its [refresh](#refresh-a-grant). The provider API received nothing | Sends the call again |
 
 For an [approval](operation-approval.md), the owner sees the method, the address, the content type, the body, and the
 cost. The approval serves that call one time. The body must then be one line of at most 512 bytes that passes the
@@ -876,8 +881,7 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Api` | Check the configured origin, issuer, client, token binding and allowed scopes. Never downgrade the protection. |
 | `Error::Consent` | No usable grant or refresh token. Request consent again. |
 | `Error::AccessExpired` | The new access token ended before its first use. Check the clock of the site. |
-| `Error::Refreshing` | Another request [refreshes the grant](#refresh-a-grant). Send the request again after one second. |
-| `Error::RefreshUnknown` | The refresh outcome is unknown. Stop and request new consent. |
+| `Error::Refreshing` | The [refresh of the grant](#refresh-a-grant) has no reply yet. The API received nothing. Send the request again later. |
 | `Error::AnswerUnknown` | The [call of an agent](#let-an-agent-call-a-provider-api) can have run. Look up its result at the provider. |
 | `Error::LogoutUnavailable` | No usable endpoint, hint or advertised support. Offer local sign-out. |
 | `Error::Logout` | Invalid or consumed logout token. Refuse the request. |
@@ -901,7 +905,7 @@ A provider refresh can consume the old token before the reply. Never repeat that
 | `Error::Mixup` | The `iss` is missing while the issuer advertises it, or names another issuer |
 | `Error::Provider` | The provider answered with an error, such as `access_denied` |
 | `Error::Fetch` | The host could not fetch a token response, discovery document, federation statement or key set. |
-| `Error::Fetch(FetchError::TlsIdentity)` | Check the certificate, custody handle and connection pool. Never repeat the request without the certificate. A reserved refresh requires fresh consent. |
+| `Error::Fetch(FetchError::TlsIdentity)` | Check the certificate, custody handle and connection pool. Never repeat the request without the certificate. |
 | `Error::Document` | A fetched discovery document or key set has another status than `200`, or the discovery document is not a JSON object within `DISCOVERY_BYTES_MAX` (64 KiB), lacks an endpoint, has an address that is not `https://`, or names no algorithm of your list. The installed document stays |
 | `Error::Discovered` | The metadata names another issuer. The installed document stays. |
 | `Error::Federation` | No valid path supplied usable metadata. Check the anchors, delegations, policy, issue times and automatic registration. |

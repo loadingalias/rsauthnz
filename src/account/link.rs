@@ -27,7 +27,6 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
-use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
 
@@ -46,9 +45,6 @@ use crate::transition::{self, Dependency, Key, OperationId, Proposal};
 
 /// The most provider links of one account.
 pub const LINKS_MAX: usize = 16;
-
-/// The time that a refresh has for its reply. A second call waits this long, and then the grant needs new consent.
-const REFRESH_TIME: Duration = Duration::from_secs(60);
 
 /// The records of one range read of the provider links of an account.
 const LINKS: NonZeroUsize = NonZeroUsize::new(LINKS_MAX).expect("the bound is not zero");
@@ -233,7 +229,7 @@ impl RelyingParty {
                     (_, plan) = self.token_write(
                         key,
                         prior.as_ref().map(|record| &record.version),
-                        Some(tokens),
+                        tokens,
                         driver,
                         random,
                         &mut proposal,
@@ -285,29 +281,19 @@ impl RelyingParty {
         Ok((proposal, plan, opening))
     }
 
-    /// A reservation writes the end of its [`REFRESH_TIME`], as eight big-endian bytes of seconds. Only its version can
-    /// accept the reply of the refresh.
+    /// Write the sealed grant `tokens` at `key`, in place of the version `previous`.
     pub(crate) fn token_write(
         &self,
         key: Key,
         previous: Option<&AuthorityVersion>,
-        tokens: Option<&oidc::Tokens>,
+        tokens: &oidc::Tokens,
         driver: &mut Driver,
         random: &mut ChaCha20Rng,
         proposal: &mut Proposal,
     ) -> Result<(AuthorityVersion, Plan), Error> {
         let version = self.version(driver.allocate_after(previous)?);
-        let data = match tokens {
-            Some(tokens) => self
-                .seal
-                .as_ref()
-                .and_then(|seal| seal.seal(&key, &version, &tokens.0, random))
-                .ok_or(Error::Record)?,
-            None => {
-                let end = proposal.audit().time.latest()?.saturating_add(REFRESH_TIME);
-                end.as_secs().to_be_bytes().into()
-            }
-        };
+        let seal = self.seal.as_ref().ok_or(Error::Record)?;
+        let data = seal.seal(&key, &version, &tokens.0, random).ok_or(Error::Record)?;
         proposal.write(key.clone(), previous, version.clone(), None, data)?;
         let plan = Plan {
             // A restore must never bring back a spent refresh token.

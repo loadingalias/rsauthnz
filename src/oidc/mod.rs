@@ -3305,9 +3305,8 @@ pub enum Error {
     Consent,
     /// The access token expired. Refresh it before use.
     AccessExpired,
-    /// The refresh might have reached the provider. Never submit it again.
-    RefreshUnknown,
-    /// Another call refreshes the access token now. Call again after a second.
+    /// A refresh of the access token runs, or got no usable reply in the last minute. The API received nothing. Call
+    /// again later.
     Refreshing,
     /// The answer of the provider API is lost, longer than [`API_BYTES_MAX`], or repeats the access token. The provider
     /// can have run the call, so look up its state. Never repeat the call.
@@ -3400,7 +3399,6 @@ crate::store::converts! {
 }
 
 impl Recover for Error {
-    /// A lost provider refresh cannot be resolved with a local operation lookup. Stop and request new consent.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Config
@@ -3408,7 +3406,6 @@ impl Recover for Error {
             | Self::Issuer
             | Self::Api
             | Self::Consent
-            | Self::RefreshUnknown
             | Self::AccessExpired
             | Self::Logout
             | Self::LogoutUnavailable
@@ -3454,7 +3451,7 @@ impl Recover for Error {
     }
 
     fn cause(&self) -> Option<Cause> {
-        matches!(self, Self::Consent | Self::RefreshUnknown).then_some(Cause::ProviderConsent)
+        matches!(self, Self::Consent).then_some(Cause::ProviderConsent)
     }
 }
 
@@ -3473,8 +3470,7 @@ impl fmt::Display for Error {
             Self::Api => f.write_str("the provider API profile does not permit this request"),
             Self::Consent => f.write_str("provider API access requires new consent"),
             Self::AccessExpired => f.write_str("the provider access token expired"),
-            Self::RefreshUnknown => f.write_str("the provider refresh outcome is unknown"),
-            Self::Refreshing => f.write_str("another call refreshes the provider access token"),
+            Self::Refreshing => f.write_str("the refresh of the provider access token has no reply yet"),
             Self::AnswerUnknown => f.write_str("the outcome of the provider API call is unknown"),
             Self::Name => f.write_str("the display name of the sign-up is not valid"),
             Self::Unsupported(protection) => {

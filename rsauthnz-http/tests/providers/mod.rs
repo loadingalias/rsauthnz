@@ -107,15 +107,22 @@ impl Provider {
                             return Ok(ProviderReply::new(400, body.to_vec(), Some("refresh".into())));
                         }
                     }
-                    self.refreshes += 1;
-                    if self.refreshes == 1 {
-                        assert!(body.contains(api::REFRESH));
-                        let body = br#"{"token_type":"DPoP","access_token":"rotated","refresh_token":"re placement","expires_in":60}"#;
-                        return Ok(ProviderReply::new(200, body.to_vec(), None));
-                    }
                     // RFC 6749 appendix A.17: a refresh token can hold a space.
-                    assert!(body.contains("refresh_token=re+placement"));
-                    return Err(FetchError::Transport);
+                    let current = if self.refreshes == 0 {
+                        api::REFRESH
+                    } else {
+                        "re+placement"
+                    };
+                    if !body.contains(&format!("refresh_token={current}")) {
+                        let body = br#"{"error":"invalid_grant"}"#;
+                        return Ok(ProviderReply::new(400, body.to_vec(), None));
+                    }
+                    self.refreshes += 1;
+                    if self.refreshes == 2 {
+                        return Err(FetchError::Transport);
+                    }
+                    let body = br#"{"token_type":"DPoP","access_token":"rotated","refresh_token":"re placement","expires_in":60}"#;
+                    return Ok(ProviderReply::new(200, body.to_vec(), None));
                 }
                 self.tokens += 1;
                 let (issuer, seed, kind) = if request.url() == "https://a.example/token" {

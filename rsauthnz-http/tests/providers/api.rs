@@ -293,10 +293,10 @@ fn full_recovery_ends_provider_grants_even_for_the_new_session() {
     assert_eq!(host.lock().unwrap().refreshes, 0);
 }
 
-/// Contract: one request refreshes an expired token. A request during the refresh waits, and after a minute with no
-/// reply the grant needs new consent. An unlink refuses the late reply.
+/// Contract: one request refreshes an expired token, and a request during the refresh waits. After a minute with no
+/// reply, another request refreshes the token. Then the late refusal of the first refresh does not end the grant.
 #[test]
-fn one_refresh_can_start_and_an_unlink_refuses_its_late_reply() {
+fn a_second_refresh_waits_one_minute_and_a_late_reply_changes_nothing() {
     let (site, host, dir) = site();
     let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
     linked(&site, &host, A);
@@ -318,17 +318,17 @@ fn one_refresh_can_start_and_an_unlink_refuses_its_late_reply() {
         Err(Error::Provider(oidc::Error::Refreshing))
     ));
     site.seconds.fetch_add(60, Ordering::SeqCst);
-    assert!(matches!(ready(request()), Err(Error::Provider(oidc::Error::Consent))));
-    assert_eq!(host.lock().unwrap().refreshes, 0);
-    ready(auth.unlink_provider(&access, &link)).unwrap();
+    let rotated = || assert_eq!(ready(request()).unwrap().authorization(None).unwrap(), b"DPoP rotated");
+    rotated();
     ready(first).unwrap_err();
-    assert!(records(auth).is_empty());
+    rotated();
+    assert_eq!(host.lock().unwrap().refreshes, 1);
 }
 
-/// Contract: a request with an expired token refreshes it once, also when the provider asks for a DPoP nonce. A lost
-/// reply never repeats the refresh, and the grant needs new consent.
+/// Contract: a request with an expired token refreshes it once, also when the provider asks for a DPoP nonce. After a
+/// lost reply, no request refreshes the token for a minute. Then the grant works again with the same refresh token.
 #[test]
-fn dpop_binds_the_access_token_and_a_lost_refresh_cannot_repeat() {
+fn dpop_binds_the_access_token_and_a_lost_refresh_keeps_the_grant() {
     let (site, host, dir) = site();
     let _cleanup = core::mem::DropGuard::new(dir, |dir| std::fs::remove_dir_all(dir).unwrap());
     linked(&site, &host, A);
@@ -357,10 +357,12 @@ fn dpop_binds_the_access_token_and_a_lost_refresh_cannot_repeat() {
     assert_eq!(prove("rotated"), key);
     let request = || ready(auth.provider_request(&access, &link, "GET", URL, None));
     site.seconds.fetch_add(60, Ordering::SeqCst);
-    assert!(matches!(request(), Err(Error::Provider(oidc::Error::RefreshUnknown))));
+    for _ in 0..2 {
+        assert!(matches!(request(), Err(Error::Provider(oidc::Error::Refreshing))));
+        assert_eq!(host.lock().unwrap().refreshes, 2);
+    }
     site.seconds.fetch_add(60, Ordering::SeqCst);
-    assert!(matches!(request(), Err(Error::Provider(oidc::Error::Consent))));
-    assert_eq!(host.lock().unwrap().refreshes, 2);
+    assert_eq!(prove("rotated"), key);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

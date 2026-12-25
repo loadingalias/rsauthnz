@@ -558,6 +558,7 @@ fn a_bound_api_token_requires_the_same_certificate_on_use_and_refresh() {
         request(),
         Err(SiteError::Provider(Error::Fetch(FetchError::TlsIdentity)))
     ));
+    // The refused reply changed nothing, so the next refresh serves again.
     seconds.fetch_add(60, Ordering::Relaxed);
-    assert!(matches!(request(), Err(SiteError::Provider(Error::Consent))));
+    check(b"Bearer rotated");
 }

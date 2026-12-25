@@ -11,8 +11,8 @@ use rscodec::json::{self, Profile::IJson, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretVec};
 
 use super::{
-    CONFIG_BYTES_MAX, Endpoints, Error, Exchange, FetchError, Issuer, NONCE_BYTES_MAX, Presented, Protection, Purpose,
-    RelyingParty, Request, SLOTS, TOKEN_RESPONSE, TlsIdentity, ascii, base64url, required, text,
+    CONFIG_BYTES_MAX, Endpoints, Error, Exchange, FetchError, Fetched, Issuer, NONCE_BYTES_MAX, Presented, Protection,
+    Purpose, RelyingParty, Request, SLOTS, TOKEN_RESPONSE, TlsIdentity, ascii, base64url, required, text,
 };
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
@@ -29,6 +29,8 @@ pub const API_BYTES_MAX: usize = 1024 * 1024;
 const SCOPES_MAX: usize = 32;
 /// The lifetime of an access token whose response has no `expires_in`.
 const ACCESS_LIFETIME_DEFAULT_SECS: u64 = 300;
+/// The time that a refresh has for its reply. After it, another call can start a refresh.
+const REFRESH_TIME: Duration = Duration::from_secs(60);
 const METHOD_BYTES_MAX: usize = 32;
 /// The scopes that give claims and tokens, but no API access. Microsoft Entra leaves `offline_access` out of its reply,
 /// and adds `profile` and `email`.
@@ -120,27 +122,31 @@ pub(super) enum Source<'a> {
 
 impl<'a> Reply<'a> {
     pub(super) fn read(body: &'a [u8], source: Source<'_>) -> Result<Self, Error> {
-        let (bound, retain) = match source {
+        let (bound, retain, ended) = match source {
             Source::Exchange(tx) => (
                 tx.ran & Protection::Dpop.bit() != 0,
                 matches!(tx.purpose, Purpose::Api { .. }),
+                Error::Token,
             ),
-            Source::Refresh(issuer) => (issuer.client.dpop.is_some(), true),
-            Source::UserInfo => (false, true),
+            Source::Refresh(issuer) => (issuer.client.dpop.is_some(), true, Error::Consent),
+            Source::UserInfo => (false, true, Error::Token),
         };
         let mut scratch = [Slot::EMPTY; SLOTS];
         let (reply, kind) = rscodec::with_dit(|dit| {
             json::read_secret(dit, body, &TOKEN_RESPONSE, IJson, &mut scratch, |reader| {
                 let mut reply = Reply::default();
-                let mut kind = None;
+                let mut kind = Err(Error::Token);
                 let mut members = reader.value().members()?;
                 while let Some((name, value)) = members.next()? {
                     if name == "error" {
-                        return Ok((reply, None));
+                        // The refusal of a grant in RFC 6749, section 5.2, and at GitHub.
+                        let error = value.str()?;
+                        let ends = error == "invalid_grant" || error == "bad_refresh_token";
+                        return Ok((reply, Err(if ends { ended } else { Error::Token })));
                     } else if name == "id_token" {
                         reply.id_token = Some(value.str()?);
                     } else if name == "token_type" {
-                        kind = Some(text(value.str()?)?);
+                        kind = Ok(text(value.str()?)?);
                     } else if retain {
                         if name == "access_token" {
                             reply.access = Some(value.str()?);
@@ -158,7 +164,7 @@ impl<'a> Reply<'a> {
         })
         .map_err(|_| Error::Token)?
         .map_err(|_| Error::Token)?;
-        let kind = kind.ok_or(Error::Token)?;
+        let kind = kind?;
         if bound {
             kind.eq_ignore_ascii_case("dpop")
                 .ok_or(Error::Protection(Protection::Dpop))?;
@@ -194,17 +200,7 @@ impl<'a> Reply<'a> {
             let access = secret(self.access.ok_or(Error::Token)?)?;
             let refresh = self.refresh.map(vschar).transpose()?;
             let refresh = refresh.as_ref().map(SecretVec::as_bytes).or(old).unwrap_or_default();
-            let data = [
-                profile.as_slice(),
-                &end.to_be_bytes(),
-                scope.as_bytes(),
-                &[0],
-                access.as_bytes(),
-                &[0],
-                refresh,
-            ]
-            .concat();
-            Ok(Tokens(SecretVec::from_vec(data)))
+            Ok(Tokens::new(profile, end, scope, access.as_bytes(), refresh))
         })
     }
 }
@@ -241,6 +237,7 @@ fn vschar(value: Str<'_>) -> Result<SecretVec, Error> {
 }
 
 /// A single zeroizing allocation. The profile and deadline have fixed widths. No field can contain a zero byte.
+/// During a refresh, it has no access token until the deadline of the refresh.
 #[derive(Debug)]
 pub(crate) struct Tokens(pub(crate) SecretVec);
 
@@ -252,6 +249,19 @@ struct Grant<'a> {
 }
 
 impl Tokens {
+    fn new(profile: &[u8; 32], end: u64, scope: &str, access: &[u8], refresh: &[u8]) -> Self {
+        let end = end.to_be_bytes();
+        let parts = [&profile[..], &end, scope.as_bytes(), &[0], access, &[0], refresh];
+        Self(SecretVec::from_vec(parts.concat()))
+    }
+
+    /// The grant during a refresh that starts at `now`. It keeps the refresh token, so a lost reply does not end it.
+    pub(crate) fn reserved(&self, issuer: &Issuer, now: Reading) -> Result<Self, Error> {
+        let grant = self.grant(issuer)?;
+        let end = now.latest()?.saturating_add(REFRESH_TIME).as_secs();
+        Ok(Self::new(&issuer.api()?.id, end, grant.scope, &[], grant.refresh))
+    }
+
     fn grant(&self, issuer: &Issuer) -> Result<Grant<'_>, Error> {
         let (id, rest) = self.0.as_bytes().split_first_chunk::<32>().ok_or(Error::Record)?;
         let (end, rest) = rest.split_first_chunk::<8>().ok_or(Error::Record)?;
@@ -332,7 +342,6 @@ impl Issuer {
     ) -> Result<Request, Error> {
         let endpoints = self.endpoints(now)?;
         let refresh = tokens.grant(self)?.refresh;
-        (!refresh.is_empty()).ok_or(Error::Consent)?;
         let form = cleared(|| {
             let mut form = Form::new(String::with_capacity(64 + 3 * refresh.len()));
             form.pair("grant_type", "refresh_token");
@@ -342,10 +351,14 @@ impl Issuer {
         self.token_request(&endpoints, &form, nonce, custody, now, random).await
     }
 
-    pub(crate) fn refreshed(&self, tokens: &Tokens, body: &[u8], sent: Duration) -> Result<Tokens, Error> {
+    /// The grant after the complete reply `fetched` to a refresh. [`Error::Consent`] if the provider ended the refresh
+    /// token, or the person changed the scopes.
+    pub(crate) fn refreshed(&self, tokens: &Tokens, fetched: Fetched<'_>, sent: Duration) -> Result<Tokens, Error> {
         let previous = tokens.grant(self)?;
-        let reply = Reply::read(body, Source::Refresh(self))?;
-        reply.tokens(&self.api()?.id, previous.scope, sent, Some(previous.refresh))
+        let reply = Reply::read(fetched.body, Source::Refresh(self))?;
+        (fetched.status == 200).ok_or(Error::Token)?;
+        let next = reply.tokens(&self.api()?.id, previous.scope, sent, Some(previous.refresh));
+        next.map_err(|error| if error == Error::Api { Error::Consent } else { error })
     }
 
     pub(crate) async fn api_request(
@@ -370,7 +383,14 @@ impl Issuer {
             && url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'#')))
         .ok_or(Error::Api)?;
         let grant = tokens.grant(self)?;
-        (now.latest()? < grant.end).ok_or(Error::AccessExpired)?;
+        if now.latest()? >= grant.end {
+            return Err(if grant.refresh.is_empty() {
+                Error::Consent
+            } else {
+                Error::AccessExpired
+            });
+        }
+        (!grant.access.is_empty()).ok_or(Error::Refreshing)?;
         let endpoints = self.endpoints(now)?;
         let digest = cleared(|| base64url(&crypto::sha256(grant.access)));
         let target = dpop::Target {

@@ -815,15 +815,6 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .await
             .map_err(Error::Store)?
             .ok_or(oidc::Error::Consent)?;
-        if let Ok(end) = <[u8; 8]>::try_from(&*record.data) {
-            let refreshing = self.now().latest().map_err(oidc::Error::Time)?.as_secs() < u64::from_be_bytes(end);
-            let error = if refreshing {
-                oidc::Error::Refreshing
-            } else {
-                oidc::Error::Consent
-            };
-            return Err(error.into());
-        }
         let plain = self
             .inner
             .rp
@@ -857,8 +848,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(request.await?)
     }
 
-    /// Reserve the refresh token before the request. Only the holder of the reservation can replace the grant, so a
-    /// lost reply needs new consent. No network request holds a commit driver.
+    /// Reserve the grant before the request, so one refresh runs at a time. Only the provider ends a refresh token: with
+    /// no usable reply, a call after the reservation starts another refresh. No network request holds a commit driver.
     async fn refresh_tokens(
         &self,
         providers: &Providers,
@@ -869,9 +860,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (keys, mut random) = (&*providers.keys, self.random()?);
         let request = issuer.refresh_request(tokens, None, keys, self.now(), &mut random);
         let mut request = request.await?;
-        let reserved = self.replace_tokens(link, version, None, "oidc.api.reserve").await?;
-        let sent = self.now().earliest().map_err(oidc::Error::Time)?;
-        let lost = oidc::Error::RefreshUnknown;
+        let now = self.now();
+        let reserved = tokens.reserved(issuer, now)?;
+        let reserved = self.replace_tokens(link, version, Some(&reserved), "oidc.api.reserve");
+        let reserved = reserved.await?;
+        let sent = now.earliest().map_err(oidc::Error::Time)?;
+        let lost = oidc::Error::Refreshing;
         let mut reply = providers.once(ProviderRequest::Post(&request), lost).await?;
         if request.dpop().is_some() && reply.fetched().needs_nonce() {
             let nonce = reply.nonce.as_deref().ok_or(oidc::Error::DpopNonce)?;
@@ -880,14 +874,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
             reply = providers.once(ProviderRequest::Post(&request), lost).await?;
         }
         request.check(reply.presented)?;
-        (reply.status == 200).ok_or(oidc::Error::Consent)?;
-        let next = issuer.refreshed(tokens, reply.body.as_bytes(), sent)?;
-        let replaced = self.replace_tokens(link, &reserved, Some(&next), "oidc.api.refresh");
-        Ok((replaced.await?, next))
+        let next = issuer.refreshed(tokens, reply.fetched(), sent);
+        let action = match next {
+            Ok(_) => "oidc.api.refresh",
+            Err(oidc::Error::Consent) => "oidc.api.refuse",
+            Err(_) => return Err(lost.into()),
+        };
+        let replaced = self.replace_tokens(link, &reserved, next.as_ref().ok(), action).await?;
+        Ok((replaced, next?))
     }
 
-    /// Replace the grant of `link` at the version `previous`, or reserve it with no `tokens`. The site keeps the grant,
-    /// so it is the actor. An unlink or a full recovery ends the version, and then the commit conflicts.
+    /// Replace the grant of `link` at the version `previous`, or end it with no `tokens`. The site keeps the grant, so
+    /// it is the actor. An unlink or a full recovery ends the version, and then the commit conflicts.
     async fn replace_tokens(
         &self,
         link: &Link,
@@ -900,7 +898,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (rp, key) = (&self.inner.rp, link.token_key());
         let (site, request) = (Principal::Workload(site_id()), Value::Bytes(key.as_bytes()));
         let mut proposal = rp.proposal_by(OperationId::random(random), site, action, &request, now)?;
-        let (version, plan) = rp.token_write(key, Some(previous), tokens, driver, random, &mut proposal)?;
+        let (version, plan) = match tokens {
+            Some(tokens) => rp.token_write(key, Some(previous), tokens, driver, random, &mut proposal)?,
+            None => {
+                proposal.end(key, previous.clone())?;
+                (previous.clone(), Plan::default())
+            }
+        };
         slot.commit(proposal, plan, now).await?;
         Ok(version)
     }
@@ -908,7 +912,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Authorize one request to the configured provider API. Supply the exact HTTP method in uppercase and the
     /// absolute HTTPS URL. Send the returned headers together and immediately. Never follow a redirect.
     /// Supply a provider nonce only for a DPoP challenge. The application owns permission for this operation.
-    /// An expired access token takes one refresh. A lost reply of the refresh requires new consent.
+    /// An expired access token takes one refresh.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One keyed read, one optional signature and one
     /// commit that checks the session, account revision, link and grant. One [metadata refresh](oidc::RelyingParty::refresh).
@@ -917,8 +921,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`oidc::Error::Api`] for a different origin or profile, [`oidc::Error::Consent`] for an absent grant,
-    /// [`oidc::Error::Refreshing`] during the refresh of another call, [`oidc::Error::RefreshUnknown`] for a lost
-    /// reply of the refresh, or a custody, storage or commit failure.
+    /// [`oidc::Error::Refreshing`] with no access token before the reply of a refresh, or a custody, storage or commit
+    /// failure.
     pub async fn provider_request(
         &self,
         access: &Access,
@@ -963,9 +967,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// Before the request: [`oidc::Error::Api`] for another method, issuer or origin, or a body over
     /// [`API_BYTES_MAX`](oidc::API_BYTES_MAX), [`Error::Grant`] for a spent budget, [`Error::Approval`] for an approval
-    /// of another call, [`oidc::Error::Consent`] for no grant or two of them, [`oidc::Error::Refreshing`] during the
-    /// refresh of another call, and the errors of the commit. After it: [`oidc::Error::AnswerUnknown`]. The charge
-    /// stays, and a repeat can run the call twice.
+    /// of another call, [`oidc::Error::Consent`] for no grant or two of them, [`oidc::Error::Refreshing`] with no
+    /// access token before the reply of a refresh, and the errors of the commit. After it:
+    /// [`oidc::Error::AnswerUnknown`]. The charge stays, and a repeat can run the call twice.
     pub async fn provider_call(
         &self,
         mut scope: Granted,

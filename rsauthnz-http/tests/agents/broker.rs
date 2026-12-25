@@ -27,6 +27,8 @@ struct Provider {
     start: String,
     /// The scopes of the replies of GitHub.
     scope: &'static str,
+    /// The token endpoint answers with an error of a gateway.
+    down: bool,
     refreshes: usize,
     delay: bool,
     calls: Vec<String>,
@@ -36,6 +38,7 @@ struct Provider {
 impl Provider {
     fn send(&mut self, request: ProviderRequest<'_>, now: u64) -> Result<ProviderReply, FetchError> {
         let body = match request {
+            ProviderRequest::Post(_) if self.down => return Ok(ProviderReply::new(502, b"<html>".to_vec(), None)),
             ProviderRequest::Post(request) if self.issuer == GITHUB => self.github(request.body()),
             ProviderRequest::UserInfo(_) => r#"{"id":42,"login":"alice"}"#.to_owned(),
             ProviderRequest::Post(request) if request.body().starts_with(b"grant_type=refresh_token&") => {
@@ -444,6 +447,29 @@ fn an_agent_calls_github_with_a_connection_that_refreshes_both_tokens() {
     let refused = connect(&broker.site, &broker.provider, &mut bob, connect_route);
     let (_, session) = broker.site.send(&mut bob, "GET", "/session", b"");
     assert_eq!((refused, member(&session, "name")), (StatusCode::FORBIDDEN, "bob"));
+}
+
+/// Contract (A759): an outage of the token endpoint keeps the connection. An agent gets `503`, and its call after a
+/// minute works. When GitHub ends the refresh token, the first call asks for a new consent.
+#[test]
+fn a_connection_survives_an_outage_and_ends_with_its_refresh_token() {
+    let mut broker = Broker::linked(GITHUB, "broker-outage", "GET", "");
+    broker.host().scope = "repo,read:org";
+    assert_eq!(broker.connect("/provider/connect"), StatusCode::OK);
+    broker.site.advance(300);
+    for (down, seconds, status) in [(true, 0, 503), (false, 59, 503), (false, 2, 200)] {
+        broker.host().down = down;
+        broker.site.advance(seconds);
+        let answer = broker.call("GET", "user", &[], b"", reply(200, "{}"));
+        assert_eq!(answer.status().as_u16(), status, "{answer:?}");
+        assert_eq!(broker.calls().len(), usize::from(status == 200));
+    }
+    broker.site.advance(300);
+    // GitHub gave a later refresh token to another party.
+    broker.host().refreshes += 1;
+    let ended = broker.call("GET", "user", &[], b"", reply(200, "{}"));
+    assert!(seen(&ended).1.contains("#provider-consent"), "{ended:?}");
+    assert!(broker.calls().is_empty());
 }
 
 /// Contract (A744): a call that needs an approval reaches no provider before its owner approves it. The owner sees the
