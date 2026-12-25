@@ -674,7 +674,7 @@ pub(crate) fn run(checkers: &Checkers, profile: &Profile, out: &Path) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{JOB_HEAP_GIB, matrix};
+    use super::matrix;
 
     /// A small proof directory with two actions, two invariant components, and one domain.
     struct ProofFixture {
@@ -857,7 +857,7 @@ shared Shared Groups
         let (profile, out) = fixture.jobs[0].clone();
         let run = fixture
             .checkers
-            .start_native(&profile, &out, JOB_HEAP_GIB)
+            .start_native(&profile, &out, super::JOB_HEAP_GIB)
             .map_err(|error| error.message)
             .expect("start checker");
         // The cap can expire before the child writes its first event.
