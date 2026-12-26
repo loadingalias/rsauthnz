@@ -9,14 +9,14 @@ A new agent has no access. When it is enrolled, [grant it access](grants.md).
 ## Prepare the site
 
 Start with the server of the [quickstart](quickstart.md). An agent needs two more parts: an authorization policy and an
-issuer key. This policy lets each account give its agents the action `app:notes.read`:
+issuer key. Write the policy in `src/policy.rs`. This one lets each account give its agents the action `app:notes.read`:
 
 ```rust
 use rsauthnz::authz::{Permit, Policy, Request};
 use rsauthnz::id::AuthorityVersion;
 
 /// Each account may let its agents read its notes.
-struct Notes(AuthorityVersion);
+pub struct Notes(pub AuthorityVersion);
 
 impl Policy for Notes {
     fn version(&self) -> &AuthorityVersion {
@@ -29,12 +29,13 @@ impl Policy for Notes {
 }
 ```
 
-Give both parts to the builder:
+In `src/main.rs`, add `mod policy;`, import `rsauthnz::auth`, `rsauthnz::id::AuthorityVersion`, and `std::sync::Arc`, and give
+both parts to the builder:
 
 ```rust
 let custody = Arc::new(FileCustody::open("secrets", Isolation::User)?);
 let auth = Auth::builder("http://localhost:8080", "Quickstart")
-    .authorization(Notes(AuthorityVersion::new(auth::authority(), &[1])?))
+    .authorization(policy::Notes(AuthorityVersion::new(auth::authority(), &[1])?))
     .issuer(Arc::clone(&custody))
     .build(Memory::new(Schedule::None), &custody, move || clock.read())
     .await?;
@@ -57,8 +58,8 @@ ask the person to approve it. So use the first route of this table that the agen
 An agent is no browser. Its requests are JSON with `Content-Type: application/json`, and they carry no `Origin`, no
 `Sec-Fetch-Site`, and no `Cookie`. Each key, signature, and nonce in a body is base64url with no padding.
 
-Each agent keeps its key in a [custody](custody.md#hold-a-key-of-your-own). It is a key of `Algorithm::MlDsa65EcdsaP256`,
-and `handle.public_key()` gives the bytes of the member `key`.
+Each agent keeps its key in a [custody](custody.md#hold-a-key-of-your-own). It is a key of `Algorithm::MlDsa65EcdsaP256`.
+`handle.public_key()` gives the bytes of the member `key`, and `handle.fingerprint()` the text that the owner compares.
 
 ## Pair an agent
 
@@ -115,8 +116,9 @@ committed, and else a refusal.
    decline.onclick = () => agentDecline(code);
    ```
 
-   The approval needs a sign-in in the last 5 minutes. The owner compares the fingerprint, the SHA-256 digest of the public
-   key, with the one that the agent shows.
+   The approval needs a sign-in in the last 5 minutes. Without one, `agentRequest` and `agentApprove` throw a problem with the
+   recovery [`verify`](browser-adapter.md#handle-a-problem). The owner compares the fingerprint with the one that the agent
+   shows.
 3. The browser goes to the address of the agent with `?code=…`. The agent sends that code with its two other codes:
 
    ```http
@@ -242,8 +244,11 @@ An agent can ask for its first grant in its enrollment, so one approval gives bo
 ```
 
 On your page, `request.grant` then has these members. Show each permission, the deadline, and the reason as text. Give
-`agentApprove` this grant, or a copy with fewer permissions or an earlier deadline. A wider one refuses. With no grant in the
-approval, the agent gets no access.
+`agentApprove` this grant, or a copy with less access: fewer permissions, an earlier deadline, or `approval: true` on a
+permission. A wider one refuses. With no grant in the approval, the agent gets no access.
+
+The agent chooses what it asks for. For an action that a person must always approve,
+[demand it in your policy](authorization.md#check-an-agent).
 
 ## Replace the key of an agent
 

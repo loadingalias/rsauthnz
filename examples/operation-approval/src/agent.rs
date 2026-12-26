@@ -203,10 +203,9 @@ impl Agent {
     }
 
     fn with(keys: Keys, agent: &str, client: Client, random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        let (namespace, value) = agent.split_once(':').ok_or("an agent identity is namespace:value")?;
         Ok(Self {
             keys,
-            id: Id::new(namespace, value)?,
+            id: agent.parse()?,
             client,
             random,
             clock,
@@ -282,7 +281,8 @@ impl Agent {
     }
 
     /// Sends `payment`, with the approval of `instance` for a payment that the bank asked the owner to approve. A lost
-    /// reply is an unknown outcome: do not send the payment again.
+    /// reply is an unknown outcome: send the same payment again, with its identity and its instance. The bank pays each
+    /// identity one time and gives the answer again.
     ///
     /// # Errors
     ///

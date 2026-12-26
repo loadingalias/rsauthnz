@@ -277,6 +277,12 @@ impl Enrollment {
         &self.user_code
     }
 
+    /// The fingerprint of the key of the agent. The nurse compares it with the one on the page.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        self.keys.handle.fingerprint()
+    }
+
     /// The address of the loopback listener, to which the approval sends the browser.
     ///
     /// # Errors
@@ -365,10 +371,9 @@ impl Agent {
     }
 
     fn with(keys: Keys, agent: &str, client: Client, random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        let (namespace, value) = agent.split_once(':').ok_or("an agent identity is namespace:value")?;
         Ok(Self {
             keys,
-            id: Id::new(namespace, value)?,
+            id: agent.parse()?,
             client,
             random,
             clock,

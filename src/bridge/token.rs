@@ -836,7 +836,7 @@ impl Bridge {
             resource: &target,
         };
         let ([], decision) = authz::decide(store, policy, &decided, []).await?;
-        let deadline = decision.expires(&decided, latest).ok_or(Error::Denied)?;
+        let deadline = decision.valid(&decided, latest).ok_or(Error::Denied)?.expires;
         let actions: Vec<&Id<Action>> = id_jag
             .scope
             .iter()

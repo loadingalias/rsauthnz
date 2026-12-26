@@ -25,13 +25,11 @@ use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operati
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz::{Permit, Policy};
 use rsauthnz::bridge::introspection_secret;
-use rsauthnz::cbor::Value;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::event::Receiver;
 use rsauthnz::id::{AuthorityVersion, Id, OperationType};
 use rsauthnz::store::Capacity;
-use rsauthnz::store::driver::Plan;
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz_conformance::memory::{Memory, Schedule};
@@ -308,10 +306,10 @@ impl Bank {
 
     /// The payment of a signed request of an agent: `{"payment","amount","payee"}`, with `"instance"` for a payment that
     /// the owner approved. The route builds the typed operation of the payment from these inputs, checks the request for
-    /// the action on the account, and charges the amount to the budget of the grant. For a payment over the threshold
-    /// with no instance, it asks the owner ([`Routes::ask_owner`]). With an instance, it consumes the approval. The
-    /// payment commits with its charge and the consumption. A payment over the rest of the budget, or that is not the
-    /// approved one, refuses.
+    /// the action on the account, and executes the payment ([`Auth::execute`]): one commit charges its amount to the
+    /// budget of the grant and consumes the approval. For a payment over the threshold with no instance, it asks the
+    /// owner ([`Routes::ask_owner`]). A payment over the rest of the budget, or that is not the approved one, refuses. A
+    /// repeated payment gets the answer of the first one.
     async fn pay(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let refuse = || Problem::Recovery(Recovery::Refuse);
         let body = machine_json(&request, BODY_BYTES_MAX)?;
@@ -328,20 +326,12 @@ impl Bank {
         let operation = payment.operation(declared)?;
         let (action, resource) = (Id::new(SEND.0, SEND.1)?, Id::new(ACCOUNT.0, ACCOUNT.1)?);
         let mut scope = self.routes.agent_limited(&request, &action, &resource).await?;
-        // The cost is the amount of the payment that executes, never a claim of the agent.
-        let (unit, cents) = operation.cost().ok_or_else(refuse)?;
-        auth.charge(&mut scope, unit, cents).await?;
-        match instance {
-            Some(instance) => auth.approval_consume(&mut scope, &instance, &operation).await?,
-            None if scope.needs_approval() => return self.routes.ask_owner(&scope, &operation).await,
-            None => {}
-        }
-        // One payment for each identity: a lost reply finds the outcome of this operation identity.
         let id = OperationId::new(&[b"payment:".as_slice(), &payment.id.0].concat())?;
-        let now = auth.now();
-        let proposal = scope.propose(id, Value::Bytes(operation.form()), now)?;
-        let mut slot = auth.slot().await?;
-        slot.commit(proposal, Plan::default(), now).await?;
+        let paid = auth.execute(&mut scope, &id, &operation, instance.as_ref()).await?;
+        if paid.is_none() {
+            return self.routes.ask_owner(&scope, &operation).await;
+        }
+        // A bank with real money calls its payment service here, with `id` as the idempotency key.
         let paid = format!(
             r#"{{"paid":{{"amount":"{}","payee":"{}"}}}}"#,
             payment.amount(),

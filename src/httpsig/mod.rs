@@ -84,11 +84,11 @@ pub const NONCE_BYTES_MAX: usize = 32;
 /// The lifetime of a signature that an agent gives [`Draft::new`] when it has no other need.
 pub const LIFETIME_DEFAULT: Duration = Duration::from_secs(60);
 
-/// The longest window of a signature that a verifier takes by default: from `created` to `expires`.
-pub const WINDOW_MAX_DEFAULT: Duration = Duration::from_secs(300);
+/// The longest window of a signature that a verifier takes: from `created` to `expires`.
+pub const WINDOW_MAX: Duration = Duration::from_secs(300);
 
-/// The clock skew of an agent that a verifier takes by default: `created` can be this much after its reading.
-pub const SKEW_DEFAULT: Duration = Duration::from_secs(30);
+/// The clock skew of an agent that a verifier takes: `created` can be this much after its reading.
+pub const SKEW: Duration = Duration::from_secs(30);
 
 /// The name of the form of the share of a replay identity: the audience of the verifier and the `cnf` key of the agent.
 const SHARE_FORM: &str = "rsauthnz.httpsig.share.1";
@@ -307,39 +307,21 @@ impl fmt::Debug for Draft {
     }
 }
 
-/// A trusted verification profile of HTTP message signatures: the profile of the credentials, the longest window of a
-/// signature, and the clock skew of an agent.
+/// A trusted verification profile of HTTP message signatures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     credential: credential::Profile,
-    window_max: Duration,
-    skew: Duration,
 }
 
 impl Profile {
     /// The profile that verifies the requests of the holders of the credentials that `credential` verifies, such as the
     /// profile of [`Grants::profile`](crate::grant::Grants::profile). The audience of `credential` is the recipient,
-    /// so a request with a credential of another audience refuses. The window is [`WINDOW_MAX_DEFAULT`], and the skew
-    /// is [`SKEW_DEFAULT`].
+    /// so a request with a credential of another audience refuses.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub const fn new(credential: credential::Profile) -> Self {
-        Self {
-            credential,
-            window_max: WINDOW_MAX_DEFAULT,
-            skew: SKEW_DEFAULT,
-        }
-    }
-
-    /// The profile that takes a window of at most `window_max` and a clock skew of `skew`, each in whole seconds.
-    ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse).
-    #[must_use]
-    pub const fn with_window(mut self, window_max: Duration, skew: Duration) -> Self {
-        self.window_max = window_max;
-        self.skew = skew;
-        self
+        Self { credential }
     }
 
     /// Verifies the signature of `request` at the physical time `now`, and gives the [`Checked`] signature. Its
@@ -351,8 +333,8 @@ impl Profile {
     ///
     /// 1. `Signature-Input` has exactly one signature with the tag [`TAG`]. It covers the components of the profile,
     ///    and it has the parameters of the profile.
-    /// 2. The window: `expires` is after `created` by at most the longest window, `created` is not later than the
-    ///    earliest time of `now` plus the skew, and the latest time of `now` is before `expires`.
+    /// 2. The window: `expires` is after `created` by at most [`WINDOW_MAX`], `created` is not later than the earliest
+    ///    time of `now` plus [`SKEW`], and the latest time of `now` is before `expires`.
     /// 3. `Signature` has a byte sequence with the label of that signature.
     /// 4. The `sha-256` member of `Content-Digest` is the SHA-256 digest of the body.
     /// 5. The credential verifies with the credential profile at `now` ([`credential::Profile::verify`]): its issuer,
@@ -386,7 +368,7 @@ impl Profile {
         tagged.next().is_none().ok_or(Error::Tag)?;
         let (created, expires, nonce) = profile_parameters(parameters)?;
         covered(components, combined(request.fields, CONTENT_TYPE).is_some())?;
-        self.window(created, expires, now)?;
+        window(created, expires, now)?;
         let signatures = field(request, SIGNATURE, Field::Signature)?;
         let signatures = sf::dictionary(&signatures, &limits).map_err(|_| Error::Field(Field::Signature))?;
         let signature = signatures
@@ -437,28 +419,26 @@ impl Profile {
             ]
             .concat(),
         );
-        let deadline = Duration::from_secs(expires)
-            .checked_add(self.skew)
-            .ok_or(Error::Window)?;
+        let deadline = Duration::from_secs(expires).checked_add(SKEW).ok_or(Error::Window)?;
         let margin = now
             .bound()
             .ok_or(Error::Time(TimeError::UnknownBound))?
             .saturating_mul(2);
         let end = deadline.checked_add(margin).ok_or(Error::Window)?;
-        let origin = Duration::from_secs(created).saturating_sub(self.skew);
+        let origin = Duration::from_secs(created).saturating_sub(SKEW);
         Ok(Insert::new(&share, &crypto::sha256(nonce), end, deadline, origin))
     }
+}
 
-    /// Checks that a signature from `created` to `expires` is in the window of the profile at `now`.
-    fn window(&self, created: u64, expires: u64, now: Reading) -> Result<(), Error> {
-        let (earliest, latest) = (now.earliest()?, now.latest()?);
-        expires
-            .checked_sub(created)
-            .filter(|&window| window > 0 && window <= self.window_max.as_secs())
-            .ok_or(Error::Window)?;
-        (Duration::from_secs(created) <= earliest.saturating_add(self.skew)).ok_or(Error::Early)?;
-        (latest < Duration::from_secs(expires)).ok_or(Error::Expired)
-    }
+/// Checks that a signature from `created` to `expires` is in its window at `now`.
+fn window(created: u64, expires: u64, now: Reading) -> Result<(), Error> {
+    let (earliest, latest) = (now.earliest()?, now.latest()?);
+    expires
+        .checked_sub(created)
+        .filter(|&window| window > 0 && window <= WINDOW_MAX.as_secs())
+        .ok_or(Error::Window)?;
+    (Duration::from_secs(created) <= earliest.saturating_add(SKEW)).ok_or(Error::Early)?;
+    (latest < Duration::from_secs(expires)).ok_or(Error::Expired)
 }
 
 /// The `created`, the `expires`, and the nonce text of the parameters of a signature of the profile, after the checks
@@ -867,7 +847,7 @@ pub enum Error {
     /// The replay store confirmed that contention aborted this insert with no write. The caller can try again.
     Conflict,
     /// The replay store has no replay floor of its current start, or the signature was created before the floor. A start
-    /// or a restore sets the floor, so a captured request cannot repeat after it. Sign the request again.
+    /// or a restore sets the floor, so a captured request cannot repeat after it. Sign the request again after a moment.
     Floor,
     /// The replay store has no room: its capacity, or the share of the agent key, is full. Sign the request again later.
     Full,
@@ -878,11 +858,12 @@ pub enum Error {
 crate::store::converts!(Error: Credential(credential::Error), Time(TimeError), Grant(grant::Error));
 
 impl Recover for Error {
-    /// The caller can start again after a confirmed replay conflict, and waits for a full store.
+    /// The caller can start again after a confirmed replay conflict. It waits for a full store, and for the replay floor
+    /// of a store that lost its replay records: a new signature passes the floor after a moment.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Conflict => Recovery::Restart,
-            Self::Full => Recovery::Wait,
+            Self::Floor | Self::Full => Recovery::Wait,
             Self::Grant(error) => error.recovery(),
             _ => Recovery::Refuse,
         }

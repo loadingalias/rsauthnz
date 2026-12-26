@@ -19,7 +19,7 @@ name = "clinical-assistant"
 path = "src/bin/clinical-assistant.rs"
 
 [dependencies]
-# The interim host of the examples (approved 2026-11-21): HTTP/1.1 for the browser, and HTTP/2 for the agent.
+# The interim host of the examples: HTTP/1.1 for the browser, and HTTP/2 for the agent.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 # The HTTP/2 client of the agent and of the assistant, from the closure of axum, as in the native CLI example.
 bytes = "1.12"
@@ -39,7 +39,7 @@ rsauthnz-rsnetwork = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-rsnetw
 rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
 # The JSON of the routes, and the base64url of the keys, the credentials, and the PKCE values.
 rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json", "std"] }
-# The random generator that custody takes, and SHA-256 of the PKCE challenge and of the key fingerprint.
+# The random generator that custody takes, and SHA-256 of the PKCE challenge.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng", "sha2"] }
 # The runtime of the site, of the agent, and of the assistant.
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "time"] }

@@ -34,7 +34,6 @@
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::ChaCha20Rng;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
 //! fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -58,7 +57,7 @@
 //! // The store serves after the start of its commit driver.
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //! let mut memory = Memory::new(Schedule::None);
-//! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
+//! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut rsauthnz::random::system())?;
 //! driver.start(now);
 //! ready(driver.run(&mut memory))?;
 //!

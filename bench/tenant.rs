@@ -114,11 +114,7 @@ impl Policy for Readers {
 
     fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
         (*request.action == read()).then(|| Permit {
-            requires: Requirements {
-                user_verified: false,
-                phishing_resistant: false,
-                max_age: Duration::MAX,
-            },
+            requires: Requirements::NONE,
             ..request.permit(&self.0)
         })
     }

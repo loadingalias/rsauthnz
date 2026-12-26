@@ -1,9 +1,10 @@
 //! Operation approval: the human owner of an agent approves one exact operation of the agent with a passkey, once.
 //!
 //! A permission of a grant can require approval of each operation ([`grant::Approval::Required`]), or of each operation
-//! whose cost is over the threshold of its budget ([`grant::Approval::Above`]). The check of the request of the agent gives its scope
-//! ([`Granted`]), whose [`Granted::needs_approval`] says whether the operation needs an approval. Then the agent asks
-//! for an approval of the operation:
+//! whose cost is over the threshold of its budget ([`grant::Approval::Above`]). The policy of the application can
+//! require it too ([`Requirements::approval`](crate::authz::Requirements::approval)). The check of the request of the
+//! agent gives its scope ([`Granted`]), whose [`Granted::needs_approval`] says whether the operation needs an approval.
+//! Then the agent asks for an approval of the operation:
 //!
 //! 1. The agent gives a typed [`Operation`]: a [`Type`] that the application declares, and one value of each of its
 //!    fields, which [`Operation::new`] checks against its kind. It also gives a lifetime of at most [`LIFETIME_MAX`]
@@ -42,16 +43,18 @@
 //!    changed value, type, version, or label refuses. The scope then proposes the operation with the end of the approval
 //!    ([`Granted::propose`]). So the approval and the operation commit together or not at all, a scope that needs an
 //!    approval proposes nothing without one, and an approval of one cost never approves another.
+//!    [`Auth::execute`](crate::auth::Auth::execute) does this step in one call.
 //!
 //! WebAuthn does not show the operation to the human: the card of the approval page does, from the type and the values.
 //! The guarantee is that the card shows each field of the operation that executes with the labels of its type, and no
 //! text of the agent outside a text field, not that the human read it.
 //!
 //! The owner can deny the set instead ([`Approvals::deny`]). One commit ends each instance of the set that is still
-//! pending, frees its slots, and starts the cool-down of its agent: each new request of that agent refuses with [`Error::CoolDown`] for [`COOL_DOWN`]. The
-//! next read of the instance by the agent gives [`Error::Denied`]. An approval and a denial of one instance read it at
-//! one version, so one of them commits. The pending instances of one owner, across each of its agents, have the limit
-//! [`OWNER_PENDING_MAX`] too. Thus a flood of requests stops at two limits, and a denied agent cannot ask again at once.
+//! pending, frees its slots, and starts the cool-down of its agent: each new request of that agent refuses with
+//! [`Error::CoolDown`] for [`COOL_DOWN`]. The next read of the instance by the agent gives [`Error::Denied`]. An approval
+//! and a denial of one instance read it at one version, so one of them commits. The pending instances of one owner,
+//! across each of its agents, have the limit [`OWNER_PENDING_MAX`] too. Thus a flood of requests stops at two limits, and
+//! a denied agent cannot ask again at once.
 //!
 //! A pending instance and an approval are not authority anchors: their consumption writes no journal entry, and a
 //! restore ends each pending instance and each approval. A restore ends each cool-down too: a cool-down is flood
@@ -261,11 +264,6 @@ impl Request {
             Value::Bytes(self.operation.form()),
         ]);
         cbor::encode(&form, Limits::default()).map_err(|_| Error::Form)
-    }
-
-    /// The cost of the operation: the value of the cost field of its type, or `None`.
-    fn cost(&self) -> Option<u64> {
-        self.operation.cost().map(|(_, cost)| cost)
     }
 
     /// The request of the canonical form `form`, whose operation has a type with the descriptor `descriptor`
@@ -689,6 +687,22 @@ const fn asked<'r>(principal: &'r Principal, request: &'r Request) -> authz::Req
     }
 }
 
+/// Checks that `request` is of the current revision of `grant`, and that `decision` permits it to `owner` at `latest`.
+/// Each change of a grant gives it another revision, so an equal one names the audience and the permission of `request`.
+fn held(
+    grant: &Grant,
+    request: &Request,
+    decision: &authz::Decision<'_>,
+    owner: &Principal,
+    latest: Duration,
+) -> Result<(), grant::Error> {
+    (grant.revision == request.revision).ok_or(grant::Error::Revision)?;
+    (latest < grant.deadline).ok_or(grant::Error::Expired)?;
+    (*decision.version == grant.policy).ok_or(grant::Error::Policy)?;
+    let permitted = decision.valid(&asked(owner, request), latest).is_some();
+    permitted.ok_or(grant::Error::Authority)
+}
+
 /// Whether `failure` is the end of an instance: no record, its approval or its denial, or its end. An operation on a
 /// set skips such an instance, and refuses with the first such failure when it skips each one.
 fn ended<E>(failure: &Failure<E>) -> bool {
@@ -1033,14 +1047,9 @@ impl Approvals {
                 }
             };
             let (_, _, decision) = &decisions[at];
-            let checked = self.current(&grant, request, latest).and_then(|()| {
-                (*decision.version == grant.policy).ok_or(Error::Grant(grant::Error::Policy))?;
-                let permitted = decision.expires(&asked(&principal, request), latest).is_some();
-                permitted.ok_or(Error::Grant(grant::Error::Authority))
-            });
-            match checked {
+            match held(&grant, request, decision, &principal, latest) {
                 Ok(()) => approved.push((instance, pending, digest)),
-                Err(error) => _ = first.get_or_insert(Failure::Refused(error)),
+                Err(error) => _ = first.get_or_insert(Failure::Refused(Error::Grant(error))),
             }
         }
         if approved.is_empty() {
@@ -1355,20 +1364,6 @@ impl Approvals {
             expires: request.expires,
         });
         Ok(())
-    }
-
-    /// Checks that `grant` is still the grant of `request` at `latest`, and that it marks the permission of `request`.
-    fn current(&self, grant: &Grant, request: &Request, latest: Duration) -> Result<(), Error> {
-        (grant.revision == request.revision).ok_or(Error::Grant(grant::Error::Revision))?;
-        (latest < grant.deadline).ok_or(Error::Grant(grant::Error::Expired))?;
-        let audience = grant.audiences.contains(&request.audience);
-        audience.ok_or(Error::Grant(grant::Error::Audience))?;
-        let marked = grant.permissions.iter().any(|permission| {
-            permission.resource == request.resource
-                && permission.action == request.action
-                && permission.approval.needs(request.cost())
-        });
-        marked.ok_or(Error::Grant(grant::Error::Permission))
     }
 
     /// The operation identity of the approval of the set with the challenge `challenge`: the SHA-256 digest of

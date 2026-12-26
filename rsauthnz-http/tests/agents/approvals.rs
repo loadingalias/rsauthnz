@@ -9,7 +9,6 @@ use rsauthnz::authz::Granted;
 use rsauthnz::cbor::Value;
 use rsauthnz::grant::DEADLINE_DEFAULT;
 use rsauthnz::id::{OperationType, Unit};
-use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::{self, OperationId};
 
 use super::*;
@@ -65,6 +64,29 @@ pub(super) const THRESHOLD: &str =
     r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":1000,"threshold":50}}"#;
 
 impl Site {
+    /// The scope of a request of the agent with `key` and `credential` for the action on `doc-1`, signed with the nonce
+    /// `nonce`.
+    pub(super) fn limited(&self, key: &AgentKey, credential: &[u8], nonce: u8) -> Granted {
+        let request = Request::post("https://app.example/docs/doc-1/publish").body(Vec::new());
+        let request = self.signed(key, credential, request.expect("a request"), nonce);
+        let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
+        ready(self.routes.agent_limited(&request, &action, &resource)).expect("a scope")
+    }
+
+    /// Executes `operation` in `scope` under the identity `identity` with the approval `instance`. It gives `None` when
+    /// the owner approves first, and else whether the receipt is the first one.
+    pub(super) fn publish(
+        &self,
+        scope: &mut Granted,
+        identity: &str,
+        operation: &Operation,
+        instance: Option<&InstanceId>,
+    ) -> Result<Option<bool>, auth::Error<memory::Error>> {
+        let identity = OperationId::new(identity.as_bytes()).expect("an operation identity");
+        let receipt = ready(self.routes.auth().execute(scope, &identity, operation, instance))?;
+        Ok(receipt.map(|receipt| receipt.is_first()))
+    }
+
     /// The answer to the approval request `body` of the agent with `key` and `credential`, signed with the nonce `nonce`.
     pub(super) fn ask(&self, key: &AgentKey, credential: &[u8], body: String, nonce: u8) -> (StatusCode, String) {
         let request = Request::post("https://app.example/approvals")
@@ -93,11 +115,12 @@ pub(super) fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
 
 /// Contract: through the routes, an agent asks for the approval of two typed operations, its owner reviews their cards
 /// from one page link and approves the set with one passkey assertion, the agent reads the status `approved` of each,
-/// and each operation of the application consumes its own approval in its own commit. A value outside its kind, a
-/// number that is not a string of its digits, and a type that the site does not declare refuse before any commit. A
-/// page link of more than [`PENDING_MAX`] instances refuses. A session of another account cannot review or approve the
-/// set, a second approval refuses, a changed operation refuses, and the status of an unknown or consumed instance
-/// refuses with `restart`.
+/// and each operation of the application consumes its own approval in its own commit. The same operation under the same
+/// identity gets the receipt of the first commit, so a lost answer needs no second approval, and only the first receipt
+/// says that it is the first. A value outside its kind, a number that is not a string of its digits, and a type that the
+/// site does not declare refuse before any commit. A page link of more than [`PENDING_MAX`] instances refuses. A session
+/// of another account cannot review or approve the set, a second approval refuses, a changed operation or another
+/// identity refuses, and the status of an unknown or consumed instance refuses with `restart`.
 #[test]
 fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consumes_the_approval() {
     let site = publishing("approvals");
@@ -185,30 +208,37 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
         assert_eq!(status(&site, instance).1, r#"{"status":"approved"}"#);
     }
 
-    // The route of the application: the check of the request of the agent, the consumption, and the commit.
-    let request = Request::post("https://app.example/docs/doc-1/publish")
-        .body(Vec::new())
-        .expect("a request");
-    let request = site.signed(&key, &credential, request, 2);
-    let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-    let mut scope = ready(site.routes.agent_limited(&request, &action, &resource)).expect("a scope");
-    let auth = site.routes.auth();
-    let id = InstanceId::parse(&instance).expect("an identity");
-    let changed = ready(auth.approval_consume(&mut scope, &id, &published(auth, "8", 0)));
+    // The route of the application: the check of the request of the agent, and the publication in one commit.
+    let execute = |nonce, identity, release, instance| {
+        let scope = &mut site.limited(&key, &credential, nonce);
+        site.publish(scope, identity, &published(site.routes.auth(), release, 0), instance)
+    };
+    let first = InstanceId::parse(&instance).expect("an identity");
+    let refused = |error| Err(auth::Error::Approval(error));
     assert_eq!(
-        changed,
-        Err(auth::Error::Approval(approval::Error::Operation)),
-        "a changed operation refuses"
+        execute(6, "publish-1", "7", None),
+        Ok(None),
+        "no instance: ask the owner"
     );
-    ready(auth.approval_consume(&mut scope, &id, &published(auth, "7", 0))).expect("a consumption");
-    let now = site.now();
-    let operation = OperationId::new(b"publish-1").expect("an operation identity");
-    let proposal = scope
-        .propose(operation, Value::Text("publish"), now)
-        .expect("a proposal");
-    let mut slot = ready(auth.slot()).expect("a slot");
-    ready(slot.commit(proposal, Plan::default(), now)).expect("the commit of the operation");
-    drop(slot);
+    assert_eq!(
+        execute(7, "publish-1", "8", Some(&first)),
+        refused(approval::Error::Operation)
+    );
+    assert_eq!(execute(8, "publish-1", "7", Some(&first)), Ok(Some(true)));
+    assert_eq!(execute(9, "publish-1", "7", Some(&first)), Ok(Some(false)), "a repeat");
+    assert_eq!(
+        execute(10, "publish-1", "7", None),
+        Ok(Some(false)),
+        "a repeat with no instance"
+    );
+    assert_eq!(
+        execute(11, "publish-2", "7", Some(&first)),
+        refused(approval::Error::Approval)
+    );
+    assert_eq!(
+        execute(12, "publish-1", "9", Some(&first)),
+        Err(auth::Error::Transition(transition::Error::Reuse))
+    );
 
     let (ended, answer) = status(&site, &instance);
     assert_eq!(
@@ -360,33 +390,17 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
     let (_, credential) = site.granted(&mut alice, &key, THRESHOLD);
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
-    let (action, resource, eur) = (
-        id::<Action>("test:doc.read"),
-        id::<Resource>("test:doc-1"),
-        id::<Unit>("iso4217:EUR"),
-    );
     let auth = site.routes.auth();
-    // The route of the application: the check of the signed request of the agent, the charge, and the commit.
-    let scope = |nonce: u8| {
-        let request = Request::post("https://app.example/docs/doc-1/publish")
-            .body(Vec::new())
-            .expect("a request");
-        let request = site.signed(&key, &credential, request, nonce);
-        ready(site.routes.agent_limited(&request, &action, &resource)).expect("a scope")
-    };
-    let operation = |name: &str| OperationId::new(name.as_bytes()).expect("an operation identity");
-    let (mut small, now) = (scope(1), site.now());
-    ready(auth.charge(&mut small, &eur, 50)).expect("a charge");
-    assert!(!small.needs_approval());
-    let proposal = small.propose(operation("publish-1"), Value::Null, now);
-    let mut slot = ready(auth.slot()).expect("a slot");
-    let committed = slot.commit(proposal.expect("a proposal"), Plan::default(), now);
-    ready(committed).expect("the commit of the operation");
-    drop(slot);
+    let scope = |nonce| site.limited(&key, &credential, nonce);
+    assert_eq!(
+        site.publish(&mut scope(1), "publish-1", &published(auth, "6", 50), None),
+        Ok(Some(true))
+    );
 
     let hold = |scope: &mut Granted, approval| {
-        let (publication, deadline) = (operation("publish-2"), DEADLINE_DEFAULT);
-        ready(auth.hold(scope, publication, Value::Null, &eur, 60, deadline, approval))
+        let publication = OperationId::new(b"publish-2").expect("an operation identity");
+        let eur = id::<Unit>("iso4217:EUR");
+        ready(auth.hold(scope, publication, Value::Null, &eur, 60, DEADLINE_DEFAULT, approval))
     };
     let mut large = scope(2);
     let refused = grant::Error::Transition(transition::Error::Approval);

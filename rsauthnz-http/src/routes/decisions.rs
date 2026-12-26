@@ -18,7 +18,7 @@ use core::time::Duration;
 
 use http::{Request, Response, StatusCode};
 use rsauthnz::authz::Stated;
-use rsauthnz::id::{Action, Id, Kind, Principal, Resource};
+use rsauthnz::id::{Action, Id, Principal, Resource};
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot, Str, Value};
 
@@ -70,12 +70,6 @@ enum Semantic {
     FirstPermit,
 }
 
-/// The identifier of the text form `namespace:value`.
-fn id<K: Kind>(text: &str) -> Option<Id<K>> {
-    let (namespace, value) = text.split_once(':')?;
-    Id::new(namespace, value).ok()
-}
-
 /// The evaluation of the object `value`. `other` reads each member that is no part of an evaluation. `whole` becomes
 /// `false` for a part with no required member.
 fn asked<'a>(
@@ -108,15 +102,15 @@ fn asked<'a>(
             })?;
             *whole &= kind.is_some() && text.is_some();
             let principal = match kind.as_deref() {
-                Some("human") => text.as_deref().and_then(id).map(Principal::Human),
-                Some("workload") => text.as_deref().and_then(id).map(Principal::Workload),
+                Some("human") => text.and_then(|text| text.parse().ok()).map(Principal::Human),
+                Some("workload") => text.and_then(|text| text.parse().ok()).map(Principal::Workload),
                 _ => None,
             };
             asked.subject = Some(principal.map(|principal| (principal, stated)));
         } else if key == "action" {
             let [name] = texts(value, ["name"], |_, value| value.skip())?;
             *whole &= name.is_some();
-            asked.action = Some(name.as_deref().and_then(id));
+            asked.action = Some(name.and_then(|name| name.parse().ok()));
         } else if key == "resource" {
             let [namespace, value] = texts(value, ["type", "id"], |_, value| value.skip())?;
             *whole &= namespace.is_some() && value.is_some();

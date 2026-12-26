@@ -5,14 +5,16 @@ Its owner reads the exact operation, and approves it with a passkey. The agent t
 payee refuses.
 
 The owner asks for this in the [grant](grants.md#give-a-grant): `approval: true` on a permission, or a `threshold` in a
-[budget](budgets.md#set-a-budget). [Run the operation approval example](operation-approval-example.md) shows the journey in a
-bank.
+[budget](budgets.md#set-a-budget). Your [policy](authorization.md#check-an-agent) can also demand it for an action, and then no
+grant can leave it out. [Run the operation approval example](operation-approval-example.md) shows the journey in a bank.
 
 ## Declare a type of operation
 
 Declare each type of operation that a person can approve. The owner sees its title, its labels, and the value of each field:
 
 ```rust
+use rsauthnz::approval::{Field, FieldKind, FieldValue, Operation, Type};
+
 let euro = Id::new("iso4217", "EUR")?;
 let fields = vec![
     Field::new("amount", "Amount", FieldKind::Amount { unit: euro, decimals: 2 }),
@@ -36,26 +38,24 @@ One route serves both requests of the agent: the first one with no approval, and
 let declared = auth.operation_type(&Id::new("bank", "payment")?, 1)?;
 let operation = Operation::new(declared, vec![FieldValue::Number(cents), FieldValue::Text(payee.into())])?;
 let mut scope = routes.agent_limited(&request, &action, &resource).await?;
-if let Some((unit, cost)) = operation.cost() {
-    auth.charge(&mut scope, unit, cost).await?;
-}
-match instance {
-    Some(instance) => auth.approval_consume(&mut scope, &instance, &operation).await?,
-    None if scope.needs_approval() => return routes.ask_owner(&scope, &operation).await,
-    None => {}
-}
-let now = auth.now();
-let proposal = scope.propose(id, Value::Bytes(operation.form()), now)?;
-auth.slot().await?.commit(proposal, Plan::default(), now).await?;
+let Some(receipt) = auth.execute(&mut scope, &id, &operation, instance.as_ref()).await? else {
+    return routes.ask_owner(&scope, &operation).await;
+};
 ```
 
 - Build the operation from the values that the route executes, never from a text of the agent.
-- `instance` is `InstanceId::parse(text)?` from the second request. `id` is an
-  [`OperationId`](../../src/transition/mod.rs) that names this one operation, such as a payment ID of the agent.
-- The approval and the operation commit together, or not at all. After a crash before the commit, the agent sends the
-  second request again.
-- For an effect in your own database, give the instance and the operation to
-  [`auth.hold`](budgets.md#hold-the-amount-for-an-effect-in-your-database) in place of the commit.
+- `id` is an [`OperationId`](../../src/transition/mod.rs) that names this one operation, such as a payment ID of the agent.
+  `instance` is `InstanceId::parse(text)?` from the second request.
+- `execute` charges the budget, consumes the approval, and keeps the audit record in one commit.
+- The same operation with the same `id` gets the receipt of that commit again. Nothing is charged or approved a second time.
+
+Run the effect after `execute`:
+
+| The effect | What the route does |
+| --- | --- |
+| A call of a service that takes an idempotency key | Makes the call for each receipt, with `id` as the key. After a crash, the next request of the agent completes it |
+| A call of another service | Makes the call only if `receipt.is_first()`. It never runs twice, but a crash can lose it |
+| A write in your own database | Takes a [hold](budgets.md#hold-the-amount-for-an-effect-in-your-database) in place of `execute` |
 
 `routes.ask_owner` answers `202`:
 
@@ -69,7 +69,8 @@ The agent then does this:
    [`approval-requested-1`](events.md#approval-requested-1).
 2. It sends `{"instance":"…"}` to `POST /approvals/status` until the answer is `{"status":"approved"}`. After
    `{"status":"denied"}`, it stops the operation.
-3. It signs the operation again with the instance, in the 5 minutes after the first request.
+3. It signs the operation again with the instance, in the 5 minutes after the first request. After a lost answer, it does
+   this again with the same `id`.
 
 ## Show the approval page
 
@@ -127,7 +128,8 @@ as `routes.ask_owner`. Each value is a string, also a number:
 | `403` | The operation is not the approved one | Send the approved values |
 | `403`, type `#approval-denied` | The owner denied the operation | Stop the operation |
 | `409`, type `#approval-denied` | The owner denied a request in the last 5 minutes | Wait, then ask again |
-| `409` | The instance ended or was used, or too many requests wait: 8 of one agent, or 16 for one owner | Ask again after one of them ends |
+| `409` | The instance ended, or another operation used it | Ask again |
+| `409` | Too many requests wait: 8 of one agent, or 16 for one owner | Ask again after one of them ends |
 
 A restore ends each request and each approval. The agent asks again.
 

@@ -48,7 +48,7 @@ agent sends the call again ([Let an agent call a provider API](provider-api.md#l
 
 ## workload-mismatch
 
-The token of a CI run or of another workload is valid, but it is not of the workload that the owner approved for the agent:
-its issuer, its subject, or a claim is another one. The recovery is `refuse`. Compare the claims of the token with the
-approval in the list of agents. Then correct the workflow, or approve the workload that runs
+The token of a CI run or of another workload is valid, but the owner approved another workload for the agent. The issuer,
+the subject, or a claim differs. The recovery is `refuse`. Compare the claims of the token with the approval in the list
+of agents. Then correct the workflow, or approve the workload that runs
 ([Approve a workload once](agent-enrollment.md#approve-a-workload-once)).

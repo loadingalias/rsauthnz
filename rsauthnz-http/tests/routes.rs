@@ -175,9 +175,10 @@ fn key(list: &str, current: bool) -> String {
 
 /// Contract: the route set serves the journey of the quickstart. A sign-up opens no session, and a sign-in gives the
 /// cookie. The session inspects its account and lists the sessions of the account. The end of another session ends it
-/// for its browser, and a sign-out clears the cookie. After half of the idle time, each answer that the page reads asks
-/// for a renewal. One renewal gives a new cookie, and the renewal of a second tab changes nothing: a further cookie
-/// would sign out the person at a slow request with the first one. An unknown path gets `404`.
+/// for its browser, and a sign-out clears the cookie. A signed-out request then asks for a sign-in and clears no cookie,
+/// because another tab can sign in before the answer arrives. After half of the idle time, each answer that the page
+/// reads asks for a renewal. One renewal gives a new cookie, and the renewal of a second tab changes nothing: a further
+/// cookie would sign out the person at a slow request with the first one. An unknown path gets `404`.
 #[test]
 fn the_route_set_serves_the_journey_of_the_quickstart() {
     let dir = std::env::temp_dir().join(format!("rsauthnz-http-routes-{}", std::process::id()));
@@ -225,10 +226,12 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     assert_eq!(laptop.0, renewed);
     site.post(&mut laptop, "/sign-out", b"{}");
     assert!(laptop.0.is_none());
-    assert_eq!(
-        site.send(&mut laptop, "GET", "/session", b"").status(),
-        StatusCode::FORBIDDEN
-    );
+    for (method, path) in [("GET", "/session"), ("POST", "/sessions/assertion")] {
+        let signed_out = site.send(&mut laptop, method, path, b"{}");
+        assert_eq!(signed_out.status(), StatusCode::FORBIDDEN);
+        assert_eq!(signed_out.body(), br#"{"recovery":"verify"}"#);
+        assert!(!signed_out.headers().contains_key("set-cookie"), "{path}");
+    }
 
     assert_eq!(
         site.send(&mut laptop, "GET", "/unknown", b"").status(),

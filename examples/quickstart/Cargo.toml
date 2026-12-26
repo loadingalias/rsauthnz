@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The interim host of the examples (approved 2026-11-21).
+# The interim host of the examples.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 # The physical clock of the system. `std` gives the clock with no runtime of the family.
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }

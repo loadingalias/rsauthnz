@@ -83,19 +83,16 @@ pub(crate) struct Decision<'p> {
 pub(crate) type Reads = Vec<(Key, Option<AuthorityVersion>)>;
 
 impl Decision<'_> {
-    /// The end of the permit for `request`, or `None` when the policy does not permit it, the permit is of another
-    /// request or version, or it ends at or before `latest`.
-    pub(crate) fn expires(&self, request: &Request<'_>, latest: Duration) -> Option<Duration> {
-        self.permit
-            .as_ref()
-            .filter(|permit| {
-                permit.principal == *request.principal
-                    && permit.action == *request.action
-                    && permit.resource == *request.resource
-                    && permit.version == *self.version
-                    && latest < permit.expires
-            })
-            .map(|permit| permit.expires)
+    /// The permit for `request`, or `None` when the policy does not permit it, the permit is of another request or
+    /// version, or it ends at or before `latest`.
+    pub(crate) fn valid(&self, request: &Request<'_>, latest: Duration) -> Option<&Permit> {
+        self.permit.as_ref().filter(|permit| {
+            permit.principal == *request.principal
+                && permit.action == *request.action
+                && permit.resource == *request.resource
+                && permit.version == *self.version
+                && latest < permit.expires
+        })
     }
 }
 

@@ -122,7 +122,7 @@ pub async fn check_agent<S: Store>(
     let grant = Grant::parse(&record, grants.limits)
         .filter(|grant| grant.agent == *agent && grant.owner == *owner)
         .ok_or(Error::Record)?;
-    let (permission, deadline) = grant.permission(artifact, action, resource, &decision, now, latest)?;
+    let (permission, approval, deadline) = grant.permission(artifact, action, resource, &decision, now, latest)?;
     let chain = ancestors(grants, store, &grant, action, resource).await?;
     Ok(Granted {
         agent: agent.clone(),
@@ -131,7 +131,7 @@ pub async fn check_agent<S: Store>(
         audience: claims.audience.clone(),
         action: action.clone(),
         resource: resource.clone(),
-        approval: permission.approval,
+        approval,
         budget: permission.budget.clone(),
         chain,
         charges: Vec::new(),
@@ -192,7 +192,8 @@ async fn ancestors<S: Store>(
 }
 
 impl Grant {
-    /// The same intersection of credential, grant, and current owner authority serves online and offline reads.
+    /// The same intersection of credential, grant, and current owner authority serves online and offline reads. It gives
+    /// the permission, the approval that the grant or the current permit demands, and the end.
     pub(crate) fn permission(
         &self,
         artifact: &Artifact,
@@ -201,7 +202,7 @@ impl Grant {
         decision: &Decision<'_>,
         now: Reading,
         latest: Duration,
-    ) -> Result<(&Permission, Duration), Error> {
+    ) -> Result<(&Permission, Approval, Duration), Error> {
         let claims = artifact.claims();
         let Subject::Agent { agent, owner, revision } = &claims.subject else {
             return Err(Error::Principal);
@@ -225,8 +226,9 @@ impl Grant {
             action,
             resource,
         };
-        let expires = decision.expires(&request, latest).ok_or(Error::Authority)?;
-        Ok((permission, self.deadline.min(expires).min(artifact.end())))
+        let permit = decision.valid(&request, latest).ok_or(Error::Authority)?;
+        let end = self.deadline.min(permit.expires).min(artifact.end());
+        Ok((permission, permission.approval.under(permit), end))
     }
 }
 

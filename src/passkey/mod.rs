@@ -57,7 +57,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{Dependency, Key, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::ChaCha20Rng;
 //!
 //! type Failure = Box<dyn core::error::Error>;
 //!
@@ -103,7 +102,7 @@
 //!
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //! let mut memory = Memory::new(Schedule::None);
-//! let mut random = ChaCha20Rng::from_seed([7; 32]);
+//! let mut random = rsauthnz::random::system();
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
 //! run(&mut memory, &mut driver)?;

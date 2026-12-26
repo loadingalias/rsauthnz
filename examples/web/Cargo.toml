@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The interim host of the example (approved 2026-11-21): HTTP/1.1 and HTTP/2 on Tokio. No library crate depends on it.
+# The interim host of the examples: HTTP/1.1 and HTTP/2 on Tokio. No library crate depends on it.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 # The request and response values that axum and rsauthnz-http share.
 http = "1.5"
@@ -24,8 +24,7 @@ rscodec = { version = "0.3.0", default-features = false, features = ["base64", "
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
 # The seeded random generator that the ceremonies take.
 rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng"] }
-# The runtime of the server: a worker for each core. `signal` gives the Ctrl-C of the shutdown, and adds
-# `signal-hook-registry` and `errno` (approved 2026-11-24).
+# The runtime of the server: a worker for each core. `signal` gives the Ctrl-C of the shutdown.
 tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt", "rt-multi-thread", "signal", "time"] }
 
 [dev-dependencies]

@@ -43,7 +43,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{OperationId, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::ChaCha20Rng;
 //!
 //! type Failure = Box<dyn core::error::Error>;
 //!
@@ -74,8 +73,7 @@
 //! }
 //!
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
-//! // Only for this example: take the seed from the entropy source of the host.
-//! let mut random = ChaCha20Rng::from_seed([7; 32]);
+//! let mut random = rsauthnz::random::system();
 //! let dir = std::env::temp_dir().join(format!("rsauthnz-cli-example-{}", std::process::id()));
 //! std::fs::create_dir(&dir)?;
 //! let custody = FileCustody::open(&dir, Isolation::User)?;

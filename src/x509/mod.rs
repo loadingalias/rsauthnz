@@ -37,12 +37,11 @@
 //! use rsauthnz::id::Id;
 //! use rsauthnz::limits::{Limits, SignatureBudget};
 //! use rsauthnz::x509::{AltName, Attribute, Certificate, Draft, Error, Fields, PublicKey, Purpose, Serial, Usage, Validity};
-//! use rscrypto::ChaCha20Rng;
 //!
 //! let key = PublicKey::new(Algorithm::Ed25519, &[0x3b; 32])?;
 //! let name = [(Attribute::Organization, "acme"), (Attribute::CommonName, "build")];
 //! let fields = Fields {
-//!     serial: Serial::random(&mut ChaCha20Rng::from_seed([7; 32])),
+//!     serial: Serial::random(&mut rsauthnz::random::system()),
 //!     issuer: &name,
 //!     subject: &name,
 //!     validity: Validity {

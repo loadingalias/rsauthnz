@@ -14,8 +14,9 @@ The [quickstart](quickstart.md#the-page) shows a complete page.
 ## The calls
 
 A star marks a call that needs [a sign-in in the last 5 minutes](accounts.md#fresh-user-verification). Without it, the call
-throws a [`Problem`](#handle-a-problem) with the recovery `verify`. Each time in an answer is in Unix seconds. With no session, a call
-that reads gives `null` or an empty list.
+throws a [`Problem`](#handle-a-problem) with the recovery `verify`. With no session, `session()`, `account()`, `activity()`,
+and `approvals()` give `null`, and a list is empty. Each other call that needs a session throws `verify`. Each time in an
+answer is in Unix seconds.
 
 ### Sign up, sign in, and recover
 

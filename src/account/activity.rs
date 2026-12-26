@@ -60,10 +60,7 @@ impl Activity {
                 _ => None,
             },
             agent: match agent {
-                Value::Text(agent) => {
-                    let (namespace, value) = agent.split_once(':')?;
-                    Some(Id::new(namespace, value).ok()?)
-                }
+                Value::Text(agent) => Some(agent.parse().ok()?),
                 _ => None,
             },
         })

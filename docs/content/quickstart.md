@@ -14,7 +14,8 @@ Safari, first [use HTTPS on localhost](web-example.md#use-https-on-localhost): i
    cargo run --locked -p quickstart
    ```
 
-2. Open `http://localhost:8080`. Enter `alice`, select **Sign up**, and make a passkey. A sign-up opens no session.
+2. Open `http://localhost:8080`. Enter `alice`, select **Sign up**, and make a passkey. A sign-up opens no session, so the page
+   asks you to sign in.
 3. Select **Sign in with a passkey**. The page shows `Signed in as alice`.
 4. Select **Sign out**.
 5. Stop the server with Ctrl+C, and delete the passkey from its provider.
@@ -94,7 +95,10 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
   const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
   document.getElementById("sign-up").onsubmit = (event) => {
     event.preventDefault();
-    run(() => signUp(new FormData(event.target).get("name")));
+    run(async () => {
+      await signUp(new FormData(event.target).get("name"));
+      event.target.replaceWith("Account made. Now sign in.");
+    });
   };
   document.getElementById("sign-in").onclick = () => run(signIn);
   document.getElementById("sign-out").onclick = () => run(signOut);

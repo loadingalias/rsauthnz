@@ -11,7 +11,7 @@ name = "bank"
 path = "src/main.rs"
 
 [dependencies]
-# The interim host of the examples (approved 2026-11-21): HTTP/1.1 for the browser, and HTTP/2 for the agent.
+# The interim host of the examples: HTTP/1.1 for the browser, and HTTP/2 for the agent.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "http2", "tokio"] }
 # The HTTP/2 client of the agent, from the closure of axum, as in the native CLI example.
 bytes = "1.12"

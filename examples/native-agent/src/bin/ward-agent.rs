@@ -64,6 +64,7 @@ async fn main() -> Result<(), Error> {
                 enrollment.code(),
                 enrollment.page()
             );
+            println!("Key fingerprint {}", enrollment.fingerprint());
             loopback::open(enrollment.page())?;
             let agent = enrollment
                 .finish(&directory, client, random, Arc::clone(&clock))

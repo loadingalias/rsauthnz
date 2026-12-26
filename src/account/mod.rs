@@ -40,7 +40,6 @@
 //! use rsauthnz::store::{Profile, Store};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::ChaCha20Rng;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
 //! fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -52,7 +51,7 @@
 //!
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
 //! let mut memory = Memory::new(Schedule::None);
-//! let mut random = ChaCha20Rng::from_seed([7; 32]);
+//! let mut random = rsauthnz::random::system();
 //! let mut driver = Driver::new(Profile::new(memory.declaration())?, Limits::default(), &mut random)?;
 //! driver.start(now);
 //! ready(driver.run(&mut memory))?;
@@ -478,7 +477,7 @@ impl RelyingParty {
         };
         let ([], decision) = authz::decide(store, policy, &request, []).await?;
         let latest = now.latest()?;
-        let permitted = decision.expires(&request, latest).ok_or(passkey::Error::Issuer)?;
+        let permitted = decision.valid(&request, latest).ok_or(passkey::Error::Issuer)?.expires;
 
         let credential_key = epoch.credential(credential.id());
         let data = credential.record(recipient, &invitation.handle);

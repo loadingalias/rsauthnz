@@ -126,9 +126,9 @@ pub const TYPES: &str = "https://github.com/loadingalias/rsauthnz/blob/main/docs
 /// | [`Recovery::Wait`] | `503 Service Unavailable` with `Retry-After: 1` | `{"recovery":"restart"}` |
 /// | [`Recovery::Restart`] | `409 Conflict` | `{"recovery":"restart"}` |
 /// | [`Recovery::Lookup`] | `500 Internal Server Error` | `{"recovery":"check"}` |
-/// | [`Recovery::Verify`] | `403 Forbidden` | `{"recovery":"verify"}` |
+/// | [`Recovery::SignIn`], [`Recovery::Verify`] | `403 Forbidden` | `{"recovery":"verify"}` |
 /// | [`Recovery::Forget`] | `410 Gone` | `{"recovery":"forget"}` |
-/// | [`Recovery::SignIn`], [`Recovery::Refuse`] | `403 Forbidden` | `{"recovery":"refuse"}` |
+/// | [`Recovery::Refuse`] | `403 Forbidden` | `{"recovery":"refuse"}` |
 ///
 /// Only the server holds the operation of an unknown outcome, so the server looks it up first. Send
 /// [`Recovery::Lookup`] only when the outcome stays unknown after that lookup. The client of `check` then loads the
@@ -150,9 +150,9 @@ const fn named(recovery: Recovery) -> (StatusCode, &'static str) {
         Recovery::Wait => (StatusCode::SERVICE_UNAVAILABLE, "restart"),
         Recovery::Restart => (StatusCode::CONFLICT, "restart"),
         Recovery::Lookup => (StatusCode::INTERNAL_SERVER_ERROR, "check"),
-        Recovery::Verify => (StatusCode::FORBIDDEN, "verify"),
+        Recovery::SignIn | Recovery::Verify => (StatusCode::FORBIDDEN, "verify"),
         Recovery::Forget => (StatusCode::GONE, "forget"),
-        Recovery::SignIn | Recovery::Refuse => (StatusCode::FORBIDDEN, "refuse"),
+        Recovery::Refuse => (StatusCode::FORBIDDEN, "refuse"),
     }
 }
 
@@ -323,7 +323,7 @@ impl Recover for Error {
 }
 
 /// A response with `status`, `content_type`, and `body`.
-fn response(status: StatusCode, content_type: HeaderValue, body: Vec<u8>) -> Response<Vec<u8>> {
+pub(crate) fn response(status: StatusCode, content_type: HeaderValue, body: Vec<u8>) -> Response<Vec<u8>> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response.headers_mut().insert(CACHE_CONTROL, NO_STORE);

@@ -173,8 +173,7 @@ impl Body {
         let [agent, audience, nonce, proof, key, token] = texts;
         fn id<K: IdKind>(text: Option<String>) -> Result<Id<K>, Error> {
             let text = text.ok_or(Error::Malformed)?;
-            let (namespace, value) = text.split_once(':').ok_or(Error::Malformed)?;
-            Id::new(namespace, value).map_err(|_| Error::Malformed)
+            text.parse().map_err(|_| Error::Malformed)
         }
         let bytes =
             |text: Option<String>| agent::base64url(&text.ok_or(Error::Malformed)?).map_err(|_| Error::Malformed);

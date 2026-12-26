@@ -12,7 +12,6 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
 
 use super::{Agents, Error, Failure, Holder, Identity, KEY_BYTES, Route, name_valid, workload_form};
@@ -68,14 +67,7 @@ impl Binding {
     #[must_use]
     pub fn audience(self, audience: &str, key: &[u8; KEY_BYTES]) -> String {
         match self {
-            Self::Key => {
-                let mut fingerprint = [0; 43];
-                let fingerprint = Url
-                    .encode(&crypto::sha256(key), &mut fingerprint)
-                    .expect("32 bytes have 43 base64url characters");
-                let fingerprint = core::str::from_utf8(fingerprint).expect("base64url is ASCII");
-                [audience, "#", fingerprint].concat()
-            }
+            Self::Key => [audience, "#", &crypto::fingerprint(key)].concat(),
             Self::Bearer => audience.into(),
         }
     }

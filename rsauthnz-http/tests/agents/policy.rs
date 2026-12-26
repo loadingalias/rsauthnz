@@ -12,12 +12,14 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+use rsauthnz::approval::InstanceId;
 use rsauthnz::authz::{Checked, Refusal, Undecided};
 use rsauthnz::id::Principal;
 use rsauthnz::transition;
 use rsauthnz_http::routes::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
 use rsauthnz_policy::{By, Change, LINK_MAX, PATH_MAX, RULES_MAX, Relation, Rule, Rules, Stored, Tuple};
 
+use super::approvals::{approval, publish, publish_type, published};
 use super::*;
 
 /// The secret of the enforcement point of the site.
@@ -27,20 +29,15 @@ pub(super) fn relation(name: &str) -> Relation {
     Relation::new(name).expect("a relation")
 }
 
-/// A rule that gives `action` to `path`. A rule with `verified` requires a phishing-resistant sign-in with user
-/// verification in the last day.
+/// A rule that gives `action` to `path`. A rule with `verified` requires a passkey sign-in in the last day.
 fn rule(action: &str, path: &[&str], verified: bool) -> Rule {
     Rule {
         action: id(action),
         path: path.iter().map(|name| relation(name)).collect(),
-        requires: Requirements {
-            user_verified: verified,
-            phishing_resistant: verified,
-            max_age: if verified {
-                Duration::from_secs(24 * 60 * 60)
-            } else {
-                Duration::MAX
-            },
+        requires: if verified {
+            Requirements::PASSKEY
+        } else {
+            Requirements::NONE
         },
     }
 }
@@ -418,6 +415,68 @@ fn a_grant_under_the_stored_policy_refuses_beyond_the_authority_of_its_owner() {
     assert_eq!(site.agent(&signed(2)), Ok(()), "a tuple change of another person");
     site.changed(Change::Remove(tuple(&alice_id)));
     assert!(site.agent(&signed(3)).is_err(), "the owner lost the relation");
+}
+
+/// Contract: a rule that demands the approval of the owner decides, not the agent or its owner. It marks each grant that
+/// it permits, also when the agent asks for no mark. When the decision moves to such a rule after the grant, the next
+/// request needs the approval, and the owner can give it.
+#[test]
+fn a_rule_that_demands_an_approval_marks_each_grant_and_holds_at_each_request() {
+    let site = Site::with("policy-approval", |build| stored(build).operation(publish_type()));
+    let mut demanding = rule("test:doc.read", &["parent", "viewer"], true);
+    demanding.requires.approval = true;
+    let rules = Rules::new(vec![rule("test:doc.read", &["viewer"], true), demanding]);
+    site.changed(Change::Rules(&rules.expect("the rules")));
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let (alice_id, parent, viewer) = (site.person(&alice), relation("parent"), relation("viewer"));
+    let folder = id::<Resource>("test:folder-1");
+    let documents = ["test:doc-1", "test:doc-2"].map(id::<Resource>);
+    for document in &documents {
+        let link = Change::Link {
+            from: document,
+            relation: &parent,
+            to: core::slice::from_ref(&folder),
+        };
+        site.changed(link);
+    }
+    let tuple = |resource| Tuple {
+        resource,
+        relation: &viewer,
+        principal: &alice_id,
+    };
+    site.changed(Change::Tuple(tuple(&folder), None));
+    site.changed(Change::Tuple(tuple(&documents[0]), None));
+    let key = AgentKey::new(9);
+    let permissions =
+        r#"{"resource":"test:doc-1","action":"test:doc.read"},{"resource":"test:doc-2","action":"test:doc.read"}"#;
+    let (_, credential) = site.granted(&mut alice, &key, permissions);
+    let (_, list) = site.send(&mut alice, "GET", "/agents", b"");
+    for marked in [
+        r#""resource":"test:doc-1","action":"test:doc.read","approval":false"#,
+        r#""resource":"test:doc-2","action":"test:doc.read","approval":true"#,
+    ] {
+        assert!(list.contains(marked), "{list}");
+    }
+
+    // The agent reads doc-1 by the first rule. With no tuple on the document, only the demanding rule permits it.
+    site.advance(60);
+    assert!(!site.limited(&key, &credential, 1).needs_approval());
+    site.changed(Change::Remove(tuple(&documents[0])));
+    let mut scope = site.limited(&key, &credential, 2);
+    let operation = published(site.routes.auth(), "7", 0);
+    assert_eq!(site.publish(&mut scope, "publish-1", &operation, None), Ok(None));
+    let (_, asked) = site.ask(&key, &credential, publish("7", 0), 3);
+    let instance = member(&asked, "instance");
+    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
+    let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
+    let approved = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
+    site.post(&mut alice, &approve, &approved);
+    let instance = InstanceId::parse(instance).expect("an identity");
+    assert_eq!(
+        site.publish(&mut scope, "publish-1", &operation, Some(&instance)),
+        Ok(Some(true))
+    );
 }
 
 /// Contract: the evaluation endpoints answer only an enforcement point of the site. An evaluation takes its missing

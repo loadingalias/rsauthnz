@@ -39,6 +39,7 @@ mod macos;
 
 use alloc::alloc::Global;
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -63,7 +64,7 @@ pub use keychain::KeychainCustody;
 
 use crate::clear::cleared;
 use crate::cose::{Key, PublicKey, TrustedKey};
-use crate::crypto::{Algorithm, Verifier};
+use crate::crypto::{self, Algorithm, Verifier};
 use crate::limits::{Limit, SignatureBudget};
 use crate::transition::{Recover, Recovery};
 
@@ -159,7 +160,7 @@ pub type Operation<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send
 /// #     output
 /// # }
 /// # let handle = Handle::new(KeyId::from_bytes([1; 16]), Algorithm::Ed25519, &[2; 32])?;
-/// # let mut random = ChaCha20Rng::from_seed([3; 32]);
+/// # let mut random = rsauthnz::random::system();
 /// # let served = ServiceCustody(Fixed(Some(vec![4; 64])));
 /// # assert_eq!(ready(served.sign(&handle, Algorithm::Ed25519, b"message", &mut random)), Ok(vec![4; 64]));
 /// # let down = ServiceCustody(Fixed(None));
@@ -438,6 +439,15 @@ impl Handle {
     #[must_use]
     pub fn public_key(&self) -> Vec<u8> {
         self.key.to_bytes()
+    }
+
+    /// The fingerprint of the key: the base64url text of the SHA-256 digest of [`Self::public_key`]. The approval page of
+    /// an agent or a CLI shows the same text, so a program prints it and the person compares the two.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        crypto::fingerprint(&self.public_key())
     }
 
     /// Whether `signature` is a valid signature of `message` by the key, with the empty context. The check first

@@ -13,7 +13,7 @@ use crate::id::{Agent, Id, Principal, Unit};
 use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
-use crate::transition::{self, OperationId, Outcome};
+use crate::transition::{self, OperationId};
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// Takes the hold of the cost `cost` in the smallest step of `unit` for the operation `operation` of `scope`, with
@@ -76,14 +76,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
             }
             // The first hold of a repeated call can have taken the last units or the approval. It committed before the
             // read that refused, so a lookup after the refusal finds it, also when the two calls ran at the same time.
-            Err(refused @ (Error::Grant(_) | Error::Approval(_))) => {
-                let first = self.store().outcome(&operation).await.map_err(Error::Store)?;
-                let repeated = scope.proposal(operation.clone(), scope.action().clone(), request, now)?;
-                if let Outcome::Refused(error) = first.ok_or(refused)?.answer(repeated.operation()) {
-                    return Err(Error::Transition(error));
-                }
+            Err(refused) => {
+                self.first_receipt(scope, &operation, request).await?.ok_or(refused)?;
             }
-            Err(error) => return Err(error),
         }
         // An earlier call of the identity can have committed first, so the store gives the hold.
         Ok(self.hold_outcome(&operation).await?.ok_or(grant::Error::NoHold)?)

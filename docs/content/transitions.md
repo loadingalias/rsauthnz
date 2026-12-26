@@ -12,6 +12,9 @@ stored policy. Commit one yourself to keep the audit and the outcome of your own
 This commit records an operation of a person:
 
 ```rust
+use rsauthnz::store::driver::Plan;
+use rsauthnz::transition::{Audit, OperationId, Proposal};
+
 let scope = auth.check(access.session().evidence(), &action, &resource).await?;
 let (mut slot, now) = (auth.slot().await?, auth.now());
 let audit = Audit { actor: scope.permit().principal.clone(), action, time: now };
@@ -48,7 +51,7 @@ drops, so clear each copy that you make. A proposal has at most 64 reads and cha
 | `Wait` | Nothing committed. The host has no room, or a service does not answer | Send the same request again after a moment |
 | `Lookup` | The commit can have occurred. Its reply was lost, and its outcome is not known yet | Keep the operation identity. Read `auth.store().outcome(&operation)` later. Never start the request as a new operation |
 | `Verify` | Nothing committed. The change needs a new sign-in | Ask the person to sign in, and start again |
-| `SignIn` | Nothing committed. The session ended | Sign in |
+| `SignIn` | Nothing committed. The person is signed out | Ask the person to sign in, and start again |
 | `Forget` | Nothing committed. The passkey was removed before | The browser tells the passkey provider to forget it |
 | `Refuse` | Nothing committed | Stop. A retry gets the same answer |
 

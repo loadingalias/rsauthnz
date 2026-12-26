@@ -49,38 +49,31 @@ the same items with `auth::site_secret(rp_id)` and `auth::issuer_key(rp_id)`. A 
 - Sites with different relying-party IDs can share one custody.
 - Each server of one site uses the same custody. A server with another secret or another issuer key refuses at its build,
   with `Error::Secret` or `Error::Issuer`.
-- **Keep a protected copy of the custody of a site.** After the loss of the site secret or of the issuer key, the build
-  refuses with the same errors. The library cannot make a new key for the same store.
+- **Keep a protected copy of the custody of a site.** Without the site secret or the issuer key, the build refuses with the
+  same errors. The library cannot make a new key for the same store.
 - A key of a TPM or an enclave has no copy, so the site depends on that hardware. To replace the host,
   [move the site](export.md) while the old host works.
 
 ## Hold a key of your own
 
-A CLI, a client of an OpenID provider, or an agent can use a custody directly.
-
-```toml
-[dependencies]
-rsauthnz = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["native-custody"] }
-# The generator. Take the rscrypto release that rsauthnz takes, or the types do not match.
-rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng"] }
-```
+A CLI, a client of an OpenID provider, or an agent can use a custody directly:
 
 ```rust
-// Record the ID before you enroll the key.
-let id = KeyId::random(&mut random);
-let enrolled = custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random).await?;
+use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 
-// Store the ID, the algorithm, and the public key. They make the handle again after a restart.
-let handle = Handle::new(enrolled.id(), enrolled.algorithm(), &enrolled.public_key())?;
+let custody = FileCustody::open("secrets", Isolation::User)?;
+let mut random = rsauthnz::random::system();
+// Makes the key at the first run, and opens it at each later one.
+let handle = custody.key(KeyId::from_bytes(*b"build-agent-key1"), Algorithm::MlDsa65EcdsaP256, &mut random).await?;
 let signature = custody.sign(&handle, Algorithm::MlDsa65EcdsaP256, b"message", &mut random).await?;
 ```
 
-The documentation of [`FileCustody`](../../src/custody/file/mod.rs) has the complete program. A program with no executor
-polls each future one time, because a custody of the library is ready at its first poll. The
+A program with no executor polls each future one time, because a custody of the library is ready at its first poll. The
 [native CLI example](native-cli-example.md) does this.
 
-- **After a lost response**, or a future that you dropped, delete the ID and enroll again. `Error::Unknown` from that
-  delete means that the custody made no key. `secret` and `key` open the same item at each call, so repeat them.
+- **For many keys**, draw each ID with `KeyId::random` and record it. Then call `enroll`. After a lost response, delete the ID
+  and enroll again. `Error::Unknown` from that delete means that the custody made no key. The documentation of
+  [`FileCustody`](../../src/custody/file/mod.rs) has the complete program.
 - **To replace a key**, call `rotate`. Delete the old key only after the authority commits the new one. A lost commit then
   leaves a key that still works.
 

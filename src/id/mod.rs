@@ -30,6 +30,7 @@ use alloc::string::String;
 use alloc::vec;
 use core::fmt;
 use core::marker::PhantomData;
+use core::str::FromStr;
 
 pub use version::{AuthorityVersion, VersionError};
 
@@ -185,6 +186,17 @@ impl<K: Kind> Id<K> {
 impl<K: Kind> fmt::Display for Id<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.namespace(), self.value())
+    }
+}
+
+/// Reads the text form of `Display`, such as `"acme.repo:repo.read".parse()`. A text with no `:` refuses with
+/// [`IdError::Namespace`].
+impl<K: Kind> FromStr for Id<K> {
+    type Err = IdError;
+
+    fn from_str(text: &str) -> Result<Self, IdError> {
+        let (namespace, value) = text.split_once(':').ok_or(IdError::Namespace)?;
+        Self::new(namespace, value)
     }
 }
 

@@ -177,9 +177,7 @@ impl FieldKind {
             }
             (Self::Iban, FieldValue::Text(text)) => iban(text),
             (Self::Https, FieldValue::Text(text)) => https(text),
-            (Self::Resource, FieldValue::Text(text)) => text
-                .split_once(':')
-                .is_some_and(|(namespace, value)| Id::<Resource>::new(namespace, value).is_ok()),
+            (Self::Resource, FieldValue::Text(text)) => text.parse::<Id<Resource>>().is_ok(),
             (Self::Text { max }, FieldValue::Text(text)) => {
                 text.len() <= usize::from(*max) && text::check(text).is_ok()
             }

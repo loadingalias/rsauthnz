@@ -17,7 +17,7 @@ use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Body, Mark};
 use crate::store::{Commit, outcome_of};
 use crate::time::Reading;
-use crate::transition::{CLOSED, Key, Operation, Outcome, Receipt};
+use crate::transition::{CLOSED, Key, Operation, Receipt};
 
 // ---------------------------------------------------------------------------------------------------------------
 // The help of a held owner turn.
@@ -410,12 +410,11 @@ impl Looking {
                 LookPhase::Outcome(gathering) => match gathering.get(&outcome_key(&id)) {
                     None => LookPhase::Done(Some(Lookup::Unknown)),
                     Some(record) => match outcome_of(&id, record).ok_or(Error::Record)?.answer(&self.operation) {
-                        Outcome::Accepted(receipt) => {
+                        Ok(receipt) => {
                             self.receipt = Some(receipt);
                             LookPhase::Intents(Scanning::of(&id))
                         }
-                        Outcome::Refused(error) => LookPhase::Done(Some(Lookup::Refused(error))),
-                        Outcome::Conflict | Outcome::Unknown(_) => LookPhase::Done(Some(Lookup::Unknown)),
+                        Err(error) => LookPhase::Done(Some(Lookup::Refused(error))),
                     },
                 },
                 // The acknowledgement waits for the creation entry of an anchor commit.
@@ -513,15 +512,12 @@ impl Recovering {
                     Some(record) => {
                         let stored = outcome_of(&id, record).ok_or(Error::Record)?;
                         match stored.answer(&self.handle.operation) {
-                            Outcome::Accepted(receipt) => {
+                            Ok(receipt) => {
                                 self.receipt = Some(receipt);
                                 RecoverPhase::Intents(Scanning::of(&id))
                             }
-                            Outcome::Refused(crate::transition::Error::Closed) => {
-                                RecoverPhase::Done(Some(Recovered::Fresh))
-                            }
-                            Outcome::Refused(error) => RecoverPhase::Done(Some(Recovered::Refused(error))),
-                            Outcome::Conflict | Outcome::Unknown(_) => RecoverPhase::Done(Some(Recovered::Unknown)),
+                            Err(crate::transition::Error::Closed) => RecoverPhase::Done(Some(Recovered::Fresh)),
+                            Err(error) => RecoverPhase::Done(Some(Recovered::Refused(error))),
                         }
                     }
                     None => {

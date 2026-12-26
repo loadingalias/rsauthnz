@@ -144,16 +144,16 @@ impl Operation {
     ///
     /// Only the commit driver calls it, with an outcome record that it read from the store. A receipt releases
     /// authority, such as the evidence of a sign-in, so no caller can make one without a durable commit.
-    #[must_use]
-    pub(crate) fn answer(&self, submitted: &Self) -> Outcome {
+    pub(crate) fn answer(&self, submitted: &Self) -> Result<Receipt, Error> {
         match self.binding {
-            CLOSED => Outcome::Refused(Error::Closed),
-            VOIDED => Outcome::Refused(Error::Voided),
-            _ if self == submitted => Outcome::Accepted(Receipt {
+            CLOSED => Err(Error::Closed),
+            VOIDED => Err(Error::Voided),
+            _ if self == submitted => Ok(Receipt {
                 operation: self.id.clone(),
                 artifact: None,
+                first: false,
             }),
-            _ => Outcome::Refused(Error::Reuse),
+            _ => Err(Error::Reuse),
         }
     }
 }
@@ -837,6 +837,7 @@ impl Proposal {
         Receipt {
             operation: self.operation.id,
             artifact: self.artifact,
+            first: true,
         }
     }
 }
@@ -846,6 +847,7 @@ impl Proposal {
 pub struct Receipt {
     operation: OperationId,
     artifact: Option<Prepared>,
+    first: bool,
 }
 
 impl Receipt {
@@ -853,6 +855,13 @@ impl Receipt {
     #[must_use]
     pub const fn operation(&self) -> &OperationId {
         &self.operation
+    }
+
+    /// Whether this call committed the operation. At most one receipt of an operation gives `true`. It is `false` for a
+    /// repeated request, which gets the receipt of the first commit, and for a commit whose reply the store lost.
+    #[must_use]
+    pub const fn is_first(&self) -> bool {
+        self.first
     }
 
     /// The prepared artifact, which the acceptance of the commit releases. The receipt of a lookup has none: the
@@ -901,7 +910,8 @@ pub enum Recovery {
     Wait,
     /// Nothing committed. Read the current state again, and propose again as a new operation.
     Restart,
-    /// Nothing committed. The session of the request ended. Clear its cookie, and sign in.
+    /// Nothing committed. The request has no session, or its session ended. Clear the cookie of an ended session, and
+    /// sign in.
     SignIn,
     /// Nothing committed. The change needs a fresh user verification of the account
     /// ([`account::Fresh`](crate::account::Fresh)): sign in with a passkey that replaces the session, then propose

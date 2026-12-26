@@ -12,8 +12,8 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
 
 use super::{
-    Bridge, Client, DETAILS_TYPE, Document, Error, Failure, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, id,
-    redirect_of, release,
+    Bridge, Client, DETAILS_TYPE, Document, Error, Failure, REQUEST_BYTES_MAX, Resource, STATE_BYTES_MAX, redirect_of,
+    release,
 };
 use crate::account::Fresh;
 use crate::agent::{Agents, Anchor, Holder, Identity, Route};
@@ -601,12 +601,12 @@ fn read_details(text: &str, requested: &mut Vec<Requested>) -> Option<()> {
     .ok()?;
     for (typed, resource, actions) in read {
         typed.then_some(())?;
-        let resource = resource.map(|text| id(&text)).map_or(Some(None), |id| id.map(Some))?;
+        let resource = resource.map(|text| text.parse()).transpose().ok()?;
         (!actions.is_empty()).then_some(())?;
         for action in actions {
             requested.push(Requested {
                 resource: resource.clone(),
-                action: id(&action)?,
+                action: action.parse().ok()?,
             });
         }
     }

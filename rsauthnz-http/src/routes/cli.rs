@@ -2,7 +2,6 @@
 //! routes take a CBOR array from the CLI, with no session and no field that a browser sends ([`machine_cbor`]).
 
 use http::Request;
-use rsauthnz::account::Account;
 use rsauthnz::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::cli::{Call, Challenge};
@@ -11,7 +10,6 @@ use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::Limits;
 use rsauthnz::local::Admitted;
 use rsauthnz::local::enroll::{CliId, Device};
-use rsauthnz::session::Access;
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::{OperationId, Recovery};
@@ -57,7 +55,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn cli_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
-        let (access, account) = self.cli_session(request).await?;
+        let (access, account) = self.session(request).await?;
         let shown = self.auth.cli_request(&access, &code).await?;
         reply(|place| {
             place.object(|out| {
@@ -77,7 +75,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let body = self.site.json_change(request, BODY_BYTES_MAX)?;
         let [code, reviewed] = fields(body, ["code", "accountId"])?;
         let code = UserCode::parse(&code)?;
-        let (access, account) = self.cli_session(request).await?;
+        let (access, account) = self.session(request).await?;
         (account.account().to_string() == *reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
         match self.auth.cli_approve(&access, &code).await? {
             None => Ok(done()),
@@ -89,7 +87,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn cli_decline<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
-        let (access, _) = self.cli_session(request).await?;
+        let (access, _) = self.session(request).await?;
         self.auth.cli_decline(&access, &code).await?;
         Ok(done())
     }
@@ -177,14 +175,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         self.auth.disconnect_cli(&access, serial).await?;
         Ok(done())
-    }
-
-    /// The session of a browser route of the CLI. A request with no session asks for a sign-in.
-    async fn cli_session<B>(&self, request: &Request<B>) -> Result<(Access, Account), Problem> {
-        self.session(request).await.map_err(|error| match error {
-            Problem::SignedOut(_) | Problem::Recovery(Recovery::Refuse) => Problem::Recovery(Recovery::Verify),
-            other => other,
-        })
     }
 }
 

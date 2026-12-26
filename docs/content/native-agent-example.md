@@ -62,8 +62,8 @@ Run each `cargo` command from the root of the repository, with the paths of the 
    cargo run --locked -p native-agent --bin ward-agent -- enroll
    ```
 
-   The agent prints `Approve the agent with the code …` and the address of the approval page, and opens it in your
-   browser. On the page, sign in, check that the fingerprint is the one of your agent, and select
+   The agent prints its code, the address of the approval page, and `Key fingerprint …`, and it opens the page in your
+   browser. On the page, sign in, compare the fingerprint with the one in the terminal, and select
    **Approve this agent**. The browser goes back to the agent, which prints `Enrolled as …`.
 5. Reload the page of the record, and select **Grant ward 4B for this shift** for `ward-agent`. A grant needs a recent
    sign-in: select **Sign in with a passkey** first when the page asks for it.

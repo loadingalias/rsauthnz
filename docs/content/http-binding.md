@@ -51,8 +51,8 @@ async fn publish(routes: &Routes<Store>, request: &Request<Vec<u8>>) -> Result<R
 }
 ```
 
-`?` turns each refusal into a `Problem`. For `Err(problem)`, send `problem.response(routes.site())`. Start with the check
-that fits the caller:
+`?` turns each refusal into a `Problem`. For `Err(problem)`, send `problem.response(routes.site())`. For a body that your
+route cannot read, return `Problem::Recovery(transition::Recovery::Refuse)`. Start with the check that fits the caller:
 
 | Caller | First check |
 | --- | --- |
@@ -69,8 +69,8 @@ this request before any work. It needs a method that is not safe, the `Origin` o
 
 - Never change state in a `GET`. A link of another site can send it with the cookies.
 - A page of a sibling subdomain also refuses.
-- `machine_json` and `machine_cbor` refuse each request that has a cookie, an `Origin`, or a `Sec-Fetch-Site`. So no page can
-  call the route of a program for a signed-in person.
+- For the body of a program, call `rsauthnz_http::machine_json(request, bytes_max)?` or `machine_cbor`. They refuse a
+  request that has a cookie, an `Origin`, or a `Sec-Fetch-Site`. So no page can call this route for a signed-in person.
 
 ## Return a problem
 
@@ -82,11 +82,11 @@ repeats a byte of the request. The browser adapter gives the same value as `prob
 | `409` | `{"recovery":"restart"}` | Starts the action again |
 | `503` with `Retry-After` | `{"recovery":"restart"}` | Waits, and then sends the request again |
 | `500` | `{"recovery":"check"}` | Loads the current state ([Lost responses](#lost-responses)) |
-| `403` | `{"recovery":"verify"}` | Asks the person to sign in again, and then starts the action again |
+| `403` | `{"recovery":"verify"}` | Asks the person to sign in, and then starts the action again |
 | `410` | `{"recovery":"forget"}` | Tells the passkey provider to forget the passkey. The person signs in with another one |
 | `401` | `{"recovery":"refresh"}` | [Refreshes the assertion](sessions.md#check-a-request-without-a-store-read), and sends the request one more time |
 | `401` with `WWW-Authenticate` | No body | An agent gets a new credential or token |
-| `400`, `403`, `413`, `415` | `{"recovery":"refuse"}` | Stops. If the response also clears the cookie, the person signs in |
+| `400`, `403`, `413`, `415` | `{"recovery":"refuse"}` | Stops |
 
 Some refusals also have a `type` that names the cause, such as a spent budget. [Problem types](problems.md) lists them.
 

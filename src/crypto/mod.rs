@@ -32,8 +32,10 @@
 pub(crate) mod secret;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use rscodec::base64::Profile::Url;
 use rscrypto::auth::{
     EcdsaP256PublicKey, EcdsaP256SecretKey, EcdsaP256Signature, EcdsaP384PublicKey, EcdsaP384Signature,
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey,
@@ -527,6 +529,15 @@ pub(crate) fn hmac_sha256_verify(key: &[u8; 32], data: &[u8], tag: &[u8; 32]) ->
 /// The SHA-256 digest of `message`.
 pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
     rscrypto::Sha256::digest(message)
+}
+
+/// The fingerprint of the public key `key`: the base64url text of its SHA-256 digest.
+pub(crate) fn fingerprint(key: &[u8]) -> String {
+    let mut text = [0; 43];
+    let text = Url
+        .encode(&sha256(key), &mut text)
+        .expect("32 bytes have 43 base64url characters");
+    core::str::from_utf8(text).expect("base64url is ASCII").into()
 }
 
 /// The SHA-256 digest of the concatenation of `parts`, with no buffer that holds it. Thus a part can be a secret: the

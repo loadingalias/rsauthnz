@@ -126,7 +126,7 @@ use rsauthnz::evidence::Backup;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::assertion::Checked;
-use rsauthnz::session::{self, Access, Issued, Session};
+use rsauthnz::session::{self, Access, Identifier, Issued, Session};
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::{Key, Recovery};
 use rscodec::base64::Profile::Url;
@@ -329,7 +329,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The session of `request` and its account, for a route of the application. A request with no session cookie
-    /// refuses. A cookie that serves no session gives [`Problem::SignedOut`], whose response clears it.
+    /// gives [`Recovery::SignIn`]. A cookie that serves no session gives [`Problem::SignedOut`], whose response also
+    /// clears it.
     ///
     /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The reads of [`Auth::session`].
     ///
@@ -342,11 +343,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ) -> impl Future<Output = Result<(Access, Account), Problem>> + use<'_, S, B> {
         // The cookie is read first, so the future holds no part of the request. A handler can then await it with a
         // body that is not `Sync`, such as the body of axum, and stay `Send`.
-        let identifier = match SESSION.session(request.headers()) {
-            Ok(Some(identifier)) => Ok(identifier),
-            Ok(None) => Err(Problem::Recovery(Recovery::Refuse)),
-            Err(_) => Err(Problem::SignedOut(SESSION)),
-        };
+        let identifier = identifier(request.headers());
         async move { self.auth.session(&identifier?).await.map_err(Problem::from) }
     }
 
@@ -464,8 +461,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     async fn refresh_assertion<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
-        let identifier = SESSION.session(request.headers())?.ok_or(Problem::SignedOut(SESSION))?;
-        let (access, assertion) = self.auth.refresh_assertion(&identifier).await?;
+        let (access, assertion) = self.auth.refresh_assertion(&identifier(request.headers())?).await?;
         let mut response = reply(|place| place.object(|object| self.due(object, &access)))?;
         self.site
             .write_assertion(response.headers_mut(), Some(&assertion), self.auth.now());
@@ -794,6 +790,13 @@ fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
 /// The key of the base64url text `text`.
 fn key(text: &str) -> Result<Key, Problem> {
     Ok(Key::new(&base64url(text)?)?)
+}
+
+/// The session identifier in the cookie of a request with the fields `headers`. The answer to a request with no cookie
+/// clears none, because another tab can sign in before the answer arrives.
+fn identifier(headers: &HeaderMap) -> Result<Identifier, Problem> {
+    let found = SESSION.session(headers).map_err(|_| Problem::SignedOut(SESSION))?;
+    found.ok_or(Problem::Recovery(Recovery::SignIn))
 }
 
 /// The value of the parameter `name`, such as `after=`, of the query of `uri`.

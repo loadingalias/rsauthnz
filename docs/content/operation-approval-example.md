@@ -75,11 +75,11 @@ seconds after its start.
 | --- | --- |
 | Over the rest of the current week | `403`, before any approval |
 | With another amount or payee than the approved one | `403`. The approval stays for the approved payment |
-| With an approval that ended or that already paid | `409`. Send the payment with no approval |
+| With an approval that ended, or that paid another payment | `409`. Send the payment with no approval |
 | At the same time as another payment of the agent | `409` for one of the two, which charged nothing. Send it again |
 
-The bank commits at most one payment for each payment identity. The agent draws the identity and prints it. It never
-sends a payment again after a lost answer, because the bank can have paid.
+The bank pays each payment identity at most one time. After a lost answer, the same payment with the same identity gets the
+first answer again. Each `pay` command draws a new identity and prints it, so a second command is a second payment.
 
 ## Read the code
 

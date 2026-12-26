@@ -228,7 +228,7 @@ pub struct Permit {
     pub expires: Duration,
 }
 
-/// The evidence that an operation requires.
+/// What an operation requires: the evidence of a person, and the approval of the operation of an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Requirements {
     /// The authenticator verified its user.
@@ -237,14 +237,27 @@ pub struct Requirements {
     pub phishing_resistant: bool,
     /// The most time from the authentication to each use of the scope.
     pub max_age: Duration,
+    /// Each operation of an agent needs a one-use approval of its owner ([`crate::approval`]), also when the grant does
+    /// not ask for it ([`grant::Approval::Required`](crate::grant::Approval::Required)). A person needs none.
+    pub approval: bool,
 }
 
 impl Requirements {
-    /// A phishing-resistant sign-in with user verification in the last 24 hours, such as with a passkey.
+    /// A phishing-resistant sign-in with user verification in the last 24 hours, such as with a passkey. The owner of an
+    /// agent decides which of its operations need an approval.
     pub const PASSKEY: Self = Self {
         user_verified: true,
         phishing_resistant: true,
         max_age: Duration::from_secs(24 * 60 * 60),
+        approval: false,
+    };
+
+    /// No requirement: the principal itself is enough, such as a workload, which verifies no user.
+    pub const NONE: Self = Self {
+        user_verified: false,
+        phishing_resistant: false,
+        max_age: Duration::MAX,
+        approval: false,
     };
 }
 

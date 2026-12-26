@@ -68,9 +68,8 @@ fn read_x(requires: Requirements) -> Permit {
 }
 
 const ANY: Requirements = Requirements {
-    user_verified: false,
-    phishing_resistant: false,
     max_age: Duration::from_secs(3_600),
+    ..Requirements::NONE
 };
 
 fn policy(n: u64, permit: Permit) -> Permits {
@@ -120,9 +119,8 @@ fn a_scope_from_policy_version_n_refuses_under_version_n_plus_1() {
 fn the_evidence_must_meet_the_requirements_and_the_deadline() {
     let (read, x) = (action("repo.read"), resource("repo:x"));
     let strict = Requirements {
-        user_verified: true,
-        phishing_resistant: true,
         max_age: Duration::from_secs(300),
+        ..Requirements::PASSKEY
     };
     let policy = policy(7, read_x(strict));
 

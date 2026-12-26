@@ -63,6 +63,13 @@ fn proposal(id: &[u8], actor: Principal, action: &str, grant: &str) -> Proposal 
     .unwrap()
 }
 
+/// The outcome of the submission `submitted` in a store that keeps `record` for its identity.
+fn outcome(record: &Operation, submitted: &Operation) -> Outcome {
+    record
+        .answer(submitted)
+        .map_or_else(Outcome::Refused, Outcome::Accepted)
+}
+
 /// The outcome records of a store, keyed by operation identity, and the count of its commits. A commit of an
 /// identity with no record accepts the proposal. A commit or a lookup of an identity with a record gets the answer
 /// of that record.
@@ -79,7 +86,7 @@ impl Outcomes {
 
     fn commit(&mut self, proposal: Proposal) -> Outcome {
         if let Some(record) = self.record(proposal.operation()) {
-            return record.answer(proposal.operation());
+            return outcome(record, proposal.operation());
         }
         self.records.push(proposal.operation().clone());
         self.commits += 1;
@@ -89,7 +96,7 @@ impl Outcomes {
     fn lookup(&self, operation: &Operation) -> Outcome {
         self.record(operation).map_or_else(
             || Outcome::Unknown(operation.clone()),
-            |record| record.answer(operation),
+            |record| outcome(record, operation),
         )
     }
 }

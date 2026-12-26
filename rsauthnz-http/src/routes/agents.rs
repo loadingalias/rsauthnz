@@ -14,7 +14,7 @@ use rsauthnz::authz::Granted;
 use rsauthnz::bridge;
 use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{self, Ack, Allowance, Approval, Budget, Draft, Listed, Permission, Spent, Window};
-use rsauthnz::id::{Action, Audience, Id, Kind, Resource};
+use rsauthnz::id::{Action, Audience, Id, Resource};
 use rsauthnz::jose::dpop::{self, Proof};
 use rsauthnz::limits::SignatureBudget;
 use rsauthnz::store::{Journal, Store};
@@ -302,7 +302,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The end of an agent of the account and of each of its grants.
     pub(super) async fn revoke_agent<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
-        let agent = id(&agent)?;
+        let agent = agent.parse()?;
         let (access, _) = self.session(request).await?;
         acked(self.auth.revoke_agent(&access, &agent).await?)
     }
@@ -331,7 +331,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The grant of permissions to an agent of the account until a deadline, with a fresh user verification.
     pub(super) async fn grant<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let ([agent], body) = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
-        let agent = id(&agent)?;
+        let agent = agent.parse()?;
         let (access, _) = self.session(request).await?;
         let audiences = [auth::audience()];
         let draft = body.draft(&audiences).ok_or_else(refuse)?;
@@ -362,7 +362,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn agent_child<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let names = ["agent", "key", "name", "nonce", "proof"];
         let ([parent, key, name, nonce, proof], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
-        let (parent, proof) = (id(&parent)?, base64url(&proof)?);
+        let (parent, proof) = (parent.parse()?, base64url(&proof)?);
         let key: [u8; KEY_BYTES] = base64url(&key)?.try_into().map_err(|_| refuse())?;
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let audiences = [auth::audience()];
@@ -383,7 +383,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         // A composite proof is longer than the strings of a plain body.
         let body = machine_json(request, BODY_BYTES_MAX)?;
         let [parent, child, nonce, proof] = fields_within(body, &GRANT, ["agent", "child", "nonce", "proof"])?;
-        let (parent, child) = (id(&parent)?, id(&child)?);
+        let (parent, child) = (parent.parse()?, child.parse()?);
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let proof = base64url(&proof)?;
         let end = ChildEnd {
@@ -399,7 +399,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The end of the grant of an agent of the account.
     pub(super) async fn revoke_grant<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
-        let agent = id(&agent)?;
+        let agent = agent.parse()?;
         let (access, _) = self.session(request).await?;
         acked(self.auth.revoke_grant(&access, &agent).await?)
     }
@@ -407,7 +407,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The acknowledgement of the end or the change of the grant of the agent of the query `?agent=…`, or of the stop of
     /// each agent of the account with no query.
     pub(super) async fn pending<B>(&self, request: &Request<B>) -> Answer {
-        let agent = parameter(request.uri(), "agent=").map(id).transpose()?;
+        let agent = parameter(request.uri(), "agent=").map(str::parse).transpose()?;
         let (access, _) = self.session(request).await?;
         acked(self.auth.pending(&access, agent.as_ref()).await?)
     }
@@ -562,12 +562,6 @@ const fn route(route: Route) -> &'static str {
         Route::Client => "client",
         Route::Child => "child",
     }
-}
-
-/// The identifier of the text form `namespace:value`.
-pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
-    let (namespace, value) = text.split_once(':').ok_or_else(refuse)?;
-    Ok(Id::new(namespace, value)?)
 }
 
 /// The member `workload` of `object`: the workload `{"issuer":…,"subject":…,"claims":{…}}`, or null.
@@ -773,7 +767,7 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
         let [resource, action] = required(found)?;
         let (budget, threshold) = match budget {
             Some((unit, [limit, period, threshold])) => {
-                let unit = id(&unit.ok_or_else(refuse)?)?;
+                let unit = unit.ok_or_else(refuse)?.parse()?;
                 let limit = limit.and_then(NonZeroU64::new).ok_or_else(refuse)?;
                 let window = period.map_or(Window::Grant, |period| Window::Period(Duration::from_secs(period)));
                 (Some(Budget::new(unit, limit, window)), threshold)
@@ -781,8 +775,8 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
             None => (None, None),
         };
         Ok(Permission {
-            resource: id(&resource)?,
-            action: id(&action)?,
+            resource: resource.parse()?,
+            action: action.parse()?,
             approval: match (approval, threshold) {
                 (true, None) => Approval::Required,
                 (false, Some(threshold)) => Approval::Above(threshold),

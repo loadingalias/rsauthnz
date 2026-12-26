@@ -125,9 +125,9 @@ fn paid(amount: &str) -> Answer {
 /// 100.00 EUR. A payment under the threshold commits with no approval, and the spent sum grows by its amount. For a
 /// payment over the threshold, the bank asks the owner. The notifier gives the address of the approval page of that
 /// payment one time, also after a restart, and never after the end of the approval. The review gives the typed card of
-/// the payment. After the passkey approval, a changed amount or payee refuses, the approved payment commits once, and a
-/// second payment with the approval refuses. A payment over the rest of the budget refuses with no approval and charges
-/// nothing.
+/// the payment. After the passkey approval, a changed amount or payee refuses, and the approved payment commits once:
+/// the same payment again gets its answer, and another payment with the approval refuses. A payment over the rest of the
+/// budget refuses with no approval and charges nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_the_approval_of_its_card() {
     let mut site = Site::start("journey").await;
@@ -191,13 +191,14 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
             "a changed payment: {changed:?}"
         );
     }
-    assert_eq!(
-        agent.pay(&large, Some(instance)).await.expect("an answer"),
-        paid("120.00")
-    );
-    let again = agent.pay(&large, Some(instance)).await.expect("an answer");
+    for _ in 0..2 {
+        let answer = agent.pay(&large, Some(instance)).await.expect("an answer");
+        assert_eq!(answer, paid("120.00"));
+    }
+    let another = payment(&mut random, "120.00");
+    let refused = agent.pay(&another, Some(instance)).await.expect("an answer");
     assert_matches!(
-        again,
+        refused,
         Answer::Refused(StatusCode::CONFLICT, _),
         "the approval served one payment"
     );
@@ -211,7 +212,8 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
 }
 
 /// Contract: two concurrent payments of one agent that each need the last 80.00 EUR of its weekly budget cannot both
-/// commit. One pays, the other refuses, and the spent sum is the limit.
+/// commit. One pays, the other refuses, and the spent sum is the limit. The paid one gets its answer again, also with no
+/// room in the budget.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget() {
     let mut site = Site::start("concurrent").await;
@@ -231,21 +233,30 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
 
     // The test holds the one commit driver, so each payment usually charges the same sum before either commits.
     let held = site.bank.routes().auth().slot().await.expect("the one driver");
-    let (a, b) = (payment(&mut random, "80.00"), payment(&mut random, "80.00"));
-    let a = tokio::spawn(async move { first.pay(&a, None).await.expect("an answer") });
-    let b = tokio::spawn(async move { second.pay(&b, None).await.expect("an answer") });
+    let mut twice = |mut agent: Agent| {
+        let payment = payment(&mut random, "80.00");
+        tokio::spawn(async move {
+            let first = agent.pay(&payment, None).await.expect("an answer");
+            (first, agent.pay(&payment, None).await.expect("an answer"))
+        })
+    };
+    let (a, b) = (twice(first), twice(second));
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(held);
     let answers = [a.await.expect("a payment"), b.await.expect("a payment")];
-    let payments_paid = answers.iter().filter(|answer| **answer == paid("80.00")).count();
-    assert_eq!(payments_paid, 1, "{answers:?}");
-    // The other one conflicts at its commit, or, when it read the sum after the commit, refuses at its charge.
-    let refused = |answer: &Answer| matches!(answer, Answer::Refused(StatusCode::CONFLICT | StatusCode::FORBIDDEN, _));
+    let both = (paid("80.00"), paid("80.00"));
     assert_eq!(
-        answers.iter().filter(|answer| refused(answer)).count(),
+        answers.iter().filter(|answer| **answer == both).count(),
         1,
         "{answers:?}"
     );
+    // The other one conflicts at its commit, or, when it read the sum after the commit, refuses at its charge. Its
+    // second try finds no room.
+    let refused = answers.iter().filter(|(first, again)| {
+        matches!(first, Answer::Refused(StatusCode::CONFLICT | StatusCode::FORBIDDEN, _))
+            && matches!(again, Answer::Refused(StatusCode::FORBIDDEN, _))
+    });
+    assert_eq!(refused.count(), 1, "{answers:?}");
     assert_eq!(site.spent().await, 10_000);
 }
 

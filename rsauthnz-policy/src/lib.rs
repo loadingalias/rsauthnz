@@ -28,7 +28,7 @@
 //!
 //! | Record | Key | Form |
 //! | --- | --- | --- |
-//! | Rules | [`store::policy_key`] | `["rsauthnz.policy.rules.1", [[action, [relation, …], user verified, phishing resistant, maximum age in seconds or null], …]]` |
+//! | Rules | [`store::policy_key`] | `["rsauthnz.policy.rules.2", [[action, [relation, …], user verified, phishing resistant, maximum age in seconds or null, approval], …]]` |
 //! | Tuple | [`Kind::Tuple`] and the SHA-256 digest of `["rsauthnz.policy.tuple.1", authority, resource, relation, principal]` | `["rsauthnz.policy.tuple.1", resource, relation, principal, end in seconds or null]` |
 //! | Link | [`Kind::Tuple`] and the SHA-256 digest of `["rsauthnz.policy.link.1", authority, resource, relation]` | `["rsauthnz.policy.link.1", resource, relation, [resource, …]]` |
 //!
@@ -64,9 +64,8 @@
 //!     action: auth::invite_action(),
 //!     path: vec![admin.clone()],
 //!     requires: Requirements {
-//!         user_verified: true,
-//!         phishing_resistant: true,
 //!         max_age: Duration::from_secs(300),
+//!         ..Requirements::PASSKEY
 //!     },
 //! }])?;
 //! // The tuple: alice is an administrator of the site.
@@ -123,7 +122,7 @@ pub const RULES_MAX: usize = 64;
 pub const STEP_WORK_MAX: usize = 64;
 
 /// The first item of the record form of the rules, of a tuple, and of a link.
-const RULES: &str = "rsauthnz.policy.rules.1";
+const RULES: &str = "rsauthnz.policy.rules.2";
 const TUPLE: &str = "rsauthnz.policy.tuple.1";
 const LINK: &str = "rsauthnz.policy.link.1";
 
@@ -177,7 +176,7 @@ pub struct Rule {
     /// From 1 to [`PATH_MAX`] relations: the relation of each link from the resource, then the relation of the tuple
     /// of the principal.
     pub path: Vec<Relation>,
-    /// The evidence that the action requires.
+    /// The evidence that the action requires, and the approval that the operation of an agent needs.
     pub requires: Requirements,
 }
 
@@ -219,6 +218,7 @@ impl Rules {
                 } else {
                     Value::Unsigned(age.as_secs())
                 },
+                Value::Bool(rule.requires.approval),
             ])
         });
         form(vec![Value::Text(RULES), Value::Array(rules.collect())])
@@ -240,6 +240,7 @@ impl Rules {
                 Value::Bool(user_verified),
                 Value::Bool(phishing_resistant),
                 age,
+                Value::Bool(approval),
             ] = rule.as_slice()
             else {
                 return None;
@@ -259,6 +260,7 @@ impl Rules {
                         Value::Unsigned(seconds) => Duration::from_secs(*seconds),
                         _ => return None,
                     },
+                    approval: *approval,
                 },
             })
         });

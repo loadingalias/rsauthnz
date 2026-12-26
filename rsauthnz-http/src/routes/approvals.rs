@@ -11,12 +11,11 @@ use rsauthnz::approval::{
 use rsauthnz::auth;
 use rsauthnz::authz::Granted;
 use rsauthnz::grant::Draft;
-use rsauthnz::id::{Action, OperationType, Resource};
 use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::agents::{grant_body, granted, id, permissions};
+use super::agents::{grant_body, granted, permissions};
 use super::{
     Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, parameter, refuse, reply, required, text,
     texts,
@@ -46,10 +45,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// with the address of the approval page.
     pub(super) async fn approval_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = ApprovalBody::read(machine_json(request, BODY_BYTES_MAX)?)?;
-        let (resource, action) = (id::<Resource>(&body.resource)?, id::<Action>(&body.action)?);
-        let declared = self
-            .auth
-            .operation_type(&id::<OperationType>(&body.kind)?, body.version)?;
+        let (resource, action) = (body.resource.parse()?, body.action.parse()?);
+        let declared = self.auth.operation_type(&body.kind.parse()?, body.version)?;
         let operation = body.operation(declared)?;
         let scope = self.agent_limited(request, &action, &resource).await?;
         self.ask_owner(&scope, &operation).await
@@ -58,8 +55,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The answer to an agent whose operation needs the approval of its owner, after the commit of a pending instance of
     /// `operation` ([`Auth::approval_request`](rsauthnz::auth::Auth::approval_request)): `202 Accepted` with
     /// `{"instance","expires","page"}`. The agent gives `page` to its owner and waits for `POST /approvals/status`. Then
-    /// it sends the operation again with the instance, and the route consumes the approval
-    /// ([`Auth::approval_consume`](rsauthnz::auth::Auth::approval_consume)).
+    /// it sends the operation again with the instance, and the route executes it
+    /// ([`Auth::execute`](rsauthnz::auth::Auth::execute)).
     ///
     /// Cost class: [`Mutate`](rsauthnz::limits::Class::Mutate). The work of
     /// [`Auth::approval_request`](rsauthnz::auth::Auth::approval_request).
@@ -166,7 +163,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn grant_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let names = ["agent", "nonce", "proof", "reason"];
         let ([agent, nonce, proof, reason], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
-        let (agent, proof) = (id(&agent)?, base64url(&proof)?);
+        let (agent, proof) = (agent.parse()?, base64url(&proof)?);
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let audiences = [auth::audience()];
         let ask = Ask {

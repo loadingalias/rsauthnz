@@ -46,7 +46,6 @@
 //! # use rsauthnz::transition::{Audit, OperationId, Outcome, Prepared, Proposal};
 //! # use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rscrypto::auth::MlDsa65EcdsaP256;
-//! # use rscrypto::ChaCha20Rng;
 //!
 //! # type Failure = Box<dyn core::error::Error>;
 //! # /// Commits the issuance transition of `draft`, which carries its artifact, with the driver on a memory binding.
@@ -58,7 +57,7 @@
 //! #         output
 //! #     }
 //! #     let mut memory = Memory::new(Schedule::None);
-//! #     let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
+//! #     let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut rsauthnz::random::system())?;
 //! #     let mut settle = |driver: &mut Driver| -> Result<(), Failure> {
 //! #         ready(driver.run(&mut memory))?;
 //! #         Ok(())

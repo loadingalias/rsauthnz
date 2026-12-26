@@ -10,11 +10,14 @@ use crate::approval::{
     self, Approvals, Approved, Ask, Asked, Instance, InstanceId, LIFETIME_MAX, Operation, Set, Status, Type,
 };
 use crate::authz::Granted;
+use crate::cbor::Value;
 use crate::grant::{self, Draft, Grant, Permission};
 use crate::id::{Id, OperationType};
 use crate::passkey::Assertion;
 use crate::session::Access;
+use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
+use crate::transition::{self, OperationId, Receipt};
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The approvals of the grants of the `Auth`.
@@ -296,11 +299,83 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(self.approvals().status(&mut self.store(), id, self.now()).await?)
     }
 
+    /// Executes the typed operation `operation` of `scope` once, under the identity `id`. The route builds the operation
+    /// from its own inputs, and `approval` is the instance that the agent names. One commit charges the cost of the
+    /// operation to the budget of the permission, consumes the approval, and keeps the audit record. It gives `None` for
+    /// an operation that needs the approval of the owner and names no instance: ask the owner
+    /// ([`Auth::approval_request`]).
+    ///
+    /// The same operation under the same identity gives the receipt of the first commit, also when that commit took the
+    /// last units of the budget or the approval. So after a lost answer the agent sends the same operation again, and
+    /// the owner approves it once.
+    ///
+    /// Run the effect after the commit. Give `id` to the service of the effect as its idempotency key, and run it for
+    /// each receipt: then a crash or a lost answer never loses it or repeats it. With no such service, run it only when
+    /// [`Receipt::is_first`] is `true`: then it runs at most one time. For an effect in a store of the application, use
+    /// [`Auth::hold`].
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Auth::charge`] and [`Auth::approval_consume`],
+    /// and one commit. A refusal adds one read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grant`] for each refusal of [`Auth::charge`], such as [`grant::Error::Spent`]. [`Error::Approval`] for each
+    /// refusal of [`Auth::approval_consume`], such as the approval of another operation. [`Error::Transition`] with
+    /// [`transition::Error::Reuse`] when another operation has the identity, and with [`transition::Error::Cost`] for a
+    /// permission with a budget and a type with no cost field. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent operation of the window.
+    /// [`Error::Store`] if a read fails.
+    pub async fn execute(
+        &self,
+        scope: &mut Granted,
+        id: &OperationId,
+        operation: &Operation,
+        approval: Option<&InstanceId>,
+    ) -> Result<Option<Receipt>, Error<<S as Store>::Error>> {
+        let request = Value::Bytes(operation.form());
+        let mut checked = match operation.cost() {
+            Some((unit, cost)) => self.charge(scope, unit, cost).await,
+            None => Ok(()),
+        };
+        if let Some(instance) = approval
+            && checked.is_ok()
+            && scope.needs_approval()
+        {
+            checked = self.approval_consume(scope, instance, operation).await;
+        }
+        // The first call can have taken the last units or the approval, so a refusal looks for its receipt.
+        if checked.is_err() || scope.ready() == Err(transition::Error::Approval) {
+            return match self.first_receipt(scope, id, request).await? {
+                None => checked.map(|()| None),
+                receipt => Ok(receipt),
+            };
+        }
+        let now = self.now();
+        let proposal = scope.propose(id.clone(), request, now)?;
+        let mut slot = self.take(None, now).await?;
+        slot.commit(proposal, Plan::default(), now).await.map(Some)
+    }
+
+    /// The receipt of the first commit of the operation `id` of `scope` with the request `request`, or `None` when none
+    /// committed. It refuses when the store keeps another request under the identity.
+    pub(super) async fn first_receipt(
+        &self,
+        scope: &Granted,
+        id: &OperationId,
+        request: Value<'_>,
+    ) -> Result<Option<Receipt>, Error<<S as Store>::Error>> {
+        let Some(first) = self.store().outcome(id).await.map_err(Error::Store)? else {
+            return Ok(None);
+        };
+        let repeated = scope.proposal(id.clone(), scope.action().clone(), request, self.now())?;
+        Ok(Some(first.answer(repeated.operation())?))
+    }
+
     /// Consumes the approval of the instance `id` with the operation of `scope`, whose typed operation `operation` the
-    /// route builds from its own inputs ([`Approvals::consume`]). For a permission with a budget, charge the cost of
-    /// the operation first ([`Operation::cost`], [`Auth::charge`]). Then propose the operation with [`Granted::propose`],
-    /// add its changes, and commit it on a slot ([`Auth::slot`]): the approval and the operation commit together or not
-    /// at all.
+    /// route builds from its own inputs ([`Approvals::consume`]). For an operation with no other change,
+    /// [`Auth::execute`] does each of these steps. For a permission with a budget, charge the cost of the operation first
+    /// ([`Operation::cost`], [`Auth::charge`]). Then propose the operation with [`Granted::propose`], add its changes, and
+    /// commit it on a slot ([`Auth::slot`]): the approval and the operation commit together or not at all.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Approvals::consume`].
     ///

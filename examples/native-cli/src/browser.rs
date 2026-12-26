@@ -23,7 +23,7 @@ use rsauthnz::local::enroll::{CliId, ENROLLMENT_LIFETIME};
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::transition::OperationId;
 use rscodec::base64::Profile::Url;
-use rscrypto::{ChaCha20Rng, Sha256};
+use rscrypto::ChaCha20Rng;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::time::{Instant, error::Elapsed, sleep_until, timeout, timeout_at};
@@ -238,16 +238,13 @@ async fn enroll(directory: &Path, name: &str, port: u16, flow: Flow, random: &mu
     };
     let code = UserCode::parse(code)?.text();
     let device = DeviceCode::from_bytes((*device).try_into()?);
-    let fingerprint = Sha256::digest(&public);
-    let mut text = [0; 43];
-    Url.encode(&fingerprint, &mut text)?;
     let page = match flow {
         Flow::Loopback => format!("http://localhost:{port}/cli?code={code}"),
         Flow::DeviceCode => format!("http://localhost:{port}/cli"),
     };
     println!("Open {page}");
     println!("User code {code}");
-    println!("Key fingerprint {}", str::from_utf8(&text)?);
+    println!("Key fingerprint {}", keys.handle.fingerprint());
     io::stdout().flush()?;
     let redirect = match listener {
         Some(listener) => {

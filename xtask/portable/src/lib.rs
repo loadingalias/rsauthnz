@@ -698,9 +698,8 @@ fn policy(evidence: &Evidence, now: Reading) -> Verdict {
         resource: resource.clone(),
         version: version(1)?,
         requires: Requirements {
-            user_verified: false,
-            phishing_resistant: false,
             max_age: Duration::from_secs(300),
+            ..Requirements::NONE
         },
         expires: now.estimate() + Duration::from_secs(600),
     };

@@ -64,7 +64,7 @@ In a handler that gives a [`Problem`](../../rsauthnz-http/src/response.rs), `?` 
 
 | Response | Cause | What the page does |
 | --- | --- | --- |
-| `403` with `"recovery":"verify"` | The sign-in is older than `max_age`, or has no user verification | Calls `signIn()`, then sends the request again |
+| `403` with `"recovery":"verify"` | The person is signed out, or the sign-in is older than `max_age` or has no user verification | Calls `signIn()`, then sends the request again |
 | `409` with `"recovery":"restart"` | The policy or a record of its decision changed | Sends the request again |
 | `403` with `"recovery":"refuse"` | The policy does not permit the request, or the permit ended | Shows the refusal |
 
@@ -72,7 +72,13 @@ In a handler that gives a [`Problem`](../../rsauthnz-http/src/response.rs), `?` 
 
 An agent has access only through the grant of its owner, so `auth.check` refuses it. Call `routes.agent`
 ([Check each request](grants.md#check-each-request)). Each call asks the policy whether the owner still holds the action.
-`requires` does not apply to the agent. It applies to the sign-in of the owner who gives the grant.
+
+Of `requires`, only `approval` applies to an agent. It makes the owner [approve each operation](operation-approval.md) of the
+action, also when the grant does not ask for it:
+
+```rust
+"bank.pay" => Some(Permit { requires: Requirements { approval: true, ..Requirements::PASSKEY }, ..permit }),
+```
 
 ## Decide from records of the store
 

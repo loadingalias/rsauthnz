@@ -599,11 +599,7 @@ fn decision(resource: Option<&'static str>) -> Vec<Value> {
         let rule = |path: &[&Relation]| Rule {
             action: read(),
             path: path.iter().copied().cloned().collect(),
-            requires: Requirements {
-                user_verified: false,
-                phishing_resistant: false,
-                max_age: Duration::MAX,
-            },
+            requires: Requirements::NONE,
         };
         let rules = Rules::new(vec![rule(&[&viewer]), rule(&[&parent, &viewer])]).expect("the rules");
         change(&site.auth, Change::Rules(&rules));

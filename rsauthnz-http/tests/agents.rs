@@ -93,8 +93,7 @@ fn page(browser: &Browser, method: &str, path: &str, body: &[u8]) -> Request<Vec
 
 /// The identifier of the text form `namespace:value`.
 fn id<K: Kind>(text: &str) -> Id<K> {
-    let (namespace, value) = text.split_once(':').expect("a text form");
-    Id::new(namespace, value).expect("an identifier")
+    text.parse().expect("an identifier")
 }
 
 /// The bytes of the base64url text `text`.

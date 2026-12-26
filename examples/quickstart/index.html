@@ -15,7 +15,10 @@
   const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
   document.getElementById("sign-up").onsubmit = (event) => {
     event.preventDefault();
-    run(() => signUp(new FormData(event.target).get("name")));
+    run(async () => {
+      await signUp(new FormData(event.target).get("name"));
+      event.target.replaceWith("Account made. Now sign in.");
+    });
   };
   document.getElementById("sign-in").onclick = () => run(signIn);
   document.getElementById("sign-out").onclick = () => run(signOut);

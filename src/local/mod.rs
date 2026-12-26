@@ -61,7 +61,6 @@
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::transition::{OperationId, Outcome, Proposal};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::ChaCha20Rng;
 //! use rscrypto::auth::MlDsa65EcdsaP256;
 //!
 //! type Failure = Box<dyn core::error::Error>;
@@ -91,8 +90,8 @@
 //! }
 //!
 //! let now = Reading::new(Duration::from_secs(1_800_000_000), Some(Duration::from_secs(1)), ReadingSource::Caller);
-//! // Only for this example: take the seed from the entropy source of the host, and keep each key in custody.
-//! let mut random = ChaCha20Rng::from_seed([7; 32]);
+//! // Only for this example, a fixed filler makes the keys. Keep each key in custody.
+//! let mut random = rsauthnz::random::system();
 //! let (issuer_public, issuer_secret) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(1)))?;
 //! let (holder_public, _) = MlDsa65EcdsaP256::generate_keypair(|out| Ok(out.fill(2)))?;
 //! let (issuer_public, holder_public) = (issuer_public.to_bytes(), holder_public.to_bytes());

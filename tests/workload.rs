@@ -202,9 +202,8 @@ impl Policy for Permits {
             && (*request.action == Mode::RotateIssuer.action() || *request.action == retire::action());
         (on_workload || on_issuer).then(|| Permit {
             requires: Requirements {
-                user_verified: false,
-                phishing_resistant: false,
                 max_age: minutes(600),
+                ..Requirements::NONE
             },
             expires: START + minutes(1_440),
             ..request.permit(self.version())

@@ -45,7 +45,6 @@
 //! use rsauthnz::store::{Profile, Store as _};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rscrypto::ChaCha20Rng;
 //! use rscrypto::auth::MlDsa65EcdsaP256;
 //!
 //! /// The output of a future of the memory binding, which is ready at its first poll.
@@ -70,7 +69,7 @@
 //! // The source: a store that a driver serves.
 //! let mut source = Memory::new(Schedule::None);
 //! let profile = Profile::new(source.declaration())?;
-//! let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
+//! let mut driver = Driver::new(profile, Limits::default(), &mut rsauthnz::random::system())?;
 //! driver.start(at(1_000));
 //! ready(driver.run(&mut source))?;
 //!
@@ -112,7 +111,7 @@
 //!
 //! // 4. The activation is a restore. Then the destination serves.
 //! let profile = Profile::new(destination.declaration())?;
-//! let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([2; 32]))?;
+//! let mut driver = Driver::new(profile, Limits::default(), &mut rsauthnz::random::system())?;
 //! driver.import(&checked, at(1_020))?;
 //! ready(driver.run(&mut destination))?;
 //! assert_eq!(driver.status(), Status::Serving);

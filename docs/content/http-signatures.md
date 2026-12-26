@@ -12,6 +12,9 @@ The fields add about 12 KB to each request. For many small messages, the agent c
 Get an [agent credential](grants.md#get-an-agent-credential) first. Then sign each request just before you send it:
 
 ```rust
+use rsauthnz::httpsig;
+use rsauthnz_http::sign_request;
+
 sign_request(&custody, &handle, &credential, &mut request, httpsig::LIFETIME_DEFAULT, now, &mut random).await?;
 ```
 
@@ -45,8 +48,8 @@ agent did not sign these bytes.
 The store of your `Auth` keeps the record of each signature until the signature ends. No other request can use it again.
 
 - **Each server of a site uses the same store.** With two separate stores, a captured request works once at each one.
-- **After a start of a store that lost its records, or after a restore**, signatures from before it refuse for about half a
-  minute. The agent signs again.
+- **After a restore, or a start of a store in memory**, each signature gets `503` for about half a minute. The agent signs
+  again.
 - **An agent has a share of the records.** A record lives for the lifetime of the signature plus about 32 seconds. If an agent
   needs more requests at a time, give its signatures a shorter lifetime.
 
@@ -57,7 +60,7 @@ The store of your `Auth` keeps the record of each signature until the signature 
 | `401` | The request has no signature | Sign it |
 | `403` | The signature or the credential ended or is not valid. Or the server has this signature already | Check the clock and each proxy, get a new credential, and sign again |
 | `409` | The store stopped the check, and nothing committed | Sign again |
-| `503` | The store has no room now | Sign again after `Retry-After` |
+| `503` | The store has no room now, or it lost its records a moment ago | Sign again after `Retry-After` |
 
 A refused repetition does not show whether the first request committed. Look up the operation by its identity
 ([Outcomes and recovery](transitions.md#outcomes-and-recovery)).

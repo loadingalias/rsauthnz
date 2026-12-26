@@ -569,10 +569,9 @@ impl Rotation {
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
         let [agent, key, old, new] = members(json, ["agent", "key", "old_signature", "new_signature"])?;
         let agent = agent.ok_or(Error::Malformed)?;
-        let (namespace, value) = agent.split_once(':').ok_or(Error::Malformed)?;
         let key = base64url(&key.ok_or(Error::Malformed)?)?;
         Ok(Self {
-            agent: Id::new(namespace, value).map_err(|_| Error::Malformed)?,
+            agent: agent.parse().map_err(|_| Error::Malformed)?,
             key: Box::new(key.as_slice().try_into().map_err(|_| Error::Malformed)?),
             old_signature: base64url(&old.ok_or(Error::Malformed)?)?,
             new_signature: base64url(&new.ok_or(Error::Malformed)?)?,

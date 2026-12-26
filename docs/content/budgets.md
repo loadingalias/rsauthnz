@@ -31,28 +31,31 @@ another unit or period, it starts at zero. `agents()` gives the current sum in
 
 ## Charge the cost
 
-State the cost of the operation that your route executes, never a cost that the agent claims:
+Give the [type of the operation](operation-approval.md#declare-a-type-of-operation) a cost field. Then
+[`auth.execute`](operation-approval.md#ask-the-owner-in-your-route) charges the cost of what your route executes, and the owner
+approves each operation over the threshold.
+
+An operation with no type can have no approval. State its cost yourself, never a cost that the agent claims:
 
 ```rust
+use rsauthnz::{cbor::Value, store::driver::Plan};
+
 let mut scope = routes.agent_limited(&request, &action, &resource).await?;
 auth.charge(&mut scope, &unit, cents).await?;
-if scope.needs_approval() {
-    // Ask the owner, or consume the approval of this operation.
-}
 let now = auth.now();
 let proposal = scope.propose(operation, Value::Bytes(form), now)?;
 auth.slot().await?.commit(proposal, Plan::default(), now).await?;
 ```
 
 `operation` is an [`OperationId`](../../src/transition/mod.rs) that names this one operation, such as a payment ID of the
-agent. One identity commits one time. `form` is the content of the operation. The same identity with another content
-refuses. [Run the approved operation](operation-approval.md#ask-the-owner-in-your-route) has the code of the approval.
+agent. `form` is its content. One identity commits one time, and with another content it refuses.
 
 - A cost over the rest of the window refuses with `403` and the type `#budget-spent`, before any effect.
 - Two charges of one budget at the same time can conflict. Then one of them gets `409` and charges nothing. The agent signs
   the request again.
-- **For an effect outside your store**, such as a call to a payment provider, commit the charge first. Then run the effect.
-  A failed effect keeps its charge, so the agent never spends more than the limit.
+- **For an effect outside your store**, such as a call to a payment provider, commit the charge first. Then
+  [run the effect](operation-approval.md#ask-the-owner-in-your-route). A failed effect keeps its charge, so the agent never
+  spends more than the limit.
 
 ## Hold the amount for an effect in your database
 

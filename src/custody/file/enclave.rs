@@ -37,7 +37,6 @@ const WRAPPED_MAX: usize = 1_024;
 /// use rsauthnz::crypto::Algorithm;
 /// use rsauthnz::custody::{Custody, EnclaveCustody, Handle, Isolation, KeyId};
 /// use rsauthnz::limits::{Limits, SignatureBudget};
-/// use rscrypto::ChaCha20Rng;
 ///
 /// # fn ready<T>(future: impl Future<Output = T>) -> T {
 /// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
@@ -46,8 +45,7 @@ const WRAPPED_MAX: usize = 1_024;
 /// # ready(async {
 /// let dir = std::env::temp_dir().join(format!("rsauthnz-enclave-example-{}", std::process::id()));
 /// std::fs::create_dir(&dir)?;
-/// // Only for this example: take the seed from the entropy source of the host.
-/// let mut random = ChaCha20Rng::from_seed([7; 32]);
+/// let mut random = rsauthnz::random::system();
 ///
 /// let custody = EnclaveCustody::open(&dir, Isolation::User)?;
 /// let id = KeyId::random(&mut random);

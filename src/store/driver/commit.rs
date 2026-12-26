@@ -83,6 +83,13 @@ enum CommitPhase {
 }
 
 impl Submitted {
+    /// The outcome of a repeated submission, from the outcome record `stored` of its identity.
+    fn repeated(&self, stored: &Operation) -> Outcome {
+        stored
+            .answer(&self.operation)
+            .map_or_else(Outcome::Refused, Outcome::Accepted)
+    }
+
     /// The commit of `proposal` with `plan`. The journal intent and the guards of the owner turns join the proposal.
     pub(super) fn new(core: &mut Core, mut proposal: Proposal, plan: Plan) -> Result<Self, Error> {
         let entries = journal::entries(&proposal, &plan.replaced, &plan.anchors)?;
@@ -272,7 +279,7 @@ impl Submitted {
                     if let Some(record) = gathering.get(&outcome_key(&operation)) {
                         // The store has the outcome of the identity: a second submission, or a closure.
                         let stored = outcome_of(&operation, record).ok_or(Error::Record)?;
-                        return Ok(Some(Some(Answer::Outcome(stored.answer(&self.operation)))));
+                        return Ok(Some(Some(Answer::Outcome(self.repeated(&stored)))));
                     }
                     let turn = self.turn.as_ref().ok_or(Error::Binding)?;
                     match turn.keys.iter().find_map(|key| gathering.get(key)) {
@@ -338,7 +345,7 @@ impl Submitted {
                 }
                 CommitPhase::Result(result) => {
                     self.outcome = Some(match result {
-                        Commit::Recorded(stored) => stored.answer(&self.operation),
+                        Commit::Recorded(stored) => self.repeated(&stored),
                         Commit::Superseded => return Err(Error::Superseded),
                         Commit::Expired => Outcome::Refused(transition::Error::Expired),
                         Commit::Full => Outcome::Refused(transition::Error::Full),

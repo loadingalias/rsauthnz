@@ -35,7 +35,6 @@ use crate::crypto::{self, Algorithm};
 /// use rsauthnz::crypto::Algorithm;
 /// use rsauthnz::custody::{Custody, Handle, Isolation, KeyId, KeychainCustody};
 /// use rsauthnz::limits::{Limits, SignatureBudget};
-/// use rscrypto::ChaCha20Rng;
 ///
 /// # fn ready<T>(future: impl Future<Output = T>) -> T {
 /// #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
@@ -45,8 +44,7 @@ use crate::crypto::{self, Algorithm};
 /// // Name the keys of the application with a service, such as its bundle ID. Only for this example: the process ID
 /// // keeps the items of each run apart.
 /// let service = format!("com.example.rsauthnz-example.{}", std::process::id());
-/// // Only for this example: take the seed from the entropy source of the host.
-/// let mut random = ChaCha20Rng::from_seed([7; 32]);
+/// let mut random = rsauthnz::random::system();
 ///
 /// let custody = KeychainCustody::open(service, Isolation::User)?;
 /// // Draw the key ID, and record it before the enroll. After a lost response, delete the ID and enroll again.

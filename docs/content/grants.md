@@ -42,12 +42,17 @@ The first credential and each later one come from the same request.
 1. The agent makes a new nonce, and proves its key for it:
 
    ```rust
+   use rsauthnz::{auth, credential, grant};
+
    let mut nonce = [0; 32];
    random.fill_bytes(&mut nonce);
    let audience = auth::audience();
    let statement = grant::statement(&auth::authority(), &agent, &audience, None);
    let proof = credential::prove(&custody, &handle, &statement, &audience, &nonce, now, &mut random).await?;
    ```
+
+   `agent` is the ID from the enrollment: `text.parse()?`. `random` is `rsauthnz::random::system()`, and `now` is
+   `clock.read()`, as in the [quickstart](quickstart.md#the-server).
 
 2. It sends the nonce and the proof, each in base64url with no padding:
 
@@ -97,7 +102,7 @@ let scope = routes.agent(&request, &action, &resource).await?;
 | `401` | The request has no signature | Sign it |
 | `403`, type `#budget-spent` | The cost is over the rest of the budget | Wait for the next window, or ask the owner |
 | Each other `403` | The credential or the grant ended or changed, or the grant does not name the action | Ask for a new credential one time. If that refuses with the type `#grant-ended`, ask the owner for a new grant |
-| `503` | The site is busy | Sign the request again after `Retry-After` |
+| `503` | The site is busy, or its store lost its records a moment ago | Sign the request again after `Retry-After` |
 
 ## Let an agent ask for a grant
 

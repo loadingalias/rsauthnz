@@ -53,7 +53,6 @@
 //! use rsauthnz::workload::{self, By, Ceiling, Issuer, Pending, Registration, Replace, Request};
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
 //! use rscrypto::auth::MlDsa65EcdsaP256;
-//! use rscrypto::ChaCha20Rng;
 //!
 //! # /// The policy of the example: it permits each request of a workload action until one day after `now`.
 //! # struct Workloads(AuthorityVersion, Duration);
@@ -62,8 +61,7 @@
 //! #         &self.0
 //! #     }
 //! #     fn resolve(&self, request: &authz::Request<'_>) -> Option<Permit> {
-//! #         let requires = Requirements { user_verified: false, phishing_resistant: false, max_age: self.1 };
-//! #         Some(Permit { requires, expires: self.1, ..request.permit(&self.0) })
+//! #         Some(Permit { requires: Requirements::NONE, expires: self.1, ..request.permit(&self.0) })
 //! #     }
 //! # }
 //! type Failure = Box<dyn core::error::Error>;
@@ -139,7 +137,7 @@
 //! let (authority, runner) = (Id::new("acme", "issuer")?, Id::new("acme", "runner-7")?);
 //! let build = Id::new("acme", "build-api")?;
 //! let mut memory = Memory::new(Schedule::None);
-//! let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut ChaCha20Rng::from_seed([1; 32]))?;
+//! let mut driver = Driver::new(store::Profile::new(memory.declaration())?, Limits::default(), &mut rsauthnz::random::system())?;
 //! driver.start(now);
 //! settle(&mut driver, &mut memory)?;
 //! # let policy = Workloads(AuthorityVersion::new(authority.clone(), &[1])?, now.estimate() + Duration::from_secs(86_400));

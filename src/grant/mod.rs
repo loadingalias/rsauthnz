@@ -33,7 +33,7 @@ use rscrypto::ChaCha20Rng;
 
 use crate::account::Fresh;
 use crate::agent::{self, Agents};
-use crate::authz::{self, Policy};
+use crate::authz::{self, Permit, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::event::Type;
@@ -111,6 +111,11 @@ pub enum Approval {
 }
 
 impl Approval {
+    /// This mark, or [`Self::Required`] for a `permit` that demands an approval ([`authz::Requirements::approval`]).
+    pub(crate) const fn under(self, permit: &Permit) -> Self {
+        if permit.requires.approval { Self::Required } else { self }
+    }
+
     /// Whether an operation of the cost `cost` needs a one-use approval of the owner: always with the mark, and over
     /// the threshold with a threshold.
     pub(crate) fn needs(self, cost: Option<u64>) -> bool {
@@ -1232,8 +1237,8 @@ impl Grants {
         Ok(deadline)
     }
 
-    /// The permissions of `draft` that `policy` permits `owner` at `now`, and each record that their decisions read.
-    /// Each permission is one decision in steps ([`authz::Policy::step`]).
+    /// The permissions of `draft` that `policy` permits `owner` at `now`, each with the approval that its permit demands,
+    /// and each record that their decisions read. Each permission is one decision in steps ([`authz::Policy::step`]).
     ///
     /// # Errors
     ///
@@ -1257,8 +1262,12 @@ impl Grants {
                 resource: &permission.resource,
             };
             let ([], decision) = authz::decide(store, policy, &request, []).await?;
-            if decision.expires(&request, latest).is_some() {
-                permissions.push(permission.clone());
+            if let Some(permit) = decision.valid(&request, latest) {
+                let approval = permission.approval.under(permit);
+                permissions.push(Permission {
+                    approval,
+                    ..permission.clone()
+                });
                 reads.extend(decision.reads);
             }
         }

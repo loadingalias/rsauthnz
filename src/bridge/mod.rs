@@ -47,7 +47,7 @@ use crate::credential::{self, Release};
 use crate::evidence::Evidence;
 use crate::form;
 use crate::grant::{self, Grants, Permission};
-use crate::id::{Action, Audience, Id, Kind as IdKind, Purpose};
+use crate::id::{Action, Audience, Id, Purpose};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::store::{self, Insert, Inserted, Store, driver};
@@ -719,12 +719,6 @@ pub(crate) fn scope_token(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
-}
-
-/// The identifier of the text form `namespace:value`.
-fn id<K: IdKind>(text: &str) -> Option<Id<K>> {
-    let (namespace, value) = text.split_once(':')?;
-    Id::new(namespace, value).ok()
 }
 
 /// The permissions of `permissions` that a token of `format` names. A native token names each one: the application
