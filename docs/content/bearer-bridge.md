@@ -81,9 +81,9 @@ signs it under its own algorithm. Its claims:
 | `scope` | The configured scope values of the granted actions, when one names a granted action |
 | `authorization_details` | The granted resource actions ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)) |
 
-A JWT access token and the introspection of a reference token name no action with a [budget](grants.md#set-a-budget) or
+A JWT access token and the introspection of a reference token name no action with a [budget](budgets.md#set-a-budget) or
 an [approval of each operation](operation-approval.md). Their resource server commits nothing through the store of the
-authority, so it must never admit such an action ([Paths that serve no limit](grants.md#paths-that-serve-no-limit)). A
+authority, so it must never admit such an action ([Paths that serve no limit](budgets.md#paths-that-serve-no-limit)). A
 native token names it: the application checks the token, and charges the budget and consumes the approval in the commit
 of each operation.
 
@@ -315,7 +315,7 @@ let response = rsauthnz_http::bridge::client_redirect(&location)?;
 ```
 
 The grant keeps only the permissions that the policy permits the human now, as for each grant ([Issue a
-grant](grants.md#issue-a-grant)). The only audience of the grant is the resource of the request. `approved.release`
+grant](grants.md#give-a-grant)). The only audience of the grant is the resource of the request. `approved.release`
 gives the redirect only for the accepted commit of this approval. After `Release::Unknown`, show the active-access
 page of the human, and never approve again by itself.
 
@@ -445,7 +445,7 @@ let builder = builder.enterprise(Enterprise {
    `bridge::bearer(token, &bridge.profile(issuer_key, resource)?, now, &mut budget)`. It gives the `Evidence` of a
    bearer token (`Method::Bearer`).
 3. Call `authz::check_agent(&grants, store, &evidence, &action, &resource, &policy, now).await`, and continue as for
-   each agent ([Check the request of an agent](authorization.md#check-the-request-of-an-agent)).
+   each agent ([Check the request of an agent](grants.md#check-each-request)).
 
 The check accepts a bearer token only for a client agent. A bearer token that names an enrolled agent refuses with
 `grant::Error::Holder`, because an enrolled agent proves its key at each request.
@@ -536,7 +536,7 @@ token, or a byte of the request.
 | `ProofBusy` | `invalid_dpop_proof` | The store has no room for the record of the proof now. Send the request again later with a new proof. At the token endpoint, which commits the record with the token, `Auth` gives `Error::Overload` instead, and the route set answers `503` with `Retry-After: 1` |
 | `Binding` | `invalid_dpop_proof` | The token or the refresh token binds a DPoP key, and the request proves another key or none, or the token binds no key |
 | `Refresh` | `invalid_grant` | The refresh token is not the current token of an open family of the client: its tag does not verify, or it is unknown, ended, used, or of another client. A token of an earlier generation revokes the grant |
-| `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#errors)) |
+| `Grant(error)` | `invalid_grant` | The grant refused: its deadline passed, the policy changed, or a revocation ended it ([Errors](grants.md#check-each-request)) |
 | `IdJag(error)` | `invalid_grant` | The ID-JAG refused, or names an issuer that the bridge does not trust, a resource that it does not serve, or another client. Get a new ID-JAG |
 | `IdJagUsed` | `invalid_grant` | The ID-JAG was used before, or is from before the replay floor of the store. Get a new ID-JAG |
 | `Unlinked` | `access_denied` | The issuer and the subject of the ID-JAG link no account. The person signs in with the provider once |

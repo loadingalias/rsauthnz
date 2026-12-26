@@ -27,7 +27,7 @@ operation. During the cool-down after a denial, the recovery is `restart`: the a
 ## budget-spent
 
 The cost of the operation is over the rest of its budget in the current window, so nothing was charged. The recovery
-is `refuse`. The agent waits for the next window, or the owner raises the limit ([Set a budget](grants.md#set-a-budget)).
+is `refuse`. The agent waits for the next window, or the owner raises the limit ([Set a budget](budgets.md#set-a-budget)).
 
 ## grant-ended
 

@@ -72,7 +72,7 @@ The agent calls your site, and the site adds the token of its owner.
    - Give the fields of the answer with `reply.with_fields(fields)`, each name in lowercase.
 3. Let your [policy](authorization.md) permit the call to the person. The action is the HTTP method, and the resource is the issuer.
    The policy sees no path. Register no scope that lets the API give new credentials, because the agent reads each answer.
-4. Issue a [grant](grants.md#issue-a-grant) to the agent. Each call costs 1 `rsauthnz.provider:call`:
+4. Issue a [grant](grants.md#give-a-grant) to the agent. Each call costs 1 `rsauthnz.provider:call`:
 
    ```json
    {

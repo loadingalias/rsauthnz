@@ -16,7 +16,7 @@ commit that a storage binding implements.
    operation. `audit` is the required `Audit`: the actor, the action of the transition, and the time of the
    decision. `request` is the canonical CBOR value of the bounded request. The actor is a human or a workload: an
    agent acts only under the grant of its owner, and its proposal comes from the scope of its request
-   (`Granted::propose`, [Check the request of an agent](authorization.md#check-the-request-of-an-agent)).
+   (`Granted::propose`, [Check the request of an agent](grants.md#check-each-request)).
 2. Add each read of the decision with `proposal.read(dependency)`. Add the policy version, each record version,
    and each absence that the decision used, also when the transition does not change that record.
 3. Add each state change with `proposal.write(…)` or `proposal.end(…)`. Each one also adds the read of its record
@@ -188,8 +188,8 @@ Each `rsauthnz::transition::Error` is a small `Copy` value with no secret. `erro
 
 `recovery()` is the method of the trait `transition::Recover`. Each error that a request can reach implements it:
 `transition::Error`, `passkey::Error`, `account::Error`, `session::Error`, `store::driver::Error`, and
-`passkey::Failure` and `session::Failure`, whose failed read gives `Restart`. Bring it into scope with
-`use rsauthnz::transition::Recover as _;`. After a submission, the driver gives `Restart` after `Error::Full` and
+`passkey::Failure` and `session::Failure`, whose failed read gives `Wait`. Bring it into scope with
+`use rsauthnz::transition::Recover as _;`. After a submission, the driver gives `Wait` after `Error::Full` and
 `Error::Down`, the recovery of the proposal after `Error::Transition`, and `Refuse` after each other error, which stays
 until the operator acts. A refused lookup (`Driver::lookup`) is a `driver::InDoubt`, whose recovery is `Lookup`: the
 operation stays in doubt, so the client never starts it again as a new operation.
@@ -207,10 +207,10 @@ operation stays in doubt, so the client never starts it again as a new operation
 | `LastAnchor` | The change ends the last sign-in method of an account, or the last administrator binding, that the restore journal records as live | `Refuse` |
 | `Prepared` | The proposal has an artifact, or no change writes the issuance record of the artifact at its version | `Refuse` |
 | `Expired` | The reading of the clock of the binding at the commit can be at or after the deadline of the proposal, or it has no bound. Nothing committed | `Refuse` |
-| `Full` | The replay record of a signature that the proposal writes does not fit the capacity of the store. Nothing committed: sign the request again later | `Restart` |
+| `Full` | The replay record of a signature that the proposal writes does not fit the capacity of the store. Nothing committed: sign the request again later | `Wait` |
 | `Agent` | The actor of `Proposal::new` is an agent. Take the proposal from the scope of the request of the agent | `Refuse` |
 | `Closed` | Recovery closed the operation identity after a lost reply. The operation did not commit, and it never commits | `Restart` with a fresh identity |
-| `Voided` | The application [voided](grants.md#hold-a-budget-for-an-effect-in-your-store) the operation before its hold committed. The operation did not commit, and it never commits | `Refuse` |
+| `Voided` | The application [voided](budgets.md#hold-the-amount-for-an-effect-in-your-database) the operation before its hold committed. The operation did not commit, and it never commits | `Refuse` |
 
 ## Limits
 

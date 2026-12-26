@@ -287,7 +287,7 @@ adapter](browser-adapter.md#the-short-path).
 
 After a lost response, load the session: an erased account has none. A restore from an earlier snapshot applies the
 erasure again. A sign-in with an erased passkey refuses with `Error::Removed`, so its provider forgets the passkey. An
-open [hold](grants.md#hold-a-budget-for-an-effect-in-your-store) of an agent can still commit its effect until your
+open [hold](budgets.md#hold-the-amount-for-an-effect-in-your-database) of an agent can still commit its effect until your
 application settles it.
 
 These places keep data of the account:
@@ -297,7 +297,7 @@ These places keep data of the account:
 | The [audit log](storage.md#audit-and-outcome-records), and the [receipts](receipts.md) that an auditor holds | The identifier of the account, and the grants of its agents. | The end of their retention |
 | The [restore journal](restore.md#what-the-binding-keeps), and each snapshot of the store | Each record of the account from before the erasure | You delete them |
 | Open ceremonies, enrollments, and approvals | Names and public keys | Their deadline, at most 24 hours |
-| The [holds](grants.md#hold-a-budget-for-an-effect-in-your-store) of its agents | The identifiers of the account and of the agent, and the amount | Your settlement, and then the retention of the outcome records |
+| The [holds](budgets.md#hold-the-amount-for-an-effect-in-your-database) of its agents | The identifiers of the account and of the agent, and the amount | Your settlement, and then the retention of the outcome records |
 | Your application | Its own records, and the tuples of a [stored policy](policy.md) | You delete them |
 
 On the explicit path, make an `account::Records` from the parts of the site:

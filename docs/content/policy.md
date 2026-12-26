@@ -178,7 +178,7 @@ they refuse a stored policy with `Undecided::Store`. Give them a compiled policy
 A rule change is a policy change:
 
 - Each scope and each commit of the earlier version refuses.
-- Each [grant](grants.md#change-a-grant) of the earlier version stops until its owner changes it.
+- Each [grant](grants.md#give-a-grant) of the earlier version stops until its owner changes it.
 - Each server loads the new rules by itself. The first decision of a server after the change reads the new policy
   record and refuses. The next operation loads the new rules. No server decides by rules that a change replaced.
 

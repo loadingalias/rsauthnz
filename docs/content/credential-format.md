@@ -305,7 +305,7 @@ the `cnf` key: `Hybrid`, `PostQuantum`, or `Classical`. It also keeps the creden
 verified claims, with the issuer, the audience, the purpose, the serial, the end, and the owner and the grant revision
 of an agent. It also keeps the COSE Key Thumbprint of the `cnf` key and the SHA-256 digest of the bytes of the
 credential. `authz::check_agent` compares the thumbprint with the current key of the agent, so a credential of a key
-that a rotation replaced refuses ([Check the request of an agent](authorization.md#check-the-request-of-an-agent)). `evidence.expires()` gives the end of the credential, or the end of the previous issuer
+that a rotation replaced refuses ([Check the request of an agent](grants.md#check-each-request)). `evidence.expires()` gives the end of the credential, or the end of the previous issuer
 key that verified it when that is earlier (`Artifact::end`). `authz::check` ends the checked scope there
 ([Authorize an operation](authorization.md)). It records no user verification, no phishing resistance,
 and no device or hardware binding, because the proof does not show them.

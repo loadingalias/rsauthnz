@@ -144,7 +144,7 @@ its own reading before it removes a record.
 | --- | --- |
 | Some driver raises the record in each period | Each commit and each replay insert that lands after its deadline refuses |
 | Every driver stops, or no clock source has a bound | The record stops. A request in flight can land after its deadline, up to the next raise. A replay insert still accepts each signature once, because the expiry pass raises the record before it removes a replay record |
-| A driver whose latest raise is not after the audit time of a proposal with a deadline | `driver.submit` refuses with `driver::Error::Clock` (recovery `Restart`), and the binding never gets the proposal. Raise the clock, then retry |
+| A driver whose latest raise is not after the audit time of a proposal with a deadline | `driver.submit` refuses with `driver::Error::Clock` (recovery `Wait`), and the binding never gets the proposal. Raise the clock, then retry |
 
 A store whose transactions conflict on a shared item, as DynamoDB transactions do, keeps the instance number, the
 clock record, and the replay floor in several copies, so that two requests rarely read one item. [Spread the records
@@ -173,7 +173,7 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `Bootstrap` | A bootstrap value of an authority | `Pays::Anchor` |
 | `Administrator` | An administrator binding of an authority. It ends with its CLI credential, so expiry removes it | `None` |
 | `Agent` | An agent identity: its owner, its public key, its name, and the verified workload of a hosted agent ([Enroll an agent](agent-enrollment.md)). The identity of a child ends with its grant, and each other one has no end | `None` |
-| `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#record-last-use)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: the agent and the route of its enrollment ([The active-access page](grants.md#the-active-access-page)) | `None` |
+| `Grant` | The grant of an agent at its current revision: its owner, audiences, permissions, deadline, and policy version. The last use of the grant is at the key of the grant with one more byte, 0: its revision and the start of its window ([Grant an agent access](grants.md#show-the-active-access)). The entry of the agent under its owner is at the key of the grant with one more byte, 1: the agent and the route of its enrollment ([The active-access page](grants.md#show-the-active-access)) | `None` |
 | `Approval` | A pending approval instance, a one-use approval of an operation, or a slot of the pending instances of an agent | `Pays::Nothing` |
 | `Replay` | A consumed passkey challenge or the issuer and client digest of a completed logout ID until token expiry | `None` |
 | `ReplayFloor` | The replay floor of the store: the reading of the start or restore that set it, and the instance number of the start that wrote it. The driver writes it at each start and each restore. A sign-in and the charge of a budget read it as a dependency, and a replay insert reads it in its step | `None` |
@@ -201,9 +201,9 @@ kind back. The records of two kinds with the same identifier have two keys.
 | `ProviderSession` | A [provider session](provider-sign-in.md#sign-out-with-a-provider) entry under the subject and, when present, the session ID. Both end with the family. A logout in progress uses a separate key without a family suffix. It ends at completion or token expiry. | `None` |
 | `ProviderTokens` | The [sealed grant](provider-api.md#request-provider-api-access) of one link version. A refresh first replaces it with a reservation, which keeps the refresh token. Each replacement ends the previous version in the journal. | `None` |
 | `AccountLink` | A provider link in the sign-in methods of an account: the issuer and the subject, under the prefix of the method generation of the account, so a full recovery ends it. It has no end ([Link provider identities to accounts](provider-sign-in.md#link-identities-to-accounts)) | `None` |
-| `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](grants.md#set-a-budget)) | `None` |
-| `Hold` | The hold of the budget of one operation whose effect commits in a store of the application: its facts, the key of its window record, and its settlement. Its key holds a digest of the operation identity. An open hold has no end, and a settled one ends after the retention of the outcome records. It is not an anchor, so a restore can lose it or give an earlier settlement: the replay floor then refuses each charge of its window ([Hold a budget for an effect in your store](grants.md#hold-a-budget-for-an-effect-in-your-store)) | `None` |
-| `OpenHold` | The entry of one open hold under one grant that it counts in, with the data of its `Hold` record. Its key holds the key of the grant, then the key of the hold. It has no end: the settlement of the hold removes it ([A revocation waits for each open hold](grants.md#a-revocation-waits-for-each-open-hold)) | `None` |
+| `Budget` | The sum of the committed charges of one window of the budget of one permission of a grant. Its key is a digest of the grant, the permission, the unit, the window, and the start of the budget, then the start of the window. Each charge reads it at its version, or its absence, and writes the next version. It ends with its window, and it is not an anchor, so a restore can give a lower sum ([Set a budget](budgets.md#set-a-budget)) | `None` |
+| `Hold` | The hold of the budget of one operation whose effect commits in a store of the application: its facts, the key of its window record, and its settlement. Its key holds a digest of the operation identity. An open hold has no end, and a settled one ends after the retention of the outcome records. It is not an anchor, so a restore can lose it or give an earlier settlement: the replay floor then refuses each charge of its window ([Hold a budget for an effect in your store](budgets.md#hold-the-amount-for-an-effect-in-your-database)) | `None` |
+| `OpenHold` | The entry of one open hold under one grant that it counts in, with the data of its `Hold` record. Its key holds the key of the grant, then the key of the hold. It has no end: the settlement of the hold removes it ([A revocation waits for each open hold](budgets.md#wait-for-open-holds-after-a-revocation)) | `None` |
 | `Tuple` | A record of a stored policy, such as a tuple or a link of [`rsauthnz-policy`](policy.md#record-forms). A decision reads it by its key. Its key can name a record again after a removal. It is not an anchor: a restore keeps no record of the kind from after its snapshot, and brings back no removed one | `None` |
 | `Tile` | 256 hashes of the log of [receipts](receipts.md), side by side. An append writes a complete tile one time. It ends after each audit record that it covers | `None` |
 | `Activity` | One change of the access of an account. Its key holds a digest of the account, then the complement of the time. It ends after 90 days, or with the erasure of the account ([Show the activity of an account](accounts.md#show-the-activity-of-an-account)) | `None` |
@@ -243,7 +243,7 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `actor` and `action` are the canonical CBOR forms of `audit.actor` and `audit.action`.
 - `owner` is the canonical CBOR form of the human owner of an agent actor (`proposal.owner()`). It is null for a
   human, a workload, and the enrollment request of an agent, which has no owner yet. Only rsauthnz sets it, from the
-  identity record of the agent ([Check the request of an agent](authorization.md#check-the-request-of-an-agent)).
+  identity record of the agent ([Check the request of an agent](grants.md#check-each-request)).
 - `time` is `[estimate, bound, source]` of the reading `audit.time`. The estimate and the bound are
   `[seconds, nanoseconds]`, and the bound is null when it is unknown. The source is 1 for the system clock, 2 for the
   caller, and 0 for another source.
@@ -253,7 +253,7 @@ binding of `proposal.operation()`: 32 bytes. `Store::outcome(&id)` reads this re
 - `state` is the changed authority, in order: `[key, version, data]` for each write of a grant, policy, or tuple record,
   `[key, version, null]` for each write of an agent record, whose data can name a person, and `[key, null, null]` for
   each end of one. `store::audit_state(&record, limits)` reads the audit time
-  and this state back ([Who had access at a time](grants.md#who-had-access-at-a-time)).
+  and this state back ([Who had access at a time](grants.md#find-who-had-access-at-a-time)).
 - `events` is each [security event](events.md) of the commit: the number of its type, then the name and the text of each
   member. The number is the place of the type in `event::TYPES`, from 1, or 0 for a verification.
 
@@ -315,9 +315,9 @@ index serves it without a scan of other records. The core reads these prefixes:
 | `Kind::AccountState` and the digest of the passkey site (33 bytes) | The pending deletions of the site | [Erase an account](accounts.md#erase-an-account) |
 | `Kind::Activity` and a digest of an account (33 bytes) | The changes of the access of the account, the newest first | [Show the activity of an account](accounts.md#show-the-activity-of-an-account) |
 | `Kind::Session` and the 16-byte locator | Browser sessions of the current account revision | [List sessions](sessions.md#sign-out-list-and-revoke) |
-| `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#the-active-access-page) |
-| `Kind::OpenHold` and the key of a grant (33 bytes), or its first 16 bytes, the locator of the owner | The open holds of a grant, or of each grant of an owner | [The acknowledgement of a revocation, a change, or a stop](grants.md#a-revocation-waits-for-each-open-hold) |
-| `Kind::OpenHold.key(&[])`: the kind byte | The open holds of the site | [The acknowledgement of a policy change](grants.md#a-revocation-waits-for-each-open-hold) |
+| `Kind::Grant` and the 16-byte locator of the authority and the owner | The agents and the grants of an owner | [The active-access page](grants.md#show-the-active-access) |
+| `Kind::OpenHold` and the key of a grant (33 bytes), or its first 16 bytes, the locator of the owner | The open holds of a grant, or of each grant of an owner | [The acknowledgement of a revocation, a change, or a stop](budgets.md#wait-for-open-holds-after-a-revocation) |
+| `Kind::OpenHold.key(&[])`: the kind byte | The open holds of the site | [The acknowledgement of a policy change](budgets.md#wait-for-open-holds-after-a-revocation) |
 | `Kind::Issuer.key(&[])` and `Kind::Workload.key(&[])`: the kind byte | The workload issuers and registrations | The issue of a [trust snapshot](trust-snapshots.md) |
 | `Kind::Audit.key(&[])`: the kind byte | The audit log | `store::settled` and each expiry pass |
 | `Kind::Audit` and a position (17 bytes) | The commits that took the position | The [receipt](receipts.md) of a commit |

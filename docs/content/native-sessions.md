@@ -1,85 +1,61 @@
 # Authenticate an agent on a TLS connection
 
-A native agent signs once when it opens a session and once when it renews. Each resource action still needs current authority.
-Use `rsauthnz-rsnetwork`: `Tls` wraps a caller-driven `rsnetwork::tls::Stream`, and `Quic` wraps an
-`rsnetwork::quic::Connection`. The steps are the same on each. Browser JavaScript has no access to the TLS exporter.
+An agent that sends many small messages can prove its key once for the connection, and not for each message. The proof holds
+only on that TLS or QUIC connection. Each action still asks for the current grant, so a revocation stops the next message.
+Browser JavaScript has no access to the TLS exporter, so it cannot use this path.
 
-The client needs an agent credential and its composite signing key. The server needs the trusted issuer key and its own audience.
-Give both peers the same application profile name, an `Id<Purpose>`.
-For TLS and QUIC, set `profile.key_exchange` to `KeyExchangeProfile::Strict` in both `ClientOptions` and `ServerOptions`.
-Use `profile.cipher_suites = None` to keep the provider's suite list.
-Keep each connection with one principal. [Issue an agent credential](grants.md).
+[Run the native agent example](native-agent-example.md) shows a complete server and agent.
 
-## Establish the session through `Auth`
+## Prepare both ends
 
-A server that has an `Auth` with an issuer key and a policy checks the session with the issuer keys of the `Auth`.
-The credential is the one that the agent gets from `/agents/credential` for the audience of the site.
+- The agent has a credential for the audience of the site ([Get an agent credential](grants.md#get-an-agent-credential)).
+- Both ends use `rsauthnz-rsnetwork`: `Tls` wraps an `rsnetwork::tls::Stream`, and `Quic` wraps an
+  `rsnetwork::quic::Connection`.
+- Set `key_exchange: KeyExchangeProfile::Strict` in the TLS profile of both ends. A classical key exchange refuses.
+- Both ends know one name of your protocol, such as `acme:telemetry.v1`.
 
-1. Complete the TLS 1.3 handshake.
-2. Call `Challenge::new(profile, until, random)`, and send the 32 bytes of `challenge.instance()` to the agent.
-3. Read the credential and the signature of the agent. Refuse a credential over `credential::MAX_BYTES` and a
-   signature over `session_binding::PROOF_BYTES_MAX` before you read them.
-4. Open the session, and check each action before its use:
+## Open the session
 
-   ```rust
-   let session = auth.native_session(challenge, &Tls(&server), &credential, &signature).await?;
-   let granted = auth.agent(session.evidence(), &action, &resource).await?;
-   ```
-
-`native_session` refuses with `auth::Error::Credential` for a credential that does not verify, and with
-`auth::Error::Native` for a proof that refuses, such as a proof for another connection or after the deadline of the
-challenge. After a credential of an issuer key that this server did not load yet, it reads the issuer record once and
-checks again. `agent` reads the identity, the grant, and the policy at each call. A revocation, the end of the
-grant, or a permission that the owner lost refuses the next use with `auth::Error::Grant`. To renew on the same
-connection, give `session.renewal(until, random)` to `native_session`, and keep the new session.
-[Run the native agent example](native-agent-example.md) shows a server and an agent on the bedside port of a health
-record.
-
-## Establish the session with explicit verifiers
-
-1. Complete the TLS 1.3 handshake.
-2. On the server, call `Challenge::new(profile, until, random)`. Set an absolute Unix deadline and keep the challenge on this connection.
-3. Send the 32 bytes of `challenge.instance()` with the protocol's challenge or greeting.
-4. On the client, call `to_be_signed(&Tls(&client), &profile, &instance, credential_bytes, &agent_key)`.
-5. Sign the returned 32 bytes with the agent's composite key. Send the credential and the detached signature on this connection.
-6. On the server, enforce `credential::MAX_BYTES` for the credential and `session_binding::PROOF_BYTES_MAX` for the signature before buffering them.
-7. Verify the credential with `grants.profile(issuer_key, &audience)`. Consume the outstanding challenge with the verified credential and the complete signature.
-
-Make one `SignatureBudget` for each artifact: the credential, and the proof. A composite signature uses the complete
-default budget of one artifact.
+After the TLS handshake, the server sends the 32 bytes of a challenge:
 
 ```rust
-let verified = credentials.verify(&credential_bytes, now, &mut SignatureBudget::new(&limits))?;
-let session = challenge.verify(&Tls(&server), &verified, &signature, now, &mut SignatureBudget::new(&limits))?;
+let until = auth.now().estimate() + Duration::from_secs(30);
+let challenge = Challenge::new(Id::new("acme", "telemetry.v1")?, until, &mut random);
+send(challenge.instance()).await?;
 ```
 
-`session.evidence()` identifies the agent and its owner. `session.negotiated()` reports the key exchange and peer certificate authentication separately.
-For each action, pass the evidence to `authz::check_agent` with the current time. Enforce the returned scope at each use.
-Discard the session when the connection ends. Use `session.renewal(until, random)` to renew on the same connection.
-It checks the new credential against the established issuer, audience, agent, and owner.
-[Check the request of an agent](authorization.md#check-the-request-of-an-agent).
+The agent signs them with its key, and answers with its credential and the signature:
 
-## Send the proof and read the reply
-
-After writing the complete proof, the client can call `client.finish(instant)`. Drive the stream and keep reading.
-The server can process the authenticated `close_notify` before calling `challenge.verify`. It can still send its reply on that stream.
-A partial signature or an expired challenge fails. A reset or a transport end without `close_notify` prevents derivation.
-QUIC has no half-close, so keep both ends open until the server has read the proof.
-
-Run the loopback example from the workspace. The client sends its proof, closes its TLS write side, and reads the server's reply.
-
-```sh
-cargo xtask test -p rsauthnz-rsnetwork -E 'test(a_complete_proof_verifies_after_the_peer_alert_and_the_client_reads_the_reply)'
+```rust
+let key = handle.trusted().ok_or("the key signs no proof")?;
+let input = to_be_signed(&Tls(&stream), &profile, &instance, &credential, &key)?;
+let proof = custody.sign(&handle, handle.algorithm(), &input, &mut random).await?;
 ```
 
-## Bind another transport
+The server opens the session, and checks each action before its work:
 
-Implement `session_binding::Connection` on a trusted connection handle. Derive 32 bytes with `session_binding::LABEL` and the supplied 32-byte context.
-Read the negotiated facts and the regular exporter from that same completed handshake. Return the output in `Material`, which clears it on drop.
-Refuse early data, unavailable evidence, and a closed local write side. If the transport cannot distinguish authentication instances, require a fresh connection for renewal.
-[TLS 1.3 exporters](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5).
+```rust
+let session = auth.native_session(challenge, &Tls(&stream), &credential, &proof).await?;
+let scope = auth.agent(session.evidence(), &action, &resource).await?;
+```
 
-## Support
+Read at most `credential::MAX_BYTES` for the credential and `session_binding::PROOF_BYTES_MAX` for the proof. Keep the session
+with its connection, and discard it when the connection ends.
 
-The TLS and QUIC tests run on loopback. They pass on macOS aarch64, and on Ubuntu 26.04 x86_64 and aarch64, with glibc
-and with musl.
+To renew on the same connection, give `session.renewal(until, &mut random)` to the same steps in place of a new challenge. The
+new credential must name the same agent and owner. A credential lives 15 minutes, and the session ends with it.
+
+## Close the connection
+
+After the complete proof, the agent can close its side of a TLS stream and read the answer. On QUIC, keep both ends open until
+the server read the proof, because a QUIC connection has no half-close.
+
+## Use another transport
+
+Implement [`session_binding::Connection`](../../src/session_binding/mod.rs) for the established connection. It derives 32 bytes
+with the regular [TLS 1.3 exporter](https://www.rfc-editor.org/rfc/rfc8446.html#section-7.5), and gives the negotiated key
+exchange of the same handshake. Refuse early data.
+
+## Tested platforms
+
+The tests run on loopback, on macOS aarch64 and on Ubuntu 26.04 x86_64 and aarch64, with glibc and with musl.

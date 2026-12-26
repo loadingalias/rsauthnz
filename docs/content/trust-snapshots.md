@@ -89,7 +89,7 @@ and the time of the issue, before it makes a trusted key. A refusal keeps the in
 ## Refresh the key set of an outside issuer
 
 A `KeySet` holds the JWK set of an outside issuer, such as the JWT bundle of a SPIFFE trust domain or the key set of a
-cloud OpenID Connect issuer. [Bootstrap a hosted agent from its workload](agent-enrollment.md#bootstrap-a-hosted-agent-from-its-workload)
+cloud OpenID Connect issuer. [Bootstrap a hosted agent from its workload](agent-enrollment.md#enroll-a-hosted-agent)
 uses it. Its refresh, its one fetch at a time, and its retry are those of a `Trust`. A JWK set has no signature and no
 time of issue, so its age starts at the start of its fetch: the latest time of the reading of `refresh`.
 

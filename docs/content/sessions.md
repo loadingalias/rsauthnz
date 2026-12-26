@@ -175,7 +175,7 @@ Thus a restore from a snapshot before a renewal ends that family, and no generat
   page starts, or `None`. Each `Session` gives its `key()`, its `evidence()`, its `client()` label
   ([Names on the account page](accounts.md#names-on-the-account-page)), `started()`, `issued()` (its last use within
   half the idle time), `end()`, and `expires()`. The active-access page also lists the grants of the account to its agents
-  ([The active-access page](grants.md#the-active-access-page)).
+  ([The active-access page](grants.md#show-the-active-access)).
 - **Revoke:** give a listed session to `sessions.revoke` with its `Revoker`. `sessions.find(&mut store, &access, &key,
   now)` gives the session of a key that the page sends back, or `None`, also for a key of another account. The end of another session of the
   account, such as the session of a lost laptop, is a sensitive change: give `Revoker::Fresh(&fresh)`, a fresh user

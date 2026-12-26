@@ -297,14 +297,14 @@ limits calls `routes.agent_limited` ([Check each request](grants.md#check-each-r
 An agent on a TLS connection of your own protocol proves its key once for the connection:
 `auth.native_session(challenge, &connection, &credential, &proof)`. Then check each action with
 `auth.agent(session.evidence(), &action, &resource)` ([Authenticate an agent on a TLS
-connection](native-sessions.md#establish-the-session-through-auth)).
+connection](native-sessions.md#open-the-session)).
 
 An agent on the computer of its owner enrolls on the loopback route: it sends its key to `/agents/enroll` and opens
 your page `/agent` with its user code in the address. There the owner approves it. Each other agent pairs: the owner
 makes a pairing code on your page, and copies it into the agent, which sends its key and the code to `/agents/pair`.
 A hosted agent, such as a job in a cluster, sends a token of its workload to `/agents/enroll`, and your page shows the
 verified workload first: give the platform of its tokens with `.platform(platform, fetch)`
-([Serve the workload route through `Auth`](agent-enrollment.md#serve-the-workload-route-through-auth)).
+([Serve the workload route through `Auth`](agent-enrollment.md#trust-a-platform)).
 A CI workflow makes a new key in each run, so its owner approves it one time with `approveWorkload(…)`
 ([Approve a workload once](agent-enrollment.md#approve-a-workload-once)).
 A new agent has no access. The owner grants it access, sees its last use, and ends the grant on your page of active
@@ -318,7 +318,10 @@ location.assign((await agentApprove(code, accountId)).redirect);         // Back
 // On the page of active access:
 const pairing = await pairingCode();                                      // Show once: "pair_…". Needs a recent sign-in.
 const list = await agents();                                              // [{ agent, name, route, created, grant }]
-await grant(agent, [{ resource: "app:notes", action: "app:notes.read" }], new Date(Date.now() + 86_400_000));
+await grant(agent, {
+  permissions: [{ resource: "app:notes", action: "app:notes.read" }],
+  deadline: new Date(Date.now() + 86_400_000),
+});
 await revokeGrant(agent);                                                 // The next request of the agent refuses.
 ```
 
@@ -329,12 +332,12 @@ The agent then gets a credential at `/agents/credential` and signs each request 
 ([Sign the requests of an agent](http-signatures.md)). An OAuth client, such as an MCP client, uses the bearer bridge
 of the same `Auth` with `.bridge(clients, resources, scopes)`. For clients that you do not configure,
 [add an HTTPS fetch](bearer-bridge.md#use-the-https-fetch) with `.documents(fetch)`. Your consent page at `/oauth/authorize` calls
-`authorization()`, `approveClient(permissions, deadline)`, or `denyClient()`
+`authorization()`, `approveClient(grant)`, or `denyClient()`
 ([Serve the bearer bridge](bearer-bridge.md)). A permission with `approval: true` needs the approval of its owner for
 each operation: the agent asks at `/approvals`, and your page at `/approve` holds the element `<rsauthnz-approval>`
-([Serve approvals through `Auth`](operation-approval.md#serve-approvals-through-auth)).
+([Serve approvals through `Auth`](operation-approval.md#ask-the-owner-in-your-route)).
 A permission with a `budget` lets the agent act with no prompt within a limit in each window, and its `threshold` asks
-the owner for each operation over it ([Set a budget](grants.md#set-a-budget)).
+the owner for each operation over it ([Set a budget](budgets.md#set-a-budget)).
 
 ## What `Auth` does
 

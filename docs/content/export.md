@@ -185,7 +185,7 @@ The steps of a move in production:
    does, and writes the mark record closed. Its status is then `Status::Refused(Error::Closed)`.
 2. Send the traffic of the site to a page that says that the service is unavailable, or let the requests refuse.
    Nothing commits after the cut-over. A request of the closed driver refuses with `Error::Closed`
-   (`Recovery::Restart`). A peer that commits stops with `Error::Superseded`, and its request gets an unknown outcome.
+   (`Recovery::Wait`). A peer that commits stops with `Error::Superseded`, and its request gets an unknown outcome.
    Its next start refuses with `Error::Closed` before it writes, and then each of its requests refuses with
    `Error::Closed`.
 3. Run the export on the closed store. Write the bytes of each `exporter.give(output)` to the stream in order. Then

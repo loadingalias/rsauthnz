@@ -158,7 +158,7 @@ The history holds each entry after the mark in memory, so the cost of a restore 
 
 ## Settle the holds of an application
 
-The journal has no entry of a [hold](grants.md#hold-a-budget-for-an-effect-in-your-store), because a hold removes no
+The journal has no entry of a [hold](budgets.md#hold-the-amount-for-an-effect-in-your-database), because a hold removes no
 authority. So a restore can lose the record of a hold, or bring back a settled hold as open. An application that takes
 holds does these steps after a restore of this store, before it serves:
 

@@ -1,52 +1,30 @@
 # Run the native agent example
 
-The native agent example is a regional health record on [axum](https://docs.rs/axum/0.8.9). A nurse of North General
-enrolls a ward agent that runs on the computer of the nurse. The nurse grants it the actions of the record on one ward
-until the end of the shift. The agent then works through each presentation profile:
+The native agent example is a regional health record. A nurse enrolls a ward agent that runs on the computer of the nurse, and
+grants it one ward until the end of the shift. The agent then uses each way to present its identity:
 
-- It streams the vital signs of the ward over one TLS connection to the bedside port of the record. It signs once
-  when the connection opens: a native session ([Authenticate an agent on a TLS connection](native-sessions.md)).
-- It records doses and reads the chart with signed requests ([Sign the requests of an agent](http-signatures.md)).
-- A clinical assistant, an OAuth client that holds no key, reads the chart with an access token that the nurse
-  approves ([Issue access tokens to an MCP client](bearer-bridge.md)).
+- It streams vital signs over one TLS connection, and proves its key once ([Native sessions](native-sessions.md)).
+- It records doses and reads the chart with [signed requests](http-signatures.md).
+- A clinical assistant, an OAuth client with no key, reads the chart with an [access token](bearer-bridge.md) that the nurse
+  approves.
 
-Each entry of the chart names the agent and the nurse apart. A revocation, the end of the shift, or a ward that the
-grant does not name stops the agent at its next request, also in the middle of a stream. The patients are synthetic.
-The example claims no compliance with a regulation of health data.
+Each entry of the chart names the agent and the nurse apart. The patients are synthetic, and the example claims no compliance
+with a regulation of health data.
 
-The record is on the short path: one `Auth` and its [route set](http-binding.md#the-route-set), and
-`auth.native_session` with `auth.agent` on the bedside port. It keeps each account, grant, and chart entry in
-memory, so a restart of the record loses them. Its site secret and its issuer key stay in file custody in
-`.rsauthnz-health-record` in your home directory. The agent keeps its key and its identity in `.rsauthnz-ward-agent`
-in your home directory.
-
-## The actions of the record
-
-| Action | Resource | Profile of the agent |
-| --- | --- | --- |
-| `ehr:chart.read` | A ward, such as `ehr:north-general/ward-4b` | A signed `GET /chart?ward=…`, or a bearer token of the assistant |
-| `ehr:vitals.record` | A ward | A reading on the bedside port |
-| `ehr:dose.record` | A ward | A signed `POST /doses` |
-
-The policy of the record gives each account the three actions on the wards of North General: `north-general/ward-4b`
-and `north-general/ward-5a`. The ward `south-regional/ward-1` is of another hospital, so each grant and each request on
-it refuses.
+The record keeps its accounts, grants, and chart in memory. Its site secret and its issuer key are in
+`.rsauthnz-health-record` in your home directory. The key of the agent is in `.rsauthnz-ward-agent`.
 
 ## Before you start
 
-- A checkout of the repository and the toolchain that `rust-toolchain.toml` pins.
-- The HTTPS setup of [Use HTTPS on localhost](web-example.md#use-https-on-localhost): a certificate for `localhost`
-  that your browser trusts, and `socat` with OpenSSL. The bearer bridge needs an `https` origin.
-- OpenSSL, for the certificate of the bedside port. The commands below ran with OpenSSL 4.1.1.
-- A browser with a passkey provider.
-- On Linux, a synchronized clock: the record and the agent refuse to start with a clock that has no bound. On macOS
-  and Windows, the bound of the clock is 1 second.
-- No `.rsauthnz-ward-agent` directory from an earlier run: an enrollment makes a new one.
+- The HTTPS setup of [Use HTTPS on localhost](web-example.md#use-https-on-localhost): `localhost.pem`, `localhost.key`, and
+  `socat`.
+- OpenSSL, and a browser with a passkey provider.
+- On Linux, a synchronized clock.
 
 ## Make the certificate of the bedside port
 
-The bedside port ends TLS itself, with the hybrid key exchange `X25519MLKEM768` only. The agent trusts the root that
-you give it. Make a root and a certificate for `localhost` in DER, in a new directory:
+The bedside port is the TLS server of the ward agent, with the key exchange `X25519MLKEM768` only. Make a root and a certificate
+for `localhost` in a new directory:
 
 ```sh
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -days 30 \
@@ -59,14 +37,11 @@ openssl x509 -in bedside.pem -outform DER -out bedside.der
 openssl pkcs8 -topk8 -nocrypt -in bedside.key -outform DER -out bedside.key.der
 ```
 
-The record takes `bedside.der` and `bedside.key.der`. The agent takes `ca.der`.
-
 ## Run the example
 
-Run each `cargo` command from the root of the repository. Give the paths of the certificate files.
+Run each `cargo` command from the root of the repository, with the paths of the certificate files.
 
-1. Start the TLS listener of the pages in a terminal, from the directory of `localhost.pem`. It sends each request on
-   port `8445` to the record:
+1. Start the TLS listener of the pages in a terminal, from the directory of `localhost.pem`:
 
    ```sh
    socat 'OPENSSL-LISTEN:8445,bind=127.0.0.1,reuseaddr,fork,max-children=16,cert=localhost.pem,key=localhost.key,verify=0' 'TCP4:127.0.0.1:8095'
@@ -121,72 +96,31 @@ Run each `cargo` command from the root of the repository. Give the paths of the 
 10. Select **Revoke access** for `ward-agent`. The stream of step 6 prints
     `The record refused the reading: the agent has no grant` and stops.
 
-The agent signs its first request 32 seconds or more after the start of the record: the memory binding refuses each
-signature from before its start plus the skew of an agent and twice the bound of its clock. Steps 3 to 5 take longer
-than that.
+The record refuses a signed request in the first 32 seconds after its start. Steps 3 to 5 take longer than that.
 
-## Doses and lost replies
+## A lost answer
 
-A dose is a one-use operation. The agent draws a dose identity of 16 random bytes for each dose, and the record
-commits at most one dose for each identity. The commit runs to its end also when the agent stops waiting.
+The agent draws an identity for each dose, and the record commits at most one dose for each identity. When no answer comes, the
+agent prints `The reply was lost. Do not give the dose again.` and an `outcome` command. Run that command:
 
-| Answer | What the agent does |
+| It prints | Meaning |
 | --- | --- |
-| `{"outcome":"recorded"}` | It prints `Recorded dose` |
-| A refusal, such as `403` for a ward of another grant, or for a ward whose chart holds 1,024 doses | It prints the status and the body. The dose never commits |
-| No answer in 10 seconds, or a lost connection | It prints `The reply was lost. Do not give the dose again.` and the `outcome` command of the dose. It never sends the dose again |
+| `The record has the dose.` | The dose committed once |
+| `The record refused the dose: it never commits.` | The nurse can give a new dose |
+| `The outcome is still unknown. Ask the nurse before a new dose.` | Nothing shows whether the dose committed |
 
-The `outcome` command sends the same dose to `POST /doses/outcome`. The record looks up the operation of the dose and
-commits nothing:
+## Read the code
 
-```sh
-cargo run --locked -p native-agent --bin ward-agent -- outcome DOSE north-general/ward-4b 4b-02 paracetamol 1000
-```
+- [`site.rs`](../../examples/native-agent/src/site.rs) is the record: one `Auth`, its route set, and the policy.
+- [`bedside.rs`](../../examples/native-agent/src/bedside.rs) and [`link.rs`](../../examples/native-agent/src/link.rs) are the
+  bedside port and its frames.
+- [`agent.rs`](../../examples/native-agent/src/agent.rs) is the ward agent, and
+  [`assistant.rs`](../../examples/native-agent/src/assistant.rs) is the clinical assistant.
 
-| Outcome | Meaning |
-| --- | --- |
-| `The record has the dose.` | The dose committed once, and the chart shows it |
-| `The record refused the dose: it never commits.` | The store has another request with this identity, or a recovery closed it |
-| `The outcome is still unknown. Ask the nurse before a new dose.` | No retained outcome establishes the dose. A new dose is a decision of the nurse |
-
-The record itself looks up a commit whose reply the store lost, before it answers
-([Outcomes and recovery](transitions.md#outcomes-and-recovery)).
-
-## The bedside protocol
-
-The bedside port carries frames on one TLS stream. A frame is a 4-byte big-endian length, a tag byte, and its payload:
-
-| Tag | From | Payload |
-| --- | --- | --- |
-| `I` | Record | The 32 bytes of a challenge instance |
-| `P` | Agent | A 4-byte length, the credential, and the signature of the agent over `to_be_signed` |
-| `N` | Agent | None: a request for a renewal on this connection |
-| `V` | Agent | `{"ward","patient","pulse","spo2"}` |
-| `A` | Record | None: the proof or the reading is accepted |
-| `R` | Record | The text of the refusal. The record then ends the stream |
-
-The record sends an instance after the handshake. A challenge ends 30 seconds after its issue. The record checks the
-grant for `ehr:vitals.record` on the ward of each reading before it keeps it. The agent renews the session every 10
-minutes with a new credential, because a credential lives 15 minutes. The bedside port keeps at most 64 connections
-(`bedside::CONNECTIONS_MAX`), and closes each connection over it at once.
-
-## Run the check
-
-```sh
-cargo xtask test -p native-agent
-```
-
-The check runs the journeys over HTTP/2 and TLS, with the test authenticator of the core in place of a person.
-[Check a host at its limits](host-limits.md#the-agents-of-the-health-record) gives one flood run for each profile of
-the agent.
-
-## Support
-
-The check passes on macOS aarch64, and on Ubuntu 26.04 x86_64 and aarch64, with glibc and with musl. No run with a
-person, a browser, and a passkey provider is recorded.
+`cargo xtask test -p native-agent` runs the journeys with a test authenticator in place of a person. It passes on macOS aarch64,
+and on Ubuntu 26.04 x86_64 and aarch64, with glibc and with musl. No run with a person and a passkey provider is recorded.
 
 ## Clean up
 
-Stop the record, the agent, and `socat` with Ctrl-C. To enroll a new agent, remove `.rsauthnz-ward-agent` in your
-home directory. To start the record with a new site secret and issuer key, remove `.rsauthnz-health-record`, or give
-another directory: `cargo run --locked -p native-agent --bin health-record -- bedside.der bedside.key.der DIRECTORY`.
+Stop the record, the agent, and `socat` with Ctrl-C. Then remove `.rsauthnz-ward-agent` and `.rsauthnz-health-record` in your home
+directory. An enrollment refuses while `.rsauthnz-ward-agent` exists.
