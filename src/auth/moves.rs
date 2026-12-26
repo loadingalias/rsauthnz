@@ -4,12 +4,12 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::issuer::Issuer;
-use super::{Auth, Builder, Error, IssuerCustody, Slot, names_key, serving, site_secret, system};
+use super::{Auth, Builder, Error, IssuerCustody, Slot, names_key, site_secret};
 use crate::clear::cleared;
 use crate::custody::{self, Custody, Handle, Item, KeyId, Recipient, Sealed};
 use crate::export::{self, Exporter, Importer, Report};
 use crate::store::driver::{self, Driver, Status};
-use crate::store::{Journal, Profile, Store};
+use crate::store::{Journal, Store};
 use crate::time::Reading;
 
 impl<S: Store + Journal + Clone> Auth<S> {
@@ -329,10 +329,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
         self.buffer.is_empty().ok_or(Error::Export(export::Error::Incomplete))?;
         let now = clock();
         let checked = self.importer.finish(now).map_err(Error::Export)?;
-        let mut random = match &self.builder.random {
-            Some(root) => root.child(b"import\0\0", 0),
-            None => system().ok_or(Error::Random)?,
-        };
+        let mut random = self.builder.draw(b"import\0\0")?;
         let mut kept = Vec::new();
         let mut names = None;
         for sealed in checked.sealed() {
@@ -362,11 +359,8 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
                 self.builder.moved.issuer = true;
             }
         }
-        let profile = Profile::new(self.store.declaration()).map_err(Error::Profile)?;
-        let mut driver = Driver::new(profile, self.builder.limits, &mut random)?;
-        driver.import(&checked, now)?;
-        driver.run(&mut self.store).await?;
-        serving(driver.status())?;
+        let activation = |driver: &mut Driver| driver.import(&checked, now);
+        self.builder.activate(&mut self.store, &mut random, activation).await?;
         let mut report = checked.report().clone();
         if self.builder.moved.names.is_some() {
             report.ended_provider_grants = report

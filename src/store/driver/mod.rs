@@ -371,7 +371,8 @@ pub enum Error {
     /// A storage record has an invalid form or version.
     Record,
     /// The store state is older than its journal: a restore made it. Call [`Driver::restore`], not
-    /// [`Driver::start`].
+    /// [`Driver::start`]. A site with an [`Auth`](crate::auth::Auth) calls
+    /// [`Builder::restore`](crate::auth::Builder::restore).
     Restored,
     /// The cut-over of an authority export closed the store ([`Driver::cut_over`]). Nothing committed: send the
     /// request again when the destination of the export serves. [`Driver::reopen`] serves the store again if the move

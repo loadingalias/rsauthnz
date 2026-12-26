@@ -643,6 +643,52 @@ impl Builder {
         self
     }
 
+    /// Applies the restore journal to `store` at `now`, after the operator restored a snapshot of it, so nothing that
+    /// ended after the snapshot serves again ([`Driver::restore`]). Stop each server of the store before the restore of
+    /// the snapshot, call this once, and then start the servers. [`Builder::build`] refuses a restored store without
+    /// this call ([`driver::Error::Restored`]) only when the journal proves the restore, which it does not for each
+    /// snapshot ([the limit](driver)).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One activation. It is linear in the entries of the journal
+    /// after the mark of the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Clock`] if `now` has no bound, and [`Error::Random`] as for [`Builder::build`]. [`Error::Profile`] if the
+    /// store declares a binding that the core refuses. [`Error::Driver`] for a store with no journal, and for a journal
+    /// that does not reach back to the snapshot: restore from another snapshot, or repair the journal.
+    pub async fn restore<S: Store + Journal>(
+        &self,
+        store: &mut S,
+        now: Reading,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        now.bound().ok_or(Error::Clock)?;
+        let mut random = self.draw(b"restore\0")?;
+        self.activate(store, &mut random, |driver| driver.restore(now)).await
+    }
+
+    /// The generator of `label` for one operation before the build.
+    fn draw<E>(&self, label: &[u8; 8]) -> Result<ChaCha20Rng, Error<E>> {
+        match &self.random {
+            Some(root) => Ok(root.child(label, 0)),
+            None => system().ok_or(Error::Random),
+        }
+    }
+
+    /// Runs the activation `begin` of `store`, a restore or the import of a move, with a driver of its own.
+    async fn activate<S: Store + Journal>(
+        &self,
+        store: &mut S,
+        random: &mut ChaCha20Rng,
+        begin: impl FnOnce(&mut Driver) -> Result<(), driver::Error>,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let profile = Profile::new(store.declaration()).map_err(Error::Profile)?;
+        let mut driver = Driver::new(profile, self.limits, random)?;
+        begin(&mut driver)?;
+        driver.run(store).await?;
+        serving(driver.status())
+    }
+
     /// Builds the `Auth` of the site on `store`, with the site secret of `custody` and the time of `clock`. It reads the
     /// clock once, opens or makes the secret, starts each driver, and writes the check value of the secret when the
     /// store has none.

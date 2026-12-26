@@ -14,8 +14,7 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{self, Assertion, Response};
 use rsauthnz::session::Opened;
-use rsauthnz::store::driver::Driver;
-use rsauthnz::store::{Journal, Kind, Profile, Sequence, Store};
+use rsauthnz::store::{Journal, Kind, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::suite::Subject;
 use rscrypto::ChaCha20Rng;
@@ -50,12 +49,10 @@ pub(crate) async fn journey<S: Subject>(store: S) {
         seconds.fetch_add(time, Ordering::SeqCst);
         store.set_clock(clock());
     };
+    let builder = |seed: u8| Auth::builder(ORIGIN, "Example").random(ChaCha20Rng::from_seed([seed; 32]));
     let server = async |seed: u8| {
-        let builder = Auth::builder(ORIGIN, "Example").random(ChaCha20Rng::from_seed([seed; 32]));
-        builder
-            .build(store.clone(), &custody, clock.clone())
-            .await
-            .expect("a server")
+        let build = builder(seed).build(store.clone(), &custody, clock.clone());
+        build.await.expect("a server")
     };
     advance(0);
     let auth = server(1).await;
@@ -113,12 +110,8 @@ pub(crate) async fn journey<S: Subject>(store: S) {
         person.len(),
         "the snapshot has the person"
     );
-    let profile = Profile::new(store.declaration()).expect("a profile");
-    let mut random = ChaCha20Rng::from_seed([2; 32]);
-    let mut driver = Driver::new(profile, Limits::default(), &mut random).expect("a driver");
-    driver.restore(clock()).expect("a restore");
-    driver.run(&mut store.clone()).await.expect("the activation");
-    drop(driver);
+    let activation = builder(2).restore(&mut store.clone(), clock()).await;
+    activation.expect("the journal repeats each end after the snapshot");
     let auth = server(3).await;
     assert_eq!(held(&store, &person).await, [""; 0], "the journal repeats the erasure");
     advance(60);

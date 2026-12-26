@@ -359,8 +359,6 @@ fn a_rule_change_refuses_the_earlier_version_and_the_auth_loads_the_new_rules() 
 /// tuple. It keeps no tuple from after the snapshot.
 #[test]
 fn a_restore_keeps_the_rules_and_brings_back_no_removed_tuple() {
-    use rsauthnz::store::driver::Driver;
-    use rsauthnz::store::{Profile, Store as _};
     use rsauthnz_conformance::suite::Subject as _;
 
     let site = Site::stored("policy-restore");
@@ -395,20 +393,7 @@ fn a_restore_keeps_the_rules_and_brings_back_no_removed_tuple() {
     tuple("test:doc-1", &viewer, false);
     tuple("test:doc-3", &owner, true);
 
-    store.restore(&snapshot);
-    // The operator activates the restore with one driver, and then the server starts.
-    let mut activation = store.clone();
-    let profile = Profile::new(activation.declaration()).expect("a profile");
-    let mut driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32])).expect("a driver");
-    driver.restore(site.now()).expect("a restore");
-    ready(driver.run(&mut activation)).expect("the activation");
-    let custody = Arc::new(FileCustody::open(&site.dir, Isolation::User).expect("the custody of the site"));
-    let build = stored(builder(3, Arc::clone(&custody))).build(store, &*custody, clock(&site.seconds));
-    let restored = Site {
-        routes: Routes::new(ready(build).expect("a server on the restored store")).expect("the routes"),
-        seconds: Arc::clone(&site.seconds),
-        dir: site.dir.clone(),
-    };
+    let restored = site.restored(&snapshot, stored);
     assert!(
         restored.decides(&alice, "test:doc.read", "test:doc-2"),
         "the new rules decide"

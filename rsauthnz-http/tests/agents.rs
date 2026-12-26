@@ -292,15 +292,11 @@ impl Site {
         }
     }
 
-    /// A server of the site after a restore of its store from `snapshot`, which the operator activates with one driver.
+    /// A server of the site after a restore of its store from `snapshot`.
     fn restored(&self, snapshot: &memory::Snapshot, more: impl FnOnce(auth::Builder) -> auth::Builder) -> Self {
         let mut store = self.routes.auth().store();
         store.restore(snapshot);
-        let profile = Profile::new(store.declaration()).expect("a profile");
-        let driver = Driver::new(profile, Limits::default(), &mut ChaCha20Rng::from_seed([13; 32]));
-        let mut driver = driver.expect("a driver");
-        driver.restore(self.now()).expect("a restore");
-        ready(driver.run(&mut store)).expect("the activation");
+        ready(Auth::builder(ORIGIN, "Example").restore(&mut store, self.now())).expect("the restore");
         self.peer(3, more)
     }
 
