@@ -133,7 +133,7 @@ proof for each check of possession.
 2. Call `Draft::credential(&issuer_key, &claims, Some(holder_public_key), now)`. Give `None` in place of the
    holder key for a receipt. `issuer_key` is the `cose::TrustedKey` of the issuer key in custody. For a token that a
    DPoP key binds, call `Draft::bound(&issuer_key, &claims, &thumbprint, now)` ([Bind a token to a key of the
-   client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)).
+   client](bearer-bridge.md#when-a-token-request-fails)).
 3. Give the bytes of `draft.to_be_signed()` to custody. Custody signs them with the issuer key.
 4. Add the issuance record of the draft to the proposal of the transition that issues the credential:
    `draft.record(&mut proposal)`. It reads the absence of `credential::record_key(serial)` and writes the record:

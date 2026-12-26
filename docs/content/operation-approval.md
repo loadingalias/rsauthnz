@@ -139,7 +139,7 @@ text.
 
 The audit record names the owner, the operation, and the set that the passkey signed. An auditor can calculate the digest
 again from the receipt: the module [`rsauthnz::approval`](../../src/approval/mod.rs) has the canonical forms. A passkey whose
-counter did not advance adds `possible-clone` to the audit action, as at a [sign-in](passkeys.md#sign-in).
+counter did not advance adds `possible-clone` to the audit action, as at a [sign-in](passkeys.md#read-the-evidence-of-a-sign-in).
 
 ## Without `Auth`
 

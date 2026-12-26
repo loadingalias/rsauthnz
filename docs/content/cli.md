@@ -51,7 +51,7 @@ On a site of the short path, the route set serves each step below. Give the cust
 latest rotation ([Rotate the issuer key](custody.md#rotate-the-issuer-key)), and opens the
 CLI authority `rsauthnz:cli`, whose owner and origin are
 `rsauthnz:site`, so a CLI proves each call for the audience `rsauthnz:site`. The page calls `cliRequest(code)`, and
-then `cliApprove(code, accountId)` or `cliDecline(code)`, of the [browser adapter](browser-adapter.md#the-short-path). A
+then `cliApprove(code, accountId)` or `cliDecline(code)`, of the [browser adapter](browser-adapter.md#agents-oauth-clients-and-clis). A
 route of the application admits a call with `auth.admit_cli(credential, proof, &call)` ([The route set](http-binding.md#the-route-set)).
 
 1. The CLI draws a key ID, and enrolls its key with

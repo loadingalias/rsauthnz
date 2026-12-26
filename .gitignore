@@ -16,6 +16,7 @@ AGENTS.md
 # Local example keys, CLI credentials, and the certificate for localhost.
 *.key
 localhost.pem
+/secrets/
 /web-issuer/
 /provider-issuer/
 /laptop-cli/

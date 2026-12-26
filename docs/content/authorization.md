@@ -58,7 +58,7 @@ Then do the operation:
 - For a read or a write in your own database, act after the check. In a long response, call
   `auth.enforce(&scope, &action, &resource).await?` before each part.
 - For a commit in the store of rsauthnz, call `scope.gate(&mut proposal)?`. The commit then refuses if the policy, a record of
-  its decision, or the time changed the answer ([Make a transition](transitions.md)).
+  its decision, or the time changed the answer ([Commit a change with a proposal](transitions.md)).
 
 In a handler that gives a [`Problem`](../../rsauthnz-http/src/response.rs), `?` turns each refusal into its response:
 
@@ -80,11 +80,36 @@ An agent has access only through the grant of its owner, so `auth.check` refuses
 For a model of your own, implement `Policy::step`: it names the records that it needs, and the check reads them from one store
 state. The module [`rsauthnz::authz`](../../src/authz/mod.rs) has a complete example and the bounds.
 
-## Decide for another process
+## Decide for another service
 
-- A backend of your application in another process uses the [backend client](backend.md).
-- An enforcement point that speaks AuthZEN, such as a gateway, asks the
-  [evaluation endpoints](http-binding.md#answer-the-decisions-of-another-service).
+A backend of your own application uses the [backend client](backend.md). A gateway, or a service in another language, can ask
+the evaluation endpoints of the
+[OpenID AuthZEN Authorization API 1.0](https://openid.net/specs/authorization-api-1_0.html):
+
+1. Make one secret for each service with `bridge::introspection_secret(&mut random)?`. It gives the text and its digest.
+2. Give the digests to the builder: `.enforcement(vec![digest])`.
+3. Give the text to the service. It sends `Authorization: Bearer <secret>` over TLS.
+
+The service authenticates its caller itself, and states how:
+
+```sh
+curl https://app.example/access/v1/evaluation \
+  -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" -d '{
+    "subject": { "type": "human", "id": "app.example:alice",
+      "properties": { "user_verified": true, "phishing_resistant": true, "auth_time": 1800000000 } },
+    "action": { "name": "example:doc.read" },
+    "resource": { "type": "example", "id": "doc-1" }
+  }'
+```
+
+The answer is `{"decision":true}` or `{"decision":false}`.
+
+- `subject.type` is `human` or `workload`. An agent always gets `false`, because its access needs its own credential.
+- A missing property states nothing. The route ignores `context`, because a claim of the caller is no evidence.
+- `POST /access/v1/evaluations` decides at most 64 evaluations in one request.
+- After `503`, send the request again. `400` means that the request has no valid form.
+
+The [module of the endpoints](../../rsauthnz-http/src/routes/decisions.rs) gives each member. The site has no search endpoints.
 
 ## Without `Auth`
 

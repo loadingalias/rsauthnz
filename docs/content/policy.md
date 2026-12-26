@@ -187,7 +187,7 @@ A change of a tuple or a link raises no policy version.
 ## Answer another service
 
 A service in another language asks the same policy at the evaluation endpoints of AuthZEN 1.0
-([Answer the decisions of another service](http-binding.md#answer-the-decisions-of-another-service)). The endpoints
+([Answer the decisions of another service](authorization.md#decide-for-another-service)). The endpoints
 serve a compiled policy too.
 
 ## Restore and export

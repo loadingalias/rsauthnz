@@ -32,7 +32,7 @@ A call for an agent carries the signed request of the agent. So a backend cannot
 When the backend serves another host than the `Auth`:
 
 - For browsers, give both `Site` values the same registrable domain with `with_assertion_domain`
-  ([Check an application request](sessions.md#check-an-application-request-without-a-store-read)).
+  ([Check a request without a store read](sessions.md#check-a-request-without-a-store-read)).
 - For MCP clients, add `.resource("https://mcp.example/mcp")` to the `Site` of the backend. Send each `GET` of
   `/.well-known/oauth-protected-resource…` at that host to the route set.
 

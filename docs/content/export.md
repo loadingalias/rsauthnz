@@ -72,7 +72,7 @@ assert_eq!(moved.authority(), auth.authority());
 ```
 
 1. `auth.export(&recipient, &custody)` seals the site secret of `custody`, the [key of the account
-   names](accounts.md#the-model), and the issuer key first. A key that cannot leave its custody
+   names](accounts.md#rename-an-account), and the issuer key first. A key that cannot leave its custody
    (`custody::Error::Bound`) stays behind. Another refusal of a custody is `Error::Custody(error)`,
    and the site keeps serving. Then the export runs the cut-over: each commit of the site refuses from then on.
 2. `export.next()` gives the next part of the stream, or `None` after the last part. Write each part in order. A part

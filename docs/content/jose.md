@@ -25,7 +25,7 @@ and the kind of each JWT. A token can only match its profile:
 A DPoP proof ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)) is the one JWS that carries its key in the header,
 because the client signs it with its own key. `jose::dpop::Proof::check` takes it apart from each profile: its `typ`
 must be `dpop+jwt`, its `alg` one of `dpop::ALGORITHMS`, and its `jwk` a public key of that `alg`. It gives the JWK
-SHA-256 thumbprint of the key ([Bind a token to a key of the client](bearer-bridge.md#bind-a-token-to-a-key-of-the-client-dpop)).
+SHA-256 thumbprint of the key ([Bind a token to a key of the client](bearer-bridge.md#when-a-token-request-fails)).
 
 ## Algorithms
 

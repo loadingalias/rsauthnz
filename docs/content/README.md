@@ -36,7 +36,7 @@
 - [Check and hold from a backend in another process](backend.md)
 - [Authorize an operation](authorization.md)
 - [Store the policy as data](policy.md)
-- [Answer the decisions of another service](http-binding.md#answer-the-decisions-of-another-service)
+- [Answer the decisions of another service](authorization.md#decide-for-another-service)
 - [Send security events to other services](events.md)
 - [Prove the audit log to an auditor](receipts.md)
 - [Commit a change with a proposal](transitions.md)
