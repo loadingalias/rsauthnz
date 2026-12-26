@@ -818,12 +818,7 @@ fn a_relying_party_refuses_two_issuers_with_one_redirect_uri() {
 
 /// The times of discovery and of the key sets of the tests: each ends after one hour, and a fetch waits 60 seconds after
 /// the start of the one before it.
-const FRESHNESS: Freshness = Freshness {
-    max_age: Duration::from_secs(3600),
-    uncertainty: Duration::from_secs(5),
-    propagation: Duration::from_secs(3605),
-    retry: Duration::from_secs(60),
-};
+const FRESHNESS: Freshness = Freshness::within(Duration::from_secs(3605), Duration::from_secs(5));
 
 const JWKS_A: &str = "https://keys.a.example/jwks";
 

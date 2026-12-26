@@ -289,12 +289,7 @@ pub(super) fn run(
         stored: false,
     };
     let site = Authority::start(random, &tick, clock, &rules)?;
-    let fresh = Freshness {
-        max_age: Duration::from_secs(12),
-        uncertainty: Duration::from_secs(2),
-        propagation: Duration::from_secs(14),
-        retry: Duration::from_secs(1),
-    };
+    let fresh = Freshness::within(Duration::from_secs(14), Duration::from_secs(2));
     let profile = Profile::new(auth::authority(), site.root.clone(), fresh, Limits::default())?
         .for_agent(site.owner.clone(), site.agent.clone());
     expect(profile.residual() == Duration::from_secs(14), || {
@@ -523,11 +518,7 @@ pub(super) fn run(
             && check(&earlier, &evidence, at(27))? == at(38).estimate(),
         || "an earlier clock served after restart".into(),
     )?;
-    let longer = Freshness {
-        max_age: Duration::from_secs(40),
-        propagation: Duration::from_secs(42),
-        ..fresh
-    };
+    let longer = Freshness::within(Duration::from_secs(42), Duration::from_secs(2));
     let wider = Profile::new(auth::authority(), site.root.clone(), longer, Limits::default())?
         .for_agent(site.owner.clone(), site.agent.clone());
     let mut wider = Trust::resume(wider, &protected)?;

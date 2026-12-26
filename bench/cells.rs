@@ -566,12 +566,7 @@ fn trust_refresh() -> Vec<Value> {
     let draft = draft.expect("a draft");
     let message = draft.to_be_signed();
     let snapshot = draft.finish(&(root.sign)(&message), &mut budget()).expect("a snapshot");
-    let freshness = Freshness {
-        max_age: Duration::from_mins(10),
-        uncertainty: Duration::from_secs(2),
-        propagation: Duration::from_mins(11),
-        retry: Duration::from_mins(1),
-    };
+    let freshness = Freshness::within(Duration::from_secs(602), Duration::from_secs(2));
     let profile = trust::Profile::new(domain, handle, freshness, Limits::default()).expect("a profile");
     let run = move |mut trust: Trust| {
         let ticket = match trust.refresh(clock()) {

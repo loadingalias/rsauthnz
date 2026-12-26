@@ -12,12 +12,7 @@ use rsauthnz::workload::{self, Ceiling, Issuer, Registration};
 use super::super::*;
 
 /// A snapshot ends 10 minutes after its issue, and a refresh is due after 5 minutes.
-const FRESHNESS: Freshness = Freshness {
-    max_age: Duration::from_secs(600),
-    uncertainty: Duration::from_secs(2),
-    propagation: Duration::from_secs(660),
-    retry: Duration::from_secs(60),
-};
+const FRESHNESS: Freshness = Freshness::within(Duration::from_secs(602), Duration::from_secs(2));
 
 /// The authority of the snapshots.
 fn domain() -> Id<Authority> {

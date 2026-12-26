@@ -359,12 +359,7 @@ fn a_child_has_no_offline_grant() {
     .expect("a draft");
     let signature = grantor.issuer.sign(&draft.to_be_signed());
     let snapshot = draft.finish(&signature, &mut budget()).expect("a snapshot");
-    let freshness = Freshness {
-        max_age: Duration::from_secs(12),
-        uncertainty: Duration::from_secs(2),
-        propagation: Duration::from_secs(14),
-        retry: Duration::from_secs(1),
-    };
+    let freshness = Freshness::within(Duration::from_secs(14), Duration::from_secs(2));
     let profile = Profile::new(authority(), root, freshness, Limits::default()).expect("a profile");
     let mut trust = Trust::new(profile.for_agent(alice(), child.clone()));
     let Refresh::Fetch(ticket) = trust.refresh(at(32)).expect("a refresh") else {

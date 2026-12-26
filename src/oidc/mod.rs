@@ -70,12 +70,7 @@
 //! assert!(registration.contains(r#""kty":"AKP""#));
 //!
 //! // Discovery and the key set end after one hour, and a failed fetch waits 60 seconds.
-//! let freshness = Freshness {
-//!     max_age: Duration::from_secs(3600),
-//!     uncertainty: Duration::from_secs(5),
-//!     propagation: Duration::from_secs(3605),
-//!     retry: Duration::from_secs(60),
-//! };
+//! let freshness = Freshness::within(Duration::from_secs(3605), Duration::from_secs(5));
 //! let config = Config {
 //!     issuer: "https://accounts.example",
 //!     client_id: "app-client",

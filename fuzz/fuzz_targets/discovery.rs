@@ -27,12 +27,7 @@ fn relying_party() -> RelyingParty {
         "client-a",
         "https://app.example/oidc/a",
         &[Algorithm::Ed25519],
-        Freshness {
-            max_age: Duration::from_secs(3600),
-            uncertainty: Duration::from_secs(5),
-            propagation: Duration::from_secs(3605),
-            retry: Duration::from_secs(60),
-        },
+        Freshness::within(Duration::from_secs(3605), Duration::from_secs(5)),
     );
     let issuer = Issuer::new(&config, Limits::default()).expect("a configuration of the target");
     let authority = Id::new("acme", "oidc").expect("an identifier");

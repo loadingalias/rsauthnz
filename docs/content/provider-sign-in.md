@@ -27,12 +27,7 @@ To try a sign-in with a local Keycloak, run the [web example](web-example.md#sig
    let dpop_key = keys.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::Es256, &mut random).await?;
    // Register this JWK set at the provider, or serve it at the `jwks_uri` of the client.
    let registration = rsauthnz::jose::key_set(&[&client_key])?;
-   let freshness = Freshness {
-       max_age: Duration::from_secs(3600),
-       uncertainty: Duration::from_secs(5),
-       propagation: Duration::from_secs(3605),
-       retry: Duration::from_secs(60),
-   };
+   let freshness = Freshness::within(Duration::from_secs(3605), Duration::from_secs(5));
    let work = Config::discovery(
        "https://accounts.example",
        "app",

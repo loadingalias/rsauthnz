@@ -12,12 +12,7 @@ use rsauthnz::oidc::{Config, FetchError};
 use rsauthnz::trust::Freshness;
 
 pub(crate) const ISSUER: &str = "https://127.0.0.1:8443/realms/example";
-pub(crate) const FRESHNESS: Freshness = Freshness {
-    max_age: Duration::from_secs(300),
-    uncertainty: Duration::from_secs(1),
-    propagation: Duration::from_secs(301),
-    retry: Duration::from_secs(5),
-};
+pub(crate) const FRESHNESS: Freshness = Freshness::within(Duration::from_secs(301), Duration::from_secs(1));
 const LIMIT: usize = 128 * 1024;
 
 struct Pipe {

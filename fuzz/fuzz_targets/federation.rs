@@ -43,12 +43,7 @@ fn party() -> RelyingParty {
         response_mode: ResponseMode::Query,
         algorithms: &[Algorithm::Ed25519],
         metadata: Metadata::Federation(Federation {
-            freshness: Freshness {
-                max_age: Duration::from_secs(3600),
-                uncertainty: Duration::from_secs(5),
-                propagation: Duration::from_secs(3605),
-                retry: Duration::from_secs(60),
-            },
+            freshness: Freshness::within(Duration::from_secs(3605), Duration::from_secs(5)),
             anchors: &[TrustAnchor {
                 id: "https://root.example",
                 key_set: include_bytes!("../seeds/jose/key-set"),

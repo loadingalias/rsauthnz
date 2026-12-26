@@ -87,6 +87,21 @@ pub struct Freshness {
 }
 
 impl Freshness {
+    /// The times that keep the objective `propagation` with readings of an uncertainty of at most `uncertainty`. The
+    /// maximum age is the rest of the objective, and the retry time is 1/60 of the maximum age.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub const fn within(propagation: Duration, uncertainty: Duration) -> Self {
+        let max_age = propagation.saturating_sub(uncertainty);
+        Self {
+            max_age,
+            uncertainty,
+            propagation,
+            retry: Duration::from_nanos_u128(max_age.as_nanos() / 60),
+        }
+    }
+
     /// Refuses times that cannot keep their promises.
     fn check(&self) -> Result<(), Error> {
         let reach = self.max_age.checked_add(self.uncertainty);
@@ -385,9 +400,9 @@ impl Trust {
 ///
 /// A JWK set has no signature and no time of issue. So its age starts at the start of its fetch: the latest time of the
 /// reading of [`Self::refresh`]. The set ends after the maximum age of the [`Freshness`]. Thus a key that the issuer
-/// removes verifies for at most the maximum age plus the uncertainty after the fetch. The refresh, the one fetch at a
-/// time, and the retry are those of [`Trust`]. A token that names a key that the set lacks asks for one more fetch
-/// ([`Self::unknown_key`]).
+/// removes verifies for at most the maximum age plus two times the uncertainty after the start of the fetch. The
+/// refresh, the one fetch at a time, and the retry are those of [`Trust`]. A token that names a key that the set lacks
+/// asks for one more fetch ([`Self::unknown_key`]).
 #[derive(Debug)]
 pub struct KeySet {
     /// The profile of each algorithm of the set, with no key.

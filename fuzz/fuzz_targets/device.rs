@@ -28,12 +28,7 @@ fuzz_target!(|body: &[u8]| {
         "client-a",
         "https://app.example/callback",
         &[Algorithm::Ed25519],
-        Freshness {
-            max_age: Duration::from_secs(3600),
-            uncertainty: Duration::from_secs(5),
-            propagation: Duration::from_secs(3605),
-            retry: Duration::from_secs(60),
-        },
+        Freshness::within(Duration::from_secs(3605), Duration::from_secs(5)),
     );
     let mut site = Site::new(vec![Issuer::new(&config, Limits::default()).expect("the fixed issuer")]);
     for document in [DISCOVERY, include_bytes!("../seeds/jose/key-set")] {

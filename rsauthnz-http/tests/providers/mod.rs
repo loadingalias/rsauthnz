@@ -178,12 +178,7 @@ fn builder(
         "https://app.example/provider/callback/a",
         Security::fapi2(&client, &dpop),
         &[Algorithm::Ed25519],
-        Freshness {
-            max_age: Duration::from_secs(300),
-            uncertainty: Duration::from_secs(1),
-            propagation: Duration::from_secs(301),
-            retry: Duration::from_secs(5),
-        },
+        Freshness::within(Duration::from_secs(301), Duration::from_secs(1)),
     );
     let set = set(3);
     let google = Config {
