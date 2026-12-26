@@ -241,7 +241,7 @@ starts. In the page, call `activity()` of the [browser adapter](browser-adapter.
 - `client` is the browser of the session that made the change. It is `null` for a change that no session of the account
   made, such as a sign-out at the provider.
 - `agent` is the identifier of the agent that the change concerns, as in `agents()`, or `null`.
-- `action` is the action of the [audit record](storage.md#audit-and-outcome-records) of the change:
+- `action` is the action of the [audit record](storage.md#read-the-audit-log) of the change:
 
 | Action after `rsauthnz:` | Change |
 | --- | --- |
@@ -294,8 +294,8 @@ These places keep data of the account:
 
 | Place | Data | Until |
 | --- | --- | --- |
-| The [audit log](storage.md#audit-and-outcome-records), and the [receipts](receipts.md) that an auditor holds | The identifier of the account, and the grants of its agents. | The end of their retention |
-| The [restore journal](restore.md#what-the-binding-keeps), and each snapshot of the store | Each record of the account from before the erasure | You delete them |
+| The [audit log](storage.md#read-the-audit-log), and the [receipts](receipts.md) that an auditor holds | The identifier of the account, and the grants of its agents. | The end of their retention |
+| The [restore journal](restore.md#prepare-for-a-restore), and each snapshot of the store | Each record of the account from before the erasure | You delete them |
 | Open ceremonies, enrollments, and approvals | Names and public keys | Their deadline, at most 24 hours |
 | The [holds](budgets.md#hold-the-amount-for-an-effect-in-your-database) of its agents | The identifiers of the account and of the agent, and the amount | Your settlement, and then the retention of the outcome records |
 | Your application | Its own records, and the tuples of a [stored policy](policy.md) | You delete them |

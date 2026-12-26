@@ -123,7 +123,7 @@ These cells have no bar, except `postgres-rows`. They give a host its capacity.
 | `decision-compiled` | One decision of a policy in Rust | The policy has one rule |
 | `decision-tuple`, `decision-link` | One decision of the [stored policy](policy.md), with one tuple, or with a link and a tuple | The memory store answers each read at once |
 | `postgres-rows` | A query and its reply of 100 rows, from bytes to values. The floor is one copy of the reply and one read of each length | The cell has no socket and no TLS |
-| `build-new`, `build-join` | The start of an `Auth` on a new store, and on the store of a running site | [The cost of a join](postgresql.md#cost-of-a-join) gives the time with PostgreSQL |
+| `build-new`, `build-join` | The start of an `Auth` on a new store, and on the store of a running site | [The cost of a join](postgresql.md#serve-many-tenants) gives the time with PostgreSQL |
 | `memory-auth` | The memory of one idle `Auth`, with its issuer, policy, and bridge | The database pools are not in the value |
 
 ### Revocation

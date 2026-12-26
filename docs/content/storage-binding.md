@@ -1,26 +1,85 @@
 # Write a storage binding
 
-The storage binding guide is for a backend author who connects rsauthnz to a store, such as a transactional database
-or a store with a single writer. It takes the author from the primitives to a binding that passes the
-[conformance suite](conformance.md). It covers:
+A storage binding connects rsauthnz to your database. You implement only primitives, and each one is one bounded effect.
+The commit driver of the library orders them, also for several servers. A binding that passes the conformance suite
+conforms.
 
-- The declaration of the guarantees of the binding.
-- Each primitive of `rsauthnz::store::Store` and `rsauthnz::store::Journal`, and what it makes atomic or durable.
-- The two writes of `rsauthnz::store::Import` for a binding that takes an [authority export](export.md).
-- The loop that runs the commit driver on the binding.
-- The test controls of `rsauthnz_conformance::suite::Subject`, and the four faults of the suite.
-- How to read a failed case, with the effects of the commit driver.
-- Crash evidence for a binding without crash injection, and disk durability.
+Your database needs one atomic conditional commit over a set of keys, absent keys included. A serializable transaction
+does this, and so does one atomic write that checks each condition first. To support a restore, you also need a place for
+the journal in another failure domain.
 
-Read the guide as the rustdoc of the module `rsauthnz_conformance::guide`. The crate is not published yet, so build
-the documentation in the repository:
+## Write the binding
+
+The complete guide is the rustdoc of `rsauthnz_conformance::guide`. It has 13 steps, and each step names the items that
+it implements:
 
 ```sh
 cargo doc --locked --no-deps --package rsauthnz-conformance --open
 ```
 
-The source of the guide is the Markdown file `rsauthnz-conformance/src/guide.md`. Rustdoc checks each of its links
-to a public item, and `cargo xtask test` compiles its examples.
+1. Declare the guarantees and implement `Store` and `Journal`: steps 1 to 9.
+2. Implement `Subject`, the controls of a test: step 11.
+3. Run the conformance suite: step 12.
+4. Implement `Import`, if the binding must take a [moved site](export.md): step 13.
 
-[Walk through a file binding](storage-binding-walkthrough.md) follows each step of the guide with a complete binding
-that keeps its state in files and passes the suite.
+## Run the conformance suite
+
+`suite::run(make)` runs each case on a new binding with an empty store. The rustdoc of
+[`rsauthnz_conformance::suite`](../../rsauthnz-conformance/src/suite/mod.rs) has a complete test, and the contract of each
+`Case`.
+
+- The binding conforms when `report.failures` is empty.
+- `report.skipped` names each case that your declaration does not select. A binding with no crash injection skips the
+  crash cases, and a binding with no journal skips the restore cases.
+- Run the suite on a thread with 2 MiB of stack.
+- Declare a small capacity of signature records for the suite, such as 256. Two cases fill a shard.
+- For `Import`, also run `suite::moves` between your binding and itself, and between it and the memory binding in both
+  directions.
+
+A failure names its case and the check that failed:
+
+```text
+the case AbsenceRace failed: a grant change and a revocation that read the absence of each other's write both committed, or neither did
+```
+
+The guide gives the step that each case checks first, and the effect of the driver that a message names. When the
+library refuses your declaration, each selected case fails with that refusal.
+
+A pass does not prove these properties, so give your own evidence for them:
+
+- **The isolation of your database.** The suite runs two commits at one time. A check that is not atomic with its write
+  fails only when the two commits overlap.
+- **A sync that survives a loss of power.** The suite runs in one process.
+- **The crash cases**, when your binding injects no crash. The guide gives the outcomes that you must show.
+
+## Study the file binding
+
+`examples/storage-binding` is a complete binding that keeps its state in files. It passes each case, with a journal and
+without one, and its comments name the steps of the guide. It is an example, not a supported store.
+
+```sh
+cargo xtask test -p storage-binding
+```
+
+| File | Contents |
+| --- | --- |
+| `src/lib.rs` | The declaration, and each primitive of `Store`, `Journal`, and `Import` |
+| `src/form.rs` | The frame of each write: a length, a CRC-32C checksum, and the payload |
+| `src/subject.rs` | The controls of a test. Each fault takes a real failure path of the binding |
+
+It needs a Unix file system and one process. A start reads the whole log, and drops the frames after the first one that is
+incomplete or has a wrong checksum.
+
+The journal costs one sync for each entry. This program measures it on the disk of a directory:
+
+```sh
+cargo run --locked --release -p storage-binding --example journal_cost -- "$HOME"
+```
+
+| Commit | Entries | Median time |
+| --- | ---: | ---: |
+| Sign-in, use of an approval | 0 | 2.9 ms |
+| Revocation, session renewal, grant change, removal of a passkey | 1 | 6.0 ms |
+| New passkey | 2 | 9.0 ms |
+
+This is the result of 2026-11-19 on an EC2 c8i.xlarge with ext4 on EBS.

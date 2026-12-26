@@ -12,7 +12,7 @@ workload in one commit.
 You need these parts:
 
 - A storage binding and the commit driver on it ([Storage contract](storage.md),
-  [The commit driver](restore.md#the-commit-driver)).
+  [The commit driver](../../src/store/driver/mod.rs)).
 - A custody that holds the issuer key ([Hold keys in custody](custody.md)).
 - The policy of the application ([Authorize an operation](authorization.md)). It permits each operation, as
   [The policy](#the-policy) gives.
@@ -21,7 +21,7 @@ You need these parts:
 ## Register the issuer and the workload
 
 Two records hold the authority. The application adds their first writes to its own transition, for example after
-an administrator approves them. It also writes the [policy record](storage.md#policy-records) of the issuer
+an administrator approves them. It also writes the [policy record](../../src/store/mod.rs) of the issuer
 authority. rsauthnz makes each later write of the two records, with a version from a counter of the commit driver.
 Thus each later version is greater than the version before it, also after a restore.
 

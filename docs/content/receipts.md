@@ -38,7 +38,7 @@ that commits nothing has no record.
 
 4. Mount the [route set](http-binding.md), which gives the answers to the auditors.
 
-A receipt gives its auditor the whole [audit record](storage.md#audit-and-outcome-records), with the identifiers of the
+A receipt gives its auditor the whole [audit record](storage.md#read-the-audit-log), with the identifiers of the
 person and of the agent. An auditor with a secret can ask for each record.
 
 ## Check the log

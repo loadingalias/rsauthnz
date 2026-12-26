@@ -31,7 +31,7 @@ from `Limits::default()`, and set each field that you change. A refusal names it
 | `keys` | 64 | Keys in one key set, such as the issuer keys of a [trust snapshot](trust-snapshots.md). The check counts them before it makes a trusted key | `Limit::Keys` |
 
 The fields `dependencies` and `intents` bound a transition proposal, not a codec. [Propose a
-transition](transitions.md#limits) gives them. The field `signature_checks` bounds the signature checks of one
+transition](transitions.md#make-your-own-proposal) gives them. The field `signature_checks` bounds the signature checks of one
 artifact. [Bound the signature checks](verification.md#bound-the-signature-checks) gives it. The fields `audiences`
 (8) and `permissions` (32) bound a grant: [Grant an agent access](grants.md#give-a-grant) gives them.
 

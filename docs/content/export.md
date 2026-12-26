@@ -370,4 +370,4 @@ stream, and with `driver::Error::Journal` when the journal head is not the head 
 ## Limits
 
 - The conformance suite runs the move between the memory binding and the file binding of `examples/storage-binding`,
-  in each direction ([Move cases](conformance.md#move-cases)). Another binding needs its own run of the move cases.
+  in each direction ([Move cases](storage-binding.md#run-the-conformance-suite)). Another binding needs its own run of the move cases.

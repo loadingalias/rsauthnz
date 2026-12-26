@@ -471,7 +471,7 @@ recovers the operation once. A proved commit gives its receipt, with no artifact
 
 A request that stops while the store works on its commit, such as the request of a client that disconnects, gets no
 response, and its outcome is unknown. The store never gets that commit again. The next request that takes the same
-driver first starts the driver again, which settles the cut commit ([The commit driver](restore.md#the-commit-driver)).
+driver first starts the driver again, which settles the cut commit ([The commit driver](../../src/store/driver/mod.rs)).
 
 After `{"recovery":"check"}`, load the current state. For a sign-in, check the account page with the browser's existing cookie.
 Keep the original operation unresolved if its receipt is missing. Never send its one-use request again.

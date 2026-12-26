@@ -39,22 +39,20 @@
 - [Answer the decisions of another service](http-binding.md#answer-the-decisions-of-another-service)
 - [Send security events to other services](events.md)
 - [Prove the audit log to an auditor](receipts.md)
-- [Propose a transition](transitions.md)
-- [Admit rsauthnz work](admission.md)
-- [Run several servers on one store](servers.md)
+- [Commit a change with a proposal](transitions.md)
+- [Limit the work of a site](admission.md)
+- [Run several servers](servers.md)
 - [Check a host at its limits](host-limits.md)
 - [Run the core in a browser Worker and on mobile](portable-core.md)
 
 ## Storage
 
-- [Storage contract](storage.md)
-- [Store the authority in PostgreSQL](postgresql.md)
-- [Test with the memory binding](memory-binding.md)
-- [Write a storage binding](storage-binding.md)
-- [Walk through a file binding](storage-binding-walkthrough.md)
-- [Run the conformance suite](conformance.md)
-- [Restore journal](restore.md)
+- [Choose a store](storage.md)
+- [Store a site in PostgreSQL](postgresql.md)
+- [Test with the memory store](memory-binding.md)
+- [Restore a store](restore.md)
 - [Move an authority to another store](export.md)
+- [Write a storage binding](storage-binding.md)
 
 ## Keys and credentials
 

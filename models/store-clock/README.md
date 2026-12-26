@@ -1,7 +1,7 @@
 # A deadline at a store with only conditional writes
 
 A commit with a deadline must land before its deadline, and a replay insert must land before the end of its signature
-([Storage contract](../../docs/content/storage.md#commit)). SQL and a store with one writer read a clock in the atomic
+([Storage contract](../../rsauthnz-conformance/src/guide.md#4-commit-a-proposal)). SQL and a store with one writer read a clock in the atomic
 step. DynamoDB conditions and etcd compares read no clock. Such a store decides each write from its state and the
 request alone. When nothing writes to the store between an arrival in time and a late arrival, the store holds the
 same state at both, and it cannot refuse the late one. Thus a real-time deadline at such a store needs a writer that
@@ -61,7 +61,7 @@ clock it has. The deadline of a clock record is shorter by the lease and twice t
 
 ## Rust implementation
 
-The [storage contract](../../docs/content/storage.md#a-store-with-no-clock-in-its-write) gives `Clock::Step` and
+The [storage contract](../../rsauthnz-conformance/src/guide.md#4-commit-a-proposal) gives `Clock::Step` and
 `Clock::Record`, the primitive `Store::raise_clock`, and `Driver::raise_clock`. The conformance case `Clock` checks the
 record of a binding, and a memory binding with a clock record passes every case of the suite. `store::reclaim` gives
 the rule of `Reclaim`, and the conformance case `ReplayReclaim` checks it, also on a binding with a clock record.

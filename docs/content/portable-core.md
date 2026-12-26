@@ -214,7 +214,7 @@ the seed or the time of the host.
 The conformance suite runs on the memory binding. The two defects are the positive control of the suite in the
 browser: a wrapper of the memory binding gives no outcome record, or gives each commit the instance number of its last
 start, and each one must fail the case that names its defect. The twelve broken bindings of the memory binding change
-its private state, so they run only in the native tests ([Run the conformance suite](conformance.md)).
+its private state, so they run only in the native tests ([Run the conformance suite](storage-binding.md#run-the-conformance-suite)).
 
 ## The page cases
 
