@@ -1,95 +1,96 @@
 # rsauthnz documentation
 
-**Do not use in production.** Start with [Passkeys and sessions](quickstart.md) to run a local site.
+**Do not use in production.** Start with the [quickstart](quickstart.md). It runs a site with passkeys and sessions on your computer.
 
-## People
+Each guide gives the shortest path to one result. The reference gives each signature, limit, and error:
 
-- [Register a passkey and sign in](passkeys.md)
-- [Keep a browser session](sessions.md)
-- [Manage accounts](accounts.md)
+```sh
+cargo doc --locked --no-deps --workspace --open
+```
+
+## Sign people in
+
+- [Sign people in with passkeys](passkeys.md)
+- [Keep a person signed in](sessions.md)
 - [Recover an account](recovery.md)
+- [Build an account page](accounts.md)
 - [Sign in with an identity provider](provider-sign-in.md)
-- [Link provider identities to accounts](provider-sign-in.md#link-identities-to-accounts)
-- [Extend provider sign-in](provider-sign-in.md#choose-a-profile)
+- [Call a provider API](provider-api.md)
 
-## Agents
+## Give agents limited access
 
 - [Enroll an agent](agent-enrollment.md)
 - [Grant an agent access](grants.md)
+- [Limit what an agent spends](budgets.md)
 - [Approve the operations of an agent](operation-approval.md)
-- [Let an agent call a provider API](provider-api.md#let-an-agent-call-the-api)
+- [Connect an MCP client](bearer-bridge.md)
 - [Sign the requests of an agent](http-signatures.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
-- [Issue access tokens to an MCP client](bearer-bridge.md)
-- [Fetch client metadata over HTTPS](bearer-bridge.md#use-the-https-fetch)
 
-## CLIs and workloads
+## Connect CLIs and workloads
 
+- [Connect a CLI](cli.md)
+- [Issue credentials to workloads](workload.md)
 - [Open a local authority](local-authority.md)
-- [Call with a CLI credential](cli.md)
-- [Issue and manage workload credentials](workload.md)
 
-## Servers
+## Build the server
 
-- [Mount the HTTP binding](http-binding.md)
-- [Use the browser adapter](browser-adapter.md)
-- [Check and hold from a backend in another process](backend.md)
+- [Serve the routes of a site](http-binding.md)
+- [Call the site from a page](browser-adapter.md)
 - [Authorize an operation](authorization.md)
 - [Store the policy as data](policy.md)
-- [Answer the decisions of another service](authorization.md#decide-for-another-service)
+- [Check and hold from a backend in another process](backend.md)
+- [Commit a change with a proposal](transitions.md)
 - [Send security events to other services](events.md)
 - [Prove the audit log to an auditor](receipts.md)
-- [Commit a change with a proposal](transitions.md)
-- [Limit the work of a site](admission.md)
-- [Run several servers](servers.md)
-- [Check a host at its limits](host-limits.md)
-- [Run the core in a browser Worker and on mobile](portable-core.md)
+- [Test with the memory store](memory-binding.md)
 
-## Storage
+## Operate the site
 
 - [Choose a store](storage.md)
 - [Store a site in PostgreSQL](postgresql.md)
-- [Test with the memory store](memory-binding.md)
-- [Restore a store](restore.md)
-- [Move an authority to another store](export.md)
-- [Write a storage binding](storage-binding.md)
-
-## Keys and credentials
-
 - [Hold keys in custody](custody.md)
-- [Signature profiles](profiles.md)
-- [Issue and verify credentials](credential-format.md)
-- [Verify COSE and CWT artifacts](verification.md)
-- [Verify and sign JOSE tokens](jose.md)
-- [Issue, read, and check X.509 certificates](certificates.md)
-- [Refresh trust with snapshots](trust-snapshots.md)
+- [Run several servers](servers.md)
+- [Limit the work of a site](admission.md)
+- [Restore a store](restore.md)
+- [Move a site to another store](export.md)
 - [Retire a broken algorithm](algorithm-retirement.md)
 
-## Examples
+## Work with keys and credentials
+
+- [Choose a signature profile](profiles.md)
+- [Issue and verify credentials](credential-format.md)
+- [Refresh trust with snapshots](trust-snapshots.md)
+- [Verify and sign JOSE tokens](jose.md)
+- [Verify a COSE or CWT artifact](verification.md)
+- [Issue and check X.509 certificates](certificates.md)
+- [Run the core in a browser Worker and on mobile](portable-core.md)
+
+## Run an example
 
 - [Run the web example](web-example.md)
 - [Run the native CLI example](native-cli-example.md)
 - [Run the native agent example](native-agent-example.md)
 - [Run the operation approval example](operation-approval-example.md)
 
-## Reference
+## Look up a value
 
 - [Problem types](problems.md)
-- [Parser limits](parser-limits.md)
-- [Vocabulary](vocabulary.md)
+- [Name people, agents, actions, and resources](vocabulary.md)
+- [Limit untrusted input](parser-limits.md)
+
+## Work on rsauthnz
+
+- [Write a storage binding](storage-binding.md)
+- [Check a host at its limits](host-limits.md)
 - [Check the design models](design-models.md)
 - [Fuzz the parsers](fuzzing.md)
 - [Measure the library](measurement.md)
 
-## Tested platforms
+## Support
 
-The test suite passes on macOS 27 (aarch64), and on Ubuntu 26.04 (x86_64) with glibc and with musl.
-Other platforms, browsers, and providers have only the evidence that a page names.
+Use the toolchain in [rust-toolchain.toml](../../rust-toolchain.toml). rsauthnz needs a nightly, because it uses the features `random`
+and `allocator_ext`.
 
-## Nightly features
-
-Use the toolchain in [rust-toolchain.toml](../../rust-toolchain.toml).
-
-- `random` gives the core and the [native CLI](native-cli-example.md) the system source of randomness.
-- `allocator_ext` lets the [HTTPS fetch](bearer-bridge.md#use-the-https-fetch) use `Box::try_new` for each pending TCP connection.
-  If allocation fails, the fetch returns `None`.
+The test suite passes on macOS 27 (aarch64), and on Ubuntu 26.04 (x86_64) with glibc and with musl. Another platform, a browser, or a
+provider has only the evidence that its guide names.

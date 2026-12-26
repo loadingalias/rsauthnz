@@ -117,7 +117,7 @@ Tell the owner that these operations can still complete. After `until`, your app
 An action with a budget or an approval needs a commit. So these paths refuse it:
 
 - `routes.agent`, and `auth.agent_enforce` before the charge and the approval.
-- A [grant that a device checks offline](portable-core.md#check-a-grant-offline).
+- A [grant that a device checks offline](trust-snapshots.md#check-the-grant-of-an-agent-offline).
 - A JWT access token of the [OAuth client](bearer-bridge.md#select-the-format-of-the-tokens), and the introspection of a
   reference token.
 

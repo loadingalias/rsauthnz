@@ -18,6 +18,8 @@ HMAC algorithm, or a key in its header refuses.
 
 - `Kind::Access` is a JWT access token ([RFC 9068](https://www.rfc-editor.org/rfc/rfc9068)), `Kind::Jwt` is another JWT, and
   `Kind::Svid` is a SPIFFE JWT-SVID. For an SVID, give the trust domain as the issuer, such as `spiffe://prod.example`.
+- Keep one `Profile` for each issuer. Its keys remember an access token or an SVID that they verified, so the next check of the
+  same token does no signature work. The times still count at each check.
 - Read a claim of your own with `jwt.claim("name")`.
 - `profile.verify(token)` checks a JWS with another payload.
 - A `KeySet` keeps the keys of the issuer [fresh](trust-snapshots.md#refresh-the-key-set-of-an-outside-issuer).

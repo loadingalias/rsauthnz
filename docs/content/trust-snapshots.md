@@ -5,7 +5,7 @@ A verifier with no access to the store of the issuer keeps a signed snapshot of 
 the snapshot. [`rsauthnz::trust`](../../src/trust/mod.rs) gives the operations. rsauthnz starts no task and does no I/O:
 your application fetches the bytes.
 
-For the grant of one agent, see [Check a grant offline](portable-core.md#check-a-grant-offline).
+A device can also keep the [grant of one agent](#check-the-grant-of-an-agent-offline).
 
 ## Choose the times
 
@@ -80,6 +80,31 @@ A cloud or a SPIFFE trust domain publishes its keys as a JWK set. A `KeySet` ref
    than the retry time. Then verify the token again.
 
 A key that the issuer removes can verify until the set ends.
+
+## Check the grant of an agent offline
+
+A device with no connection to the site can check one agent with a signed snapshot of its grant.
+
+1. At the site, read the grant of the agent. Then sign and finish the draft [as above](#publish-a-snapshot):
+
+   ```rust
+   let grants = Grants::new(auth.authority().clone(), limits);
+   let draft = Draft::agent(&mut auth.store(), &grants, &owner, &agent, &root, auth.now()).await?;
+   ```
+
+2. On the device, make the profile with `.for_agent(owner, agent)`, and install the snapshot.
+3. Verify the credential of the agent, and its proof for a new challenge of the device. Then check the grant:
+
+   ```rust
+   let checked = trust.check_agent(&evidence, &audience, &action, &resource, &policy, clock())?;
+   ```
+
+Check the grant again before each part of a long answer. The result ends at `checked.end`. A revocation reaches the device
+with the next snapshot, and at the latest within the objective of its `Freshness`.
+
+The site alone can answer for a permission with a budget or an approval, so the check refuses with `OfflineError::Online`. A
+[policy that reads records](authorization.md#decide-from-records-of-the-store) and the grant of a child agent also refuse
+offline.
 
 ## When a refresh fails
 

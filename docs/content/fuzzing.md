@@ -1,131 +1,18 @@
 # Fuzz the parsers
 
-The fuzz targets of rsauthnz give hostile bytes to each parser that reads untrusted input, and check that each one
-refuses before expensive work. They live in `fuzz/`, a separate Cargo workspace with its own
-lock file. libFuzzer holds C++, so it stays out of each library closure.
+The targets in [`fuzz/fuzz_targets/`](../../fuzz/fuzz_targets) give hostile bytes to each parser of untrusted input. The first lines
+of each target name its parsers and its checks. A target fails on a panic, a report of AddressSanitizer, or one allocation of more
+than 16 MB. It also fails when an input that does not decode causes signature work.
 
-## The targets
-
-| Target | Entry points | What the target checks |
-| --- | --- | --- |
-| `cbor` | `cbor::decode`, `cbor::decode_prefix` | With the default limits and with [drawn limits](#drawn-limits): an input over `Limits::bytes` refuses, and each item that decodes encodes to the same bytes again, because the decoder takes only the deterministic encoding. An item that decodes within the drawn limits decodes within the defaults, and a refusal that names no limit is the same within the defaults |
-| `cose` | `cose::Key::decode`, `cose::Sign1::decode` and `Sign1::verify`, `cose::Profile::verify` | With drawn limits: an input over `Limits::bytes` refuses, and a decode or a limit that refuses does no signature work. A signature check runs only for a `Sign1` that decodes |
-| `credential` | `credential::Profile::verify` | With drawn limits: an artifact over `credential::MAX_BYTES` refuses with `Error::Size`, an artifact over `Limits::bytes` refuses, and a decode or a limit that refuses does no signature work |
-| `passkey` | `passkey::Response::parse`, `RelyingParty::verify`, `passkey::Assertion::parse` | A response over 64 KiB refuses |
-| `jose` | `jose::Profile::verify_jwt`, `jose::Profile::with_key_set` | A token over `jose::TOKEN_BYTES_MAX` refuses with `Error::Limit`. A key set over 128 KiB refuses |
-| `document` | `bridge::Document::parse` | A client metadata document over `bridge::DOCUMENT_BYTES_MAX` refuses with `DocumentError::Size`. Each input is also a client identifier |
-| `cache_control` | The `max_age` reader of the [HTTPS fetch](bearer-bridge.md#use-the-https-fetch) | A quoted extension cannot change the lifetime of a document. The reader also gets each input as a field value |
-| `federation` | `oidc::RelyingParty::install` | A statement over `jose::TOKEN_BYTES_MAX` refuses. The target signs JSON inputs at each position in a direct chain. |
-| `user_info` | `oidc::UserInfo::finish` | A body over `oidc::USER_INFO_BYTES_MAX` gives `Error::Claims`. A successful response gives only `Assertion::UserInfo` and no authentication time. |
-| `device` | `oidc::DeviceRequest::finish` | A device authorization reply over `oidc::DEVICE_RESPONSE_BYTES_MAX` refuses with `Error::Malformed`. Each input gets a committed device start. |
-| `logout` | `oidc::Issuer::verify_logout` | A form over `LOGOUT_BYTES_MAX` refuses. The target also signs JSON inputs to exercise the verified claims reader. |
-| `discovery` | `oidc::RelyingParty::install` | The first byte selects the document. A discovery document over `oidc::DISCOVERY_BYTES_MAX` refuses with `Error::Document`. A key set installs after a fixed discovery document, and a key set over 128 KiB refuses |
-| `callback` | `oidc::RelyingParty::callback` | A form over `oidc::CALLBACK_BYTES_MAX` refuses with `Error::Malformed`, for an issuer of plain responses and for an issuer of signed responses (JARM). The target also gives each input after the state of its login, and signs a JSON input as the claims of a signed response |
-| `token` | `oidc::Exchange::finish` | A body over `oidc::TOKEN_RESPONSE_BYTES_MAX` refuses with `Error::Token`, as the answer `200` and as the refusal `400` of a token request with a DPoP proof. The target also signs a JSON input as the claims of an ID token, after the nonce of its login |
-| `x509` | `x509::Certificate::parse`, `Certificate::verify`, `Certificate::timestamps` | An input over `CERTIFICATE_BYTES_MAX` refuses with `Error::Bytes`. A signature check runs only for a certificate that parses. A timestamp list with no trusted log gives no timestamp and does no signature work |
-| `session` | `session::Identifier::parse` | A cookie value of another length than `IDENTIFIER_CHARS` refuses |
-| `bootstrap` | `local::Bootstrap::parse` | No input panics |
-| `agent` | `agent::Enrollment::parse`, `agent::Finish::parse`, `agent::Rotation::parse`, `agent::Loopback::parse` | A body over `agent::BODY_BYTES_MAX` and an address over `agent::LOOPBACK_BYTES_MAX` refuse |
-| `recovery` | `recovery::Code::parse` | A text of more than 64 bytes, or with another number of digits than 32 outside the hyphens and spaces, refuses |
-| `text` | `text::check` | No text panics: each run of the NFD form of a text that the check admits fits its fixed buffer |
-| `export` | `export::Importer::read`, `Importer::finish` | With drawn limits: no item past `Limits::bytes` and 16 KiB more reads. Each write that the import waits for lands. The import pins the key of the seed, so the seed reaches the check of its manifest |
-| `httpsig` | `httpsig::Profile::verify` | With drawn limits: a `Signature-Input` over `Limits::bytes` refuses with `Error::Field`, and no request verifies. The input gives the values of `Signature-Input`, `Signature`, `Content-Digest`, and `Agent-Credential`, and then the body, with a zero byte after each value |
-| `receipt` | `receipt::Verifier::receipt`, `Verifier::checkpoint` | No input gives another record, place, or checkpoint than the stored ones of `tests/receipt/` |
-| `postgres` | `rspostgres::Engine::receive` | The first byte selects the start and the split of the rest: the messages of the startup, or the replies to queries after a valid SCRAM exchange. No input panics, and a result holds at most `Limits::rows_max` rows |
-
-A signature check charges its `SignatureBudget` before its work ([Bound the signature
-checks](verification.md#bound-the-signature-checks)). Thus a budget that still has each check shows that no signature
-work ran, and the targets read it from outside the crate.
-
-Each target also fails on a panic, on a report of AddressSanitizer, and on one allocation of more than 16 MB. The
-JSON reader and base64url are rscodec's, and rscodec fuzzes them. The `passkey`, `jose`, and `session` targets give
-their input to the core entry points that call them.
-
-The `callback` and `token` targets start one login on the memory binding of `rsauthnz-conformance`, and each input
-uses that login. Each target stops at its start if a seed with valid claims does not pass. The `token` target reads no
-access token and no refresh token: only an API sign-in of `Auth` keeps them.
-
-## Drawn limits
-
-A fuzzer reaches a limit only with an input that passes it, and in a short run libFuzzer makes no input of 64 KiB. So
-`cbor`, `cose`, `credential`, `export`, and `httpsig` take their limits from the last 8 bytes of each input, as the `FuzzedDataProvider` of
-libFuzzer takes its parameters from the end, and give the bytes before them to the parser:
-
-| Bytes | Limit | Range |
-| --- | --- | --- |
-| 1–2 | `bytes`, little-endian | 0 to 65,535 |
-| 3 | `depth` | 0 to 16 |
-| 4–5 | `items`, little-endian | 0 to 1,024 |
-| 6 | `map_keys` | 0 to 64 |
-| 7–8 | `string_bytes`, little-endian | 0 to 16,384 |
-
-Each limit is at most its default, so a short input passes each one. A run of 3 minutes reached the refusal of each
-limit of the decoder.
-The production limit checks read these values as they read the defaults. `rsauthnz_fuzz::drawn` in `fuzz/src/lib.rs`
-reads them. Eight `0xff` bytes give the default limits, with 65,535 for `bytes`. The other targets use the default
-limits.
-
-The `passkey` and `jose` targets read JSON with fixed bounds: 64 KiB for a passkey response, 16 KiB
-(`jose::TOKEN_BYTES_MAX`) for a token, and 128 KiB for a key set. A drawn limit cannot change a fixed bound, so the
-tests of the crate check these bounds in each run. `a_response_over_64_kib_refuses` and
-`a_key_set_over_128_kib_refuses` read a text at the bound and one byte past it.
-`a_signing_input_gives_only_tokens_that_verify` and `a_header_that_does_not_match_its_profile_refuses` verify a token
-one byte under the bound and refuse one a byte over it.
-
-## Seed a byte limit
-
-The provider targets also read with fixed bounds. A campaign of these targets starts from each seed of this table
-with spaces after it, up to its bound and to one byte past it:
-
-| Seed | Bound | Bytes at the bound |
-| --- | --- | --- |
-| `discovery/discovery` | `oidc::DISCOVERY_BYTES_MAX`, after the byte that selects the document | 65,537 |
-| `discovery/key-set` | 128 KiB for a key set, after the byte that selects the document | 131,073 |
-| `jose/jwt` | `jose::TOKEN_BYTES_MAX` | 16,384 |
-| `jose/key-set` | 128 KiB for a key set | 131,072 |
-| `callback/code` | `oidc::CALLBACK_BYTES_MAX` | 17,408 |
-| `token/response` | `oidc::TOKEN_RESPONSE_BYTES_MAX` | 32,768 |
-| `user_info/response` | `oidc::USER_INFO_BYTES_MAX` | 16,384 |
-| `device/response` | `oidc::DEVICE_RESPONSE_BYTES_MAX` | 8,192 |
-| `logout/event` | `oidc::LOGOUT_BYTES_MAX` | 16,397 |
-| `federation/leaf` | `jose::TOKEN_BYTES_MAX` | 16,384 |
-
-JSON allows spaces after its value, so the discovery document, key sets, user response, device response and token response still parse at
-their bound. Each other seed refuses for its form at its bound. Each seed refuses for its length one byte past its
-bound, and its target fails if it does not.
-
-Make the seeds in the corpus directories, which Git ignores:
-
-```sh
-pad() { cat "fuzz/seeds/$1"; head -c "$(($2 - $(wc -c <"fuzz/seeds/$1")))" /dev/zero | tr '\0' ' '; }
-for seed in discovery/discovery:65537 discovery/key-set:131073 jose/jwt:16384 jose/key-set:131072 \
-  callback/code:17408 token/response:32768 user_info/response:16384 device/response:8192 logout/event:16397 federation/leaf:16384; do
-  name="${seed%:*}" bytes="${seed#*:}"
-  mkdir -p "fuzz/corpus/${name%/*}"
-  pad "$name" "$bytes" >"fuzz/corpus/${name%/*}/at-bound-${name#*/}"
-  pad "$name" "$((bytes + 1))" >"fuzz/corpus/${name%/*}/past-bound-${name#*/}"
-done
-```
-
-Then [run each target](#run-a-target) with `-max_len=131074`: one byte past the longest bound, with its first byte.
-
-## Before you start
-
-- The toolchain of `rust-toolchain.toml`, a nightly. cargo-fuzz needs one.
-- cargo-fuzz 0.13.2. `machine update all` installs it.
-- The host target. cargo-fuzz builds for the target of its own build, which can be another one, such as
-  `x86_64-apple-darwin` on an aarch64 Mac. Give the host target to each command: `rustc -vV` names it as `host`.
+A campaign is a heavy check. Run one only for a named risk, and with the approval of the owner. `cargo xtask check` lints the targets
+and builds no C++.
 
 ## Run a target
 
-1. Build the targets:
+You need cargo-fuzz 0.13.2. Give the target of your computer to each command, which `rustc -vV` names as `host`. cargo-fuzz can
+select another one.
 
-   ```sh
-   cargo fuzz build --target aarch64-apple-darwin
-   ```
-
-2. Make the corpus directory of the target, and run the target for 3 minutes, from its seeds. libFuzzer refuses a
-   corpus directory that does not exist:
+1. Run the target for 3 minutes from its seeds:
 
    ```sh
    mkdir -p fuzz/corpus/x509
@@ -133,62 +20,38 @@ Then [run each target](#run-a-target) with `-max_len=131074`: one byte past the 
      -max_total_time=180 -max_len=70000 -malloc_limit_mb=16 -timeout=10
    ```
 
-   libFuzzer writes the new inputs to the first directory, `fuzz/corpus/<target>`, which Git ignores. The seeds in
-   `fuzz/seeds/<target>` stay as they are. `-max_len=70000` lets an input pass each byte limit of 64 KiB. libFuzzer
-   grows each input from the seeds, so a run of 3 minutes passes such a limit only with [drawn limits](#drawn-limits).
-
-3. A run that ends at its time with no finding prints `Done` and its statistics. A finding stops the run, and
-   libFuzzer writes its input to `fuzz/artifacts/<target>/`, which Git ignores. Run the target again with that file
-   to reproduce it:
+   A run with no finding prints `Done` and its statistics. New inputs go to `fuzz/corpus/`, which Git ignores.
+2. A finding stops the run, and libFuzzer writes its input to `fuzz/artifacts/<target>/`. Run it again with that file:
 
    ```sh
    cargo fuzz run --target aarch64-apple-darwin x509 fuzz/artifacts/x509/crash-<digest>
    ```
 
-A finding is a defect of the parser that it names. Fix it in the parser, and add a regression test with the input in
-the main workspace, next to the tests of that parser.
+3. Correct the defect in the parser, and add a regression test with the input beside the tests of that parser.
 
-The build keeps the overflow checks and the debug assertions on, as each profile of the main workspace does.
-`cargo xtask check` formats and lints the targets without the libFuzzer link, so it builds no C++, and an API change
-cannot break a target with no notice. A campaign is a heavy check: run one only for a named risk, and with the
-approval of the owner.
+## Reach the limits
 
-## The seeds
+A short run makes no input of 64 KiB, so it does not reach a limit by itself:
 
-| Directory | Seeds |
-| --- | --- |
-| `cbor` | Small items: integers, an array, a map, a tag, floats, strings, and nested arrays. Also the credential and the COSE key of `cose`. Each seed of `cbor`, `cose`, `credential`, `export`, and `httpsig` ends with eight `0xff` bytes: the default [drawn limits](#drawn-limits) |
-| `cose`, `credential` | A credential of the credential format, from `credential::Draft` and its commit, and a `COSE_Key`. The Ed25519 key of the secret `[1; 32]` signed the credential; `fuzz/src/lib.rs` holds its public key |
-| `jose` | A JWT from `jose::signing_input` and `jose::compact`, signed by the same key, and a JWK set of the key |
-| `document` | A client metadata document with no client authentication, and one of `private_key_jwt` with an Ed25519 key in `jwks` |
-| `cache_control` | A quoted extension with an escaped quote, commas and a second `max-age` inside the quotes |
-| `federation` | A provider configuration, anchor configuration and delegation with [federation policy](provider-sign-in.md#use-federation-trust) |
-| `user_info` | An [OAuth user response](provider-sign-in.md#drive-the-engine-yourself) with a numeric ID, a login name and an email address |
-| `device` | A [device authorization reply](provider-sign-in.md#sign-in-without-a-browser-on-the-device) with a verification address, two codes, lifetime and polling interval |
-| `logout` | A [back-channel logout](provider-sign-in.md#accept-a-signed-logout) event for a provider session ID |
-| `discovery` | A discovery document of one issuer that names EdDSA, and the JWK set of `jose` after it |
-| `callback` | A form with a code and its issuer, a form with an error of the provider, and the claims of a signed response. The target adds the state of its login to each one |
-| `token` | The claims of an ID token, to which the target adds the nonce of its login. Also a token response with the JWT of `jose`, and a `use_dpop_nonce` refusal |
-| `passkey` | The registration of the ES256 case of WebAuthn Level 3, section 16.2, and an assertion of the same credential |
-| `x509` | The five OpenSSL certificates and the three Sigstore certificates of `tests/x509/`, and the two composite certificates of the LAMPS draft |
-| `session`, `bootstrap` | One identifier and one bootstrap value in their forms |
-| `recovery` | One recovery code in its text form |
-| `agent` | One enrollment body with a loopback address, and one finish body with a redirect code |
-| `text` | Text in NFC of several scripts, and "ᾂ" with 27 combining acute accents: a run of 30 non-starters in the NFKD form, which fills the fixed buffer |
-| `export` | One export stream of a site with one passkey and one session, two sealed custody keys, and a key that stays behind, and the default drawn limits. `rsauthnz_fuzz::EXPORT` is the fingerprint of the key that signed its manifest |
-| `httpsig` | One signed request of the profile with the credential of `credential` and the body `{}`, and the default drawn limits. Its signature is 64 zero bytes, so it does not verify |
-| `receipt` | The receipt and the checkpoint of `tests/receipt/` |
-| `postgres` | The replies to a query with one row and a conflict after a valid SCRAM exchange, the SCRAM messages of a server, and a FATAL error of the startup |
+- `cbor`, `cose`, `credential`, `export`, and `httpsig` take their limits from the last 8 bytes of the input
+  ([`drawn`](../../fuzz/src/lib.rs)). Thus a short input reaches each limit. End a new seed of these targets with eight `0xff` bytes,
+  which give the default limits.
+- For the targets with a fixed limit, make two inputs from a seed: one at the limit, and one a byte over it. Then run each target
+  with `-max_len=131074`:
 
-## Campaign record
+  ```sh
+  pad() { cat "fuzz/seeds/$1"; head -c "$(($2 - $(wc -c <"fuzz/seeds/$1")))" /dev/zero | tr '\0' ' '; }
+  for seed in discovery/discovery:65537 discovery/key-set:131073 jose/jwt:16384 jose/key-set:131072 \
+    callback/code:17408 token/response:32768 user_info/response:16384 device/response:8192 logout/event:16397 federation/leaf:16384; do
+    name="${seed%:*}" bytes="${seed#*:}"
+    mkdir -p "fuzz/corpus/${name%/*}"
+    pad "$name" "$bytes" >"fuzz/corpus/${name%/*}/at-bound-${name#*/}"
+    pad "$name" "$((bytes + 1))" >"fuzz/corpus/${name%/*}/past-bound-${name#*/}"
+  done
+  ```
 
-The named risk is a hostile input that allocates, runs signature work, or panics before it refuses. The budget is 3
-minutes for each target. A campaign stops at the end of the budget or at the first finding.
+## The last campaign
 
-The last campaign ran on 2026-12-20 on rsauthnz `1cbc175`, with AddressSanitizer, on one EC2 c8g.4xlarge (aarch64, Ubuntu
-26.04.1). Each target started from its seeds and from the seeds of [Seed a byte limit](#seed-a-byte-limit), with
-`-max_len=131074` and `-len_control=0`. Each target ran between 218,613 (`device`) and 7,993,707 (`bootstrap`) inputs. No
-target found a crash, a leak, an assertion failure, an allocation of more than 16 MB, or an input that ran for 10
-seconds.
-
-No campaign has run `cache_control` or `receipt`.
+On 2026-12-20, each target ran for 3 minutes on rsauthnz `1cbc175`, with these inputs and `-len_control=0`, on one EC2 c8g.4xlarge
+(aarch64, Ubuntu 26.04.1). Each one ran between 218,613 (`device`) and 7,993,707 (`bootstrap`) inputs, with no finding. No campaign
+has run `cache_control` or `receipt`.
