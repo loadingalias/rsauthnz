@@ -17,7 +17,7 @@ use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{self, driver};
 use rsauthnz::store::{
     Capacity, Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Reclaim,
-    Record, Sequence, Size, Store,
+    Record, Restore, Sequence, Size, Store,
 };
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -193,6 +193,8 @@ impl Store for Broken {
         match self.defect {
             Defect::NoShare => declaration.signatures = Memory::new(Schedule::None).declaration().signatures,
             Defect::SmallCommit => declaration.commit_items_max = declaration.commit_items_max.strict_add(1),
+            // With a journal, the driver refuses the second use of a bootstrap value before the commit.
+            Defect::NoAtomicCheck => declaration.restore = Restore::Unsupported,
             _ => {}
         }
         declaration
