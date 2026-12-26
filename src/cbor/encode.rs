@@ -7,6 +7,9 @@ use super::float::{self, DOUBLE, HALF, SINGLE};
 use super::{Error, Value};
 use crate::limits::{Limit, Limits};
 
+/// The first capacity of a buffer. Most forms of this crate fit in it, so each one takes one allocation.
+const START_BYTES: usize = 256;
+
 /// Encodes `value` in the deterministic encoding of RFC 8949 section 4.2.1, within `limits`. It writes each map in
 /// increasing bytewise order of the key encodings, whatever the order of the entries in `value`. [`super::decode`]
 /// accepts the result and gives an equal value.
@@ -30,7 +33,7 @@ pub fn encode(value: &Value<'_>, limits: Limits) -> Result<Vec<u8>, Error> {
         bytes: 0,
     };
     encoder.admit(1)?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(START_BYTES);
     encoder.write(value, 0, &mut out)?;
     Ok(out)
 }
@@ -174,7 +177,7 @@ impl Encoder {
         (entries.len() <= self.limits.map_keys).ok_or(Error::Limit(Limit::MapKeys))?;
         self.admit(entries.len().checked_mul(2).ok_or(Error::Limit(Limit::Items))?)?;
         self.head(out, 5, entries.len() as u64)?;
-        let mut encoded = Vec::new();
+        let mut encoded = Vec::with_capacity(START_BYTES);
         // The start of each entry in `encoded`, the end of its key, and the end of its value.
         let mut spans = Vec::with_capacity(entries.len());
         for (key, value) in entries {
