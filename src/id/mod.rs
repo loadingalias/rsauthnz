@@ -34,6 +34,7 @@ use core::marker::PhantomData;
 pub use version::{AuthorityVersion, VersionError};
 
 use crate::cbor::Value;
+use crate::transition::{Recover, Recovery};
 
 /// The most bytes in a namespace.
 pub const MAX_NAMESPACE: usize = 64;
@@ -267,6 +268,13 @@ impl fmt::Display for IdError {
 }
 
 impl core::error::Error for IdError {}
+
+impl Recover for IdError {
+    /// Refuse the request: its text is not an identifier.
+    fn recovery(&self) -> Recovery {
+        Recovery::Refuse
+    }
+}
 
 pub(crate) fn is_namespace(namespace: &str) -> bool {
     (1..=MAX_NAMESPACE).contains(&namespace.len())

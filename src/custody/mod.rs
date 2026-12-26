@@ -764,11 +764,11 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 impl Recover for Error {
-    /// [`Recovery::Restart`] for a custody that cannot serve now, and [`Recovery::Refuse`] for each other refusal: the
+    /// [`Recovery::Wait`] for a custody that cannot serve now, and [`Recovery::Refuse`] for each other refusal: the
     /// same request refuses again until the host changes the custody or the key.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Unavailable => Recovery::Restart,
+            Self::Unavailable => Recovery::Wait,
             _ => Recovery::Refuse,
         }
     }

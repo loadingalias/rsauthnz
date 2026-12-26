@@ -1378,14 +1378,14 @@ fn a_start_refuses_a_store_of_another_revision_and_changes_nothing() {
     assert_eq!(left.instance, double.instance);
 }
 
-/// A client starts an operation again only when the driver can serve it later: after a full queue, before a start, and
-/// as the refusal of the proposal gives it. Each other refusal of the driver stays until the operator acts, so the
-/// client refuses, and does not send the request again in a loop.
+/// A client waits and sends a request again only when the driver can serve it later: after a full queue, and before a
+/// start. The refusal of a proposal gives its own recovery. Each other refusal of the driver stays until the operator
+/// acts, so the client refuses, and does not send the request again in a loop.
 #[test]
-fn a_driver_refusal_restarts_only_when_the_driver_can_serve_the_operation_later() {
+fn a_driver_refusal_waits_only_when_the_driver_can_serve_the_operation_later() {
     for (error, recovery) in [
-        (Error::Full, Recovery::Restart),
-        (Error::Down, Recovery::Restart),
+        (Error::Full, Recovery::Wait),
+        (Error::Down, Recovery::Wait),
         (Error::Transition(transition::Error::Changed), Recovery::Restart),
         (Error::Transition(transition::Error::Reuse), Recovery::Refuse),
         (Error::RecordBytes, Recovery::Refuse),

@@ -38,7 +38,7 @@ use rsauthnz::approval::{OWNER_PENDING_MAX, PENDING_MAX};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
-use support::{Owner, WEEK, member};
+use support::{Owner, WEEK, member, payments};
 
 /// The most time of the 99th percentile of a refusal over the share, and of an approval of another owner during a
 /// flood. Each run declares its bound before it starts.
@@ -178,12 +178,11 @@ impl World {
         host.advance(10);
         let passkey = |seed| Passkey::new(Algorithm::Es256, -7, seed);
         let mut attacker = Owner::sign_up(&host.bank, &router, "attacker", passkey(1)).await;
-        let deadline = host.seconds() + 4 * WEEK;
+        let grant = payments(host.seconds() + 4 * WEEK, 50_000, 10_000);
         let (address, clock) = (host.address, &host.clock);
         let attacker_directory = host.directory.join("attacker");
-        let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock));
+        let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock), &grant);
         let mut attacker_agent = attacker_agent.await;
-        attacker.grant(&router, deadline, 50_000, 10_000).await;
         // An owner holds at most `OWNER_PENDING_MAX` pending instances, and an agent at most `PENDING_MAX`, so each
         // tenant owner pairs one agent for each `PENDING_MAX` of its instances.
         let mut tenants = Vec::with_capacity(instances.div_ceil(OWNER_PENDING_MAX));
@@ -196,9 +195,8 @@ impl World {
             let tenant = &mut tenants[index * PENDING_MAX / OWNER_PENDING_MAX];
             let directory = host.directory.join(format!("tenant-agent-{index}"));
             let seed = 40 + u8::try_from(index).expect("at most 215 agents of the tenants");
-            let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock));
+            let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock), &grant);
             tenant_agents.push(agent.await);
-            tenant.grant(&router, deadline, 50_000, 10_000).await;
         }
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         host.advance(60);
@@ -375,12 +373,10 @@ async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit()
     let passkey = Passkey::new(Algorithm::Es256, -7, 1);
     let mut owner = Owner::sign_up(&host.bank, &router, "owner", passkey).await;
     let directory = host.directory.join("agent");
-    let first = owner.pair(&router, host.address, &directory, 2, Arc::clone(&host.clock));
-    let mut payers = vec![first.await];
     // A budget that the run cannot spend, and a threshold over each payment.
-    owner
-        .grant(&router, host.seconds() + 4 * WEEK, 1_000_000_000, 10_000)
-        .await;
+    let grant = payments(host.seconds() + 4 * WEEK, 1_000_000_000, 10_000);
+    let first = owner.pair(&router, host.address, &directory, 2, Arc::clone(&host.clock), &grant);
+    let mut payers = vec![first.await];
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     host.advance(60);
     // Each other process of the agent has the key and the identity in the directory of the agent, and its own

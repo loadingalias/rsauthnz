@@ -3424,7 +3424,8 @@ impl Recover for Error {
             | Self::Trust(_)
             | Self::Unsupported(_)
             | Self::Requested => Recovery::Refuse,
-            Self::LogoutPending | Self::Refreshing => Recovery::Restart,
+            Self::LogoutPending => Recovery::Restart,
+            Self::Refreshing => Recovery::Wait,
             Self::AnswerUnknown => Recovery::Lookup,
             Self::Custody(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),

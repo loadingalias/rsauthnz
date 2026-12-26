@@ -68,7 +68,7 @@ async fn main() -> Result<(), Error> {
     match command {
         Command::Pair(code) => {
             Agent::pair(&directory, client, &code, random, clock).await?;
-            println!("Paired. Allow payments on the page of the bank, then run `pay`.");
+            println!("Paired. Run `pay` to send a payment.");
         }
         Command::Pay(payment) => {
             let mut agent = Agent::open(&directory, client, random, clock).await?;

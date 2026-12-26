@@ -173,7 +173,7 @@ impl Backend {
     /// # Errors
     ///
     /// [`Problem::RefreshAssertion`] for no assertion or an ended one: the browser adapter refreshes it, and sends the
-    /// request once more. [`Problem::Busy`] before the first keys, and for an assertion of a key that did not come yet. A
+    /// request once more. [`Recovery::Wait`] before the first keys, and for an assertion of a key that did not come yet. A
     /// refusal for each other assertion.
     pub async fn assertion(&self, headers: &HeaderMap) -> Result<Checked, Problem> {
         if self.due() {
@@ -182,17 +182,22 @@ impl Backend {
                 _ => None,
             };
             // The call holds no lock.
-            if let Ok(keys) = self.call(vec![Value::Text("keys")], Problem::Busy, read).await {
+            if let Ok(keys) = self
+                .call(vec![Value::Text("keys")], Problem::Recovery(Recovery::Wait), read)
+                .await
+            {
                 self.state().keys = Some(keys);
             }
         }
         let (now, state) = ((self.clock)(), self.state());
-        let keys = state.keys.as_ref().ok_or(Problem::Busy)?;
+        let keys = state.keys.as_ref().ok_or(Problem::Recovery(Recovery::Wait))?;
         self.site
             .assertion(headers, keys, now)
             .map_err(|problem| match problem {
                 // The set that did not come can have the key of this assertion.
-                Problem::Refusal(_) if now.latest().is_ok_and(|latest| latest >= keys.refresh_at()) => Problem::Busy,
+                Problem::Refusal(_) if now.latest().is_ok_and(|latest| latest >= keys.refresh_at()) => {
+                    Problem::Recovery(Recovery::Wait)
+                }
                 problem => problem,
             })
     }
@@ -205,7 +210,7 @@ impl Backend {
     ///
     /// # Errors
     ///
-    /// The errors of [`Routes::agent`](crate::Routes::agent), and [`Problem::Busy`] for no complete answer: the agent
+    /// The errors of [`Routes::agent`](crate::Routes::agent), and [`Recovery::Wait`] for no complete answer: the agent
     /// signs a new request later.
     pub async fn agent<B: SignedBody>(
         &self,
@@ -215,7 +220,7 @@ impl Backend {
     ) -> Result<Caller, Problem> {
         let digest = request.body().covered().digest();
         let call = forward("agent", request, &digest, action, resource);
-        self.call(call, Problem::Busy, caller).await
+        self.call(call, Problem::Recovery(Recovery::Wait), caller).await
     }
 
     /// The agent of [`Self::agent`], also for an action that the owner limits. Use it for a request that comes before its
@@ -234,7 +239,7 @@ impl Backend {
     ) -> Result<Caller, Problem> {
         let digest = request.body().covered().digest();
         let call = forward("agent_limited", request, &digest, action, resource);
-        self.call(call, Problem::Busy, caller).await
+        self.call(call, Problem::Recovery(Recovery::Wait), caller).await
     }
 
     /// The hold of `cost` in the smallest step of `unit` for `operation`, which `request` of an agent asks for with
@@ -351,7 +356,7 @@ impl Backend {
             &mut random,
         );
         let proof = proof.await.map_err(|error| match error {
-            credential::Error::Custody(custody::Error::Unavailable) => Problem::Busy,
+            credential::Error::Custody(custody::Error::Unavailable) => Problem::Recovery(Recovery::Wait),
             _ => Problem::Backend,
         })?;
         let body = encode([credential, &proof, &call].map(|part| Value::Bytes(part)).into())?;

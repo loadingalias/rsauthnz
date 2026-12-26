@@ -1596,14 +1596,13 @@ crate::store::converts! {
 }
 
 impl Recover for Error {
-    /// The recovery of the proposal after [`Error::Transition`], and of the driver after [`Error::Driver`]. Propose
-    /// again after [`Error::Floor`]. Refuse each other request: it refuses again until the owner, the policy, or the
-    /// window changes.
+    /// The recovery of the proposal after [`Error::Transition`], and of the driver after [`Error::Driver`]. Wait after
+    /// [`Error::Floor`]. Refuse each other request: it refuses again until the owner, the policy, or the window changes.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
-            Self::Floor => Recovery::Restart,
+            Self::Floor => Recovery::Wait,
             _ => Recovery::Refuse,
         }
     }

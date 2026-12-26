@@ -1830,11 +1830,13 @@ crate::store::converts! {
 }
 
 impl<E> Recover for Error<E> {
-    /// [`Recovery::Restart`] for an overload, an early sign-in, a failed read, and a custody that cannot serve now, the
-    /// recovery of the cause of each refusal of an operation, and [`Recovery::Refuse`] for a value of the host.
+    /// [`Recovery::Wait`] for an overload, an early sign-in, and a failed read, [`Recovery::SignIn`] for a session that
+    /// does not serve, the recovery of the cause of each refusal of an operation, and [`Recovery::Refuse`] for a value
+    /// of the host.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Overload | Self::Early(_) | Self::Trust(_) | Self::Store(_) => Recovery::Restart,
+            Self::Overload | Self::Early(_) | Self::Trust(_) | Self::Store(_) => Recovery::Wait,
+            Self::SignedOut => Recovery::SignIn,
             Self::Clock
             | Self::Random
             | Self::Fork
@@ -1847,7 +1849,6 @@ impl<E> Recover for Error<E> {
             | Self::NoBridge
             | Self::Workload
             | Self::Credential(_)
-            | Self::SignedOut
             | Self::Export(_)
             | Self::Profile(_) => Recovery::Refuse,
             Self::Custody(error) => error.recovery(),

@@ -230,7 +230,7 @@ fn a_new_budget_starts_after_the_replay_floor_of_a_restore() {
     // The floor is at 102: the estimate of the restore and twice its bound.
     let early = grantor.propose(&fresh, &[pay(100, Window::Grant)], time(7200), 103);
     assert_eq!(early.as_ref().err(), Some(&Error::Floor));
-    assert_eq!(Error::Floor.recovery(), Recovery::Restart);
+    assert_eq!(Error::Floor.recovery(), Recovery::Wait);
     grantor.issue(&fresh, &[pay(100, Window::Grant)], time(7200), 104);
     let scope = grantor.charged(100, 105).expect("a charge");
     assert!(matches!(grantor.paid(&scope, "pay-1", 105), Outcome::Accepted(_)));

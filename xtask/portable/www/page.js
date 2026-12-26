@@ -82,7 +82,7 @@ async function fedcm() {
       paths.push(path);
       if (path === finish) {
         posted = init.method === "POST" && init.headers["Content-Type"] === "application/jwt"
-          && init.body === "signed" && init.redirect === "error" && init.credentials === "same-origin";
+          && init.body === "signed" && init.redirect === "error" && new Request(path, init).credentials === "same-origin";
         return new Response('{"recovery":"restart"}', { status: 409 });
       }
       const provider = { configURL: issuer + "/config", clientId: "app", params: { nonce: "once" } };

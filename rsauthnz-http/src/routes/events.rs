@@ -21,7 +21,7 @@ use rsauthnz::event::{
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Kind, Profile::Rfc8259, Slot, Value};
 
-use super::{Answer, BODY_BYTES_MAX, Routes, parameter, problem, reply, status, text, texts};
+use super::{Answer, BODY_BYTES_MAX, Routes, parameter, reply, status, text, texts};
 use crate::bridge::bearer_token;
 use crate::{json as json_reply, machine_json};
 
@@ -138,7 +138,7 @@ fn asked(body: &[u8]) -> Result<Asked, json::Error> {
 /// The answer to a request that an [`Auth`](rsauthnz::auth::Auth) refused.
 fn refused<E>(error: auth::Error<E>) -> Answer {
     let auth::Error::Event(error) = error else {
-        return Err(problem(error));
+        return Err(error.into());
     };
     Ok(status(match error {
         Error::Config => StatusCode::BAD_REQUEST,

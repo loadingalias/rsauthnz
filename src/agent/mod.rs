@@ -2049,7 +2049,8 @@ crate::store::converts! {
 }
 
 impl Recover for Error {
-    /// Make a new request, or read the current state again, when the enrollment request changes.
+    /// Make a new request, or read the current state again, when the enrollment request changes. Wait for the key set of
+    /// a platform.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Request | Self::Expired | Self::Locked | Self::Approved | Self::Offer => Recovery::Restart,
@@ -2069,7 +2070,6 @@ impl Recover for Error {
             | Self::Keyless
             | Self::Record
             | Self::Time(_)
-            | Self::Trust(_)
             | Self::Token(_)
             | Self::Credential(_)
             | Self::Admission
@@ -2077,6 +2077,7 @@ impl Recover for Error {
             | Self::Reason
             | Self::Wider => Recovery::Refuse,
             Self::Children => Recovery::Restart,
+            Self::Trust(_) => Recovery::Wait,
         }
     }
 }

@@ -29,13 +29,13 @@ use rsauthnz::cbor::Value;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::event::Receiver;
-use rsauthnz::id::{Action, AuthorityVersion, Id, OperationType, Resource};
+use rsauthnz::id::{AuthorityVersion, Id, OperationType};
 use rsauthnz::store::Capacity;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_http::routes::{self, BODY_BYTES_MAX};
+use rsauthnz_http::routes::BODY_BYTES_MAX;
 use rsauthnz_http::{Problem, Routes, machine_json};
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
@@ -324,18 +324,17 @@ impl Bank {
         let instance = instance.as_deref().map(InstanceId::parse).transpose()?;
         let auth = self.routes.auth();
         let (namespace, value, version) = PAYMENT;
-        let declared = auth.operation_type(&Id::new(namespace, value).map_err(|_| refuse())?, version)?;
+        let declared = auth.operation_type(&Id::new(namespace, value)?, version)?;
         let operation = payment.operation(declared)?;
-        let action: Id<Action> = Id::new(SEND.0, SEND.1).map_err(|_| refuse())?;
-        let resource: Id<Resource> = Id::new(ACCOUNT.0, ACCOUNT.1).map_err(|_| refuse())?;
+        let (action, resource) = (Id::new(SEND.0, SEND.1)?, Id::new(ACCOUNT.0, ACCOUNT.1)?);
         let mut scope = self.routes.agent_limited(&request, &action, &resource).await?;
         // The cost is the amount of the payment that executes, never a claim of the agent.
         let (unit, cents) = operation.cost().ok_or_else(refuse)?;
-        auth.charge(&mut scope, unit, cents).await.map_err(routes::problem)?;
+        auth.charge(&mut scope, unit, cents).await?;
         match instance {
             Some(instance) => {
                 let consume = auth.approval_consume(&mut scope, &instance, &operation);
-                consume.await.map_err(routes::problem)?;
+                consume.await?;
             }
             None if scope.needs_approval() => return self.ask(&scope, &operation).await,
             None => {}
@@ -344,10 +343,8 @@ impl Bank {
         let id = OperationId::new(&[b"payment:".as_slice(), &payment.id.0].concat())?;
         let now = auth.now();
         let proposal = scope.propose(id, Value::Bytes(operation.form()), now)?;
-        let mut slot = auth.slot().await.map_err(routes::problem)?;
-        slot.commit(proposal, Plan::default(), now)
-            .await
-            .map_err(routes::problem)?;
+        let mut slot = auth.slot().await?;
+        slot.commit(proposal, Plan::default(), now).await?;
         let paid = format!(
             r#"{{"paid":{{"amount":"{}","payee":"{}"}}}}"#,
             payment.amount(),
@@ -360,7 +357,7 @@ impl Bank {
     /// for the owner, and `202` with `{"instance","expires","page"}`, the address of its approval page.
     async fn ask(&self, scope: &Granted, operation: &Operation) -> Result<Response<Vec<u8>>, Problem> {
         let auth = self.routes.auth();
-        let instance = auth.approval_request(scope, operation).await.map_err(routes::problem)?;
+        let instance = auth.approval_request(scope, operation).await?;
         let id = instance.id.text();
         // The identity is base64url and the address is the configured one, so the body needs no escape.
         let asked = format!(

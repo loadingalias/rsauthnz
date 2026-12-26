@@ -721,6 +721,26 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(scope)
     }
 
+    /// The use of `scope` for `action` on `resource` now ([`Granted::enforce`]). Call it before each part of a long
+    /// response: a revocation, a change of the grant, or a lost permission of the owner refuses the next part.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Granted::enforce`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy, and [`Error::Grant`] for each refusal of the use.
+    pub async fn agent_enforce(
+        &self,
+        scope: &Granted,
+        action: &Id<Action>,
+        resource: &Id<Resource>,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        let policy = &*self.authorization().await?;
+        Ok(scope
+            .enforce(&mut self.store(), action, resource, policy, self.now())
+            .await?)
+    }
+
     /// Records the use of `scope` at `now` for the active-access page, at most once in each window. The record gives no
     /// authority, so it refuses no request, and it takes only a free driver: a caller can hold a slot of the pool.
     async fn record_use(&self, scope: &Granted, now: Reading) {

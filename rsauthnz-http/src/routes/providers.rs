@@ -12,7 +12,7 @@ use rsauthnz::transition::Recovery;
 use rscodec::base64::Profile::Url;
 use rscodec::json;
 
-use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, problem, refuse, reply};
+use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, refuse, reply};
 use crate::response::NO_STORE;
 use crate::{CookieName, Error, Problem, Refusal, one};
 
@@ -134,8 +134,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let url = format!("{}/{target}", issuer.api_origin().ok_or_else(refuse)?);
         let (method, body) = (request.method().as_str(), request.body().as_ref());
         (body.len() <= oidc::API_BYTES_MAX).ok_or(Refusal::BodyBytes)?;
-        let action = Id::new(PROVIDER, method).map_err(|_| refuse())?;
-        let resource = Id::new(PROVIDER, issuer.id()).map_err(|_| refuse())?;
+        let action = Id::new(PROVIDER, method)?;
+        let resource = Id::new(PROVIDER, issuer.id())?;
         let scope = self.agent_limited(request, &action, &resource).await?;
         let fields = request.headers().iter();
         let fields: Vec<_> = fields
@@ -150,7 +150,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             body,
         };
         let answer = self.auth.provider_call(scope, &call, approval.as_ref()).await;
-        let reply = match answer.map_err(problem)? {
+        let reply = match answer? {
             ProviderAnswer::Reply(reply) => reply,
             ProviderAnswer::Approval(instance) => {
                 let mut response = self.asked(&instance)?;
@@ -175,7 +175,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         (request.method() == Method::POST && request.uri().query().is_none()).ok_or_else(refuse)?;
         (self.site.json_change(request, BODY_BYTES_MAX)? == b"{}").ok_or_else(refuse)?;
         let (access, _) = self.session(request).await?;
-        let logout = self.auth.provider_sign_out(&access).await.map_err(problem)?;
+        let logout = self.auth.provider_sign_out(&access).await?;
         let mut response = reply(|place| {
             place.object(|out| {
                 out.member("endpoint").str(&logout.endpoint)?;
@@ -245,13 +245,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
                             return self.with_binding(fedcm_options(&options)?, &binding);
                         }
                         Err(auth::Error::Provider(oidc::Error::FedCmUnavailable)) => {}
-                        Err(error) => return Err(problem(error)),
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 (issuer, ProviderAction::SignIn)
             }
         };
-        let start = self.auth.provider_start(&issuer, action).await.map_err(problem)?;
+        let start = self.auth.provider_start(&issuer, action).await?;
         let response = reply(|place| place.object(|object| object.member("address").str(&start.address)))?;
         self.with_binding(response, &start.binding)
     }
@@ -276,8 +276,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let opened = self
             .auth
             .fedcm_finish(token, &binding, current.as_ref(), client(request))
-            .await
-            .map_err(problem)?;
+            .await?;
         let mut response = self.with_session(&opened.session)?;
         self.site.clear_cookie(response.headers_mut(), LOGIN);
         Ok(response)
@@ -319,8 +318,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 current.as_ref(),
                 client(request),
             )
-            .await
-            .map_err(problem)?;
+            .await?;
         let mut response = match opened {
             Some(opened) => self.with_session(&opened.session)?,
             None => done(),
@@ -331,7 +329,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     pub(super) async fn provider_links<B>(&self, request: &Request<B>) -> Answer {
         let (_, account) = self.session(request).await?;
-        let links = self.auth.provider_links(&account).await.map_err(problem)?;
+        let links = self.auth.provider_links(&account).await?;
         reply(|place| place.object(|object| object.member("links").array(|items| identities(items, &links))))
     }
 
@@ -339,12 +337,12 @@ impl<S: Store + Journal + Clone> Routes<S> {
         (request.method() == Method::POST).ok_or_else(refuse)?;
         let [issuer, subject] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["issuer", "subject"])?;
         let (access, account) = self.session(request).await?;
-        let links = self.auth.provider_links(&account).await.map_err(problem)?;
+        let links = self.auth.provider_links(&account).await?;
         let link = links
             .iter()
             .find(|link| link.issuer() == &*issuer && link.subject() == &*subject)
             .ok_or_else(refuse)?;
-        self.auth.unlink_provider(&access, link).await.map_err(problem)?;
+        self.auth.unlink_provider(&access, link).await?;
         Ok(done())
     }
 }

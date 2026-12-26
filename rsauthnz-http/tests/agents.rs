@@ -701,7 +701,7 @@ fn a_signed_request_at_a_full_replay_share_waits_until_a_record_of_the_share_end
 
 /// Contract: an agent that its owner approves on the loopback route and grants calls the site with signed requests.
 /// A signature serves once, a request with no credential gets the challenge, and after the owner revokes the grant
-/// the next request refuses. The list of the owner gives the last use as the start of its window of 5 minutes. A check
+/// the next request refuses, and so does the next part of a response that runs. The list of the owner gives the last use as the start of its window of 5 minutes. A check
 /// waits for no driver, so an application that holds the only slot can check an agent.
 #[test]
 fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_revokes_the_grant() {
@@ -722,9 +722,11 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     };
     let first = signed(1);
     let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-    let slot = ready(site.routes.auth().slot()).expect("the only slot");
+    let auth = site.routes.auth();
+    let slot = ready(auth.slot()).expect("the only slot");
     let scope = ready(site.routes.agent(&first, &action, &resource)).expect("a scope");
     drop(slot);
+    assert_eq!(ready(auth.agent_enforce(&scope, &action, &resource)), Ok(()));
     assert!(site.agent(&first).is_err(), "a signature serves once");
     let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
     assert!(list.contains(r#""lastUse":null"#), "{list}");
@@ -758,6 +760,8 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
         site.agent(&signed(3)).is_err(),
         "the revoked grant refuses the next request"
     );
+    let ended = auth::Error::Grant(grant::Error::NoGrant);
+    assert_eq!(ready(auth.agent_enforce(&scope, &action, &resource)), Err(ended));
     let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
     assert!(
         list.contains(agent) && list.contains(r#""grant":null"#),
@@ -983,8 +987,7 @@ fn one_approval_binds_an_agent_and_issues_its_first_grant() {
     let site = Site::new("first-grant");
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     let key = AgentKey::new(9);
-    let asked =
-        r#"[{"resource":"test:doc-1","action":"test:doc.read"},{"resource":"test:doc-1","action":"test:doc.write"}]"#;
+    let asked = r#"[{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":9}},{"resource":"test:doc-1","action":"test:doc.write"}]"#;
     let enroll = format!(
         r#"{{"name":"build-agent","key":"{}","loopback":"{LOOPBACK}","deadline":{},"permissions":{asked},"reason":"Triage the docs"}}"#,
         base64url(&key.public),
@@ -1017,10 +1020,12 @@ fn one_approval_binds_an_agent_and_issues_its_first_grant() {
         StatusCode::OK,
         "an approval names no later deadline than the request"
     );
-    let approve = format!(
-        r#"{{"code":"{code}","accountId":"{account}","deadline":{},"permissions":{asked}}}"#,
-        START + 3_600
-    );
+    // The page sends the grant back as the review gave it, with a null for each limit that it does not have.
+    let (_, reviewed) = shown
+        .split_once(r#""grant":{"reason":"Triage the docs","#)
+        .expect("the grant");
+    let reviewed = reviewed.strip_suffix('}').expect("the end of the review");
+    let approve = format!(r#"{{"code":"{code}","accountId":"{account}",{reviewed}"#);
     let approved = site.post(&mut browser, "/agents/approve", approve.as_bytes());
     let redirect = parameter(member(&approved, "redirect"), "code");
     let finish = format!(r#"{{"user_code":"{code}","device_code":"{device}","redirect_code":"{redirect}"}}"#);

@@ -163,7 +163,7 @@ fn a_backend_checks_each_assertion_through_a_rotation_at_midnight() {
     world.at(MIDNIGHT + 1);
     let after = world.assertion(&browser);
     assert_eq!(account(&cut, &before), Ok(alice.clone()));
-    assert_eq!(account(&cut, &after), Err(Problem::Busy));
+    assert_eq!(account(&cut, &after), Err(Problem::Recovery(Recovery::Wait)));
     cut_link.lock().expect("the link").instead = None;
     world.at(MIDNIGHT + 30);
     for (backend, assertion) in [(&backend, &before), (&backend, &after), (&cut, &after)] {
@@ -402,7 +402,7 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
         Recovery::Refuse,
     ];
     let problems = [
-        Problem::Busy,
+        Problem::Recovery(Recovery::Wait),
         Problem::Unauthorized { token: false },
         Problem::Unauthorized { token: true },
         Problem::Refusal(Refusal::BodyBytes),
@@ -421,8 +421,11 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
     *gateway.status_mut() = StatusCode::BAD_GATEWAY;
     for lost in [None, Some(gateway), Some(Response::new(b"<html>".to_vec()))] {
         instead(lost);
-        assert_eq!(account(&backend, "__Host-assertion=a"), Err(Problem::Busy));
-        assert_eq!(agent(), Err(Problem::Busy));
+        assert_eq!(
+            account(&backend, "__Host-assertion=a"),
+            Err(Problem::Recovery(Recovery::Wait))
+        );
+        assert_eq!(agent(), Err(Problem::Recovery(Recovery::Wait)));
         assert_eq!(hold(3), Err(Problem::Recovery(Recovery::Lookup)));
         assert_eq!(ready(backend.capture(&first)), Err(Problem::Recovery(Recovery::Lookup)));
     }
@@ -442,5 +445,5 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
     backend.renew(world.credential, world.key);
     agent().unwrap();
     *service.lock().expect("the service") = Service::Down;
-    assert_eq!(agent(), Err(Problem::Busy));
+    assert_eq!(agent(), Err(Problem::Recovery(Recovery::Wait)));
 }

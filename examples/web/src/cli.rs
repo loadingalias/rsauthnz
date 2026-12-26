@@ -10,7 +10,6 @@ use rsauthnz::limits::Limits;
 use rsauthnz::local::Holder;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::{OperationId, Recovery};
-use rsauthnz_http::routes::problem;
 use rsauthnz_http::{Problem, machine_cbor};
 
 use super::{App, BODY_BYTES_MAX};
@@ -44,7 +43,7 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
             Limits::default(),
         )
         .map_err(|_| REFUSE)?;
-        let admitted = self.auth().admit_cli(credential, proof, &call).await.map_err(problem)?;
+        let admitted = self.auth().admit_cli(credential, proof, &call).await?;
         (admitted.holder() == Holder::Account).ok_or(REFUSE)?;
         let body = cbor::encode(&admitted.subject().to_cbor(), Limits::default()).map_err(|_| REFUSE)?;
         Response::builder()

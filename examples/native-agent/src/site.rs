@@ -21,7 +21,7 @@ use rsauthnz::store::Capacity;
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::transition::{OperationId, Proposal, Recovery};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_http::routes::{self, AGENT_PAGE, BODY_BYTES_MAX, CONSENT_PAGE};
+use rsauthnz_http::routes::{AGENT_PAGE, BODY_BYTES_MAX, CONSENT_PAGE};
 use rsauthnz_http::{Problem, Routes, machine_json};
 use rscodec::json;
 
@@ -288,9 +288,9 @@ impl HealthRecord {
         let task = tokio::spawn(async move {
             let auth = record.routes.auth();
             let now = auth.now();
-            let mut slot = auth.slot().await.map_err(routes::problem)?;
+            let mut slot = auth.slot().await?;
             let receipt = slot.commit(proposal, Plan::default(), now).await;
-            receipt.map_err(routes::problem)?;
+            receipt?;
             record.chart().dose(&dose, &scope, now.estimate().as_secs());
             Ok::<_, Problem>(())
         });
@@ -308,7 +308,7 @@ impl HealthRecord {
         let auth = self.routes.auth();
         let now = auth.now();
         let operation = proposal(&scope, &dose, now)?.operation().clone();
-        let mut slot = auth.slot().await.map_err(routes::problem)?;
+        let mut slot = auth.slot().await?;
         let (store, driver, _) = slot.parts();
         let in_doubt = |_| Problem::Recovery(Recovery::Lookup);
         let ticket = driver.lookup(operation).map_err(in_doubt)?;

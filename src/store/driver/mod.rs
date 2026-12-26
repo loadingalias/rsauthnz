@@ -389,13 +389,14 @@ crate::store::converts!(Error: Journal(journal::Error), Transition(transition::E
 impl Recover for Error {
     /// The recovery of a call that commits nothing when it refuses, such as [`Driver::submit`]. A refused lookup of an
     /// operation in doubt is an [`InDoubt`], with its own recovery. The recovery of the proposal after
-    /// [`Error::Transition`]. [`Recovery::Restart`] after [`Error::Full`], [`Error::Down`], and
-    /// [`Error::Closed`]: nothing committed, and the driver or the destination of an export serves the operation later. [`Recovery::Refuse`] after each other error: the
-    /// record bound, a counter, the binding, or the state of the store refuses the request until the operator acts.
+    /// [`Error::Transition`]. [`Recovery::Wait`] after [`Error::Full`], [`Error::Down`], [`Error::Clock`], and
+    /// [`Error::Closed`]: nothing committed, and the driver or the destination of an export serves the operation later.
+    /// [`Recovery::Refuse`] after each other error: the record bound, a counter, the binding, or the state of the store
+    /// refuses the request until the operator acts.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
-            Self::Full | Self::Down | Self::Clock | Self::Closed => Recovery::Restart,
+            Self::Full | Self::Down | Self::Clock | Self::Closed => Recovery::Wait,
             Self::Unsupported
             | Self::Journal(_)
             | Self::Long

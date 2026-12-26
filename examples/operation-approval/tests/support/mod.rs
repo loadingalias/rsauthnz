@@ -74,14 +74,12 @@ pub(crate) fn member<'a>(json: &'a str, name: &str) -> &'a str {
     rest.split_once('"').expect("the end of the member").0
 }
 
-/// The agent of `list`, the answer of `GET /agents`, that has no grant: the agent of the last pairing.
-fn ungranted(list: &str) -> &str {
-    let agent = list
-        .split(r#"{"agent":""#)
-        .skip(1)
-        .find(|entry| entry.contains(r#""grant":null"#))
-        .expect("an agent with no grant");
-    agent.split_once('"').expect("the end of the agent").0
+/// The first grant of an agent, as the page of the bank gives it with a pairing code: payments until the time `deadline`,
+/// in seconds, of at most `limit` cents in each week, with an approval of each payment over `threshold` cents.
+pub(crate) fn payments(deadline: u64, limit: u64, threshold: u64) -> String {
+    format!(
+        r#"{{"deadline":{deadline},"permissions":[{{"resource":"bank:account-1","action":"bank:payments.send","budget":{{"unit":"iso4217:EUR","limit":{limit},"period":{WEEK},"threshold":{threshold}}}}}]}}"#
+    )
 }
 
 /// The owner of an agent: the browser of its session, its passkey, and the user handle of its account.
@@ -120,8 +118,8 @@ impl Owner {
         }
     }
 
-    /// Pairs a new agent in the new directory `directory` over a connection to `address`, with a generator from
-    /// `seed`.
+    /// Pairs a new agent with the first grant `grant` in the new directory `directory`, over a connection to `address`,
+    /// with a generator from `seed`.
     pub(crate) async fn pair(
         &mut self,
         router: &Router,
@@ -129,25 +127,14 @@ impl Owner {
         directory: &Path,
         seed: u8,
         clock: Clock,
+        grant: &str,
     ) -> Agent {
-        let offer = self.browser.accepted(router, "/agents/offer", b"{}").await;
+        let offer = self.browser.accepted(router, "/agents/offer", grant.as_bytes()).await;
         let client = Client::connect(address).await.expect("a connection");
         let random = ChaCha20Rng::from_seed([seed; 32]);
         Agent::pair(directory, client, member(&offer, "code"), random, clock)
             .await
             .expect("a pairing")
-    }
-
-    /// Allows the payments of the agent of the last pairing until the time `deadline`, in seconds, as the page of the
-    /// bank does: at most `limit` cents in each week, and an approval of each payment over `threshold` cents. Each
-    /// other agent of the owner has a grant.
-    pub(crate) async fn grant(&mut self, router: &Router, deadline: u64, limit: u64, threshold: u64) {
-        let (_, list) = self.browser.send(router, "GET", "/agents", b"").await;
-        let grant = format!(
-            r#"{{"agent":"{}","deadline":{deadline},"permissions":[{{"resource":"bank:account-1","action":"bank:payments.send","budget":{{"unit":"iso4217:EUR","limit":{limit},"period":{WEEK},"threshold":{threshold}}}}}]}}"#,
-            ungranted(&list),
-        );
-        self.browser.accepted(router, "/grants", grant.as_bytes()).await;
     }
 
     /// The sum that the agent of the owner spent in the current week, in cents, from the agents page.

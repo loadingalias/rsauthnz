@@ -10,12 +10,7 @@ export class Problem extends Error {
 }
 
 /** WebAuthn capabilities, or an empty object without WebAuthn. */
-export async function capabilities() {
-  const credential = globalThis.PublicKeyCredential;
-  if (!credential) return {};
-  if (credential.getClientCapabilities) return credential.getClientCapabilities();
-  return { conditionalGet: (await credential.isConditionalMediationAvailable?.()) === true };
-}
+export const capabilities = async () => (await globalThis.PublicKeyCredential?.getClientCapabilities?.()) ?? {};
 
 /** Sign in with a passkey. Abort a conditional request with `signal` before explicit sign-in.
  * Unsupported conditional mediation or denied consent returns `null`. */
@@ -147,7 +142,7 @@ export async function providerSignIn(issuer) {
   }
   if (typeof credential?.token !== "string" || !credential.token) throw new Problem("refuse", 0);
   const response = await fetch("/provider/fedcm/finish", {
-    method: "POST", credentials: "same-origin", redirect: "error",
+    method: "POST", redirect: "error",
     headers: { "Content-Type": "application/jwt" }, body: credential.token,
   }).catch(() => { throw new Problem("check", 0); });
   await answer(response);
@@ -210,19 +205,19 @@ export const cliDecline = (code) => change("/cli/decline", { code });
 /** The agent of a user code. Show the verified `workload` first, and the `name` as the claim of the agent. */
 export const agentRequest = (code) => change("/agents/request", { code });
 
-/** Approve the reviewed account. Follow `redirect` to the agent. */
-export const agentApprove = (code, accountId) => change("/agents/approve", { code, accountId });
+/** Approve the reviewed account. `grant` is the first grant of the agent: the `grant` of the request, or a narrower one.
+ * Follow `redirect` to the agent. */
+export const agentApprove = (code, accountId, grant) => change("/agents/approve", { code, accountId, ...terms(grant) });
 
 /** Ends the agent request of a user code. */
 export const agentDecline = (code) => change("/agents/decline", { code });
 
-/** A new pairing code for an agent of the person. Show it once. */
-export const pairingCode = async () => (await change("/agents/offer")).code;
+/** A new pairing code for an agent of the person, with `grant` as the first grant of the agent. Show it once. */
+export const pairingCode = async (grant) => (await change("/agents/offer", terms(grant))).code;
 
-/** Approves each run of a workload, such as a CI workflow, until the Date `deadline`: `{ name, issuer, subject, claims,
- * permissions, deadline }`. Put the `agent` of the answer into the workflow. */
-export const approveWorkload = ({ deadline, ...workload }) =>
-  change("/agents/workload", { ...workload, deadline: seconds(deadline) });
+/** Approves each run of a workload, such as a CI workflow, with a grant: `{ name, issuer, subject, claims, permissions,
+ * deadline }`. Put the `agent` of the answer into the workflow. */
+export const approveWorkload = (workload) => change("/agents/workload", { ...workload, ...terms(workload) });
 
 /** Ends the agent `agent` and each of its grants. */
 export const revokeAgent = (agent) => change("/agents/revoke", { agent });
@@ -230,9 +225,9 @@ export const revokeAgent = (agent) => change("/agents/revoke", { agent });
 /** The agents of the account, each with its `grant`, or null for no access. */
 export const agents = () => list("agents");
 
-/** Grants the agent `agent` the `permissions` `[{ resource, action, approval, budget }]` until the Date `deadline`. */
-export const grant = (agent, permissions, deadline) =>
-  change("/grants", { agent, permissions, deadline: seconds(deadline) });
+/** Gives the agent `agent` the grant `{ permissions: [{ resource, action, approval, budget }], deadline, allowance }`,
+ * which replaces its earlier one. The optional `allowance` lets the agent enroll child agents. */
+export const grant = (agent, grant) => change("/grants", { agent, ...terms(grant) });
 
 /** Ends the grant of the agent `agent`. */
 export const revokeGrant = (agent) => change("/grants/revoke", { agent });
@@ -245,15 +240,19 @@ export async function authorization(query = location.search) {
   return answer;
 }
 
-/** Approves this OAuth request until the Date `deadline`, and sends the browser to the client. */
-export const approveClient = async (permissions, deadline, query = location.search) =>
-  location.assign((await change("/oauth/approve", { query, permissions, deadline: seconds(deadline) })).redirect);
+/** Approves this OAuth request with `grant`, and sends the browser to the client. */
+export const approveClient = async (grant, query = location.search) =>
+  location.assign((await change("/oauth/approve", { query, ...terms(grant) })).redirect);
 
 /** Declines this OAuth request, and sends the browser to the client. */
 export const denyClient = async (query = location.search) =>
   location.assign((await change("/oauth/deny", { query })).redirect);
 
-const seconds = (date) => Math.floor(date.getTime() / 1000);
+// The terms of a grant. Its deadline is a Date, or the Unix seconds of an answer.
+const terms = (grant) => {
+  const { permissions, allowance, deadline } = grant ?? {};
+  return { permissions, allowance, deadline: deadline instanceof Date ? Math.floor(deadline / 1000) : deadline };
+};
 
 /** What waits for the decision of this person: `{ approvals, requests }`. */
 export const approvals = () => read("/approvals");
@@ -303,7 +302,7 @@ const ATTEMPTS = 5;
 // Only a "restart" request can repeat on 503. An aborted finish can still commit.
 async function post(path, body, signal, lost, redirect) {
   const headers = { "Content-Type": "application/json" };
-  const init = { method: "POST", credentials: "same-origin", redirect, headers, body: JSON.stringify(body), signal };
+  const init = { method: "POST", redirect, headers, body: JSON.stringify(body), signal };
   for (let attempt = 1; ; attempt++) {
     const response = await fetch(path, init).catch((error) => {
       throw lost === "restart" && signal?.aborted ? error : new Problem(lost, 0);
@@ -316,7 +315,7 @@ async function post(path, body, signal, lost, redirect) {
 
 // A read: its JSON, or `null` with no session.
 async function read(path, after) {
-  const response = await fetch(after ? `${path}?after=${after}` : path, { credentials: "same-origin" }).catch(() => {
+  const response = await fetch(after ? `${path}?after=${after}` : path).catch(() => {
     throw new Problem("restart", 0);
   });
   return response.status === 403 ? null : answer(response);

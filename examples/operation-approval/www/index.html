@@ -7,11 +7,12 @@
 <button id="sign-in">Sign in with a passkey</button>
 <section id="agents" hidden>
   <h2>Agents</h2>
-  <button id="pair">Make a pairing code</button> <code id="code"></code>
+  <p>An agent pays within this budget for 4 weeks.</p>
   <form id="budget">
     <label>Budget for each week, in EUR <input name="limit" value="500.00" required></label>
     <label>Approve each payment over, in EUR <input name="threshold" value="100.00" required></label>
   </form>
+  <button id="pair">Make a pairing code</button> <code id="code"></code>
   <ul id="list"></ul>
 </section>
 <script type="module">
@@ -29,7 +30,8 @@
   const payments = () => {
     const form = new FormData(document.getElementById("budget"));
     const budget = { unit: "iso4217:EUR", limit: cents(form.get("limit")), period: WEEK, threshold: cents(form.get("threshold")) };
-    return [{ resource: "bank:account-1", action: "bank:payments.send", budget }];
+    const permissions = [{ resource: "bank:account-1", action: "bank:payments.send", budget }];
+    return { permissions, deadline: new Date(Date.now() + 4 * WEEK * 1000) };
   };
   const access = ({ grant }) => {
     const budget = grant?.permissions[0]?.budget;
@@ -47,10 +49,10 @@
     for (const agent of await agents()) {
       const item = document.createElement("li");
       item.textContent = `${agent.name} (${agent.agent}): ${access(agent)} `;
-      const allow = document.createElement("button");
-      allow.textContent = "Allow payments for 4 weeks";
-      allow.onclick = () => run(async () => grant(agent.agent, payments(), new Date(Date.now() + 4 * WEEK * 1000)));
-      item.append(allow);
+      const change = document.createElement("button");
+      change.textContent = "Give this budget";
+      change.onclick = () => run(async () => grant(agent.agent, payments()));
+      item.append(change);
       list.append(item);
     }
   };
@@ -61,6 +63,6 @@
   };
   document.getElementById("sign-in").onclick = () => run(signIn);
   document.getElementById("pair").onclick = () =>
-    run(async () => { document.getElementById("code").textContent = await pairingCode(); });
+    run(async () => { document.getElementById("code").textContent = await pairingCode(payments()); });
   show();
 </script>

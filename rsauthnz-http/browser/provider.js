@@ -5,7 +5,7 @@ const field = document.querySelector("meta[name=reply]");
 const data = Uint8Array.fromBase64(field.content, { alphabet: "base64url" });
 field.remove();
 const response = await fetch(path, {
-  method: "POST", credentials: "same-origin", redirect: "error",
+  method: "POST", redirect: "error",
   headers: { "Content-Type": "application/octet-stream" }, body: data,
 }).catch(() => null);
 if (response?.ok) {

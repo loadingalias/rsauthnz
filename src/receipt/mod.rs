@@ -443,7 +443,7 @@ crate::store::converts!(Error: Cose(cose::Error));
 impl Recover for Error {
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Early => Recovery::Restart,
+            Self::Early => Recovery::Wait,
             _ => Recovery::Refuse,
         }
     }

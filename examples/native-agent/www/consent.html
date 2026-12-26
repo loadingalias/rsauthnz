@@ -24,7 +24,8 @@
   element("sign-in").onclick = () => run(async () => { await signIn(); await review(); });
   element("approve").onclick = () => run(() => {
     const resource = `ehr:north-general/${element("ward").value}`;
-    return approveClient([{ resource, action: "ehr:chart.read" }], new Date(Date.now() + SHIFT));
+    const permissions = [{ resource, action: "ehr:chart.read" }];
+    return approveClient({ permissions, deadline: new Date(Date.now() + SHIFT) });
   });
   element("deny").onclick = () => run(() => denyClient());
   run(review);

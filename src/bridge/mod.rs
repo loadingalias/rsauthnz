@@ -919,7 +919,8 @@ impl Recover for Error {
             Self::Transition(error) => error.recovery(),
             Self::Driver(error) => error.recovery(),
             Self::Grant(error) => error.recovery(),
-            Self::ProofBusy | Self::IdJag(_) | Self::IdJagUsed => Recovery::Restart,
+            Self::IdJag(_) | Self::IdJagUsed => Recovery::Restart,
+            Self::ProofBusy => Recovery::Wait,
             _ => Recovery::Refuse,
         }
     }

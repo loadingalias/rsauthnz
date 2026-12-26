@@ -411,7 +411,7 @@ pub enum Error {
 impl Recover for Error {
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Early | Self::Push(_) => Recovery::Restart,
+            Self::Early | Self::Push(_) => Recovery::Wait,
             _ => Recovery::Refuse,
         }
     }

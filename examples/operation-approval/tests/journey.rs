@@ -27,7 +27,7 @@ use rsauthnz::approval::LIFETIME_MAX;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
-use support::{Owner, WEEK, member};
+use support::{Owner, WEEK, member, payments};
 
 const START: u64 = 1_800_000_000;
 
@@ -89,10 +89,11 @@ impl Site {
     /// each payment over `threshold` cents.
     async fn agent(&mut self, limit: u64, threshold: u64) -> Agent {
         let (directory, clock) = (self.agent_directory(), Arc::clone(&self.clock));
-        let agent = self.owner.pair(&self.router, self.address, &directory, 2, clock);
+        let grant = payments(self.seconds.load(Ordering::SeqCst) + 4 * WEEK, limit, threshold);
+        let agent = self
+            .owner
+            .pair(&self.router, self.address, &directory, 2, clock, &grant);
         let agent = agent.await;
-        let deadline = self.seconds.load(Ordering::SeqCst) + 4 * WEEK;
-        self.owner.grant(&self.router, deadline, limit, threshold).await;
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         self.seconds.fetch_add(60, Ordering::SeqCst);
         agent

@@ -17,7 +17,7 @@ use rsauthnz::auth;
 use rsauthnz::receipt::Error;
 use rsauthnz::store::{Journal, Store};
 
-use super::{Answer, Routes, problem, status};
+use super::{Answer, Routes, status};
 use crate::bridge::bearer_token;
 use crate::response::cbor;
 
@@ -61,7 +61,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             }
             Err(auth::Error::Receipt(Error::Off | Error::Unknown)) => status(StatusCode::NOT_FOUND),
             Err(auth::Error::Receipt(Error::Record)) => status(StatusCode::INTERNAL_SERVER_ERROR),
-            Err(error) => return Err(problem(error)),
+            Err(error) => return Err(error.into()),
         })
     }
 }

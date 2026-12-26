@@ -226,7 +226,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The use of `scope` for `action` on `resource` now ([`Checked::enforce_stored`]). Call it at each use: a rule
-    /// change, or a change of a record that the decision read, refuses the next use.
+    /// change, or a change of a record that the decision read, refuses the next use. The scope of an agent has
+    /// [`Self::agent_enforce`].
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). At most one read.
     ///

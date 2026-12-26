@@ -12,10 +12,10 @@ use rsauthnz::id::{Id, Kind};
 use rsauthnz::limits::Limits;
 use rsauthnz::session;
 use rsauthnz::store::{Journal, Store};
-use rsauthnz::transition::OperationId;
+use rsauthnz::transition::{OperationId, Recover as _, Recovery};
 
 use super::cli::output;
-use super::{Answer, Routes, problem};
+use super::{Answer, Routes};
 use crate::{BodyDigest, Problem, Refusal, machine_cbor};
 
 /// The most bytes of the body of `POST /backend`: the credential and the proof of the backend, and the target and the
@@ -103,8 +103,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             return Err(refuse());
         };
         let checked = self.auth.backend(credential, proof, call).await;
-        checked.map_err(|error| match problem(error) {
-            Problem::Busy => Problem::Busy,
+        checked.map_err(|error| match error.recovery() {
+            Recovery::Wait => Problem::Recovery(Recovery::Wait),
             _ => refuse(),
         })?;
         let hold = match items(call)?.as_slice() {
@@ -135,17 +135,17 @@ impl<S: Store + Journal + Clone> Routes<S> {
                         let hold = self
                             .auth
                             .hold(&mut scope, held, target, &unit, *cost, deadline, approval);
-                        Some(hold.await.map_err(problem)?)
+                        Some(hold.await?)
                     }
                     _ => return Err(refuse()),
                 }
             }
-            [Value::Text("capture"), held] => Some(self.auth.capture(&operation(held)?).await.map_err(problem)?),
+            [Value::Text("capture"), held] => Some(self.auth.capture(&operation(held)?).await?),
             [Value::Text("void"), held, Value::Bytes(refusal)] => {
                 let refusal = grant::Refusal::new(refusal).map_err(|_| refuse())?;
-                self.auth.void(&operation(held)?, refusal).await.map_err(problem)?
+                self.auth.void(&operation(held)?, refusal).await?
             }
-            [Value::Text("hold_outcome"), held] => self.auth.hold_outcome(&operation(held)?).await.map_err(problem)?,
+            [Value::Text("hold_outcome"), held] => self.auth.hold_outcome(&operation(held)?).await?,
             _ => return Err(refuse()),
         };
         output(&hold.as_ref().map_or(Value::Null, Hold::to_cbor))

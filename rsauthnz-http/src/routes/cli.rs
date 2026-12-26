@@ -15,7 +15,7 @@ use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::Recovery;
 use rscodec::json;
 
-use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, problem, refuse, reply};
+use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, refuse, reply};
 use crate::response::cbor as cbor_reply;
 use crate::{Problem, machine_cbor};
 
@@ -25,7 +25,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
         let (access, account) = self.cli_session(request).await?;
-        let shown = self.auth.cli_request(&access, &code).await.map_err(problem)?;
+        let shown = self.auth.cli_request(&access, &code).await?;
         reply(|place| {
             place.object(|out| {
                 out.member("name").str(&shown.name)?;
@@ -46,7 +46,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let code = UserCode::parse(&code)?;
         let (access, account) = self.cli_session(request).await?;
         (account.account().to_string() == *reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
-        match self.auth.cli_approve(&access, &code).await.map_err(problem)? {
+        match self.auth.cli_approve(&access, &code).await? {
             None => Ok(done()),
             Some(redirect) => reply(|place| place.object(|out| out.member("redirect").str(&redirect))),
         }
@@ -57,7 +57,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
         let (access, _) = self.cli_session(request).await?;
-        self.auth.cli_decline(&access, &code).await.map_err(problem)?;
+        self.auth.cli_decline(&access, &code).await?;
         Ok(done())
     }
 
@@ -73,7 +73,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         };
         let holder = holder.try_into().map_err(|_| refuse())?;
         let enrolled = self.auth.cli_enroll(holder, name, loopback.as_ref()).await;
-        let (code, device) = enrolled.map_err(problem)?;
+        let (code, device) = enrolled?;
         output(&Value::Array(vec![Value::Text(&code.text()), Value::Bytes(&device)]))
     }
 
@@ -85,7 +85,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         };
         let (code, secret, redirect_code) = (UserCode::parse(code)?, device(secret)?, redirect(&redirect_code)?);
         let polled = self.auth.cli_poll(&code, &secret, redirect_code.as_ref()).await;
-        match polled.map_err(problem)? {
+        match polled? {
             None => output(&Value::Null),
             Some((id, account)) => output(&Value::Array(vec![
                 id.account.to_cbor(),
@@ -101,13 +101,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [Value::Text(code), Value::Bytes(secret), account, redirect_code] = input(request)? else {
             return Err(refuse());
         };
-        let account = Id::<Human>::from_cbor(&account).map_err(|_| refuse())?;
+        let account = Id::<Human>::from_cbor(&account)?;
         let (code, secret, redirect_code) = (UserCode::parse(code)?, device(secret)?, redirect(&redirect_code)?);
         let finished = self
             .auth
             .cli_finish(&code, &secret, redirect_code.as_ref(), &account)
             .await;
-        output(&Value::Bytes(&finished.map_err(problem)?))
+        output(&Value::Bytes(&finished?))
     }
 
     /// A new credential of a bound CLI: `[account, serial, holder]` gives the credential.
@@ -116,7 +116,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             return Err(refuse());
         };
         let (id, holder) = (identity(&account, &serial)?, holder.try_into().map_err(|_| refuse())?);
-        let credential = self.auth.cli_credential(&id, holder).await.map_err(problem)?;
+        let credential = self.auth.cli_credential(&id, holder).await?;
         output(&Value::Bytes(&credential))
     }
 
@@ -126,14 +126,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
             return Err(refuse());
         };
         let (id, holder) = (identity(&account, &serial)?, holder.try_into().map_err(|_| refuse())?);
-        let challenge = self.auth.cli_challenge(&id, holder).await.map_err(problem)?;
+        let challenge = self.auth.cli_challenge(&id, holder).await?;
         output(&Value::Bytes(&challenge))
     }
 
     /// The connected CLIs of the account of the session.
     pub(super) async fn clis<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
-        let devices = self.auth.clis(&access).await.map_err(problem)?;
+        let devices = self.auth.clis(&access).await?;
         reply(|place| place.object(|out| out.member("clis").array(|items| connected(items, &devices))))
     }
 
@@ -142,7 +142,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [serial] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["serial"])?;
         let serial = Serial(Stamp::from_bytes(&base64url(&serial)?).ok_or_else(refuse)?);
         let (access, _) = self.session(request).await?;
-        self.auth.disconnect_cli(&access, serial).await.map_err(problem)?;
+        self.auth.disconnect_cli(&access, serial).await?;
         Ok(done())
     }
 
@@ -202,7 +202,7 @@ fn redirect(value: &Value<'_>) -> Result<Option<RedirectCode>, Problem> {
 
 fn identity(account: &Value<'_>, serial: &Value<'_>) -> Result<CliId, Problem> {
     Ok(CliId {
-        account: Id::<Human>::from_cbor(account).map_err(|_| refuse())?,
+        account: Id::<Human>::from_cbor(account)?,
         serial: Serial(Stamp::from_cbor(serial).ok_or_else(refuse)?),
     })
 }

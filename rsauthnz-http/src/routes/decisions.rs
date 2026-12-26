@@ -214,7 +214,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                     match self.auth.evaluate(&principal, &action, &resource, stated).await {
                         Ok(()) => true,
                         Err(rsauthnz::auth::Error::Authorization(_) | rsauthnz::auth::Error::NoPolicy) => false,
-                        Err(error) => return Err(super::problem(error)),
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 _ => false,

@@ -17,8 +17,8 @@ use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::agents::{grant_body, granted, id, permissions};
 use super::{
-    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, parameter, problem, refuse, reply, required,
-    text, texts,
+    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, parameter, refuse, reply, required, text,
+    texts,
 };
 use crate::{Problem, machine_json};
 
@@ -51,7 +51,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             .operation_type(&id::<OperationType>(&body.kind)?, body.version)?;
         let operation = body.operation(declared)?;
         let scope = self.agent_limited(request, &action, &resource).await?;
-        let instance = self.auth.approval_request(&scope, &operation).await.map_err(problem)?;
+        let instance = self.auth.approval_request(&scope, &operation).await?;
         self.asked(&instance)
     }
 
@@ -76,7 +76,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             Ok(Status::Pending) => "pending",
             Ok(Status::Approved) => "approved",
             Err(auth::Error::Approval(approval::Error::Denied)) => "denied",
-            Err(error) => return Err(problem(error)),
+            Err(error) => return Err(error.into()),
         };
         reply(|place| place.object(|out| out.member("status").str(status)))
     }
@@ -85,7 +85,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// `{"approvals":[…],"requests":[…]}`, with the members of [`instance`] and of [`asked`].
     pub(super) async fn approval_list<B>(&self, request: &Request<B>) -> Answer {
         let (access, _) = self.session(request).await?;
-        let (instances, requests) = self.auth.approval_list(&access).await.map_err(problem)?;
+        let (instances, requests) = self.auth.approval_list(&access).await?;
         reply(|place| {
             place.object(|out| {
                 out.member("approvals").array(|items| {
@@ -107,7 +107,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
         let ids = instances(&query)?;
         let (access, _) = self.session(request).await?;
-        let (instances, set) = self.auth.approval_review(&access, &ids).await.map_err(problem)?;
+        let (instances, set) = self.auth.approval_review(&access, &ids).await?;
         let challenge = set.challenge();
         let first = &instances.first().expect("a review holds a pending instance").request;
         let ends = instances.iter().map(|instance| instance.request.expires);
@@ -138,7 +138,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [set] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["set"])?;
         let set = Set::parse(&set)?;
         let (access, _) = self.session(request).await?;
-        self.auth.approval_deny(&access, set.ids()).await.map_err(problem)?;
+        self.auth.approval_deny(&access, set.ids()).await?;
         Ok(done())
     }
 
@@ -161,7 +161,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             nonce: &nonce,
             proof: &proof,
         };
-        let asked = self.auth.grant_request(&ask).await.map_err(problem)?;
+        let asked = self.auth.grant_request(&ask).await?;
         let id = asked.id.text();
         let page = format!("{}?request={id}", self.auth.approval_page());
         reply(|place| {
@@ -181,7 +181,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             Ok(Status::Pending) => "pending",
             Ok(Status::Approved) => "granted",
             Err(auth::Error::Approval(approval::Error::Denied)) => "denied",
-            Err(error) => return Err(problem(error)),
+            Err(error) => return Err(error.into()),
         };
         reply(|place| place.object(|out| out.member("status").str(status)))
     }
@@ -192,7 +192,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
-        let (pending, held) = self.auth.grant_request_review(&access, &id).await.map_err(problem)?;
+        let (pending, held) = self.auth.grant_request_review(&access, &id).await?;
         reply(|place| {
             place.object(|out| {
                 asked(out, &pending)?;
@@ -210,7 +210,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let audiences = [auth::audience()];
         let narrower = body.draft(&audiences);
         let grant = self.auth.grant_request_approve(&access, &id, narrower.as_ref()).await;
-        granted(&grant.map_err(problem)?)
+        granted(&grant?)
     }
 
     /// The denial of a grant request by its owner, `{"request"}`: `{}` after its commit. The agent waits for the
@@ -219,7 +219,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
         let (access, _) = self.session(request).await?;
-        self.auth.approval_deny(&access, &[id]).await.map_err(problem)?;
+        self.auth.approval_deny(&access, &[id]).await?;
         Ok(done())
     }
 
@@ -230,7 +230,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let (access, _) = self.session(request).await?;
         let approved = self.auth.approval_approve(&access, &set, &assertion).await;
-        let approved = approved.map_err(problem)?;
+        let approved = approved?;
         reply(|place| {
             place.object(|out| {
                 out.member("instances").array(|items| {

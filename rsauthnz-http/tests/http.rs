@@ -510,7 +510,11 @@ fn an_error_response_holds_only_its_recovery() {
         (problem(Recovery::Forget), 410, br#"{"recovery":"forget"}"#),
         (problem(Recovery::Refuse), 403, refuse),
         // The host had no room, and nothing committed: the client sends the request again after the time.
-        (Problem::Busy.response(&site), 503, br#"{"recovery":"restart"}"#),
+        (
+            Problem::Recovery(Recovery::Wait).response(&site),
+            503,
+            br#"{"recovery":"restart"}"#,
+        ),
     ];
     for (response, status, body) in cases {
         assert_eq!((response.status().as_u16(), response.body().as_slice()), (status, body));
@@ -518,7 +522,10 @@ fn an_error_response_holds_only_its_recovery() {
         assert_eq!(response.headers()["cache-control"], "no-store");
         assert_eq!(response.headers().get("retry-after").is_some(), status == 503);
     }
-    assert_eq!(Problem::Busy.response(&site).headers()["retry-after"], "1");
+    assert_eq!(
+        Problem::Recovery(Recovery::Wait).response(&site).headers()["retry-after"],
+        "1"
+    );
 }
 
 /// Contract (A732): each problem type resolves to its heading on the problems page, and each heading of the page names a

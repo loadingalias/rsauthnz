@@ -23,8 +23,8 @@ use rsauthnz::{cose, credential, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{
-    Answer, BODY_BYTES_MAX, Routes, after, base64url, done, fields, fields_within, members, next, parameter, problem,
-    refuse, reply, required, text, texts,
+    Answer, BODY_BYTES_MAX, Routes, after, base64url, done, fields, fields_within, members, next, parameter, refuse,
+    reply, required, text, texts,
 };
 use crate::bridge::{
     RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
@@ -98,7 +98,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///
     /// [`Problem::Unauthorized`] for a request with no signature and no token, with a token that does not verify, or
     /// with a DPoP proof that refuses or a token that binds another key: its response names the resource metadata of
-    /// the site. [`Problem::Busy`] if the store has no room for the record of a proof now. The [`Problem`] of each
+    /// the site. [`Recovery::Wait`] if the store has no room for the record of a proof now. The [`Problem`] of each
     /// other refusal.
     pub async fn agent<B: SignedBody>(
         &self,
@@ -107,7 +107,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
         resource: &Id<Resource>,
     ) -> Result<Granted, Problem> {
         let evidence = self.evidence(request).await?;
-        self.auth.agent(&evidence, action, resource).await.map_err(problem)
+        self.auth
+            .agent(&evidence, action, resource)
+            .await
+            .map_err(Problem::from)
     }
 
     /// The scope of [`Self::agent`], also for an action that the owner limits. The route charges the cost of the operation
@@ -128,7 +131,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.auth
             .agent_limited(&evidence, action, resource)
             .await
-            .map_err(problem)
+            .map_err(Problem::from)
     }
 
     /// The evidence of the agent of `request`: its signature or its token.
@@ -145,32 +148,32 @@ impl<S: Store + Journal + Clone> Routes<S> {
             let proof = proof.map_err(|_| Problem::Unauthorized { token: true })?;
             let checked = self.auth.dpop_agent(token, &proof).await;
             return checked.map_err(|error| match error {
-                auth::Error::Bridge(bridge::Error::ProofBusy) => Problem::Busy,
+                auth::Error::Bridge(bridge::Error::ProofBusy) => Problem::Recovery(Recovery::Wait),
                 auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
-                error => problem(error),
+                error => error.into(),
             });
         }
         if let Some(bearer) = bearer_token(request) {
             let checked = self.auth.bearer_agent(bearer).await;
             return checked.map_err(|error| match error {
                 auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
-                error => problem(error),
+                error => error.into(),
             });
         }
         if !request.headers().contains_key("signature") {
             return Err(Problem::Unauthorized { token: false });
         }
         let verify = |profile: &httpsig::Profile| verify_signature(profile, request, self.auth.now());
-        let checked = match verify(&*self.auth.signatures().map_err(problem)?) {
+        let checked = match verify(&*self.auth.signatures()?) {
             // An unknown issuer key can be the key of a rotation that this server did not load yet.
             Err(httpsig::Error::Credential(credential::Error::Cose(cose::Error::KeyId)))
-                if self.auth.reload_issuer().await.map_err(problem)? =>
+                if self.auth.reload_issuer().await? =>
             {
-                verify(&*self.auth.signatures().map_err(problem)?)?
+                verify(&*self.auth.signatures()?)?
             }
             checked => checked?,
         };
-        self.auth.signed_agent(checked).await.map_err(problem)
+        self.auth.signed_agent(checked).await.map_err(Problem::from)
     }
 
     /// A new enrollment request of a local agent: the device authorization response.
@@ -189,7 +192,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             _ => return Err(refuse()),
         };
         let enrolled = self.auth.agent_enroll(&enrollment, grant.as_ref()).await;
-        let (started, device) = enrolled.map_err(problem)?;
+        let (started, device) = enrolled?;
         let page = format!("{}{AGENT_PAGE}", self.auth.relying_party().origin());
         Ok(json_reply(started.json(&device, &page)))
     }
@@ -197,14 +200,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The pairing of an agent with the code of its owner: the identity after its commit.
     pub(super) async fn agent_pair<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let pairing = Pairing::parse(machine_json(request, BODY_BYTES_MAX)?)?;
-        let identity = self.auth.agent_pair(&pairing).await.map_err(problem)?;
+        let identity = self.auth.agent_pair(&pairing).await?;
         Ok(json_reply(identity.json()))
     }
 
     /// The identity of a pairing after a lost reply: the same body as the pairing.
     pub(super) async fn agent_paired<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let pairing = Pairing::parse(machine_json(request, BODY_BYTES_MAX)?)?;
-        let identity = self.auth.agent_paired(&pairing).await.map_err(problem)?;
+        let identity = self.auth.agent_paired(&pairing).await?;
         Ok(json_reply(identity.json()))
     }
 
@@ -215,28 +218,28 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         let audiences = [auth::audience()];
         let grant = body.draft(&audiences);
-        let code = self.auth.agent_offer(&access, grant.as_ref()).await.map_err(problem)?;
+        let code = self.auth.agent_offer(&access, grant.as_ref()).await?;
         reply(|place| place.object(|out| out.member("code").str(code.as_str())))
     }
 
     /// The finish of an enrollment request: `202` while it waits, and `{}` after the commit of the agent identity.
     pub(super) async fn agent_finish<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let finish = Finish::parse(machine_json(request, BODY_BYTES_MAX)?)?;
-        let finished = self.auth.agent_finish(&finish).await.map_err(problem)?;
+        let finished = self.auth.agent_finish(&finish).await?;
         Ok(if finished { done() } else { waiting() })
     }
 
     /// The rotation of the key of an agent.
     pub(super) async fn agent_rotate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let rotation = Rotation::parse(machine_json(request, BODY_BYTES_MAX)?)?;
-        self.auth.agent_rotate(&rotation).await.map_err(problem)?;
+        self.auth.agent_rotate(&rotation).await?;
         Ok(done())
     }
 
     /// The credential of an agent under its grant.
     pub(super) async fn agent_credential<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = grant::Body::parse(machine_json(request, BODY_BYTES_MAX)?)?;
-        let released = self.auth.agent_credential(&body).await.map_err(problem)?;
+        let released = self.auth.agent_credential(&body).await?;
         Ok(json_reply(released.json()))
     }
 
@@ -245,7 +248,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
         let (access, account) = self.session(request).await?;
-        let shown = self.auth.agent_request(&access, &code).await.map_err(problem)?;
+        let shown = self.auth.agent_request(&access, &code).await?;
         reply(|place| {
             place.object(|out| {
                 out.member("agent").str(&shown.agent.to_string())?;
@@ -277,7 +280,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
         let code = UserCode::parse(&code)?;
         let (access, _) = self.session(request).await?;
-        self.auth.agent_decline(&access, &code).await.map_err(problem)?;
+        self.auth.agent_decline(&access, &code).await?;
         Ok(done())
     }
 
@@ -290,12 +293,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         (account.account().to_string() == reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
         let audiences = [auth::audience()];
         let grant = body.draft(&audiences);
-        match self
-            .auth
-            .agent_approve(&access, &code, grant.as_ref())
-            .await
-            .map_err(problem)?
-        {
+        match self.auth.agent_approve(&access, &code, grant.as_ref()).await? {
             None => Ok(done()),
             Some(redirect) => reply(|place| place.object(|out| out.member("redirect").str(&redirect))),
         }
@@ -306,14 +304,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
         let agent = id(&agent)?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.revoke_agent(&access, &agent).await.map_err(problem)?)
+        acked(self.auth.revoke_agent(&access, &agent).await?)
     }
 
     /// The one stop of the account: each of its agents and each of their grants end in one commit.
     pub(super) async fn stop_agents<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         self.site.json_change(request, BODY_BYTES_MAX)?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.stop_agents(&access).await.map_err(problem)?)
+        acked(self.auth.stop_agents(&access).await?)
     }
 
     /// One page of the agents of the account, each with its grant, the last use of the grant, and the current window of
@@ -321,7 +319,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn list_agents<B>(&self, request: &Request<B>) -> Answer {
         let after = after(request)?;
         let (access, _) = self.session(request).await?;
-        let page = self.auth.agents(&access, after.as_ref()).await.map_err(problem)?;
+        let page = self.auth.agents(&access, after.as_ref()).await?;
         reply(|place| {
             place.object(|out| {
                 out.member("agents").array(|items| listed(items, &page.agents))?;
@@ -337,7 +335,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         let audiences = [auth::audience()];
         let draft = body.draft(&audiences).ok_or_else(refuse)?;
-        granted(&self.auth.grant(&access, &agent, &draft).await.map_err(problem)?)
+        granted(&self.auth.grant(&access, &agent, &draft).await?)
     }
 
     /// The standing approval of a workload by the account, `{"name","issuer","subject","claims":{…},"deadline",
@@ -355,7 +353,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             claims: &body.claims,
             draft: body.draft(&audiences).ok_or_else(refuse)?,
         };
-        granted(&self.auth.agent_workload(&access, &standing).await.map_err(problem)?)
+        granted(&self.auth.agent_workload(&access, &standing).await?)
     }
 
     /// The enrollment of a child by its parent, `{"agent","key","name","deadline","permissions","allowance","nonce",
@@ -376,7 +374,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             nonce: &nonce,
             proof: &proof,
         };
-        granted(&self.auth.agent_child(&child).await.map_err(problem)?)
+        granted(&self.auth.agent_child(&child).await?)
     }
 
     /// The end of a child by its parent, `{"agent","child","nonce","proof"}` with the parent as `agent`, whose proof
@@ -394,7 +392,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             nonce: &nonce,
             proof: &proof,
         };
-        self.auth.agent_end_child(&end).await.map_err(problem)?;
+        self.auth.agent_end_child(&end).await?;
         Ok(done())
     }
 
@@ -403,7 +401,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
         let agent = id(&agent)?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.revoke_grant(&access, &agent).await.map_err(problem)?)
+        acked(self.auth.revoke_grant(&access, &agent).await?)
     }
 
     /// The acknowledgement of the end or the change of the grant of the agent of the query `?agent=…`, or of the stop of
@@ -411,7 +409,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn pending<B>(&self, request: &Request<B>) -> Answer {
         let agent = parameter(request.uri(), "agent=").map(id).transpose()?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.pending(&access, agent.as_ref()).await.map_err(problem)?)
+        acked(self.auth.pending(&access, agent.as_ref()).await?)
     }
 
     /// The OAuth request of the query of the consent page, for the review: the client, the resource, and the requested
@@ -421,7 +419,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn authorization<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
         let checked = self.auth.authorization_request(query.trim_start_matches('?'));
-        let authorization = match checked.await.map_err(problem)? {
+        let authorization = match checked.await? {
             Ok(authorization) => authorization,
             Err(rsauthnz::bridge::Refusal::Redirect { location, .. }) => return redirect(&location),
             Err(rsauthnz::bridge::Refusal::Show(_)) => return Err(refuse()),
@@ -460,14 +458,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let ([query], body) = grant_body(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
         let (access, _) = self.session(request).await?;
         let checked = self.auth.authorization_request(query.trim_start_matches('?'));
-        let authorization = checked.await.map_err(problem)?.map_err(|_| refuse())?;
+        let authorization = checked.await?.map_err(|_| refuse())?;
         let approve = self.auth.approve_client(
             &access,
             &authorization,
             &body.permissions,
             body.deadline.ok_or_else(refuse)?,
         );
-        redirect(&approve.await.map_err(problem)?)
+        redirect(&approve.await?)
     }
 
     /// The denial of the OAuth request of the query: the redirect to the client with `access_denied`. It commits
@@ -475,7 +473,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn deny_client<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [query] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["query"])?;
         let checked = self.auth.authorization_request(query.trim_start_matches('?'));
-        let authorization = checked.await.map_err(problem)?.map_err(|_| refuse())?;
+        let authorization = checked.await?.map_err(|_| refuse())?;
         redirect(&authorization.deny())
     }
 
@@ -500,7 +498,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         match self.auth.token(body, proof.as_ref()).await {
             Ok(issued) => token(&issued),
             Err(auth::Error::Bridge(error)) => token_error(&error),
-            Err(error) => problem(error).response(&self.site),
+            Err(error) => Problem::from(error).response(&self.site),
         }
     }
 
@@ -514,13 +512,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
         match self.auth.introspect(authorization(request), body).await {
             Ok(answer) => json_reply(answer),
             Err(auth::Error::Bridge(error)) => token_error(&error),
-            Err(error) => problem(error).response(&self.site),
+            Err(error) => Problem::from(error).response(&self.site),
         }
     }
 
     /// The authorization server metadata of the bridge (RFC 8414).
     pub(super) fn server_metadata(&self) -> Answer {
-        let bridge = self.auth.bridge().map_err(problem)?;
+        let bridge = self.auth.bridge()?;
         let origin = self.auth.relying_party().origin();
         let (authorize, token) = (format!("{origin}{CONSENT_PAGE}"), format!("{origin}{TOKEN}"));
         Ok(json_reply(bridge.server_metadata(&authorize, &token)))
@@ -529,7 +527,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// The protected resource metadata of a resource of the bridge (RFC 9728) at the path `path` of its address: the
     /// resource that is the site, whose host can be another one, or a resource at the origin of the site.
     pub(super) fn resource_metadata(&self, path: &str) -> Answer {
-        let bridge = self.auth.bridge().map_err(problem)?;
+        let bridge = self.auth.bridge()?;
         let address = self.site.metadata.as_deref();
         let resource = if address.is_some_and(|address| split_host(address).1 == path) {
             self.auth.resource()
@@ -569,7 +567,7 @@ const fn route(route: Route) -> &'static str {
 /// The identifier of the text form `namespace:value`.
 pub(super) fn id<K: Kind>(text: &str) -> Result<Id<K>, Problem> {
     let (namespace, value) = text.split_once(':').ok_or_else(refuse)?;
-    Id::new(namespace, value).map_err(|_| refuse())
+    Ok(Id::new(namespace, value)?)
 }
 
 /// The member `workload` of `object`: the workload `{"issuer":…,"subject":…,"claims":{…}}`, or null.

@@ -67,11 +67,11 @@ pub enum Failure<R, S> {
 }
 
 impl<R: Recover, S> Recover for Failure<R, S> {
-    /// The recovery of the refusal, and [`Recovery::Restart`] after a failed read: nothing committed.
+    /// The recovery of the refusal, and [`Recovery::Wait`] after a failed read: nothing committed.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Refused(error) => error.recovery(),
-            Self::Store(_) => Recovery::Restart,
+            Self::Store(_) => Recovery::Wait,
         }
     }
 

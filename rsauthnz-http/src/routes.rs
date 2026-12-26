@@ -118,13 +118,10 @@ use core::time::Duration;
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode, Uri};
 use rsauthnz::account::{self, Account, Activity, Name};
-use rsauthnz::agent;
+use rsauthnz::auth::Auth;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
-use rsauthnz::auth::{self, Auth};
 use rsauthnz::client::Client;
-use rsauthnz::custody;
 use rsauthnz::evidence::Backup;
-use rsauthnz::oidc;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{Access, Issued, Session};
@@ -348,39 +345,39 @@ impl<S: Store + Journal + Clone> Routes<S> {
             Ok(None) => Err(Problem::Recovery(Recovery::Refuse)),
             Err(_) => Err(Problem::SignedOut(SESSION)),
         };
-        async move { self.auth.session(&identifier?).await.map_err(problem) }
+        async move { self.auth.session(&identifier?).await.map_err(Problem::from) }
     }
 
     async fn sign_up_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
-        let options = self.auth.sign_up_options(&Name::new(&name)?).await.map_err(problem)?;
+        let options = self.auth.sign_up_options(&Name::new(&name)?).await?;
         Ok(json_reply(options))
     }
 
     async fn sign_up<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
-        self.auth.sign_up(&response).await.map_err(problem)?;
+        self.auth.sign_up(&response).await?;
         Ok(done())
     }
 
     fn sign_in_options<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
-        Ok(json_reply(self.auth.sign_in_options().map_err(problem)?))
+        Ok(json_reply(self.auth.sign_in_options()?))
     }
 
     /// A sign-in, which replaces the session of the request.
     async fn sign_in<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?.with_client(client(request));
         let replaces = self.session(request).await.ok().map(|(access, _)| access);
-        let opened = self.auth.sign_in(assertion, replaces.as_ref()).await.map_err(problem)?;
+        let opened = self.auth.sign_in(assertion, replaces.as_ref()).await?;
         self.with_session(&opened.session)
     }
 
     async fn sign_out<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, _) = self.session(request).await?;
-        self.auth.sign_out(&access).await.map_err(problem)?;
+        self.auth.sign_out(&access).await?;
         let mut response = done();
         self.site.clear_session(response.headers_mut(), SESSION);
         Ok(response)
@@ -402,7 +399,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn sessions<B>(&self, request: &Request<B>) -> Answer {
         let after = after(request)?;
         let (access, _) = self.session(request).await?;
-        let page = self.auth.list(&access, after.as_ref()).await.map_err(problem)?;
+        let page = self.auth.list(&access, after.as_ref()).await?;
         reply(|place| {
             place.object(|object| {
                 object
@@ -417,7 +414,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let after = after(request)?;
         let (access, _) = self.session(request).await?;
         let page = self.auth.activity(&access, after.as_ref()).await;
-        let (changes, after) = page.map_err(problem)?;
+        let (changes, after) = page?;
         reply(|place| {
             place.object(|object| {
                 object.member("activity").array(|items| activity(items, &changes))?;
@@ -430,7 +427,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [session] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["key"])?;
         let session = key(&session)?;
         let (access, _) = self.session(request).await?;
-        self.auth.revoke(&access, &session).await.map_err(problem)?;
+        self.auth.revoke(&access, &session).await?;
         let mut response = done();
         if *access.session().key() == session {
             self.site.clear_session(response.headers_mut(), SESSION);
@@ -441,7 +438,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn refresh_assertion<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let identifier = SESSION.session(request.headers())?.ok_or(Problem::SignedOut(SESSION))?;
-        let assertion = self.auth.refresh_assertion(&identifier).await.map_err(problem)?;
+        let assertion = self.auth.refresh_assertion(&identifier).await?;
         let mut response = done();
         self.site
             .write_assertion(response.headers_mut(), Some(&assertion), self.auth.now());
@@ -451,16 +448,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn renew<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, _) = self.session(request).await?;
-        let issued = self.auth.renew(&access).await.map_err(problem)?;
+        let issued = self.auth.renew(&access).await?;
         self.with_session(&issued)
     }
 
     /// The account page: one session check, the passkeys, and the sessions.
     async fn account_page<B>(&self, request: &Request<B>) -> Answer {
         let (access, account) = self.session(request).await?;
-        let passkeys = self.auth.passkeys(&account).await.map_err(problem)?;
-        let page = self.auth.list(&access, None).await.map_err(problem)?;
-        let retired = self.auth.retired().await.map_err(problem)?;
+        let passkeys = self.auth.passkeys(&account).await?;
+        let page = self.auth.list(&access, None).await?;
+        let retired = self.auth.retired().await?;
         reply(|place| {
             place.object(|object| {
                 self.names(object, &account)?;
@@ -507,14 +504,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.site.check_change(request)?;
         let (access, account) = self.session(request).await?;
         let options = self.auth.add_passkey_options(&access, &account).await;
-        Ok(json_reply(options.map_err(problem)?))
+        Ok(json_reply(options?))
     }
 
     async fn add_passkey<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
         let (access, _) = self.session(request).await?;
-        self.auth.add_passkey(&access, &response).await.map_err(problem)?;
+        self.auth.add_passkey(&access, &response).await?;
         Ok(done())
     }
 
@@ -523,7 +520,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let id = base64url(&id)?;
         let (access, account) = self.session(request).await?;
         let renamed = self.auth.rename_passkey(&access, &account, &id, &name).await;
-        renamed.map_err(problem)?;
+        renamed?;
         Ok(done())
     }
 
@@ -531,10 +528,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["id"])?;
         let id = base64url(&id)?;
         let (access, account) = self.session(request).await?;
-        self.auth
-            .remove_passkey(&access, &account, &id)
-            .await
-            .map_err(problem)?;
+        self.auth.remove_passkey(&access, &account, &id).await?;
         let rp_id = self.auth.relying_party().id();
         reply(|place| place.object(|object| object.member("rpId").str(rp_id)))
     }
@@ -545,7 +539,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let name = Name::new(&name)?;
         let (access, account) = self.session(request).await?;
         let renamed = self.auth.rename_account(&access, &account, &name, &display_name).await;
-        renamed.map_err(problem)?;
+        renamed?;
         let rp_id = self.auth.relying_party().id();
         reply(|place| {
             place.object(|object| {
@@ -563,7 +557,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let after = after.map(|after| key(&after)).transpose()?;
         let (access, account) = self.session(request).await?;
         let export = self.auth.export_account(&access, &account, after.as_ref()).await;
-        let export = export.map_err(problem)?;
+        let export = export?;
         reply(|place| {
             place.object(|object| {
                 object.member("form").str(EXPORT_FORM)?;
@@ -599,7 +593,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
         let (access, account) = self.session(request).await?;
         (Name::new(&name)? == *account.name()).ok_or_else(refuse)?;
-        self.auth.erase_account(&access, &account).await.map_err(problem)?;
+        self.auth.erase_account(&access, &account).await?;
         let rp_id = self.auth.relying_party().id();
         let mut response = reply(|place| {
             place.object(|object| {
@@ -615,7 +609,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
         let name = Name::new(&name)?;
         let (access, _) = self.session(request).await?;
-        let invitation = self.auth.invite(&access, &name).await.map_err(problem)?;
+        let invitation = self.auth.invite(&access, &name).await?;
         reply(|place| place.object(|object| object.member("invitation").base64url(&invitation)))
     }
 
@@ -633,27 +627,27 @@ impl<S: Store + Journal + Clone> Routes<S> {
             _ => return Err(refuse()),
         };
         let (access, _) = self.session(request).await?;
-        self.auth.rotate_issuer(&access, rotation).await.map_err(problem)?;
+        self.auth.rotate_issuer(&access, rotation).await?;
         Ok(done())
     }
 
     async fn activation_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [value] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["invitation"])?;
         let options = self.auth.activation_options(&base64url(&value)?).await;
-        Ok(json_reply(options.map_err(problem)?))
+        Ok(json_reply(options?))
     }
 
     async fn activate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
-        self.auth.activate(&response).await.map_err(problem)?;
+        self.auth.activate(&response).await?;
         Ok(done())
     }
 
     async fn recovery_code<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, account) = self.session(request).await?;
-        let code = self.auth.recovery_code(&access, &account).await.map_err(problem)?;
+        let code = self.auth.recovery_code(&access, &account).await?;
         reply(|place| place.object(|object| object.member("code").str(code.as_str())))
     }
 
@@ -661,14 +655,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [name, code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name", "code"])?;
         let (name, code) = (Name::new(&name)?, Code::parse(code.as_bytes())?);
         let options = self.auth.recovery_options(&name, &code).await;
-        Ok(json_reply(options.map_err(problem)?))
+        Ok(json_reply(options?))
     }
 
     /// A recovery, which opens a new session.
     async fn recover<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let response = passkey::Response::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let response = response.with_client(client(request));
-        let opened = self.auth.recover(&response).await.map_err(problem)?;
+        let opened = self.auth.recover(&response).await?;
         self.with_session(&opened.session)
     }
 
@@ -687,23 +681,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
         self.site
             .write_assertion(response.headers_mut(), issued.assertion(), self.auth.now());
         Ok(response)
-    }
-}
-
-/// The problem of a refusal of an [`Auth`], for a route of the application: [`Problem::Busy`] for an overload, an
-/// early sign-in, a custody that cannot serve now, a key set or a snapshot of workload trust that the server cannot use
-/// now, and a provider token whose refresh has no reply yet, [`Problem::SignedOut`] with [`SESSION`] for a session that
-/// does not serve, and else the recovery of the error.
-pub fn problem<E>(error: auth::Error<E>) -> Problem {
-    match error {
-        auth::Error::Overload
-        | auth::Error::Early(_)
-        | auth::Error::Trust(_)
-        | auth::Error::Custody(custody::Error::Unavailable)
-        | auth::Error::Agent(agent::Error::Trust(_))
-        | auth::Error::Provider(oidc::Error::Refreshing) => Problem::Busy,
-        auth::Error::SignedOut => Problem::SignedOut(SESSION),
-        error => Problem::from(error),
     }
 }
 
@@ -751,7 +728,8 @@ fn texts<'a, const N: usize>(
     members(value, names, |value| text(&value.str()?), other)
 }
 
-/// The members `names` of the object `value` that `read` gives, in their order. `other` reads each other member.
+/// The members `names` of the object `value` that `read` gives, in their order. `other` reads each other member. A null
+/// member is absent, so a page can send the grant of an answer back.
 fn members<'a, T, const N: usize>(
     value: json::Value<'_, 'a, '_>,
     names: [&str; N],
@@ -760,8 +738,9 @@ fn members<'a, T, const N: usize>(
 ) -> Result<[Option<T>; N], json::Error> {
     let mut found = [const { None }; N];
     let mut members = value.members()?;
-    while let Some((key, value)) = members.next()? {
+    while let Some((key, mut value)) = members.next()? {
         match names.iter().position(|name| key == *name) {
+            _ if value.kind()? == json::Kind::Null => value.null()?,
             Some(at) => found[at] = Some(read(value)?),
             None => other(&key, value)?,
         }

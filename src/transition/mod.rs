@@ -896,8 +896,13 @@ pub enum Recovery {
     /// ([`Driver::lookup`](crate::store::driver::Driver::lookup)). Only the holder of the [`Operation`], such as the
     /// server, can look it up. Never submit the request as a new operation: the first attempt can have committed.
     Lookup,
+    /// Nothing committed, and the host cannot serve the request now: it has no room, or its store, its custody, or a
+    /// service that it needs does not answer. Send the request again after a moment.
+    Wait,
     /// Nothing committed. Read the current state again, and propose again as a new operation.
     Restart,
+    /// Nothing committed. The session of the request ended. Clear its cookie, and sign in.
+    SignIn,
     /// Nothing committed. The change needs a fresh user verification of the account
     /// ([`account::Fresh`](crate::account::Fresh)): sign in with a passkey that replaces the session, then propose
     /// again as a new operation.
@@ -1026,11 +1031,12 @@ pub trait Recover {
 }
 
 impl Recover for Error {
-    /// The recovery of the caller: propose again after [`Error::Changed`], [`Error::Full`], and [`Error::Closed`], and
-    /// refuse each other request.
+    /// The recovery of the caller: propose again after [`Error::Changed`] and [`Error::Closed`], wait after
+    /// [`Error::Full`], and refuse each other request.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Changed | Self::Full | Self::Closed => Recovery::Restart,
+            Self::Changed | Self::Closed => Recovery::Restart,
+            Self::Full => Recovery::Wait,
             Self::OperationId
             | Self::Key
             | Self::Request(_)

@@ -6,7 +6,7 @@ use rsauthnz::agent::POLL_INTERVAL;
 use rsauthnz::passkey::RelyingParty;
 use rsauthnz::transition::{Cause, Recover, Recovery};
 
-use crate::routes::{FIELDS, optional_fields};
+use crate::routes::{FIELDS, SESSION, optional_fields};
 use crate::{CookieName, Error, Refusal, Site};
 
 /// The `Cache-Control` value of each response of the binding.
@@ -123,11 +123,12 @@ pub const TYPES: &str = "https://github.com/loadingalias/rsauthnz/blob/main/docs
 ///
 /// | Recovery | Status | Body |
 /// | --- | --- | --- |
+/// | [`Recovery::Wait`] | `503 Service Unavailable` with `Retry-After: 1` | `{"recovery":"restart"}` |
 /// | [`Recovery::Restart`] | `409 Conflict` | `{"recovery":"restart"}` |
 /// | [`Recovery::Lookup`] | `500 Internal Server Error` | `{"recovery":"check"}` |
 /// | [`Recovery::Verify`] | `403 Forbidden` | `{"recovery":"verify"}` |
 /// | [`Recovery::Forget`] | `410 Gone` | `{"recovery":"forget"}` |
-/// | [`Recovery::Refuse`] | `403 Forbidden` | `{"recovery":"refuse"}` |
+/// | [`Recovery::SignIn`], [`Recovery::Refuse`] | `403 Forbidden` | `{"recovery":"refuse"}` |
 ///
 /// Only the server holds the operation of an unknown outcome, so the server looks it up first. Send
 /// [`Recovery::Lookup`] only when the outcome stays unknown after that lookup. The client of `check` then loads the
@@ -135,17 +136,23 @@ pub const TYPES: &str = "https://github.com/loadingalias/rsauthnz/blob/main/docs
 #[must_use]
 pub fn problem(recovery: Recovery) -> Response<Vec<u8>> {
     let (status, name) = named(recovery);
-    response(status, PROBLEM, format!(r#"{{"recovery":"{name}"}}"#).into_bytes())
+    let mut response = response(status, PROBLEM, format!(r#"{{"recovery":"{name}"}}"#).into_bytes());
+    if recovery == Recovery::Wait {
+        let second = HeaderValue::from_static("1");
+        response.headers_mut().insert(RETRY_AFTER, second);
+    }
+    response
 }
 
 /// The status of a recovery, and its name in a problem body.
 const fn named(recovery: Recovery) -> (StatusCode, &'static str) {
     match recovery {
+        Recovery::Wait => (StatusCode::SERVICE_UNAVAILABLE, "restart"),
         Recovery::Restart => (StatusCode::CONFLICT, "restart"),
         Recovery::Lookup => (StatusCode::INTERNAL_SERVER_ERROR, "check"),
         Recovery::Verify => (StatusCode::FORBIDDEN, "verify"),
         Recovery::Forget => (StatusCode::GONE, "forget"),
-        Recovery::Refuse => (StatusCode::FORBIDDEN, "refuse"),
+        Recovery::SignIn | Recovery::Refuse => (StatusCode::FORBIDDEN, "refuse"),
     }
 }
 
@@ -192,9 +199,9 @@ impl Refusal {
 /// assert_eq!(response.status(), 403);
 /// assert_eq!(response.body(), br#"{"recovery":"verify"}"#);
 ///
-/// // A failed read of the store committed nothing, so the client starts again.
+/// // A failed read of the store committed nothing, so the client waits and sends the request again.
 /// let failed = Problem::from(session::Failure::Store("the store is down"));
-/// assert_eq!(failed.response(&site).status(), 409);
+/// assert_eq!(failed.response(&site).status(), 503);
 ///
 /// // A session that does not serve clears its cookie and the assertion cookie of the session.
 /// let response = Problem::SignedOut(SESSION).response(&site);
@@ -219,10 +226,8 @@ pub enum Problem {
     SignedOut(CookieName),
     /// The application checked the assertion before any effect. Refresh it and send this request once.
     RefreshAssertion,
-    /// The host has no room for the request now. Nothing committed, so the client can send the request again later.
-    Busy,
     /// The `Auth` refused this [`Backend`](crate::Backend) itself: its credential, its key, or its clock. The request of
-    /// the client is not the cause, so the response is the one of [`Problem::Busy`]. Log it, and correct the backend.
+    /// the client is not the cause, so the response is the one of [`Recovery::Wait`]. Log it, and correct the backend.
     Backend,
     /// A request to a protected resource of the site had no valid credential of an agent: `401 Unauthorized` with the
     /// challenge of RFC 9728, which names the resource metadata of the site, and `invalid_token` when the request had
@@ -235,8 +240,7 @@ pub enum Problem {
 
 impl Problem {
     /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`Problem::SignedOut`] the
-    /// response of [`Recovery::Refuse`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
-    /// [`Problem::Busy`] and [`Problem::Backend`] give `503` with `Retry-After: 1` and the body of [`Recovery::Restart`].
+    /// response of [`Recovery::SignIn`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
     /// [`Problem::Unauthorized`] gives `401` with the challenge of the site.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
@@ -250,21 +254,14 @@ impl Problem {
                 response
             }
             Self::SignedOut(name) => {
-                let mut response = problem(Recovery::Refuse);
+                let mut response = problem(Recovery::SignIn);
                 site.clear_session(response.headers_mut(), name);
                 response
             }
             Self::RefreshAssertion => {
                 response(StatusCode::UNAUTHORIZED, PROBLEM, br#"{"recovery":"refresh"}"#.to_vec())
             }
-            Self::Busy | Self::Backend => {
-                let mut response = problem(Recovery::Restart);
-                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                response
-                    .headers_mut()
-                    .insert(RETRY_AFTER, HeaderValue::from_static("1"));
-                response
-            }
+            Self::Backend => problem(Recovery::Wait),
             Self::Unauthorized { token } => crate::bridge::unauthorized(site.metadata.as_deref(), token),
         }
     }
@@ -292,7 +289,7 @@ impl Problem {
         let cause = kind.as_deref().and_then(|kind| kind.strip_prefix(TYPES));
         let cause = Cause::ALL.into_iter().find(|known| cause == Some(known.name()));
         Some(match (status, cause) {
-            (StatusCode::SERVICE_UNAVAILABLE, _) => Self::Busy,
+            (StatusCode::SERVICE_UNAVAILABLE, _) => Self::Recovery(Recovery::Wait),
             (StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE, _) => Self::Backend,
             (StatusCode::PAYLOAD_TOO_LARGE, _) => Self::Refusal(Refusal::BodyBytes),
             (_, Some(cause)) => Self::Caused(recovery, cause),
@@ -309,9 +306,11 @@ impl From<Refusal> for Problem {
 
 impl<E: Recover> From<E> for Problem {
     fn from(error: E) -> Self {
-        match error.cause() {
-            Some(cause) => Self::Caused(error.recovery(), cause),
-            None => Self::Recovery(error.recovery()),
+        match (error.recovery(), error.cause()) {
+            // Only an `Auth` gives it, and its cookie has this name.
+            (Recovery::SignIn, _) => Self::SignedOut(SESSION),
+            (recovery, Some(cause)) => Self::Caused(recovery, cause),
+            (recovery, None) => Self::Recovery(recovery),
         }
     }
 }

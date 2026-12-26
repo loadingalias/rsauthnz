@@ -878,10 +878,11 @@ pub enum Error {
 crate::store::converts!(Error: Credential(credential::Error), Time(TimeError), Grant(grant::Error));
 
 impl Recover for Error {
-    /// The caller can start again after a confirmed replay conflict or a full store.
+    /// The caller can start again after a confirmed replay conflict, and waits for a full store.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Full | Self::Conflict => Recovery::Restart,
+            Self::Conflict => Recovery::Restart,
+            Self::Full => Recovery::Wait,
             Self::Grant(error) => error.recovery(),
             _ => Recovery::Refuse,
         }

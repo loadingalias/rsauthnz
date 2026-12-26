@@ -38,10 +38,11 @@
       const item = document.createElement("li");
       const until = agent.grant ? ` until ${new Date(agent.grant.deadline * 1000).toLocaleTimeString()}` : "";
       item.textContent = `${agent.name} (${agent.agent}): ${agent.grant ? wards(agent.grant) : "no access"}${until} `;
-      const end = new Date(Date.now() + SHIFT);
+      const deadline = new Date(Date.now() + SHIFT);
+      const both = [...ward("ward-4b"), ...ward("ward-5a")];
       item.append(
-        button("Grant ward 4B for this shift", () => grant(agent.agent, ward("ward-4b"), end)),
-        button("Add ward 5A", () => grant(agent.agent, [...ward("ward-4b"), ...ward("ward-5a")], end)),
+        button("Grant ward 4B for this shift", () => grant(agent.agent, { permissions: ward("ward-4b"), deadline })),
+        button("Add ward 5A", () => grant(agent.agent, { permissions: both, deadline })),
         button("Revoke access", () => revokeGrant(agent.agent)),
         button("Remove agent", () => revokeAgent(agent.agent)),
       );
