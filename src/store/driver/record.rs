@@ -17,7 +17,7 @@ use crate::transition::{Audit, Key, OperationId, Proposal};
 
 /// The first item of the CBOR form of the mark record. A start refuses a store with another form, so raise the number
 /// with each record form that this version cannot read.
-const FORM: &str = "rsauthnz.store.mark.4";
+const FORM: &str = "rsauthnz.store.mark.5";
 
 /// The action of the commit that writes the mark record.
 pub(super) const MARK: &str = "store.mark";
