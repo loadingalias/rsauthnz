@@ -667,6 +667,29 @@ impl Builder {
         self.activate(store, &mut random, |driver| driver.restore(now)).await
     }
 
+    /// Opens `store` again at `now`, when the move of its site stops after the cut-over ([`Auth::export`]). Then
+    /// [`Builder::build`] serves the site again. Never call it after an import activated the export: two deployments
+    /// would then serve one site ([`Driver::reopen`]).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One activation.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Builder::restore`].
+    pub async fn reopen<S: Store + Journal>(
+        &self,
+        store: &mut S,
+        now: Reading,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        now.bound().ok_or(Error::Clock)?;
+        let mut random = self.draw(b"reopen\0\0")?;
+        let activation = |driver: &mut Driver| {
+            driver.reopen(now);
+            Ok(())
+        };
+        self.activate(store, &mut random, activation).await
+    }
+
     /// The generator of `label` for one operation before the build.
     fn draw<E>(&self, label: &[u8; 8]) -> Result<ChaCha20Rng, Error<E>> {
         match &self.random {
@@ -675,7 +698,7 @@ impl Builder {
         }
     }
 
-    /// Runs the activation `begin` of `store`, a restore or the import of a move, with a driver of its own.
+    /// Runs the activation `begin` of `store`, such as a restore or the import of a move, with a driver of its own.
     async fn activate<S: Store + Journal>(
         &self,
         store: &mut S,

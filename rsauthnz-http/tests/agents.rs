@@ -325,7 +325,7 @@ impl Site {
         let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&self.seconds)));
         let mut import = more(builder(2, issuer(&dir))).import(store, &*custody, with, pin);
         ready(import.read(&stream)).expect("the import takes the stream");
-        let auth = ready(import.finish(clock(&self.seconds))).expect("the destination");
+        let (auth, _) = ready(import.finish(clock(&self.seconds))).expect("the destination");
         let routes = Routes::new(auth).expect("the routes");
         // Each signature of an agent comes after the replay floor of the activation, the skew of an agent, and twice
         // the bound.

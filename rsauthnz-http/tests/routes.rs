@@ -484,14 +484,16 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     ));
 }
 
-/// Contract: a site moves with one call on each side, three times. The first custody seals the site secret to the
-/// destination. The second keeps it, as a custody of a Secure Enclave does, so the secret stays behind, and the
-/// destination makes a new one. The third seals that new one. After each move, the session of a browser serves, its
-/// passkey signs in, and its name and its recovery code give the options of a recovery.
+/// Contract: a move that stops after its cut-over keeps the store closed, until the operator opens it again. Then the
+/// site moves with one call on each side, three times. The first custody seals the site secret to the destination. The
+/// second keeps it, as a custody of a Secure Enclave does, so the secret stays behind, and the destination makes a new
+/// one. The third seals that new one. After each move, the session of a browser serves, its passkey signs in, and its
+/// name and its recovery code give the options of a recovery.
 #[test]
 fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
-    use rsauthnz::auth::site_secret;
+    use rsauthnz::auth::{Error, site_secret};
     use rsauthnz::custody::{Custody, Item};
+    use rsauthnz::store::driver;
 
     let dir = |name: &str| {
         let dir = std::env::temp_dir().join(format!("rsauthnz-http-move-{}-{name}", std::process::id()));
@@ -531,6 +533,19 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     let code = site.post(&mut laptop, "/recovery-code", b"{}");
     let code = code.split('"').nth(3).expect("the code").to_owned();
 
+    let recipient = |custody: &FileCustody| {
+        ready(custody.recipient(KeyId::from_bytes([4; 16]), &mut ChaCha20Rng::from_seed([5; 32]))).expect("a recipient")
+    };
+    let mut stopped = site.routes.auth().store();
+    drop(ready(site.routes.auth().export(&recipient(&custody(&dirs[1])), &first)).expect("the cut-over"));
+    let source = || builder(9, &dirs[0]);
+    let refused = ready(source().build(stopped.clone(), &first, clock.clone())).map(drop);
+    assert!(matches!(refused, Err(Error::Driver(driver::Error::Closed))));
+    ready(source().reopen(&mut stopped, clock())).expect("the reopen");
+    let build = source().build(stopped, &first, clock.clone());
+    site.routes = Routes::new(ready(build).expect("the source again")).expect("the routes");
+    assert_eq!(site.send(&mut laptop, "GET", "/session", b"").status(), StatusCode::OK);
+
     let sources: [Box<dyn Custody>; 3] = [
         Box::new(custody(&dirs[0])),
         Box::new(Kept(custody(&dirs[1]))),
@@ -538,9 +553,7 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     ];
     for (step, (source, dir)) in sources.iter().zip(&dirs[1..]).enumerate() {
         let destination = custody(dir);
-        let with = KeyId::from_bytes([4; 16]);
-        let recipient = ready(destination.recipient(with, &mut ChaCha20Rng::from_seed([5; 32]))).expect("a recipient");
-        let mut export = ready(site.routes.auth().export(&recipient, &**source)).expect("the cut-over");
+        let mut export = ready(site.routes.auth().export(&recipient(&destination), &**source)).expect("the cut-over");
         let mut stream = Vec::new();
         while let Some(part) = ready(export.next()).expect("a part of the stream") {
             stream.extend(part);
@@ -555,11 +568,11 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
         drop(export);
         seconds.fetch_add(10, Ordering::SeqCst);
         let seed = 2 + u8::try_from(step).expect("three moves");
-        let mut import = builder(seed, dir).import(store(), &destination, with, pin);
+        let mut import = builder(seed, dir).import(store(), &destination, KeyId::from_bytes([4; 16]), pin);
         for part in stream.chunks(4_096) {
             ready(import.read(part)).expect("the import takes the part");
         }
-        let auth = ready(import.finish(clock.clone())).expect("the destination");
+        let (auth, _) = ready(import.finish(clock.clone())).expect("the destination");
         // The first sign-in challenge comes after the replay floor of the activation.
         seconds.fetch_add(10, Ordering::SeqCst);
         site = Site {

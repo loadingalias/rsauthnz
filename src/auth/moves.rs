@@ -18,7 +18,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// secret, the key of the names ([`names_key`]), and the issuer key first. A key that cannot leave its custody
     /// ([`custody::Error::Bound`]), such as a key of a Secure Enclave, stays behind, and the destination makes a new one
     /// ([`Builder::import`]). The key of the names always moves, because no new key finds the name of an account. After
-    /// the cut-over, each commit of the site refuses ([`driver::Error::Closed`]).
+    /// the cut-over, each commit of the site refuses ([`driver::Error::Closed`]). When the move stops,
+    /// [`Builder::reopen`] opens the store again.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). Three seals, and the cut-over.
     ///
@@ -69,8 +70,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// for part in stream.chunks(64 * 1024) {
     ///     ready(import.read(part))?;
     /// }
-    /// let moved = ready(import.finish(at(1_800_000_010)))?;
+    /// let (moved, report) = ready(import.finish(at(1_800_000_010)))?;
     /// assert_eq!(moved.authority(), auth.authority());
+    /// assert!(report.stayed.is_empty(), "each site key moved");
     /// # std::fs::remove_dir_all(&source_dir)?;
     /// # std::fs::remove_dir_all(&destination_dir)?;
     /// # Ok::<(), Box<dyn core::error::Error>>(())
@@ -283,21 +285,24 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
     /// again into a new store.
     pub async fn read(&mut self, part: &[u8]) -> Result<(), Error<<S as Store>::Error>> {
         self.buffer.extend_from_slice(part);
+        let mut start = 0;
         loop {
             while let Some(effect) = self.importer.effect() {
                 let installed = export::install(&mut self.store, effect).await.map_err(Error::Store)?;
                 self.importer.give(installed).map_err(Error::Export)?;
             }
-            match self.importer.read(&self.buffer).map_err(Error::Export)? {
-                Some(read) => drop(self.buffer.drain(..read)),
-                None => return Ok(()),
+            match self.importer.read(&self.buffer[start..]).map_err(Error::Export)? {
+                Some(read) => start += read,
+                None => break,
             }
         }
+        self.buffer.drain(..start);
+        Ok(())
     }
 
-    /// The `Auth` of the destination with the time of `clock`. The import checks the whole stream, opens each sealed site
-    /// key in its custody, and activates the store. Then it builds as [`Builder::build`] does, and recovers each site key
-    /// that stayed behind.
+    /// The `Auth` of the destination with the time of `clock`, and the report of the import. The import checks the whole
+    /// stream, opens each sealed site key in its custody, and activates the store. Then it builds as [`Builder::build`]
+    /// does, and recovers each site key that stayed behind.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). At most three opens, the activation, and the build.
     ///
@@ -308,21 +313,7 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
     /// for an issuer key, sealed or staying behind, with no custody of the issuer. [`Error::Custody`] for an open that
     /// refuses.
     /// [`Error::Profile`] and [`Error::Driver`] for an activation that refuses. Then the errors of [`Builder::build`].
-    pub async fn finish<C>(self, clock: C) -> Result<Auth<S>, Error<<S as Store>::Error>>
-    where
-        C: Fn() -> Reading + Send + Sync + 'static,
-    {
-        self.finish_with_report(clock).await.map(|(auth, _)| auth)
-    }
-
-    /// Activate the destination and report the records, keys and provider grants that need new consent.
-    ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The work of [`Self::finish`].
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::finish`].
-    pub async fn finish_with_report<C>(mut self, clock: C) -> Result<(Auth<S>, Report), Error<<S as Store>::Error>>
+    pub async fn finish<C>(mut self, clock: C) -> Result<(Auth<S>, Report), Error<<S as Store>::Error>>
     where
         C: Fn() -> Reading + Send + Sync + 'static,
     {

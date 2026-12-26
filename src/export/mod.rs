@@ -358,7 +358,7 @@ pub struct Report {
     /// The count of the journal entries.
     pub entries: u64,
     /// Sealed provider grants that need new consent because the import did not carry the site secret.
-    /// Only [`Import::finish_with_report`](crate::auth::Import::finish_with_report) knows the destination custody.
+    /// Only [`Import::finish`](crate::auth::Import::finish) knows the destination custody.
     pub ended_provider_grants: u64,
     /// Each key and secret that the stream carries sealed.
     pub sealed: Vec<(KeyId, Item)>,

@@ -436,7 +436,7 @@ fn moved_grants_and_logout_hints_need_the_original_site_secret() {
         ready(import.read(&stream)).unwrap();
         site.seconds.fetch_add(10, Ordering::SeqCst);
         let report;
-        (auth, report) = ready(import.finish_with_report(clock.clone())).unwrap();
+        (auth, report) = ready(import.finish(clock.clone())).unwrap();
         assert_eq!(report.ended_provider_grants, u64::from(step));
         site.seconds.fetch_add(10, Ordering::SeqCst);
         let (access, link) = account(&auth, &opened);
