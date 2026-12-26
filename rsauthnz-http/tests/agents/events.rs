@@ -342,15 +342,7 @@ fn a_receiver_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
             (&of_child, "agent-revoked-1", &[], "rsauthnz:agent.child.end"),
         ],
     );
-    let statement = agent::Rotation::statement(&id(agent), &key.public, &next.public, 1);
-    let rotation = format!(
-        r#"{{"agent":"{agent}","key":"{}","old_signature":"{}","new_signature":"{}"}}"#,
-        base64url(&next.public),
-        base64url(&key.sign(&statement)),
-        base64url(&next.sign(&statement))
-    );
-    let (status, rotated) = site.machine("/agents/rotate", json, rotation.as_bytes());
-    assert_eq!(status, StatusCode::OK, "{rotated}");
+    site.rotated(agent, [&key, &next], 1);
     let named = format!(r#"{{"agent":"{agent}"}}"#);
     site.revoke(&mut browser, "/grants/revoke", named.as_bytes());
     site.revoke(&mut browser, "/agents/revoke", named.as_bytes());

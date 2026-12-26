@@ -293,7 +293,7 @@ fn expired_broken_or_unanchored_statements_never_select_a_fetch() {
     for token in [
         broken,
         sign(1, &valid.replace("1800001200", "1800000001")),
-        sign(1, &valid.replace("1799999990", "1800000001")),
+        sign(1, &valid.replace("1799999990", "1800000060")),
         sign(1, &leaf(r#""https://evil.example""#)),
         sign(1, &valid.replace(&set(&[1]), &set(&[1, 1]))),
         sign(
@@ -307,6 +307,13 @@ fn expired_broken_or_unanchored_statements_never_select_a_fetch() {
         assert!(matches!(world.due(0), Err(Refresh::Pending)));
         assert!(!world.rp.issuers()[0].authorization_origin(A, at(0)));
     }
+}
+
+#[test]
+fn a_statement_that_an_entity_signs_at_the_request_is_fresh() {
+    let (mut world, _) = world(&[]);
+    let ahead = leaf(r#""https://root.example""#).replace("1799999990", "1800000059");
+    give(&mut world, LEAF_CONFIG, &sign(1, &ahead), 0).expect("a clock 60 s ahead of the earliest time");
 }
 
 #[test]

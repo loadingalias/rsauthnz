@@ -60,6 +60,8 @@
 //! | `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the identity |
 //! | `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the identity of the pairing, after a lost reply. It commits nothing |
 //! | `POST /agents/rotate` | JSON of an agent: the rotation, signed by both keys | `{}` |
+//! | `POST /agents/web-key` | `{"key"}` of an agent, the 32 bytes of an Ed25519 public key in base64url, with its HTTP message signature | `{}` after the commit: the key signs the requests of the agent for other sites (Web Bot Auth), in place of an earlier one |
+//! | `GET /agents/keys/<value>` | | The JWK set with the key of `POST /agents/web-key` of the agent with that identifier value, or `{"keys":[]}` when it ended or has none. A verifier can keep it for 60 seconds |
 //! | `POST /agents/workload` | `{"name","issuer","subject","claims":{…},"deadline","permissions"}`: the workload that the account approves for each of its runs ([`Standing`](rsauthnz::agent::Standing)), and the grant | `{"agent","permissions","deadline"}` after the commit. The person puts `agent` into the workload. Needs a fresh user verification |
 //! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","name","deadline","permissions","allowance","nonce","proof"}`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit. `403` for more than the grant or the allowance of the parent gives, and `409` when the parent has the most live children |
 //! | `POST /agents/child/end` | JSON of a parent agent: `{"agent","child","nonce","proof"}`, whose proof covers [`end_statement`](rsauthnz::agent::end_statement) | `{}` after the end of the child |
@@ -146,6 +148,7 @@ pub use self::backend::BACKEND_BYTES_MAX;
 pub use self::decisions::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
 pub use self::events::TRANSMITTER_METADATA;
 
+pub(crate) use agents::WEB_KEYS;
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 
 use crate::response::NO_STORE;
@@ -289,6 +292,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/agents/pair" => self.agent_pair(&request).await,
             "/agents/paired" => self.agent_paired(&request).await,
             "/agents/rotate" => self.agent_rotate(&request).await,
+            "/agents/web-key" => self.agent_web_key(&request).await,
+            path if get && let Some(agent) = path.strip_prefix(WEB_KEYS) => self.agent_web_keys(agent).await,
             "/agents/workload" => self.agent_workload(&request).await,
             "/agents/child" => self.agent_child(&request).await,
             "/agents/child/end" => self.agent_end_child(&request).await,

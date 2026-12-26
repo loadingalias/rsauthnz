@@ -32,6 +32,7 @@ use axum::body::Bytes;
 use host::{Host, ORIGIN};
 use http::StatusCode;
 use load::{Client, Sample, ending, percentile, records, times};
+use rsauthnz::account::ACTIVITY_LIFETIME;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use support::{Browser, Site};
@@ -326,19 +327,22 @@ async fn a_legitimate_sign_in_keeps_its_latency_during_a_flood_of_verifications(
 }
 
 /// Contract: at the commit budget, the records with an end stay within their limit, and each one leaves after its
-/// end.
+/// end. Only the head of the audit log stays, because the next commit names its place.
 #[tokio::test]
 #[ignore = "a resource run: run it alone, in a release build, on a quiet host"]
 async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() {
-    // A sign-in keeps a replay record for 302 s, a session for 30 minutes, and an audit and an outcome record for the
-    // retention of 1 hour. A pass removes a record at most 5 s after its end. The start and the burst add 100.
+    // A sign-in keeps a replay record for 302 s, a session for 30 minutes, an audit and an outcome record for the
+    // retention of 1 hour, and an activity record for 90 days, so for the whole run. A pass removes a record at most 5 s
+    // after its end. The start and the burst add 100.
     const SIGN_INS: usize = 20;
-    const LIMIT: usize = SIGN_INS * (302 + 1_800 + 2 * 3_600) + SIGN_INS * 4 * 5 + 100;
+    const LIMIT: usize = SIGN_INS * (302 + 1_800 + 2 * 3_600 + 5_400) + SIGN_INS * 4 * 5 + 100;
     println!("risk: records with an end stay in the store after their end");
     println!(
-        "budget: {SIGN_INS} sign-ins in each second of the host clock for 5,400 seconds, then 2 hours with no sign-in"
+        "budget: {SIGN_INS} sign-ins in each second of the host clock for 5,400 seconds, then 90 days with no sign-in"
     );
-    println!("bounds: at most {LIMIT} records with an end at each time; none of them 2 hours after the last sign-in");
+    println!(
+        "bounds: at most {LIMIT} records with an end at each time; only the head of the audit log 90 days after the last sign-in"
+    );
     println!("stop: one result");
     let memory = Memory::new(Schedule::None).with_retention(web::RETENTION);
     let (site, _app) = Site::on(ORIGIN, 1_800_000_000, memory.clone(), memory.clone());
@@ -378,12 +382,12 @@ async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() 
         [0; 32],
     )
     .json();
-    site.advance(7_200);
+    site.advance(ACTIVITY_LIFETIME.as_secs());
     let mut passes = 0;
-    while ending(&memory).await > 0 {
+    while ending(&memory).await > 1 {
         passes += 1;
-        // The largest kind has 72,060 records, and 282 passes of 256 records remove them.
-        assert!(passes <= 20, "records with an end stay after {} passes", passes * 20);
+        // The largest kind has 108,002 records, and 422 passes of 256 records remove them.
+        assert!(passes <= 22, "records with an end stay after {} passes", passes * 20);
         for _ in 0..20 {
             site.advance(1);
             let reply = site
@@ -393,5 +397,5 @@ async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() 
         }
     }
     println!("result: the most records with an end: {most} of {LIMIT}");
-    println!("result: no record with an end after {} passes", passes * 20);
+    println!("result: only the head of the audit log after {} passes", passes * 20);
 }

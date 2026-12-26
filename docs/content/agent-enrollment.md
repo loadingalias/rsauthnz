@@ -259,8 +259,8 @@ owner, the name, and the grant stay.
 let statement = Rotation::statement(&agent, &current_key, &new_key, generation);
 ```
 
-`generation` is 1 after the enrollment, and one more after each rotation. The agent sends this body to
-`POST /agents/rotate`:
+`generation` is 1 after the enrollment, and one more after each rotation and each new
+[key for other sites](#sign-requests-to-other-sites). The agent sends this body to `POST /agents/rotate`:
 
 ```json
 {"agent":"rsauthnz:…","key":"<base64url of the new key>","old_signature":"<base64url>","new_signature":"<base64url>"}
@@ -268,6 +268,32 @@ let statement = Rotation::statement(&agent, &current_key, &new_key, generation);
 
 The old key and each credential of it then refuse. After a lost answer, send the same body again, and use the new key. A
 `403` for the second body means that the first one committed.
+
+## Sign requests to other sites
+
+Another site can recognize your agent by its signature
+([Web Bot Auth, draft 01](https://datatracker.ietf.org/doc/html/draft-ietf-webbotauth-httpsig-protocol-01)). The agent signs
+with a second key, which gives no access to your site. After its first grant, the agent adds the key one time:
+
+```rust
+let web = custody.enroll(KeyId::random(&mut random), Algorithm::Ed25519, &mut random).await?;
+client.add_web_key(&agent, &web).await?;
+```
+
+Then it signs each request to another site just before it sends it:
+
+```rust
+let mut request = Request::get("https://shop.example/cart").body(Vec::new())?;
+client.sign_web(&agent, &web, &mut request).await?;
+```
+
+- After a lost answer, add the same key again. A new key replaces the earlier one.
+- `Signature-Agent` names an address of your site, `/agents/keys/…`, which serves the public key. When the agent ends, the
+  address has no key. A verifier can keep a key for 60 seconds.
+- The signature lasts 60 seconds. It covers the method, the host, and the path, but no query and no body.
+- Ed25519 is a [classical algorithm](profiles.md), the one that these verifiers have.
+
+`web-bot-auth` 0.3.0 of Cloudflare accepts the signature of a live agent, and refuses it after the agent ends.
 
 ## End an agent
 
@@ -280,8 +306,8 @@ person, revoke it and enroll it again. No operation changes an owner.
 - **An enrollment or a pairing code.** Make a new one. The earlier one ends unused.
 - **A finish.** [Ask for a credential](grants.md#get-an-agent-credential). A credential, or a `403` with the type
   `#grant-ended`, means that the finish committed. After a `403` with no type, enroll again.
-- **A restore** ends each open request and code. An agent that enrolled after the snapshot enrolls again. A revoked agent and
-  a replaced key never serve again.
+- **A restore** ends each open request and code. An agent that enrolled, or changed one of
+  its keys, after the snapshot enrolls again. A revoked agent and a replaced key never serve again.
 
 ## Without `Auth`
 

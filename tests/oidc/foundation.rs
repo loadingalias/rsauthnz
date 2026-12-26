@@ -1,7 +1,8 @@
 //! The OpenID Foundation server controls its own plans. Each module gets a new site.
-//! Only the key rotation case and each FAPI 2.0 module use the same site twice.
+//! Only the key rotation case, the federation peers and each FAPI 2.0 module use the same site twice.
 
 use core::mem::DropGuard;
+use core::slice;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
@@ -13,7 +14,9 @@ use rsauthnz::account::Name;
 use rsauthnz::auth::{Auth, Error as Failure, ProviderAction, ProviderReply, ProviderRequest};
 use rsauthnz::client::Client;
 use rsauthnz::jose;
-use rsauthnz::oidc::{CLOCK_SKEW_MAX, Presented, TlsIdentity, TlsMethod, Verification};
+use rsauthnz::oidc::{
+    CLOCK_SKEW_MAX, Entity, Federation, Metadata, Presented, TlsIdentity, TlsMethod, TrustAnchor, Verification,
+};
 use rsauthnz_conformance::memory;
 use rustls::pki_types::ServerName;
 use rustls::time_provider::DefaultTimeProvider;
@@ -34,9 +37,10 @@ fn now() -> Reading {
     Reading::new(time, Some(Duration::from_secs(1)), ReadingSource::Caller)
 }
 
-/// The FAPI 2.0 client keys in custody, registered with each plan.
+/// The client keys in custody. A FAPI 2.0 plan registers them, and the Entity Configuration publishes `client`.
 struct Keys {
     client: Handle,
+    entity: Handle,
     dpop: Handle,
     tls: TlsIdentity,
 }
@@ -218,10 +222,19 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
     let mut fields = registration.split('\n');
     let [module, issuer, origin, mode, secret] = core::array::from_fn(|_| fields.next().expect("client field"));
     // A FAPI 2.0 plan gives its client authentication, token binding, request, response and resource.
-    let fapi: Vec<&str> = fields.collect();
+    // A federation gives the place of the signed request, its trust anchor with the key set, and the superior.
+    let profile: Vec<&str> = fields.collect();
     let redirect = format!("{origin}/provider/callback/oidf");
-    let (security, algorithms) = match fapi.as_slice() {
+    let (security, algorithms) = match profile.as_slice() {
         [] => (downgraded(ClientAuth::Basic(secret)), &[Algorithm::Rs256]),
+        [request, _, _, _] => (
+            Security {
+                par: if *request == "pushed" { Par::Pushed } else { Par::Off },
+                jar: Jar::Signed,
+                ..downgraded(ClientAuth::PrivateKeyJwt(&keys.client))
+            },
+            &[Algorithm::Es256],
+        ),
         [auth, binding, request, response, _] => (
             Security {
                 client_auth: match *auth {
@@ -240,26 +253,40 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
         ),
         _ => panic!("unknown client profile"),
     };
-    let mut config = Config::discovery(
-        issuer,
-        "rsauthnz",
-        &redirect,
-        security,
-        algorithms,
-        trust::Freshness {
-            max_age: Duration::from_secs(300),
-            uncertainty: Duration::from_secs(1),
-            propagation: Duration::from_secs(301),
-            retry: Duration::from_millis(1),
-        },
-    );
+    let freshness = trust::Freshness {
+        max_age: Duration::from_secs(300),
+        uncertainty: Duration::from_secs(1),
+        propagation: Duration::from_secs(301),
+        retry: Duration::from_millis(1),
+    };
+    let mut config = Config::discovery(issuer, "rsauthnz", &redirect, security, algorithms, freshness);
+    let federation = match profile.as_slice() {
+        &[_, id, key_set, superior] => {
+            let key_set = key_set.as_bytes();
+            Some((TrustAnchor { id, key_set }, superior))
+        }
+        _ => None,
+    };
+    if let Some((anchor, superior)) = &federation {
+        config.client_id = origin;
+        config.metadata = Metadata::Federation(Federation {
+            freshness,
+            anchors: slice::from_ref(anchor),
+            intermediates: if *superior == anchor.id {
+                &[]
+            } else {
+                slice::from_ref(superior)
+            },
+            algorithms,
+        });
+    }
     config.verification = Verification::SignIn;
     config.response_mode = match mode {
         "query" => ResponseMode::Query,
         "form_post" => ResponseMode::FormPost,
         _ => panic!("unknown response mode"),
     };
-    if module.starts_with("discovery-") && fapi.is_empty() {
+    if module.starts_with("discovery-") && profile.is_empty() {
         let count = if module == "discovery-jwks-uri-keys" { 2 } else { 1 };
         discover(&mut peer.lock().unwrap(), &config, count)?;
         return Ok("discovered".into());
@@ -270,9 +297,14 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
         let reply = io.lock().unwrap().send(request);
         Box::pin(async move { reply })
     })?;
-    let builder = match fapi.last() {
-        None => builder.provider_user_info(issuer, &format!("{issuer}userinfo"), &["profile"])?,
-        Some(resource) => {
+    let builder = match profile.as_slice() {
+        [] => builder.provider_user_info(issuer, &format!("{issuer}userinfo"), &["profile"])?,
+        [_, _, _, superior] => builder.federation_entity(Entity {
+            keys: vec![keys.entity.clone()],
+            superiors: vec![(*superior).into()],
+            client_keys: Vec::new(),
+        })?,
+        [.., resource] => {
             let api = resource.split('/').take(3).collect::<Vec<_>>().join("/");
             builder.provider_api(issuer, &api, &[])?
         }
@@ -296,6 +328,10 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
     let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
     let site = ready(builder.build(store, &custody(), clock))?;
     *setup.lock().unwrap() = None;
+    if let Some(entity) = ready(site.entity_configuration())? {
+        let mut host = peer.lock().unwrap();
+        host.call("entity", [&[], &[], entity.as_bytes(), &[]]);
+    }
     let name = Name::new("alice").unwrap();
     let login = |action| {
         let start = ready(site.provider_start(issuer, action))?;
@@ -315,7 +351,7 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
         ready(site.session(opened.session.identifier()))
     };
     let (access, account) = login(ProviderAction::SignUp(&name))?;
-    if let Some(resource) = fapi.last() {
+    if let [_, _, _, _, resource] = profile.as_slice() {
         // Only an API sign-in of a linked identity keeps a grant. The suite ends at the resource.
         // Each request of a plan has its one configured scope, so the grant names no scope beside `openid`.
         let (access, account) = login(ProviderAction::Api(&[]))?;
@@ -353,7 +389,7 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
         }
         return Ok("api-nonce".into());
     }
-    if module == "signing-key-rotation" {
+    if matches!(module, "signing-key-rotation" | "peers") {
         let (_, again) = login(ProviderAction::SignIn)?;
         assert_eq!(account.account(), again.account());
     }
@@ -388,6 +424,22 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
 #[test]
 #[ignore = "OpenID Foundation RP plans on an isolated Docker host"]
 fn foundation_relying_party_plans() {
+    run_plans("foundation.py", "openid");
+}
+
+#[test]
+#[ignore = "OpenID Federation RP plans on an isolated Docker host"]
+fn foundation_federation_plans() {
+    run_plans("foundation.py", "federation");
+}
+
+#[test]
+#[ignore = "containers of simplesamlphp-module-oidc and lighthouse on an isolated Docker host"]
+fn a_person_signs_in_at_a_provider_of_another_federation_software() {
+    run_plans("peers.py", "peers");
+}
+
+fn run_plans(script: &str, group: &str) {
     // The world keeps the custody directory of the client keys until the end.
     let mut world = World::new();
     let ca = tls::enroll(&mut world, 30);
@@ -395,11 +447,14 @@ fn foundation_relying_party_plans() {
     let leaf = tls::issue(&mut world, &ca, &key, tls::CLIENT);
     let keys = Keys {
         client: client_key(&[32; 16], Algorithm::Es256),
+        entity: client_key(&[34; 16], Algorithm::Es256),
         dpop: client_key(&[33; 16], Algorithm::Es256),
         tls: TlsIdentity::new(&key, &leaf).unwrap(),
     };
     let child = Command::new("python3")
-        .args(["-I", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oidc/foundation.py")])
+        .arg("-I")
+        .arg(format!("{}/tests/oidc/{script}", env!("CARGO_MANIFEST_DIR")))
+        .arg(group)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

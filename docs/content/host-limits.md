@@ -36,7 +36,8 @@ request, and a refusal with no signature check, takes at most 50 ms at the 99th 
 
 Two more runs check the store:
 
-- 20 sign-ins in each second for 90 minutes keep at most 186,540 records with an end, and each one leaves after its end.
+- 20 sign-ins in each second for 90 minutes keep at most 294,640 records with an end. After the last end, only the head of the
+  audit log stays.
 - 8 concurrent processes of one agent charge one budget. A payment commits one time or refuses with `409`, and the spent sum is the sum
   of the committed payments.
 
@@ -45,17 +46,17 @@ serves. A shutdown answers each request in flight and then stops.
 
 ## The last results
 
-Release builds on macOS 27.2.1 with an Apple M1 Pro, 2026-11-30 (web) and 2026-12-10. Each value is one run, so it is no performance
-claim. No run on Linux or Windows is recorded.
+Release builds on Ubuntu 26.04 with 16 Graviton4 vCPUs (EC2 `c8g.4xlarge`), 2026-12-26. Each value is one run, so it is no
+performance claim. No run on Windows is recorded.
 
 | Run | Refusals (99th percentile) | Legitimate requests during the flood (99th percentile) |
 | --- | --- | --- |
-| Malformed input | 1.9 ms | — |
-| Sign-ins | 3.4 ms | 100 of 100 sign-ins, 2.7 ms |
-| Approvals | 2.5 ms | 100 of 100 approvals, 2.6 ms |
-| Concurrent payments | 182 of 800 conflicted | 618 of 800 paid, 5.9 ms |
-| Forged signatures | — | 80 of 80 reads, 8.1 ms |
-| Forged tokens | — | 80 of 80 reads, 6.4 ms |
-| Forged TLS sessions | — | 80 of 80 readings, 4.0 ms |
+| Malformed input | 3.3 ms | — |
+| Sign-ins | 4.2 ms | 100 of 100 sign-ins, 2.5 ms |
+| Approvals | 4.7 ms | 100 of 100 approvals, 2.0 ms |
+| Concurrent payments | 421 of 800 conflicted | 379 of 800 paid, 2.7 ms |
+| Forged signatures | — | 80 of 80 reads, 7.3 ms |
+| Forged tokens | — | 80 of 80 reads, 4.6 ms |
+| Forged TLS sessions | — | 80 of 80 readings, 2.1 ms |
 
-On a computer with a load average of 15, the flood of approvals missed its bound: the 99th percentile of a `503` was 134.6 ms.
+The 90 minutes of sign-ins kept at most 294,162 records with an end.

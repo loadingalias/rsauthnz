@@ -28,6 +28,8 @@ sign_request(&custody, &handle, &credential, &mut request, httpsig::LIFETIME_DEF
 - Send the request once. To send the same content again, sign again.
 - `LIFETIME_DEFAULT` is 60 seconds. The clocks of the agent and the server can differ by 30 seconds.
 
+A request to another site takes [another signature](agent-enrollment.md#sign-requests-to-other-sites).
+
 For a key in no custody, [`signature_draft`](../../rsauthnz-http/src/signature.rs) gives the bytes to sign, and
 `add_signature` adds the fields.
 

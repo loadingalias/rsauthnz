@@ -62,6 +62,8 @@ client.sign(&agent, &mut request).await?;
 Sign just before you send, and send the request once. The client gets a new credential before the old one ends. When the owner
 [changes the grant](grants.md), the site answers `403`: call `client.renew()` and sign again.
 
+Other sites can recognize the agent by [another signature](agent-enrollment.md#sign-requests-to-other-sites).
+
 ## Connect a CLI
 
 ```rust

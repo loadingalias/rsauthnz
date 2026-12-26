@@ -160,6 +160,7 @@ use crate::custody::{self, Custody, Handle};
 use crate::evidence::{Evidence, Method};
 use crate::form::{self, Form};
 use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
+pub use crate::jose::CLOCK_SKEW_MAX;
 use crate::jose::{self, dpop};
 use crate::limits::Limits;
 use crate::passkey::{self, User, UserHandle};
@@ -172,9 +173,6 @@ use crate::trust::{self, Freshness, KeySet, Refreshed, Ticket};
 
 /// The lifetime of a login transaction: 10 minutes from its start.
 pub const LOGIN_LIFETIME: Duration = Duration::from_secs(10 * 60);
-
-/// The most time that the clock of a provider can differ from the reading, for `iat` and `auth_time`.
-pub const CLOCK_SKEW_MAX: Duration = Duration::from_secs(60);
 
 /// The most issuers of a relying party.
 pub const ISSUERS_MAX: usize = 32;

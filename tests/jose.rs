@@ -317,8 +317,9 @@ fn the_claims_of_a_jwt_hold_at_the_reading() {
     assert_eq!(jwt_at(&claims(r#""exp":1000"#), at(900)), Ok(Some(1000)));
     // The reading can be one second late: an `exp` within the bound refuses.
     assert_eq!(jwt_at(&claims(r#""exp":1000"#), at(999)), Err(Error::Expired));
-    assert_eq!(jwt_at(&claims(r#""exp":1000,"nbf":950"#), at(900)), Err(Error::NotYet));
-    assert_eq!(jwt_at(&claims(r#""exp":1000,"nbf":950"#), at(951)), Ok(Some(1000)));
+    // The clock of the issuer can be ahead, so a token that starts at its issuance serves at once.
+    assert_eq!(jwt_at(&claims(r#""exp":1000,"nbf":959"#), at(900)), Ok(Some(1000)));
+    assert_eq!(jwt_at(&claims(r#""exp":1000,"nbf":960"#), at(900)), Err(Error::NotYet));
     assert_eq!(jwt_at(&claims(r#""sub":"alice""#), at(900)), Err(Error::Claims));
     assert_eq!(jwt_at(&claims(r#""exp":"1000""#), at(900)), Err(Error::Claims));
     let many = format!(r#"{{"iss":"{ISSUER}","aud":["https://other.example","{AUDIENCE}"],"exp":1000}}"#);

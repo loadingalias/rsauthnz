@@ -12,8 +12,8 @@ use super::documents::Lookup;
 use super::{Auth, Error, issuer, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
-    Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, Platform, RedirectCode,
-    Request, Rotation, Standing, Started, Status, UserCode,
+    self, Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, Platform,
+    RedirectCode, Request, Rotation, Standing, Started, Status, UserCode,
 };
 use crate::authz::{self, Granted};
 use crate::bridge::{self, Authorization, Bridge, Token};
@@ -26,7 +26,7 @@ use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::session_binding::{Challenge, Connection, Session};
-use crate::store::{Journal, Store};
+use crate::store::{self, Journal, Store};
 use crate::time::Reading;
 use crate::transition::{Key, OperationId, Outcome, Recover as _, Recovery};
 use rscrypto::SecretString;
@@ -49,7 +49,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`Error::Workload`] for a workload that the `Auth` does not trust. [`Error::Agent`] with
-    /// [`agent::Error::Trust`](crate::agent::Error::Trust) for a key set or a snapshot that is missing or stale, also
+    /// [`agent::Error::Trust`] for a key set or a snapshot that is missing or stale, also
     /// after a failed fetch, and with each other refusal of the token or the credential. [`Error::Agent`] for a request
     /// with no loopback address and no workload when the agent-shown code is off, and for a name that is not valid. The
     /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
@@ -280,8 +280,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`Error::Agent`] for each refusal of [`Agents::child`](crate::agent::Agents::child), such as
-    /// [`agent::Error::Wider`](crate::agent::Error::Wider) for a grant beyond the grant of the parent or its allowance,
-    /// and [`agent::Error::Children`](crate::agent::Error::Children) for a parent at the most children of its
+    /// [`agent::Error::Wider`] for a grant beyond the grant of the parent or its allowance,
+    /// and [`agent::Error::Children`] for a parent at the most children of its
     /// allowance. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn agent_child(&self, child: &Child<'_>) -> Result<Grant, Error<<S as Store>::Error>> {
         let now = self.now();
@@ -318,7 +318,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Agent`] with [`agent::Error::NotEnrolled`](crate::agent::Error::NotEnrolled) if no pairing with the
+    /// [`Error::Agent`] with [`agent::Error::NotEnrolled`] if no pairing with the
     /// code and the key committed. [`Error::Store`] if the read fails.
     pub async fn agent_paired(&self, pairing: &Pairing) -> Result<Identity, Error<<S as Store>::Error>> {
         Ok(self.inner.grants.agents.paired(&mut self.store(), pairing).await?)
@@ -375,6 +375,43 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(())
     }
 
+    /// The Ed25519 key `key` for Web Bot Auth of the agent that signed the request of `evidence`
+    /// ([`Agents::web_key`](crate::agent::Agents::web_key)). It replaces an earlier one. The same key again commits
+    /// nothing.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the identity and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for each refusal of the key. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_web_key(&self, evidence: &Evidence, key: [u8; 32]) -> Result<(), Error<<S as Store>::Error>> {
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, _, random) = slot.parts();
+        let operation = OperationId::random(random);
+        let agents = &self.inner.grants.agents;
+        let (proposal, plan) = match agents.web_key(store, evidence, key, now, operation).await {
+            Err(store::Failure::Refused(agent::Error::Rotated)) => return Ok(()),
+            proposed => proposed?,
+        };
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
+    }
+
+    /// The JWK set of the agent `agent` for Web Bot Auth ([`Agents::web_keys`](crate::agent::Agents::web_keys)). An agent
+    /// that ended has an empty set.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of the identity.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Agent`] for a record with no valid form, and [`Error::Store`] if a read fails.
+    pub async fn agent_web_keys(&self, agent: &Id<Agent>) -> Result<String, Error<<S as Store>::Error>> {
+        let agents = &self.inner.grants.agents;
+        Ok(agents.web_keys(&mut self.store(), agent, self.now()).await?)
+    }
+
     /// The end of the agent `agent` by its owner, the account of `access`. Its key refuses at once, and each of its
     /// grants with it. It gives the acknowledgement of the end ([`Auth::pending`]).
     ///
@@ -409,7 +446,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Agent`] with [`agent::Error::NotEnrolled`](crate::agent::Error::NotEnrolled) if the owner has no agent
+    /// [`Error::Agent`] with [`agent::Error::NotEnrolled`] if the owner has no agent
     /// to stop. The errors of [`Auth::slot`], [`Slot::commit`](super::Slot::commit), and [`Auth::pending`].
     pub async fn stop_agents(&self, access: &Access) -> Result<Ack, Error<<S as Store>::Error>> {
         let now = self.now();

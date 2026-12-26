@@ -318,12 +318,19 @@ Test your registration with the live provider before you deploy. These have run:
   Each required test passed in the Basic, Config, Form Post Basic, RP-initiated logout, and back-channel logout plans.
   Each test passed in the FAPI 2.0 Security Profile and Message Signing plans.
   The [logs](../../tests/oidc/records/2026-12-19) give each verdict. They are no certification.
+- The OpenID Federation client plan of that suite, on 2026-12-26, with the signed request in the address and with PAR. In
+  each run, the client took the correct decision in all 10 tests. The suite marks 4 of them as failed, because it compares the
+  audience of the client assertion with the ID of the client, not of the provider.
+  The [logs](../../tests/oidc/records/2026-12-26) give each verdict.
+- [simplesamlphp-module-oidc](https://github.com/simplesamlphp/simplesamlphp-module-oidc) 6.6.2 in a federation of
+  [lighthouse](https://github.com/go-oidfed/lighthouse) 0.24.1, on Linux: web sign-up and sign-in through a trust anchor and
+  an intermediate.
 - Keycloak 26.8.2 on Linux: web sign-up with a query and a form, native sign-up, and device sign-in.
 
-Google, Entra, Apple, GitHub, FedCM, and OpenID Federation ran only with controlled replies.
+Google, Entra, Apple, GitHub, and FedCM ran only with controlled replies.
 
-The [conformance test](../../tests/oidc/foundation.rs) needs a disposable Linux host with Python 3, OpenSSL, and Docker:
+The [conformance tests](../../tests/oidc/foundation.rs) need a disposable Linux host with Python 3, OpenSSL, and Docker:
 
 ```sh
-cargo xtask test -p rsauthnz --test oidc --run-ignored only -E 'test(=foundation::foundation_relying_party_plans)' --no-capture
+cargo xtask test -p rsauthnz --test oidc --run-ignored only -E 'test(foundation::)' --no-capture
 ```

@@ -5,7 +5,8 @@
 use core::num::NonZeroU64;
 use core::time::Duration;
 
-use http::{Request, Response};
+use http::header::CACHE_CONTROL;
+use http::{HeaderValue, Request, Response};
 use rsauthnz::agent::{
     Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, Standing, UserCode, Workload,
 };
@@ -40,6 +41,9 @@ pub const AGENT_PAGE: &str = "/agent";
 /// The path of the consent page of the bearer bridge, which the application serves: the authorization endpoint of the
 /// bridge (RFC 8414). An OAuth client sends the browser there with its request in the query.
 pub const CONSENT_PAGE: &str = "/oauth/authorize";
+
+/// The start of the path of the JWK set of an agent for other sites. The value of its identifier follows.
+pub(crate) const WEB_KEYS: &str = "/agents/keys/";
 
 /// The path of the token endpoint of the bearer bridge.
 pub const TOKEN: &str = "/oauth/token";
@@ -239,6 +243,23 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let rotation = Rotation::parse(machine_json(request, BODY_BYTES_MAX)?)?;
         self.auth.agent_rotate(&rotation).await?;
         Ok(done())
+    }
+
+    /// The Ed25519 key of the agent of the signature of the request, for the requests to other sites.
+    pub(super) async fn agent_web_key<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let [key] = fields(machine_json(request, BODY_BYTES_MAX)?, ["key"])?;
+        let key = base64url(&key)?.try_into().map_err(|_| refuse())?;
+        self.auth.agent_web_key(&self.evidence(request).await?, key).await?;
+        Ok(done())
+    }
+
+    /// The JWK set of the agent with the identifier value `value`, for the verifiers of other sites.
+    pub(super) async fn agent_web_keys(&self, value: &str) -> Answer {
+        let agent = Id::new(auth::authority().namespace(), value).map_err(invalid)?;
+        let mut response = json_reply(self.auth.agent_web_keys(&agent).await?.into_bytes());
+        let cached = HeaderValue::from_static("public, max-age=60");
+        response.headers_mut().insert(CACHE_CONTROL, cached);
+        Ok(response)
     }
 
     /// The credential of an agent under its grant.

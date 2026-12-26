@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Request, Response, StatusCode};
 use rsauthnz::agent::DeviceCode;
 use rsauthnz::cbor::{self, Value};
@@ -50,7 +50,7 @@ use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::credential::{self, Serial};
 use rsauthnz::custody::{Custody, Handle};
 use rsauthnz::id::{Agent, Id};
-use rsauthnz::limits::Limits;
+use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::local::enroll::CliId;
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::Reading;
@@ -59,7 +59,7 @@ use rsauthnz::{auth, grant, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
 
-use crate::routes::{BODY_BYTES_MAX, FIELDS, MEMBERS_MAX, base64url, fields_within, invalid, refuse, texts};
+use crate::routes::{BODY_BYTES_MAX, FIELDS, MEMBERS_MAX, WEB_KEYS, base64url, fields_within, invalid, refuse, texts};
 use crate::{Problem, ProblemKind, SignedBody, sign_request};
 
 /// The path of the address of a [`Listener`].
@@ -368,6 +368,55 @@ impl Client {
         Ok(signed.await?)
     }
 
+    /// Makes `web`, an Ed25519 key of the custody, the key that signs the requests of `agent` for other sites, in place of
+    /// an earlier one. The site serves it to each verifier until the agent ends.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External). One request, and the calls of [`Self::sign`].
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the site, the errors of [`Self::sign`], and [`Recovery::Wait`] for no answer: the same call gives
+    /// the same key.
+    pub async fn add_web_key(&self, agent: &Id<Agent>, web: &Handle) -> Result<(), Problem> {
+        let mut request = self.request("/agents/web-key", &[("key", Member::Bytes(&web.public_key()))])?;
+        self.sign(agent, &mut request).await?;
+        self.answer(request, AGAIN).await?;
+        Ok(())
+    }
+
+    /// Signs `request`, of any site, with the key `web` of [`Self::add_web_key`], so that the site recognizes `agent`
+    /// ([Web Bot Auth](httpsig::WebDraft)). The signature lasts 60 seconds, and it gives the other site no access to
+    /// this one.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External). One custody signature.
+    ///
+    /// # Errors
+    ///
+    /// The errors of custody and of [`httpsig::WebDraft`], and [`httpsig::Error::Value`] for a request with no `https`
+    /// address.
+    pub async fn sign_web<B>(&self, agent: &Id<Agent>, web: &Handle, request: &mut Request<B>) -> Result<(), Problem> {
+        let uri = request.uri();
+        let https = uri.scheme_str() == Some("https");
+        let host = uri.host().filter(|_| https).ok_or(httpsig::Error::Value)?;
+        let authority = uri.port().map_or_else(|| host.into(), |port| format!("{host}:{port}"));
+        let address = format!("{}{WEB_KEYS}{}", self.origin, agent.value());
+        let parts = [request.method().as_str(), &authority, uri.path()];
+        let draft = httpsig::WebDraft::new(web, &address, parts, httpsig::LIFETIME_DEFAULT, (self.clock)())?;
+        let mut random = (self.random)();
+        let signature = self
+            .custody
+            .sign(web, web.algorithm(), draft.to_be_signed(), &mut random);
+        let signature = signature
+            .await
+            .map_err(credential::Error::from)
+            .map_err(httpsig::Error::from)?;
+        for (name, value) in draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()))? {
+            let value = HeaderValue::try_from(value).map_err(invalid)?;
+            request.headers_mut().insert(name, value);
+        }
+        Ok(())
+    }
+
     /// Asks the site to connect the key as a CLI with the name `name`, such as the name of the computer. `loopback` is
     /// the address of the [`Listener`], or `None` for a browser on another computer.
     ///
@@ -493,6 +542,11 @@ impl Client {
         members: &[(&str, Member<'_>)],
         lost: ProblemKind,
     ) -> Result<Response<Vec<u8>>, Problem> {
+        self.answer(self.request(path, members)?, lost).await
+    }
+
+    /// The request with the JSON object of `members`.
+    fn request(&self, path: &str, members: &[(&str, Member<'_>)]) -> Result<Request<Vec<u8>>, Problem> {
         let mut body = vec![0; BODY_BYTES_MAX];
         let len = json::write(&mut body, |place| {
             place.object(|object| {
@@ -503,26 +557,25 @@ impl Client {
             })
         });
         body.truncate(len.map_err(invalid)?);
-        self.post(path, "application/json", body, lost).await
+        self.post(path, "application/json", body)
     }
 
     /// The body of the answer to the CBOR array of `fields`.
     async fn cbor(&self, path: &str, fields: Vec<Value<'_>>, lost: ProblemKind) -> Result<Vec<u8>, Problem> {
         let body = cbor::encode(&Value::Array(fields), Limits::default()).map_err(invalid)?;
-        Ok(self.post(path, "application/cbor", body, lost).await?.into_body())
+        let answer = self.answer(self.post(path, "application/cbor", body)?, lost).await?;
+        Ok(answer.into_body())
     }
 
-    /// The answer of the site to `body` at `path`: `200`, or `202` for a request that waits. No answer of the site gives
-    /// `lost`.
-    async fn post(
-        &self,
-        path: &str,
-        media: &str,
-        body: Vec<u8>,
-        lost: ProblemKind,
-    ) -> Result<Response<Vec<u8>>, Problem> {
+    fn post(&self, path: &str, media: &str, body: Vec<u8>) -> Result<Request<Vec<u8>>, Problem> {
         let request = Request::post(format!("{}{path}", self.origin)).header(CONTENT_TYPE, media);
-        let answer = (self.send)(request.body(body).map_err(invalid)?).await.ok_or(lost)?;
+        request.body(body).map_err(invalid)
+    }
+
+    /// The answer of the site to `request`: `200`, or `202` for a request that waits. No answer of the site gives
+    /// `lost`.
+    async fn answer(&self, request: Request<Vec<u8>>, lost: ProblemKind) -> Result<Response<Vec<u8>>, Problem> {
+        let answer = (self.send)(request).await.ok_or(lost)?;
         match answer.status() {
             StatusCode::OK | StatusCode::ACCEPTED => Ok(answer),
             _ => Err(match ProblemKind::of(&answer) {

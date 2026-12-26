@@ -65,8 +65,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
 use core::time::Duration;
+use core::{fmt, mem};
 
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot, Str};
@@ -75,8 +75,11 @@ use rscrypto::{ChaCha20Rng, SecretBytes};
 use crate::account::{Fresh, generation::Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
-use crate::crypto;
+use crate::cose::PublicKey;
+use crate::credential::Subject;
+use crate::crypto::{self, Algorithm};
 use crate::event::Type;
+use crate::evidence::Evidence;
 use crate::grant::{Decided, Draft, Grant, Grants, Permission, parse_permissions, permissions_form};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
@@ -142,7 +145,7 @@ const ENROLLMENT_BODY: json::Limits = json::Limits {
 
 /// The first item of each CBOR form of this module. The number changes with the form.
 const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.5";
-const AGENT_FORM: &str = "rsauthnz.agent.5";
+const AGENT_FORM: &str = "rsauthnz.agent.6";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
 const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
 /// The domain of the identifier of the client agent of an owner and a client.
@@ -157,6 +160,7 @@ const ENROLL: &str = "agent.enroll";
 const CHILD: &str = "agent.child";
 const DECLINE: &str = "agent.decline";
 const ROTATE: &str = "agent.rotate";
+const WEB_KEY: &str = "agent.web-key";
 const REVOKE: &str = "agent.revoke";
 const STOP: &str = "agent.stop";
 
@@ -812,8 +816,8 @@ pub struct Identity {
     pub workload: Option<Workload>,
     /// The time of the finish, as the time since the Unix epoch.
     pub created: Duration,
-    /// The generation of the key: 1 at the enrollment, and 1 more for each rotation. The next rotation statement names
-    /// it ([`Rotation::statement`]).
+    /// The generation of the identity: 1 at the enrollment, and 1 more for each rotation and each new key for the web.
+    /// The next rotation statement names it ([`Rotation::statement`]).
     pub generation: u64,
     /// The version of the identity record. A rotation writes a new one, and a revocation ends the record.
     pub version: AuthorityVersion,
@@ -823,6 +827,8 @@ pub struct Identity {
     /// The end of the record of a child: the deadline of its grant, which never changes ([`Agents::child`]). `None` for
     /// each other agent.
     pub end: Option<Duration>,
+    /// The Ed25519 public key that signs the requests of the agent for other sites ([`Agents::web_key`]).
+    pub web: Option<[u8; 32]>,
 }
 
 impl Identity {
@@ -862,9 +868,10 @@ impl Identity {
         out
     }
 
-    /// The record form of an enrolled agent: `["rsauthnz.agent.5", owner, key, name, created, workload, anchor]`, with
-    /// `key` null for the agent of an approved workload, `created` in whole seconds, `workload` its form or null, and
-    /// `anchor` the version of the anchor record of the agents of the owner. The record form of a client agent:
+    /// The record form of an enrolled agent: `["rsauthnz.agent.6", owner, key, name, created, workload, anchor, web]`,
+    /// with `key` null for the agent of an approved workload, `created` in whole seconds, `workload` its form or null,
+    /// `anchor` the version of the anchor record of the agents of the owner, and `web` the key of [`Self::web`] or null.
+    /// The record form of a client agent:
     /// `["rsauthnz.agent.client.2", owner, client, name, created, anchor]`.
     pub(crate) fn form(&self) -> Box<[u8]> {
         let key = match &self.holder {
@@ -889,6 +896,7 @@ impl Identity {
             Value::Unsigned(self.created.as_secs()),
             workload_form(self.workload.as_ref()),
             self.anchor.to_cbor(),
+            self.web.as_ref().map_or(Value::Null, |web| Value::Bytes(web)),
         ])
     }
 
@@ -899,7 +907,7 @@ impl Identity {
         let Value::Array(items) = &value else {
             return None;
         };
-        let (owner, holder, name, created, workload, anchor) = match items.as_slice() {
+        let (owner, holder, name, created, workload, anchor, web) = match items.as_slice() {
             [
                 Value::Text(AGENT_FORM),
                 owner,
@@ -908,14 +916,20 @@ impl Identity {
                 Value::Unsigned(created),
                 workload,
                 anchor,
+                web,
             ] => {
                 let workload = workload_parse(workload)?;
+                let web = match web {
+                    Value::Null => None,
+                    Value::Bytes(web) => Some((*web).try_into().ok()?),
+                    _ => return None,
+                };
                 let holder = match key {
                     Value::Bytes(key) => Holder::Key(Box::new((*key).try_into().ok()?)),
                     Value::Null if workload.is_some() => Holder::Workload,
                     _ => return None,
                 };
-                (owner, holder, name, created, workload, anchor)
+                (owner, holder, name, created, workload, anchor, web)
             }
             [
                 Value::Text(CLIENT_FORM),
@@ -924,7 +938,15 @@ impl Identity {
                 Value::Text(name),
                 Value::Unsigned(created),
                 anchor,
-            ] => (owner, Holder::Client((*client).into()), name, created, None, anchor),
+            ] => (
+                owner,
+                Holder::Client((*client).into()),
+                name,
+                created,
+                None,
+                anchor,
+                None,
+            ),
             _ => return None,
         };
         Some(Self {
@@ -938,6 +960,7 @@ impl Identity {
             version: record.version.clone(),
             anchor: AuthorityVersion::from_cbor(anchor).ok()?,
             end: record.end,
+            web,
         })
     }
 
@@ -1411,6 +1434,7 @@ impl Agents {
             version: self.version(1, &crypto::sha256(&*pending.key)),
             anchor: anchor.version().clone(),
             end: None,
+            web: None,
         };
         self.bind(&mut proposal, &enrolled, route, &anchor)?;
         if let Some(grant) = grant {
@@ -1482,13 +1506,7 @@ impl Agents {
         now: Reading,
         operation: OperationId,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
-        let key = self.agent_key(&rotation.agent);
-        let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
-        let mut identity = Identity::parse(&rotation.agent, &record, self.limits).ok_or(Error::Record)?;
-        let anchor_key = self.anchor_key(&identity.owner);
-        let anchor = read(store, &anchor_key).await?;
-        identity.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
-        let anchor = anchor.ok_or(Error::NotEnrolled)?;
+        let mut identity = self.identity(store, &rotation.agent).await?;
         let current = identity.key().ok_or(Error::Keyless)?;
         (*current != *rotation.key).ok_or(Error::Rotated)?;
         let statement = Rotation::statement(&rotation.agent, current, &rotation.key, identity.generation);
@@ -1500,27 +1518,104 @@ impl Agents {
             let verified = verifier.verify(&statement, signature, &mut SignatureBudget::new(&self.limits));
             verified.is_ok_and(|verified| verified).ok_or(Error::Signature)?;
         }
-        let digest = crypto::sha256(&statement);
-        let request = Value::Array(vec![Value::Bytes(key.as_bytes()), Value::Bytes(&digest)]);
-        let actor = Principal::Agent(rotation.agent.clone());
-        let mut proposal = self.proposal(operation, actor, ROTATE, request, now)?;
-        proposal.attribute(identity.owner.clone());
-        proposal.read(Dependency::Version(anchor_key, anchor.version))?;
-        identity.version = self.next(&record.version, &crypto::sha256(&*rotation.key))?;
         identity.holder = Holder::Key(rotation.key.clone());
-        proposal.write(
-            key.clone(),
-            Some(&record.version),
-            identity.version.clone(),
-            identity.end,
-            identity.form(),
+        let change = (ROTATE, "agent-key", crypto::sha256(&statement));
+        Ok(self.replace(identity, change, now, operation)?)
+    }
+
+    /// Proposes `key` as the Ed25519 key that signs the requests of an agent for other sites (Web Bot Auth), in place of
+    /// an earlier one. `evidence` is of a request that the agent signed with its identity key. The site serves the key
+    /// ([`Self::web_keys`]) until the identity ends, and no check of this library takes it. The commit has the
+    /// effects of [`Self::rotate`], and it keeps the identity key.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The lookups of [`Self::identity`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Keyless`] if `evidence` is not of an agent with a key, and [`Error::Signature`] if a rotation replaced
+    /// the key that signed. [`Error::Rotated`] if `key` is the current key, for example after a lost response. The other
+    /// errors of [`Self::rotate`].
+    pub async fn web_key<S: Store>(
+        &self,
+        store: &mut S,
+        evidence: &Evidence,
+        key: [u8; 32],
+        now: Reading,
+        operation: OperationId,
+    ) -> Result<(Proposal, Plan), Failure<S::Error>> {
+        let artifact = evidence.artifact().ok_or(Error::Keyless)?;
+        let Subject::Agent { agent, .. } = &artifact.claims().subject else {
+            return Err(Error::Keyless.into());
+        };
+        let mut identity = self.identity(store, agent).await?;
+        let holder = identity.key().ok_or(Error::Keyless)?;
+        let signed = PublicKey::MlDsa65EcdsaP256(holder).thumbprint();
+        (artifact.confirmation == Some(signed)).ok_or(Error::Signature)?;
+        (identity.web.replace(key) != Some(key)).ok_or(Error::Rotated)?;
+        Ok(self.replace(
+            identity,
+            (WEB_KEY, "agent-web-key", crypto::sha256(&key)),
+            now,
+            operation,
+        )?)
+    }
+
+    /// The JWK set that the site serves at the address of `agent` for Web Bot Auth: its key of [`Self::web_key`], or no
+    /// key for an agent that ended at `now` or has none.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The lookups of [`Self::identity`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::identity`], other than [`Error::NotEnrolled`].
+    pub async fn web_keys<S: Store>(
+        &self,
+        store: &mut S,
+        agent: &Id<Agent>,
+        now: Reading,
+    ) -> Result<String, Failure<S::Error>> {
+        let latest = now.latest()?;
+        let web = match self.identity(store, agent).await {
+            Ok(identity) => identity.web.filter(|_| identity.end.is_none_or(|end| latest < end)),
+            Err(Failure::Refused(Error::NotEnrolled)) => None,
+            Err(error) => return Err(error),
+        };
+        let key = web.and_then(|web| jose::listed(Algorithm::Ed25519, &web));
+        Ok(format!(r#"{{"keys":[{}]}}"#, key.unwrap_or_default()))
+    }
+
+    /// Proposes the next version of the current identity record with the content of `identity`, for the change
+    /// `(action, credential, digest)`.
+    fn replace(
+        &self,
+        mut identity: Identity,
+        (action, credential, digest): (&str, &str, [u8; 32]),
+        now: Reading,
+        operation: OperationId,
+    ) -> Result<(Proposal, Plan), Error> {
+        let key = self.agent_key(&identity.agent);
+        let request = Value::Array(vec![Value::Bytes(key.as_bytes()), Value::Bytes(&digest)]);
+        let mut proposal = self.proposal(
+            operation,
+            Principal::Agent(identity.agent.clone()),
+            action,
+            request,
+            now,
         )?;
+        proposal.attribute(identity.owner.clone());
+        proposal.read(Dependency::Version(
+            self.anchor_key(&identity.owner),
+            identity.anchor.clone(),
+        ))?;
+        let next = self.next(&identity.version, &digest)?;
+        let read = mem::replace(&mut identity.version, next.clone());
+        proposal.write(key.clone(), Some(&read), next, identity.end, identity.form())?;
         proposal.event(
             Type::CredentialChange,
             &[
                 ("user", &identity.owner),
                 ("application", &identity.agent),
-                ("credential_type", &"agent-key"),
+                ("credential_type", &credential),
                 ("change_type", &"update"),
             ],
         );
@@ -1662,6 +1757,7 @@ impl Agents {
                 .expect("a coordinate of 48 bytes is valid"),
             anchor: anchor.version().clone(),
             end: None,
+            web: None,
         }
     }
 
@@ -1908,7 +2004,7 @@ impl Agents {
     }
 
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.agent.5", authority, agent]`.
+    /// `["rsauthnz.agent.6", authority, agent]`.
     pub(crate) fn agent_key(&self, agent: &Id<Agent>) -> Key {
         Kind::Agent.form_key([Value::Text(AGENT_FORM), self.authority.to_cbor(), agent.to_cbor()])
     }
@@ -1994,9 +2090,10 @@ pub enum Error {
     /// The store holds no identity of the agent: no enrollment bound it, its owner revoked it, or a restore lost it.
     /// The agent enrolls again.
     NotEnrolled,
-    /// The new key of a rotation is the current key of the agent: a rotation to it committed.
+    /// The new key of a rotation or for the web is the current key of the agent: its commit exists.
     Rotated,
-    /// A signature of a rotation does not verify with its key over the statement of the current generation.
+    /// A signature of a rotation does not verify with its key over the statement of the current generation, or a new key
+    /// for the web comes with a signature of an earlier key.
     Signature,
     /// The agent is of an approved workload, or a client agent of the bearer bridge. It holds no key, so it has no
     /// rotation and no child, and its grant has no allowance.

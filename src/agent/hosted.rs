@@ -335,6 +335,7 @@ impl Agents {
             version: self.version(1, &digest),
             anchor: anchor.version().clone(),
             end: None,
+            web: None,
         };
         self.bind(&mut proposal, &identity, Route::Workload, &anchor)?;
         let grant = self

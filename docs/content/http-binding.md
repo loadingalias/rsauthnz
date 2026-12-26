@@ -32,7 +32,8 @@
   builder, never from a request.
 - **Cookies.** Each cookie is a `__Host-` cookie with `Secure`, `HttpOnly`, and `SameSite=Lax`. So a link in an email opens a
   signed-in page. For `SameSite=Strict`, give `routes.with_site(…)` a [`Site`](../../rsauthnz-http/src/lib.rs) with it.
-- **Caches.** Each response has `Cache-Control: no-store`.
+- **Caches.** Each response has `Cache-Control: no-store`, except the
+  [public key of an agent](agent-enrollment.md#sign-requests-to-other-sites), which a cache can keep for 60 seconds.
 
 ## Write your own route
 

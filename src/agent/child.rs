@@ -227,6 +227,7 @@ impl Agents {
             version: self.version(1, &crypto::sha256(child.key)),
             anchor: anchor.version.clone(),
             end: Some(deadline),
+            web: None,
         };
         self.bind(&mut proposal, &enrolled, Route::Child, &Anchor::Current(anchor.version))?;
         let decided = Decided::child(&child.draft, deadline, &parsed, slot);

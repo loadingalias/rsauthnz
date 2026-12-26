@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from html.parser import HTMLParser
@@ -16,6 +17,7 @@ from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from queue import Empty, Queue
+from threading import Thread
 from urllib.parse import urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +52,10 @@ PLANS = [
     ("fapi2-message-signing-final-client-test-plan", 29, "query",
      dict(SIGNED, client_auth_type="private_key_jwt", sender_constrain="dpop")),
 ]
+# The client sends its signed request to the PAR endpoint, or in the address.
+FEDERATION = dict(server_metadata="discovery", client_registration="automatic")
+FEDERATION_PLANS = [("openid-federation-entity-joined-to-test-federation-rp-test-plan", 10, request, FEDERATION)
+                    for request in ("pushed", "address")]
 
 
 def report(*fields):
@@ -142,18 +148,30 @@ def start(stack, directory):
         time.sleep(1)
     else:
         raise TimeoutError("suite startup")
-    listener = stack.enter_context(HTTPServer((gateway, 0), BackChannel))
-    listener.timeout = 15
+    listener = stack.enter_context(HTTPServer((gateway, 0), Site))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     listener.socket = tls.wrap_socket(listener.socket, server_side=True)
+    # The suite reads the Entity Configuration while a request of the client waits.
+    Thread(target=listener.serve_forever, daemon=True).start()
+    stack.callback(listener.shutdown)
     der = ssl.PEM_cert_to_DER_cert(site.read_text())
     return fetch, listener, containers["mongodb"], address.encode() + b"\n" + der
 
 
-class BackChannel(BaseHTTPRequestHandler):
+class Site(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        if self.path != "/.well-known/openid-federation":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/entity-statement+jwt")
+        self.send_header("Content-Length", str(len(self.server.entity)))
+        self.end_headers()
+        self.wfile.write(self.server.entity)
 
     def do_POST(self):
         size = int(self.headers["Content-Length"])
@@ -246,9 +264,8 @@ def logout(fetch, listener, database, url, body):
     client, uri, state, hint = body.decode().split("\n")
     form = urlencode(dict(client_id=client, post_logout_redirect_uri=uri, state=state, id_token_hint=hint))
     listener.inbox, listener.outbox = Queue(1), Queue(1)
-    with ThreadPoolExecutor(2) as workers:
-        delivery = workers.submit(listener.handle_request)
-        browser = workers.submit(fetch, "POST", url, form.encode())
+    with ThreadPoolExecutor(1) as worker:
+        browser = worker.submit(fetch, "POST", url, form.encode())
         try:
             token = listener.inbox.get(timeout=16)
         except Empty:
@@ -258,7 +275,6 @@ def logout(fetch, listener, database, url, body):
         if op != "deliver" or code not in ("200", "400", "500"):
             raise ValueError("back-channel reply")
         listener.outbox.put(int(code), timeout=2)
-        delivery.result()
         status, location, _, _ = browser.result()
     if status not in (302, 303):
         return 0, b""
@@ -281,8 +297,14 @@ def exercise(fetch, listener, database, client, issuer, module, mode, profile):
             reply(*callback(fetch, url, client["redirect_uri"], mode))
         elif op == "logout":
             reply(*logout(fetch, listener, database, url, body))
+        elif op == "entity":
+            listener.entity = body
+            reply(200)
         elif op in ("GET", "POST"):
             status, _, data, nonce = fetch(op, url, body if op == "POST" else None, auth, dpop=dpop)
+            if url == issuer + "/token" and status == 200:
+                # The federation plan omits two members that RFC 6749, section 5.1, requires.
+                data = json.dumps(dict(json.loads(data), access_token="unused", token_type="Bearer")).encode()
             reply(status, data, nonce)
         else:
             raise ValueError("unknown operation")
@@ -337,9 +359,20 @@ FAPI_REFUSALS = {
 }
 
 
+# At its token endpoint, suite 5.3.5 compares the audience of the client assertion with the entity ID of the client
+# (OpenIDFederationClientTest.java:388). The client sends the ID of the provider, the only audience that OpenID
+# Federation 1.0, section 12.1.1.2, permits in the pushed request.
+SUITE_DEFECT = ("openid-federation-client", ["ValidateClientAssertionClaims"])
+
+
 # Negative tests can finish after silence. Check the client's decision independently.
-def expected(module, fapi):
-    if fapi:
+def expected(plan, module):
+    if plan.startswith("openid-federation"):
+        if module.startswith("invalid-") and not module.endswith("-id-token"):
+            return {"Federation"}
+        return {"invalid-iss-in-id-token": {"IdToken(Issuer)"},
+                "invalid-aud-in-id-token": {"IdToken(Audience)"}}.get(module, {"signed-in"})
+    if plan.startswith("fapi2"):
         return FAPI_REFUSALS.get(module, {"api-200"})
     if module.startswith("rp-backchannel-rpinitlogout-"):
         return {"logout-400-200"}
@@ -365,7 +398,7 @@ def expected(module, fapi):
 
 def run_module(fetch, listener, database, plan, entry, config, mode, profile):
     name = entry["testModule"]
-    prefix = re.match("(oidcc|fapi2-security-profile-final)-client-test-?", name)
+    prefix = re.match("((oidcc|fapi2-security-profile-final)-client-test|openid-federation-client)-?", name)
     if not prefix or not re.fullmatch("[-a-z0-9_]*", name):
         raise ValueError("unexpected module")
     module = name[prefix.end():]
@@ -379,7 +412,7 @@ def run_module(fetch, listener, database, plan, entry, config, mode, profile):
         info = wait(fetch, test_id, {"WAITING"}, 15)
     outcome = "not-started"
     if info["status"] == "WAITING":
-        issuer = BASE + "/test/a/" + config["alias"] + "/"
+        issuer = BASE + "/test/a/" + config["alias"] + ("" if "federation" in config else "/")
         outcome = exercise(fetch, listener, database, config["client"], issuer, module, mode, profile)
         info = wait(fetch, test_id, set(), 10)
     logs = api(fetch, "log/" + test_id)
@@ -392,16 +425,26 @@ def run_module(fetch, listener, database, plan, entry, config, mode, profile):
             events.append([src, result])
     status, result = info["status"], info["result"]
     failures = [src for src, verdict in events if verdict == "FAILURE"]
-    checked = bool(events) and not failures and status == "FINISHED" and outcome in expected(module, bool(profile))
-    ok = checked and result in ("PASSED", "WARNING")
+    defect = (prefix[1], failures) == SUITE_DEFECT
+    checked = bool(events) and (defect or not failures) and status == "FINISHED" and outcome in expected(name, module)
+    ok = checked and (defect or result in ("PASSED", "WARNING"))
     # The suite skips the optional unsigned ID token case when the client refuses the token.
     optional_skip = checked and module == "idtoken-sig-none" and result == "SKIPPED"
     report(name, status, result, outcome, *failures[:4])
     return dict(test=name, id=test_id, status=status, result=result, client=outcome, ok=ok,
-                optional_skip=optional_skip, events=events)
+                optional_skip=optional_skip, suite_defect=defect, events=events)
 
 
-def run_plans(fetch, listener, database, site):
+def signing_key(kid):
+    der = subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                          "-outform", "DER"], check=True, capture_output=True, timeout=15).stdout
+    # In the SEC 1 form, `d` follows the version, and the form ends in `x` and `y`.
+    _, _, end = der.partition(b"\x02\x01\x01\x04\x20")
+    d, x, y = (urlsafe_b64encode(part).rstrip(b"=").decode() for part in (end[:32], end[-64:-32], end[-32:]))
+    return dict(kty="EC", crv="P-256", alg="ES256", use="sig", kid=kid, x=x, y=y, d=d)
+
+
+def run_plans(plans, fetch, listener, database, site):
     # The client gives its public key set and its TLS certificate, and it takes the address and certificate of nginx.
     op, _, _, keys, _ = request()
     if op != "client":
@@ -415,9 +458,20 @@ def run_plans(fetch, listener, database, site):
     records = ROOT / "target/sanitizers/oidf" / secrets.token_hex(6)
     records.mkdir(parents=True)
     passed = True
-    for name, count, mode, variant in PLANS:
+    for name, count, mode, variant in plans:
         alias = "client" + secrets.token_hex(6)
-        if "fapi_profile" in variant:
+        extra = {}
+        if variant is FEDERATION:
+            anchor, entity, server = (dict(keys=[signing_key(kid)]) for kid in ("anchor", "entity", "server"))
+            # The suite does not start without an encryption key. The client uses none.
+            server["keys"].append(dict(signing_key("encryption"), use="enc", alg="ECDH-ES"))
+            pins = {member: value for member, value in anchor["keys"][0].items() if member != "d"}
+            root = f"{BASE}/test/a/{alias}/trust-anchor"
+            profile, record, mode = (mode, root, json.dumps(dict(keys=[pins])), root), f"{name}-{mode}", "query"
+            client = dict(redirect_uri=redirect)
+            extra = dict(federation=dict(entity_identifier=origin, op_ec_jwks=entity, op_server_jwks=server),
+                         federation_trust_anchor=dict(trust_anchor_jwks=anchor))
+        elif "fapi_profile" in variant:
             auth, binding = variant["client_auth_type"], variant["sender_constrain"]
             # A certificate-bound token reaches the resource only at the mutual TLS address.
             base = f"https://{SERVER}:8444/test-mtls/a/{alias}/" if binding == "mtls" else f"{BASE}/test/a/{alias}/"
@@ -433,7 +487,8 @@ def run_plans(fetch, listener, database, site):
             if "logout" in name:
                 client.update(backchannel_logout_uri=origin + "/backchannel",
                               post_logout_redirect_uri=origin + "/provider/logged-out")
-        config = dict(client=client, alias=alias, publish="none", description="OpenID Connect RP", waitTimeoutSeconds=4)
+        config = dict(client=client, alias=alias, publish="none", description="OpenID Connect RP",
+                      waitTimeoutSeconds=4, **extra)
         report("Plan", record)
         plan = api(fetch, "plan", post=json.dumps(config).encode(), planName=name, variant=json.dumps(variant))
         modules = plan["modules"]
@@ -456,7 +511,7 @@ def run_plans(fetch, listener, database, site):
 def main():
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        passed = run_plans(*start(stack, directory))
+        passed = run_plans(FEDERATION_PLANS if sys.argv[1:] == ["federation"] else PLANS, *start(stack, directory))
     report("Suite teardown complete")
     reply(204)
     return 0 if passed else 1

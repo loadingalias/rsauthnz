@@ -7,7 +7,7 @@ use core::time::Duration;
 
 use rscodec::json::{self, Profile::IJson, Slot};
 
-use super::super::{CLAIMS, Error, Part, SLOTS, address, text};
+use super::super::{CLAIMS, CLOCK_SKEW_MAX, Error, Part, SLOTS, address, text};
 use super::policy::{Policy, Provider};
 use super::{INVALID, Step, check, strings};
 use crate::crypto::{self, Algorithm};
@@ -150,8 +150,9 @@ impl<'a> Claims<'a> {
                         } else if kind == "federation_entity" {
                             let mut metadata = fields.members()?;
                             while let Some((parameter, field)) = metadata.next()? {
+                                // A provider that can also be a superior has one too. No chain reads it there.
                                 if parameter == "federation_fetch_endpoint" {
-                                    check(step.configuration() && step.issuer != 0)?;
+                                    check(step.configuration())?;
                                     claims.fetch = Some(endpoint(&text(field.str()?)?)?);
                                 }
                             }
@@ -205,7 +206,8 @@ impl Statement {
         let issued = Duration::from_secs(claims.issued.ok_or(Error::Federation)?);
         let expires = Duration::from_secs(claims.expires.ok_or(Error::Federation)?);
         let end = expires.min(issued.saturating_add(resolver.max_age));
-        (issued <= earliest && latest < end).ok_or(Error::Federation)?;
+        // An entity can sign at the request, with a clock ahead of this one.
+        (issued <= earliest.saturating_add(CLOCK_SKEW_MAX) && latest < end).ok_or(Error::Federation)?;
         if step.configuration() {
             if step.issuer == 0 {
                 (claims.provider.issuer() == Some(&issuer.id)).ok_or(Error::Federation)?;

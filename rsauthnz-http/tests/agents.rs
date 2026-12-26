@@ -564,6 +564,19 @@ impl Site {
         decoded(member(&released, "credential"))
     }
 
+    /// Rotates `agent` of the generation `generation` from the first key of `keys` to the second one.
+    fn rotated(&self, agent: &str, keys: [&AgentKey; 2], generation: u64) {
+        let [key, next] = keys;
+        let statement = agent::Rotation::statement(&id(agent), &key.public, &next.public, generation);
+        let [old, new] = keys.map(|key| base64url(&key.sign(&statement)));
+        let rotation = format!(
+            r#"{{"agent":"{agent}","key":"{}","old_signature":"{old}","new_signature":"{new}"}}"#,
+            base64url(&next.public)
+        );
+        let (status, rotated) = self.machine("/agents/rotate", "application/json", rotation.as_bytes());
+        assert_eq!(status, StatusCode::OK, "{rotated}");
+    }
+
     /// `request`, signed by the agent key `key` with its credential `credential` and a nonce of the byte `nonce`.
     fn signed(&self, key: &AgentKey, credential: &[u8], mut request: Request<Vec<u8>>, nonce: u8) -> Request<Vec<u8>> {
         let draft = signature_draft(
@@ -1423,6 +1436,8 @@ mod backend;
 mod client;
 #[path = "agents/mcp.rs"]
 mod mcp;
+#[path = "agents/web.rs"]
+mod web;
 
 #[path = "agents/rotation.rs"]
 mod rotation;

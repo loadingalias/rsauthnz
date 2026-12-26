@@ -125,6 +125,7 @@ For sessions, credentials, recovery, and erasure, the types are those of
 | `provider-link` | A [link](provider-sign-in.md#link-identities-to-accounts) to an identity provider |
 | `cli` | The credential of a [CLI](cli.md) |
 | `agent-key` | The key of an [agent](agent-enrollment.md) |
+| `agent-web-key` | The key of an agent [for other sites](agent-enrollment.md#sign-requests-to-other-sites) |
 | `workload` | The credential of a [workload](workload.md) |
 
 The other types are of this library, because no standard has them. The URI of each one is the address of its section here.

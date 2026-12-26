@@ -7,6 +7,7 @@ use std::thread;
 
 use http::Response;
 use rsauthnz::agent::UserCode;
+use rsauthnz::custody::Handle;
 use rsauthnz::transition::Cause;
 use rsauthnz_http::client::{Cli, Client, Listener};
 
@@ -15,12 +16,19 @@ use super::*;
 /// A client of `site` with a new key. The answer to each request for a path of `lost` does not reach it. The
 /// application has the CLI route `/deploy`, which gives the account and the input of the call.
 fn client(site: &Site, lost: &'static [&'static str]) -> Client {
+    with_web_key(site, lost).0
+}
+
+/// The client of [`client`], and an Ed25519 key of its custody for other sites.
+pub(super) fn with_web_key(site: &Site, lost: &'static [&'static str]) -> (Client, Handle) {
     let dir = site.dir.join("client");
     std::fs::create_dir(&dir).expect("a directory");
     let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
     let mut random = ChaCha20Rng::from_seed([8; 32]);
-    let id = KeyId::random(&mut random);
-    let handle = ready(custody.enroll(id, Algorithm::MlDsa65EcdsaP256, &mut random)).expect("a key");
+    let [handle, web] = [Algorithm::MlDsa65EcdsaP256, Algorithm::Ed25519].map(|algorithm| {
+        let id = KeyId::random(&mut random);
+        ready(custody.enroll(id, algorithm, &mut random)).expect("a key")
+    });
     let routes = site.routes.clone();
     let send = move |request: Request<Vec<u8>>| {
         let routes = routes.clone();
@@ -36,14 +44,9 @@ fn client(site: &Site, lost: &'static [&'static str]) -> Client {
             (!lost.contains(&&*path)).then_some(response)
         }
     };
-    Client::new(
-        ORIGIN,
-        custody,
-        handle,
-        clock(&site.seconds),
-        rsauthnz::random::system,
-        send,
-    )
+    let clock = clock(&site.seconds);
+    let client = Client::new(ORIGIN, custody, handle, clock, rsauthnz::random::system, send);
+    (client, web)
 }
 
 /// The query that a browser brings to `listener` from `location`.

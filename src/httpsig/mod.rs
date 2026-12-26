@@ -63,6 +63,8 @@ use crate::time::{Reading, TimeError};
 use crate::transition::{self, Dependency, OperationId, Proposal, Recover, Recovery};
 
 mod sf;
+mod web;
+pub use web::WebDraft;
 #[cfg(test)]
 mod tests;
 
@@ -225,11 +227,7 @@ impl Draft {
         now: Reading,
     ) -> Result<Self, Error> {
         (credential.len() <= credential::MAX_BYTES).ok_or(Error::Field(Field::Credential))?;
-        let created = now.estimate().as_secs();
-        let expires = created
-            .checked_add(lifetime.as_secs())
-            .filter(|&expires| expires > created && expires <= INTEGER_MAX)
-            .ok_or(Error::Window)?;
+        let (created, expires) = times(lifetime, now)?;
         let content_digest = format!("sha-256=:{}:", base64(&request.body.digest()));
         let credential = format!(":{}:", base64(credential));
         let content_type = combined(request.fields, CONTENT_TYPE);
@@ -594,6 +592,14 @@ fn base(
     base.extend_from_slice(b"\"@signature-params\": ");
     sf::inner_list(components, parameters, &mut base).map_err(|_| Error::Parameters)?;
     Ok(base)
+}
+
+/// `created` and `expires` of a signature at `now` that lasts `lifetime`.
+fn times(lifetime: Duration, now: Reading) -> Result<(u64, u64), Error> {
+    let created = now.estimate().as_secs();
+    let expires = created.checked_add(lifetime.as_secs());
+    let expires = expires.filter(|&expires| expires > created && expires <= INTEGER_MAX);
+    Ok((created, expires.ok_or(Error::Window)?))
 }
 
 /// The value of a derived component: visible ASCII and spaces, with no leading or trailing space (RFC 9421 section

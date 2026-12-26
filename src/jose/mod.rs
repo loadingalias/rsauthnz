@@ -63,6 +63,9 @@ pub const TOKEN_BYTES_MAX: usize = 16 * 1024;
 /// The most keys of a profile, also from a key set.
 pub const KEYS_MAX: usize = 16;
 
+/// The most time that the clock of another issuer can be ahead of the reading.
+pub const CLOCK_SKEW_MAX: Duration = Duration::from_secs(60);
+
 /// Draft 06 names ML-DSA-65 + Ed25519. Draft 07 omits this profile. IANA lists no assignment.
 pub const ML_DSA_65_ED25519: &str = "ML-DSA-65-Ed25519";
 
@@ -388,7 +391,7 @@ impl Profile {
     }
 
     /// Checks the JWT `token` ([`Self::verify`]) and its claims at `now`: the issuer and the audience of the profile,
-    /// `exp` after the latest time of `now`, and `nbf`, if present, at or before its earliest time. A profile of
+    /// `exp` after the latest time of `now`, and `nbf`, if present, at most [`CLOCK_SKEW_MAX`] after its earliest time. A profile of
     /// [`Kind::Access`] also checks `typ` and the claims of RFC 9068, and a profile of [`Kind::Svid`] checks `typ` and
     /// the trust domain of `sub` in place of `iss`. Each time is a whole number of seconds since the Unix epoch.
     ///
@@ -424,7 +427,8 @@ impl Profile {
         let exp = claims.exp.ok_or(Error::Claims)?;
         (now.latest()? < Duration::from_secs(exp)).ok_or(Error::Expired)?;
         if let Some(nbf) = claims.nbf {
-            (now.earliest()? >= Duration::from_secs(nbf)).ok_or(Error::NotYet)?;
+            let start = Duration::from_secs(nbf);
+            (start <= now.earliest()?.saturating_add(CLOCK_SKEW_MAX)).ok_or(Error::NotYet)?;
         }
         if self.kind == Kind::Access {
             (claims.sub.is_some() && claims.client_id.is_some() && claims.iat.is_some() && claims.jti.is_some())
@@ -881,17 +885,16 @@ pub(crate) fn thumbprint(required: &str) -> String {
 /// [`Error::Limit`] for more than [`KEYS_MAX`] keys.
 pub fn key_set(keys: &[&Handle]) -> Result<String, Error> {
     (keys.len() <= KEYS_MAX).ok_or(Error::Limit)?;
-    let mut set = String::from(r#"{"keys":["#);
-    for (at, key) in keys.iter().enumerate() {
-        let required = required(key.algorithm(), &key.public_key()).ok_or(Error::Algorithm)?;
-        if at > 0 {
-            set.push(',');
-        }
-        set.push_str(required.strip_suffix('}').expect("a JSON object"));
-        set.push_str(&format!(r#","kid":"{}","use":"sig"}}"#, thumbprint(&required)));
-    }
-    set.push_str("]}");
-    Ok(set)
+    let keys = keys.iter().map(|key| listed(key.algorithm(), &key.public_key()));
+    let keys = keys.collect::<Option<Vec<_>>>().ok_or(Error::Algorithm)?;
+    Ok(format!(r#"{{"keys":[{}]}}"#, keys.join(",")))
+}
+
+/// The JWK of the public key `public` of `algorithm` in a [`key_set`], or `None` as for [`required`].
+pub(crate) fn listed(algorithm: Algorithm, public: &[u8]) -> Option<String> {
+    let required = required(algorithm, public)?;
+    let members = required.strip_suffix('}')?;
+    Some(format!(r#"{members},"kid":"{}","use":"sig"}}"#, thumbprint(&required)))
 }
 
 /// A random `jti` of 16 bytes from `random`, in base64url.
