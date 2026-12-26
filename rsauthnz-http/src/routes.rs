@@ -13,7 +13,7 @@
 //! | `POST /provider/sign-in`, `/provider/link` or `/provider/connect` | `{"issuer"}` | The cookie and address. A link needs fresh verification. A connection asks for the registered scopes of the [provider API](rsauthnz::auth::Builder::provider_api) |
 //! | `POST /provider/fedcm/options` | `{"issuer":…}` | The binding cookie and the FedCM options or a redirect address for an issuer without FedCM |
 //! | `POST /provider/fedcm/finish` | The ID token as `application/jwt` | `{}` and the session cookie after a committed sign-in |
-//! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit |
+//! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit. It sets the session cookie, except for a link |
 //! | `POST /provider/sign-out` | `{}` | The provider endpoint and the POST fields after local revocation. Keep the body secret |
 //! | `GET /provider/logged-out` | The returned state | The return page. Its script checks the state in this tab |
 //! | `GET /rsauthnz-logout.js` | | The script of the logout return page |
@@ -22,13 +22,13 @@
 //! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
 //! | Each method on `/provider/api/{name}/{path}` | The body of an agent, of at most [`API_BYTES_MAX`](rsauthnz::oidc::API_BYTES_MAX) bytes | The answer of the provider API at `{path}` with the connection of the owner ([`Auth::provider_call`]) and `Proxy-Status`. When the call needs an approval, `202` with `{"instance","expires","page"}`: call again with the field `Approval-Instance` |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
-//! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
+//! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…,"renew":…}` of the session. `"renew"` is true when the session is due for `POST /sessions/renew` ([`Access::renewal_due`]) |
 //! | `GET /sessions`, or `GET /sessions?after=…` with the `next` of the page before | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}],"next":…}`: one page of the sessions of the account ([`Auth::list`]), each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch. `"next"` is the cursor of the next page, or `null` |
 //! | `POST /sessions/revoke` | `{"key":…}` | `{}`: the session ends. Another session needs a fresh user verification |
-//! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie |
+//! | `POST /sessions/assertion` | `{}` | The refreshed application assertion cookie, and `{"renew":…}` as in `GET /session` |
 //! | `POST /backend` | CBOR `[credential, proof, call]` of a backend in another process | The answer to the call, in CBOR: the assertion keys, the check of the request of an agent, or the hold of a budget for its operation, its capture, its void, or its lookup. [`Backend`](crate::Backend) is the client. At most [`BACKEND_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
-//! | `POST /sessions/renew` | `{}` | `{}` and the cookie of the next identifier |
-//! | `GET /account` | | The names of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the first page of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
+//! | `POST /sessions/renew` | `{}` | `{}`, and the cookie of the next identifier when the renewal is due. So two tabs of a browser renew one time |
+//! | `GET /account` | | The members of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the first page of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
@@ -42,7 +42,7 @@
 //! | `POST /invitation/finish` | `credential.toJSON()` | `{}` after the commit of the activation. Then sign in |
 //! | `POST /recovery-code` | `{}` | `{"code":…}` after the commit: a new recovery code. Needs a fresh user verification |
 //! | `POST /recover/options` | `{"name":…,"code":…}` | The creation options of the passkey of a recovery |
-//! | `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
+//! | `POST /recover/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit. Each other passkey and session of the account ends |
 //! | `POST /cli/request` | `{"code":…}` | The CLI of the user code for the review: `{"name","account","accountId","fingerprint","loopback","approved"}` |
 //! | `POST /cli/approve` | `{"code":…,"accountId":…}` | `{}`, or `{"redirect":…}` for a loopback CLI. Needs a fresh user verification |
 //! | `POST /cli/decline` | `{"code":…}` | `{}`: the request ends |
@@ -53,14 +53,14 @@
 //! | `POST /cli/challenge` | CBOR `[account, serial, holder]` | CBOR bytes: the challenge of the next call of the CLI |
 //! | `GET /clis` | | `{"clis":[{"serial":…,"name":…,"fingerprint":…,"expires":…}]}`: the live CLIs of the account, with the serial and the key fingerprint in base64url, and the end in seconds since the Unix epoch |
 //! | `POST /clis/disconnect` | `{"serial":…}` | `{}`: the CLI ends, and its next call refuses. Needs a fresh user verification |
-//! | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}`, and for a first grant `"deadline"`, `"permissions"`, and `"reason"` | The device authorization response, with the page [`AGENT_PAGE`]. With no loopback address, it needs [`Builder::remote_agents`](rsauthnz::auth::Builder::remote_agents) |
+//! | `POST /agents/enroll` | JSON of an agent: `{"name","key","loopback"}`, for a first grant `"deadline"`, `"permissions"`, and `"reason"`, and for a hosted agent the `"token"` of its platform, or its workload `"credential"` with a `"proof"` | The device authorization response, with the page [`AGENT_PAGE`]. A token needs [`Builder::platform`](rsauthnz::auth::Builder::platform), and a credential needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads). With no workload and no loopback address, it needs [`Builder::remote_agents`](rsauthnz::auth::Builder::remote_agents) |
 //! | `POST /agents/finish` | JSON of an agent: `{"user_code","device_code","redirect_code"}` | `202` while it waits, `{}` after the commit of the identity |
 //! | `POST /agents/offer` | `{}`, or `{"deadline","permissions"}` for the first grant of the agent that pairs | `{"code":…}` after the commit: a pairing code that the person gives the agent. The pairing writes the identity and the grant together. Needs a fresh user verification |
 //! | `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the identity |
 //! | `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the identity of the pairing, after a lost reply. It commits nothing |
 //! | `POST /agents/rotate` | JSON of an agent: the rotation, signed by both keys | `{}` |
 //! | `POST /agents/workload` | `{"name","issuer","subject","claims":{…},"deadline","permissions"}`: the workload that the account approves for each of its runs ([`Standing`](rsauthnz::agent::Standing)), and the grant | `{"agent","permissions","deadline"}` after the commit. The person puts `agent` into the workload. Needs a fresh user verification |
-//! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","name","deadline","permissions","allowance","nonce","proof"}`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit |
+//! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","name","deadline","permissions","allowance","nonce","proof"}`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit. `403` for more than the grant or the allowance of the parent gives, and `409` when the parent has the most live children |
 //! | `POST /agents/child/end` | JSON of a parent agent: `{"agent","child","nonce","proof"}`, whose proof covers [`end_statement`](rsauthnz::agent::end_statement) | `{}` after the end of the child |
 //! | `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}`. A run of an approved workload also gives its `"key"` and the `"token"` of its platform for that key | `{"credential","expires","renew_at"}` after the commit |
 //! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","workload","name","fingerprint","route","loopback","approved","created","ends","account","accountId","grant"}`, with `"grant"` the first grant that the agent asks for, `{"reason","deadline","permissions"}`, or `null` |
@@ -72,14 +72,14 @@
 //! | `POST /grants` | `{"agent":…,"deadline":…,"permissions":[{"resource","action","approval","budget"}]}`, with the optional budget `{"unit","limit","period","threshold"}`, and the optional `"allowance":{"children","depth","approval"}` for child agents | The grant after the commit. Needs a fresh user verification |
 //! | `POST /grants/revoke` | `{"agent":…}` | `{}`: the grant ends, or `202` as `POST /agents/revoke` |
 //! | `GET /grants/pending?agent=…` | | `{}` when no effect that the end or the change of the grant of the agent covers can commit, or `202` with `{"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]}`: at most 64 open holds, each operation in base64url, and each time in seconds since the Unix epoch. The application starts no covered effect after `until`, and only its settlement of each covered hold gives `{}`. With no query, of the stop of each agent of the account |
-//! | `POST /oauth/authorization` | `{"query":…}` | The OAuth request of the consent page: `{"client","resource","requested"}`, or `{"redirect":…}` |
+//! | `POST /oauth/authorization` | `{"query":…}` | The OAuth request of the consent page: `{"client","resource","requested"}`, or `{"redirect":…}` for a request that is not valid. `client` is `{"id","name","described"}`, with `described` the host of the metadata document of the client, or `null` for a configured client. `503` while [`DOCUMENT_FETCHES_MAX`](rsauthnz::auth::DOCUMENT_FETCHES_MAX) documents are in fetch |
 //! | `POST /oauth/approve` | `{"query":…,"deadline":…,"permissions":[…]}` | `{"redirect":…}` to the client with its code. Needs a fresh user verification |
 //! | `POST /oauth/deny` | `{"query":…}` | `{"redirect":…}` to the client with `access_denied` |
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
 //! | `GET /approvals` | | What waits for the decision of the account, each in the order of its end: `{"approvals":[…],"requests":[…]}`, with at most [`OWNER_PENDING_MAX`](rsauthnz::approval::OWNER_PENDING_MAX) items together. Each approval has the members of an operation of `POST /approvals/review`, and each request has the members of `POST /grant-requests/review` with no `"held"` |
-//! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type under the name of its field | `202` with `{"instance","expires","page"}` after the commit of the pending instance ([`Routes::ask_owner`]), with the address of the approval page for it ([`Auth::approval_page`]). Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource |
-//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`. The identity of the instance is a capability for its status |
+//! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type as a string under the name of its field, and a number in its decimal digits | `202` with `{"instance","expires","page"}` after the commit of the pending instance ([`Routes::ask_owner`]), with the address of the approval page for it ([`Auth::approval_page`]). Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource. `409` when the agent or its owner has the most pending instances ([`OWNER_PENDING_MAX`](rsauthnz::approval::OWNER_PENDING_MAX)), and in the cool-down after a denial |
+//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`, and `409` for an instance that ended. The identity of the instance is a capability for its status |
 //! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","action","resource","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
 //! | `POST /approvals/approve?set=…` | `credential.toJSON()` | `{"instances":[…]}` after the commit of the approval of the set of a review by the owner, with user verification: each approved instance |
 //! | `POST /approvals/deny` | `{"set":…}` | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
@@ -101,7 +101,7 @@
 //! | `GET /audit/checkpoint` or `GET /audit/checkpoint?size=…` | | The last checkpoint, with the proof that it extends the one of the size ([`Auth::checkpoint`]), with that secret |
 //! | `GET /audit/keys` | | The `COSE_KeySet` of the keys that sign the checkpoints ([`Auth::receipt_keys`]) |
 //!
-//! Each other path gets `404`. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
+//! Each other path gets `404` with no body. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
 //! Back-channel logout needs a signed token and at most [`rsauthnz::oidc::LOGOUT_BYTES_MAX`] bytes. It ignores cookies.
 //! A fresh user verification is a sign-in with user verification at most
 //! [`FRESH_MAX`](rsauthnz::account::FRESH_MAX) ago. The session cookie is `__Host-session`. A refusal has the problem
@@ -384,8 +384,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     async fn account<B>(&self, request: &Request<B>) -> Answer {
-        let (_, account) = self.session(request).await?;
-        reply(|place| place.object(|object| self.names(object, &account)))
+        let (access, account) = self.session(request).await?;
+        reply(|place| {
+            place.object(|object| {
+                self.names(object, &account)?;
+                self.due(object, &access)
+            })
+        })
+    }
+
+    /// The member `renew`, which asks the browser adapter to renew the session of `access`.
+    fn due(&self, object: &mut json::Object<'_>, access: &Access) -> Result<(), json::Error> {
+        object.member("renew").bool(access.renewal_due(self.auth.now()))
     }
 
     /// The members `rpId`, `userId`, `name`, and `displayName` of `account`.
@@ -438,8 +448,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn refresh_assertion<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let identifier = SESSION.session(request.headers())?.ok_or(Problem::SignedOut(SESSION))?;
-        let assertion = self.auth.refresh_assertion(&identifier).await?;
-        let mut response = done();
+        let (access, assertion) = self.auth.refresh_assertion(&identifier).await?;
+        let mut response = reply(|place| place.object(|object| self.due(object, &access)))?;
         self.site
             .write_assertion(response.headers_mut(), Some(&assertion), self.auth.now());
         Ok(response)
@@ -448,6 +458,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
     async fn renew<B>(&self, request: &Request<B>) -> Answer {
         self.site.check_change(request)?;
         let (access, _) = self.session(request).await?;
+        if !access.renewal_due(self.auth.now()) {
+            return Ok(done());
+        }
         let issued = self.auth.renew(&access).await?;
         self.with_session(&issued)
     }
@@ -461,6 +474,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| {
             place.object(|object| {
                 self.names(object, &account)?;
+                self.due(object, &access)?;
                 object.member("passkeys").array(|items| {
                     for passkey in &passkeys {
                         items.item().object(|item| {

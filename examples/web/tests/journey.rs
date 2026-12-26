@@ -131,22 +131,24 @@ async fn a_person_runs_each_step_of_the_journey_through_the_http_api() {
     let account = site.account(&mut laptop).await;
     assert_eq!(account.status, StatusCode::OK);
     let expected = format!(
-        r#"{{"rpId":"localhost","userId":"{}","name":"alice","displayName":"alice","passkeys":[{{"id":"{}""#,
+        r#"{{"rpId":"localhost","userId":"{}","name":"alice","displayName":"alice","renew":false,"passkeys":[{{"id":"{}""#,
         base64url(&handle),
         base64url(&first.id)
     );
     assert!(account.body.starts_with(&expected), "{}", account.body);
 
-    // The renewal rotates the cookie even when the server must look up the accepted commit.
+    // The renewal after half of the idle time rotates the cookie even when the server must look up the accepted commit.
     let previous = laptop.cookie.clone();
+    site.advance(15 * 60);
     site.memory.inject_application(Fault::LostResponse);
     site.post(&mut laptop, "/sessions/renew", b"{}").await;
     assert!(laptop.cookie.is_some() && laptop.cookie != previous);
     let account = site.account(&mut laptop).await;
     assert_eq!(account.status, StatusCode::OK);
     assert!(account.body.starts_with(&expected));
-    // The lookup restarts the driver. The next sign-in must start after its replay floor.
+    // The lookup restarts the driver, and a sign-in must start after its replay floor. The changes below need a fresh one.
     site.advance(4);
+    site.sign_in(&mut laptop, &first, handle).await;
 
     // A rename needs no verification.
     let rename = format!(r#"{{"id":"{}","name":"laptop"}}"#, base64url(&first.id));

@@ -233,6 +233,7 @@ set does. The command expects these lines in `xtask/portable/page.txt`:
 | `logout` | The [provider sign-out](provider-sign-in.md#send-the-person-to-the-provider) adapter submits one POST. The page checks all four fields and the action URL before navigation. |
 | `fedcm` | Controlled browser and site replies check the [FedCM adapter](provider-sign-in.md#sign-in-with-fedcm). Missing support selects a redirect. Cancellation and token refusal stop sign-in |
 | `assertion recovery` | The adapter repeats once after a backend requests a refresh. A lost response causes no repeat |
+| `renewal` | An answer of the site that asks for a renewal gets one request, which outlives the page. The caller sees no error of it |
 | `csp` | An inline script and `eval` do not run: the positive control of the policy |
 
 ## The closure

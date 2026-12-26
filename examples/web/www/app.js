@@ -1,6 +1,6 @@
 // The page of the web example: each action calls the server through the browser adapter of rsauthnz-http.
 import {
-  signIn, signUp, signOut, renew, revoke, account as read, addPasskey, renamePasskey, removePasskey, renameAccount,
+  signIn, signUp, signOut, revoke, account as read, addPasskey, renamePasskey, removePasskey, renameAccount,
   invite, activate, recoveryCode, recover, agents, pairingCode, revokeAgent, signalAccepted, signalRenamed, Problem,
 } from "/rsauthnz.js";
 
@@ -172,10 +172,6 @@ $("code").onclick = () => run(async () => show(`Your recovery code, shown once: 
 $("pair").onclick = () => run(async () => {
   $("pairing-code").textContent = await pairingCode();
   $("pairing").hidden = false;
-});
-$("renew").onclick = () => run(async () => {
-  await renew();
-  show("Session renewed.");
 });
 $("sign-out").onclick = () => run(signOut);
 $("verify").onclick = () => {

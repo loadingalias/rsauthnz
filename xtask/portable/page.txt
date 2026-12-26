@@ -18,6 +18,7 @@ approval card refusal choice: ok no card and no button
 approval card refusal time: ok no card and no button
 approval card refusal kind: ok no card and no button
 assertion recovery: ok one repeat after refusal and none after a lost reply
+renewal: ok one request after an answer that asks for it, and no error from its lost reply
 fedcm: ok redirect without support and stop on refusal
 logout: ok one POST with the hint only in the form
 csp: ok an inline script and eval do not run

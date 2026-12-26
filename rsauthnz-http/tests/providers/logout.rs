@@ -256,7 +256,7 @@ fn provider_sign_out_releases_only_the_renewed_sessions_hint_and_expiry_removes_
     assert_eq!(entries.len(), 2);
     let sealed = entries.iter().find(|entry| !entry.data.is_empty()).unwrap();
     assert!(!sealed.data.windows(hint.len()).any(|part| part == hint.as_bytes()));
-    site.seconds.fetch_add(60, Ordering::SeqCst);
+    site.seconds.fetch_add(30 * 60, Ordering::SeqCst);
     site.post(&mut first, "/sessions/renew", b"{}");
     let renewed = records(auth, Kind::ProviderSession);
     assert_eq!(renewed.len(), 2);

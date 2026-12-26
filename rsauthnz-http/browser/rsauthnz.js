@@ -23,7 +23,7 @@ export async function signIn({
 } = {}) {
   if (conditional && !(await capabilities()).conditionalGet) return null;
   for (;;) {
-    const json = await post(options, {}, signal, "restart");
+    const json = await post(options, {}, "restart", { signal });
     const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(json);
     if (consent && !(await consent(publicKey))) return null;
     const request = { publicKey, signal };
@@ -45,7 +45,7 @@ export async function signIn({
       clearTimeout(ended);
     }
     try {
-      return await post(finish, credential.toJSON(), signal, "check");
+      return await change(finish, credential.toJSON(), { signal });
     } catch (error) {
       // The server removed this passkey for good, so the provider forgets it.
       if (error.recovery === "forget") await signalDeleted({ rpId: publicKey.rpId, credentialId: credential.id });
@@ -57,12 +57,12 @@ export async function signIn({
 /** Register a passkey. Unsupported conditional creation or denied consent returns `null`. */
 export async function register({ options, finish, body = {}, conditional = false, signal, consent }) {
   if (conditional && !(await capabilities()).conditionalCreate) return null;
-  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(await post(options, body, signal, "restart"));
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(await post(options, body, "restart", { signal }));
   if (consent && !(await consent(publicKey))) return null;
   const request = { publicKey, signal };
   if (conditional) request.mediation = "conditional";
   const credential = await navigator.credentials.create(request);
-  return post(finish, credential.toJSON(), signal, "check");
+  return change(finish, credential.toJSON(), { signal });
 }
 
 // The passkey of the routes `path`/options and `path`/finish.
@@ -76,7 +76,7 @@ export const signOut = () => change("/sign-out");
 
 /** End this session, then POST its hint to the provider. */
 export async function providerSignOut() {
-  const request = await post("/provider/sign-out", {}, undefined, "check", "error");
+  const request = await change("/provider/sign-out", {}, { redirect: "error" });
   sessionStorage.setItem("rsauthnz.logout", request.state);
   const form = Object.assign(document.createElement("form"), { method: "post", action: request.endpoint });
   for (const name of ["id_token_hint", "client_id", "post_logout_redirect_uri", "state"]) {
@@ -95,11 +95,12 @@ export const sessions = () => list("sessions");
 
 export const revoke = (key) => change("/sessions/revoke", { key });
 
-export const renew = () => change("/sessions/renew");
+/** Renew this session when half of its idle time passed. `session`, `account`, and `asserted` do this. */
+export const renew = () => change("/sessions/renew", {}, { keepalive: true });
 
 let refreshAt = Infinity;
 let refreshing;
-const refreshAssertion = () => refreshing ??= post("/sessions/assertion", {}, undefined, "restart")
+const refreshAssertion = () => refreshing ??= post("/sessions/assertion", {}, "restart")
   .finally(() => { refreshing = undefined; });
 
 /** Runs an application request with its session assertion. Supply a function that creates a fresh request.
@@ -141,11 +142,8 @@ export async function providerSignIn(issuer) {
     throw error;
   }
   if (typeof credential?.token !== "string" || !credential.token) throw new Problem("refuse", 0);
-  const response = await fetch("/provider/fedcm/finish", {
-    method: "POST", redirect: "error",
-    headers: { "Content-Type": "application/jwt" }, body: credential.token,
-  }).catch(() => { throw new Problem("check", 0); });
-  await answer(response);
+  const headers = { "Content-Type": "application/jwt" };
+  await change("/provider/fedcm/finish", {}, { redirect: "error", headers, body: credential.token });
   location.replace("/");
   return "fedcm";
 }
@@ -170,7 +168,7 @@ export const renameAccount = async (name, displayName) =>
 
 /** The data of the account. */
 export async function exportAccount() {
-  const page = (after) => post("/account/export", { after }, undefined, "restart");
+  const page = (after) => post("/account/export", { after }, "restart");
   const data = await page();
   while (data.next) {
     const more = await page(data.next);
@@ -259,7 +257,7 @@ export const approvals = () => read("/approvals");
 
 /** The pending approvals of the query of this page, `?instance=` once for each. Render each field of each `operation`
  * with its label, as text, before the approval. */
-export const approvalReview = (query = location.search) => post("/approvals/review", { query }, undefined, "restart");
+export const approvalReview = (query = location.search) => post("/approvals/review", { query }, "restart");
 
 /** Approves `review`, the answer of `approvalReview`, with one passkey: `{ instances }`. */
 export async function approvalApprove(review, { signal } = {}) {
@@ -269,14 +267,14 @@ export async function approvalApprove(review, { signal } = {}) {
 }
 
 /** Denies `review`. Each new request of the agent refuses until the end of its cool-down. */
-export const approvalDeny = (review, { signal } = {}) => change("/approvals/deny", { set: review.set }, { signal });
+export const approvalDeny = (review, init) => change("/approvals/deny", { set: review.set }, init);
 
 /** Recovers the account `name` with a new passkey, and signs in. Each other passkey and session ends, and the code too:
  * give the person a new one. */
 export const recover = (name, code, options) => registerAt("/recover", { name, code }, options);
 
-/** POST JSON once. A lost response gives a Problem with recovery "check". */
-export const change = (path, body = {}, { signal } = {}) => post(path, body, signal, "check");
+/** POST JSON once. A lost response gives a Problem with recovery "check". `init` is for `fetch`, such as a `signal`. */
+export const change = (path, body, init) => post(path, body, "check", init);
 
 // Each signal returns false without the Signals API. Credential IDs use base64url.
 export const signalDeleted = ({ rpId, credentialId }) => notify("signalUnknownCredential", { rpId, credentialId });
@@ -300,12 +298,12 @@ async function notify(method, details) {
 const ATTEMPTS = 5;
 
 // Only a "restart" request can repeat on 503. An aborted finish can still commit.
-async function post(path, body, signal, lost, redirect) {
+async function post(path, body = {}, lost, init) {
   const headers = { "Content-Type": "application/json" };
-  const init = { method: "POST", redirect, headers, body: JSON.stringify(body), signal };
+  const request = { method: "POST", headers, body: JSON.stringify(body), ...init };
   for (let attempt = 1; ; attempt++) {
-    const response = await fetch(path, init).catch((error) => {
-      throw lost === "restart" && signal?.aborted ? error : new Problem(lost, 0);
+    const response = await fetch(path, request).catch((error) => {
+      throw lost === "restart" && init?.signal?.aborted ? error : new Problem(lost, 0);
     });
     if (response.status !== 503 || lost !== "restart" || attempt === ATTEMPTS) return answer(response);
     const wait = Math.min(Number(response.headers.get("Retry-After")) || 1, 10) * 1000;
@@ -333,7 +331,10 @@ async function answer(response) {
   if (response.ok) {
     const age = response.headers.get("rsauthnz-assertion-max-age");
     if (age !== null) refreshAt = Number(age) > 0 ? performance.now() + Number(age) * 800 : Infinity;
-    return response.json();
+    const body = await response.json();
+    // After a failed renewal, the next answer asks again.
+    if (body.renew) await renew().catch(() => {});
+    return body;
   }
   const problem = await response.json().catch(() => ({}));
   const known = ["restart", "check", "verify", "forget"].includes(problem.recovery);

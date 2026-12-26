@@ -1496,7 +1496,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// Refreshes a browser assertion with one atomic read of the session, recovery generation, and retired algorithms.
-    /// A replaced identifier serves only within its grace period. This operation writes nothing.
+    /// A replaced identifier serves only within its grace period. This operation writes nothing: renew the session with
+    /// [`Auth::renew`] when [`Access::renewal_due`] is true.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
@@ -1506,7 +1507,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn refresh_assertion(
         &self,
         identifier: &Identifier,
-    ) -> Result<session::assertion::Assertion, Error<<S as Store>::Error>> {
+    ) -> Result<(Access, session::assertion::Assertion), Error<<S as Store>::Error>> {
         let now = self.now();
         let sessions = &self.inner.sessions;
         let access = match sessions.check(&mut self.store(), identifier, now).await {
@@ -1518,7 +1519,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             Err(failure) => return Err(failure.into()),
         };
         let session = access.session();
-        Ok(sessions
+        let assertion = sessions
             .assertions
             .as_ref()
             .expect("the short path configures its assertion issuer")
@@ -1528,7 +1529,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 session.evidence(),
                 access.assertion_deadline(),
                 now,
-            )?)
+            )?;
+        Ok((access, assertion))
     }
 
     /// The end of the session of `access`: a sign-out.

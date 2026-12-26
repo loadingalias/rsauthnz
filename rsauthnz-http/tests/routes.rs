@@ -175,7 +175,9 @@ fn key(list: &str, current: bool) -> String {
 
 /// Contract: the route set serves the journey of the quickstart. A sign-up opens no session, and a sign-in gives the
 /// cookie. The session inspects its account and lists the sessions of the account. The end of another session ends it
-/// for its browser, a renewal gives a new cookie, and a sign-out clears the cookie. An unknown path gets `404`.
+/// for its browser, and a sign-out clears the cookie. After half of the idle time, each answer that the page reads asks
+/// for a renewal. One renewal gives a new cookie, and the renewal of a second tab changes nothing: a further cookie
+/// would sign out the person at a slow request with the first one. An unknown path gets `404`.
 #[test]
 fn the_route_set_serves_the_journey_of_the_quickstart() {
     let dir = std::env::temp_dir().join(format!("rsauthnz-http-routes-{}", std::process::id()));
@@ -199,9 +201,28 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert!(phone.0.is_none(), "the refusal clears the cookie");
 
+    let asks = |laptop: &mut Browser| {
+        [
+            ("GET", "/session"),
+            ("GET", "/account"),
+            ("POST", "/sessions/assertion"),
+        ]
+        .map(|(method, path)| {
+            let answer = site.send(laptop, method, path, b"{}").into_body();
+            str::from_utf8(&answer).expect("text").contains(r#""renew":true"#)
+        })
+    };
+    site.seconds.fetch_add(30 * 60 - 5, Ordering::SeqCst);
+    assert_eq!(asks(&mut laptop), [false; 3]);
+    site.seconds.fetch_add(5, Ordering::SeqCst);
+    assert_eq!(asks(&mut laptop), [true; 3]);
     let before = laptop.0.clone();
     site.post(&mut laptop, "/sessions/renew", b"{}");
     assert!(laptop.0.is_some() && laptop.0 != before);
+    assert_eq!(asks(&mut laptop), [false; 3]);
+    let renewed = laptop.0.clone();
+    site.post(&mut laptop, "/sessions/renew", b"{}");
+    assert_eq!(laptop.0, renewed);
     site.post(&mut laptop, "/sign-out", b"{}");
     assert!(laptop.0.is_none());
     assert_eq!(
@@ -424,8 +445,10 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
         .check(first.as_bytes(), now())
         .expect("the previous key serves the live assertion");
     let mut replaced = Browser(browser.0.clone(), None, None, None);
-    site.post(&mut browser, "/sessions/renew", b"{}");
-    let next = browser.1.as_ref().expect("an assertion at renewal");
+    let issued = ready(site.routes.auth().renew(&access)).unwrap();
+    let identifier = issued.identifier().encode().unwrap();
+    browser.0 = Some(str::from_utf8(identifier.as_bytes()).unwrap().to_owned());
+    let next = issued.assertion().expect("an assertion at renewal");
     let renewed = rotated.check(next.as_bytes(), now()).unwrap();
     assert_ne!(renewed.generation, checked.generation);
     assert_eq!(renewed.family, checked.family);

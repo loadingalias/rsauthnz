@@ -1,7 +1,7 @@
 // The page script of `cargo xtask portable`. It starts one dedicated Worker, which runs the core, and shows the approval
 // component of each review of `reviews/` under the Content Security Policy of the page. It posts one report to the
 // server of the command: the user agent, the report of the Worker, and the lines of the page cases.
-import { asserted, providerSignIn, providerSignOut } from "/rsauthnz.js";
+import { asserted, providerSignIn, providerSignOut, session } from "/rsauthnz.js";
 
 const worker = new Promise((resolve) => {
   const worker = new Worker("worker.js");
@@ -63,6 +63,25 @@ async function assertionRecovery() {
   const failure = new Error("lost reply");
   const cause = await asserted(() => { lost++; throw failure; }).catch((error) => error);
   return `assertion recovery: ${refused === 2 && reply.status === 401 && lost === 1 && cause === failure ? "ok" : "FAIL"} one repeat after refusal and none after a lost reply`;
+}
+
+// An answer that asks for a renewal gets one request, which outlives the page. Its failure does not reach the caller.
+async function renewal() {
+  const original = globalThis.fetch;
+  const calls = [];
+  try {
+    globalThis.fetch = async (path, init) => {
+      calls.push(path, init?.keepalive);
+      if (path !== "/session") throw new TypeError("lost reply");
+      return new Response('{"name":"alice","renew":true}');
+    };
+    const { name } = await session();
+    return name === "alice" && calls.join() === "/session,,/sessions/renew,true" ? "ok" : "FAIL";
+  } catch (error) {
+    return "FAIL " + error.name;
+  } finally {
+    globalThis.fetch = original;
+  }
 }
 
 // Supply the browser API and the site replies. A refusal must never start a redirect.
@@ -164,6 +183,7 @@ await import("/rsauthnz-approval.js");
 const [accepted, ...refused] = await reviews;
 const results = await worker;
 const lines = [...card(accepted), ...refused.map(refusal), await assertionRecovery(),
+  `renewal: ${await renewal()} one request after an answer that asks for it, and no error from its lost reply`,
   `fedcm: ${await fedcm()} redirect without support and stop on refusal`,
   `logout: ${await logout()} one POST with the hint only in the form`,
   `csp: ${csp} an inline script and eval do not run`];
