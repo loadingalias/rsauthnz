@@ -29,7 +29,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /sign-in/finish` | `credential.toJSON()` | `{}` and the session cookie, only after the commit |
 | `POST /provider/sign-up` | `{"issuer":"…","name":"…"}` | `{"address":"…"}` and the [provider cookie](provider-sign-in.md#the-short-path) |
 | `POST /provider/sign-in` or `POST /provider/link` | `{"issuer":"…"}` | The same address and cookie format. A link needs fresh verification |
-| `POST /provider/connect` | `{"issuer":"…"}` | The same address and cookie format, for the consent to the [provider API](provider-sign-in.md#request-provider-api-access) |
+| `POST /provider/connect` | `{"issuer":"…"}` | The same address and cookie format, for the consent to the [provider API](provider-api.md#request-provider-api-access) |
 | `POST /provider/fedcm/options` | `{"issuer":"…"}` | The cookie and [FedCM](provider-sign-in.md#sign-in-with-fedcm) options `{configURL, clientId, params: {nonce, max_age}}` or a redirect `{"address":"…"}` |
 | `POST /provider/fedcm/finish` | Same-origin `application/jwt`, one ID token of at most 16 KiB | `{}` and the session cookie after the commit |
 | `GET /provider/callback/{name}` or `POST /provider/callback/{name}` | Query or form from the provider | A callback page. A form needs the authorization endpoint origin. Neither request commits a change |
@@ -41,7 +41,7 @@ within its body limit, and gives a `Response<Vec<u8>>`.
 | `POST /provider/backchannel-logout/{name}` | [Signed provider logout](provider-sign-in.md#accept-a-signed-logout) in a form | Empty `200` on completion or `400` on refusal or interruption. |
 | `GET /provider/links` | | `{"links":[{"issuer":"…","subject":"…"}]}` of the signed-in account |
 | `POST /provider/unlink` | `{"issuer":"…","subject":"…"}` | `{}` after fresh verification. The last sign-in method stays |
-| Each method on `/provider/api/{name}/{path}` | The call of an agent, signed or with a bearer token, with a body of at most `oidc::API_BYTES_MAX` (1 MiB) | The answer of the provider API with `Proxy-Status`, or `202` with `{"instance","expires","page"}` for a call that needs an approval ([Let an agent call a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api)) |
+| Each method on `/provider/api/{name}/{path}` | The call of an agent, signed or with a bearer token, with a body of at most `oidc::API_BYTES_MAX` (1 MiB) | The answer of the provider API with `Proxy-Status`, or `202` with `{"instance","expires","page"}` for a call that needs an approval ([Let an agent call a provider API](provider-api.md#let-an-agent-call-the-api)) |
 | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…}` of the session |
 | `GET /sessions`, or `GET /sessions?after=…` with the `next` of the page before | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}],"next":…}`: one page of the sessions of the account, with the client label of each sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch. `next` is `null` on the last page |

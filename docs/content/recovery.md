@@ -69,8 +69,8 @@ again.
    `Response::parse`.
 4. Call `rp.recover(&mut store, &response, &sessions, methods, now, &mut random, &mut driver)`.
    Use `Methods::End` to end all previous sign-in methods: the passkeys and the [provider
-   links](account-linking.md), such as a link that a thief added. Use `Methods::Keep` to retain them.
-   Each ended link loses [provider API access](provider-sign-in.md#request-provider-api-access).
+   links](provider-sign-in.md#link-identities-to-accounts), such as a link that a thief added. Use `Methods::Keep` to retain them.
+   Each ended link loses [provider API access](provider-api.md#request-provider-api-access).
    With this feature enabled, full recovery also removes the grants it finds in one range of up to 16 records.
    With 32 current passkeys, `Keep` returns `Error::Full`. Both policies end earlier sessions, account CLIs, and approvals.
 5. Call `attempt.propose(&reads)` with the dependencies of the application decision. Submit the proposal and its plan together.

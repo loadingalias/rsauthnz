@@ -2801,7 +2801,9 @@ impl Exchange {
     }
 }
 
-/// Only a verifier inside this module can supply an identity to a transaction.
+/// Only a verifier inside this module can supply an identity to a transaction. A new source binds its method to the
+/// transaction at the start of the login, so no response selects a method. It consumes its response once, and it gives
+/// an ID token only after the verification of that token. Each new parser gets a fuzz target.
 trait IdentitySource {
     fn verify(self, issuer: &Issuer, login: &Transaction, now: Reading) -> Result<Identity, Error>;
 }

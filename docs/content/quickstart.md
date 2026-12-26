@@ -89,7 +89,7 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
   ([Write a storage binding](storage-binding.md)).
 - `Routes::serve` takes a request whose body the framework read. The `Bytes` extractor of axum reads it within the body
   limit of axum. The route set refuses a body over 16 KiB, or over 1 MiB for the
-  [call of a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api).
+  [call of a provider API](provider-api.md#let-an-agent-call-the-api).
 - `/me` is a route of the application. `Routes::session` gives the session and its account. Else its `Problem` gives
   the response, such as `403` with `{"recovery":"refuse"}` for a request with no session. The response for an ended
   session also clears its cookies. The future of `session` holds no part of the request, so an axum handler can await
@@ -203,8 +203,8 @@ the CLI with `cliRequest(code)` and `cliApprove(code, accountId)`, or declines i
 ## Sign in with a provider
 
 Use an HTTPS site. Register one callback for each issuer, for example `https://app.example/provider/callback/work`.
-Choose a [web profile](provider-sign-in.md#choose-a-web-profile) for the registration.
-The following OpenID Connect example uses the [client and DPoP keys and freshness bounds](provider-sign-in.md#configure-the-issuers) of the registration.
+Choose a [web profile](provider-sign-in.md#choose-a-profile) for the registration.
+The following OpenID Connect example uses the [client and DPoP keys and freshness bounds](provider-sign-in.md#the-short-path) of the registration.
 Supply their custody as `keys` and a bounded HTTPS function, `send`, for the [provider requests](provider-sign-in.md#the-short-path).
 Reuse the site custody. Set `store` to the storage binding and `clock` to the function that reads the clock.
 
@@ -225,7 +225,7 @@ For a CLI, use the [system browser](provider-sign-in.md#sign-in-from-a-native-ap
 If your provider requires a client certificate, [configure mutual TLS](provider-sign-in.md#use-mutual-tls) before the first request.
 This protected profile uses redirects. A compatible issuer can also offer [FedCM sign-in](provider-sign-in.md#sign-in-with-fedcm).
 For [provider sign-out](provider-sign-in.md#sign-out-with-a-provider), register the return address and offer a separate button.
-To call a provider API, such as [GitHub](provider-sign-in.md#connect-github), [request consent for its scopes](provider-sign-in.md#request-provider-api-access).
+To call a provider API, such as [GitHub](provider-api.md#connect-github), [request consent for its scopes](provider-api.md#request-provider-api-access).
 
 Use one action per button. The first three actions send the browser to the provider.
 The route set handles the callback and returns the browser to `/`.

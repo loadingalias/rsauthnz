@@ -42,7 +42,7 @@ journey below and its commit. This page gives the explicit path, on the same mec
   HMAC-SHA256 tag of the three under the key of the relying party. It serves for `REGISTRATION_LIFETIME` (300
   seconds).
 - A **sign-in method** of an account is a passkey or a provider link ([Link provider identities to
-  accounts](account-linking.md)). A recovery code is no sign-in method.
+  accounts](provider-sign-in.md#link-identities-to-accounts)). A recovery code is no sign-in method.
 - A **fresh user verification** (`Fresh`) is a session whose evidence has user verification and is at most
   `FRESH_MAX` (300 seconds) old. A **sensitive change** needs one: an additional passkey, the removal of a passkey,
   a new recovery code ([Recover an account](recovery.md#make-a-recovery-code)), the approval of a CLI ([Enroll the CLI
@@ -118,7 +118,7 @@ in](passkeys.md#sign-in)).
      verification.
    - with a provider, for an account that has a provider link: a sign-in whose start asked for a `max_age` of at most
      `FRESH_MAX`, such as `Some(Duration::ZERO)`, with `Some(&access)` as `replaces` ([Sign in or sign
-     up](account-linking.md#sign-in-or-sign-up)). The provider authenticated the person within `max_age`, plus
+     up](provider-sign-in.md#link-identities-to-accounts)). The provider authenticated the person within `max_age`, plus
      `CLOCK_SKEW_MAX` (60 seconds), before the callback. A provider sign-in with no `max_age`, or a longer one, has no
      user verification.
 2. On the request of the change, check the session (`sessions.check`), and call

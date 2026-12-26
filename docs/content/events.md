@@ -164,7 +164,7 @@ The site gives the types of [CAEP 1.0](https://openid.net/specs/openid-caep-1_0-
 | `credential_type` | Credential | `change_type` |
 | --- | --- | --- |
 | `fido2-platform`, `fido2-roaming` | A passkey in the device of the user, or in another authenticator | `create`, `revoke` |
-| `provider-link` | A [link](account-linking.md) to an identity provider | `create`, `revoke` |
+| `provider-link` | A [link](provider-sign-in.md#link-identities-to-accounts) to an identity provider | `create`, `revoke` |
 | `cli` | The credential of a [CLI](cli.md) | `create`, `revoke` |
 | `agent-key` | The key of an [agent](agent-enrollment.md) | `update` |
 | `workload` | The credential of a [workload](workload.md) | `create`, `update`, `revoke` |

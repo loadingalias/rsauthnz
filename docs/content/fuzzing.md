@@ -163,7 +163,7 @@ approval of the owner.
 | `document` | A client metadata document with no client authentication, and one of `private_key_jwt` with an Ed25519 key in `jwks` |
 | `cache_control` | A quoted extension with an escaped quote, commas and a second `max-age` inside the quotes |
 | `federation` | A provider configuration, anchor configuration and delegation with [federation policy](provider-sign-in.md#use-federation-trust) |
-| `user_info` | An [OAuth user response](provider-sign-in.md#get-the-oauth-user) with a numeric ID, a login name and an email address |
+| `user_info` | An [OAuth user response](provider-sign-in.md#drive-the-engine-yourself) with a numeric ID, a login name and an email address |
 | `device` | A [device authorization reply](provider-sign-in.md#sign-in-without-a-browser-on-the-device) with a verification address, two codes, lifetime and polling interval |
 | `logout` | A [back-channel logout](provider-sign-in.md#accept-a-signed-logout) event for a provider session ID |
 | `discovery` | A discovery document of one issuer that names EdDSA, and the JWK set of `jose` after it |

@@ -296,7 +296,7 @@ For an effect outside the store, such as a call to a payment provider, commit th
 first, then run the effect. A failed effect keeps its charge, so the budget is never less strict than the effects. A
 lost reply of that commit is an unknown outcome: look up the operation identity (`driver.lookup`), and never charge
 again ([Lost responses and restore](#lost-responses-and-restore)). The site does this for a
-[call to a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api). For an effect that commits in a store of
+[call to a provider API](provider-api.md#let-an-agent-call-the-api). For an effect that commits in a store of
 the application, take a hold instead
 ([Hold a budget for an effect in your store](#hold-a-budget-for-an-effect-in-your-store)): a refused effect then gets its
 amount back.

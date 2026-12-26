@@ -264,7 +264,7 @@ Keycloak, so you need no browser and no developer account.
 | --- | --- |
 | Register a passkey for `alice@example.invalid`, and sign in with it | The owner has a session |
 | Sign in with the same verified email at Keycloak | The site refuses the identity. It makes no link and no session |
-| Call `/provider/link` from the session of the owner, and complete the [callback](provider-sign-in.md#handle-the-callback) | The account has a link to the issuer and the subject |
+| Call `/provider/link` from the session of the owner, and complete the [callback](provider-sign-in.md#drive-the-engine-yourself) | The account has a link to the issuer and the subject |
 | Sign in with Keycloak in a second browser | Both sessions open the same account |
 | End the session at Keycloak | The [signed logout](provider-sign-in.md#accept-a-signed-logout) ends the provider session. The session of the passkey stays |
 | Lose the reply of the store to one more sign-in | The site looks up the outcome, and the browser gets its session. The audit log has one new sign-in |

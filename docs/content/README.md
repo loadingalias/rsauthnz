@@ -9,15 +9,15 @@
 - [Manage accounts](accounts.md)
 - [Recover an account](recovery.md)
 - [Sign in with an identity provider](provider-sign-in.md)
-- [Link provider identities to accounts](account-linking.md)
-- [Extend provider sign-in](provider-extensions.md)
+- [Link provider identities to accounts](provider-sign-in.md#link-identities-to-accounts)
+- [Extend provider sign-in](provider-sign-in.md#choose-a-profile)
 
 ## Agents
 
 - [Enroll an agent](agent-enrollment.md)
 - [Grant an agent access](grants.md)
 - [Approve the operations of an agent](operation-approval.md)
-- [Let an agent call a provider API](provider-sign-in.md#let-an-agent-call-a-provider-api)
+- [Let an agent call a provider API](provider-api.md#let-an-agent-call-the-api)
 - [Sign the requests of an agent](http-signatures.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
 - [Issue access tokens to an MCP client](bearer-bridge.md)
