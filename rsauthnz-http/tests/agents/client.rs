@@ -8,6 +8,7 @@ use std::thread;
 use http::Response;
 use rsauthnz::agent::UserCode;
 use rsauthnz::custody::Handle;
+use rsauthnz::id::Agent;
 use rsauthnz::transition::Cause;
 use rsauthnz_http::client::{Cli, Client, Listener};
 
@@ -71,7 +72,7 @@ fn bring(listener: Listener, location: &str) -> String {
 
 /// Contract: an agent enrolls with the approval that the browser brings to its listener. With a grant, it signs
 /// requests that the site accepts, also after the end of its first credential. After a new grant, [`Client::renew`]
-/// gets a credential of that grant.
+/// gets a credential of that grant. After its owner ends it, the same program pairs again and signs as the new agent.
 #[test]
 fn an_agent_enrolls_with_a_browser_and_signs_with_a_current_credential() {
     let site = Site::new("client-agent");
@@ -99,11 +100,12 @@ fn an_agent_enrolls_with_a_browser_and_signs_with_a_current_credential() {
         Err(ProblemKind::Caused(Recovery::Refuse, Cause::GrantEnded)),
         "no grant"
     );
-    let draft = format!(
-        r#"{{"agent":"{agent}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
+    let grant = format!(
+        r#""deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]"#,
         START + 3_600
     );
-    let read = || {
+    let draft = format!(r#"{{"agent":"{agent}",{grant}}}"#);
+    let read = |agent: &Id<Agent>| {
         let mut request = Request::get(format!("{ORIGIN}/docs/doc-1"))
             .body(Vec::new())
             .expect("a request");
@@ -113,13 +115,19 @@ fn an_agent_enrolls_with_a_browser_and_signs_with_a_current_credential() {
     site.post(&mut browser, "/grants", draft.as_bytes());
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
-    assert_eq!(read(), Ok(()));
+    assert_eq!(read(agent), Ok(()));
     site.post(&mut browser, "/grants", draft.as_bytes());
-    assert!(read().is_err(), "the credential of the earlier grant");
+    assert!(read(agent).is_err(), "the credential of the earlier grant");
     client.renew();
-    assert_eq!(read(), Ok(()));
+    assert_eq!(read(agent), Ok(()));
+
+    let ended = format!(r#"{{"agent":"{agent}"}}"#);
+    site.revoke(&mut browser, "/agents/revoke", ended.as_bytes());
+    let offered = site.post(&mut browser, "/agents/offer", format!("{{{grant}}}").as_bytes());
+    let agent = &ready(client.pair(member(&offered, "code"), "build-agent")).expect("the new agent");
+    assert_eq!(read(agent), Ok(()), "the same key as a new agent");
     site.advance(grant::LIFETIME_DEFAULT.as_secs());
-    assert_eq!(read(), Ok(()), "a new credential in place of the ended one");
+    assert_eq!(read(agent), Ok(()), "a new credential in place of the ended one");
 }
 
 /// Contract: an agent whose pairing loses its answer gets its identity from the lookup.

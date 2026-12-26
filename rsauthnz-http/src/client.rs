@@ -98,6 +98,9 @@ enum Member<'a> {
     Bytes(&'a [u8]),
 }
 
+/// An agent and its credential, with the time from which the next one replaces it.
+type Kept = Option<(Id<Agent>, Arc<[u8]>, Duration)>;
+
 /// The answer to a request, or `None` for no complete one.
 type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
 
@@ -112,8 +115,7 @@ pub struct Client {
     clock: Box<dyn Fn() -> Reading + Send + Sync>,
     random: Box<dyn Fn() -> ChaCha20Rng + Send + Sync>,
     send: Box<dyn Fn(Request<Vec<u8>>) -> Answer + Send + Sync>,
-    /// The credential of the agent, with the time from which the next one replaces it.
-    credential: Mutex<Option<(Arc<[u8]>, Duration)>>,
+    credential: Mutex<Kept>,
 }
 
 /// The enrollment request of an agent, which waits for its owner.
@@ -302,7 +304,8 @@ impl Client {
     /// custody.
     pub async fn credential(&self, agent: &Id<Agent>) -> Result<Arc<[u8]>, Problem> {
         let latest = (self.clock)().latest().map_err(httpsig::Error::from)?;
-        if let Some((credential, renew_at)) = &*self.kept()
+        if let Some((holder, credential, renew_at)) = &*self.kept()
+            && holder == agent
             && latest < *renew_at
         {
             return Ok(Arc::clone(credential));
@@ -312,9 +315,9 @@ impl Client {
         let mut nonce = [0; 32];
         (self.random)().fill_bytes(&mut nonce);
         let proof = self.prove(&statement, &nonce).await?;
-        let (agent, audience) = (agent.to_string(), audience.to_string());
+        let [name, audience] = [agent.to_string(), audience.to_string()];
         let members = [
-            ("agent", Member::Text(&agent)),
+            ("agent", Member::Text(&name)),
             ("audience", Member::Text(&audience)),
             ("nonce", Member::Bytes(&nonce)),
             ("proof", Member::Bytes(&proof)),
@@ -332,7 +335,7 @@ impl Client {
         })
         .map_err(invalid)?;
         let credential: Arc<[u8]> = base64url(&text.ok_or_else(refuse)?)?.into();
-        *self.kept() = Some((Arc::clone(&credential), Duration::from_secs(renew_at)));
+        *self.kept() = Some((agent.clone(), Arc::clone(&credential), Duration::from_secs(renew_at)));
         Ok(credential)
     }
 
@@ -586,7 +589,7 @@ impl Client {
         }
     }
 
-    fn kept(&self) -> MutexGuard<'_, Option<(Arc<[u8]>, Duration)>> {
+    fn kept(&self) -> MutexGuard<'_, Kept> {
         self.credential.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
