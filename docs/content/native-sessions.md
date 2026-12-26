@@ -64,6 +64,7 @@ It checks the new credential against the established issuer, audience, agent, an
 After writing the complete proof, the client can call `client.finish(instant)`. Drive the stream and keep reading.
 The server can process the authenticated `close_notify` before calling `challenge.verify`. It can still send its reply on that stream.
 A partial signature or an expired challenge fails. A reset or a transport end without `close_notify` prevents derivation.
+QUIC has no half-close, so keep both ends open until the server has read the proof.
 
 Run the loopback example from the workspace. The client sends its proof, closes its TLS write side, and reads the server's reply.
 
@@ -80,18 +81,5 @@ Refuse early data, unavailable evidence, and a closed local write side. If the t
 
 ## Support
 
-The four loopback TLS tests of `rsauthnz-rsnetwork` run on macOS arm64. They cover a proof after the peer alert and the
-reply, a partial proof at the alert, an expired challenge, and a renewal that reuses the initial instance. They also
-cover a swapped artifact, key, profile, or connection, and an early-exporter proof. The same four tests pass on x86_64
-Linux with musl, on an AWS c8i.2xlarge host with Ubuntu 26.04.
-
-On a QUIC connection over two UDP sockets on loopback, no proof derives before the handshake. After it, a proof for
-the instance of the server verifies, a proof that the agent made on another QUIC connection refuses, and a closed
-connection derives nothing (`Error::Closed`). A QUIC connection has no half-close, so the server reads the proof
-before either end closes. This QUIC test and the four TLS tests pass on macOS arm64, and on Ubuntu 26.04 x86_64 and
-aarch64, each with glibc and with musl.
-
-`Auth::native_session` and `Auth::agent` run in the journeys of the native agent example on macOS arm64: an
-open, a renewal after a change of the grant, a refusal after a revocation, and a refusal at the end of the grant. After a
-routine rotation of the issuer key, a server that has not read the new record opens a session with a credential of the
-new key.
+The TLS and QUIC tests run on loopback. They pass on macOS aarch64, and on Ubuntu 26.04 x86_64 and aarch64, with glibc
+and with musl.

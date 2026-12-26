@@ -143,11 +143,3 @@ check reads three keys in one call, and writes nothing.
   the scope of v0.1.
 - Operation approvals do not exist yet. When they do, each approval records its algorithm, and its check reads the
   set.
-
-## Support
-
-The retirements run in the tests on this Mac (macOS aarch64), on the memory binding: a session and a sign-in of a
-retired Ed25519 passkey, a session from before a time of compromise, an agent composite with one and then both
-components retired, a recovery that installs an ES256 passkey after a retirement of Ed25519, a restore from a snapshot
-before a retirement, a remote verifier with an SLH-DSA root before and after its next snapshot, and a retirement
-through `Auth` by a permitted person. No browser or authenticator ran a retirement.

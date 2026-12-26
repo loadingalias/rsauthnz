@@ -177,13 +177,3 @@ The cost class of `Code::parse` and `Attempt::propose` is `Parse`. The cost clas
 ([Admit rsauthnz work](admission.md)): one hash and one keyed read, which a flood of guesses pays for each
 attempt. Full recovery reads the code and the newest account revision. Its commit has fixed size for any number of sessions or CLIs.
 Keeping previous passkeys also reads their enrollment revision and one page of at most `CREDENTIALS_MAX` records. Issuing a code reads the current passkeys and the code record. The commit checks the revision of the fresh session.
-
-## Support
-
-The tests on this Mac (macOS aarch64) run on the memory binding with the test authenticator of the passkey tests. They
-cover one recovery for each code, two concurrent recoveries with one code, the end of the sessions and of the named
-passkeys, the evidence, an account with more sessions than one commit holds, a recovery in doubt at a restore, a lost
-response, a new code that ends the earlier code and its challenges also after a restore, and a dump of the store and
-of the journal with no code. A counting store shows one keyed read and no range read for each check of a code, with 10
-and with 1,000 other records. The fuzz target `recovery` reads hostile text with `Code::parse` ([Fuzz the
-parsers](fuzzing.md)), and no campaign has run it yet. No real browser or authenticator has run a recovery yet.

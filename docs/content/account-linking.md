@@ -139,12 +139,5 @@ only by an accepted commit, so start again.
 
 ## Support
 
-The transitions run in the tests on this Mac (macOS aarch64), on the memory binding, against two in-test providers with
-Ed25519 keys. They cover a sign-up and the later sign-ins of its identity, a callback after a commit, a sign-in whose
-email address matches an account name, two links of one identity by two accounts, an unlink of the last sign-in method
-with a recovery code, a passkey removal with a link that stays, a link in doubt at a restore, a recovery with
-`Methods::End`, and the fresh verification of a provider sign-in. The conformance case `ProviderLink` checks the
-uniqueness condition of a binding ([Run the conformance suite](conformance.md)).
-
-The [Keycloak test](provider-sign-in.md#support) signed up an account through a native client.
-Device sign-in opened that account. Linking and unlinking an existing account still use in-test providers.
+Linking and unlinking ran only against in-test providers. The [Keycloak test](provider-sign-in.md#support) signed up an
+account through a native client, and device sign-in opened that account.

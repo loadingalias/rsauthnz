@@ -667,28 +667,3 @@ read the store return `grant::Failure`: `Refused(error)`, or `Store(error)` for 
   4,096 open holds, and with more open holds that the change does not cover, it stays `Pending`.
 - A host records last use at the start of a window. The page can thus show a use up to one granularity before the
   latest one, and a restore from an older snapshot can show an earlier one. Last use gives no authority.
-
-## Support
-
-The tests on this Mac (macOS aarch64) run on the memory binding, with the test authenticator of the passkey tests.
-They cover a draft wider than the authority of the owner, a permission that the owner loses after the issue, and a
-policy change. They also cover the deadline, the draft bounds, a change by another human, and an extension whose
-verification ended before its commit. They also cover a change that races a revocation, a restore before a change, a
-key rotation and a revocation of the agent, and the active-access page of two humans. Each check presents an agent
-credential that the authority issues from the grant, through the JSON body of the request. The tests cover the end at
-the grant deadline, a lifetime past the most, a refresh at the deadline, and a proof by another key or for another
-audience. They cover repeated checks in one window, a second host, a full table, a change, and a page that ends at
-a grant. The tests cover a credential of another authority, of another owner, of an earlier revision, and of a key
-that a rotation replaced. They also cover the audit of an operation of an agent, an agent actor outside a scope, a
-revocation during a streamed response with pending work, and a policy change, a rotation, and a change during a
-scope. The budget tests cover two operations that each need the last units of a window, a cost over the rest, a cost
-in another unit, and an operation that states no cost. They also cover a commit after the end of its window by the
-clock of the binding, a change of the limit and of the unit, a revocation, and an extension past the previous deadline
-with an expiry pass. They cover a restore from an older snapshot, a new budget at the replay floor of a restore, a
-lost reply of a charge, the audit of a charge alone, and a threshold. The conformance case `BudgetCharge` passes on
-the memory binding ([Conformance](conformance.md)). The hold tests cover an open hold that counts, two holds of
-the last units, a void with no refusal and a void that returns its amount once, a capture and a void that race, and a
-void before its hold. They also cover a settlement after the window of the budget and an expiry pass, the deadline at
-its most and at the end of its window, and a repeated hold. Through `Auth`, they cover a repeated hold, capture, and
-void, the lookup of a hold, and two holds of one operation at the same time. They also cover a revocation and a policy
-change that wait for a hold long after its deadline.

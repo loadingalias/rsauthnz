@@ -203,5 +203,4 @@ Ask for the next set when the latest time of your clock reaches the end of this 
 
 ## Support
 
-The tests run on this Mac (macOS aarch64) in one process, on the memory binding with file custody. They cover each
-method, one UTC midnight, each refusal of the backend, and a lost answer. No backend has made a call over a network yet.
+The tests run the backend and the authority in one process. No call over a network ran.

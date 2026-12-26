@@ -244,15 +244,9 @@ each component, two for a composite.
 
 ## Support
 
-The tests on this Mac (macOS aarch64) rebuild the two composite certificates of the LAMPS draft (draft 19, Appendix
-E) byte for byte, from their fields and their signatures. They rebuild five certificates of OpenSSL 3.5.9 byte for
-byte the same way: an SLH-DSA-SHA2-128s root, an ML-DSA-65 issuer under it, an ML-DSA-65 leaf under that issuer, and
-self-signed Ed25519 and ES256 leaves. Each signature of these certificates verifies along its chain. OpenSSL 3.5.9, in
-its strict mode, parsed certificates that this module issued with new keys, and it verified their ML-DSA-65,
-Ed25519, ES256, and SLH-DSA signatures. OpenSSL verifies no composite signature, so the composite claim rests on the
-LAMPS certificates. No TLS stack has used a certificate of this module yet.
-
-The tests check the Fulcio certificate of a GitHub Actions release (`trailofbits/rfc8785.py` v0.1.2, from the
-sigstore-python test assets) along the Sigstore public-good chain, at the time of its Rekor entry. Its 15 claims equal
-the values that OpenSSL 3 printed, and its timestamp verifies with the key of the CT log `ctfe.sigstore.dev/2022`. The
-Sigstore public-good instance is the only issuer of other certificates that has run.
+- The two composite certificates of the LAMPS draft 19 and five certificates of OpenSSL 3.5.9 rebuild byte for byte, and
+  each signature verifies along its chain.
+- OpenSSL 3.5.9 verified the ML-DSA-65, SLH-DSA, Ed25519, and ES256 signatures of certificates that this module issued.
+  It verifies no composite signature.
+- The Fulcio certificate of one GitHub Actions release verifies along the Sigstore public-good chain.
+- No TLS stack has used a certificate of this module.

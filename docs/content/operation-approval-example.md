@@ -139,18 +139,9 @@ other value refuses before any check of the agent.
 cargo xtask test -p operation-approval
 ```
 
-The check runs the same journey with the test authenticator of the core in place of a person: the bank on a socket,
-the agent and the notifier over HTTP/2, and the steps of the page in process. It checks that a payment under the
-threshold pays with no approval and adds its amount to the spent sum. It checks that a payment over the threshold needs
-the approval of its card, and that a changed amount and a changed payee refuse. The notifier gives the address of that
-payment one time, also after its restart. The approved payment serves once, and a payment over the rest of the week
-refuses. A second check sends two payments at one time that each need the rest of the week: one pays, and the spent sum
-stays at the limit. A third check denies a payment: the agent stops, the bank charges nothing, and the next payment over
-the threshold refuses.
-
-Three resource runs check the bank at the limits of its `Auth`: concurrent payments of one agent, a flood of approvals
-with one passkey, and the approvals of another owner during that flood.
-[Check a host at its limits](host-limits.md#the-approvals-of-the-bank) gives their commands and bounds.
+The check runs the same journey over HTTP/2, with the test authenticator of the core in place of a person. It also sends
+two payments at one time that each need the rest of the week, and denies one payment.
+[Check a host at its limits](host-limits.md#the-approvals-of-the-bank) gives three resource runs.
 
 ## Clean up
 

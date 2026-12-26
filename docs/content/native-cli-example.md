@@ -133,14 +133,11 @@ A form client acts for the person at the verification page. In your CLI,
 
 ## Test the example
 
-Run both journeys.
-
 ```sh
 cargo xtask test -p native-cli
 ```
 
-The browser journey starts the native binary and the web application on loopback. It checks fresh verification, credential recovery, and a later signed call.
-The headless journey checks the second bootstrap, the repeated proof, and key cleanup.
+The test runs the headless journey, and the journey from a browser to a signed call over HTTP/2.
 
 ## Limits of the headless example
 
@@ -160,8 +157,4 @@ The headless journey checks the second bootstrap, the repeated proof, and key cl
 
 ## Support
 
-| Target | Result |
-| --- | --- |
-| macOS aarch64 | Browser-approved enrollment and signed status over HTTP/2. The headless bootstrap also passes. |
-| Linux x86_64 and aarch64, glibc and musl | The runs are pending |
-| Windows x86_64 | The run is pending |
+Both journeys pass on macOS aarch64, and on Ubuntu 26.04 x86_64 with glibc and with musl. No Windows run is recorded.

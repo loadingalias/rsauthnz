@@ -2,8 +2,9 @@
 
 A host of rsauthnz admits its work at declared limits ([Admit rsauthnz work](admission.md)). Six commands check the
 web example at [its limits](web-example.md#limits): floods, a store that does not answer, retained records, and
-shutdown. Two more commands check the [approvals of the bank](#the-approvals-of-the-bank). Run them again after a
-change of the host, of a passkey operation, or of the store.
+shutdown. Other commands check the [approvals of the bank](#the-approvals-of-the-bank) and the [agents of the health
+record](#the-agents-of-the-health-record). Run them again after a change of the host, of a passkey operation, or of the
+store.
 
 ## Run the checks
 
@@ -78,7 +79,7 @@ cargo xtask test --release -p operation-approval --run-ignored only --no-capture
 
 The bank serves on its own thread, on a runtime with a worker for each core, as its binary does. Its clock is the
 clock of the system, ahead by 70 seconds after the start, so that the agents sign after the replay floor of the
-store. The two owners sign up, pair their agents, and review each instance in the process of the run, before the load.
+store. The owners sign up, pair their agents, and review each instance in the process of the run, before the load.
 Each agent has a weekly budget of 500.00 EUR and a threshold of 100.00 EUR, and each instance is the approval of a
 payment of 120.00 EUR.
 The load is the open-loop load of the web runs. The approval routes read their bodies with the same bounded readers as
@@ -86,17 +87,14 @@ the sign-in routes, and they commit on the same pool of `Auth`. The runs of the 
 that pool for malformed input, a store that does not answer, retained records, and the shutdown. A pending instance
 ends after at most 5 minutes, and the expiry pass removes it.
 
-Each bound held in each run of the table. The times are no performance claim: each run is one run.
+Each bound held in each run of the table. The times are no performance claim: each run is one run. A run on a busy host,
+at a load average of 15, missed the bound of a `503`: its 99th percentile was 134.6 ms.
 
 | Host | Check | Result |
 | --- | --- | --- |
-| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-03, the bank with weekly budgets and a share of 4,096 replay records for each agent key, no other build, load average 6 to 8 | Flood of approval verifications | 120,000 approvals: 32,916 got `403` after the signature check (99th percentile 2.6 ms), and 87,084 got `503` (99th percentile 2.5 ms). 65 records before and after. The owner then approved the instance |
-| | An approval of another owner during a flood | 100 of 100 approvals of 13 agents committed during a flood of 480,000 approvals. The median was 2.2 ms, the 99th percentile 3.4 ms, and the longest 3.6 ms |
-| | Concurrent payments of one agent | 800 payments: 513 paid (`200`) and 287 conflicted (`409`), a conflict rate of 35.9 %. 51 payments paid in each second. The median was 3.8 ms, the 99th percentile 16.0 ms, and the longest 26.8 ms. The spent sum grew by 51,300 cents. With the same 80 payments in each second at even times, 12.5 ms apart, no payment overlapped another: 800 of 800 paid, with no conflict |
-| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-10, after the owner limit of 16 pending instances, no other build | Flood of approval verifications | 120,000 approvals: 33,125 got `403` (99th percentile 2.5 ms), and 86,875 got `503` (99th percentile 1.8 ms). 72 records before and after. A run directly after the other runs, at a load average of 15, missed the bound: the 99th percentile of a `503` was 134.6 ms |
+| macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-10, no other build | Flood of approval verifications | 120,000 approvals: 33,125 got `403` (99th percentile 2.5 ms), and 86,875 got `503` (99th percentile 1.8 ms). 72 records before and after |
 | | An approval of another owner during a flood | 100 of 100 approvals of 7 owners committed during a flood of 480,000 approvals. The median was 2.2 ms, the 99th percentile 2.6 ms, and the longest 2.7 ms |
 | | Concurrent payments of one agent | 800 payments: 618 paid (`200`) and 182 conflicted (`409`), a conflict rate of 22.8 %. 62 payments paid in each second. The median was 4.1 ms, the 99th percentile 5.9 ms, and the longest 6.8 ms. The spent sum grew by 61,800 cents |
-| Linux and Windows | Each check | Not run yet |
 
 ## The agents of the health record
 
@@ -132,16 +130,14 @@ each core, as its binary does, with the clock of the system.
 | macOS 27.2.1, Apple M1 Pro (aarch64), release build, 2026-12-10, no other build | Forged signatures | 120,000 forged reads alone: each got `403`. 84 records before and after. Under the flood of 400,000 forged reads, 80 of 80 legitimate reads got `200`: the median was 2.5 ms, and the 99th percentile 8.1 ms |
 | | Forged tokens | 120,000 forged reads alone: each got `401`. 94 records before and after. Under the flood of 400,000 forged reads, 80 of 80 legitimate reads got `200`: the median was 2.2 ms, and the 99th percentile 6.4 ms |
 | | Forged native sessions | 300 forged sessions alone: each got the refusal of its proof, and none reached the connection limit. 84 records before and after. Under 1,000 forged sessions, 80 of 80 readings were kept: the median was 3.2 ms, and the 99th percentile 4.0 ms |
-| Linux and Windows | Each check | Not run yet |
 
 At 100 sessions in each second, no forged session reached the limit of 64 connections, so these runs do not check
 that limit.
 
 ## Observed results
 
-Each bound held in each run of the table. The times are no performance claim: each run is one run. The macOS runs
-of 2026-11-30 are of the example on `Auth`, with 2 commit drivers. The Ubuntu runs of 2026-11-25 are of the example
-before its move to `Auth`, with one application thread. Its runs on `Auth` are pending.
+These are the runs of the web example, with 2 commit drivers. Each bound held. The times are no performance claim: each
+run is one run. No run of the floods on Linux or Windows is recorded for the present code.
 
 | Host | Check | Result |
 | --- | --- | --- |
@@ -151,10 +147,3 @@ before its move to `Auth`, with one application thread. Its runs on `Auth` are p
 | | A legitimate sign-in during a flood | 100 of 100 sign-ins got a session during a flood of 480,000 sign-ins. The median was 1.8 ms, the 99th percentile 2.7 ms, and the longest 2.7 ms |
 | | Retained records | At most 186,160 records with an end, constant from 3,900 seconds. None after 300 passes of the 2 hours |
 | | Shutdown with a request in flight | Pass |
-| Ubuntu 26.04 (Linux 7.0.0-1018-aws, glibc), Intel Xeon 6975P-C (x86_64, c8i.4xlarge), release build, 2026-11-25, the only work of the host | Malformed input | 24,000 refusals. For each kind, the median was 1.1 ms to 2.0 ms, and the 99th percentile was 2.5 ms to 2.7 ms. 11 records before and after |
-| | Flood of sign-in verifications | 120,000 sign-ins: 21,047 got `403` after the signature check (99th percentile 4.3 ms), and 98,953 got `503` (99th percentile 3.1 ms). 22 records before and after |
-| | A store that does not answer | Pass, also with musl |
-| | A legitimate sign-in during a flood | 100 of 100 sign-ins got a session during a flood of 480,000 sign-ins. The median was 1.3 ms, the 99th percentile 2.3 ms, and the longest 2.4 ms |
-| | Retained records | At most 186,160 records with an end, constant from 3,900 seconds. None after 300 passes of the 2 hours |
-| | Shutdown with a request in flight | Pass, also with musl |
-| Windows x86_64 | Each check | Not run yet |

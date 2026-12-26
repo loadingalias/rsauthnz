@@ -473,32 +473,6 @@ Each `approval::Error` implements `transition::Recover`, so `?` gives a `rsauthn
 
 ## Support
 
-The request and the approval run in the tests on this Mac (macOS aarch64), on the memory binding, with the grant tests
-and the test authenticator of the passkey tests. The type cases are the documented descriptor and canonical forms
-from the receipt, the largest descriptor and operation within the default limits, a value outside each kind (an IBAN
-with a wrong check digit, an `http` URL, a URL with user information, a text with a bidirectional control or not in
-NFC, a choice past its labels, and a missing value), a type of 17 fields, a label that fails the text check, and a
-cost field that is not an amount. The request cases are two requests for identical operations, an operation over its
-bound, lifetimes out of their bounds, a permission with no mark, and an instance at the end of its scope. The limit
-cases are a request over `PENDING_MAX` and a request of another agent, the slot after a consumption and after the
-expiry pass, two concurrent requests for the last free slot, and a request after a restore. The approval cases are an
-assertion for another instance with an identical operation, a second approval, an assertion with no user
-verification, a passkey of another account, an instance past its end, a revoked grant, a new policy version, an
-approval over the share of its passkey, a restore, and a retirement of the algorithm of the passkey with and without a
-time of compromise. The set cases are one assertion for a set of three whose operations commit once each, an
-operation outside the set, an assertion for another set of identical operations or for a set with one more instance,
-an instance denied before the approval of its set, the denial of a set, a restore between the approval and the last
-operation, a page link over `PENDING_MAX` or with one instance twice, a set of two agents, and a set with the digest of
-another instance. The consumption cases are a proposal with no consumption, a changed value, type, version, and
-label, a replay, another agent, an approval past its end, a restore, a crash before the commit, a revocation, and a
-change of the mark before the commit. The threshold cases are a cost at the threshold with no approval, a type with no
-cost field, a cost over the threshold with no consumption, an approval of one cost for an operation of another cost,
-and a charge that is not the cost of the operation. A test of the route set runs the same journey through
-`POST /approvals` with a declared type, a value outside its kind, and a version that the site does not declare, and
-approves a set of two from one page link. The approval component shows a set of two cards in Chrome, Firefox, and
-Safari ([portable page cases](portable-core.md#the-page-cases)).
-
-On 2026-12-01, before typed operations, a person ran the [operation approval
-example](operation-approval-example.md) on this Mac (macOS 27.2.1) with a Touch ID passkey, in Brave 1.100.59 (Chromium 158), Firefox 161.0, and Chrome 158.0.8127. The Chrome bundle
-updated from build 89 to build 107 during that run. In each browser, the approval committed and the payment served once.
-Safari did not run: it omits the `__Host-session` cookie on HTTP.
+The approval component shows a set of two cards in Chrome, Firefox, and Safari
+([page cases](portable-core.md#the-page-cases)). No person has approved a typed operation in a browser yet. The last run
+of a person, on 2026-12-01 with Touch ID in Chrome 158, Firefox 161, and Brave, was before typed operations.

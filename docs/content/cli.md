@@ -389,16 +389,5 @@ Finish reads the capacity revision and one device page. Listing uses one paired 
 
 ## Support
 
-| Target | `FileCustody` | `KeychainCustody` |
-| --- | --- | --- |
-| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain |
-| Linux x86_64 and aarch64, glibc and musl | The test runs are pending | Not available |
-| Windows x86_64 | The test run is pending | Not available |
-
-The enrollment from a browser runs in the tests on this Mac (macOS aarch64), on the memory binding, with rscrypto in
-place of custody and the test authenticator of the passkey tests. They cover the journey, the approval of one request
-and the finish of another, an ended request, the attempt bound with checks at the same time, a request of the earlier
-form, the loopback flow and its redirect code, a lost finish response, and a restore.
-Chrome 158 on macOS aarch64 also ran the approval page with a virtual passkey and the native CLI in file custody, with
-the device code and with a loopback address, over HTTP and over HTTPS.
-[Run the native CLI example](native-cli-example.md#connect-a-cli-to-your-account).
+[Custody](custody.md#support) gives the targets of each custody. The [web example](web-example.md#support) gives the
+browsers that approved a CLI. No Windows run of the enrollment is recorded.

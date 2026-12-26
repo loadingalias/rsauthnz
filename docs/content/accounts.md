@@ -374,18 +374,3 @@ cost class of `find`, `account`, `rename_account`, `activation_options`, `activa
 Activation reads the invitation, recovery revision, and current passkey page.
 Its finish also reads the enrollment revision. Listing reads the recovery revision and one passkey page. Removal reads one passkey page using fresh verification.
 The application supplies the policy check. [Admit rsauthnz work](admission.md)
-
-## Support
-
-The tests on this Mac (macOS aarch64) run on the memory binding with the test authenticator of the passkey tests. They
-cover one activation of an invitation, two concurrent activations, the claim of the name of an invitation, a policy
-that no longer permits the issuer, an activation in doubt at a restore, and a dump of the store with no invitation
-value. For the directory, they cover two sign-ups of one name on two servers, the held turn of a name, a rename that
-frees a name for another account, a rename toward a name that another account took first, a restore from a snapshot
-before each of these commits, and a sign-up in doubt at a restore. They also cover
-an old and an unverified assertion, the deadline of a verification, the last passkey with a recovery value, two
-concurrent removals, a rename, a sign-in with a removed passkey and its second registration, and the end of another
-session. For an erasure, they scan each record of the store on the memory, file, and PostgreSQL bindings, also after a
-restore and after a stop at each commit. The [web example](web-example.md) tests the rename of an account and a sign-in
-with a removed passkey through its HTTP API. No real browser or authenticator has run an activation or a Signals call
-yet.

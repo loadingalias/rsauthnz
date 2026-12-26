@@ -60,7 +60,7 @@ libFuzzer takes its parameters from the end, and give the bytes before them to t
 | 7–8 | `string_bytes`, little-endian | 0 to 16,384 |
 
 Each limit is at most its default, so a short input passes each one. A run of 3 minutes reached the refusal of each
-limit of the decoder ([Campaign record](#campaign-record)).
+limit of the decoder.
 The production limit checks read these values as they read the defaults. `rsauthnz_fuzz::drawn` in `fuzz/src/lib.rs`
 reads them. Eight `0xff` bytes give the default limits, with 65,535 for `bytes`. The other targets use the default
 limits.
@@ -182,142 +182,13 @@ approval of the owner.
 
 ## Campaign record
 
-The named risk is a hostile input that allocates or runs signature work before it refuses. The budget is 3 minutes for
-each target, and a campaign stops at the end of the budget or at the first finding.
+The named risk is a hostile input that allocates, runs signature work, or panics before it refuses. The budget is 3
+minutes for each target. A campaign stops at the end of the budget or at the first finding.
 
-The campaign of 2026-11-21 ran each target for its budget on this Mac (macOS aarch64), with AddressSanitizer, on
-rsauthnz `4680393` and the targets of this page. It ran the command of [Run a target](#run-a-target) with no
-`-len_control=0`. No target found a crash, a leak, an assertion failure, or an allocation of more than 16 MB:
+The last campaign ran on 2026-12-20 on rsauthnz `1cbc175`, with AddressSanitizer, on one EC2 c8g.4xlarge (aarch64, Ubuntu
+26.04.1). Each target started from its seeds and from the seeds of [Seed a byte limit](#seed-a-byte-limit), with
+`-max_len=131074` and `-len_control=0`. Each target ran between 218,613 (`device`) and 7,993,707 (`bootstrap`) inputs. No
+target found a crash, a leak, an assertion failure, an allocation of more than 16 MB, or an input that ran for 10
+seconds.
 
-| Target | Runs | Coverage | Longest input |
-| --- | --- | --- | --- |
-| `cbor` | 2,500,156 | 383 | 15,423 bytes |
-| `cose` | 1,851,739 | 899 | 12,407 bytes |
-| `credential` | 1,354,316 | 991 | 7,379 bytes |
-| `passkey` | 2,740,443 | 3,603 | 3,831 bytes |
-| `jose` | 2,894,527 | 2,961 | 5,818 bytes |
-| `x509` | 2,282,633 | 2,224 | 30,637 bytes |
-| `session` | 3,747,303 | 65 | 37,405 bytes |
-| `bootstrap` | 4,079,416 | 59 | 40,611 bytes |
-
-The longest input is the length limit that libFuzzer reached. The `recovery`, `agent`, `httpsig`, and `export` targets came
-after this campaign, and no campaign has run them yet. Only `x509`, `session`, and `bootstrap` passed their
-byte limits. Thus the over-limit refusals of `cbor`, `cose`, `credential`, `passkey`, and `jose` did not run in this
-campaign, and the next campaign adds `-len_control=0`.
-
-The second campaign of 2026-11-21 ran `cbor`, `cose`, and `credential` for their budget on this Mac, on rsauthnz
-`638be6f`, with the command of [Run a target](#run-a-target), so with `-len_control=0`. No target found a crash, a
-leak, an assertion failure, or an allocation of more than 16 MB:
-
-| Target | Runs | Coverage | Longest input of the corpus |
-| --- | --- | --- | --- |
-| `cbor` | 2,403,006 | 382 | 4,935 bytes |
-| `cose` | 2,456,590 | 910 | 1,861 bytes |
-| `credential` | 2,642,960 | 1,033 | 8,220 bytes |
-
-The corpus of `credential` holds an input over `credential::MAX_BYTES` (8,192 bytes), so its over-limit assertion
-ran. The over-limit refusals of `cbor` and `cose` did not run: `cbor::decode` refuses an input over
-`Limits::bytes` (65,536 bytes by default) in a branch of its own, so libFuzzer keeps the first input that reaches
-it, and no input of either corpus is that long.
-
-The third campaign of 2026-11-21 ran the same three targets with [drawn limits](#drawn-limits), for their budget, on
-this Mac, on rsauthnz `dbbb331` and the targets of this page, with the command of [Run a target](#run-a-target), from
-an empty corpus. No target found a crash, a leak, an assertion failure, or an allocation of more than 16 MB:
-
-| Target | Runs | Coverage | Inputs of the corpus that refuse at `Bytes`, `Depth`, `Items`, `MapKeys`, `StringBytes` |
-| --- | --- | --- | --- |
-| `cbor` | 2,635,000 | 409 | 78, 35, 66, 18, 10 |
-| `cose` | 2,523,676 | 934 | 1, 4, 8, 4, 2 |
-| `credential` | 2,324,478 | 1,042 | 1, 4, 6, 2, 2 |
-
-A replay of each corpus through `rsauthnz_fuzz::drawn` and `cbor::decode`, or `cose::Sign1::decode` for `cose` and
-`credential`, gave these counts. Thus the refusal of each limit of the decoder ran in each target. A copy of the
-crate whose decoder has no byte bound failed `cbor` after about 30 inputs, with an input of 14 bytes. With the default
-limits, the same defect needs an input of more than 64 KiB.
-
-The campaign of 2026-12-10 ran `discovery`, `document`, and `jose` for their budget on this Mac (macOS 27.2.1,
-aarch64), with AddressSanitizer, on rsauthnz `0c95bd6` and the `discovery` target of this page. Its named risk is a
-discovery document, a key set, or a client metadata document that allocates, or panics, before it refuses. It ran
-the command of [Run a target](#run-a-target) with `-len_control=0`, from the seeds. No target found a crash, a leak, an
-assertion failure, or an allocation of more than 16 MB:
-
-| Target | Runs | Coverage | Longest input of the corpus |
-| --- | --- | --- | --- |
-| `discovery` | 1,531,326 | 3,272 | 9,663 bytes |
-| `document` | 1,677,541 | 3,180 | 5,127 bytes |
-| `jose` | 1,742,168 | 2,843 | 16,390 bytes |
-
-The longest inputs of `document` and `jose` pass `bridge::DOCUMENT_BYTES_MAX` (5,120 bytes) and
-`jose::TOKEN_BYTES_MAX` (16,384 bytes), so their refusals at the bound ran. No input of `discovery` reached
-`oidc::DISCOVERY_BYTES_MAX` (65,536 bytes). A test of the main workspace checks that bound:
-`a_discovery_document_at_its_bound_installs_and_one_byte_more_refuses`.
-
-The campaign of 2026-12-12 ran `postgres` for its budget on this Mac (macOS 27.2, aarch64), with AddressSanitizer, on
-the tree that adds `rspostgres` (rsnetwork `a52e49a`). Its named risk is a message of a server that panics the client,
-or that a result holds past its limits. It ran the command of [Run a target](#run-a-target) with `-len_control=0`,
-from the seeds. It found no crash, leak, assertion failure, or allocation of more than 16 MB:
-
-| Target | Runs | Coverage | Longest input of the corpus |
-| --- | --- | --- | --- |
-| `postgres` | 333,738 | 1,520 | 196 bytes |
-
-A message declares its length in its first 5 bytes, so the refusal of a message over its bound needs no long input.
-No input held 65 rows, so the row bound did not run here. The tests of `rspostgres` check both bounds against
-PostgreSQL 15 and 19.
-
-The campaign of 2026-12-16 ran `discovery`, `jose`, `callback`, `token`, `logout`, and `federation` for their budget,
-with AddressSanitizer, on rsauthnz `200f735` and the targets of this page. Its named risk is untrusted bytes of a
-provider that reach expensive work past a size limit, or that cause a panic. Two disposable EC2 hosts with Ubuntu
-26.04.1 (kernel 7.0.0-1021-aws) ran it: a c8i.xlarge (x86_64, image `ami-0d5994d8bd96ddfb9`) and a c8g.xlarge
-(aarch64, image `ami-0f0c6d8ce396b711c`). Each target started from its seeds and from the seeds of [Seed a byte
-limit](#seed-a-byte-limit), with `-max_len=131074` and `-len_control=0`. No target found a crash, a leak, an assertion
-failure, an allocation of more than 16 MB, or an input that ran for 10 seconds:
-
-| Target | Runs on x86_64 | Coverage on x86_64 | Runs on aarch64 | Coverage on aarch64 |
-| --- | --- | --- | --- | --- |
-| `discovery` | 1,500,306 | 4,325 | 2,950,656 | 3,551 |
-| `jose` | 2,701,441 | 3,960 | 4,274,407 | 3,301 |
-| `callback` | 274,372 | 4,008 | 654,193 | 2,831 |
-| `token` | 418,937 | 5,486 | 887,085 | 4,239 |
-| `logout` | 423,145 | 4,419 | 724,663 | 2,870 |
-| `federation` | 191,582 | 7,872 | 229,259 | 6,361 |
-
-Each corpus holds the seed one byte past each bound of its target, so each refusal past a bound ran on both hosts.
-One replay of that seed on this Mac failed its target in a copy of the crate with a wrong bound. A form reader with
-no byte bound failed `callback`. A longer bound of the token response failed `token`. A longer bound of a key set
-failed `jose` and `discovery`. No wrong copy ran for the bounds of a token, a discovery document, a logout form, or
-an entity statement.
-
-The campaign of 2026-12-20 ran each of the 22 targets for its budget, with AddressSanitizer, on rsauthnz `1cbc175`.
-Its named risk is the same, also in the targets that no campaign had run: `agent`, `device`, `export`, `httpsig`,
-`recovery`, `text`, and `user_info`. One disposable EC2 c8g.4xlarge (aarch64, Ubuntu 26.04.1, image
-`ami-003f5aed116f315d7`) ran eight targets at a time. Each started from its seeds and from the seeds of [Seed a byte
-limit](#seed-a-byte-limit), with `-max_len=131074` and `-len_control=0`. No target found a crash, a leak, an assertion
-failure, an allocation of more than 16 MB, or an input that ran for 10 seconds:
-
-| Target | Runs | Coverage |
-| --- | --- | --- |
-| `agent` | 7,936,693 | 27 |
-| `bootstrap` | 7,993,707 | 74 |
-| `callback` | 656,455 | 2,882 |
-| `cbor` | 3,979,708 | 410 |
-| `cose` | 3,696,305 | 964 |
-| `credential` | 3,923,452 | 1,082 |
-| `device` | 218,613 | 4,986 |
-| `discovery` | 2,967,687 | 3,867 |
-| `document` | 4,571,290 | 4,370 |
-| `export` | 1,677,272 | 2,301 |
-| `federation` | 246,355 | 6,473 |
-| `httpsig` | 3,623,945 | 1,876 |
-| `jose` | 4,141,853 | 3,104 |
-| `logout` | 795,765 | 2,873 |
-| `passkey` | 4,225,612 | 3,997 |
-| `postgres` | 417,294 | 1,423 |
-| `recovery` | 7,477,372 | 66 |
-| `session` | 7,714,551 | 91 |
-| `text` | 3,313,428 | 216 |
-| `token` | 834,441 | 4,496 |
-| `user_info` | 226,671 | 4,372 |
-| `x509` | 5,042,595 | 2,725 |
-
-No campaign has run `receipt`.
+No campaign has run `cache_control` or `receipt`.

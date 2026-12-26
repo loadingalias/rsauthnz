@@ -146,8 +146,6 @@ again](verification.md#check-an-artifact-again)). The cost class of `with_key_se
 
 ## Support
 
-The JWS cases of RFC 7515 (RS256 and ES256), RFC 8037 (Ed25519), RFC 7520 section 6.3 (PS256), and RFC 9964
-appendix A.1 (ML-DSA-65), and the key set of RFC 7517, pass on this Mac. A composite ML-DSA-65 + Ed25519 token that
-rscrypto signs passes too: no published JOSE case has a composite key yet. rscodec's JSON reader reads each header,
-the claims, and each key set. Its differential fuzz harness against serde_json and simdjson passed at rscodec `51b7280`. The JWT-SVID rules pass with an Ed25519 key that
-the tests sign with, in a key set of the SPIFFE bundle form. No token of a SPIRE server ran.
+The published JWS cases of RFC 7515 (RS256 and ES256), RFC 8037 (Ed25519), RFC 7520 section 6.3 (PS256), and RFC 9964
+appendix A.1 (ML-DSA-65), and the key set of RFC 7517, pass. No published case has a composite key. No token of a SPIRE
+server ran.

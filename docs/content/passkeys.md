@@ -381,12 +381,6 @@ no store. The cost class of `sign_in.open` is `Parse`. The cost class of
 
 ## Support
 
-The checks above have test evidence on this Mac: the published registration cases of ES256 and RS256 and the
-published assertions of ES256, EdDSA, and RS256 of WebAuthn Level 3, and the cases of a test authenticator, which
-makes ML-DSA-65, EdDSA, and ES256 passkeys with rscrypto. The published EdDSA registration case has no UV flag, so the
-profile refuses it. With only the UV bit set, it passes each other check. That is a derived case: the UV bit changes
-the authenticator data, so its attestation signature no longer verifies. rscodec's secret JSON reader reads each
-response and its `clientDataJSON`, and its differential fuzz harness against serde_json and simdjson passed at rscodec
-`51b7280`. On x86_64 without AVX2, BMI1, BMI2, and PCLMULQDQ, that reader has no timing claim. Chrome 159, Safari
-27.2, and Firefox 162 on macOS ran each registration and sign-in of the web example with Apple Passwords and the Chrome
-profile ([Support of the web example](web-example.md#support)).
+The published registration cases of ES256 and RS256, and the published assertions of ES256, EdDSA, and RS256, of WebAuthn
+Level 3 pass. On x86_64 without AVX2, BMI1, BMI2, and PCLMULQDQ, the reader of a response has no timing claim. The
+[web example](web-example.md#support) gives the browsers and passkey providers that ran.

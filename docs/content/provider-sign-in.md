@@ -92,7 +92,6 @@ A sign-in with this setting gives no fresh verification, even if the token inclu
 For an OpenID provider that supports the requirement, set `config.verification = Verification::Recent`.
 GitHub refuses that setting. Linking still needs a current session with fresh verification.
 
-For existing `Config` literals, add `verification: rsauthnz::oidc::Verification::Recent` to keep the previous behavior.
 Handle `ProviderRequest::UserInfo` in the [host function](#the-short-path).
 Check `Federated::assertion` before you use a claim that needs an ID token.
 To add another provider, see [Extend provider sign-in](provider-extensions.md).
@@ -943,11 +942,9 @@ A provider refresh can consume the old token before the reply. Never repeat that
 
 ## Support
 
-The [profile tests](../../tests/oidc/profiles.rs) use controlled responses and real signatures.
-They cover Google, Entra, Apple, GitHub and an additional OpenID Connect registration.
-They give no live interoperability result for those providers. Sign in with Apple needs a separate run with a registered key.
-
-The [UserInfo test](../../rsauthnz-http/tests/providers/mod.rs) checks the order of verification and the subject match with controlled responses.
+The OpenID Foundation plans and Keycloak ran as independent providers.
+Google, Entra, Apple, GitHub, FedCM, OpenID Federation and the provider API of an agent ran only with controlled replies.
+Test your registration with the live provider before deployment.
 
 ### OpenID Connect relying party plans
 
@@ -996,46 +993,12 @@ The plans did not cover ecosystem profiles, grant management, rich authorization
 
 ### Other provider tests
 
-The [native tests](../../tests/oidc/native.rs) check IPv4, IPv6, claimed HTTPS, device polling, nonce rejection and account commits.
 The [Keycloak test](../../rsauthnz-http/tests/providers/keycloak.rs) passed with Keycloak 26.8.2 on Ubuntu 26.04.1 arm64.
-An [HTTP form client](../../rsauthnz-http/tests/providers/keycloak.py) completed native sign-up with IPv4 loopback and claimed HTTPS.
-Device sign-in opened the same account as loopback sign-up. Web sign-up passed with query and `form_post` callbacks.
-The test checks the claimed HTTPS address. Check the application association on the operating system separately.
+It ran native sign-up with IPv4 loopback and claimed HTTPS, device sign-in, and web sign-up with query and `form_post` callbacks.
+Check the association of your application with its claimed HTTPS address on each operating system.
 
 To run this test, [prepare the provider](web-example.md#sign-in-with-keycloak).
 
 ```sh
 cargo xtask test -p rsauthnz-http --test routes --run-ignored only -E 'test(=providers::keycloak::keycloak_accepts_native_device_query_and_form_post_sign_in)'
 ```
-
-The [mutual TLS tests](../../tests/oidc/tls.rs) use TLS 1.3 with Ed25519 keys in file custody on macOS aarch64.
-They check both registration methods, endpoint aliases, one client signature per full handshake and certificate-bound API requests.
-The provider runs in the test process. The [FAPI 2.0 plans](#fapi-20-relying-party-plans) also ran `tls_client_auth` and certificate-bound tokens.
-
-The [federation tests](../../tests/oidc/federation.rs) on macOS aarch64 use controlled Ed25519 statements and client keys.
-They check automatic registration with pushed requests and signed request objects, delegation, metadata policy, fetch limits, expiry and rollback.
-Independent federation interoperability and certification remain unverified.
-
-On macOS aarch64, the route tests use two in-test providers and the memory binding.
-The API tests check consent, the scopes of the reply, bearer and DPoP headers, token rotation, lost replies, unlink, full recovery and moves with and without the site secret.
-They also check that only one refresh reaches the provider and that unlink blocks its late reply.
-The [broker tests](../../rsauthnz-http/tests/agents/broker.rs) check the calls of an agent against a controlled API:
-the address, the fields, the token, the budget, a lost answer, one refresh, an approval and an unlink.
-For FedCM they check a linked sign-in, a protected redirect, a wrong transaction and replay after commit.
-The route tests cover both callback modes, browser binding, account changes, a lost commit reply, key rotation and a nonce challenge.
-They check logout scope, replay, renewal, expiry and recovery from an interrupted logout.
-The [page cases](portable-core.md#the-page-cases) check the adapter with controlled replies and no live provider.
-
-The engine runs in the tests on this Mac (macOS aarch64), on the memory binding, against two in-test providers with
-Ed25519 keys: one that answers in the query and advertises `iss`, and one that answers with form_post and does not. They
-cover the authorization request and PKCE S256, `client_secret_basic` and `client_secret_post`, the evidence of a valid
-ID token, a mix-up, each refused claim, an algorithm outside the list, an expired transaction, a failed
-fetch, another browser and response mode, and the `Debug` output. With discovery, they cover a document of another
-issuer, an algorithm that discovery does not name, a failed or invalid refresh of each document, a key outside the
-set, a key rotation, a flood of unknown keys, and a token that names a key URL. Against an in-test provider with each
-FAPI 2.0 protection, with client keys of a file custody of ML-DSA-65, ES256, and Ed25519, they cover PAR,
-`private_key_jwt`, DPoP, the evidence of each protection, a refused pushed request, metadata that lacks a protection,
-a `use_dpop_nonce` refusal, a `Bearer` token for a DPoP request, and a signed request and response. The provider of
-the tests checks each client assertion, request object, and DPoP proof with the verifiers of this crate, so these tests
-show no interoperability. The commits of the site, with the consumption of the transaction, have their own tests
-([Link provider identities to accounts](account-linking.md#support)). The [FAPI 2.0 plans](#fapi-20-relying-party-plans) give the conformance result.

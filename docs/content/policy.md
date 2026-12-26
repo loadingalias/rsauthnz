@@ -236,8 +236,5 @@ compiled `Policy` for it.
 
 ## Support
 
-- The policy tests run on macOS arm64 with the memory binding: `cargo xtask test -p rsauthnz-http -E 'test(/policy::/)'`.
-- `go-authzen` v0.1.1, an independent AuthZEN client, got the answer of the in-process check for 18 cases on macOS
-  arm64, from single evaluations and from one evaluations request. The header of
-  `rsauthnz-http/tests/agents/policy.rs` gives the two commands of that run.
-- The search endpoints of AuthZEN are not served.
+`go-authzen` v0.1.1, an independent AuthZEN client, got the answer of the in-process check for 18 cases, from single
+evaluations and from one evaluations request. The search endpoints of AuthZEN are not served.

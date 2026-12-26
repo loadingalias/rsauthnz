@@ -220,12 +220,6 @@ browser takes the related origins of at least five registrable domains, and it c
 
 ## Support
 
-A test on this Mac checks that the module imports nothing and stays under 16 KiB. The page case of `cargo xtask
-portable` shows the approval component under `Content-Security-Policy: default-src 'self'` in Chrome 159, Firefox 162,
-and Safari 27.2 on this Mac ([Check the portable core](portable-core.md#check-the-portable-core)). A card of each
-kind equals its expected lines, a value with markup shows as text, and four cards that cannot render show no card and
-no button. No browser test runs a passkey approval through the element, and no accessibility check of WCAG 2.2 AA
-ran on it. Another test checks the document of
-related origins in the format of WebAuthn Level 3. The ceremony tests on this Mac verify a registration and a
-sign-in from a related origin. The web example records browser and provider results for each operation that ran.
-[Web example support](web-example.md#support).
+The approval component shows its cards under `Content-Security-Policy: default-src 'self'` in Chrome 159, Firefox 162,
+and Safari 27.2 ([page cases](portable-core.md#the-page-cases)). No passkey approval through the element ran, and no
+accessibility check. The [web example](web-example.md#support) gives the browsers and providers of each ceremony.

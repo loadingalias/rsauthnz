@@ -485,14 +485,12 @@ A custody keeps a key in memory only during one operation, and each copy that it
 when it drops. rscrypto builds the key in place in its allocation, and signing reads it there. An import reads the
 PKCS #8 encoding in place, and an export writes it into a buffer that is cleared. Thus an import or an export holds
 the encoding and the key together for that one call. The file custody reads the key file into such a buffer. A test
-of the library reads each heap block that the file custody frees, through the OS, and it finds no key bytes. That
-test passes on macOS 27.2.1 on aarch64, on Ubuntu 26.04 on x86_64 with glibc and with musl, and on Windows Server
-2025 (build 26100) on x86_64.
+reads each heap block that the file custody frees, on macOS, Linux, and Windows, and finds no key bytes.
 
 The Keychain custody also gets a copy of the item in memory of macOS, and rscrypto reads the key from it in place.
 The custody releases that copy before it signs, but it cannot clear it. Enroll writes the encoding into memory that
-CoreFoundation owns, and CoreFoundation gives it back to rsauthnz to clear when the item data ends. A test of the library reads each region of the process that the process can write, after the
-Keychain custody and its handles drop, and it finds no key bytes. That test passes on macOS 27.2.1 on aarch64.
+CoreFoundation owns, and CoreFoundation gives it back to rsauthnz to clear when the item data ends. A test reads the
+writable memory of the process after the Keychain custody and its handles drop, and finds no key bytes.
 
 Each operation of the library on a secret also clears the stack where it ran. This covers custody enroll and sign,
 bootstrap values, recovery codes, session identifiers, the key of passkey challenges, enrollment codes, the secrets of
@@ -500,9 +498,8 @@ a provider sign-in, and bridge codes and verifiers. A move or a spill of a kerne
 stack frame that returned, and a later value can carry those bytes to the heap in its padding. So the library zeroes
 64 KiB of the stack below the operation when it returns, as libsodium's `sodium_stackzero` does. Each such operation
 needs that much free stack on its thread. The clear does not reach registers, a copy deeper than 64 KiB, or a copy
-that the host makes. Tests of the library read each heap block that a bootstrap issue, a recovery code, and a
-sign-in free, through the commit loop, and they find no part of the secret. Those tests pass on macOS 27.2.1 on
-aarch64.
+that the host makes. Tests read each heap block that a bootstrap issue, a recovery code, and a sign-in free, and find no
+part of the secret.
 
 Use full-disk encryption on the volume of the key files, because a deleted key file can stay on the storage device.
 
@@ -585,10 +582,9 @@ X25519), HKDF-SHA256, and ChaCha20-Poly1305. Its associated data names the ID an
 opens only as that key. A sealed key holds no plaintext, and its `Debug` shows only its ID and its item.
 
 `FileCustody` and `KeychainCustody` seal and open each key and secret, in cleared frames. An open never replaces an
-item: when the destination holds another key or secret under the ID, it refuses with `Error::Exists`. A test of the
-library reads each heap block that a seal and an open free, through the OS, and it finds no key bytes. That test passes
-on macOS 27.2.1 on aarch64. A custody that keeps the default `seal` and `open`, such as a custody of a Secure Enclave,
-refuses with `Error::Bound`, and its keys stay behind ([Keys that stay behind](export.md#keys-that-stay-behind)).
+item: when the destination holds another key or secret under the ID, it refuses with `Error::Exists`. A custody that
+keeps the default `seal` and `open`, such as a custody of a Secure Enclave, refuses with `Error::Bound`, and its keys
+stay behind ([Keys that stay behind](export.md#keys-that-stay-behind)).
 
 ## Supply a custody
 
@@ -728,9 +724,6 @@ impl Custody for Offload {
 }
 ```
 
-One run on macOS 27.2 on aarch64 compiled this custody with Tokio 1.54.1, and its signature verified. No test of the
-repository holds it.
-
 ### A custody in a browser Worker
 
 `HostCustody` in `xtask/portable/src/lib.rs` is a custody for a browser Worker, and
@@ -742,12 +735,12 @@ signature itself: each draft of this library gives its bytes with `to_be_signed(
 
 | Target | `FileCustody` | `KeychainCustody` | `EnclaveCustody` | `CngCustody` | `TpmCustody` |
 | --- | --- | --- | --- | --- | --- |
-| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass on macOS 27.2.1, with the Secure Enclave of an Apple silicon Mac | Not available | Not available |
+| macOS aarch64 | The tests pass | The tests pass, in the session of a user with an unlocked login keychain | The tests pass, with the Secure Enclave of an Apple silicon Mac | Not available | Not available |
 | macOS x86_64 | No claim | No claim | No claim | Not available | Not available |
-| Linux x86_64 and aarch64, glibc | The tests pass on Ubuntu 26.04 (kernel 7.0) | Not available | Not available | Not available | The tests pass on Ubuntu 26.04 (kernel 7.0) with NitroTPM of EC2, on c8i.xlarge (x86_64) and c8g.xlarge (aarch64), and the refusal with no access to the TPM |
-| Linux x86_64 and aarch64, musl | The tests pass on x86_64 in CI. On aarch64, the lints pass, and the test runs are pending | Not available | Not available | Not available | No claim |
-| Windows x86_64 | The tests pass on Windows Server 2025 (10.0.26100) | Not available | Not available | The tests pass on Windows Server 2025 (10.0.26100), in a logon with a password: the native keys of `MlDsa65EcdsaP256` with no VBS, each key that CNG cannot hold, a readable key file, a changed blob, a move, and the residue case. VBS isolation has no claim | The tests pass on Windows Server 2025 (10.0.26100) with NitroTPM of EC2 on c8i.xlarge, in a logon with a password, and the refusal with the TPM device disabled |
-| Windows aarch64 | No claim | Not available | Not available | The tests pass on Windows 11 ARM64 (10.0.26200), in a logon with a password: the native keys of `MlDsa65EcdsaP256` with VBS isolation of each new key (`CngCustody::VBS_REPORT`), each key that CNG cannot hold, a readable key file, a changed blob, a move, and the residue case | The refusal with no TPM. A TPM has no claim |
+| Linux x86_64 and aarch64, glibc | The tests pass on Ubuntu 26.04 | Not available | Not available | Not available | The tests pass on Ubuntu 26.04 with NitroTPM of EC2 |
+| Linux x86_64 and aarch64, musl | The tests pass on x86_64. No claim on aarch64 | Not available | Not available | Not available | No claim |
+| Windows x86_64 | The tests pass on Windows Server 2025 | Not available | Not available | The tests pass on Windows Server 2025, in a logon with a password and with no VBS. No claim for VBS isolation | The tests pass on Windows Server 2025 with NitroTPM of EC2, in a logon with a password |
+| Windows aarch64 | No claim | Not available | Not available | The tests pass on Windows 11 ARM64, in a logon with a password and with VBS isolation (`CngCustody::VBS_REPORT`) | No claim |
 | iOS, Android, WebAssembly | Not available. The contract and the handle are available | Not available | Not available | Not available | Not available |
 
 No custody of the library keeps a key from a hostile process of the same OS account, and none gives

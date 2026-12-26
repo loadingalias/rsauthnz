@@ -274,10 +274,3 @@ gives `Refuse`, `Verify` for `Fresh`, or the recovery of the proposal for `Trans
 The cost class of `check`, `list`, and `confirm` is `Verify` ([Admit rsauthnz work](admission.md)). `check` makes three keyed lookups in one round trip, the family, the recovery number of the account, and the retired
 set of the authority, and writes nothing for a valid session. `confirm` uses the same read. `list` also reads one page of up to 64 families.
 The cost class of `renew`, `revoke`, `Identifier::parse`, and `Identifier::encode` is `Parse`.
-
-## Support
-
-The tests on this Mac (macOS aarch64) run on the memory binding. They cover the sign-in, the check, two concurrent
-renewals, the grace time, and the reuse. They also cover the lifetime, the listing, the revocation of a session with an
-open stream, and a lost renewal response. A restore from a snapshot before a renewal and a dump of the store have tests
-too. No real browser has run a session of rsauthnz yet.

@@ -147,12 +147,3 @@ The cost class of `Trust::install` and `Draft::read` is `Verify` ([Admit rsauthn
 signature check of the root, and one trusted key for each issuer key. The cost class of `KeySet::install` is `Verify`:
 one trusted key for each key of the algorithm. The cost class of `refresh`, `fail`, `view`, `view.admits`,
 `Profile::new`, and `KeySet::new` is `Parse`.
-
-## Support
-
-The tests on this Mac (macOS aarch64) cover a composite root and an SLH-DSA-SHA2-128s root on the memory binding. They
-cover an older snapshot after a newer one, another snapshot of the same issue, and the maximum age. They also cover a
-rollback of the time, a replayed old snapshot, a changed signature or payload, and a reading with no bound. Ten
-concurrent refresh requests make one fetch, and a remote verifier sees a revocation after its refresh. The tests of
-agent enrollment cover a key set with no install, a set past its end, and an install that refuses and keeps the
-installed set.

@@ -176,30 +176,14 @@ minutes with a new credential, because a credential lives 15 minutes. The bedsid
 cargo xtask test -p native-agent
 ```
 
-The check runs the journeys with the test authenticator of the core in place of a person: the record on a socket,
-the bedside port with the public test certificate of rsnetwork, the agent and the assistant over HTTP/2, and the steps
-of the pages in process.
-
-- An enrolled agent has no access before a grant. With a grant on ward 4B, a reading on the bedside port and a dose
-  enter the chart, each with the agent and the nurse apart. Ward 5A and the ward of another hospital get `403`.
-- After the nurse adds ward 5A, the session renews on the same connection, and a reading of ward 5A enters the chart.
-  The assistant reads the chart of its approved ward, and gets `403` for another ward.
-- A revocation refuses the next reading of an open session with `the agent has no grant`.
-- A lost reply of the store at the commit of a dose resolves through the lookup of the record. A lost reply to the
-  agent gives an unknown answer, and the lookup finds the dose once. A lookup commits nothing, and a dose that never
-  reached the record stays unknown.
-- At the end of the shift, an open session refuses with `the deadline of the grant passed`, a signed read gets `403`,
-  and a token of the assistant gets `401`.
-
+The check runs the journeys over HTTP/2 and TLS, with the test authenticator of the core in place of a person.
 [Check a host at its limits](host-limits.md#the-agents-of-the-health-record) gives one flood run for each profile of
-the agent: forged signatures, forged tokens, and forged native sessions.
+the agent.
 
 ## Support
 
-The journeys of `cargo xtask test -p native-agent` pass on macOS arm64, and on Ubuntu 26.04 x86_64 and aarch64, each with glibc and with musl. A run of the binaries with a person, a
-browser, and a passkey provider is not recorded yet. A start of `health-record` with the certificate of this page
-passed on macOS arm64: OpenSSL 4.1.1 verified the chain for `localhost`, and the handshake negotiated
-`X25519MLKEM768`. The agent side of that certificate ran in no check.
+The check passes on macOS aarch64, and on Ubuntu 26.04 x86_64 and aarch64, with glibc and with musl. No run with a
+person, a browser, and a passkey provider is recorded.
 
 ## Clean up
 

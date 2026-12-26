@@ -601,32 +601,5 @@ Each `agent::Error` implements `transition::Recover`, so `?` gives a `rsauthnz_h
 
 ## Support
 
-The enrollment runs in the tests on this Mac (macOS aarch64), on the memory binding, with the test authenticator of the
-passkey tests. They cover the journey with the JSON bodies and answers, the substituted owner, a session that ended, two
-approvals, the attempt bound, an ended request, the loopback flow, the loopback address rule, a recovery of the owner
-between the approval and the finish, and a restore. The web example serves the approval page, the pairing, and the list
-of agents, but no browser test runs them.
-
-The pairing runs in the same tests. They cover a code that pairs once, a code past its end, a code with uppercase
-letters and a line break, two pairings with one code at one time, a lost reply and the lookup, an offer past its fresh
-user verification, a restore, a recovery of the owner, and a scan of each record, `Debug` output, and error for the
-code. The agent-shown code runs off and on, and a decline ends a request. The HTTP journey of `rsauthnz-http` pairs an
-agent through the routes, and shows that the agent has no access until a grant.
-
-The hosted bootstrap runs in the same tests with an ES256 trust domain that the tests sign for, in the form of a SPIFFE
-bundle and of JWT-SVIDs. They cover a token of the configured trust domain, a claim that names an owner, another
-trust domain, another key of the agent, an ended token, a bearer platform, and a missing or stale key set. A workload
-credential with its proof runs with a trust snapshot, also after a revocation. No token of a SPIRE server or of a
-cloud platform ran.
-
-The workload route of `Auth` runs in the HTTP tests of `rsauthnz-http` on the same trust domain: a token enrolls through
-`POST /agents/enroll`, the review gives the workload, and the owner approves. A token of another trust domain, of
-another key of the trust domain, of another agent key, or past its end answers `403`. A missing or stale key set
-answers `503`, one fetch serves each request until a refresh is due, and a failed fetch holds the next one for the
-retry time. A workload credential enrolls through `Auth` with a fetched snapshot, and refuses after a revocation from
-the next due snapshot.
-
-The rotation and the revocation run in the same tests. They cover a rotation with one key, with another key, and with
-a statement of another generation, a repeated rotation, the old key after a rotation, and a rotation back to an
-earlier key. They also cover a revocation by another human, each operation after a revocation, a restore before a
-revocation and before a rotation, and a new owner with the audit of both owners.
+The platform tokens of the tests come from an in-test trust domain. No live token of SPIRE, GitHub Actions, or a cloud
+platform ran.

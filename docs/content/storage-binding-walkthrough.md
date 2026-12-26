@@ -205,22 +205,10 @@ test:
 cargo run --locked --release -p storage-binding --example journal_cost -- "$HOME"
 ```
 
-The program interleaves the cells: each round measures each kind in both modes, and the first kind and the order of
-the modes change from round to round. A disk can change its latency over time. For example, the EBS volume below
-changes between about 1.5 ms and 2.8 ms for each sync, for 0.5 to 2 seconds at a time. Thus each cell sees the same
-disk.
+The program interleaves the cells, because a disk can change its latency over time. Thus each cell sees the same disk.
 
-The record of 2026-11-19:
-
-- **Risk.** Each invalidation of authority waits for a durable journal append before its commit, so it can double the
-  commit latency.
-- **Budget.** Two runs of about one minute each on one quiet host.
-- **Stop condition.** A run longer than 10 minutes, or a p50 that differs by more than 25 % between the two runs.
-- **Host.** An ephemeral `aws-linux-x64-bench` host, c8i.xlarge, Ubuntu 26.04.1, Linux `7.0.0-1017-aws`, x86_64, with
-  the files in `$HOME` on ext4 on a 40 GB EBS volume. No other work ran on the host.
-
-Each latency cell gives the range of the two runs, in milliseconds. The entries and bytes are equal in both runs. The
-p50 of each cell differs by at most 3 % between the runs.
+This is the record of 2026-11-19, from two runs on one quiet host: an EC2 c8i.xlarge (x86_64) with Ubuntu 26.04.1 and
+ext4 on a 40 GB EBS volume. Each latency cell gives the range of the two runs, in milliseconds.
 
 | Transition | Entries | Bytes | p50, journal | p99, journal | p50, no journal | p99, no journal |
 | --- | --- | --- | --- | --- | --- | --- |

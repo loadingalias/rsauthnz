@@ -83,6 +83,11 @@
 - [Fuzz the parsers](fuzzing.md)
 - [Measure the library](measurement.md)
 
+## Tested platforms
+
+The test suite passes on macOS 27 (aarch64), and on Ubuntu 26.04 (x86_64) with glibc and with musl.
+Other platforms, browsers, and providers have only the evidence that a page names.
+
 ## Nightly features
 
 Use the toolchain in [rust-toolchain.toml](../../rust-toolchain.toml).

@@ -278,17 +278,9 @@ After an interrupted run, remove the container that `docker ps -a --filter name=
 cargo xtask test -p web
 ```
 
-The tests drive the routes in process with the responses of the test authenticator of the core: each step of the
-journey, the rename of an account, a commit whose response is lost, a request of another site, and a change after the
-verification window.
-One test serves the router on a loopback port and sends the same request over HTTP/1.1 and HTTP/2.
-
-The limit tests use a store that does not answer until the test releases it. They check the queue, the share of a
-credential, the commit budget, and the expiry pass. One test stops the server with a request in flight: the request
-gets its response, and then the server stops.
-
-The command skips the [Keycloak journey](#sign-in-with-keycloak) and four load tests.
-[Check a host at its limits](host-limits.md) gives the commands, the bounds, and the results of the load tests.
+The tests use the test authenticator of the core. The command skips the [Keycloak journey](#sign-in-with-keycloak) and
+four load tests. [Check a host at its limits](host-limits.md) gives the commands, the bounds, and the results of the load
+tests.
 
 ## Check a browser and passkey provider
 
@@ -310,13 +302,11 @@ Keep the server running across browsers to use the same accounts. Remove your te
 
 | Profile | Evidence |
 | --- | --- |
-| macOS aarch64, HTTP/1.1 and HTTP/2 | The tests pass |
-| Linux x86_64, glibc and musl (Ubuntu 26.04) | The tests passed before the move to `Auth`. Not run yet on `Auth` |
-| Windows x86_64 | Not run yet |
-| Chrome, Edge, and Firefox on Windows, with Windows Hello | Postponed: not run, so no claim |
-| Chrome 159.0.8154.59 on macOS 27.2.1 (aarch64), over HTTPS | Apple Passwords with Touch ID (synced) and the Chrome profile (on this Mac only), 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, an added passkey, the end of another session, an invitation, the native CLI approval and its signed `status`, and a recovery passed. The page named each passkey by its provider. A sign-in with a passkey that Safari removed answered `forget`, and Chrome sent the unknown-credential signal. Conditional creation refused. Chrome offered no Google Password Manager: no claim |
-| Safari 27.2 (22625.2.8.11.9) on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add (no second provider offered), passkey autofill, a rename of the account, a renewal, and a removal of a passkey by name passed. Conditional creation refused |
-| Firefox 162.0 on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, and the activation of an invitation passed. Firefox has no conditional creation and no Signals calls: the page uses **Add a passkey** |
-| Each browser above | Each registration offer listed ML-DSA-65 (`-49`) first, no browser refused it, and each provider chose ES256 (`-7`) |
+| macOS aarch64, and Ubuntu 26.04 x86_64 with glibc and with musl | The tests pass over HTTP/1.1 and HTTP/2 |
+| Chrome 159 on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID (synced) and the Chrome profile (on one Mac only), 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, an added passkey, the end of another session, an invitation, the native CLI approval, and a recovery passed. After a sign-in with a removed passkey, Chrome sent the unknown-credential signal. Conditional creation refused. No claim for Google Password Manager |
+| Safari 27.2 on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, a rename of the account, a renewal, and a removal of a passkey passed. Conditional creation refused |
+| Firefox 162 on macOS 27.2.1, over HTTPS | Apple Passwords with Touch ID, 2026-12-11. Sign-up, sign-in, a canceled add, passkey autofill, and the activation of an invitation passed. Firefox has no conditional creation and no Signals calls: the page uses **Add a passkey** |
+| Each browser above | The offer listed ML-DSA-65 (`-49`) first, and each provider chose ES256 (`-7`) |
+| Windows | Not run |
 
 A host with persistent accounts needs its own storage binding.
