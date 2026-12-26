@@ -3,12 +3,13 @@
 //! of the agent. The grant request of an agent with no credential, its status, and the review, the approval, and the
 //! denial of its owner. The list of what waits for the decision of an owner.
 
-use http::Request;
+use http::{Request, Response, StatusCode};
 use rsauthnz::approval::{
     self, Ask, Asked, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, Instance, InstanceId, Operation, PENDING_MAX,
     Set, Status, Type,
 };
 use rsauthnz::auth;
+use rsauthnz::authz::Granted;
 use rsauthnz::grant::Draft;
 use rsauthnz::id::{Action, OperationType, Resource};
 use rsauthnz::passkey::Assertion;
@@ -51,21 +52,38 @@ impl<S: Store + Journal + Clone> Routes<S> {
             .operation_type(&id::<OperationType>(&body.kind)?, body.version)?;
         let operation = body.operation(declared)?;
         let scope = self.agent_limited(request, &action, &resource).await?;
-        let instance = self.auth.approval_request(&scope, &operation).await?;
-        self.asked(&instance)
+        self.ask_owner(&scope, &operation).await
     }
 
-    /// The pending instance for its agent, with the address of the approval page: `{"instance","expires","page"}`.
+    /// The answer to an agent whose operation needs the approval of its owner, after the commit of a pending instance of
+    /// `operation` ([`Auth::approval_request`](rsauthnz::auth::Auth::approval_request)): `202 Accepted` with
+    /// `{"instance","expires","page"}`. The agent gives `page` to its owner and waits for `POST /approvals/status`. Then
+    /// it sends the operation again with the instance, and the route consumes the approval
+    /// ([`Auth::approval_consume`](rsauthnz::auth::Auth::approval_consume)).
+    ///
+    /// Cost class: [`Mutate`](rsauthnz::limits::Class::Mutate). The work of
+    /// [`Auth::approval_request`](rsauthnz::auth::Auth::approval_request).
+    ///
+    /// # Errors
+    ///
+    /// The [`Problem`] of each refusal of [`Auth::approval_request`](rsauthnz::auth::Auth::approval_request).
+    pub async fn ask_owner(&self, scope: &Granted, operation: &Operation) -> Result<Response<Vec<u8>>, Problem> {
+        self.asked(&self.auth.approval_request(scope, operation).await?)
+    }
+
+    /// The answer of [`Self::ask_owner`] for the pending instance `instance`.
     pub(super) fn asked(&self, instance: &Instance) -> Answer {
         let id = instance.id.text();
         let page = format!("{}?instance={id}", self.auth.approval_page());
-        reply(|place| {
+        let mut response = reply(|place| {
             place.object(|out| {
                 out.member("instance").str(&id)?;
                 out.member("expires").u64(instance.request.expires.as_secs())?;
                 out.member("page").str(&page)
             })
-        })
+        })?;
+        *response.status_mut() = StatusCode::ACCEPTED;
+        Ok(response)
     }
 
     /// The status of an instance, for its agent: `{"status":"pending"}`, `{"status":"approved"}`, or
@@ -229,8 +247,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let set = Set::parse(parameter(request.uri(), "set=").ok_or_else(refuse)?)?;
         let assertion = Assertion::parse(self.site.json_change(request, BODY_BYTES_MAX)?)?;
         let (access, _) = self.session(request).await?;
-        let approved = self.auth.approval_approve(&access, &set, &assertion).await;
-        let approved = approved?;
+        let approved = self.auth.approval_approve(&access, &set, &assertion).await?;
         reply(|place| {
             place.object(|out| {
                 out.member("instances").array(|items| {

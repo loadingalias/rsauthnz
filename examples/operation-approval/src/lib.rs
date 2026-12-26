@@ -19,11 +19,11 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
-use axum::http::{Request, Response, StatusCode, header};
+use axum::http::{Request, Response, header};
 use axum::routing::{get, post};
 use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
 use rsauthnz::auth::{self, Auth};
-use rsauthnz::authz::{Granted, Permit, Policy};
+use rsauthnz::authz::{Permit, Policy};
 use rsauthnz::bridge::introspection_secret;
 use rsauthnz::cbor::Value;
 use rsauthnz::crypto::Algorithm;
@@ -308,10 +308,10 @@ impl Bank {
 
     /// The payment of a signed request of an agent: `{"payment","amount","payee"}`, with `"instance"` for a payment that
     /// the owner approved. The route builds the typed operation of the payment from these inputs, checks the request for
-    /// the action on the account, and charges the amount to the budget of the grant. A payment over the threshold with
-    /// no instance gets `202` and a pending instance for the approval of the owner ([`Self::ask`]). With an instance,
-    /// the route consumes its approval with the operation. The payment commits with its charge and the consumption. A
-    /// payment over the rest of the budget, or that is not the approved one, refuses.
+    /// the action on the account, and charges the amount to the budget of the grant. For a payment over the threshold
+    /// with no instance, it asks the owner ([`Routes::ask_owner`]). With an instance, it consumes the approval. The
+    /// payment commits with its charge and the consumption. A payment over the rest of the budget, or that is not the
+    /// approved one, refuses.
     async fn pay(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let refuse = || Problem::Recovery(Recovery::Refuse);
         let body = machine_json(&request, BODY_BYTES_MAX)?;
@@ -332,11 +332,8 @@ impl Bank {
         let (unit, cents) = operation.cost().ok_or_else(refuse)?;
         auth.charge(&mut scope, unit, cents).await?;
         match instance {
-            Some(instance) => {
-                let consume = auth.approval_consume(&mut scope, &instance, &operation);
-                consume.await?;
-            }
-            None if scope.needs_approval() => return self.ask(&scope, &operation).await,
+            Some(instance) => auth.approval_consume(&mut scope, &instance, &operation).await?,
+            None if scope.needs_approval() => return self.routes.ask_owner(&scope, &operation).await,
             None => {}
         }
         // One payment for each identity: a lost reply finds the outcome of this operation identity.
@@ -351,23 +348,6 @@ impl Bank {
             payment.payee
         );
         Ok(rsauthnz_http::json(paid.into_bytes()))
-    }
-
-    /// The answer to a payment over the threshold with no approval: a pending instance of the approval of `operation`
-    /// for the owner, and `202` with `{"instance","expires","page"}`, the address of its approval page.
-    async fn ask(&self, scope: &Granted, operation: &Operation) -> Result<Response<Vec<u8>>, Problem> {
-        let auth = self.routes.auth();
-        let instance = auth.approval_request(scope, operation).await?;
-        let id = instance.id.text();
-        // The identity is base64url and the address is the configured one, so the body needs no escape.
-        let asked = format!(
-            r#"{{"instance":"{id}","expires":{},"page":"{}?instance={id}"}}"#,
-            instance.request.expires.as_secs(),
-            auth.approval_page(),
-        );
-        let mut response = rsauthnz_http::json(asked.into_bytes());
-        *response.status_mut() = StatusCode::ACCEPTED;
-        Ok(response)
     }
 }
 

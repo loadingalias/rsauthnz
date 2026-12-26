@@ -152,11 +152,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let answer = self.auth.provider_call(scope, &call, approval.as_ref()).await;
         let reply = match answer? {
             ProviderAnswer::Reply(reply) => reply,
-            ProviderAnswer::Approval(instance) => {
-                let mut response = self.asked(&instance)?;
-                *response.status_mut() = StatusCode::ACCEPTED;
-                return Ok(response);
-            }
+            ProviderAnswer::Approval(instance) => return self.asked(&instance),
         };
         let status = reply.status();
         // RFC 9209: the status is an answer of the provider, not a refusal of the site.
