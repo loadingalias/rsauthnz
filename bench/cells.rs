@@ -39,7 +39,7 @@ use rsauthnz::store::{Kind as Record, Store};
 use rsauthnz::transition::{Audit, OperationId, Outcome, Proposal};
 use rsauthnz::trust::{self, Freshness, Refresh, Trust};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_policy::{By, Change, Policies, Relation, Rule, Rules, Stored, Tuple};
+use rsauthnz_policy::{By, Change, Relation, Rule, Rules, Stored, Tuple};
 use rscrypto::auth::{EcdsaP256PublicKey, EcdsaP256SecretKey, EcdsaP256Signature};
 use rscrypto::{ChaCha20Rng, Sha256};
 
@@ -630,13 +630,7 @@ fn decision(resource: Option<&'static str>) -> Vec<Value> {
 /// Commits `change` of the stored policy by the host.
 fn change(auth: &Auth<Memory>, change: Change<'_>) {
     let host = Principal::Workload(Id::new("example", "bench").expect("an identifier"));
-    let mut slot = ready(auth.slot()).expect("a slot");
-    let (store, driver, random) = slot.parts();
-    let operation = OperationId::random(random);
-    let policies = Policies::new(auth.authority().clone(), auth.limits());
-    let proposed = ready(policies.change(store, By::Host(&host), change, operation, clock(), driver));
-    let (proposal, plan) = proposed.expect("a proposal");
-    ready(slot.commit(proposal, plan, clock())).expect("a commit");
+    ready(rsauthnz_policy::change(auth, By::Host(&host), change)).expect("a commit");
 }
 
 /// A query and its reply of 100 rows, each with a key of 48 bytes, a value of 256 bytes, and an integer. The floor is

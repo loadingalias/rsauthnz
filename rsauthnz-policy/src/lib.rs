@@ -10,17 +10,27 @@
 //!   tuple of its principal. A principal holds an action when one rule of the action holds. A decision takes the rule
 //!   whose tuple ends last, and the first such rule in the order of the rules.
 //!
-//! [`Stored`] is the [`Policy`] of the rules of one policy version. [`Auth`](rsauthnz::auth::Auth) loads it from the
+//! [`Stored`] is the [`Policy`] of the rules of one policy version. [`Auth`] loads it from the
 //! policy record ([`Builder::stored`](rsauthnz::auth::Builder::stored)), and loads it again after a rule change. It
 //! holds no tuple: each decision reads the records of its paths from one store state, at most
 //! [`STEPS_MAX`](authz::STEPS_MAX) reads of [`STEP_KEYS_MAX`](authz::STEP_KEYS_MAX) records, and a decision over a
-//! bound refuses with [`Undecided::Bound`](authz::Undecided::Bound). A scope and a commit depend on each record that
+//! bound refuses with [`Undecided::Bound`]. A scope and a commit depend on each record that
 //! their decision read, so a removed tuple refuses at the next check, and a commit after the removal refuses.
 //!
-//! [`Policies::change`] gives the proposal of each change. The rules guard their own changes: a change of a relation
-//! on a resource needs the action [`Relation::guard`] there, and a rule change needs [`rules_action`] on [`site`].
+//! [`change`] commits a change. The rules guard their own changes: a change of a relation on a resource needs the action
+//! [`Relation::guard`] there, and a rule change needs [`rules_action`] on the site
+//! ([`invite_resource`](rsauthnz::auth::invite_resource)).
 //!
 //! No rule names a rule, so the rules have no cycle. A cycle of links ends at the length of its path.
+//!
+//! Each record is deterministic CBOR. The audit record of a change holds it, so a replay of the audit log gives the
+//! policy at a past time:
+//!
+//! | Record | Key | Form |
+//! | --- | --- | --- |
+//! | Rules | [`store::policy_key`] | `["rsauthnz.policy.rules.1", [[action, [relation, …], user verified, phishing resistant, maximum age in seconds or null], …]]` |
+//! | Tuple | [`Kind::Tuple`] and the SHA-256 digest of `["rsauthnz.policy.tuple.1", authority, resource, relation, principal]` | `["rsauthnz.policy.tuple.1", resource, relation, principal, end in seconds or null]` |
+//! | Link | [`Kind::Tuple`] and the SHA-256 digest of `["rsauthnz.policy.link.1", authority, resource, relation]` | `["rsauthnz.policy.link.1", resource, relation, [resource, …]]` |
 //!
 //! This example stores the policy of the web example as data: an administrator of the site may invite a new account.
 //!
@@ -32,9 +42,8 @@
 //! use rsauthnz::custody::{FileCustody, Isolation};
 //! use rsauthnz::id::{Id, Principal};
 //! use rsauthnz::time::{Reading, ReadingSource};
-//! use rsauthnz::transition::OperationId;
 //! use rsauthnz_conformance::memory::{Memory, Schedule};
-//! use rsauthnz_policy::{By, Change, Policies, Relation, Rule, Rules, Stored, Tuple};
+//! use rsauthnz_policy::{By, Change, Relation, Rule, Rules, Stored, Tuple, change};
 //!
 //! # fn ready<T>(future: impl Future<Output = T>) -> T {
 //! #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
@@ -69,16 +78,10 @@
 //!     principal: &alice,
 //! };
 //!
-//! // The setup of the host commits the first rules and the first administrator.
+//! // The setup of the host commits the first rules and the first administrator. A repeat changes nothing.
 //! let host = Principal::Workload(Id::new("app.example", "setup")?);
-//! let policies = Policies::new(auth.authority().clone(), auth.limits());
-//! for change in [Change::Rules(&rules), Change::Tuple(tuple, None)] {
-//!     let (now, mut slot) = (auth.now(), ready(auth.slot())?);
-//!     let (store, driver, random) = slot.parts();
-//!     let operation = OperationId::random(random);
-//!     let (proposal, plan) = ready(policies.change(store, By::Host(&host), change, operation, now, driver))?;
-//!     ready(slot.commit(proposal, plan, now))?;
-//! }
+//! ready(change(&auth, By::Host(&host), Change::Rules(&rules)))?;
+//! ready(change(&auth, By::Host(&host), Change::Tuple(tuple, None)))?;
 //!
 //! // The decision for an enforcement point that states a sign-in of alice with user verification.
 //! let stated = Stated {
@@ -93,19 +96,19 @@
 //! # Ok::<(), Box<dyn core::error::Error>>(())
 //! ```
 
-use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 
-use rsauthnz::authz::{self, Checked, Permit, Policy, Records, Request, Requirements, Step};
+use rsauthnz::auth::{self, Auth, Slot};
+use rsauthnz::authz::{self, Checked, Permit, Policy, Records, Refusal, Request, Requirements, Step, Undecided};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::id::{Action, Authority, AuthorityVersion, Id, IdError, Principal, Resource};
 use rsauthnz::limits::Limits;
-use rsauthnz::store::driver::{self, Driver, Plan};
+use rsauthnz::store::driver::Plan;
 use rsauthnz::store::journal::Role;
-use rsauthnz::store::{self, Kind, Record, Store};
+use rsauthnz::store::{self, Journal, Kind, Record, Store};
 use rsauthnz::time::Reading;
-use rsauthnz::transition::{self, Audit, Key, OperationId, Proposal, Recover, Recovery};
+use rsauthnz::transition::{Audit, Key, OperationId, Proposal};
 
 /// The most relations of the path of a rule. Each relation is one read of a decision.
 pub const PATH_MAX: usize = authz::STEPS_MAX;
@@ -116,8 +119,7 @@ pub const LINK_MAX: usize = authz::STEP_KEYS_MAX;
 /// The most rules of a policy.
 pub const RULES_MAX: usize = 64;
 
-/// The most record keys that one step of a decision derives. A step over it refuses with
-/// [`Undecided::Bound`](authz::Undecided::Bound).
+/// The most record keys that one step of a decision derives. A step over it refuses with [`Undecided::Bound`].
 pub const STEP_WORK_MAX: usize = 64;
 
 /// The first item of the record form of the rules, of a tuple, and of a link.
@@ -128,21 +130,13 @@ const LINK: &str = "rsauthnz.policy.link.1";
 /// The cause of the panic of an encode of a form of this crate, which holds identifiers, numbers, and text only.
 const TYPED: &str = "the form has no map and no simple value";
 
-/// The action of a rule change: `rsauthnz.policy:rules.change`, on [`site`].
+/// The action of a rule change: `rsauthnz.policy:rules.change`, on the resource
+/// [`invite_resource`](rsauthnz::auth::invite_resource), which is the site.
 ///
 /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
 #[must_use]
 pub fn rules_action() -> Id<Action> {
     Id::new("rsauthnz.policy", "rules.change").expect("a valid identifier")
-}
-
-/// The resource of a rule change of `authority`: the authority as a resource. For an
-/// [`Auth`](rsauthnz::auth::Auth), it is `rsauthnz:site`.
-///
-/// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
-#[must_use]
-pub fn site(authority: &Id<Authority>) -> Id<Resource> {
-    Id::new(authority.namespace(), authority.value()).expect("the parts of an identifier are valid")
 }
 
 /// The name of a relation, such as `owner` or `parent`: a value of an identifier.
@@ -198,10 +192,10 @@ impl Rules {
     ///
     /// # Errors
     ///
-    /// [`Error::Bound`] for more than [`RULES_MAX`] rules, or a path of no relation or of more than [`PATH_MAX`].
-    pub fn new(rules: Vec<Rule>) -> Result<Self, Error> {
+    /// [`Undecided::Bound`] for more than [`RULES_MAX`] rules, or a path of no relation or of more than [`PATH_MAX`].
+    pub fn new(rules: Vec<Rule>) -> Result<Self, Undecided> {
         let bounded = rules.len() <= RULES_MAX && rules.iter().all(|rule| (1..=PATH_MAX).contains(&rule.path.len()));
-        bounded.ok_or(Error::Bound)?;
+        bounded.ok_or(Undecided::Bound)?;
         Ok(Self(rules))
     }
 
@@ -211,9 +205,8 @@ impl Rules {
         &self.0
     }
 
-    /// The record form: `["rsauthnz.policy.rules.1", [[action, [relation name, …], user verified, phishing resistant,
-    /// maximum age in seconds or null], …]]`.
-    fn form(&self, limits: Limits) -> Result<Box<[u8]>, Error> {
+    /// The record form.
+    fn form(&self) -> Result<Box<[u8]>, Refusal> {
         let rules = self.0.iter().map(|rule| {
             let age = rule.requires.max_age;
             Value::Array(vec![
@@ -228,8 +221,7 @@ impl Rules {
                 },
             ])
         });
-        let form = Value::Array(vec![Value::Text(RULES), Value::Array(rules.collect())]);
-        Ok(cbor::encode(&form, limits).map_err(|_| Error::Bound)?.into())
+        form(vec![Value::Text(RULES), Value::Array(rules.collect())])
     }
 
     /// The rules of the record form `data`, or `None` for another form.
@@ -286,8 +278,7 @@ pub struct Tuple<'a> {
 }
 
 impl Tuple<'_> {
-    /// The key of the record of the tuple under `authority`: [`Kind::Tuple`] with the SHA-256 digest of the form
-    /// `["rsauthnz.policy.tuple.1", authority, resource, relation name, principal]`.
+    /// The key of the record of the tuple under `authority`.
     fn key(&self, authority: &Id<Authority>) -> Key {
         let form = [
             Value::Text(TUPLE),
@@ -300,8 +291,13 @@ impl Tuple<'_> {
     }
 }
 
-/// The key of the record of the link of `relation` from `resource` under `authority`: [`Kind::Tuple`] with the SHA-256
-/// digest of the form `["rsauthnz.policy.link.1", authority, resource, relation name]`.
+/// The record form of `items`, within the default limits, which each read of a record applies.
+fn form(items: Vec<Value<'_>>) -> Result<Box<[u8]>, Refusal> {
+    let form = cbor::encode(&Value::Array(items), Limits::default());
+    Ok(form.map_err(|_| Undecided::Bound)?.into())
+}
+
+/// The key of the record of the link of `relation` from `resource` under `authority`.
 fn link_key(authority: &Id<Authority>, resource: &Id<Resource>, relation: &Relation) -> Key {
     let form = [
         Value::Text(LINK),
@@ -471,7 +467,7 @@ pub enum By<'a> {
     /// The host itself, such as the setup of the first rules, or the console of an operator. The audit names this
     /// principal as the actor.
     Host(&'a Principal),
-    /// The principal of a scope of the guard action of the change on its resource: [`rules_action`] on [`site`] for the
+    /// The principal of a scope of the guard action of the change on its resource: [`rules_action`] on the site for the
     /// rules, and [`Relation::guard`] on the resource of a tuple or a link.
     Scope(&'a Checked),
 }
@@ -496,190 +492,136 @@ pub enum Change<'a> {
     },
 }
 
-/// The policy changes of one authority.
-#[derive(Clone, Debug)]
-pub struct Policies {
-    authority: Id<Authority>,
-    limits: Limits,
-}
-
-impl Policies {
-    /// The policy changes of `authority`, whose proposals are within `limits`.
-    ///
-    /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
-    #[must_use]
-    pub const fn new(authority: Id<Authority>, limits: Limits) -> Self {
-        Self { authority, limits }
+/// Commits `change` by `by` on `auth`. A change that the store already holds commits nothing, so a repeat is safe, such as
+/// the setup of the first rules at each start of the host.
+///
+/// Cost class: [`Mutate`](rsauthnz::limits::Class::Mutate). One read of two keys, and at most one commit.
+///
+/// # Errors
+///
+/// The errors of [`Auth::slot`], [`propose`], and [`Slot::commit`]. If a record that the check of [`By::Scope`] read
+/// changed after the check, the recovery is [`Restart`](rsauthnz::transition::Recovery::Restart): check again.
+pub async fn change<S: Store + Journal + Clone>(
+    auth: &Auth<S>,
+    by: By<'_>,
+    change: Change<'_>,
+) -> Result<(), auth::Error<<S as Store>::Error>> {
+    let mut slot = auth.slot().await?;
+    let (now, operation) = (auth.now(), OperationId::random(slot.parts().2));
+    if let Some((proposal, plan)) = propose(auth, &mut slot, by, change, operation, now).await? {
+        slot.commit(proposal, plan, now).await?;
     }
+    Ok(())
+}
 
-    /// The proposal of `change` by `by` as the operation `operation`, and its plan. The commit writes the record at
-    /// its next version, with the audit of the change. A rule change is an anchor of the authority, so a restore keeps
-    /// the current rules. A removed or replaced tuple or link enters the restore journal, so no restore brings it back.
-    ///
-    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). One read of two keys.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Agent`] for a tuple of an agent, and [`Error::Bound`] for a link of more than [`LINK_MAX`] resources or
-    /// rules whose form passes the limits. [`Error::Scope`] for a scope of another action or resource than the guard
-    /// of the change. [`Error::Unchanged`] if the store holds the record as the change gives it, or no record to
-    /// remove. [`Failure::Store`](store::Failure::Store) if the read fails.
-    pub async fn change<S: Store>(
-        &self,
-        store: &mut S,
-        by: By<'_>,
-        change: Change<'_>,
-        operation: OperationId,
-        now: Reading,
-        driver: &mut Driver,
-    ) -> Result<(Proposal, Plan), Failure<S::Error>> {
-        let authority = &self.authority;
-        let human = |tuple: &Tuple<'_>| (!matches!(tuple.principal, Principal::Agent(_))).ok_or(Error::Agent);
-        // The key of the record, the resource and the action of the guard, and the record form and its end, or no
-        // form for a removal.
-        let (key, resource, action, data, end) = match change {
-            Change::Rules(rules) => {
-                let form = rules.form(self.limits)?;
-                (
-                    store::policy_key(authority),
-                    site(authority),
-                    rules_action(),
-                    Some(form),
-                    None,
-                )
-            }
-            Change::Tuple(tuple, end) => {
-                human(&tuple)?;
-                let form = Value::Array(vec![
-                    Value::Text(TUPLE),
-                    tuple.resource.to_cbor(),
-                    Value::Text(tuple.relation.name()),
-                    tuple.principal.to_cbor(),
-                    end.map_or(Value::Null, |end| Value::Unsigned(end.as_secs())),
-                ]);
-                let form = cbor::encode(&form, self.limits).map_err(|_| Error::Bound)?;
-                let guard = tuple.relation.guard().clone();
-                (
-                    tuple.key(authority),
-                    tuple.resource.clone(),
-                    guard,
-                    Some(form.into()),
-                    end,
-                )
-            }
-            Change::Remove(tuple) => {
-                let guard = tuple.relation.guard().clone();
-                (tuple.key(authority), tuple.resource.clone(), guard, None, None)
-            }
-            Change::Link { from, relation, to } => {
-                (to.len() <= LINK_MAX).ok_or(Error::Bound)?;
-                let form = Value::Array(vec![
-                    Value::Text(LINK),
-                    from.to_cbor(),
-                    Value::Text(relation.name()),
-                    Value::Array(to.iter().map(Id::to_cbor).collect()),
-                ]);
-                let form = cbor::encode(&form, self.limits).map_err(|_| Error::Bound)?;
-                let form = (!to.is_empty()).then(|| form.into());
-                (
-                    link_key(authority, from, relation),
-                    from.clone(),
-                    relation.guard().clone(),
-                    form,
-                    None,
-                )
-            }
-        };
-        let ended = store::ended_key(&key);
-        let read = store.read_keys([&key, &ended]);
-        let [record, dead] = read.await.map_err(store::Failure::Store)?;
-        // A new record of a key gets a version after the dead version of the key.
-        if let Some(dead) = &dead {
-            driver.observe(&dead.version);
+/// The proposal of `change` by `by` as the operation `operation` at `now`, and its plan, or `None` for a change that the
+/// store already holds. Add the writes of the application to it, and commit it with [`Slot::commit`]. [`change`] does
+/// both steps for a change alone.
+///
+/// The commit writes the record at its next version, with the audit of the change. A rule change is an anchor of the
+/// authority, so a restore keeps the current rules. A removed or replaced tuple or link enters the restore journal, so
+/// no restore brings it back.
+///
+/// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). One read of two keys.
+///
+/// # Errors
+///
+/// [`auth::Error::Authorization`] with [`Refusal::Agent`] for a tuple of an agent, with [`Refusal::Scope`] for a scope of
+/// another action or resource than the guard of the change, and with [`Undecided::Bound`] for a link of more than
+/// [`LINK_MAX`] resources or a record form over the default limits. [`auth::Error::Store`] if the read fails, and
+/// [`auth::Error::Driver`] and [`auth::Error::Transition`] for the proposal.
+pub async fn propose<S: Store + Journal + Clone>(
+    auth: &Auth<S>,
+    slot: &mut Slot<'_, S>,
+    by: By<'_>,
+    change: Change<'_>,
+    operation: OperationId,
+    now: Reading,
+) -> Result<Option<(Proposal, Plan)>, auth::Error<<S as Store>::Error>> {
+    let authority = auth.authority();
+    // The key of the record, the resource and the action of the guard, and the record form and its end, or no form for a
+    // removal.
+    let (key, resource, action, data, end) = match change {
+        Change::Rules(rules) => (
+            store::policy_key(authority),
+            auth::invite_resource(),
+            rules_action(),
+            Some(rules.form()?),
+            None,
+        ),
+        Change::Tuple(tuple, end) => {
+            (!matches!(tuple.principal, Principal::Agent(_))).ok_or(Refusal::Agent)?;
+            let form = form(vec![
+                Value::Text(TUPLE),
+                tuple.resource.to_cbor(),
+                Value::Text(tuple.relation.name()),
+                tuple.principal.to_cbor(),
+                end.map_or(Value::Null, |end| Value::Unsigned(end.as_secs())),
+            ])?;
+            let guard = tuple.relation.guard().clone();
+            (tuple.key(authority), tuple.resource.clone(), guard, Some(form), end)
         }
-        let held = record.as_ref().map(|record| (&record.data, record.end));
-        (held != data.as_ref().map(|data| (data, end))).ok_or(Error::Unchanged)?;
-        let actor = match by {
-            By::Host(principal) => principal.clone(),
-            By::Scope(scope) => {
-                let permit = scope.permit();
-                (permit.action == action && permit.resource == resource).ok_or(Error::Scope)?;
-                permit.principal.clone()
-            }
-        };
-        let audit = Audit {
-            actor,
-            action,
-            time: now,
-        };
-        let request = Value::Array(vec![
-            Value::Bytes(key.as_bytes()),
-            data.as_deref().map_or(Value::Null, Value::Bytes),
-        ]);
-        let mut proposal = Proposal::new(operation, audit, &request, self.limits).map_err(Error::Transition)?;
-        if let By::Scope(scope) = by {
-            scope.gate(&mut proposal).map_err(Error::Transition)?;
+        Change::Remove(tuple) => {
+            let guard = tuple.relation.guard().clone();
+            (tuple.key(authority), tuple.resource.clone(), guard, None, None)
         }
-        let mut plan = Plan::default();
-        let previous = record.as_ref().map(|record| &record.version);
-        let changed = match data {
-            Some(data) => {
-                let version = driver.allocate_after(previous).map_err(Error::Driver)?;
-                plan.replaced.extend(previous.map(|_| key.clone()));
-                proposal.write(key.clone(), previous, version.version(authority.clone()), end, data)
-            }
-            None => proposal.end(key.clone(), previous.ok_or(Error::Unchanged)?.clone()),
-        };
-        changed.map_err(Error::Transition)?;
-        if let Change::Rules(_) = change {
-            plan.anchors.push((key, Role::Authority(authority.clone())));
+        Change::Link { from, relation, to } => {
+            (to.len() <= LINK_MAX).ok_or(Refusal::Undecided(Undecided::Bound))?;
+            let form = form(vec![
+                Value::Text(LINK),
+                from.to_cbor(),
+                Value::Text(relation.name()),
+                Value::Array(to.iter().map(Id::to_cbor).collect()),
+            ])?;
+            let (key, guard) = (link_key(authority, from, relation), relation.guard().clone());
+            (key, from.clone(), guard, (!to.is_empty()).then_some(form), None)
         }
-        Ok((proposal, plan))
+    };
+    let actor = match by {
+        By::Host(principal) => principal.clone(),
+        By::Scope(scope) => {
+            let permit = scope.permit();
+            (permit.action == action && permit.resource == resource).ok_or(Refusal::Scope)?;
+            permit.principal.clone()
+        }
+    };
+    let (store, driver, _) = slot.parts();
+    let ended = store::ended_key(&key);
+    let read = store.read_keys([&key, &ended]);
+    let [record, dead] = read.await.map_err(auth::Error::Store)?;
+    let held = record.as_ref().map(|record| (&record.data, record.end));
+    if held == data.as_ref().map(|data| (data, end)) {
+        return Ok(None);
     }
-}
-
-/// The cause of a refused change of the policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The rules or the link pass a bound: [`RULES_MAX`], [`PATH_MAX`], [`LINK_MAX`], or the limits of a record form.
-    Bound,
-    /// The principal of the tuple is an agent. An agent has access only through the grant of its owner.
-    Agent,
-    /// The scope is of another action or resource than the guard of the change.
-    Scope,
-    /// The store holds the record as the change gives it, or no record to remove.
-    Unchanged,
-    /// The commit driver does not serve.
-    Driver(driver::Error),
-    /// The proposal refuses. The error gives the recovery.
-    Transition(transition::Error),
-}
-
-impl Recover for Error {
-    /// Check and change again after a change of a record of the decision, and refuse each other cause.
-    fn recovery(&self) -> Recovery {
-        match self {
-            Self::Bound | Self::Agent | Self::Scope | Self::Unchanged => Recovery::Refuse,
-            Self::Driver(error) => error.recovery(),
-            Self::Transition(error) => error.recovery(),
-        }
+    // A new record of a key gets a version after the dead version of the key.
+    if let Some(dead) = &dead {
+        driver.observe(&dead.version);
     }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bound => f.write_str("the rules or the link pass a bound"),
-            Self::Agent => f.write_str("a tuple names no agent"),
-            Self::Scope => f.write_str("the scope is not of the guard of the change"),
-            Self::Unchanged => f.write_str("the change changes no record"),
-            Self::Driver(error) => write!(f, "the commit driver refused: {error}"),
-            Self::Transition(error) => write!(f, "the proposal refused: {error}"),
-        }
+    let audit = Audit {
+        actor,
+        action,
+        time: now,
+    };
+    let request = Value::Array(vec![
+        Value::Bytes(key.as_bytes()),
+        data.as_deref().map_or(Value::Null, Value::Bytes),
+    ]);
+    let mut proposal = Proposal::new(operation, audit, &request, auth.limits())?;
+    if let By::Scope(scope) = by {
+        scope.gate(&mut proposal)?;
     }
+    let mut plan = Plan::default();
+    let previous = record.as_ref().map(|record| &record.version);
+    if let Some(data) = data {
+        let version = driver.allocate_after(previous)?;
+        plan.replaced.extend(previous.map(|_| key.clone()));
+        proposal.write(key.clone(), previous, version.version(authority.clone()), end, data)?;
+    } else {
+        let previous = previous.expect("the store holds the record that the change removes");
+        proposal.end(key.clone(), previous.clone())?;
+    }
+    if let Change::Rules(_) = change {
+        plan.anchors.push((key, Role::Authority(authority.clone())));
+    }
+    Ok(Some((proposal, plan)))
 }
-
-impl core::error::Error for Error {}
-
-/// The failure of a change that reads the store: a refusal, or a failed read.
-pub type Failure<E> = store::Failure<Error, E>;

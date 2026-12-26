@@ -4,27 +4,38 @@ A change of authority is a `Proposal`: the change, its audit, and each record th
 those records again and commits everything together. So no concurrent change gets between the decision and the commit. A
 proposal grants nothing before its commit.
 
-`Auth` commits the proposals of its own calls. You commit one yourself in two cases:
-
-- A call gives you the proposal, such as a [change of the policy](policy.md#change-a-relation).
-- You want the audit and the outcome of your own operation in the store, such as an
-  [operation of an agent](operation-approval.md#ask-the-owner-in-your-route).
+`Auth` commits the proposals of its own calls, and [`rsauthnz_policy::change`](policy.md#change-a-relation) commits a change of a
+stored policy. Commit one yourself to keep the audit and the outcome of your own operation in the store.
 
 ## Commit a proposal
 
+This commit records an operation of a person:
+
 ```rust
-let now = auth.now();
-let mut slot = auth.slot().await?;
-let (store, driver, random) = slot.parts();
-let operation = OperationId::random(random);
-let (proposal, plan) = policies.change(store, By::Host(&host), change, operation, now, driver).await?;
-let receipt = slot.commit(proposal, plan, now).await?;
+let scope = auth.check(access.session().evidence(), &action, &resource).await?;
+let (mut slot, now) = (auth.slot().await?, auth.now());
+let audit = Audit { actor: scope.permit().principal.clone(), action, time: now };
+let mut proposal = Proposal::new(OperationId::new(payment)?, audit, &request, auth.limits())?;
+scope.gate(&mut proposal)?;
+slot.commit(proposal, Plan::default(), now).await?;
 ```
 
-- A slot holds one of the [commit drivers](admission.md) of the `Auth`. Take it just before the commit, and drop it after
-  the commit. Wait for no other service while you hold it.
-- A proposal can prepare a credential. Only `receipt.artifact()` gives its bytes, after the commit. The receipt clears its
-  memory when it drops, so clear each copy that you make.
+- `payment` names this one operation, such as the payment ID of the client. The same request with that identity gets the first
+  result, and nothing commits again. Another request with it refuses.
+- `request` has each fact that selects the effect, such as the account and the amount.
+- `scope.gate` adds the records of the check. Name each other record that your decision read with `proposal.read`, also a record that
+  was absent.
+- Set `proposal.until(deadline)` when the authority of the decision ends, such as a one-use value. The store compares it with its
+  own clock inside the commit.
+- A slot holds one of the [commit drivers](admission.md) of the `Auth`. Take it just before the commit, and wait for no other
+  service while you hold it.
+
+For an [operation of an agent](operation-approval.md#ask-the-owner-in-your-route), `scope.propose(operation, request, now)` makes the
+proposal, with the owner, the grant, the budget, and the approval of the agent.
+
+A proposal can prepare a credential. Only `receipt.artifact()` of the commit gives its bytes. The receipt clears its memory when it
+drops, so clear each copy that you make. A proposal has at most 64 reads and changes, and 8 effect intents. You can change these
+[limits](../../src/limits/mod.rs).
 
 ## Outcomes and recovery
 
@@ -42,20 +53,6 @@ let receipt = slot.commit(proposal, plan, now).await?;
 | `Refuse` | Nothing committed | Stop. A retry gets the same answer |
 
 After a lost reply, the driver looks up the outcome before it answers. So `Lookup` is rare.
-
-## Make your own proposal
-
-1. Give each request one [`OperationId`](../../src/transition/mod.rs), such as the payment ID of the client. The same
-   request with that identity gets the first result, and nothing commits again. Another request with it refuses.
-2. Start with `scope.propose(operation, request, now)` for an agent, and with `Proposal::new` for a person or a workload.
-   Put each fact that selects the effect into `request`, such as the account and the amount.
-3. Name each record that your decision read with `proposal.read`, also a record that was absent. `scope.gate(&mut
-   proposal)` adds the records of an [authorization check](authorization.md).
-4. Set `proposal.until(deadline)` when the authority of the decision ends, such as a one-use value. The store compares it
-   with its own clock inside the commit.
-5. Commit with `Plan::default()`.
-
-A proposal has at most 64 reads and changes, and 8 effect intents. You can change these [limits](../../src/limits/mod.rs).
 
 ## Call another service after the commit
 

@@ -14,13 +14,9 @@ use std::process::{Command, Stdio};
 
 use rsauthnz::authz::{Checked, Refusal, Undecided};
 use rsauthnz::id::Principal;
-use rsauthnz::store::Failure;
-use rsauthnz::store::driver::Plan;
-use rsauthnz::transition::Proposal;
+use rsauthnz::transition;
 use rsauthnz_http::routes::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
-use rsauthnz_policy::{
-    By, Change, Error, LINK_MAX, PATH_MAX, Policies, RULES_MAX, Relation, Rule, Rules, Stored, Tuple,
-};
+use rsauthnz_policy::{By, Change, LINK_MAX, PATH_MAX, RULES_MAX, Relation, Rule, Rules, Stored, Tuple};
 
 use super::*;
 
@@ -82,29 +78,14 @@ impl Site {
         site
     }
 
-    /// The proposal of `change` by `by`.
-    fn proposed(&self, by: By<'_>, change: Change<'_>) -> Result<(Proposal, Plan), Error> {
-        let auth = self.routes.auth();
-        let mut slot = ready(auth.slot()).expect("a slot");
-        let (store, driver, random) = slot.parts();
-        let operation = OperationId::random(random);
-        let policies = Policies::new(auth.authority().clone(), auth.limits());
-        ready(policies.change(store, by, change, operation, self.now(), driver)).map_err(|failure| match failure {
-            Failure::Refused(error) => error,
-            Failure::Store(error) => panic!("the read failed: {error:?}"),
-        })
-    }
-
-    /// Commits `proposed`.
-    fn commit(&self, (proposal, plan): (Proposal, Plan)) -> Result<(), auth::Error<memory::Error>> {
-        let mut slot = ready(self.routes.auth().slot()).expect("a slot");
-        ready(slot.commit(proposal, plan, self.now())).map(drop)
+    /// Commits `change` by `by`.
+    fn change(&self, by: By<'_>, change: Change<'_>) -> Result<(), auth::Error<memory::Error>> {
+        ready(rsauthnz_policy::change(self.routes.auth(), by, change))
     }
 
     /// Commits `change` by the console.
     pub(super) fn changed(&self, change: Change<'_>) {
-        let proposed = self.proposed(By::Host(&console()), change).expect("a proposal");
-        self.commit(proposed).expect("a commit");
+        self.change(By::Host(&console()), change).expect("a commit");
     }
 
     /// The person of the session of `browser`.
@@ -166,8 +147,8 @@ impl Site {
 }
 
 /// Contract: a removed tuple refuses at the next check and at the next use of an earlier scope, and a commit whose
-/// check read a tuple refuses after a change of that tuple. An owner changes the viewers of its document, and a scope of
-/// another action changes nothing.
+/// check read a tuple refuses after a change of that tuple. An owner changes the viewers of its document, a repeat of a
+/// change ends no scope, and a scope of another action changes nothing.
 #[test]
 fn a_removed_tuple_refuses_the_next_check_the_next_use_and_the_commit_of_its_scope() {
     let site = Site::stored("policy-removed");
@@ -188,25 +169,25 @@ fn a_removed_tuple_refuses_the_next_check_the_next_use_and_the_commit_of_its_sco
         .scope(&alice, "rsauthnz.relation:viewer", "test:doc-1")
         .expect("the guard");
     let give = Change::Tuple(tuple(&viewer, &bob_id), None);
-    site.commit(site.proposed(By::Scope(&guard), give).expect("a proposal"))
-        .expect("a commit");
+    assert_eq!(site.change(By::Scope(&guard), give), Ok(()));
     assert!(site.decides(&bob, "test:doc.read", "test:doc-1"));
-    assert_eq!(site.proposed(By::Scope(&guard), give).err(), Some(Error::Unchanged));
     let read = site.scope(&bob, "test:doc.read", "test:doc-1").expect("the read");
+    let (action, auth) = (id::<Action>("test:doc.read"), site.routes.auth());
+    assert_eq!(site.change(By::Scope(&guard), give), Ok(()), "a repeat");
+    assert_eq!(ready(auth.enforce(&read, &action, &doc)), Ok(()));
     let taken = Change::Remove(tuple(&viewer, &bob_id));
-    assert_eq!(site.proposed(By::Scope(&read), taken).err(), Some(Error::Scope));
+    let scope = auth::Error::Authorization(Refusal::Scope);
+    assert_eq!(site.change(By::Scope(&read), taken), Err(scope));
 
     // The owner loses the document between the check and the commit of its next change.
-    let late = site.proposed(By::Scope(&guard), taken).expect("a proposal");
     site.changed(Change::Remove(tuple(&owner, &alice_id)));
-    assert!(matches!(site.commit(late), Err(auth::Error::Outcome(_))));
+    let late = site.change(By::Scope(&guard), taken);
+    assert!(matches!(late, Err(auth::Error::Outcome(_))), "{late:?}");
     assert!(
         site.decides(&bob, "test:doc.read", "test:doc-1"),
         "the refused commit removed nothing"
     );
 
-    let (action, auth) = (id::<Action>("test:doc.read"), site.routes.auth());
-    assert_eq!(ready(auth.enforce(&read, &action, &doc)), Ok(()));
     site.changed(taken);
     let stale = auth::Error::Authorization(Refusal::Stale);
     assert_eq!(ready(auth.enforce(&read, &action, &doc)), Err(stale));
@@ -291,16 +272,17 @@ fn a_path_follows_its_links_and_a_decision_over_a_bound_refuses_with_its_error()
         relation: &parent,
         to: &wide,
     };
-    assert_eq!(site.proposed(by, over).err(), Some(Error::Bound));
+    assert_eq!(site.change(by, over), Err(bound));
     let long = rule("test:doc.read", &["parent"; PATH_MAX + 1], false);
-    assert_eq!(Rules::new(vec![long]).err(), Some(Error::Bound));
+    assert_eq!(Rules::new(vec![long]).err(), Some(Undecided::Bound));
     let many = vec![rule("test:doc.read", &["viewer"], false); RULES_MAX + 1];
-    assert_eq!(Rules::new(many).err(), Some(Error::Bound));
+    assert_eq!(Rules::new(many).err(), Some(Undecided::Bound));
     let agent = Tuple {
         principal: &Principal::Agent(id("test:agent")),
         ..member
     };
-    assert_eq!(site.proposed(by, Change::Tuple(agent, None)).err(), Some(Error::Agent));
+    let refusal = auth::Error::Authorization(Refusal::Agent);
+    assert_eq!(site.change(by, Change::Tuple(agent, None)), Err(refusal));
 }
 
 /// Contract: a rule change by an administrator commits a new policy version. A scope and a commit of the earlier
@@ -329,16 +311,11 @@ fn a_rule_change_refuses_the_earlier_version_and_the_auth_loads_the_new_rules() 
     let guard = site
         .scope(&alice, "rsauthnz.policy:rules.change", "rsauthnz:site")
         .expect("the guard");
-    let late = site
-        .proposed(By::Scope(&guard), Change::Rules(&next))
-        .expect("a proposal");
-    site.commit(
-        site.proposed(By::Scope(&guard), Change::Rules(&next))
-            .expect("a proposal"),
-    )
-    .expect("a commit");
-    assert!(
-        matches!(site.commit(late), Err(auth::Error::Outcome(_))),
+    assert_eq!(site.change(By::Scope(&guard), Change::Rules(&next)), Ok(()));
+    let first = Rules::new(rules()).expect("the rules");
+    assert_eq!(
+        site.change(By::Scope(&guard), Change::Rules(&first)),
+        Err(auth::Error::Transition(transition::Error::Changed)),
         "a commit of the earlier version"
     );
 

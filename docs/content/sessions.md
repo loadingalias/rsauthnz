@@ -42,7 +42,7 @@ Before each part of a stream, check again:
 auth.sessions().confirm(&mut auth.store(), access.session(), auth.now()).await?;
 ```
 
-A change that your application [commits with its own proposal](transitions.md#make-your-own-proposal) can require the session.
+A change that your application [commits with its own proposal](transitions.md#commit-a-proposal) can require the session.
 Call `access.gate(&mut proposal)?`. Then the commit refuses if the session ended or renewed after your check.
 
 ## Check a request without a store read
