@@ -22,11 +22,12 @@ pub struct Entries {
 /// The entries of `proposal`: its facts, its consumption, and the anchors that it creates.
 ///
 /// Each end of a record gives a fact at the version that the proposal read. The kinds that are no authority give no
-/// fact: [`Kind::Replay`], [`Kind::ReplayFloor`], [`Kind::Intent`], [`Kind::Policy`], and [`Kind::Mark`]. A kind whose consumption pays for nothing ([`Pays::Nothing`]) gives no fact either, because a
-/// restore ends each pending record of it. A write gives a fact only when `replaced` names its key: the version that
-/// it replaces is dead, as for a session renewal or a grant change. A write whose key `anchors` names creates an anchor with that role. A
-/// proposal that creates an anchor and ends one value whose consumption pays for an anchor is a consumption. Its end
-/// entry records its transition.
+/// fact: [`Kind::Replay`], [`Kind::ReplayFloor`], [`Kind::Intent`], [`Kind::Policy`], [`Kind::Mark`], and
+/// [`Kind::OpenHold`], whose hold the application settles again after a restore. A kind whose consumption pays for
+/// nothing ([`Pays::Nothing`]) gives no fact either, because a restore ends each pending record of it. A write gives a
+/// fact only when `replaced` names its key: the version that it replaces is dead, as for a session renewal or a grant
+/// change. A write whose key `anchors` names creates an anchor with that role. A proposal that creates an anchor and ends
+/// one value whose consumption pays for an anchor is a consumption. Its end entry records its transition.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 ///
@@ -64,7 +65,7 @@ pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -
             Change::End(key) => {
                 if matches!(
                     kind,
-                    Kind::Replay | Kind::ReplayFloor | Kind::Intent | Kind::Policy | Kind::Mark
+                    Kind::Replay | Kind::ReplayFloor | Kind::Intent | Kind::Policy | Kind::Mark | Kind::OpenHold
                 ) || kind.consumption() == Some(Pays::Nothing)
                 {
                     continue;

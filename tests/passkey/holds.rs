@@ -271,6 +271,27 @@ fn a_hold_stays_open_until_its_settlement_and_then_ends_after_the_retention() {
     );
 }
 
+/// Contract: a restore can show a settled hold as open, because the journal has no entry of a hold. The application then
+/// settles it again.
+#[test]
+fn a_hold_that_a_restore_shows_as_open_settles_again() {
+    let mut grantor = Grantor::payer(pay(100, Window::Period(HOUR)), time(7200));
+    let scope = grantor.charged(60, 40).expect("a charge");
+    assert!(matches!(
+        grantor.held(&scope, "release-1", DEADLINE_DEFAULT, 40).0,
+        Outcome::Accepted(_)
+    ));
+    let snapshot = grantor.world.site.node.memory.snapshot();
+    let captured = grantor.settled("release-1", Settle::Capture, 41).expect("a capture");
+
+    grantor.world.site.node.memory.restore(&snapshot);
+    grantor.world.site.node.driver.restore(at(50)).expect("a restore");
+    grantor.world.site.node.run();
+    let open = grantor.hold_of("release-1").expect("the hold");
+    assert_eq!(open.settlement, Settlement::Open);
+    assert_eq!(grantor.settled("release-1", Settle::Capture, 53), Ok(captured));
+}
+
 /// Contract: the deadline of a hold is at most five minutes away, and never past the end of its window or of the scope,
 /// so each effect starts in its window. A deadline over the most refuses, and so does a hold whose window leaves no time.
 #[test]
