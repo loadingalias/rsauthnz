@@ -17,7 +17,8 @@ type Sign = Box<dyn Fn(&[u8]) -> Vec<u8>>;
 type Verify = Box<dyn Fn(&[u8], &[u8])>;
 
 pub(crate) struct Pair {
-    pub(crate) key: TrustedKey,
+    /// Makes the trusted key. It remembers no signature yet, so its first check of each one is a full check.
+    pub(crate) key: Box<dyn Fn() -> TrustedKey>,
     /// The encoding of an Ed25519 or a composite public key, or no byte for an algorithm whose cells do not need it.
     pub(crate) public: Vec<u8>,
     /// The public key as a JWK with the `kid` `k1`, or an empty text for an algorithm that no JWT cell has.
@@ -29,7 +30,7 @@ pub(crate) struct Pair {
 
 impl Pair {
     pub(crate) fn new(algorithm: Algorithm) -> Self {
-        let trusted = |public| {
+        let trusted = move |public: PublicKey<'_>| {
             let key = Key {
                 kid: None,
                 alg: None,
@@ -42,7 +43,7 @@ impl Pair {
                 let secret = Ed25519SecretKey::from_bytes([1; 32]);
                 let public = secret.public_key();
                 Self {
-                    key: trusted(PublicKey::Ed25519(public.as_bytes())),
+                    key: Box::new(move || trusted(PublicKey::Ed25519(public.as_bytes()))),
                     public: public.as_bytes().to_vec(),
                     jwk: String::new(),
                     sign: Box::new(move |message| secret.sign(message).to_bytes().to_vec()),
@@ -56,11 +57,11 @@ impl Pair {
                 let secret = EcdsaP256SecretKey::from_bytes([1; 32]).expect("a P-256 scalar");
                 let public = secret.public_key();
                 let point = public.to_sec1_bytes();
-                let (x, y) = point[1..].split_first_chunk::<32>().expect("a coordinate");
-                let y: &[u8; 32] = y.try_into().expect("a coordinate");
-                let (first, second) = (base64url(x), base64url(y));
+                let coordinate = move |at: usize| point[at..at + 32].try_into().expect("a coordinate");
+                let (x, y): ([u8; 32], [u8; 32]) = (coordinate(1), coordinate(33));
+                let (first, second) = (base64url(&x), base64url(&y));
                 Self {
-                    key: trusted(PublicKey::P256 { x, y }),
+                    key: Box::new(move || trusted(PublicKey::P256 { x: &x, y: &y })),
                     public: Vec::new(),
                     jwk: format!(r#"{{"kty":"EC","crv":"P-256","kid":"k1","x":"{first}","y":"{second}"}}"#),
                     sign: Box::new(move |message| secret.try_sign(message).expect("a signature").to_bytes().to_vec()),
@@ -73,8 +74,9 @@ impl Pair {
             }
             Algorithm::MlDsa65 => {
                 let (public, secret) = MlDsa65::keypair_from_seed(&[1; 32]).expect("a key pair");
+                let encoded = public.to_bytes();
                 Self {
-                    key: trusted(PublicKey::MlDsa65(public.as_bytes())),
+                    key: Box::new(move || trusted(PublicKey::MlDsa65(&encoded))),
                     public: Vec::new(),
                     jwk: String::new(),
                     sign: Box::new(move |message| {
@@ -93,9 +95,10 @@ impl Pair {
                     Ok(())
                 })
                 .expect("a key pair");
+                let encoded = public.to_bytes();
                 Self {
-                    key: trusted(PublicKey::MlDsa65EcdsaP256(&public.to_bytes())),
-                    public: public.to_bytes().to_vec(),
+                    key: Box::new(move || trusted(PublicKey::MlDsa65EcdsaP256(&encoded))),
+                    public: encoded.to_vec(),
                     jwk: String::new(),
                     sign: Box::new(move |message| {
                         let signature = secret.sign_deterministic(message, &[]);
@@ -123,12 +126,9 @@ impl Pair {
                 let policy = RsaPublicKeyPolicy::MODULUS_2048_TO_8192;
                 let secret = RsaPrivateKey::from_components_with_policy(parts, &policy).expect("the RSA key");
                 let public = secret.public_key().clone();
-                let key = PublicKey::Rsa {
-                    n: &part("n"),
-                    e: &part("e"),
-                };
+                let (n, e) = (part("n"), part("e"));
                 Self {
-                    key: trusted(key),
+                    key: Box::new(move || trusted(PublicKey::Rsa { n: &n, e: &e })),
                     public: Vec::new(),
                     jwk: jwk::RS256_KEY.replacen('{', r#"{"kid":"k1","#, 1),
                     sign: Box::new(move |message| {

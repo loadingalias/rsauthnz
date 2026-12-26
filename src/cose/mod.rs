@@ -61,7 +61,10 @@
 
 mod cwt;
 mod key;
+mod seen;
 mod sign1;
+#[cfg(test)]
+mod tests;
 
 use core::fmt;
 

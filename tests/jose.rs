@@ -357,6 +357,12 @@ fn an_access_token_has_its_type_and_the_claims_of_rfc_9068() {
         access.verify_jwt(&jwt(Some("at+jwt"), &partial), at(900)).err(),
         Some(Error::Claims)
     );
+    // The key remembers the signature of the first token. The token still ends, and another signature refuses.
+    let token = jwt(Some("at+jwt"), &full);
+    assert_eq!(access.verify_jwt(&token, at(1000)).err(), Some(Error::Expired));
+    let (input, _) = token.rsplit_once('.').expect("a signature");
+    let forged = jose::compact(input, &[0; 64]);
+    assert_eq!(access.verify_jwt(&forged, at(900)).err(), Some(Error::Signature));
 }
 
 /// A JWT-SVID names a workload of the trust domain of its profile in `sub`, with any `iss` or none. A trust domain whose

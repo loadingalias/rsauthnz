@@ -575,11 +575,13 @@ token, or a byte of the request.
 
 `authorization`, `document_url`, the releases, and the metadata are in the `Parse` cost class. `Document::parse` is in
 the `Verify` class: one bounded JSON read, the text check of the name, and the check of each P-256 key. `approve`,
-`exchange`, `bearer`, and
-`introspect` are in the `Verify` class: an approval is one policy decision for each permission and its commit, an
-exchange is one keyed lookup, one read of two keys, and its commit, a check is one signature check of the issuer key,
-and an introspection is one digest, one keyed read of the token, and one read of two keys. See [Admit rsauthnz
-work](admission.md).
+`exchange`, `bearer`, and `introspect` are in the `Verify` class too ([Admit rsauthnz work](admission.md)):
+
+- An approval is one policy decision for each permission, and its commit.
+- An exchange is one keyed lookup, one read of two keys, and its commit.
+- A check is one signature check of the issuer key at the first use of the token ([Check an artifact
+  again](verification.md#check-an-artifact-again)). A later check has none.
+- An introspection is one digest, one keyed read of the token, and one read of two keys.
 
 ## Interoperability
 

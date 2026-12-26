@@ -139,9 +139,10 @@ Each `jose::Error` is a small `Copy` value with no part of the token. For each o
 | `Claims` | A required claim is missing, or a claim has another type. For `Kind::Svid`, also a `sub` that is not a SPIFFE ID with a path |
 | `Time` | The reading has no bound |
 
-The cost class of `verify` and `verify_jwt` is `Verify`: the header checks, then one signature check. The cost class
-of `with_key_set` is `Verify`, and of `signing_input`, `compact`, and `key_set` is `Parse` ([Admit rsauthnz
-work](admission.md)).
+The cost class of `verify` and `verify_jwt` is `Verify`: the header checks, then one signature check. For `Kind::Access`
+and `Kind::Svid`, the signature check runs at the first use of a token only ([Check an artifact
+again](verification.md#check-an-artifact-again)). The cost class of `with_key_set` is `Verify`, and of `signing_input`,
+`compact`, and `key_set` is `Parse` ([Admit rsauthnz work](admission.md)).
 
 ## Support
 

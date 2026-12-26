@@ -111,7 +111,8 @@ With `Auth`, `routes.agent(&request, &action, &resource).await?` does steps 2 an
 ([Check each request](grants.md#check-each-request)).
 
 `verify` runs each cheap check first. The two signature checks come last: the credential, then the request, each with
-its own budget of `Limits::signature_checks`. A request that fails a check inserts no replay record, so a forged
+its own budget of `Limits::signature_checks`. The check of the credential runs at its first use only ([Check an artifact
+again](verification.md#check-an-artifact-again)). A request that fails a check inserts no replay record, so a forged
 request takes no room in the share of the agent. A handler that returns `Result<Response<Vec<u8>>, Problem>` converts
 each refusal with `?` ([Return a problem](http-binding.md#return-a-problem)).
 
@@ -255,7 +256,7 @@ The caller can submit the signed request for verification again while its window
 
 The cost class of a draft is `Parse`, and of `finish` and a verification is `Verify`
 ([Admit rsauthnz work](admission.md)). A draft makes one SHA-256 digest of the body. A verification makes one SHA-256
-digest of a body in memory and two composite signature checks. `accept` is one replay insert, of the class `Mutate`.
-`check_agent` is one keyed read of the replay floor and the check of `authz::check_agent`, of the class `Verify`.
-`propose` is of the class `Parse`. A proposal that cannot take the replay insert, for example at
-`Limits::dependencies`, refuses with its `transition::Error`.
+digest of a body in memory and one composite signature check. The first use of a credential adds one. `accept` is one
+replay insert, of the class `Mutate`. `check_agent` is one keyed read of the replay floor and the check of
+`authz::check_agent`, of the class `Verify`. `propose` is of the class `Parse`. A proposal that cannot take the replay
+insert, for example at `Limits::dependencies`, refuses with its `transition::Error`.

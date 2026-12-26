@@ -172,16 +172,24 @@ fn native_request() -> Vec<Value> {
     time(side(|| (), ours), Some(side(|| (), rival)))
 }
 
-/// The check of one request that an agent signed: the two signatures (that of the credential, and that of the agent),
-/// the commit of the replay record, and the grant.
+/// The check of one request that an agent signed: its signature, the commit of the replay record, and the grant. Each
+/// request has the same credential.
 fn signed_request() -> Vec<Value> {
     let site = Site::new(|build| build);
     let agent = site.agent(&site.access());
+    let base = draft(&agent.key, &agent.credential, &[7; httpsig::NONCE_BYTES]);
+    let least = floor(
+        Pair::new(Algorithm::MlDsa65EcdsaP256),
+        base.to_be_signed().to_vec(),
+        1,
+        1,
+    );
     let mut random = ChaCha20Rng::from_seed([3; 32]);
     let make = move || {
         let mut nonce = [0; httpsig::NONCE_BYTES];
         random.fill_bytes(&mut nonce);
-        signed(&agent.key, &agent.credential, &nonce, |message| agent.sign(message))
+        let draft = draft(&agent.key, &agent.credential, &nonce);
+        signed(draft, |message| agent.sign(message))
     };
     let (action, resource) = (read(), document());
     let run = move |signed: httpsig::Signed| {
@@ -191,33 +199,34 @@ fn signed_request() -> Vec<Value> {
         let evidence = ready(site.auth.signed_agent(checked)).expect("the first use");
         ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
     };
-    let least = floor(Pair::new(Algorithm::MlDsa65EcdsaP256), vec![7; 512], 2, 1);
     time(side(make, run), Some(least))
 }
 
-/// The check of the two signatures of a request with Ed25519 keys, with no replay record and no grant.
+/// The check of the signature of a request with Ed25519 keys, with no replay record and no grant. Each request has the
+/// same credential.
 fn signature() -> Vec<Value> {
     let pair = Pair::new(Algorithm::Ed25519);
     let public = pair.public.as_slice().try_into().expect("32 bytes");
-    let (profile, _, credential) = issued(Site::new(|build| build), &pair, Some(PublicKey::Ed25519(public)));
-    let signed = signed(&pair.key, &credential, &[7; httpsig::NONCE_BYTES], &pair.sign);
-    let profile = httpsig::Profile::new(profile);
+    let (claims, _, credential) = issued(Site::new(|build| build), &pair, Some(PublicKey::Ed25519(public)));
+    let draft = draft(&(pair.key)(), &credential, &[7; httpsig::NONCE_BYTES]);
+    let message = draft.to_be_signed().to_vec();
+    let signed = signed(draft, &pair.sign);
+    let profile = httpsig::Profile::new(verifier(&pair, &claims));
     let run = move |()| {
         let fields = signed.fields().map(|(name, value)| (name, value.as_bytes()));
         profile.verify(&request(&fields), clock()).expect("a signature")
     };
-    time(side(|| (), run), Some(floor(pair, vec![7; 512], 2, 0)))
+    time(side(|| (), run), Some(floor(pair, message, 1, 0)))
 }
 
-/// The fields of a request that the holder of `credential` signs with its key `key`.
-fn signed(
-    key: &TrustedKey,
-    credential: &[u8],
-    nonce: &[u8; httpsig::NONCE_BYTES],
-    sign: impl Fn(&[u8]) -> Vec<u8>,
-) -> httpsig::Signed {
+/// The draft of the signature of a request that the holder of `credential` makes with its key `key`.
+fn draft(key: &TrustedKey, credential: &[u8], nonce: &[u8; httpsig::NONCE_BYTES]) -> httpsig::Draft {
     let draft = httpsig::Draft::new(key, credential, &request(&[]), nonce, LIFETIME_DEFAULT, clock());
-    let draft = draft.expect("a draft");
+    draft.expect("a draft")
+}
+
+/// The fields of the request of `draft` with its signature by `sign`.
+fn signed(draft: httpsig::Draft, sign: impl Fn(&[u8]) -> Vec<u8>) -> httpsig::Signed {
     let signature = sign(draft.to_be_signed());
     draft.finish(&signature, &mut budget()).expect("the fields")
 }
@@ -233,7 +242,8 @@ fn request<'a>(fields: &'a [(&'a str, &'a [u8])]) -> httpsig::Request<'a> {
     }
 }
 
-/// The check of one request with an access token of the bearer bridge: the token, and the grant.
+/// The check of one request with an access token of the bearer bridge: the token, and the grant. Each request has the
+/// same token. The floor is the check of an RS256 token, which costs the least of the usual access tokens.
 fn bearer_request() -> Vec<Value> {
     let site = Site::new(|build| build);
     let token = token(site, &site.access());
@@ -242,7 +252,7 @@ fn bearer_request() -> Vec<Value> {
         let evidence = ready(site.auth.bearer_agent(&token)).expect("the evidence");
         ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
     };
-    let least = floor(Pair::new(Algorithm::MlDsa65EcdsaP256), vec![7; 512], 1, 0);
+    let least = floor(Pair::new(Algorithm::Rs256), vec![7; 512], 1, 0);
     time(side(|| (), run), Some(least))
 }
 
@@ -278,9 +288,9 @@ fn token(site: &Site, access: &Access) -> String {
     rest.split_once('"').expect("the end of the token").0.to_owned()
 }
 
-/// The verifier of a credential of the issuer `pair`, the message of its signature, and the credential, which a commit on
+/// The claims of a credential of the issuer `pair`, the message of its signature, and the credential, which a commit on
 /// `site` releases. A credential with `confirmation` binds that key.
-fn issued(site: &Site, pair: &Pair, confirmation: Option<PublicKey<'_>>) -> (credential::Profile, Vec<u8>, Vec<u8>) {
+fn issued(site: &Site, pair: &Pair, confirmation: Option<PublicKey<'_>>) -> (Claims, Vec<u8>, Vec<u8>) {
     let identity = |value| Id::new("example", value).expect("an identifier");
     let claims = Claims::new(
         Id::new("example", "issuer").expect("an identifier"),
@@ -290,7 +300,7 @@ fn issued(site: &Site, pair: &Pair, confirmation: Option<PublicKey<'_>>) -> (cre
         Serial(Stamp { clock: 1, identity: 1 }),
         clock().estimate() + Duration::from_hours(1),
     );
-    let draft = credential::Draft::credential(&pair.key, &claims, confirmation, clock()).expect("a draft");
+    let draft = credential::Draft::credential(&(pair.key)(), &claims, confirmation, clock()).expect("a draft");
     let message = draft.to_be_signed();
     let mut slot = ready(site.auth.slot()).expect("a slot");
     let (_, _, random) = slot.parts();
@@ -308,29 +318,41 @@ fn issued(site: &Site, pair: &Pair, confirmation: Option<PublicKey<'_>>) -> (cre
     proposal.prepare(prepared).expect("one artifact");
     let receipt = ready(slot.commit(proposal, Plan::default(), clock())).expect("a commit");
     let credential = receipt.artifact().expect("the credential").to_vec();
-    let key = pair.key.clone();
-    let profile = credential::Profile::new(key, claims.issuer, claims.audience, claims.purpose, Limits::default());
-    (profile.expect("a profile"), message, credential)
+    (claims, message, credential)
 }
 
-/// The check of a credential for its audience and its end, and of the permission of its subject, with no proof of
+/// A verifier of the credentials of the issuer `pair` with the audience and the purpose of `claims`, before its first
+/// check.
+fn verifier(pair: &Pair, claims: &Claims) -> credential::Profile {
+    let Claims {
+        issuer,
+        audience,
+        purpose,
+        ..
+    } = claims.clone();
+    credential::Profile::new((pair.key)(), issuer, audience, purpose, Limits::default()).expect("a profile")
+}
+
+/// The first check of a credential for its audience and its end, and of the permission of its subject, with no proof of
 /// possession.
 fn credential(algorithm: Algorithm) -> Vec<Value> {
     let site = Site::new(|build| build);
     let pair = Pair::new(algorithm);
-    let (profile, message, credential) = issued(site, &pair, None);
+    let (claims, message, credential) = issued(site, &pair, None);
     let (action, resource) = (read(), document());
-    let run = move |()| {
+    let run = move |profile: credential::Profile| {
         let verified = profile
             .verify(&credential, clock(), &mut budget())
             .expect("a credential");
         let subject = verified.claims().subject.principal();
         ready(site.auth.evaluate(&subject, &action, &resource, Stated::default())).expect("a permit");
+        profile
     };
-    time(side(|| (), run), Some(floor(pair, message, 1, 0)))
+    let least = floor(Pair::new(algorithm), message, 1, 0);
+    time(side(move || verifier(&pair, &claims), run), Some(least))
 }
 
-/// The check of a JWT access token (RFC 9068) with its claims.
+/// The first check of a JWT access token (RFC 9068) with its claims.
 fn jwt(algorithm: Algorithm) -> Vec<Value> {
     let (issuer, audience) = ("https://issuer.example", "https://api.example");
     let pair = Pair::new(algorithm);
@@ -341,11 +363,14 @@ fn jwt(algorithm: Algorithm) -> Vec<Value> {
     );
     let input = jose::signing_input(algorithm, Some("k1"), Some("at+jwt"), claims.as_bytes()).expect("an input");
     let token = jose::compact(&input, &(pair.sign)(input.as_bytes()));
-    let profile = jose::Profile::new(algorithm, Kind::Access, issuer, audience, Limits::default())
-        .and_then(|profile| profile.with_key(Some("k1"), pair.key.clone()))
-        .expect("a profile");
-    let run = move |()| profile.verify_jwt(&token, clock()).expect("a token");
-    time(side(|| (), run), Some(floor(pair, input.into_bytes(), 1, 0)))
+    let make = move || {
+        jose::Profile::new(algorithm, Kind::Access, issuer, audience, Limits::default())
+            .and_then(|profile| profile.with_key(Some("k1"), (pair.key)()))
+            .expect("a profile")
+    };
+    let run = move |profile: jose::Profile| (profile.verify_jwt(&token, clock()).expect("a token"), profile);
+    let least = floor(Pair::new(algorithm), input.into_bytes(), 1, 0);
+    time(side(make, run), Some(least))
 }
 
 const PROVIDER: &str = "https://provider.example";
@@ -497,7 +522,9 @@ fn refuse_assertion() -> Vec<Value> {
 /// The refusal of a credential: with a changed signature, or with a CBOR item that ends one byte early.
 fn refuse_credential(forged: bool) -> Vec<Value> {
     let algorithm = Algorithm::MlDsa65EcdsaP256;
-    let (profile, _, mut input) = issued(Site::new(|build| build), &Pair::new(algorithm), None);
+    let pair = Pair::new(algorithm);
+    let (claims, _, mut input) = issued(Site::new(|build| build), &pair, None);
+    let profile = verifier(&pair, &claims);
     let last = input.pop().expect("a signature");
     if forged {
         input.push(last ^ 1);
@@ -514,7 +541,7 @@ fn refuse_jwt() -> Vec<Value> {
     let token = format!("{}.{}.", base64url(header.as_bytes()), "A".repeat(8_192));
     let (issuer, audience) = ("https://issuer.example", "https://api.example");
     let profile = jose::Profile::new(Algorithm::Es256, Kind::Access, issuer, audience, Limits::default())
-        .and_then(|profile| profile.with_key(Some("k1"), pair.key.clone()))
+        .and_then(|profile| profile.with_key(Some("k1"), (pair.key)()))
         .expect("a profile");
     refuse(Algorithm::Es256, token.into_bytes(), move |token| {
         profile.verify(core::str::from_utf8(token).expect("ASCII")).is_err()

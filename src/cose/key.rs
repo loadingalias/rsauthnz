@@ -2,9 +2,11 @@
 
 use core::fmt;
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::seen::Seen;
 use super::{Error, alg, algorithm, label};
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Verifier};
@@ -258,12 +260,25 @@ fn fixed<const N: usize>(bytes: &[u8]) -> Result<&[u8; N], Error> {
 /// A verification key that the application trusts for one algorithm. A profile holds it, so a header of an artifact
 /// never selects an algorithm. A `kid` selects only among the trusted keys of the profile, and each of them has the
 /// algorithm of the profile.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// A key remembers the credentials and the access tokens that it verified, and its clones share this memory. So a holder
+/// that presents the same bytes again costs no signature check. Each check of the claims, the time, and the current state
+/// still runs at each use. The memory holds the digests of the last 16,384 to 32,768 of them, in at most 2 MiB.
+#[derive(Clone)]
 pub struct TrustedKey {
     verifier: Verifier,
     /// The COSE Key Thumbprint of the key.
     kid: [u8; 32],
+    seen: Arc<Seen>,
 }
+
+impl PartialEq for TrustedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.verifier == other.verifier
+    }
+}
+
+impl Eq for TrustedKey {}
 
 impl TrustedKey {
     /// Makes the trusted key of `algorithm` from `key`. The `kid` of `key` has no effect: the key ID of a trusted key is
@@ -281,6 +296,7 @@ impl TrustedKey {
         Ok(Self {
             verifier: verifier(algorithm, key)?,
             kid: key.public.thumbprint(),
+            seen: Arc::default(),
         })
     }
 
@@ -305,6 +321,20 @@ impl TrustedKey {
             .verify(message, signature, budget)
             .map_err(Error::Limit)?
             .ok_or(Error::Signature)
+    }
+
+    /// Verifies as [`Self::verify`] does an artifact that its holder can present again, such as an access token, and
+    /// gives the SHA-256 digest of `message`. A repetition charges nothing.
+    pub(crate) fn verify_once(
+        &self,
+        message: &[u8],
+        signature: &[u8],
+        budget: &mut SignatureBudget,
+    ) -> Result<[u8; 32], Error> {
+        let digest = crypto::sha256(message);
+        let signed = crypto::sha256_parts(&[&digest, signature]);
+        self.seen.once(signed, || self.verify(message, signature, budget))?;
+        Ok(digest)
     }
 }
 

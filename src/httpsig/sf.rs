@@ -110,6 +110,15 @@ pub(super) fn decode(text: &[u8], bytes_max: usize) -> Result<Vec<u8>, Malformed
     Ok(bytes)
 }
 
+/// The number of the first bytes of `bytes` that `class` admits. A block has no early exit, so the compiler uses vector
+/// instructions for the thousands of bytes of a credential. A `||` in `class` is a branch, which prevents them.
+pub(super) fn leading(bytes: &[u8], class: impl Fn(u8) -> bool) -> usize {
+    let (blocks, _) = bytes.as_chunks::<32>();
+    let admitted = |block: &&[u8; 32]| block.iter().fold(true, |all, &byte| all & class(byte));
+    let first = 32 * blocks.iter().take_while(admitted).count();
+    first + bytes[first..].iter().take_while(|&&byte| class(byte)).count()
+}
+
 /// Appends the serialization (RFC 8941 section 4.1.1.1) of the inner list of `items` with `parameters` to `out`. Each
 /// item is a string with no parameter, and each parameter is a string or an integer, as each inner list of a signature
 /// of the profile.
@@ -185,11 +194,10 @@ impl<'a> Parser<'a> {
 
     /// Takes each next byte that `class` admits, and gives them.
     fn take(&mut self, class: impl Fn(u8) -> bool) -> &'a [u8] {
-        let from = self.at;
-        while self.peek().is_some_and(&class) {
-            self.at += 1;
-        }
-        &self.input[from..self.at]
+        let rest = &self.input[self.at..];
+        let taken = &rest[..leading(rest, class)];
+        self.at += taken.len();
+        taken
     }
 
     fn spaces(&mut self) {
@@ -259,7 +267,7 @@ impl<'a> Parser<'a> {
             b'"' => self.string(),
             b':' => {
                 self.at += 1;
-                let text = self.take(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='));
+                let text = self.take(|byte| byte.is_ascii_alphanumeric() | b"+/=".contains(&byte));
                 self.eat(b':').ok_or(Malformed)?;
                 Ok(Bare::Bytes(text))
             }

@@ -250,7 +250,8 @@ checks](verification.md#bound-the-signature-checks) gives.
    must be the text of the issuer, and `aud` must name the text of the audience. Before the signature check, the
    protected `kid` must name a key of the profile, or the artifact refuses with `cose::Error::KeyId`. The previous
    key counts only while `now.latest()` is before its end. The signature check of the named key comes last of these
-   checks.
+   checks. The key does it one time for each credential ([Check an artifact
+   again](verification.md#check-an-artifact-again)).
 3. The artifact must have the exact form of [The format](#the-format): the tag 18, the protected bucket of the
    named key, and an empty unprotected bucket. Else it refuses with `Error::Form`.
 4. The claims must be the claims of this format: `iat`, `cti`, the subject, and the purpose. An agent must have

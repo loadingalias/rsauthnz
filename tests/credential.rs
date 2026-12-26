@@ -328,6 +328,33 @@ fn a_credential_for_one_audience_refuses_at_another_audience() {
     );
 }
 
+/// Contract: the issuer key does the signature check of a credential once. The same credential past its end refuses with
+/// no check, and the same content under another signature still costs a check that refuses.
+#[test]
+fn a_repeated_credential_costs_no_signature_check_and_keeps_each_other_check() {
+    let issuer = Custody::new(Algorithm::MlDsa65EcdsaP256, 1);
+    let claims = claims("build-api");
+    let credential = issue(&issuer, &claims, Some(&Custody::new(Algorithm::MlDsa65EcdsaP256, 2)));
+    let mut changed = credential.clone();
+    // The last byte of a credential is a byte of its signature.
+    *changed.last_mut().expect("a signature") ^= 1;
+    let profile = profile(&issuer, &claims);
+    let verify = |credential: &[u8], now| {
+        let mut budget = budget();
+        let refusal = profile.verify(credential, now, &mut budget).err();
+        (refusal, budget.remaining())
+    };
+    assert_eq!(verify(&credential, now()), (None, 0));
+    assert_eq!(verify(&credential, now()), (None, 2));
+    for _ in 0..2 {
+        assert_eq!(verify(&changed, now()), (Some(Error::Cose(cose::Error::Signature)), 0));
+    }
+    assert_eq!(
+        verify(&credential, reading(1_800_003_600)),
+        (Some(Error::Cose(cose::Error::Expired)), 2)
+    );
+}
+
 #[test]
 fn an_artifact_of_one_purpose_refuses_for_another_purpose_of_the_same_issuer_key() {
     let issuer = Custody::new(Algorithm::MlDsa65Ed25519, 1);

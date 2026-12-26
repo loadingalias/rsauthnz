@@ -86,17 +86,21 @@ in an ordered map, with a SHA-256 digest as its key. The bar is no loss, except 
 | Cell | Timed work | Floor | Risk |
 | --- | --- | --- | --- |
 | `native-request` | The check of a request on a TLS connection that the agent proved its key on: the session, the grant, and the policy | The work of an access token with a DPoP proof: two ES256 checks and one digest | The floor is the work of another protocol. A win shows the value of the protocol, not of a primitive |
-| `signed-request` | The check of a signed request: the credential, the signature, the replay record, the grant, and the policy | Two checks of ML-DSA-65 + ECDSA P-256, and one record | The request has no body. A body adds its digest |
-| `signature-ed25519` | The credential and the signature of a request with Ed25519 keys, with no store | Two Ed25519 checks | The default algorithm is a composite. This cell exists to compare with the public record |
-| `bearer-request` | The check of a request with an access token: the token, the grant, and the policy | One check of ML-DSA-65 + ECDSA P-256 | A bearer token proves no key, so the cell does not compare with `native-request` |
+| `signed-request` | The check of a signed request: the credential, the signature, the replay record, the grant, and the policy | One check of ML-DSA-65 + ECDSA P-256, and one record | The request has no body. A body adds its digest |
+| `signature-ed25519` | The credential and the signature of a request with Ed25519 keys, with no store | One Ed25519 check | The default algorithm is a composite. This cell exists to compare with the public record |
+| `bearer-request` | The check of a request with an access token: the token, the grant, and the policy | One RS256 check, as a library that checks each token does it | The floor is the work of another design. A bearer token proves no key, so the cell does not compare with `native-request` |
 | `memory-grant` | The memory of one agent with its grant, and each record of its enrollment | The bytes of the records, and 64 bytes for each one | As for `memory-session` |
+
+Each request of a cell has the same credential or token, as the requests of one agent have. So its signature check ran
+before the measurement ([Check an artifact again](verification.md#check-an-artifact-again)). The next cells give the time
+of a first use.
 
 ### Credentials, tokens, and trust
 
 | Cell | Timed work | Floor | Risk |
 | --- | --- | --- | --- |
-| `credential-ed25519`, `credential-ml-dsa-65`, `credential-composite` | The check of a credential: signature, issuer, audience, purpose, times, and the permission of its subject. It proves no key | One signature check with the same key and bytes | rscrypto makes the matrix of an ML-DSA key again for each check, on both sides |
-| `jwt-es256`, `jwt-rs256` | The check of a JWT access token: type, issuer, audience, times, and signature | One signature check with the same key and bytes | The token is short. A long list of claims adds parse time |
+| `credential-ed25519`, `credential-ml-dsa-65`, `credential-composite` | The first check of a credential: signature, issuer, audience, purpose, times, and the permission of its subject. It proves no key | One signature check with the same key and bytes | rscrypto makes the matrix of an ML-DSA key again for each check, on both sides |
+| `jwt-es256`, `jwt-rs256` | The first check of a JWT access token: type, issuer, audience, times, and signature | One signature check with the same key and bytes | The token is short. A long list of claims adds parse time |
 | `trust-refresh` | The refresh of a remote verifier: the snapshot, its signature, and the install | One check of ML-DSA-65 + ECDSA P-256 | The snapshot has one agent. More records add parse time |
 
 ### Refusals

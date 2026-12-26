@@ -773,7 +773,8 @@ impl Profile {
     }
 
     /// Verifies the credential or receipt `artifact` at the physical time `now`. The signature check charges `budget`,
-    /// the budget of the artifact.
+    /// the budget of the artifact. The issuer key remembers it ([`TrustedKey`]), so the next check of the same bytes
+    /// does each check below with no signature check.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
@@ -803,7 +804,7 @@ impl Profile {
             return Err(Error::Size);
         }
         let (mut until, mut payload, mut signed, mut signer) = (None, &[][..], [0; 32], [0; 32]);
-        let verified = self.cose.verify_by::<Error>(artifact, now, budget, |sign1| {
+        let verified = self.cose.verify_by::<Error>(artifact, now, |sign1| {
             let Some(Value::Bytes(kid)) = sign1.protected().get(4) else {
                 return Err(cose::Error::KeyId.into());
             };
@@ -820,8 +821,9 @@ impl Profile {
             envelope(artifact, sign1, key, Some(key.kid()))?;
             signer = *key.kid();
             payload = sign1.payload();
-            signed = crypto::sha256(&cose::to_be_signed(sign1.protected_bytes(), payload));
-            Ok(key)
+            let message = cose::to_be_signed(sign1.protected_bytes(), payload);
+            signed = key.verify_once(&message, sign1.signature(), budget)?;
+            Ok(())
         })?;
         let cose::Claims {
             sub: None,

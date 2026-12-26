@@ -313,7 +313,8 @@ impl Profile {
     /// Checks the JWS `token` in the compact serialization, and gives its header and its payload. The token has at
     /// most [`TOKEN_BYTES_MAX`] bytes.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, after the checks of the header.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, after the checks of the header. A key
+    /// does it one time for each token of [`Kind::Access`] and [`Kind::Svid`] ([`TrustedKey`]).
     ///
     /// # Errors
     ///
@@ -368,12 +369,17 @@ impl Profile {
             None => self.keys.first().filter(|_| self.keys.len() == 1),
         };
         let (_, key) = key.ok_or(Error::Key)?;
-        let signature = base64url(signature.as_bytes())?;
-        key.verify(input.as_bytes(), &signature, &mut SignatureBudget::new(&self.limits))
-            .map_err(|error| match error {
-                crate::cose::Error::Limit(_) => Error::Limit,
-                _ => Error::Signature,
-            })?;
+        let (input, signature) = (input.as_bytes(), base64url(signature.as_bytes())?);
+        let budget = &mut SignatureBudget::new(&self.limits);
+        let verified = match self.kind {
+            Kind::Access | Kind::Svid => key.verify_once(input, &signature, budget).map(drop),
+            // An ID token arrives once.
+            Kind::Jwt => key.verify(input, &signature, budget),
+        };
+        verified.map_err(|error| match error {
+            crate::cose::Error::Limit(_) => Error::Limit,
+            _ => Error::Signature,
+        })?;
         Ok(Jws {
             kid: kid.map(String::into_boxed_str),
             typ: typ.map(text).transpose()?.map(String::into_boxed_str),

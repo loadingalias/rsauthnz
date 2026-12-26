@@ -182,18 +182,16 @@ impl Profile {
         now: Reading,
         budget: &mut SignatureBudget,
     ) -> Result<Verified<'a, '_>, Error> {
-        self.verify_by(artifact, now, budget, |_| Ok(&self.key))
+        self.verify_by(artifact, now, |sign1| sign1.verify(&self.key, budget).map(drop))
     }
 
-    /// Verifies `artifact` as [`Self::verify`] does, with the key that `key` selects from the decoded `COSE_Sign1` in
-    /// place of the key of the profile. The selection can also refuse the form of the `COSE_Sign1`. The selected key
-    /// must have the algorithm of the profile, so a header never selects an algorithm.
-    pub(crate) fn verify_by<'a, 'k, E: From<Error>>(
+    /// Verifies `artifact` as [`Self::verify`] does, with `check` in place of the signature check. `check` selects a
+    /// key of the algorithm of the profile, and it can also refuse the form of the `COSE_Sign1`.
+    pub(crate) fn verify_by<'a, E: From<Error>>(
         &self,
         artifact: &'a [u8],
         now: Reading,
-        budget: &mut SignatureBudget,
-        key: impl FnOnce(&Sign1<'a>) -> Result<&'k TrustedKey, E>,
+        check: impl FnOnce(&Sign1<'a>) -> Result<(), E>,
     ) -> Result<Verified<'a, '_>, E> {
         let value = match cbor::decode(artifact, self.limits).map_err(Error::from)? {
             Value::Tag(CWT_TAG, item) => *item,
@@ -209,12 +207,7 @@ impl Profile {
         }
         let expires = claims.exp.ok_or(Error::NoExpiry)?;
         validity(claims.nbf, expires, now)?;
-        let key = key(&sign1)?;
-        assert!(
-            key.algorithm() == self.key.algorithm(),
-            "each key that a selection gives has the algorithm of the profile"
-        );
-        sign1.verify(key, budget)?;
+        check(&sign1)?;
         Ok(Verified {
             artifact,
             profile: self,

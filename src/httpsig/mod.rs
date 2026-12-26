@@ -361,8 +361,8 @@ impl Profile {
     ///
     /// A replayed signature verifies again until its `expires`. Its replay insert refuses it.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One SHA-256 digest of the body, and two signature checks:
-    /// the credential and the request, each with its own budget of [`Limits::signature_checks`].
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One SHA-256 digest of the body, the signature check of the
+    /// request, and that of the credential at its first use, each with its own budget of [`Limits::signature_checks`].
     ///
     /// [`Method::KeyPossession`]: crate::evidence::Method::KeyPossession
     ///
@@ -600,8 +600,8 @@ fn base(
             _ => {
                 let name = core::str::from_utf8(name).map_err(|_| Error::Components)?;
                 let value = combined(request.fields, name).ok_or(Error::Components)?;
-                let visible = value.iter().all(|&byte| byte == b'\t' || (b' '..=b'~').contains(&byte));
-                (visible && value.len() <= limits.bytes).ok_or(Error::Value)?;
+                let visible = sf::leading(&value, |byte| (byte == b'\t') | (b' '..=b'~').contains(&byte));
+                (visible == value.len() && visible <= limits.bytes).ok_or(Error::Value)?;
                 value
             }
         };

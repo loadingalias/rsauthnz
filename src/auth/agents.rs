@@ -578,8 +578,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The evidence of the client agent of the bearer bridge with the access token `token`, for [`Auth::agent`]. The
     /// token names the audience of the site.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check, and after an unknown `kid` at most one
-    /// keyed lookup.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check at the first use of the token, and after
+    /// an unknown `kid` at most one keyed lookup.
     ///
     /// # Errors
     ///
@@ -639,8 +639,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// Bound the credential to [`credential::MAX_BYTES`](crate::credential::MAX_BYTES) and the proof to
     /// [`PROOF_BYTES_MAX`](crate::session_binding::PROOF_BYTES_MAX) before you read them from the connection.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two signature checks and one exporter call, and after an
-    /// unknown `kid` at most one keyed lookup.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The signature check of the proof, that of the credential at
+    /// its first use, and one exporter call. After an unknown `kid`, at most one keyed lookup.
     ///
     /// # Errors
     ///

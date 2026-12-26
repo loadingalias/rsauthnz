@@ -125,6 +125,21 @@ Each check charges its cost before its signature work: two checks for a composit
 other profile. If the budget has less, the check refuses with `Error::Limit(Limit::SignatureChecks)`. It charges
 nothing, and it does no signature work. `remaining()` gives the checks that are left.
 
+## Check an artifact again
+
+A holder presents the same credential or access token with each request. A `TrustedKey` remembers each one that it
+verified, so the next check of the same bytes does no signature work and charges nothing. The other checks still run at
+each use: the times, the audience, the purpose, the end of the key, and the current state of the store.
+
+- `credential::Profile::verify` remembers credentials. `jose::Profile::verify` remembers tokens of `Kind::Access` and
+  `Kind::Svid`. A signature that serves once, such as a proof, a signed request, or an ID token, does not enter.
+- `Auth` keeps its keys, so its checks need no work of yours. For your own profiles, make one `TrustedKey` for each
+  issuer key, and clone it into each profile: the clones share the memory. A key from another call of
+  `TrustedKey::new` starts with no memory.
+- The memory has the SHA-256 digests of the last 16,384 to 32,768 credentials and tokens, in at most 2 MiB for each
+  key. An older one costs its signature check again.
+- Only a signature that verified enters. A forged artifact costs its check each time and takes no room.
+
 ## Use the evidence
 
 `Verified` is the evidence of one verified CWT:
