@@ -1,4 +1,4 @@
-// The guide "Use the browser adapter" gives the route and the answer of each call, and if it needs a recent sign-in.
+// The guide "Call the site from a page" gives the answer of each call, and if it needs a recent sign-in.
 
 /** Follow `recovery`. For "check", load the current state. Never repeat the request.
  * `status` is 0 without a response. `type` is the optional problem URI. */

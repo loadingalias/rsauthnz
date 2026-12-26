@@ -116,7 +116,7 @@
 
 use core::time::Duration;
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
-use http::{Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use rsauthnz::account::{self, Account, Activity, Name};
 use rsauthnz::auth::Auth;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
@@ -124,7 +124,8 @@ use rsauthnz::client::Client;
 use rsauthnz::evidence::Backup;
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::recovery::Code;
-use rsauthnz::session::{Access, Issued, Session};
+use rsauthnz::session::assertion::Checked;
+use rsauthnz::session::{self, Access, Issued, Session};
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::{Key, Recovery};
 use rscodec::base64::Profile::Url;
@@ -346,6 +347,21 @@ impl<S: Store + Journal + Clone> Routes<S> {
             Err(_) => Err(Problem::SignedOut(SESSION)),
         };
         async move { self.auth.session(&identifier?).await.map_err(Problem::from) }
+    }
+
+    /// The checked assertion of the request of a browser with the fields `headers`, for a route of the application that
+    /// needs no store read. An ended session serves here until the end of its last assertion. Call it before any effect
+    /// of the request.
+    ///
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The keys of [`Auth::assertion_keys`] and one MAC.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Site::assertion`].
+    pub fn assertion(&self, headers: &HeaderMap) -> Result<Checked, Problem> {
+        let now = self.auth.now();
+        let keys = self.auth.assertion_keys(now).map_err(session::Error::Time)?;
+        self.site.assertion(headers, &keys, now)
     }
 
     async fn sign_up_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {

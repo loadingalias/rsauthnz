@@ -1,9 +1,8 @@
 //! A web application on axum that mounts `rsauthnz-http`: a sign-up with a passkey, the sign-in, the names, the
-//! passkeys, and the sessions of an account, an invitation of a new account, and recovery with a code. It builds one
-//! [`Auth`] on a store of the storage contract, and serves its route set ([`Routes`]): the sign-up, the sign-in, the
-//! sign-out, and the sessions. Its own routes serve the account page, the passkeys, the names, the invitations,
-//! recovery, and the CLI on the same `Auth`. The binaries use the memory binding of `rsauthnz-conformance`, so a restart
-//! loses each account.
+//! passkeys, and the sessions of an account, an invitation of a new account, recovery with a code, and the approval of a
+//! CLI and of an agent. It builds one [`Auth`] on a store of the storage contract, and serves its route set ([`Routes`]).
+//! Its own routes serve the pages and the status call of a CLI. The binaries use the memory binding of
+//! `rsauthnz-conformance`, so a restart loses each account.
 //!
 //! [`router`] gives the routes. Each route reads the body within [`BODY_BYTES_MAX`]. A read takes no lock. A commit
 //! takes one of the [`DRIVERS`] drivers of the `Auth`, and a request that finds no free driver waits in a queue of

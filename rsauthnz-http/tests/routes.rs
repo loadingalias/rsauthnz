@@ -410,12 +410,9 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     assert!(set.starts_with("__Secure-assertion=") && set.ends_with("; Domain=app.example"));
     let mut headers = http::HeaderMap::new();
     headers.insert("cookie", set.split_once(';').unwrap().0.parse().unwrap());
-    assert_eq!(
-        domain_site.assertion(&headers, &keys(&site), now()).unwrap().family,
-        checked.family
-    );
+    assert_eq!(shared.assertion(&headers).unwrap().family, checked.family);
     assert!(matches!(
-        site.routes.site().assertion(&headers, &keys(&site), now()),
+        site.routes.assertion(&headers),
         Err(rsauthnz_http::Problem::RefreshAssertion)
     ));
     assert!(matches!(
