@@ -48,7 +48,7 @@ use rsauthnz::session::Access;
 use rsauthnz::store::driver::Driver;
 use rsauthnz::store::{Capacity, Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::OperationId;
+use rsauthnz::transition::{OperationId, Recover as _, Recovery};
 use rsauthnz_conformance::memory::{self, Memory, Schedule};
 use rsauthnz_conformance::suite::Subject as _;
 use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
@@ -1112,8 +1112,8 @@ fn access(site: &Site, browser: &Browser) -> Access {
 }
 
 /// Contract: a person whom the policy permits retires Ed25519 through the `Auth` of the site. The session of an Ed25519
-/// sign-in then signs out, and the account page of an ES256 session names the retirement. A retirement outside the
-/// permit of the policy refuses.
+/// sign-in then signs out, and the account page of an ES256 session names the retirement. After a sign-in that is older
+/// than the maximum age of the permit, the person verifies again.
 #[test]
 fn a_retirement_through_auth_signs_out_the_sessions_of_its_algorithm() {
     let site = Site::new("retire");
@@ -1142,7 +1142,7 @@ fn a_retirement_through_auth_signs_out_the_sessions_of_its_algorithm() {
         compromise: None,
     };
     let refused = ready(site.routes.auth().retire(&access(&site, &bob), p256));
-    assert!(matches!(refused, Err(auth::Error::Authorization(_))), "{refused:?}");
+    assert_eq!(refused.map_err(|error| error.recovery()), Err(Recovery::Verify));
 }
 
 /// Contract: an OAuth client that the owner approves on the consent page gets a token that the site checks. The

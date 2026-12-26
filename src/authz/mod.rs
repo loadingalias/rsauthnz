@@ -315,17 +315,19 @@ pub struct Stated {
 }
 
 impl Stated {
-    /// The deadline of a scope of `permit` under this authentication: the earlier of the end of the permit and the end
-    /// of its maximum age. With no time of the authentication, only a permit with no maximum age has one.
-    fn deadline(self, permit: &Permit) -> Result<Duration, Refusal> {
+    /// The deadline of a scope of `permit` under this authentication at `now`: the earlier of the end of the permit and
+    /// the end of its maximum age. With no time of the authentication, only a permit with no maximum age has one.
+    fn deadline(self, permit: &Permit, now: Reading) -> Result<Duration, Refusal> {
         let requires = permit.requires;
-        let met = (self.user_verified || !requires.user_verified)
-            && (self.phishing_resistant || !requires.phishing_resistant)
-            && (self.authenticated.is_some() || requires.max_age == Duration::MAX);
-        met.ok_or(Refusal::Requirements)?;
         // A sum past the last representable time is no bound, so the end of the permit is the deadline.
         let aged = self.authenticated.and_then(|at| at.checked_add(requires.max_age));
-        Ok(aged.map_or(permit.expires, |end| end.min(permit.expires)))
+        let aged = aged.unwrap_or(Duration::MAX);
+        let met = (self.user_verified || !requires.user_verified)
+            && (self.phishing_resistant || !requires.phishing_resistant)
+            && (self.authenticated.is_some() || requires.max_age == Duration::MAX)
+            && now.latest()? < aged;
+        met.ok_or(Refusal::Requirements)?;
+        Ok(aged.min(permit.expires))
     }
 }
 
@@ -351,18 +353,23 @@ pub async fn evaluate<S: Store>(
     }
     let ([], decision) = step::decide(store, policy, request, []).await?;
     let version = decision.version;
-    let (permit, deadline) = permitted(request, decision.permit, stated)?;
+    let (permit, deadline) = permitted(request, decision.permit, stated, now)?;
     Ok(current(&permit.version, version, deadline, now)?)
 }
 
-/// The permit of a decision for `request`, and its deadline under `stated`.
-fn permitted(request: &Request<'_>, permit: Option<Permit>, stated: Stated) -> Result<(Permit, Duration), Refusal> {
+/// The permit of a decision for `request`, and its deadline under `stated` at `now`.
+fn permitted(
+    request: &Request<'_>,
+    permit: Option<Permit>,
+    stated: Stated,
+    now: Reading,
+) -> Result<(Permit, Duration), Refusal> {
     let permit = permit.ok_or(Refusal::Denied)?;
     let scope = (&permit.principal, &permit.action, &permit.resource);
     if scope != (request.principal, request.action, request.resource) {
         return Err(Refusal::Scope);
     }
-    let deadline = stated.deadline(&permit)?;
+    let deadline = stated.deadline(&permit, now)?;
     Ok((permit, deadline))
 }
 
@@ -431,7 +438,7 @@ impl Checked {
             phishing_resistant: evidence.phishing_resistant(),
             authenticated: Some(evidence.time().earliest()?),
         };
-        let (permit, deadline) = permitted(request, decision.permit, stated)?;
+        let (permit, deadline) = permitted(request, decision.permit, stated, now)?;
         // The evidence of a credential gives no authority after the credential ends.
         let deadline = evidence.expires().map_or(deadline, |end| end.min(deadline));
         let checked = Self {
@@ -555,7 +562,8 @@ pub enum Refusal {
     Stale,
     /// The check cannot finish the decision of the policy.
     Undecided(Undecided),
-    /// The evidence does not meet the requirements of the permit.
+    /// The evidence does not meet the requirements of the permit, such as an authentication before its maximum age.
+    /// Authenticate again.
     Requirements,
     /// The reading permits a time at or after the deadline.
     Expired,
@@ -581,9 +589,14 @@ impl fmt::Display for Refusal {
 impl core::error::Error for Refusal {}
 
 impl Recover for Refusal {
-    /// [`Recovery::Refuse`]: each refusal refuses again until the evidence, the policy, or its records change.
+    /// The recovery of the caller: verify the user again after [`Refusal::Requirements`], and start again after
+    /// [`Refusal::Stale`]. Refuse each other request.
     fn recovery(&self) -> Recovery {
-        Recovery::Refuse
+        match self {
+            Self::Requirements => Recovery::Verify,
+            Self::Stale => Recovery::Restart,
+            _ => Recovery::Refuse,
+        }
     }
 
     fn cause(&self) -> Option<Cause> {

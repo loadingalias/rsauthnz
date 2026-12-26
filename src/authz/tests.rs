@@ -143,7 +143,7 @@ fn the_evidence_must_meet_the_requirements_and_the_deadline() {
     assert_eq!(scope.deadline(), Duration::from_secs(1_299));
     assert_eq!(
         check(&evidence, &read, &x, &policy, reading(1_298)),
-        Err(Refusal::Expired)
+        Err(Refusal::Requirements)
     );
     assert_eq!(scope.enforce(&read, &x, &policy, reading(1_298)), Err(Refusal::Expired));
 

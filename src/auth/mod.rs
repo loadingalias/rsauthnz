@@ -1864,7 +1864,7 @@ impl<E> Recover for Error<E> {
             Self::Retire(error) => error.recovery(),
             Self::Event(error) => error.recovery(),
             Self::Receipt(error) => error.recovery(),
-            Self::Authorization(_) => Recovery::Refuse,
+            Self::Authorization(error) => error.recovery(),
             Self::Bridge(error) => error.recovery(),
             Self::Signature(error) => error.recovery(),
             Self::Native(error) => error.recovery(),
