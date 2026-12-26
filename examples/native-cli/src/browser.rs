@@ -450,10 +450,12 @@ async fn status(
     let challenge: [u8; 32] = content(&response)?.try_into()?;
     let mut operation = [0; 32];
     random.fill_bytes(&mut operation);
+    // The status call has no input. The proof signs the path of its route with the input.
+    let signed = Value::Array(vec![Value::Text("/cli/status"), Value::Null]);
     let call = Call::new(
         Challenge::from_bytes(challenge),
         OperationId::new(&operation)?,
-        &Value::Text("status"),
+        &signed,
         Limits::default(),
     )?;
     let proof = prove(
@@ -474,6 +476,7 @@ async fn status(
                 Value::Bytes(&proof),
                 Value::Bytes(&challenge),
                 Value::Bytes(&operation),
+                Value::Null,
             ],
         )
         .await?;

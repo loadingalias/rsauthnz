@@ -9,8 +9,6 @@
 //! [`PENDING_MAX`] places. A request over a limit gets its refusal on the request path. [`serve`] serves the routes until
 //! its shutdown. `docs/content/web-example.md` gives the journey, the limits, and the commands.
 
-mod cli;
-
 use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -23,15 +21,18 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::routing::get;
-use http::{Request, Response};
+use http::{Request, Response, header};
 use rsauthnz::auth::{self, Admission, Auth, Budget};
 use rsauthnz::authz::{self, Permit, Requirements};
+use rsauthnz::cbor;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::id::AuthorityVersion;
+use rsauthnz::limits::Limits;
 use rsauthnz::session;
 use rsauthnz::store::{Journal, Retention, Store};
 use rsauthnz::time::Reading;
-use rsauthnz_http::{Refusal, Routes};
+use rsauthnz::transition::Recovery;
+use rsauthnz_http::{Problem, Refusal, Routes};
 use rscrypto::ChaCha20Rng;
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
@@ -140,10 +141,6 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         Ok(Self { routes })
     }
 
-    fn auth(&self) -> &Auth<S> {
-        self.routes.auth()
-    }
-
     /// The response to `request`: a route of the application, or else a route of the route set.
     pub async fn serve(&self, request: Request<Bytes>) -> Response<Vec<u8>> {
         let served = match request.uri().path() {
@@ -151,6 +148,17 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
             _ => return self.routes.serve(request).await,
         };
         served.unwrap_or_else(|problem| problem.response(self.routes.site()))
+    }
+
+    /// The status call of a CLI: the account that approved it.
+    async fn cli_status(&self, request: &Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
+        let (admitted, _) = self.routes.cli(request).await?;
+        let body = cbor::encode(&admitted.subject().to_cbor(), Limits::default());
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/cbor")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(body.map_err(|_| Problem::Recovery(Recovery::Lookup))?)
+            .map_err(|_| Problem::Recovery(Recovery::Lookup))
     }
 }
 

@@ -59,7 +59,7 @@ that fits the caller:
 | A page of your site that changes state | `site.json_change(request, bytes_max)`, or `site.check_change(request)` for a body that is not JSON |
 | A page of your site that reads | `routes.session(request)` |
 | An agent or an OAuth client | [`routes.agent(request, &action, &resource)`](grants.md#check-each-request) |
-| A CLI | `machine_json` or `machine_cbor`, and then [`auth.admit_cli`](cli.md) |
+| A CLI | [`routes.cli(request)`](cli.md#make-a-call) |
 
 ## The state change check
 

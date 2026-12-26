@@ -32,7 +32,7 @@ use rsauthnz::approval;
 use rsauthnz::auth::{self, Auth, DOCUMENT_FETCHES_MAX, DOCUMENTS_MAX, DocumentBody};
 use rsauthnz::authz::{Permit, Policy, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource as BridgeResource, Scope};
-use rsauthnz::cbor::Value;
+use rsauthnz::cbor::{self, Value};
 use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::cose::{Key, PublicKey, TrustedKey};
 use rsauthnz::credential::ProofDraft;
@@ -629,11 +629,22 @@ impl Site {
 
     /// The admission of one call of the CLI `id` with the key `key` and its credential `credential`.
     fn call(&self, id: &CliId, key: &AgentKey, credential: &[u8]) -> Result<(), auth::Error<memory::Error>> {
-        let auth = self.routes.auth();
-        let challenge = ready(auth.cli_challenge(id, &key.public))?;
+        let (call, proof) = self.cli_call(id, key, credential, &Value::Text("status"))?;
+        ready(self.routes.auth().admit_cli(credential, &proof, &call)).map(|_| ())
+    }
+
+    /// The call of the request `request` by the CLI `id`, and the proof of its key `key`.
+    fn cli_call(
+        &self,
+        id: &CliId,
+        key: &AgentKey,
+        credential: &[u8],
+        request: &Value<'_>,
+    ) -> Result<(Call, Vec<u8>), auth::Error<memory::Error>> {
+        let challenge = ready(self.routes.auth().cli_challenge(id, &key.public))?;
         let challenge = Challenge::from_bytes(challenge.try_into().expect("a challenge of 32 bytes"));
         let operation = OperationId::new(b"status").expect("an operation");
-        let call = Call::new(challenge, operation, &Value::Text("status"), Limits::default()).expect("a call");
+        let call = Call::new(challenge, operation, request, Limits::default()).expect("a call");
         let draft = ProofDraft::new(
             &key.trusted(),
             credential,
@@ -646,7 +657,7 @@ impl Site {
         let proof = draft
             .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
             .expect("a proof");
-        ready(auth.admit_cli(credential, &proof, &call)).map(|_| ())
+        Ok((call, proof))
     }
 }
 
@@ -654,6 +665,37 @@ impl Drop for Site {
     fn drop(&mut self) {
         let _removed = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Contract: the proof of a CLI call names its route and its input. The call refuses at another route and with another
+/// input, and these refusals consume nothing. Then it serves one time at its own route.
+#[test]
+fn the_call_of_a_cli_serves_once_and_only_at_the_route_that_it_names() {
+    let site = Site::new("cli-route");
+    let (browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let laptop = AgentKey::new(12);
+    let (cli, credential) = site.cli(&browser, &laptop);
+    let signed = Value::Array(vec![Value::Text("/deploy"), Value::Text("staging")]);
+    let (call, proof) = site.cli_call(&cli, &laptop, &credential, &signed).expect("a challenge");
+    let challenge = call.challenge().to_bytes();
+    let send = |path: &str, input: &str| {
+        let body = Value::Array(vec![
+            Value::Bytes(&credential),
+            Value::Bytes(&proof),
+            Value::Bytes(&challenge),
+            Value::Bytes(call.operation().as_bytes()),
+            Value::Text(input),
+        ]);
+        let request = Request::post(format!("{ORIGIN}{path}"))
+            .header("content-type", "application/cbor")
+            .body(cbor::encode(&body, Limits::default()).expect("a body"))
+            .expect("a request");
+        ready(site.routes.cli(&request)).map(|(admitted, _)| admitted.subject().clone())
+    };
+    assert!(send("/delete", "staging").is_err(), "another route");
+    assert!(send("/deploy", "production").is_err(), "another input");
+    assert_eq!(send("/deploy", "staging"), Ok(cli.account));
+    assert!(send("/deploy", "staging").is_err(), "a call serves once");
 }
 
 /// Contract: a signed request of an agent whose replay share holds only live records gets `503` with `Retry-After: 1`,

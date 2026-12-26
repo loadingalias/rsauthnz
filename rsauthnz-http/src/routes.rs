@@ -110,7 +110,8 @@
 //! [`machine_cbor`](crate::machine_cbor) and no session. The agent routes need [`Builder::issuer`](rsauthnz::auth::Builder::issuer)
 //! and [`Builder::authorization`](rsauthnz::auth::Builder::authorization), and the OAuth routes also
 //! [`Builder::bridge`](rsauthnz::auth::Builder::bridge). A route of the application checks the request of an agent with
-//! [`Routes::agent`], and consumes an approval with [`Auth::approval_consume`]. The application serves the pages
+//! [`Routes::agent`] and the call of a CLI with [`Routes::cli`], and consumes an approval with
+//! [`Auth::approval_consume`]. The application serves the pages
 //! [`AGENT_PAGE`] and [`CONSENT_PAGE`], and the approval page
 //! ([`Builder::approval_page`](rsauthnz::auth::Builder::approval_page)).
 

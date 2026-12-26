@@ -5,14 +5,16 @@ use http::Request;
 use rsauthnz::account::Account;
 use rsauthnz::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use rsauthnz::cbor::{self, Value};
+use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::credential::Serial;
 use rsauthnz::id::{Human, Id};
 use rsauthnz::limits::Limits;
+use rsauthnz::local::Admitted;
 use rsauthnz::local::enroll::{CliId, Device};
 use rsauthnz::session::Access;
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::store::{Journal, Store};
-use rsauthnz::transition::Recovery;
+use rsauthnz::transition::{OperationId, Recovery};
 use rscodec::json;
 
 use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, refuse, reply};
@@ -20,6 +22,37 @@ use crate::response::cbor as cbor_reply;
 use crate::{Problem, machine_cbor};
 
 impl<S: Store + Journal + Clone> Routes<S> {
+    /// The admission of a call of a CLI, for a route of the application, with the input of the call. The body is the
+    /// CBOR array `[credential, proof, challenge, operation, input]`, with an input of any form. The proof signs the
+    /// request `[path, input]` ([`Call::new`]), with the path of this route, so it refuses at each other route. The
+    /// commit of the admission consumes the challenge, so a call runs once.
+    ///
+    /// Give [`Admitted::next`] in the answer: it is the challenge of the next call of the CLI.
+    ///
+    /// Cost class: [`Mutate`](rsauthnz::limits::Class::Mutate). The call of [`Auth::admit_cli`].
+    ///
+    /// # Errors
+    ///
+    /// The [`Problem`] of the refusal.
+    ///
+    /// [`Auth::admit_cli`]: rsauthnz::auth::Auth::admit_cli
+    pub async fn cli<'r, B: AsRef<[u8]>>(&self, request: &'r Request<B>) -> Result<(Admitted, Value<'r>), Problem> {
+        let [
+            Value::Bytes(credential),
+            Value::Bytes(proof),
+            Value::Bytes(challenge),
+            Value::Bytes(operation),
+            value,
+        ] = input(request)?
+        else {
+            return Err(refuse());
+        };
+        let challenge = Challenge::from_bytes(challenge.try_into().map_err(|_| refuse())?);
+        let signed = Value::Array(vec![Value::Text(request.uri().path()), value.clone()]);
+        let call = Call::new(challenge, OperationId::new(operation)?, &signed, Limits::default())?;
+        Ok((self.auth.admit_cli(credential, proof, &call).await?, value))
+    }
+
     /// The CLI request of a user code, for the review of the account of the session.
     pub(super) async fn cli_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [code] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["code"])?;
