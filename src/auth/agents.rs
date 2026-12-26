@@ -926,7 +926,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         // The document comes before the driver: a fetch holds no place of the pool.
         let document = self.document(bridge, body).await??;
         let now = self.now();
-        let loaded = self.signing(now).await?;
+        let loaded = self.jwt_signing(now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let exchange = bridge
@@ -935,14 +935,14 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 body,
                 proof,
                 document.as_deref(),
-                &loaded.signer,
+                &loaded.signers(),
                 policy,
                 now,
                 random,
                 driver,
             )
             .await?;
-        self.token_of(exchange, slot, &loaded.signer, now).await
+        self.token_of(exchange, slot, now).await
     }
 
     /// The token response of the form `body` of the JWT bearer grant with an ID-JAG ([`Bridge::assert`]): the ID-JAG
@@ -960,7 +960,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let url = bridge.document_url_of(id_jag.client());
         let document = self.document_at(url).await??;
         let now = self.now();
-        let loaded = self.signing(now).await?;
+        let loaded = self.jwt_signing(now).await?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let linked = self
@@ -980,23 +980,22 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 &anchor,
                 proof,
                 document.as_deref(),
-                &loaded.signer,
+                &loaded.signers(),
                 policy,
                 now,
                 random,
                 driver,
             )
             .await?;
-        self.token_of(exchange, slot, &loaded.signer, now).await
+        self.token_of(exchange, slot, now).await
     }
 
-    /// The token of `exchange` after its commit in `slot`: custody signs the token of [`bridge::Exchange::Issue`] with
-    /// `signer`, and holds no driver of the pool while it signs. A second use commits its revocation and refuses.
+    /// The token of `exchange` after its commit in `slot`: custody signs the token of [`bridge::Exchange::Issue`], and
+    /// holds no driver of the pool while it signs. A second use commits its revocation and refuses.
     async fn token_of(
         &self,
         exchange: bridge::Exchange,
         slot: super::Slot<'_, S>,
-        signer: &crate::custody::Handle,
         now: crate::time::Reading,
     ) -> Result<Token, Error<<S as Store>::Error>> {
         let mut slot = slot;
@@ -1004,7 +1003,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             bridge::Exchange::Issue(pending) => {
                 // The signature holds no driver of the pool: a custody that waits delays no other commit of the site.
                 drop(slot);
-                let signature = self.sign(signer, &pending.to_be_signed()).await?;
+                let signature = self.sign(pending.signer(), &pending.to_be_signed()).await?;
                 let mut budget = SignatureBudget::new(&self.inner.limits);
                 let (proposal, plan, awaiting) = pending.finish(&signature, &mut budget)?;
                 let mut slot = self.take(None, now).await?;

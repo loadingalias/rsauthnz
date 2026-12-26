@@ -82,7 +82,7 @@ no action of a person. The same occurs when the custody of the destination accep
 | Key | What you do |
 | --- | --- |
 | Site secret | Restart each [backend in another process](backend.md#check-the-request-of-a-browser), so it gets the new keys. `report.ended_provider_grants` counts the grants of provider APIs that need a new consent |
-| Issuer key | Give the new public key to each verifier outside the site, such as a server that checks JWT access tokens or [checks grants offline](trust-snapshots.md#check-the-grant-of-an-agent-offline). `auth.issuer_keys()` gives the keys |
+| Issuer key | Give the new public key to each verifier that holds a copy of it, such as a server that [checks grants offline](trust-snapshots.md#check-the-grant-of-an-agent-offline). `auth.issuer_keys()` gives the keys |
 
 After a new issuer key, the credential of each CLI and agent serves until it ends. An access token of an OAuth client
 refuses, and the client asks its owner again.

@@ -45,18 +45,13 @@ async fn approval_and_disconnect_require_fresh_verification_and_the_native_cli_r
     let site = Site::at(&origin, now - age - 10);
     site.advance(10);
     let directory = site.issuer_dir.join("laptop");
-    let binding = directory.join("binding");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let observed = Arc::clone(&requests);
     let router = site.router.clone().layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
-            match request.uri().path() {
-                "/cli/finish" => observed.lock().expect("requests").push(("finish", binding.is_file())),
-                "/cli/credential" => observed
-                    .lock()
-                    .expect("requests")
-                    .push(("credential", binding.is_file())),
-                _ => {}
+            let path = request.uri().path();
+            if ["/cli/finish", "/cli/credential"].contains(&path) {
+                observed.lock().expect("requests").push(path.to_owned());
             }
             next.run(request)
         },
@@ -163,10 +158,7 @@ async fn approval_and_disconnect_require_fresh_verification_and_the_native_cli_r
     };
     let output = status().await.expect("the second process").expect("run status");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert_eq!(
-        *requests.lock().expect("requests"),
-        [("finish", true), ("credential", true)]
-    );
+    assert_eq!(*requests.lock().expect("requests"), ["/cli/finish", "/cli/credential"]);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         format!("Status admitted for {id}\n")

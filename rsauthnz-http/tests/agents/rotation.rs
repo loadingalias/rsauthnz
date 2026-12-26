@@ -40,7 +40,7 @@ impl World {
             &key,
             r#"{"resource":"test:doc-1","action":"test:doc.read"}"#,
         );
-        let token = site.bearer(&mut browser);
+        let token = site.bearer(&mut browser, MCP);
         let token = Request::get(MCP)
             .header("authorization", format!("Bearer {token}"))
             .body(Vec::new())
@@ -70,7 +70,7 @@ impl World {
     }
 
     /// The request of the agent with `credential` and a nonce of the byte `nonce` at `server`.
-    fn signed(&self, server: &Site, credential: &[u8], nonce: u8) -> Result<(), Problem> {
+    fn signed(&self, server: &Site, credential: &[u8], nonce: u8) -> Result<(), ProblemKind> {
         let request = Request::get("https://app.example/docs/doc-1")
             .body(Vec::new())
             .expect("a request");
@@ -194,10 +194,10 @@ fn an_emergency_rotation_refuses_each_unpinned_artifact_of_the_replaced_key_at_e
 
     // Each request has its own nonce, so no replay record refuses it.
     for (server, nonce) in [(&world.peer, 1), (&world.site, 9)] {
-        assert_eq!(server.agent(&world.token), Err(Problem::Recovery(Recovery::Refuse)));
+        assert_eq!(server.agent(&world.token), Err(ProblemKind::Recovery(Recovery::Refuse)));
         assert_eq!(
             world.signed(server, &world.credential, nonce),
-            Err(Problem::Recovery(Recovery::Refuse))
+            Err(ProblemKind::Recovery(Recovery::Refuse))
         );
     }
     assert_eq!(world.call(&world.peer), Ok(()), "the CLI binding pins its credential");
@@ -228,7 +228,7 @@ fn a_restore_from_before_an_emergency_rotation_keeps_the_new_key() {
     world.site.advance(60);
     assert_eq!(
         world.signed(&restored, &world.credential, 1),
-        Err(Problem::Recovery(Recovery::Refuse))
+        Err(ProblemKind::Recovery(Recovery::Refuse))
     );
     let new = world.reissue(&restored, 2);
     assert_ne!(kid(&new), kid(&world.credential));

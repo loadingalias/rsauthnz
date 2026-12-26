@@ -143,8 +143,8 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
    site cannot start again.
 4. Put a server in front that limits the connections of a client, and set the
    [limits of the site](admission.md#set-the-limits-of-an-auth).
-5. If only invited people can join, make the first account, and then call `.sign_up(SignUp::InvitationOnly)`
-   ([Issue an invitation](accounts.md#issue-an-invitation)).
+5. If only invited people can join, call `.sign_up(SignUp::InvitationOnly)`, and
+   [invite the first person](accounts.md#issue-an-invitation).
 
 If the build refuses, [`auth::Error`](../../src/auth/mod.rs) gives the cause and the correction.
 

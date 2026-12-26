@@ -32,13 +32,13 @@ use authenticator::Passkey;
 use axum::body::Bytes;
 use http::StatusCode;
 use load::{Client, Sample, percentile, records, times};
-use operation_approval::agent::{self, Agent, Answer};
+use operation_approval::agent::{Agent, Answer, Connection};
 use operation_approval::{Bank, Clock, ORIGIN, Payment, PaymentId};
 use rsauthnz::approval::{OWNER_PENDING_MAX, PENDING_MAX};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
-use support::{Owner, WEEK, member, payments};
+use support::{ANSWER_TIMEOUT, Owner, WEEK, member, payments};
 
 /// The most time of the 99th percentile of a refusal over the share, and of an approval of another owner during a
 /// flood. Each run declares its bound before it starts.
@@ -181,8 +181,8 @@ impl World {
         let grant = payments(host.seconds() + 4 * WEEK, 50_000, 10_000);
         let (address, clock) = (host.address, &host.clock);
         let attacker_directory = host.directory.join("attacker");
-        let attacker_agent = attacker.pair(&router, address, &attacker_directory, 3, Arc::clone(clock), &grant);
-        let mut attacker_agent = attacker_agent.await;
+        let attacker_agent = attacker.pair(&router, address, &attacker_directory, Arc::clone(clock), &grant);
+        let attacker_agent = attacker_agent.await;
         // An owner holds at most `OWNER_PENDING_MAX` pending instances, and an agent at most `PENDING_MAX`, so each
         // tenant owner pairs one agent for each `PENDING_MAX` of its instances.
         let mut tenants = Vec::with_capacity(instances.div_ceil(OWNER_PENDING_MAX));
@@ -194,8 +194,7 @@ impl World {
         for index in 0..instances.div_ceil(PENDING_MAX) {
             let tenant = &mut tenants[index * PENDING_MAX / OWNER_PENDING_MAX];
             let directory = host.directory.join(format!("tenant-agent-{index}"));
-            let seed = 40 + u8::try_from(index).expect("at most 215 agents of the tenants");
-            let agent = tenant.pair(&router, address, &directory, seed, Arc::clone(clock), &grant);
+            let agent = tenant.pair(&router, address, &directory, Arc::clone(clock), &grant);
             tenant_agents.push(agent.await);
         }
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
@@ -375,21 +374,21 @@ async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit()
     let directory = host.directory.join("agent");
     // A budget that the run cannot spend, and a threshold over each payment.
     let grant = payments(host.seconds() + 4 * WEEK, 1_000_000_000, 10_000);
-    let first = owner.pair(&router, host.address, &directory, 2, Arc::clone(&host.clock), &grant);
+    let first = owner.pair(&router, host.address, &directory, Arc::clone(&host.clock), &grant);
     let mut payers = vec![first.await];
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     host.advance(60);
     // Each other process of the agent has the key and the identity in the directory of the agent, and its own
     // connection.
-    for seed in 3..2 + PAYERS {
-        let client = agent::Client::connect(host.address).await.expect("a connection");
-        let random = ChaCha20Rng::from_seed([seed; 32]);
-        let payer = Agent::open(&directory, client, random, Arc::clone(&host.clock));
-        payers.push(payer.await.expect("a process of the agent"));
+    for _ in 1..PAYERS {
+        let connection = Connection::connect(host.address, ANSWER_TIMEOUT).await;
+        let connection = connection.expect("a connection");
+        let payer = Agent::open(&directory, connection, Arc::clone(&host.clock)).await;
+        payers.push(payer.expect("a process of the agent"));
     }
     // Each process takes its credential with one payment before the load.
     let mut random = ChaCha20Rng::from_seed([0; 32]);
-    for payer in &mut payers {
+    for payer in &payers {
         let payment = Payment::new(PaymentId::draw(&mut random), "1.00", PAYEE).expect("a payment");
         let answer = payer.pay(&payment, None).await.expect("an answer");
         assert!(matches!(answer, Answer::Paid(_)), "{answer:?}");
@@ -400,7 +399,7 @@ async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit()
     // one agent that works in parallel do. Each payment starts at its planned time, also when an earlier answer is late,
     // and its time counts from that plan.
     let start = tokio::time::Instant::now();
-    let runs = payers.into_iter().zip(0..PAYERS).map(|(mut payer, index)| {
+    let runs = payers.into_iter().zip(0..PAYERS).map(|(payer, index)| {
         tokio::spawn(async move {
             let mut random = ChaCha20Rng::from_seed([100 + index; 32]);
             let mut samples: Vec<Sample> = Vec::with_capacity(usize::try_from(PAYMENTS).expect("a small count"));

@@ -77,7 +77,7 @@ if released {
 }
 ```
 
-`Problem::Recovery(Recovery::Lookup)` means that no complete answer came. The `Auth` can have committed the call:
+A `Problem` of the kind `ProblemKind::Recovery(Recovery::Lookup)` means that no complete answer came. The `Auth` can have committed the call:
 
 - After a `capture` or a `void`, make the same call again. It gives the first outcome.
 - After a `hold`, call `backend.hold_outcome(&operation).await?`. With `None`, the hold can still arrive. Ask the agent for a
@@ -85,7 +85,7 @@ if released {
 
 ## Answer a problem
 
-Each method gives a `Problem`, and `problem.response(&site)` is the answer to your caller. `Problem::Backend` is the one that
+Each method gives a `Problem`, and `problem.response(&site)` is the answer to your caller. `ProblemKind::Backend` is the one that
 you correct: the `Auth` refuses the credential, the key, or the clock of the backend. Log it. Its caller gets `503`.
 
 A browser with no current assertion gets `401` with `{"recovery":"refresh"}`. The [browser adapter](browser-adapter.md)

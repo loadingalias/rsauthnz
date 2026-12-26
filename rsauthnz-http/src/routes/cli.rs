@@ -17,7 +17,7 @@ use rscodec::json;
 
 use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, refuse, reply};
 use crate::response::cbor as cbor_reply;
-use crate::{Problem, machine_cbor};
+use crate::{Problem, ProblemKind, machine_cbor};
 
 impl<S: Store + Journal + Clone> Routes<S> {
     /// The admission of a call of a CLI, for a route of the application, with the input of the call. The body is the
@@ -76,7 +76,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [code, reviewed] = fields(body, ["code", "accountId"])?;
         let code = UserCode::parse(&code)?;
         let (access, account) = self.session(request).await?;
-        (account.account().to_string() == *reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
+        (account.account().to_string() == *reviewed).ok_or(ProblemKind::Recovery(Recovery::Restart))?;
         match self.auth.cli_approve(&access, &code).await? {
             None => Ok(done()),
             Some(redirect) => reply(|place| place.object(|out| out.member("redirect").str(&redirect))),
@@ -204,8 +204,10 @@ pub(super) fn input<const N: usize, B: AsRef<[u8]>>(request: &Request<B>) -> Res
 
 /// The CBOR answer `value`. A route writes it after its commit, so a refused encode gives [`Recovery::Lookup`].
 pub(super) fn output(value: &Value<'_>) -> Answer {
-    let body = cbor::encode(value, Limits::default()).map_err(|_| Problem::Recovery(Recovery::Lookup))?;
-    Ok(cbor_reply(body))
+    let body = cbor::encode(value, Limits::default());
+    Ok(cbor_reply(body.map_err(|error| {
+        Problem::new(ProblemKind::Recovery(Recovery::Lookup), error)
+    })?))
 }
 
 fn device(bytes: &[u8]) -> Result<DeviceCode, Problem> {

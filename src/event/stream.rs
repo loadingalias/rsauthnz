@@ -13,6 +13,7 @@ use crate::bridge::https;
 use crate::cbor::{self, Value};
 use crate::crypto::Algorithm;
 use crate::id::{AuthorityVersion, Id, Workload};
+use crate::jose;
 use crate::limits::Limits;
 use crate::seal::SiteSeal;
 use crate::store::{Kind, Record};
@@ -59,12 +60,8 @@ impl Receiver {
 
     /// Checks the values of the application.
     pub(crate) fn check(&self) -> Result<(), Error> {
-        let algorithm = matches!(
-            self.algorithm,
-            Algorithm::MlDsa65EcdsaP256 | Algorithm::MlDsa65 | Algorithm::Es256 | Algorithm::Ed25519
-        );
         let push = self.push.as_deref().is_none_or(https);
-        (algorithm && push && self.actor().is_ok()).ok_or(Error::Receiver)
+        (jose::signs(self.algorithm) && push && self.actor().is_ok()).ok_or(Error::Receiver)
     }
 
     /// The key of its stream record.

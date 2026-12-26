@@ -8,8 +8,8 @@
 //! the nonce of the agent, so a second send after a lost response is the same operation.
 //!
 //! The owner reviews the request ([`Approvals::asked`]) and approves it, or a narrower grant, as each grant is issued:
-//! with a fresh user verification ([`Approvals::grant_asked`]). The grant keeps only what the owner holds now. The
-//! commit of the approval issues the grant and ends the request and its slots. The owner can deny the request as an
+//! with a fresh user verification ([`Approvals::grant_asked`]). The grant keeps only what the owner holds now, and the
+//! allowance of the grant that it replaces. The commit of the approval issues the grant and ends the request and its slots. The owner can deny the request as an
 //! approval instance ([`Approvals::deny`]). The agent reads the outcome with [`Approvals::ask_status`].
 
 use alloc::boxed::Box;
@@ -31,8 +31,8 @@ use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
 use crate::credential;
 use crate::crypto::Algorithm;
 use crate::event::Type;
-use crate::grant::{self, Draft, Grant, Permission, parse_permissions, permissions_form};
-use crate::id::{Agent, Audience, Authority, Human, Id, Principal};
+use crate::grant::{self, Allowance, Draft, Grant, Permission, parse_permissions, permissions_form};
+use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::{Limits, SignatureBudget};
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Record, Store};
@@ -106,6 +106,9 @@ pub struct Asked {
     pub permissions: Vec<Permission>,
     /// The end of the grant that the agent asks for, as the time since the Unix epoch in whole seconds.
     pub deadline: Duration,
+    /// What the current grant of the agent lets it give child agents, which the approval keeps. Only
+    /// [`Approvals::asked`] reads it, so it is `None` in the answer of [`Approvals::ask`] and in a list.
+    pub allowance: Option<Allowance>,
     /// Why the agent asks.
     pub reason: String,
     /// The end of the request, as the time since the Unix epoch in whole seconds.
@@ -115,14 +118,14 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// The grant that the agent asks for.
+    /// The grant that the agent asks for, with the allowance that the agent has now.
     #[must_use]
     pub fn draft(&self) -> Draft<'_> {
         Draft {
             audiences: &self.audiences,
             permissions: &self.permissions,
             deadline: self.deadline,
-            allowance: None,
+            allowance: self.allowance,
         }
     }
 
@@ -186,6 +189,7 @@ impl Asked {
                 .collect::<Option<_>>()?,
             permissions: parse_permissions(permissions)?,
             deadline: Duration::from_secs(*deadline),
+            allowance: None,
             reason: (*reason).into(),
             expires: Duration::from_secs(*expires),
             slot: slot_of(*slot)?,
@@ -296,6 +300,7 @@ impl Approvals {
             audiences: ask.draft.audiences.to_vec(),
             permissions: ask.draft.permissions.to_vec(),
             deadline,
+            allowance: None,
             reason: ask.reason.into(),
             expires,
             slot,
@@ -319,31 +324,31 @@ impl Approvals {
 
     /// The pending grant request `id` at `now`, for the review of its owner.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed reads.
     ///
     /// # Errors
     ///
     /// [`Error::Instance`] if the store holds no pending grant request `id`, also after its approval.
     /// [`Error::Denied`] if its owner denied it, [`Error::Expired`] at or after its end, [`Error::Record`] for a record
-    /// with no valid form, [`Error::Time`] for a reading with no bound, and [`Failure::Store`] if the read fails.
+    /// with no valid form, [`Error::Time`] for a reading with no bound, and [`Failure::Store`] if a read fails.
     pub async fn asked<S: Store>(
         &self,
         store: &mut S,
         id: &InstanceId,
         now: Reading,
     ) -> Result<Asked, Failure<S::Error>> {
-        let record = store.read(&self.key(id)).await.map_err(Failure::Store)?;
-        Ok(self.pending_ask(id, record.as_ref(), now)?)
+        Ok(self.held_ask(store, id, now).await?.0)
     }
 
     /// Proposes the approval of the grant request `id` by its owner, the account of `fresh`, as the grant `draft`, or
     /// as the request with no `draft`. `draft` names no audience and no permission that the request does not name, and
-    /// no later deadline. The proposal of [`Grants::issue`](grant::Grants::issue) issues the grant, so it keeps only
-    /// what the owner holds now. It also reads the request and its slots at their versions, ends the slots, and writes
+    /// no later deadline. The grant keeps the allowance that the agent has now, unless `draft` has one: its children end, as after
+    /// each change of a grant, and the agent can enroll them again. The proposal of
+    /// [`Grants::issue`](grant::Grants::issue) issues the grant, so it keeps only what the owner holds now. It also reads the request and its slots at their versions, ends the slots, and writes
     /// the approval at the key of the request until its end. So an approval and a denial of one request commit at
     /// most once together. Show the [`Grant`] after the accepted commit.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read, and the reads of
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed reads, and the reads of
     /// [`Grants::issue`](grant::Grants::issue).
     ///
     /// # Errors
@@ -366,21 +371,21 @@ impl Approvals {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Grant), Failure<S::Error>> {
-        let key = self.key(id);
-        let record = store.read(&key).await.map_err(Failure::Store)?;
-        let asked = self.pending_ask(id, record.as_ref(), now)?;
+        let (asked, version, held) = self.held_ask(store, id, now).await?;
         (asked.owner == *fresh.account()).ok_or(Error::Owner)?;
         let asks = asked.draft();
-        let draft = draft.unwrap_or(&asks);
-        grant::within(draft, &asks).ok_or(Error::Wider)?;
+        let mut draft = *draft.unwrap_or(&asks);
+        grant::within(&draft, &asks).ok_or(Error::Wider)?;
+        draft.allowance = draft.allowance.or(asked.allowance);
         let issue = self
             .grants
-            .issue(store, fresh, &asked.agent, draft, policy, now, random, driver);
+            .issue(store, fresh, &asked.agent, &draft, policy, now, random, driver);
         let (mut proposal, plan, grant) = issue.await?;
-        let record = record.ok_or(Error::Instance)?;
+        // A change of the allowance between the two reads refuses here.
+        proposal.read(held)?;
         let granted = cbor::form([Value::Text(GRANTED_FORM), Value::Bytes(id.as_bytes())]);
-        let version = self.version(2, &granted);
-        proposal.write(key, Some(&record.version), version, Some(asked.expires), granted)?;
+        let next = self.version(2, &granted);
+        proposal.write(self.key(id), Some(&version), next, Some(asked.expires), granted)?;
         for (slot, version, _) in self.slots(id, asked.holder()) {
             proposal.end(slot, version)?;
         }
@@ -418,7 +423,27 @@ impl Approvals {
         Ok(Status::Pending)
     }
 
-    /// The pending grant request `id` of the record `record` at `now`.
+    /// The pending grant request `id` at `now` with the allowance of the current grant of its agent, the version of its
+    /// record, and the read of that grant.
+    async fn held_ask<S: Store>(
+        &self,
+        store: &mut S,
+        id: &InstanceId,
+        now: Reading,
+    ) -> Result<(Asked, AuthorityVersion, Dependency), Failure<S::Error>> {
+        let record = store.read(&self.key(id)).await.map_err(Failure::Store)?;
+        let mut asked = self.pending_ask(id, record.as_ref(), now)?;
+        let version = record.ok_or(Error::Instance)?.version;
+        let key = grant::key(&self.grants.authority, &asked.owner, &asked.agent);
+        let held = store.read(&key).await.map_err(Failure::Store)?;
+        if let Some(held) = &held {
+            let grant = Grant::parse(held, self.grants.limits).ok_or(Error::Record)?;
+            asked.allowance = grant.allowance.filter(|_| now.estimate() < grant.deadline);
+        }
+        Ok((asked, version, Dependency::of(key, held.as_ref())))
+    }
+
+    /// The pending grant request `id` of `record` at `now`.
     fn pending_ask(&self, id: &InstanceId, record: Option<&Record>, now: Reading) -> Result<Asked, Error> {
         let latest = now.latest()?;
         let record = record.ok_or(Error::Instance)?;

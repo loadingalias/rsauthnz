@@ -5,7 +5,6 @@
 use std::sync::Mutex;
 
 use rsauthnz::agent::{Binding, Platform};
-use rsauthnz::jose;
 use rsauthnz::trust::{Freshness, KeySet};
 use rscrypto::Sha256;
 use rscrypto::auth::EcdsaP256SecretKey;

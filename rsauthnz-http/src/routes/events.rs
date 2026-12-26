@@ -22,7 +22,7 @@ use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Kind, Profile::Rfc8259, Slot, Value};
 
 use super::{Answer, BODY_BYTES_MAX, Routes, parameter, reply, status, text, texts};
-use crate::bridge::bearer_token;
+use crate::bridge::{KEY_SET, bearer_token};
 use crate::{json as json_reply, machine_json};
 
 /// The path of the metadata of the transmitter, which names each other path.
@@ -35,7 +35,6 @@ const STREAM: &str = "/ssf/stream";
 const STATUS: &str = "/ssf/status";
 const VERIFY: &str = "/ssf/verify";
 const POLL: &str = "/ssf/poll";
-const KEYS: &str = "/ssf/keys";
 
 /// The delivery methods of the framework: a push (RFC 8935) and a poll (RFC 8936).
 const METHODS: [&str; 2] = ["urn:ietf:rfc:8935", "urn:ietf:rfc:8936"];
@@ -136,7 +135,7 @@ fn asked(body: &[u8]) -> Result<Asked, json::Error> {
 }
 
 /// The answer to a request that an [`Auth`](rsauthnz::auth::Auth) refused.
-fn refused<E>(error: auth::Error<E>) -> Answer {
+fn refused<E: core::error::Error + Send + Sync + 'static>(error: auth::Error<E>) -> Answer {
     let auth::Error::Event(error) = error else {
         return Err(error.into());
     };
@@ -159,7 +158,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         // An origin has no character to escape.
         let origin = self.auth.relying_party().origin();
         let body = format!(
-            r#"{{"spec_version":"1_0","issuer":"{origin}","jwks_uri":"{origin}{KEYS}",
+            r#"{{"spec_version":"1_0","issuer":"{origin}","jwks_uri":"{origin}{KEY_SET}",
 "configuration_endpoint":"{origin}{STREAM}","status_endpoint":"{origin}{STATUS}",
 "verification_endpoint":"{origin}{VERIFY}","delivery_methods_supported":{METHODS:?},
 "authorization_schemes":[{{"spec_urn":"urn:ietf:rfc:6750"}}],
@@ -168,13 +167,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(json_reply(body.into_bytes()))
     }
 
-    /// The answer of the endpoint of `request`, or `GET /ssf/keys`: the JWK set of the keys that sign the events.
+    /// The answer of the endpoint of `request`.
     pub(super) async fn transmit<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let (method, uri) = (request.method(), request.uri());
-        if (uri.path(), method) == (KEYS, &Method::GET) {
-            let keys = self.auth.event_keys().await;
-            return keys.map_or_else(refused, |keys| Ok(json_reply(keys.into_bytes())));
-        }
         let secret = bearer_token(request).unwrap_or_default();
         let receiver = match self.auth.event_receiver(secret.as_bytes()) {
             Ok(receiver) => receiver,

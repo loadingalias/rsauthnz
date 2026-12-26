@@ -61,7 +61,8 @@ A receiver uses a library of the framework, or these requests. The file `receive
    {"sets":{"<jti>":"<token>"},"moreAvailable":false}
    ```
 
-3. Check each token before you use it. Its signature verifies with the key set at `/ssf/keys`, and its `typ` is `secevent+jwt`.
+3. Check each token before you use it. Its signature verifies with the key set at `/.well-known/jwks.json`, and its `typ` is
+   `secevent+jwt`.
    Its `iss` is the origin of the site, and its `aud` is your audience. Read the key set again for an unknown `kid`.
 4. Act on the [event](#types-of-event), and store its `jti` to find a repeat.
 5. Name each `jti` in the next poll: `{"ack":["<jti>"]}`. For an event that you cannot use, give

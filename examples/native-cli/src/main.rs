@@ -15,21 +15,17 @@
 //! cargo run --locked -p native-cli --features native-custody
 //! ```
 
-// std's OS generator. Review this gate at each move of the pinned nightly (AGENTS.md toolchain review).
-#![feature(random)]
-
 mod browser;
 mod device;
-#[path = "../../shared/keys.rs"]
-mod keys;
+#[path = "../../shared/native.rs"]
+#[expect(unreachable_pub, reason = "the agent examples export the connection")]
+mod native;
 
 use core::mem::DropGuard;
 use core::pin::pin;
-use core::random::Rng as _;
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::path::{Path, PathBuf};
-use std::random::SystemRng;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs, process};
@@ -49,19 +45,15 @@ use rsauthnz::transition::{OperationId, Outcome, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rscrypto::ChaCha20Rng;
 
-type Failure = Box<dyn core::error::Error>;
+type Failure = Box<dyn core::error::Error + Send + Sync>;
 
 fn main() -> Result<(), Failure> {
-    // The seed of the generator comes from the entropy source of the OS.
-    let Ok(random) = ChaCha20Rng::try_generate_with(|seed| {
-        SystemRng.fill_bytes(seed);
-        Ok::<_, !>(())
-    });
+    let random = rsauthnz::random::system();
     if let Some(command) = env::args_os().nth(1) {
         if command == "keycloak" {
             return device::run(random);
         }
-        return browser::run(&command, env::args_os().skip(2), random);
+        return browser::run(&command, env::args_os().skip(2));
     }
     let dir = env::temp_dir().join(format!("rsauthnz-native-cli-{}", process::id()));
     journey(dir, random)

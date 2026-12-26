@@ -1,5 +1,8 @@
 //! The responses of the binding. Each one has `Cache-Control: no-store`, and a problem body holds only its recovery.
 
+use core::fmt;
+use std::sync::Arc;
+
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{Response, StatusCode};
 use rsauthnz::agent::POLL_INTERVAL;
@@ -177,14 +180,20 @@ impl Refusal {
     }
 }
 
-/// A refused request. `?` gives it from a refusal of a check of the binding, and from each error of rsauthnz with a
-/// recovery ([`Recover`]), so a handler returns `Result<Response<Vec<u8>>, Problem>` and converts no error itself.
-/// [`Problem::response`] gives the response. A problem holds no byte of the request.
+/// A refused request: its kind, and the error that caused it. `?` gives it from a refusal of a check of the binding, and
+/// from each error of rsauthnz with a recovery ([`Recover`]), so a handler returns `Result<Response<Vec<u8>>, Problem>`
+/// and converts no error itself. [`Problem::response`] gives the response.
+///
+/// The response tells the client only the kind. The error is for the log of the server:
+/// [`source`](core::error::Error::source) gives it. Each response of a problem, also one of the route set, has its problem
+/// in its [extensions](http::Extensions), so one middleware logs them all. A problem holds no byte of the request.
 ///
 /// ```
+/// use std::error::Error;
+///
 /// use http::Response;
 /// use rsauthnz::{account, session};
-/// use rsauthnz_http::{CookieName, Problem, Site};
+/// use rsauthnz_http::{CookieName, Problem, ProblemKind, Site};
 ///
 /// const SESSION: CookieName = CookieName::new("session").expect("a token");
 ///
@@ -199,21 +208,31 @@ impl Refusal {
 /// assert_eq!(response.status(), 403);
 /// assert_eq!(response.body(), br#"{"recovery":"verify"}"#);
 ///
-/// // A failed read of the store committed nothing, so the client waits and sends the request again.
-/// let failed = Problem::from(session::Failure::Store("the store is down"));
-/// assert_eq!(failed.response(&site).status(), 503);
+/// // A failed read of the store committed nothing, so the client waits and sends the request again. The log has the cause.
+/// let down = std::io::Error::other("the store is down");
+/// let response = Problem::from(session::Failure::Store(down)).response(&site);
+/// assert_eq!(response.status(), 503);
+/// let logged = response.extensions().get::<Problem>().and_then(Error::source);
+/// assert_eq!(logged.map(ToString::to_string).as_deref(), Some("a read of the store failed: the store is down"));
 ///
 /// // A session that does not serve clears its cookie and the assertion cookie of the session.
-/// let response = Problem::SignedOut(SESSION).response(&site);
+/// let response = Problem::from(ProblemKind::SignedOut(SESSION)).response(&site);
 /// let cleared: Vec<_> = response.headers().get_all("set-cookie").iter().collect();
 /// assert_eq!(cleared, [
 ///     "__Host-session=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
 ///     "__Host-assertion=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax",
 /// ]);
-/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// # Ok::<(), Box<dyn Error>>(())
 /// ```
+#[derive(Clone, Debug)]
+pub struct Problem {
+    kind: ProblemKind,
+    source: Option<Arc<dyn core::error::Error + Send + Sync>>,
+}
+
+/// What the client of a refused request learns ([`Problem::kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Problem {
+pub enum ProblemKind {
     /// A check of the binding refused the request.
     Refusal(Refusal),
     /// An operation refused, with the recovery of the client.
@@ -239,11 +258,34 @@ pub enum Problem {
 }
 
 impl Problem {
-    /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`Problem::SignedOut`] the
+    /// A problem of `kind` that `source` caused. `?` and `From` give each other problem.
+    #[must_use]
+    pub fn new(kind: ProblemKind, source: impl core::error::Error + Send + Sync + 'static) -> Self {
+        let source = Some(Arc::new(source) as _);
+        Self { kind, source }
+    }
+
+    /// What the client learns.
+    #[must_use]
+    pub const fn kind(&self) -> ProblemKind {
+        self.kind
+    }
+
+    /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`ProblemKind::SignedOut`] the
     /// response of [`Recovery::SignIn`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
-    /// [`Problem::Unauthorized`] gives `401` with the challenge of the site.
+    /// [`ProblemKind::Unauthorized`] gives `401` with the challenge of the site. The extensions of the response hold the
+    /// problem.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
+        let mut response = self.kind.response(site);
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+impl ProblemKind {
+    /// The response of [`Problem::response`].
+    fn response(self, site: &Site) -> Response<Vec<u8>> {
         match self {
             Self::Refusal(refusal) => refusal.response(),
             Self::Recovery(recovery) => problem(recovery),
@@ -298,20 +340,59 @@ impl Problem {
     }
 }
 
-impl From<Refusal> for Problem {
-    fn from(refusal: Refusal) -> Self {
-        Self::Refusal(refusal)
+impl fmt::Display for ProblemKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refusal(refusal) => refusal.fmt(f),
+            Self::Recovery(recovery) => write!(f, "the request refuses with the recovery {recovery:?}"),
+            Self::Caused(recovery, cause) => {
+                write!(
+                    f,
+                    "the request refuses with the recovery {recovery:?} and the cause {}",
+                    cause.name()
+                )
+            }
+            Self::SignedOut(_) => f.write_str("the session cookie serves no session"),
+            Self::RefreshAssertion => f.write_str("the session assertion is missing or ended"),
+            Self::Backend => f.write_str("the Auth refuses the credential, the key, or the clock of the backend"),
+            Self::Unauthorized { .. } => f.write_str("the request has no valid credential of an agent"),
+        }
     }
 }
 
-impl<E: Recover> From<E> for Problem {
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind.fmt(f)
+    }
+}
+
+impl core::error::Error for Problem {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        self.source.as_ref().map(|source| &**source as _)
+    }
+}
+
+impl From<ProblemKind> for Problem {
+    fn from(kind: ProblemKind) -> Self {
+        Self { kind, source: None }
+    }
+}
+
+impl From<Refusal> for Problem {
+    fn from(refusal: Refusal) -> Self {
+        ProblemKind::Refusal(refusal).into()
+    }
+}
+
+impl<E: Recover + core::error::Error + Send + Sync + 'static> From<E> for Problem {
     fn from(error: E) -> Self {
-        match (error.recovery(), error.cause()) {
+        let kind = match (error.recovery(), Recover::cause(&error)) {
             // Only an `Auth` gives it, and its cookie has this name.
-            (Recovery::SignIn, _) => Self::SignedOut(SESSION),
-            (recovery, Some(cause)) => Self::Caused(recovery, cause),
-            (recovery, None) => Self::Recovery(recovery),
-        }
+            (Recovery::SignIn, _) => ProblemKind::SignedOut(SESSION),
+            (recovery, Some(cause)) => ProblemKind::Caused(recovery, cause),
+            (recovery, None) => ProblemKind::Recovery(recovery),
+        };
+        Self::new(kind, error)
     }
 }
 

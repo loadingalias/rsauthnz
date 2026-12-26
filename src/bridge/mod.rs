@@ -44,6 +44,7 @@ use rscrypto::SecretBytes;
 
 use crate::cose::TrustedKey;
 use crate::credential::{self, Release};
+use crate::crypto::Algorithm;
 use crate::evidence::Evidence;
 use crate::form;
 use crate::grant::{self, Grants, Permission};
@@ -162,8 +163,10 @@ pub enum Format {
     /// library ([`bearer`]).
     Native,
     /// A JWT access token of RFC 9068, for a resource server outside the family. Its verifier has no store, so its
-    /// residual revocation window is the lifetime of the token.
-    Jwt,
+    /// residual revocation window is the lifetime of the token. The algorithm signs it: the default composite, or
+    /// [`Algorithm::MlDsa65`], [`Algorithm::Es256`], or [`Algorithm::Ed25519`] for a server that checks no composite.
+    /// The key set of [`Auth::key_set`](crate::auth::Auth::key_set) holds its public key.
+    Jwt(Algorithm),
     /// A reference token: a random handle that the bridge records with the claims of the token until its end. The
     /// resource server asks the introspection endpoint (RFC 7662) about each token ([`Bridge::introspect`]), which reads
     /// the current grant, so a revocation refuses the next request. A token has the size of its handle.
@@ -249,7 +252,9 @@ impl Bridge {
                 && (!client.redirects.is_empty() || client.jwks.is_some())
                 && client.redirects.iter().all(|redirect| redirect_uri(redirect))
         });
-        let resources_valid = resources.iter().all(|resource| https(&resource.uri));
+        let resources_valid = resources.iter().all(|resource| {
+            https(&resource.uri) && !matches!(resource.format, Format::Jwt(algorithm) if !jose::signs(algorithm))
+        });
         let scopes_valid = scopes.iter().all(|scope| scope_token(&scope.name));
         let counts = [clients.len(), resources.len(), scopes.len()];
         let valid = clients_valid
@@ -342,6 +347,14 @@ impl Bridge {
         self.resources.iter().find(|resource| resource.uri == uri)
     }
 
+    /// The algorithm of each resource that takes a JWT.
+    pub(crate) fn algorithms(&self) -> impl Iterator<Item = Algorithm> {
+        self.resources.iter().filter_map(|resource| match resource.format {
+            Format::Jwt(algorithm) => Some(algorithm),
+            _ => None,
+        })
+    }
+
     /// The profile that verifies the native access tokens of `resource` with the issuer key `key`. Give it to
     /// [`bearer`]. During a rotation of the issuer key, add the previous key with
     /// [`credential::Profile::with_key`].
@@ -362,21 +375,26 @@ impl Bridge {
     }
 
     /// The authorization server metadata of RFC 8414, with the addresses of the authorization endpoint `authorize` and
-    /// of the token endpoint `token`, and the DPoP algorithms ([`dpop::ALGORITHMS`], RFC 9449). With
+    /// of the token endpoint `token`, and the DPoP algorithms ([`dpop::ALGORITHMS`], RFC 9449). With a resource of
+    /// [`Format::Jwt`], it names `keys`, the address of the key set, as its `jwks_uri`. With
     /// [`Documents::On`], it names `client_id_metadata_document_supported`. With documents or a configured client with
     /// keys, it names `private_key_jwt` with the algorithms of [`ASSERTION_ALGORITHMS`], and with documents or a
     /// configured client with no keys, `none`. Serve it at `/.well-known/oauth-authorization-server` of the issuer.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn server_metadata(&self, authorize: &str, token: &str) -> Vec<u8> {
+    pub fn server_metadata(&self, authorize: &str, token: &str, keys: &str) -> Vec<u8> {
         let scopes: usize = self.scopes.iter().map(|scope| scope.name.len() + 3).sum();
-        let mut out = vec![0; 1024 + 6 * (self.issuer.len() + authorize.len() + token.len()) + scopes];
+        let addresses = self.issuer.len() + authorize.len() + token.len() + keys.len();
+        let mut out = vec![0; 1024 + 6 * addresses + scopes];
         let len = json::write(&mut out, |place| {
             place.object(|body| {
                 body.member("issuer").str(&self.issuer)?;
                 body.member("authorization_endpoint").str(authorize)?;
                 body.member("token_endpoint").str(token)?;
+                if self.algorithms().next().is_some() {
+                    body.member("jwks_uri").str(keys)?;
+                }
                 strings(body.member("response_types_supported"), &["code"])?;
                 let types: &[&str] = if self.enterprise.is_empty() {
                     &["authorization_code", "refresh_token"]

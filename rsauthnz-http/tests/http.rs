@@ -11,8 +11,8 @@ use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::session::Identifier;
 use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz_http::{
-    CookieName, Error, Problem, RELATED_ORIGINS, Refusal, SameSite, Site, browser_module, json, machine_json, problem,
-    redirect, related_origins,
+    CookieName, Error, Problem, ProblemKind, RELATED_ORIGINS, Refusal, SameSite, Site, browser_module, json,
+    machine_json, problem, redirect, related_origins,
 };
 
 const ORIGIN: &str = "https://app.example";
@@ -493,6 +493,7 @@ fn an_error_response_holds_only_its_recovery() {
         .unwrap();
     let refusal = site.json_change(&request, 1024).unwrap_err();
     let refuse: &[u8] = br#"{"recovery":"refuse"}"#;
+    let busy = || Problem::from(ProblemKind::Recovery(Recovery::Wait)).response(&site);
     let cases = [
         (refusal.response(), 403, refuse),
         (Refusal::Method.response(), 403, refuse),
@@ -510,11 +511,7 @@ fn an_error_response_holds_only_its_recovery() {
         (problem(Recovery::Forget), 410, br#"{"recovery":"forget"}"#),
         (problem(Recovery::Refuse), 403, refuse),
         // The host had no room, and nothing committed: the client sends the request again after the time.
-        (
-            Problem::Recovery(Recovery::Wait).response(&site),
-            503,
-            br#"{"recovery":"restart"}"#,
-        ),
+        (busy(), 503, br#"{"recovery":"restart"}"#),
     ];
     for (response, status, body) in cases {
         assert_eq!((response.status().as_u16(), response.body().as_slice()), (status, body));
@@ -522,10 +519,7 @@ fn an_error_response_holds_only_its_recovery() {
         assert_eq!(response.headers()["cache-control"], "no-store");
         assert_eq!(response.headers().get("retry-after").is_some(), status == 503);
     }
-    assert_eq!(
-        Problem::Recovery(Recovery::Wait).response(&site).headers()["retry-after"],
-        "1"
-    );
+    assert_eq!(busy().headers()["retry-after"], "1");
 }
 
 /// Contract (A732): each problem type resolves to its heading on the problems page, and each heading of the page names a

@@ -23,7 +23,6 @@ pub mod agent;
 pub mod assistant;
 pub mod bedside;
 pub mod link;
-pub mod loopback;
 mod site;
 
 use std::sync::Arc;

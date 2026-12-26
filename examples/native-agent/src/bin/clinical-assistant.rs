@@ -9,9 +9,10 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::time::Duration;
 
-use native_agent::agent::Client;
+use native_agent::agent::Connection;
 use native_agent::assistant::{self, Authorization};
-use native_agent::{Error, HTTP_PORT, loopback};
+use native_agent::{Error, HTTP_PORT};
+use rsauthnz_http::client::open;
 
 /// The longest wait for one answer of the record.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,12 +22,13 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 async fn main() -> Result<(), Error> {
     let ward = std::env::args().nth(1).ok_or("Use: clinical-assistant WARD")?;
     let mut random = rsauthnz::random::system();
-    let mut client = Client::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, HTTP_PORT)), ANSWER_TIMEOUT).await?;
-    let authorization = Authorization::start(&mut random).await?;
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, HTTP_PORT));
+    let connection = Connection::connect(address, ANSWER_TIMEOUT).await?;
+    let authorization = Authorization::start(&mut random)?;
     println!("Allow the assistant on {}", authorization.url());
-    loopback::open(authorization.url())?;
-    let token = authorization.finish(&mut client).await?;
-    let (status, chart) = assistant::chart(&mut client, &token, &ward).await?;
+    open(authorization.url())?;
+    let token = authorization.finish(&connection).await?;
+    let (status, chart) = assistant::chart(&connection, &token, &ward).await?;
     println!("{status}: {chart}");
     Ok(())
 }

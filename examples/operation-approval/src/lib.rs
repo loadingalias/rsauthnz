@@ -12,7 +12,6 @@
 pub mod agent;
 pub mod notifier;
 
-use core::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,7 +33,7 @@ use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::routes::BODY_BYTES_MAX;
-use rsauthnz_http::{Problem, Routes, machine_json};
+use rsauthnz_http::{Problem, ProblemKind, Routes, machine_json};
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 use rscrypto::ChaCha20Rng;
@@ -72,17 +71,6 @@ pub type Clock = Arc<dyn Fn() -> Reading + Send + Sync>;
 
 /// A refusal of the example.
 pub type Error = Box<dyn core::error::Error + Send + Sync>;
-
-/// The capacity of the replay records of the signatures of the agents. A record lives for the window of its signature,
-/// 10 seconds for the payment agent, plus the skew of an agent (30 seconds) and twice the bound of the clock: about
-/// 42 seconds. So one agent key keeps about 97 signed requests each second, near the 100 operations each second that
-/// the Stripe API admits for one account, and the bank keeps 16 agents at that rate. A full share frees each ended
-/// record at the next request.
-pub const REPLAY_CAPACITY: Capacity = Capacity {
-    records_max: 65_536,
-    share_max: 4_096,
-    shards: NonZeroUsize::MIN,
-};
 
 /// The type of a payment: `bank:payment`, version 1.
 pub const PAYMENT: (&str, &str, u64) = ("bank", "payment", 1);
@@ -235,7 +223,7 @@ impl Bank {
         private_directory(directory)?;
         let custody = Arc::new(FileCustody::open(directory, Isolation::User)?);
         let store = Memory::new(Schedule::None)
-            .with_capacity(REPLAY_CAPACITY)
+            .with_capacity(Capacity::default())
             .with_clock(Arc::clone(&clock));
         let policy = Owners(AuthorityVersion::new(auth::authority(), &[1])?);
         let (secret, digest) = introspection_secret(&mut rsauthnz::random::system())?;
@@ -298,7 +286,7 @@ impl Bank {
         let (parts, body) = request.into_parts();
         let served = match axum::body::to_bytes(body, BODY_BYTES_MAX).await {
             Ok(body) => route(self.clone(), Request::from_parts(parts, body)).await,
-            Err(_) => Err(Problem::Recovery(Recovery::Refuse)),
+            Err(error) => Err(Problem::new(ProblemKind::Recovery(Recovery::Refuse), error)),
         };
         let response = served.unwrap_or_else(|problem| problem.response(self.routes.site()));
         response.map(Body::from)
@@ -311,7 +299,7 @@ impl Bank {
     /// owner ([`Routes::ask_owner`]). A payment over the rest of the budget, or that is not the approved one, refuses. A
     /// repeated payment gets the answer of the first one.
     async fn pay(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
-        let refuse = || Problem::Recovery(Recovery::Refuse);
+        let refuse = || Problem::from(ProblemKind::Recovery(Recovery::Refuse));
         let body = machine_json(&request, BODY_BYTES_MAX)?;
         let found = members(body, ["payment", "amount", "payee", "instance"]).ok_or_else(refuse)?;
         let [Some(id), Some(amount), Some(payee), instance] = found else {

@@ -214,7 +214,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// request that the owner holds now. An approval grants only those. Show the others as the part that the owner
     /// cannot grant.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read, and one policy decision for each permission.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). Two keyed reads, and one policy decision for each permission.
     ///
     /// # Errors
     ///

@@ -20,14 +20,14 @@ use std::sync::Arc;
 use authenticator::Passkey;
 use axum::Router;
 use http::StatusCode;
-use operation_approval::agent::{Agent, Answer, Client};
+use operation_approval::agent::{Agent, Answer, Connection};
 use operation_approval::notifier::Notifier;
 use operation_approval::{Bank, Clock, NOTIFIER_SECRET, ORIGIN, Payment, PaymentId};
 use rsauthnz::approval::LIFETIME_MAX;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
-use support::{Owner, WEEK, member, payments};
+use support::{ANSWER_TIMEOUT, Owner, WEEK, member, payments};
 
 const START: u64 = 1_800_000_000;
 
@@ -90,9 +90,7 @@ impl Site {
     async fn agent(&mut self, limit: u64, threshold: u64) -> Agent {
         let (directory, clock) = (self.agent_directory(), Arc::clone(&self.clock));
         let grant = payments(self.seconds.load(Ordering::SeqCst) + 4 * WEEK, limit, threshold);
-        let agent = self
-            .owner
-            .pair(&self.router, self.address, &directory, 2, clock, &grant);
+        let agent = self.owner.pair(&self.router, self.address, &directory, clock, &grant);
         let agent = agent.await;
         // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
         self.seconds.fetch_add(60, Ordering::SeqCst);
@@ -131,14 +129,16 @@ fn paid(amount: &str) -> Answer {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_the_approval_of_its_card() {
     let mut site = Site::start("journey").await;
-    let mut agent = site.agent(50_000, 10_000).await;
+    let agent = site.agent(50_000, 10_000).await;
     let mut random = ChaCha20Rng::from_seed([9; 32]);
 
     let secret = std::fs::read_to_string(site.directory.join("bank").join(NOTIFIER_SECRET)).expect("the secret");
     let address = site.address;
     let notifier = async || {
-        let client = Client::connect(address).await.expect("a connection");
-        Notifier::start(client, &secret).await.expect("a notifier")
+        let connection = Connection::connect(address, ANSWER_TIMEOUT).await;
+        Notifier::start(connection.expect("a connection"), &secret)
+            .await
+            .expect("a notifier")
     };
     notifier().await;
 
@@ -217,23 +217,22 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
 #[tokio::test(flavor = "multi_thread")]
 async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget() {
     let mut site = Site::start("concurrent").await;
-    let mut first = site.agent(10_000, 10_000).await;
+    let first = site.agent(10_000, 10_000).await;
     // A second process of the same agent, with the key and the identity in the directory of the agent.
-    let client = Client::connect(site.address).await.expect("a connection");
-    let random = ChaCha20Rng::from_seed([3; 32]);
-    let directory = site.agent_directory();
-    let second = Agent::open(&directory, client, random, Arc::clone(&site.clock));
-    let mut second = second.await.expect("the agent");
+    let connection = Connection::connect(site.address, ANSWER_TIMEOUT).await;
+    let connection = connection.expect("a connection");
+    let second = Agent::open(&site.agent_directory(), connection, Arc::clone(&site.clock)).await;
+    let second = second.expect("the agent");
     let mut random = ChaCha20Rng::from_seed([9; 32]);
     // Each process takes its credential with a payment of 10.00 EUR, so 80.00 EUR of the week stay.
-    for agent in [&mut first, &mut second] {
+    for agent in [&first, &second] {
         let answer = agent.pay(&payment(&mut random, "10.00"), None).await;
         assert_eq!(answer.expect("an answer"), paid("10.00"));
     }
 
     // The test holds the one commit driver, so each payment usually charges the same sum before either commits.
     let held = site.bank.routes().auth().slot().await.expect("the one driver");
-    let mut twice = |mut agent: Agent| {
+    let mut twice = |agent: Agent| {
         let payment = payment(&mut random, "80.00");
         tokio::spawn(async move {
             let first = agent.pay(&payment, None).await.expect("an answer");
@@ -266,7 +265,7 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_denies_a_payment_and_the_agent_stops() {
     let mut site = Site::start("denial").await;
-    let mut agent = site.agent(50_000, 10_000).await;
+    let agent = site.agent(50_000, 10_000).await;
     let mut random = ChaCha20Rng::from_seed([10; 32]);
     let large = payment(&mut random, "120.00");
     let Answer::Asked(asked) = agent.pay(&large, None).await.expect("an answer") else {

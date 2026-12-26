@@ -27,7 +27,7 @@ fn proof(site: &Site, key: &Ed25519SecretKey, method: &str, uri: &str, token: Op
 /// resource can be at another host than the `Auth`: a proof names that host, and the route set serves its metadata.
 #[test]
 fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key() {
-    let site = Site::with("dpop", |build| bridged(build, MCP));
+    let site = Site::with("dpop", |build| bridged(build, MCP, Format::Native));
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     // The memory binding refuses each proof from before its start plus the skew and twice the bound.
     site.advance(60);
@@ -68,7 +68,7 @@ fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key(
     let refused = site
         .agent(&call("Bearer", None))
         .expect_err("a bound token as a bearer token");
-    let response = refused.response(site.routes.site());
+    let response = Problem::from(refused).response(site.routes.site());
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let challenge = response.headers()["www-authenticate"].to_str().expect("a challenge");
     assert_eq!(
@@ -86,7 +86,7 @@ fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key(
     let stolen = proof(&site, &other, "GET", MCP, Some(token), "r-2");
     assert_eq!(
         site.agent(&call("DPoP", Some(&stolen))),
-        Err(Problem::Unauthorized { token: true }),
+        Err(ProblemKind::Unauthorized { token: true }),
         "a proof of another key refuses"
     );
 }
@@ -96,7 +96,7 @@ fn an_oauth_client_with_a_dpop_key_calls_the_site_only_with_a_proof_of_that_key(
 /// new proof.
 #[test]
 fn a_token_request_at_a_full_replay_share_gets_503_and_no_token() {
-    let site = Site::with("dpop-full", |build| bridged(build, MCP));
+    let site = Site::with("dpop-full", |build| bridged(build, MCP, Format::Native));
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     // The memory binding refuses each proof from before its start plus the skew and twice the bound.
     site.advance(60);

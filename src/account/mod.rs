@@ -206,6 +206,16 @@ impl Fresh {
     }
 }
 
+/// Who issues an invitation ([`RelyingParty::invite`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Issuer<'a> {
+    /// A person with the scope of the action of the invitation on its resource ([`authz::check`] or
+    /// [`authz::check_stored`]). The policy decides it at the issue and again at the activation.
+    Person(&'a authz::Checked),
+    /// The operator of the site, whom the audit names. No policy decides it, so no request can reach it.
+    Operator(&'a Principal),
+}
+
 /// The invitation of [`RelyingParty::invite`].
 #[derive(Clone, Copy, Debug)]
 pub struct Invite<'a> {
@@ -327,10 +337,9 @@ pub(crate) struct Stored {
 }
 
 impl RelyingParty {
-    /// Proposes an invitation of `invite` by the subject of `checked`, the scope of the action of the invitation on its
-    /// resource for the issuer ([`authz::check`] or [`authz::check_stored`]). The commit reads the scope
-    /// ([`authz::Checked::gate`]) and writes the invitation record, which ends after the lifetime, and only the accepted
-    /// commit releases the invitation value as the artifact of the receipt. The operation identity is new: after a lost
+    /// Proposes an invitation of `invite` by `issuer`. The commit reads the scope of a person ([`authz::Checked::gate`])
+    /// and writes the invitation record, which ends after the lifetime, and only the accepted commit releases the
+    /// invitation value as the artifact of the receipt. The operation identity is new: after a lost
     /// response, issue again, because the receipt of a lookup has no artifact, and the earlier invitation ends unused.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -344,7 +353,7 @@ impl RelyingParty {
     /// [`passkey::Error::Driver`] if the driver does not serve, and [`passkey::Error::Transition`] for the proposal.
     pub fn invite(
         &self,
-        checked: &authz::Checked,
+        issuer: Issuer<'_>,
         invite: &Invite<'_>,
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -352,27 +361,31 @@ impl RelyingParty {
     ) -> Result<(Proposal, Plan), passkey::Error> {
         (!invite.lifetime.is_zero() && invite.lifetime <= INVITATION_LIFETIME_MAX).ok_or(passkey::Error::Lifetime)?;
         passkey::name_valid(invite.display_name)?;
-        let permit = checked.permit();
-        let scope = permit.action == *invite.action && permit.resource == *invite.resource;
+        let (actor, checked) = match issuer {
+            Issuer::Person(checked) => (checked.evidence().subject(), Some(checked)),
+            Issuer::Operator(operator) => (operator, None),
+        };
+        let scope = checked
+            .map(authz::Checked::permit)
+            .is_none_or(|permit| permit.action == *invite.action && permit.resource == *invite.resource);
         scope.ok_or(passkey::Error::Authorization(authz::Refusal::Scope))?;
         let mut value = vec![0; INVITATION_BYTES];
         random.fill_bytes(&mut value);
         let key = self.invitation_key(&value);
         let end = now.estimate().checked_add(invite.lifetime).ok_or(TimeError::Overflow)?;
-        let issuer = checked.evidence().subject();
         let request = Value::Array(vec![
             invite.recipient.to_cbor(),
             invite.action.to_cbor(),
             invite.resource.to_cbor(),
         ]);
-        let mut proposal = self.proposal_by(OperationId::random(random), issuer.clone(), INVITE, &request, now)?;
-        checked.gate(&mut proposal)?;
+        let mut proposal = self.proposal_by(OperationId::random(random), actor.clone(), INVITE, &request, now)?;
+        checked.map_or(Ok(()), |checked| checked.gate(&mut proposal))?;
         let version = self.version(driver.allocate()?);
         let data = cbor::form([
             Value::Text(INVITATION_FORM),
             invite.recipient.to_cbor(),
             Value::Bytes(&invite.handle.to_bytes()),
-            issuer.to_cbor(),
+            checked.map_or(Value::Null, |_| actor.to_cbor()),
             invite.action.to_cbor(),
             invite.resource.to_cbor(),
             Value::Text(invite.name.as_str()),
@@ -424,8 +437,8 @@ impl RelyingParty {
     /// refuses a challenge that the key of the relying party did not make, or that is older than
     /// [`REGISTRATION_LIFETIME`](crate::passkey::REGISTRATION_LIFETIME), before any read. Then it reads the invitation of
     /// the challenge, checks that the recipient has no passkey, and checks the response as
-    /// [`Self::verify`] does. The policy must still permit the action of the issuer: its permit, and its policy version,
-    /// are a read of the commit.
+    /// [`Self::verify`] does. `policy` must still permit the action of a person who issued it: its permit, and its policy
+    /// version, are a read of the commit. With no policy, only an invitation of the operator serves.
     ///
     /// The commit consumes the invitation, writes the credential record of the first passkey of the account, and claims
     /// the name of the invitation for the account. Its plan names the passkey as a sign-in method and the name records
@@ -451,7 +464,7 @@ impl RelyingParty {
         &self,
         store: &mut S,
         response: &Response,
-        policy: &(impl Policy + ?Sized),
+        policy: Option<&(impl Policy + ?Sized)>,
         now: Reading,
         driver: &mut Driver,
     ) -> Result<Activation, Failure<S::Error>> {
@@ -470,14 +483,20 @@ impl RelyingParty {
         let mut credential = self.verify(response, challenge)?;
         credential.made(now);
         let retired = self.retired(store).await?;
-        let request = authz::Request {
-            principal: &invitation.issuer,
-            action: &invitation.action,
-            resource: &invitation.resource,
-        };
-        let ([], decision) = authz::decide(store, policy, &request, []).await?;
-        let latest = now.latest()?;
-        let permitted = decision.valid(&request, latest).ok_or(passkey::Error::Issuer)?.expires;
+        let (mut permitted, mut reads) = (end, Vec::new());
+        if let Some(issuer) = &invitation.issuer {
+            let request = authz::Request {
+                principal: issuer,
+                action: &invitation.action,
+                resource: &invitation.resource,
+            };
+            let policy = policy.ok_or(passkey::Error::Issuer)?;
+            let ([], decision) = authz::decide(store, policy, &request, []).await?;
+            let latest = now.latest()?;
+            permitted = decision.valid(&request, latest).ok_or(passkey::Error::Issuer)?.expires;
+            reads.push(Dependency::Policy(decision.version.clone()));
+            reads.extend(authz::dependencies(&decision.reads));
+        }
 
         let credential_key = epoch.credential(credential.id());
         let data = credential.record(recipient, &invitation.handle);
@@ -487,8 +506,7 @@ impl RelyingParty {
         let mut proposal = self.proposal(operation, recipient, ACTIVATE, &request, now)?;
         proposal.read(epoch.dependency())?;
         proposal.end(key, record.version)?;
-        proposal.read(Dependency::Policy(decision.version.clone()))?;
-        authz::dependencies(&decision.reads).try_for_each(|read| proposal.read(read))?;
+        reads.into_iter().try_for_each(|read| proposal.read(read))?;
         proposal.until(expires.min(end).min(permitted));
         let mut plan = Plan::default();
         let passkey = (recipient, &invitation.handle, &credential);
@@ -688,11 +706,11 @@ impl RelyingParty {
 }
 
 /// The invitation record form `["rsauthnz.invitation.2", recipient, user handle, issuer, action, resource, name,
-/// display name]`.
+/// display name]`, with null for the issuer of an invitation of the operator.
 struct Invitation {
     recipient: Id<Human>,
     handle: UserHandle,
-    issuer: Principal,
+    issuer: Option<Principal>,
     action: Id<Action>,
     resource: Id<Resource>,
     name: Name,
@@ -732,7 +750,10 @@ impl Invitation {
         Ok(Self {
             recipient: Id::from_cbor(recipient).map_err(|_| passkey::Error::Record)?,
             handle: UserHandle::from_bytes(<[u8; 32]>::try_from(*handle).map_err(|_| passkey::Error::Record)?),
-            issuer: Principal::from_cbor(issuer).map_err(|_| passkey::Error::Record)?,
+            issuer: match issuer {
+                Value::Null => None,
+                issuer => Some(Principal::from_cbor(issuer).map_err(|_| passkey::Error::Record)?),
+            },
             action: Id::from_cbor(action).map_err(|_| passkey::Error::Record)?,
             resource: Id::from_cbor(resource).map_err(|_| passkey::Error::Record)?,
             name: Name::new(name).map_err(|_| passkey::Error::Record)?,

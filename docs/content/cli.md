@@ -28,9 +28,8 @@ to approve only a CLI that they started. When `cli.loopback` is false, the CLI c
 
 ## Enroll the CLI from a browser
 
-The CLI sends CBOR arrays to the site. The [route set](../../rsauthnz-http/src/routes.rs) gives the form of each one. The
-[example](../../examples/native-cli/src/browser.rs) has this code, with its time limits and the recovery of a lost answer, so
-start from a copy of it.
+A Rust CLI uses the [client](client.md#connect-a-cli), which does these steps. Another CLI sends CBOR arrays to the site. The
+[route set](../../rsauthnz-http/src/routes.rs) gives the form of each one.
 
 1. Make a key in the [custody](#select-the-custody-of-the-cli-key) of the computer.
 2. Listen on `127.0.0.1` at a free port. Send `POST /cli/enroll` with the name of the computer, the public key, and the
@@ -49,17 +48,13 @@ A request ends after 10 minutes, or after 5 wrong user codes.
 ## Make a call
 
 ```rust
-let signed = Value::Array(vec![Value::Text("/deploy"), Value::Text("staging")]);
-let call = Call::new(challenge, operation, &signed, Limits::default())?;
-let site = auth::audience();
-let proof = credential::prove(&custody, &key, &credential, &site, call.binding(), now, &mut random).await?;
+let answer = client.call(&cli, "/deploy", &operation, Value::Text("staging")).await?;
 ```
 
-Send `POST /deploy` with the CBOR array `[credential, proof, challenge, operation, "staging"]`. The operation is an identity
-that you make for this call, such as 32 random bytes.
-
-The first challenge comes from `POST /cli/challenge`, and is valid for 60 seconds. A CLI has one open challenge, so make one
-call at a time.
+The operation is an identity that you make for this call, such as 32 random bytes. The client gets a challenge from
+`POST /cli/challenge`, valid for 60 seconds, and signs it with the path and the input ([`Call`](../../src/cli/mod.rs)). Then it
+sends `POST /deploy` with the CBOR array `[credential, proof, challenge, operation, "staging"]`. A CLI has one open challenge, so
+make one call at a time.
 
 In your application, one call admits the CLI:
 
@@ -70,8 +65,8 @@ let next = admitted.next().to_bytes();
 ```
 
 The proof names the path and the input, so a call refuses at another route. Check what the person can do with
-`routes.auth().check(admitted.evidence(), &action, &resource)`, as for [a person](authorization.md#check-a-person). Give
-`next` to the CLI in the answer, and its next call needs no other request.
+`routes.auth().check(admitted.evidence(), &action, &resource)`, as for [a person](authorization.md#check-a-person). A CLI
+that gets `next` in the answer can use it as its next challenge.
 
 ## List and disconnect a CLI
 
@@ -80,7 +75,7 @@ The proof names the path and the input, so a call refuses at another route. Chec
 
 ## Select the custody of the CLI key
 
-Give [`credential::prove`](../../src/credential/mod.rs) one of these. The key never leaves it:
+Give the client one of these. The key never leaves it:
 
 | Computer | Custody |
 | --- | --- |

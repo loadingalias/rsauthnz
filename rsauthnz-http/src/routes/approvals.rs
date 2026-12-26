@@ -15,10 +15,10 @@ use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::agents::{grant_body, granted, permissions};
+use super::agents::{allowance, grant_body, granted, permissions};
 use super::{
-    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, parameter, refuse, reply, required, text,
-    texts,
+    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, invalid, parameter, refuse, reply, required,
+    text, texts,
 };
 use crate::{Problem, machine_json};
 
@@ -202,7 +202,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The pending grant request for the review of its owner: the agent, its name, the reason, the deadline, the end of
-    /// the request, the permissions that the agent asks for, and those that the owner holds now (`"held"`).
+    /// the request, the permissions that the agent asks for, those that the owner holds now (`"held"`), and the
+    /// allowance that the approval keeps.
     pub(super) async fn grant_request_review<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [id] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["request"])?;
         let id = InstanceId::parse(&id)?;
@@ -211,7 +212,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
         reply(|place| {
             place.object(|out| {
                 asked(out, &pending)?;
-                out.member("held").array(|items| permissions(items, &held))
+                out.member("held").array(|items| permissions(items, &held))?;
+                allowance(out, pending.allowance)
             })
         })
     }
@@ -377,7 +379,7 @@ impl ApprovalBody {
             })?;
             Ok((found, version, values))
         });
-        let (found, version, values) = read.map_err(|_| refuse())?;
+        let (found, version, values) = read.map_err(invalid)?;
         let [resource, action, kind] = required(found)?;
         Ok(Self {
             resource,

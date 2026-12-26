@@ -1,47 +1,27 @@
 //! The ward agent. It enrolls on the loopback route, and its key stays in file custody. It reads the chart and records
 //! doses with HTTP message signatures, and streams vital signs over a native session on the bedside port.
 
-#[path = "../../shared/keys.rs"]
-mod keys;
+#[path = "../../shared/native.rs"]
+mod native;
 
 use core::fmt;
 use core::net::SocketAddr;
-use core::time::Duration;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use bytes::Bytes;
-use http::{Method, Request, StatusCode, header};
-use rsauthnz::auth;
-use rsauthnz::credential::prove;
-use rsauthnz::custody::Custody as _;
-use rsauthnz::grant;
+use http::{Method, Request, Response, StatusCode, header};
+use rsauthnz::agent::ENROLLMENT_LIFETIME;
+use rsauthnz::custody::{Custody as _, FileCustody};
 use rsauthnz::id::{Agent as AgentId, Id};
 use rsauthnz::session_binding::to_be_signed;
-use rsauthnz_http::sign_request;
+use rsauthnz_http::client::{AgentRequest, Client, Listener};
 use rsauthnz_rsnetwork::Tls;
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
-use tokio::net::{TcpListener, TcpStream};
 
 use super::link::{self, Frame, Link};
-use super::loopback::{self, parameter};
 use super::{Clock, Error, ORIGIN, PATIENTS, bedside_profile, object, strings};
-use keys::Keys;
-
-/// The most bytes of an answer of the record.
-const ANSWER_BYTES_MAX: usize = 512 * 1024;
-
-/// The lifetime of the signature of each request. The agent signs each request just before it sends it.
-const SIGNATURE_LIFETIME: Duration = Duration::from_secs(10);
-
-/// The path of the loopback listener of the enrollment.
-const LOOPBACK_PATH: &str = "/approved";
-
-/// The time in which the nurse approves an enrollment: the lifetime of an enrollment request.
-pub const ENROLLMENT_TIME: Duration = Duration::from_secs(10 * 60);
-
-/// The name of the file of the agent key in the directory of the agent.
-const KEY_FILE: &str = "agent-key";
+pub use native::Connection;
 
 /// The name of the file of the identity of the agent in the directory of the agent.
 const AGENT_FILE: &str = "agent";
@@ -137,55 +117,6 @@ impl Dose {
     }
 }
 
-/// An HTTP/2 connection to the record. The agent and the assistant use it.
-#[derive(Debug)]
-pub struct Client {
-    sender: h2::client::SendRequest<Bytes>,
-    timeout: Duration,
-}
-
-impl Client {
-    /// A connection to the record at `address`, which waits at most `timeout` for each answer.
-    ///
-    /// # Errors
-    ///
-    /// The error of the connection or of the HTTP/2 handshake.
-    pub async fn connect(address: SocketAddr, timeout: Duration) -> Result<Self, Error> {
-        let tcp = TcpStream::connect(address).await?;
-        let (sender, connection) = h2::client::handshake(tcp).await?;
-        tokio::spawn(connection);
-        Ok(Self { sender, timeout })
-    }
-
-    /// The status and the body of the answer to `request`.
-    ///
-    /// # Errors
-    ///
-    /// The errors of the connection, an answer over 512 KiB, and no answer within the timeout of the client.
-    pub async fn send(&mut self, request: Request<Vec<u8>>) -> Result<(StatusCode, Vec<u8>), Error> {
-        let (parts, body) = request.into_parts();
-        let send = async {
-            let mut sender = self.sender.clone().ready().await?;
-            let (answer, mut stream) = sender.send_request(Request::from_parts(parts, ()), body.is_empty())?;
-            if !body.is_empty() {
-                stream.send_data(body.into(), true)?;
-            }
-            let answer = answer.await?;
-            let status = answer.status();
-            let mut body = answer.into_body();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk?;
-                (chunk.len() <= ANSWER_BYTES_MAX - bytes.len()).ok_or("the answer is too long")?;
-                bytes.extend_from_slice(&chunk);
-                body.flow_control().release_capacity(chunk.len())?;
-            }
-            Ok::<_, Error>((status, bytes))
-        };
-        tokio::time::timeout(self.timeout, send).await?
-    }
-}
-
 /// The request `method` `path` of the record, with the JSON `body`.
 ///
 /// # Errors
@@ -199,41 +130,14 @@ pub fn request(method: Method, path: &str, body: Vec<u8>) -> Result<Request<Vec<
     Ok(request.body(body)?)
 }
 
-/// Refuses an answer of the record to `what` that is not `200 OK`.
-fn accepted(status: StatusCode, answer: &[u8], what: &str) -> Result<(), Error> {
-    if status == StatusCode::OK {
-        Ok(())
-    } else {
-        let answer = String::from_utf8_lossy(answer);
-        Err(format!("the record refused {what} ({status}): {answer}").into())
-    }
-}
-
-/// The base64url text of `bytes`.
-fn base64url(bytes: &[u8]) -> Result<String, Error> {
-    let mut out = vec![0; Url.encoded_len(bytes.len()).ok_or("a value that is too long")?];
-    let len = Url.encode(bytes, &mut out)?.len();
-    out.truncate(len);
-    Ok(String::from_utf8(out)?)
-}
-
 /// An enrollment that waits for the approval of the nurse.
+#[derive(Debug)]
 pub struct Enrollment {
-    keys: Keys,
-    agent: String,
-    user_code: String,
-    device_code: String,
-    page: String,
-    listener: TcpListener,
-}
-
-impl fmt::Debug for Enrollment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Enrollment")
-            .field("agent", &self.agent)
-            .field("user_code", &self.user_code)
-            .finish_non_exhaustive()
-    }
+    /// The request, with its user code and the address of the approval page for the browser of the nurse.
+    pub request: AgentRequest,
+    agent: Agent,
+    listener: Listener,
+    file: PathBuf,
 }
 
 impl Enrollment {
@@ -243,79 +147,44 @@ impl Enrollment {
     /// # Errors
     ///
     /// A directory that exists, and the errors of custody and of the record.
-    pub async fn start(directory: &Path, client: &mut Client, random: &mut ChaCha20Rng) -> Result<Self, Error> {
+    pub async fn start(directory: &Path, connection: Connection, clock: Clock) -> Result<Self, Error> {
         (!directory.exists()).ok_or("the agent directory exists: give a new one")?;
-        let keys = Keys::open(directory, KEY_FILE, random).await;
-        let keys = keys.map_err(|error| error.to_string())?;
-        let listener = TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let loopback = format!("http://127.0.0.1:{}{LOOPBACK_PATH}", listener.local_addr()?.port());
-        let key = base64url(&keys.handle.public_key())?;
-        let body = object(&[("name", NAME), ("key", &key), ("loopback", &loopback)])?;
-        let (status, answer) = client.send(request(Method::POST, "/agents/enroll", body)?).await?;
-        accepted(status, &answer, "the enrollment")?;
-        let names = ["agent", "user_code", "device_code", "verification_uri_complete"];
-        let [agent, user_code, device_code, page] = strings(&answer, names).ok_or("an enrollment with no code")?;
+        let time = Arc::clone(&clock);
+        let (client, custody) = connection.client(ORIGIN, directory, move || time()).await?;
+        let listener = Listener::bind()?;
+        let request = client.enroll_agent(NAME, Some(listener.address())).await?;
+        let agent = Agent {
+            id: request.agent.clone(),
+            client,
+            custody,
+            connection,
+            clock,
+        };
         Ok(Self {
-            keys,
+            request,
             agent,
-            user_code,
-            device_code,
-            page,
             listener,
+            file: directory.join(AGENT_FILE),
         })
-    }
-
-    /// The address of the approval page, with the user code in it. Open it in the browser of the nurse.
-    #[must_use]
-    pub fn page(&self) -> &str {
-        &self.page
-    }
-
-    /// The user code of the enrollment.
-    #[must_use]
-    pub fn code(&self) -> &str {
-        &self.user_code
     }
 
     /// The fingerprint of the key of the agent. The nurse compares it with the one on the page.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        self.keys.handle.fingerprint()
+        self.agent.client.handle().fingerprint()
     }
 
-    /// The address of the loopback listener, to which the approval sends the browser.
-    ///
-    /// # Errors
-    ///
-    /// The error of the socket.
-    pub fn loopback(&self) -> Result<SocketAddr, Error> {
-        Ok(self.listener.local_addr()?)
-    }
-
-    /// Waits for the approval, at most [`ENROLLMENT_TIME`], and finishes the enrollment in the directory `directory`.
+    /// Waits for the approval, at most [`ENROLLMENT_LIFETIME`], and finishes the enrollment.
     ///
     /// # Errors
     ///
     /// No approval in time, and the errors of the record.
-    pub async fn finish(
-        self,
-        directory: &Path,
-        mut client: Client,
-        random: ChaCha20Rng,
-        clock: Clock,
-    ) -> Result<Agent, Error> {
-        let deadline = tokio::time::Instant::now() + ENROLLMENT_TIME;
-        let query = loopback::receive(self.listener, LOOPBACK_PATH, deadline).await?;
-        let redirect = parameter(&query, "code").ok_or("the approval brought no code")?;
-        let body = object(&[
-            ("user_code", &self.user_code),
-            ("device_code", &self.device_code),
-            ("redirect_code", redirect),
-        ])?;
-        let (status, answer) = client.send(request(Method::POST, "/agents/finish", body)?).await?;
-        accepted(status, &answer, "the end of the enrollment")?;
-        std::fs::write(directory.join(AGENT_FILE), &self.agent)?;
-        Agent::with(self.keys, &self.agent, client, random, clock)
+    pub async fn finish(self) -> Result<Agent, Error> {
+        let listener = self.listener;
+        let redirect = tokio::task::spawn_blocking(move || listener.receive(ENROLLMENT_LIFETIME)).await??;
+        self.agent.client.finish_agent(&self.request, Some(&redirect)).await?;
+        std::fs::write(self.file, self.agent.id.to_string())?;
+        Ok(self.agent)
     }
 }
 
@@ -341,14 +210,13 @@ pub enum Outcome {
     Unknown,
 }
 
-/// The ward agent: its key in custody, its identity, and its connection to the record.
+/// The ward agent: its identity, its client of the record, and its connection for each signed request.
 pub struct Agent {
-    keys: Keys,
     id: Id<AgentId>,
     client: Client,
-    random: ChaCha20Rng,
+    custody: Arc<FileCustody>,
+    connection: Connection,
     clock: Clock,
-    credential: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for Agent {
@@ -363,21 +231,16 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the files and of custody.
-    pub async fn open(directory: &Path, client: Client, mut random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        let keys = Keys::open(directory, KEY_FILE, &mut random).await;
-        let keys = keys.map_err(|error| error.to_string())?;
-        let agent = std::fs::read_to_string(directory.join(AGENT_FILE))?;
-        Self::with(keys, &agent, client, random, clock)
-    }
-
-    fn with(keys: Keys, agent: &str, client: Client, random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
+    pub async fn open(directory: &Path, connection: Connection, clock: Clock) -> Result<Self, Error> {
+        let id = std::fs::read_to_string(directory.join(AGENT_FILE))?.parse()?;
+        let time = Arc::clone(&clock);
+        let (client, custody) = connection.client(ORIGIN, directory, move || time()).await?;
         Ok(Self {
-            keys,
-            id: agent.parse()?,
+            id,
             client,
-            random,
+            custody,
+            connection,
             clock,
-            credential: None,
         })
     }
 
@@ -387,48 +250,11 @@ impl Agent {
         &self.id
     }
 
-    /// The credential of the agent under its grant, which the record gives for a proof by the current key. It lives at
-    /// most 15 minutes, and never past the end of the grant: [`Self::renew`] drops it.
-    async fn credential(&mut self) -> Result<Vec<u8>, Error> {
-        if let Some(credential) = &self.credential {
-            return Ok(credential.clone());
-        }
-        let audience = auth::audience();
-        let statement = grant::statement(&auth::authority(), &self.id, &audience, None);
-        let mut nonce = [0; 32];
-        self.random.fill_bytes(&mut nonce);
-        let (Keys { custody, handle }, now) = (&self.keys, (self.clock)());
-        let proof = prove(custody, handle, &statement, &audience, &nonce, now, &mut self.random).await?;
-        let (agent, audience) = (self.id.to_string(), audience.to_string());
-        let (nonce, proof) = (base64url(&nonce)?, base64url(&proof)?);
-        let body = object(&[
-            ("agent", &agent),
-            ("audience", &audience),
-            ("nonce", &nonce),
-            ("proof", &proof),
-        ])?;
-        let (status, answer) = self
-            .client
-            .send(request(Method::POST, "/agents/credential", body)?)
-            .await?;
-        accepted(status, &answer, "the credential: the nurse grants a ward first")?;
-        let [credential] = strings(&answer, ["credential"]).ok_or("the answer has no credential")?;
-        let mut bytes = vec![0; Url.decoded_len(credential.as_bytes())?];
-        Url.decode(credential.as_bytes(), &mut bytes)?;
-        self.credential = Some(bytes.clone());
-        Ok(bytes)
-    }
-
-    /// Drops the credential, so the next request gets a new one: after a change of the grant, or before the end of the
-    /// credential.
-    pub fn renew(&mut self) {
-        self.credential = None;
-    }
-
     /// The answer to `method` `path` with the JSON `body`, signed by the agent key with its credential.
-    async fn signed(&mut self, method: Method, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
-        let request = self.signed_request(method, path, body).await?;
-        self.client.send(request).await
+    async fn signed(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Response<Vec<u8>>, Error> {
+        self.connection
+            .send(self.signed_request(method, path, body).await?)
+            .await
     }
 
     /// The request `method` `path` with the JSON `body`, signed by the agent key with its credential, for a host that
@@ -436,26 +262,10 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// The errors of the credential and of the signature.
-    pub async fn signed_request(
-        &mut self,
-        method: Method,
-        path: &str,
-        body: Vec<u8>,
-    ) -> Result<Request<Vec<u8>>, Error> {
-        let credential = self.credential().await?;
+    /// The errors of the credential, such as for an agent with no grant, and of the signature.
+    pub async fn signed_request(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Request<Vec<u8>>, Error> {
         let mut request = request(method, path, body)?;
-        let (Keys { custody, handle }, now, random) = (&self.keys, (self.clock)(), &mut self.random);
-        sign_request(
-            custody,
-            handle,
-            &credential,
-            &mut request,
-            SIGNATURE_LIFETIME,
-            now,
-            random,
-        )
-        .await?;
+        self.client.sign(&self.id, &mut request).await?;
         Ok(request)
     }
 
@@ -464,11 +274,10 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the connection and of the signature.
-    pub async fn chart(&mut self, ward: &str) -> Result<(StatusCode, String), Error> {
-        let (status, answer) = self
-            .signed(Method::GET, &format!("/chart?ward={ward}"), Vec::new())
-            .await?;
-        Ok((status, String::from_utf8(answer)?))
+    pub async fn chart(&self, ward: &str) -> Result<(StatusCode, String), Error> {
+        let path = format!("/chart?ward={ward}");
+        let answer = self.signed(Method::GET, &path, Vec::new()).await?;
+        Ok((answer.status(), String::from_utf8(answer.into_body())?))
     }
 
     /// Records `dose`. A lost reply is [`Answer::Unknown`]: the agent never sends the dose again, and looks up its
@@ -477,11 +286,11 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the credential and of the signature, before the agent sends the dose.
-    pub async fn dose(&mut self, dose: &Dose) -> Result<Answer, Error> {
-        self.credential().await?;
-        Ok(match self.signed(Method::POST, "/doses", dose.body()?).await {
-            Ok((StatusCode::OK, _)) => Answer::Recorded,
-            Ok((status, answer)) => Answer::Refused(status, String::from_utf8(answer)?),
+    pub async fn dose(&self, dose: &Dose) -> Result<Answer, Error> {
+        let request = self.signed_request(Method::POST, "/doses", dose.body()?).await?;
+        Ok(match self.connection.send(request).await {
+            Ok(answer) if answer.status() == StatusCode::OK => Answer::Recorded,
+            Ok(answer) => Answer::Refused(answer.status(), String::from_utf8(answer.into_body())?),
             Err(_) => Answer::Unknown,
         })
     }
@@ -491,10 +300,11 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the connection and of the signature, and a refusal of the lookup.
-    pub async fn outcome(&mut self, dose: &Dose) -> Result<Outcome, Error> {
-        let (status, answer) = self.signed(Method::POST, "/doses/outcome", dose.body()?).await?;
-        accepted(status, &answer, "the lookup")?;
-        let [outcome] = strings(&answer, ["outcome"]).ok_or("the answer has no outcome")?;
+    pub async fn outcome(&self, dose: &Dose) -> Result<Outcome, Error> {
+        let answer = self.signed(Method::POST, "/doses/outcome", dose.body()?).await?;
+        let status = answer.status();
+        (status == StatusCode::OK).ok_or_else(|| format!("the record refused the lookup ({status})"))?;
+        let [outcome] = strings(answer.body(), ["outcome"]).ok_or("the answer has no outcome")?;
         Ok(match &*outcome {
             "recorded" => Outcome::Recorded,
             "refused" => Outcome::Refused,
@@ -508,10 +318,10 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of TLS, of the credential, and of the proof, such as an agent with no grant.
-    pub async fn bedside(&mut self, address: SocketAddr, name: &str, root: Vec<u8>) -> Result<Bedside<'_>, Error> {
-        let credential = self.credential().await?;
+    pub async fn bedside(&self, address: SocketAddr, name: &str, root: Vec<u8>) -> Result<Bedside<'_>, Error> {
+        let credential = self.client.credential(&self.id).await?;
         let mut seed = [0; 32];
-        self.random.fill_bytes(&mut seed);
+        rsauthnz::random::system().fill_bytes(&mut seed);
         let config = link::client(root, &self.clock, seed)?;
         let link = Link::connect(&config, name, address).await?;
         let mut bedside = Bedside { agent: self, link };
@@ -531,7 +341,7 @@ pub enum Reply {
 
 /// A native session of the agent on the bedside port.
 pub struct Bedside<'a> {
-    agent: &'a mut Agent,
+    agent: &'a Agent,
     link: Link,
 }
 
@@ -550,7 +360,7 @@ impl Bedside<'_> {
             return Err("the record sent no challenge".into());
         };
         let instance: [u8; 32] = instance.try_into().map_err(|_| "a challenge instance has 32 bytes")?;
-        let Keys { custody, handle } = &self.agent.keys;
+        let (custody, handle) = (&self.agent.custody, self.agent.client.handle());
         let trusted = handle.trusted().ok_or("the agent key signs no proof")?;
         let input = to_be_signed(
             &Tls(self.link.stream()),
@@ -559,8 +369,8 @@ impl Bedside<'_> {
             credential,
             &trusted,
         )?;
-        let signature = custody.sign(handle, handle.algorithm(), &input, &mut self.agent.random);
-        let signature = signature.await?;
+        let mut random = rsauthnz::random::system();
+        let signature = custody.sign(handle, handle.algorithm(), &input, &mut random).await?;
         let len = u32::try_from(credential.len())?;
         let proof = [&len.to_be_bytes(), credential, &signature].concat();
         self.link.send(Frame::Proof, &proof).await?;
@@ -596,8 +406,8 @@ impl Bedside<'_> {
     ///
     /// The errors of the connection, of the credential, and of the proof.
     pub async fn renew(&mut self) -> Result<(), Error> {
-        self.agent.renew();
-        let credential = self.agent.credential().await?;
+        self.agent.client.renew();
+        let credential = self.agent.client.credential(&self.agent.id).await?;
         self.link.send(Frame::Renew, &[]).await?;
         self.prove(&credential).await
     }

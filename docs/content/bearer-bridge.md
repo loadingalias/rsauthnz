@@ -72,11 +72,18 @@ When the resource is at another host, such as `https://mcp.example/mcp`, send ea
 | --- | --- | --- |
 | `Native` | Your own routes and backends | The next request |
 | `Reference { introspection }` | A server with an OAuth library. It asks your site about each token | The next request |
-| `Jwt` | A server that checks composite ML-DSA-65 + ECDSA P-256 signatures itself | After the end of the token, at most 15 minutes |
+| `Jwt(algorithm)` | A server with a JWT library. It checks each token itself | After the end of the token, at most 15 minutes |
 
-A native token is longer than 4 KB. A reference token has 43 characters. Few JWT libraries check the composite signature, so
-prefer `Reference` outside this family. For `Jwt`, give the public keys of [`Auth::issuer_keys`](../../src/auth/issuer.rs) to the
-server.
+A native token is longer than 4 KB. A reference token has 43 characters.
+
+For `Jwt`, select the strongest algorithm that the library of the server checks: `MlDsa65EcdsaP256`, `MlDsa65`, `Ed25519`, or
+`Es256`. The first two resist a quantum computer. For a library with only `RS256`, use `Reference`. The library needs two values:
+
+- The issuer is the origin of your site, and the audience is the `uri` of the resource.
+- The key set is at `/.well-known/jwks.json`. The metadata of the site also names it.
+
+The [custody](custody.md#select-a-custody) of the issuer makes one key for each algorithm. A TPM and a Secure Enclave make only
+`MlDsa65EcdsaP256` keys, so with another algorithm the site does not start.
 
 A `Jwt` or a `Reference` never holds an action with a [budget](budgets.md) or an approval of each operation. Its server cannot
 charge or consume them.

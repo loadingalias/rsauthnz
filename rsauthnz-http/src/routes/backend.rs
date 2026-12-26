@@ -16,7 +16,7 @@ use rsauthnz::transition::{OperationId, Recover as _, Recovery};
 
 use super::cli::output;
 use super::{Answer, Routes};
-use crate::{BodyDigest, Problem, Refusal, machine_cbor};
+use crate::{BodyDigest, Problem, ProblemKind, Refusal, machine_cbor};
 
 /// The most bytes of the body of `POST /backend`: the credential and the proof of the backend, and the target and the
 /// fields of the request of the agent, with its composite signature and its credential.
@@ -30,8 +30,8 @@ pub(crate) fn limits() -> Limits {
 }
 
 /// The refusal of the backend itself: the form of its call, its credential, or its proof.
-const fn refuse() -> Problem {
-    Problem::Refusal(Refusal::Backend)
+fn refuse() -> Problem {
+    Refusal::Backend.into()
 }
 
 /// The items of the CBOR array `bytes`.
@@ -103,9 +103,12 @@ impl<S: Store + Journal + Clone> Routes<S> {
             return Err(refuse());
         };
         let checked = self.auth.backend(credential, proof, call).await;
-        checked.map_err(|error| match error.recovery() {
-            Recovery::Wait => Problem::Recovery(Recovery::Wait),
-            _ => refuse(),
+        checked.map_err(|error| {
+            let kind = match error.recovery() {
+                Recovery::Wait => ProblemKind::Recovery(Recovery::Wait),
+                _ => ProblemKind::Refusal(Refusal::Backend),
+            };
+            Problem::new(kind, error)
         })?;
         let hold = match items(call)?.as_slice() {
             [Value::Text("keys")] => {

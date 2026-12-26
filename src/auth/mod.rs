@@ -115,6 +115,7 @@ pub use providers::{
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
+use crate::crypto::Algorithm;
 use crate::custody::{self, Custody, KeyId};
 use crate::event::Receiver;
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
@@ -199,7 +200,7 @@ pub enum SignUp {
     /// Each visitor can make an account with a free name. The admission limits of the host bound a flood. The default.
     #[default]
     Open,
-    /// Only an invitation makes an account ([`RelyingParty::invite`]).
+    /// Only an invitation makes an account ([`Auth::invite`]). [`Auth::operator_invite`] gives the first one.
     InvitationOnly,
 }
 
@@ -236,6 +237,8 @@ struct Inner<S> {
     enforcement: Box<[[u8; 32]]>,
     /// The receivers of security events ([`Builder::events`]).
     receivers: Box<[Receiver]>,
+    /// The algorithms of the JWTs of the site: of the receivers, and of the resources of the bridge.
+    jwt: Vec<Algorithm>,
     /// The push of the host ([`Builder::push_events`]).
     pushing: Option<Box<events::Pushing>>,
     /// The log of receipts ([`Builder::receipts`]).
@@ -366,7 +369,7 @@ impl Builder {
     /// the activation, and each resource action of a grant to an agent or to an OAuth client, at the issue and at each
     /// check. A grant keeps only what the policy permits its owner. The first build writes the record of its version
     /// ([`store::policy_key`]); a later version is a policy change of the application, which writes the record of the
-    /// new version. With no policy, invitations and grants refuse with [`Error::NoPolicy`].
+    /// new version. With no policy, an invitation of a person and each grant refuse with [`Error::NoPolicy`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -914,6 +917,13 @@ impl Builder {
             }
             None => None,
         };
+        let mut jwt: Vec<Algorithm> = Vec::new();
+        let receivers = self.receivers.iter().map(|receiver| receiver.algorithm);
+        for algorithm in receivers.chain(bridge.iter().flat_map(|bridge| bridge.algorithms())) {
+            if !jwt.contains(&algorithm) {
+                jwt.push(algorithm);
+            }
+        }
         let auth = Auth {
             inner: Arc::new(Inner {
                 rp,
@@ -922,6 +932,7 @@ impl Builder {
                 authorization: self.authorization,
                 enforcement: self.enforcement.into_boxed_slice(),
                 receivers: self.receivers.into_boxed_slice(),
+                jwt,
                 pushing: self.pushing.map(|Effect(send)| send),
                 receipts: self.receipts,
                 issuer,
@@ -945,8 +956,8 @@ impl Builder {
                 pool: Pool::new(free, self.admission),
             }),
         };
-        if !auth.inner.receivers.is_empty() {
-            auth.event_signing(now).await?;
+        if !auth.inner.jwt.is_empty() {
+            auth.jwt_signing(now).await?;
         }
         auth.entity_configuration().await?;
         Ok(auth)

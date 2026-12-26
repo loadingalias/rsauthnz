@@ -126,10 +126,10 @@ impl World {
 }
 
 /// The account of the assertion in the cookie `cookie` of a request, as `backend` checks it.
-fn account(backend: &Backend, cookie: &str) -> Result<String, Problem> {
+fn account(backend: &Backend, cookie: &str) -> Result<String, ProblemKind> {
     let mut headers = HeaderMap::new();
     headers.insert("cookie", HeaderValue::try_from(cookie).expect("a cookie"));
-    let checked = ready(backend.assertion(&headers))?;
+    let checked = kind(ready(backend.assertion(&headers)))?;
     let (namespace, value) = checked.account();
     Ok(format!("{namespace}:{value}"))
 }
@@ -163,7 +163,7 @@ fn a_backend_checks_each_assertion_through_a_rotation_at_midnight() {
     world.at(MIDNIGHT + 1);
     let after = world.assertion(&browser);
     assert_eq!(account(&cut, &before), Ok(alice.clone()));
-    assert_eq!(account(&cut, &after), Err(Problem::Recovery(Recovery::Wait)));
+    assert_eq!(account(&cut, &after), Err(ProblemKind::Recovery(Recovery::Wait)));
     cut_link.lock().expect("the link").instead = None;
     world.at(MIDNIGHT + 30);
     for (backend, assertion) in [(&backend, &before), (&backend, &after), (&cut, &after)] {
@@ -253,10 +253,12 @@ fn a_backend_holds_and_settles_only_with_the_signed_request_of_the_agent() {
     let (action, resource, unit) = (id("test:doc.read"), id("test:doc-1"), id::<Unit>("iso4217:EUR"));
     let hold = |request: &Request<Vec<u8>>, name: &str, cost| {
         let (operation, deadline) = (operation(name), DEADLINE_DEFAULT);
-        ready(backend.hold(request, &action, &resource, &operation, &unit, cost, deadline, None))
+        kind(ready(backend.hold(
+            request, &action, &resource, &operation, &unit, cost, deadline, None,
+        )))
     };
     let kept = |name: &str| ready(shop.auth().hold_outcome(&operation(name))).expect("a lookup");
-    let refused = Err(Problem::Recovery(Recovery::Refuse));
+    let refused = Err(ProblemKind::Recovery(Recovery::Refuse));
 
     let request = shop.request(1);
     let held = hold(&request, "release-1", 60).expect("a hold");
@@ -273,16 +275,20 @@ fn a_backend_holds_and_settles_only_with_the_signed_request_of_the_agent() {
 
     let settlement = Settlement::Captured;
     let captured = Hold { settlement, ..held };
-    assert_eq!(ready(backend.capture(&operation("release-1"))), Ok(captured.clone()));
-    assert_eq!(ready(backend.hold_outcome(&operation("release-1"))), Ok(Some(captured)));
+    let outcome = |name| kind(ready(backend.hold_outcome(&operation(name))));
+    assert_eq!(
+        kind(ready(backend.capture(&operation("release-1")))),
+        Ok(captured.clone())
+    );
+    assert_eq!(outcome("release-1"), Ok(Some(captured)));
     let (held, settlement) = (
         hold(&shop.request(4), "release-2", 10).expect("a hold"),
         Settlement::Voided,
     );
-    let void = |name| ready(backend.void(&operation(name), refusal("refusal:late")));
+    let void = |name| kind(ready(backend.void(&operation(name), refusal("refusal:late"))));
     assert_eq!(void("release-2"), Ok(Some(Hold { settlement, ..held })));
     assert_eq!(void("release-3"), Ok(None));
-    assert_eq!(ready(backend.hold_outcome(&operation("release-3"))), Ok(None));
+    assert_eq!(outcome("release-3"), Ok(None));
 
     let filled = |nonce, bytes| {
         let mut request = shop.request(nonce);
@@ -291,7 +297,10 @@ fn a_backend_holds_and_settles_only_with_the_signed_request_of_the_agent() {
         hold(&request, "release-4", 10)
     };
     filled(5, 32 * 1024).unwrap();
-    assert_eq!(filled(6, BACKEND_BYTES_MAX), Err(Problem::Refusal(Refusal::BodyBytes)));
+    assert_eq!(
+        filled(6, BACKEND_BYTES_MAX),
+        Err(ProblemKind::Refusal(Refusal::BodyBytes))
+    );
 }
 
 /// Contract: a backend checks the request of an agent, and learns its agent, its owner, and the revision of its grant,
@@ -319,8 +328,8 @@ fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner
         site.signed(key, credential, request.expect("a request"), nonce)
     };
     let (action, resource, unit) = (id("test:doc.read"), id("test:doc-1"), id::<Unit>("iso4217:EUR"));
-    let agent = |request: &Request<Vec<u8>>| ready(backend.agent(request, &action, &resource));
-    let refused = Problem::Recovery(Recovery::Refuse);
+    let agent = |request: &Request<Vec<u8>>| kind(ready(backend.agent(request, &action, &resource)));
+    let refused = ProblemKind::Recovery(Recovery::Refuse);
 
     let request = signed(&free, 1);
     let scope = ready(site.routes.agent(&signed(&free, 2), &action, &resource)).expect("a scope");
@@ -348,7 +357,7 @@ fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner
         let executed = release.map(|release| published(site.routes.auth(), release, 60));
         let (request, operation) = (signed(&priced, nonce), operation("release-7"));
         let approval = executed.as_ref().map(|executed| (&instance, executed));
-        ready(backend.hold(
+        kind(ready(backend.hold(
             &request,
             &action,
             &resource,
@@ -357,9 +366,9 @@ fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner
             60,
             DEADLINE_DEFAULT,
             approval,
-        ))
+        )))
     };
-    let required = Problem::Caused(Recovery::Refuse, Cause::ApprovalRequired);
+    let required = ProblemKind::Caused(Recovery::Refuse, Cause::ApprovalRequired);
     assert_eq!(hold(8, None), Err(required));
     assert!(hold(9, Some("8")).is_err(), "the approval of another operation");
     let held = hold(10, Some("7")).expect("a hold");
@@ -386,11 +395,20 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
     let shop = Shop::new(world.site);
     let (action, resource, unit) = (id("test:doc.read"), id("test:doc-1"), id::<Unit>("iso4217:EUR"));
     let instead = |answer| link.lock().expect("the link").instead = Some(answer);
-    let agent = || ready(backend.agent_limited(&shop.request(1), &action, &resource));
+    let agent = || kind(ready(backend.agent_limited(&shop.request(1), &action, &resource)));
     let (first, second) = (operation("release-1"), operation("release-2"));
     let hold = |nonce| {
         let request = shop.request(nonce);
-        ready(backend.hold(&request, &action, &resource, &first, &unit, 10, DEADLINE_DEFAULT, None))
+        kind(ready(backend.hold(
+            &request,
+            &action,
+            &resource,
+            &first,
+            &unit,
+            10,
+            DEADLINE_DEFAULT,
+            None,
+        )))
     };
     let held = hold(2).expect("a hold");
 
@@ -402,18 +420,18 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
         Recovery::Refuse,
     ];
     let problems = [
-        Problem::Recovery(Recovery::Wait),
-        Problem::Unauthorized { token: false },
-        Problem::Unauthorized { token: true },
-        Problem::Refusal(Refusal::BodyBytes),
+        ProblemKind::Recovery(Recovery::Wait),
+        ProblemKind::Unauthorized { token: false },
+        ProblemKind::Unauthorized { token: true },
+        ProblemKind::Refusal(Refusal::BodyBytes),
     ];
-    let caused = Cause::ALL.map(|cause| Problem::Caused(Recovery::Refuse, cause));
+    let caused = Cause::ALL.map(|cause| ProblemKind::Caused(Recovery::Refuse, cause));
     for problem in problems
         .into_iter()
-        .chain(recoveries.map(Problem::Recovery))
+        .chain(recoveries.map(ProblemKind::Recovery))
         .chain(caused)
     {
-        instead(Some(problem.response(&site)));
+        instead(Some(Problem::from(problem).response(&site)));
         assert_eq!(agent(), Err(problem));
     }
 
@@ -423,27 +441,30 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
         instead(lost);
         assert_eq!(
             account(&backend, "__Host-assertion=a"),
-            Err(Problem::Recovery(Recovery::Wait))
+            Err(ProblemKind::Recovery(Recovery::Wait))
         );
-        assert_eq!(agent(), Err(Problem::Recovery(Recovery::Wait)));
-        assert_eq!(hold(3), Err(Problem::Recovery(Recovery::Lookup)));
-        assert_eq!(ready(backend.capture(&first)), Err(Problem::Recovery(Recovery::Lookup)));
+        assert_eq!(agent(), Err(ProblemKind::Recovery(Recovery::Wait)));
+        assert_eq!(hold(3), Err(ProblemKind::Recovery(Recovery::Lookup)));
+        assert_eq!(
+            kind(ready(backend.capture(&first))),
+            Err(ProblemKind::Recovery(Recovery::Lookup))
+        );
     }
     let form = cbor::encode(&held.to_cbor(), Limits::default()).expect("the form of the hold");
     instead(Some(Response::new(form)));
-    assert_eq!(ready(backend.hold_outcome(&first)), Ok(Some(held)));
+    assert_eq!(kind(ready(backend.hold_outcome(&first))), Ok(Some(held)));
     assert_eq!(
-        ready(backend.hold_outcome(&second)),
-        Err(Problem::Recovery(Recovery::Lookup))
+        kind(ready(backend.hold_outcome(&second))),
+        Err(ProblemKind::Recovery(Recovery::Lookup))
     );
 
     link.lock().expect("the link").instead = None;
     backend.renew(shop.credential.clone(), world.key.clone());
-    assert_eq!(agent(), Err(Problem::Backend));
-    let response = Problem::Backend.response(&site);
+    assert_eq!(agent(), Err(ProblemKind::Backend));
+    let response = Problem::from(ProblemKind::Backend).response(&site);
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     backend.renew(world.credential, world.key);
     agent().unwrap();
     *service.lock().expect("the service") = Service::Down;
-    assert_eq!(agent(), Err(Problem::Recovery(Recovery::Wait)));
+    assert_eq!(agent(), Err(ProblemKind::Recovery(Recovery::Wait)));
 }

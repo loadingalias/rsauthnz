@@ -2,19 +2,22 @@
 //! and its grant with a budget, and the review and the passkey approval of an instance. The steps run in process.
 
 use core::net::SocketAddr;
+use core::time::Duration;
 use std::path::Path;
 
 use axum::Router;
 use axum::body::Body;
 use http::{Request, StatusCode};
-use operation_approval::agent::{Agent, Client};
+use operation_approval::agent::{Agent, Connection};
 use operation_approval::{Bank, Clock, ORIGIN};
 use rsauthnz::account::Name;
 use rscodec::base64::Profile::Url;
-use rscrypto::ChaCha20Rng;
 use tower::ServiceExt as _;
 
 use super::authenticator::{self, Get, Passkey, Registration};
+
+/// The longest wait of an agent for one answer of the bank.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The identity of the relying party of the bank.
 const RP_ID: &str = "localhost";
@@ -118,23 +121,20 @@ impl Owner {
         }
     }
 
-    /// Pairs a new agent with the first grant `grant` in the new directory `directory`, over a connection to `address`,
-    /// with a generator from `seed`.
+    /// Pairs a new agent with the first grant `grant` in the new directory `directory`, over a connection to `address`.
     pub(crate) async fn pair(
         &mut self,
         router: &Router,
         address: SocketAddr,
         directory: &Path,
-        seed: u8,
         clock: Clock,
         grant: &str,
     ) -> Agent {
         let offer = self.browser.accepted(router, "/agents/offer", grant.as_bytes()).await;
-        let client = Client::connect(address).await.expect("a connection");
-        let random = ChaCha20Rng::from_seed([seed; 32]);
-        Agent::pair(directory, client, member(&offer, "code"), random, clock)
-            .await
-            .expect("a pairing")
+        let connection = Connection::connect(address, ANSWER_TIMEOUT).await;
+        let connection = connection.expect("a connection");
+        let agent = Agent::pair(directory, connection, member(&offer, "code"), clock).await;
+        agent.expect("a pairing")
     }
 
     /// The sum that the agent of the owner spent in the current week, in cents, from the agents page.

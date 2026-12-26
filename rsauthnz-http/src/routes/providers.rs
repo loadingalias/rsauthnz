@@ -16,7 +16,7 @@ use rscodec::json;
 
 use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, refuse, reply, status};
 use crate::response::{NO_STORE, response};
-use crate::{CookieName, Error, Problem, Refusal, one};
+use crate::{CookieName, Error, Problem, ProblemKind, Refusal, one};
 
 pub(super) const CALLBACK: &str = "/provider/callback/";
 pub(super) const API: &str = "/provider/api/";
@@ -165,7 +165,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             response = response.header(name, value);
         }
         let response = response.body(reply.into_body());
-        response.map_err(|_| Problem::Recovery(Recovery::Lookup))
+        response.map_err(|error| Problem::new(ProblemKind::Recovery(Recovery::Lookup), error))
     }
 
     pub(super) async fn provider_sign_out<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {

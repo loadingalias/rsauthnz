@@ -2,96 +2,27 @@
 //! budget, the bank asks the owner for an approval, and the agent waits for it and sends the payment again. Its key
 //! stays in file custody, and each request to the bank carries an HTTP message signature with its credential.
 
-#[path = "../../shared/keys.rs"]
-mod keys;
+#[path = "../../shared/native.rs"]
+mod native;
 
 use core::fmt;
-use core::net::SocketAddr;
 use core::time::Duration;
 use std::path::Path;
 
-use bytes::Bytes;
 use http::{Request, StatusCode, header};
 use rsauthnz::approval::LIFETIME_MAX;
-use rsauthnz::auth;
-use rsauthnz::credential::prove;
-use rsauthnz::grant;
 use rsauthnz::id::{Agent as AgentId, Id};
-use rsauthnz_http::sign_request;
-use rscodec::base64::Profile::Url;
+use rsauthnz_http::client::Client;
 use rscodec::json;
-use rscrypto::ChaCha20Rng;
 
 use super::{Clock, Error, ORIGIN, PAYMENTS, Payment, strings};
-use keys::Keys;
-
-/// The most bytes of an answer of the bank.
-const ANSWER_BYTES_MAX: usize = 64 * 1024;
-
-/// The longest wait for one answer of the bank.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The lifetime of the signature of each request. The agent signs each request just before it sends it, so a short
-/// window is enough. It sets how long the bank keeps the replay record of the signature, and so how many requests the
-/// share of the agent key holds ([`super::REPLAY_CAPACITY`]). A clock of the agent that is behind the bank by more than
-/// the window makes each signature expire.
-const SIGNATURE_LIFETIME: Duration = Duration::from_secs(10);
+pub use native::Connection;
 
 /// The time between two reads of the status of an approval.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// The name of the file of the agent key in the directory of the agent.
-const KEY_FILE: &str = "agent-key";
-
 /// The name of the file of the identity of the agent in the directory of the agent.
 const AGENT_FILE: &str = "agent";
-
-/// An HTTP/2 connection to the bank.
-#[derive(Debug)]
-pub struct Client(h2::client::SendRequest<Bytes>);
-
-impl Client {
-    /// A connection to the bank at `address`.
-    ///
-    /// # Errors
-    ///
-    /// The error of the connection or of the HTTP/2 handshake.
-    pub async fn connect(address: SocketAddr) -> Result<Self, Error> {
-        let tcp = tokio::net::TcpStream::connect(address).await?;
-        let (sender, connection) = h2::client::handshake(tcp).await?;
-        tokio::spawn(connection);
-        Ok(Self(sender))
-    }
-
-    /// The status and the body of the answer to `request`.
-    pub(crate) async fn send(&mut self, request: Request<Vec<u8>>) -> Result<(StatusCode, Vec<u8>), Error> {
-        let (parts, body) = request.into_parts();
-        let send = async {
-            let mut sender = self.0.clone().ready().await?;
-            let (answer, mut stream) = sender.send_request(Request::from_parts(parts, ()), body.is_empty())?;
-            if !body.is_empty() {
-                stream.send_data(body.into(), true)?;
-            }
-            let answer = answer.await?;
-            let status = answer.status();
-            let mut body = answer.into_body();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.data().await {
-                let chunk = chunk?;
-                (chunk.len() <= ANSWER_BYTES_MAX - bytes.len()).ok_or("the answer is too long")?;
-                bytes.extend_from_slice(&chunk);
-                body.flow_control().release_capacity(chunk.len())?;
-            }
-            Ok::<_, Error>((status, bytes))
-        };
-        tokio::time::timeout(ANSWER_TIMEOUT, send).await?
-    }
-
-    /// The answer to a `POST` of the JSON `body` to `path`, with no signature.
-    async fn post(&mut self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
-        self.send(json_request(path, body)?).await
-    }
-}
 
 /// The request of a `POST` of the JSON `body` to `path` of the bank.
 pub(crate) fn json_request(path: &str, body: Vec<u8>) -> Result<Request<Vec<u8>>, Error> {
@@ -119,19 +50,6 @@ fn object(members: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Refuses an answer of the bank to `what` that is not `200 OK`.
-fn accepted(status: StatusCode, what: &str) -> Result<(), Error> {
-    (status == StatusCode::OK).ok_or_else(|| format!("the bank refused {what} ({status})").into())
-}
-
-/// The base64url text of `bytes`.
-fn base64url(bytes: &[u8]) -> Result<String, Error> {
-    let mut out = vec![0; Url.encoded_len(bytes.len()).ok_or("a value that is too long")?];
-    let len = Url.encode(bytes, &mut out)?.len();
-    out.truncate(len);
-    Ok(String::from_utf8(out)?)
-}
-
 /// An approval that the bank asked the owner for: the identity of its instance, and the address of the approval page
 /// for the owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,14 +72,11 @@ pub enum Answer {
     Refused(StatusCode, String),
 }
 
-/// The payment agent: its key in custody, its identity, and its connection to the bank.
+/// The payment agent: its identity, its client of the bank, and its connection for each payment.
 pub struct Agent {
-    keys: Keys,
     id: Id<AgentId>,
     client: Client,
-    random: ChaCha20Rng,
-    clock: Clock,
-    credential: Option<Vec<u8>>,
+    connection: Connection,
 }
 
 impl Agent {
@@ -171,23 +86,12 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of custody and of the bank, such as a code that serves no offer.
-    pub async fn pair(
-        directory: &Path,
-        mut client: Client,
-        code: &str,
-        mut random: ChaCha20Rng,
-        clock: Clock,
-    ) -> Result<Self, Error> {
+    pub async fn pair(directory: &Path, connection: Connection, code: &str, clock: Clock) -> Result<Self, Error> {
         (!directory.exists()).ok_or("the agent directory exists: give a new one")?;
-        let keys = Keys::open(directory, KEY_FILE, &mut random).await;
-        let keys = keys.map_err(|error| error.to_string())?;
-        let key = base64url(&keys.handle.public_key())?;
-        let body = object(&[("code", code), ("key", &key), ("name", "payment-agent")])?;
-        let (status, answer) = client.post("/agents/pair", body).await?;
-        accepted(status, "the pairing")?;
-        let [agent] = strings(&answer, ["agent"]).ok_or("the pairing answer has no agent")?;
-        std::fs::write(directory.join(AGENT_FILE), &agent)?;
-        Self::with(keys, &agent, client, random, clock)
+        let (client, _) = connection.client(ORIGIN, directory, move || clock()).await?;
+        let id = client.pair(code, "payment-agent").await?;
+        std::fs::write(directory.join(AGENT_FILE), id.to_string())?;
+        Ok(Self { id, client, connection })
     }
 
     /// The agent of the directory `directory`, which an earlier pairing made.
@@ -195,68 +99,10 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the files and of custody.
-    pub async fn open(directory: &Path, client: Client, mut random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        let keys = Keys::open(directory, KEY_FILE, &mut random).await;
-        let keys = keys.map_err(|error| error.to_string())?;
-        let agent = std::fs::read_to_string(directory.join(AGENT_FILE))?;
-        Self::with(keys, &agent, client, random, clock)
-    }
-
-    fn with(keys: Keys, agent: &str, client: Client, random: ChaCha20Rng, clock: Clock) -> Result<Self, Error> {
-        Ok(Self {
-            keys,
-            id: agent.parse()?,
-            client,
-            random,
-            clock,
-            credential: None,
-        })
-    }
-
-    /// The credential of the agent under its grant: the bank checks a proof by the current key.
-    async fn credential(&mut self) -> Result<Vec<u8>, Error> {
-        if let Some(credential) = &self.credential {
-            return Ok(credential.clone());
-        }
-        let audience = auth::audience();
-        let statement = grant::statement(&auth::authority(), &self.id, &audience, None);
-        let mut nonce = [0; 32];
-        self.random.fill_bytes(&mut nonce);
-        let (Keys { custody, handle }, now) = (&self.keys, (self.clock)());
-        let proof = prove(custody, handle, &statement, &audience, &nonce, now, &mut self.random).await?;
-        let (agent, audience) = (self.id.to_string(), audience.to_string());
-        let (nonce, proof) = (base64url(&nonce)?, base64url(&proof)?);
-        let body = object(&[
-            ("agent", &agent),
-            ("audience", &audience),
-            ("nonce", &nonce),
-            ("proof", &proof),
-        ])?;
-        let (status, answer) = self.client.post("/agents/credential", body).await?;
-        accepted(status, "the credential: the owner allows payments first")?;
-        let [credential] = strings(&answer, ["credential"]).ok_or("the answer has no credential")?;
-        let mut bytes = vec![0; Url.decoded_len(credential.as_bytes())?];
-        Url.decode(credential.as_bytes(), &mut bytes)?;
-        self.credential = Some(bytes.clone());
-        Ok(bytes)
-    }
-
-    /// The answer to a `POST` of the JSON `body` to `path`, signed by the agent key with its credential.
-    async fn signed(&mut self, path: &str, body: Vec<u8>) -> Result<(StatusCode, Vec<u8>), Error> {
-        let credential = self.credential().await?;
-        let mut request = json_request(path, body)?;
-        let (Keys { custody, handle }, now, random) = (&self.keys, (self.clock)(), &mut self.random);
-        sign_request(
-            custody,
-            handle,
-            &credential,
-            &mut request,
-            SIGNATURE_LIFETIME,
-            now,
-            random,
-        )
-        .await?;
-        self.client.send(request).await
+    pub async fn open(directory: &Path, connection: Connection, clock: Clock) -> Result<Self, Error> {
+        let id = std::fs::read_to_string(directory.join(AGENT_FILE))?.parse()?;
+        let (client, _) = connection.client(ORIGIN, directory, move || clock()).await?;
+        Ok(Self { id, client, connection })
     }
 
     /// Waits until the owner approves the instance `instance`, for at most the lifetime of an instance.
@@ -264,13 +110,13 @@ impl Agent {
     /// # Errors
     ///
     /// An instance that the owner denied, an instance that ended with no approval, and the errors of the bank.
-    pub async fn wait(&mut self, instance: &str) -> Result<(), Error> {
+    pub async fn wait(&self, instance: &str) -> Result<(), Error> {
         let polls = LIFETIME_MAX.as_secs() / POLL_INTERVAL.as_secs() + 1;
         for _ in 0..polls {
             let body = object(&[("instance", instance)])?;
-            let (status, answer) = self.client.post("/approvals/status", body).await?;
-            (status == StatusCode::OK).ok_or("the approval ended: ask again")?;
-            let [state] = strings(&answer, ["status"]).ok_or("the answer has no status")?;
+            let answer = self.connection.send(json_request("/approvals/status", body)?).await?;
+            (answer.status() == StatusCode::OK).ok_or("the approval ended: ask again")?;
+            let [state] = strings(answer.body(), ["status"]).ok_or("the answer has no status")?;
             match &*state {
                 "approved" => return Ok(()),
                 "denied" => return Err("the owner denied the payment".into()),
@@ -287,11 +133,14 @@ impl Agent {
     /// # Errors
     ///
     /// The errors of the connection and of the signature, and an answer `202` with no instance.
-    pub async fn pay(&mut self, payment: &Payment, instance: Option<&str>) -> Result<Answer, Error> {
+    pub async fn pay(&self, payment: &Payment, instance: Option<&str>) -> Result<Answer, Error> {
         let (id, amount) = (payment.id.text(), payment.amount());
         let mut members = vec![("payment", id.as_str()), ("amount", &amount), ("payee", &payment.payee)];
         members.extend(instance.map(|instance| ("instance", instance)));
-        let (status, answer) = self.signed(PAYMENTS, object(&members)?).await?;
+        let mut request = json_request(PAYMENTS, object(&members)?)?;
+        self.client.sign(&self.id, &mut request).await?;
+        let answer = self.connection.send(request).await?;
+        let (status, answer) = (answer.status(), answer.into_body());
         Ok(match status {
             StatusCode::OK => Answer::Paid(String::from_utf8(answer)?),
             StatusCode::ACCEPTED => {

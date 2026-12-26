@@ -851,6 +851,19 @@ pub(crate) fn required(algorithm: Algorithm, public: &[u8]) -> Option<String> {
     })
 }
 
+/// Whether a site signs JWTs with `algorithm`: an algorithm of [`required`].
+pub(crate) const fn signs(algorithm: Algorithm) -> bool {
+    matches!(
+        algorithm,
+        Algorithm::MlDsa65EcdsaP256 | Algorithm::MlDsa65 | Algorithm::Es256 | Algorithm::Ed25519
+    )
+}
+
+/// The `kid` of the key `key` in a [`key_set`], which each JWT that it signs names, or `None` as for [`required`].
+pub(crate) fn kid(key: &Handle) -> Option<String> {
+    required(key.algorithm(), &key.public_key()).map(|jwk| thumbprint(&jwk))
+}
+
 /// The base64url of the JWK SHA-256 thumbprint of the JWK `required` of [`required`] (RFC 7638).
 pub(crate) fn thumbprint(required: &str) -> String {
     encode(&crypto::sha256(required.as_bytes()))

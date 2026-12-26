@@ -8,18 +8,20 @@
 //! `pair` reads the pairing code from standard input, so the code never enters the process arguments, where another
 //! process can read it. The agent keeps its key and its identity in `.rsauthnz-payment-agent` in the home directory.
 
-#[cfg(not(target_os = "linux"))]
 use core::time::Duration;
 use std::io::{BufRead as _, Read as _};
 use std::sync::Arc;
 
-use operation_approval::agent::{Agent, Answer, Client};
+use operation_approval::agent::{Agent, Answer, Connection};
 use operation_approval::{Clock, Error, Payment, PaymentId};
 use rsasync::clock::PhysicalClock;
 
 /// The bound of the system clock that the operator states, on a system that gives none: macOS and Windows.
 #[cfg(not(target_os = "linux"))]
 const STATED_BOUND: Duration = Duration::from_secs(1);
+
+/// The longest wait for one answer of the bank.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "Use: payment-agent pair, with the pairing code on standard input, or payment-agent pay AMOUNT PAYEE, with AMOUNT in euros.";
 
@@ -47,7 +49,6 @@ async fn main() -> Result<(), Error> {
     #[cfg(not(target_os = "linux"))]
     let system = system.with_bound(STATED_BOUND);
     let clock: Clock = Arc::new(move || system.read());
-    let mut random = rsauthnz::random::system();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["pair"] => {
@@ -59,19 +60,20 @@ async fn main() -> Result<(), Error> {
             Command::Pair(line.trim_end_matches(['\n', '\r']).to_owned())
         }
         ["pay", amount, payee] => {
-            let payment = Payment::new(PaymentId::draw(&mut random), amount, payee);
+            let payment = Payment::new(PaymentId::draw(&mut rsauthnz::random::system()), amount, payee);
             Command::Pay(payment.ok_or("a payment is like 120.00 DE89370400440532013000")?)
         }
         _ => return Err(USAGE.into()),
     };
-    let client = Client::connect((core::net::Ipv4Addr::LOCALHOST, 8090).into()).await?;
+    let address = (core::net::Ipv4Addr::LOCALHOST, 8090).into();
+    let connection = Connection::connect(address, ANSWER_TIMEOUT).await?;
     match command {
         Command::Pair(code) => {
-            Agent::pair(&directory, client, &code, random, clock).await?;
+            Agent::pair(&directory, connection, &code, clock).await?;
             println!("Paired. Run `pay` to send a payment.");
         }
         Command::Pay(payment) => {
-            let mut agent = Agent::open(&directory, client, random, clock).await?;
+            let agent = Agent::open(&directory, connection, clock).await?;
             let (amount, id) = (payment.amount(), payment.id.text());
             println!("Payment {id}: {amount} EUR to {}.", payment.payee);
             let mut answer = agent.pay(&payment, None).await?;

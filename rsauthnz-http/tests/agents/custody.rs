@@ -165,7 +165,7 @@ fn a_custody_that_cannot_serve_now_answers_503_and_the_token_request_commits_not
     let service = Arc::new(Mutex::new(Service::Serves));
     let site = site("custody-down", &service);
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
-    let form = site.token_form(&mut browser);
+    let form = site.token_form(&mut browser, MCP);
     let token = || {
         ready(
             site.routes

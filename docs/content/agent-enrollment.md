@@ -55,7 +55,7 @@ ask the person to approve it. So use the first route of this table that the agen
 | [Pairing](#pair-an-agent) | Each other agent | The owner makes a code and copies it into the agent |
 | [Code of the agent](#let-an-agent-show-a-code) | Only an agent that takes no input | The owner checks the name and the key |
 
-An agent is no browser. Its requests are JSON with `Content-Type: application/json`, and they carry no `Origin`, no
+A Rust agent uses the [client](client.md), which sends the requests of this page. An agent is no browser: its requests are JSON with `Content-Type: application/json`, and they carry no `Origin`, no
 `Sec-Fetch-Site`, and no `Cookie`. Each key, signature, and nonce in a body is base64url with no padding.
 
 Each agent keeps its key in a [custody](custody.md#hold-a-key-of-your-own). It is a key of `Algorithm::MlDsa65EcdsaP256`.

@@ -9,7 +9,13 @@ The fields add about 12 KB to each request. For many small messages, the agent c
 
 ## Sign a request
 
-Get an [agent credential](grants.md#get-an-agent-credential) first. Then sign each request just before you send it:
+Sign each request just before you send it. The [client](client.md) also keeps the credential of the agent current:
+
+```rust
+client.sign(&agent, &mut request).await?;
+```
+
+With no client, get a [credential](grants.md#get-an-agent-credential), and give it with the key:
 
 ```rust
 use rsauthnz::httpsig;

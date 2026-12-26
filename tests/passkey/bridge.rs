@@ -9,6 +9,7 @@ use rsauthnz::bridge::{
     self, Bridge, Client, Document, Documents, Error as BridgeError, Exchange, Format, Refusal, Resource, Scope, Token,
 };
 use rsauthnz::credential::{Claims, Draft as CredentialDraft, Serial, Subject};
+use rsauthnz::crypto::Algorithm;
 use rsauthnz::grant::{Approval, Budget, Draft, Error, Grants, Permission, Window};
 use rsauthnz::id::{Agent, Id};
 use rsauthnz::jose::dpop::Proof;
@@ -78,7 +79,7 @@ fn bridge(grants: &Grants, documents: Documents) -> Bridge {
         Resource {
             uri: REPORTS.into(),
             audience: audience("reports"),
-            format: Format::Jwt,
+            format: Format::Jwt(Algorithm::MlDsa65EcdsaP256),
         },
         Resource {
             uri: DOCS.into(),
@@ -261,14 +262,14 @@ impl Mcp {
             .map(|proof| Proof::check(proof, "POST", TOKEN_URI, None, at(seconds), &mut budget()))
             .transpose()
             .map_err(BridgeError::Dpop)?;
-        let handle = self.grantor.issuer.handle();
+        let signers = [&self.grantor.issuer.handle()];
         let site = &mut self.grantor.world.site;
         let exchange = self.bridge.exchange(
             &mut site.node.memory,
             body.as_bytes(),
             proof.as_ref(),
             self.document.as_ref(),
-            &handle,
+            &signers,
             &self.grantor.policy,
             at(seconds),
             &mut site.random,
@@ -278,6 +279,15 @@ impl Mcp {
             rsauthnz::store::Failure::Refused(error) => error,
             rsauthnz::store::Failure::Store(error) => panic!("the read failed: {error:?}"),
         })
+    }
+
+    /// The profile of the resource server of [`REPORTS`], with the key set of the site.
+    fn reports(&self) -> jose::Profile {
+        let keys = jose::key_set(&[&self.grantor.issuer.handle()]).expect("a key set");
+        let algorithm = Algorithm::MlDsa65EcdsaP256;
+        let profile = jose::Profile::new(algorithm, JwtKind::Access, ISSUER, REPORTS, Limits::default());
+        let profile = profile.and_then(|profile| profile.with_key_set(keys.as_bytes()));
+        profile.expect("the keys of the site")
     }
 
     /// The token of an exchange that gives one: custody signs it, unless it is a reference token, and its commit
@@ -562,16 +572,7 @@ fn a_token_ends_at_the_grant_deadline() {
 
     let (jwt, _) = mcp.connect(REPORTS, deadline, 40);
     assert_eq!(jwt.expires(), deadline);
-    let profile = jose::Profile::new(
-        rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
-        JwtKind::Access,
-        ISSUER,
-        REPORTS,
-        Limits::default(),
-    )
-    .expect("a profile")
-    .with_key(None, mcp.grantor.issuer.key())
-    .expect("the issuer key");
+    let profile = mcp.reports();
     // Each reading of the tests has a bound of 1 second, so its latest time is 1 second later.
     profile.verify_jwt(jwt.access_token(), at(298)).unwrap();
     assert_eq!(
@@ -586,16 +587,7 @@ fn a_token_ends_at_the_grant_deadline() {
 fn a_jwt_names_the_owner_as_subject_and_the_client_agent_as_actor() {
     let mut mcp = Mcp::new();
     let (jwt, agent) = mcp.connect(REPORTS, time(3600), 30);
-    let profile = jose::Profile::new(
-        rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
-        JwtKind::Access,
-        ISSUER,
-        REPORTS,
-        Limits::default(),
-    )
-    .expect("a profile")
-    .with_key(None, mcp.grantor.issuer.key())
-    .expect("the issuer key");
+    let profile = mcp.reports();
     let verified = profile
         .verify_jwt(jwt.access_token(), at(32))
         .expect("a JWT access token");
@@ -680,12 +672,15 @@ fn a_restore_ends_each_code() {
 #[test]
 fn the_metadata_advertises_s256_the_issuer_parameter_and_the_authorization_server() {
     let mcp = Mcp::new();
-    let server = mcp
-        .bridge
-        .server_metadata("https://acme.test/authorize", "https://acme.test/token");
+    let server = mcp.bridge.server_metadata(
+        "https://acme.test/authorize",
+        "https://acme.test/token",
+        "https://acme.test/keys",
+    );
     let server = String::from_utf8(server).expect("UTF-8");
     for member in [
         r#""issuer":"https://acme.test""#,
+        r#""jwks_uri":"https://acme.test/keys""#,
         r#""code_challenge_methods_supported":["S256"]"#,
         r#""authorization_response_iss_parameter_supported":true"#,
         r#""token_endpoint_auth_methods_supported":["none"]"#,
@@ -1348,16 +1343,7 @@ fn a_jwt_and_an_introspection_name_no_action_with_a_budget_or_an_approval_mark()
     let json = String::from_utf8(token.json().expect("a body")).expect("UTF-8");
     mcp.limited(&agent, "reports", 40);
     let refreshed = mcp.refreshed(&member(&json, "refresh_token"), 100);
-    let profile = jose::Profile::new(
-        rsauthnz::crypto::Algorithm::MlDsa65EcdsaP256,
-        JwtKind::Access,
-        ISSUER,
-        REPORTS,
-        Limits::default(),
-    )
-    .expect("a profile")
-    .with_key(None, mcp.grantor.issuer.key())
-    .expect("the issuer key");
+    let profile = mcp.reports();
     let verified = profile
         .verify_jwt(&member(&refreshed, "access_token"), at(101))
         .expect("a JWT access token");

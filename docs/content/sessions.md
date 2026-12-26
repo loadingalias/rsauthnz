@@ -65,8 +65,8 @@ import { asserted } from "/rsauthnz.js";
 const orders = await asserted(() => fetch("/app/orders"));
 ```
 
-`asserted` gets a new assertion before the old one ends. When your route refuses with `Problem::RefreshAssertion`, `asserted` gets
-a new assertion and sends the request one more time. It never repeats a request whose response is lost.
+`asserted` gets a new assertion before the old one ends. When your route refuses with `ProblemKind::RefreshAssertion`, `asserted`
+gets a new assertion and sends the request one more time. It never repeats a request whose response is lost.
 
 - **Lifetime.** `Builder::assertions(audience, lifetime)` sets another lifetime, of at most 300 seconds.
 - **Another process.** A backend in another process [gets the keys with its own credential](backend.md#check-the-request-of-a-browser).

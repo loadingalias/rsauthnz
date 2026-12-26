@@ -10,7 +10,7 @@ use core::pin::Pin;
 
 use rscrypto::SecretVec;
 
-use super::issuer::{EventKey, Loaded};
+use super::issuer::Loaded;
 use super::{Auth, Error, site_id};
 use crate::cbor::Value;
 use crate::event::{
@@ -251,28 +251,6 @@ impl<S: Store + Journal + Clone> Auth<S> {
         }
     }
 
-    /// The JWK set of the keys that sign the events of the receivers, for the `jwks_uri` of the transmitter: for each
-    /// algorithm the key that signs, the key before it, and the next key of a routine rotation.
-    ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, and after a change of the issuer key the
-    /// operations of custody that open these keys.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Event`] with [`event::Error::Off`](Refused::Off) for a site with no receiver, [`Error::Custody`] if the
-    /// custody refuses a key, and [`Error::Store`] if the read fails.
-    pub async fn event_keys(&self) -> Result<String, Error<<S as Store>::Error>> {
-        (!self.inner.receivers.is_empty()).ok_or(Error::Event(Refused::Off))?;
-        let now = self.now();
-        let loaded = self.event_signing(now).await?;
-        let keys = loaded.events.get().into_iter().flatten();
-        let listed: Vec<_> = keys
-            .filter(|key| key.until.is_none_or(|until| now.estimate() < until))
-            .map(|key| &key.handle)
-            .collect();
-        jose::key_set(&listed).map_err(|_| Error::Issuer)
-    }
-
     /// The version of the stream record of `receiver`, and its stream.
     async fn stream(
         &self,
@@ -364,7 +342,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             );
         }
         let keys = match owed.first() {
-            Some(_) => Some(self.event_signing(now).await?),
+            Some(_) => Some(self.jwt_signing(now).await?),
             None => None,
         };
         Ok(Page {
@@ -426,11 +404,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
         owed: &Owed,
         now: Reading,
     ) -> Result<String, Error<<S as Store>::Error>> {
-        let keys = page.keys.as_ref().and_then(|loaded| loaded.events.get());
-        let mut keys = keys.into_iter().flatten();
-        let key = keys.find(|key| key.signs && key.handle.algorithm() == receiver.algorithm);
-        let EventKey { handle, kid, .. } = key.ok_or(Error::Issuer)?;
-        let alg = jose::alg(handle.algorithm()).ok_or(Error::Issuer)?;
+        let keys = page.keys.iter().flat_map(|loaded| loaded.signers());
+        let handle = keys.into_iter().find(|key| key.algorithm() == receiver.algorithm);
+        let handle = handle.ok_or(Error::Issuer)?;
+        let (alg, kid) = jose::alg(handle.algorithm())
+            .zip(jose::kid(handle))
+            .ok_or(Error::Issuer)?;
         let header = format!(r#"{{"alg":"{alg}","kid":"{kid}","typ":"secevent+jwt"}}"#);
         let (origin, page) = (self.inner.rp.origin(), &self.inner.page);
         let claims = owed.claims(origin, page, &receiver.audience, now.estimate());

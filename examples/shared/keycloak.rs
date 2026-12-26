@@ -100,7 +100,7 @@ impl Host {
         })
     }
 
-    pub(crate) fn custody(&self) -> Result<FileCustody, Box<dyn core::error::Error>> {
+    pub(crate) fn custody(&self) -> Result<FileCustody, Box<dyn core::error::Error + Send + Sync>> {
         let path = self.act("custody", "", &[])?;
         Ok(FileCustody::open(Path::new(&path), Isolation::User)?)
     }

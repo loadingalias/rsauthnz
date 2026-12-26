@@ -131,8 +131,8 @@ The issuer key signs the credentials of CLIs and agents, the tokens of the [brid
 2. Sign the operator in, with a [fresh user verification](accounts.md#fresh-user-verification).
 3. Send `POST /issuer/rotate` with `{"rotation":"routine"}`. For an emergency, send
    `{"rotation":"emergency","compromise":"<seconds since the Unix epoch>"}`. `Auth::rotate_issuer` does the same in Rust.
-4. After a routine rotation, give the new public key to each verifier outside the site within the lead.
-   `auth.issuer_keys().await` gives each key with its times.
+4. After a routine rotation, give the new public key to each verifier that holds a copy of it within the lead.
+   `auth.issuer_keys().await` gives each key with its times. A JWT library reads the key set of the site again.
 
 After an emergency rotation:
 

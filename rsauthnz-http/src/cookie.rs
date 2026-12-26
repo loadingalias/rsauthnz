@@ -121,7 +121,7 @@ impl Site {
     }
 
     /// Checks the application assertion in the request. Call this before any application effect.
-    /// A missing or expired cookie gives [`crate::Problem::RefreshAssertion`].
+    /// A missing or expired cookie gives [`crate::ProblemKind::RefreshAssertion`].
     ///
     /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). No allocation, storage read, or network call.
     ///
@@ -141,10 +141,13 @@ impl Site {
         };
         let text = ASSERTION
             .find_with(headers, prefix)?
-            .ok_or(crate::Problem::RefreshAssertion)?;
-        keys.check(text, now).map_err(|error| match error {
-            assertion::Error::Ended => crate::Problem::RefreshAssertion,
-            _ => crate::Problem::Refusal(Refusal::Cookie),
+            .ok_or(crate::ProblemKind::RefreshAssertion)?;
+        keys.check(text, now).map_err(|error| {
+            let kind = match error {
+                assertion::Error::Ended => crate::ProblemKind::RefreshAssertion,
+                _ => crate::ProblemKind::Refusal(Refusal::Cookie),
+            };
+            crate::Problem::new(kind, error)
         })
     }
 

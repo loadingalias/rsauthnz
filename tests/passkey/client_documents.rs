@@ -91,8 +91,8 @@ fn a_client_of_a_document_gets_a_token_that_the_resource_checks() {
         (authorization.client().name.as_str(), authorization.described()),
         ("Build agent", Some("agent.example"))
     );
-    let metadata =
-        String::from_utf8(mcp.bridge.server_metadata("https://acme.test/consent", TOKEN_URI)).expect("UTF-8");
+    let metadata = mcp.bridge.server_metadata("https://acme.test/consent", TOKEN_URI, "");
+    let metadata = String::from_utf8(metadata).expect("UTF-8");
     assert!(
         metadata.contains(r#""token_endpoint_auth_methods_supported":["none","private_key_jwt"]"#)
             && metadata.contains(r#""client_id_metadata_document_supported":true"#),

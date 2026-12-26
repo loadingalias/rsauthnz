@@ -21,14 +21,14 @@ use rsauthnz::transition::{OperationId, Recovery};
 use rscrypto::ChaCha20Rng;
 
 use crate::routes::backend::limits;
-use crate::{Problem, Refusal, SignedBody, Site};
+use crate::{Problem, ProblemKind, Refusal, SignedBody, Site};
 
 /// The least time from one request for the keys to the next. A set that is due again at once, such as from an `Auth`
 /// whose clock is behind, waits this long.
 const RETRY: Duration = Duration::from_secs(1);
 
 /// The problem of a call with no complete answer. The `Auth` can have committed it, so look the operation up.
-const UNKNOWN: Problem = Problem::Recovery(Recovery::Lookup);
+const UNKNOWN: ProblemKind = ProblemKind::Recovery(Recovery::Lookup);
 
 /// The response of the host to a call, or `None` for no complete response.
 type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
@@ -49,7 +49,7 @@ type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
 /// no request of its agent.
 ///
 /// Each error is the [`Problem`] of the `Auth`, so `?` in a handler gives the same response as in its process.
-/// [`Problem::Backend`] is the one that the application corrects itself: its credential, its key, or its clock.
+/// [`ProblemKind::Backend`] is the one that the application corrects itself: its credential, its key, or its clock.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -172,7 +172,7 @@ impl Backend {
     ///
     /// # Errors
     ///
-    /// [`Problem::RefreshAssertion`] for no assertion or an ended one: the browser adapter refreshes it, and sends the
+    /// [`ProblemKind::RefreshAssertion`] for no assertion or an ended one: the browser adapter refreshes it, and sends the
     /// request once more. [`Recovery::Wait`] before the first keys, and for an assertion of a key that did not come yet. A
     /// refusal for each other assertion.
     pub async fn assertion(&self, headers: &HeaderMap) -> Result<Checked, Problem> {
@@ -183,22 +183,22 @@ impl Backend {
             };
             // The call holds no lock.
             if let Ok(keys) = self
-                .call(vec![Value::Text("keys")], Problem::Recovery(Recovery::Wait), read)
+                .call(vec![Value::Text("keys")], ProblemKind::Recovery(Recovery::Wait), read)
                 .await
             {
                 self.state().keys = Some(keys);
             }
         }
         let (now, state) = ((self.clock)(), self.state());
-        let keys = state.keys.as_ref().ok_or(Problem::Recovery(Recovery::Wait))?;
+        let keys = state.keys.as_ref().ok_or(ProblemKind::Recovery(Recovery::Wait))?;
         self.site
             .assertion(headers, keys, now)
-            .map_err(|problem| match problem {
+            .map_err(|problem| match problem.kind() {
                 // The set that did not come can have the key of this assertion.
-                Problem::Refusal(_) if now.latest().is_ok_and(|latest| latest >= keys.refresh_at()) => {
-                    Problem::Recovery(Recovery::Wait)
+                ProblemKind::Refusal(_) if now.latest().is_ok_and(|latest| latest >= keys.refresh_at()) => {
+                    Problem::new(ProblemKind::Recovery(Recovery::Wait), problem)
                 }
-                problem => problem,
+                _ => problem,
             })
     }
 
@@ -220,7 +220,7 @@ impl Backend {
     ) -> Result<Caller, Problem> {
         let digest = request.body().covered().digest();
         let call = forward("agent", request, &digest, action, resource);
-        self.call(call, Problem::Recovery(Recovery::Wait), caller).await
+        self.call(call, ProblemKind::Recovery(Recovery::Wait), caller).await
     }
 
     /// The agent of [`Self::agent`], also for an action that the owner limits. Use it for a request that comes before its
@@ -239,7 +239,7 @@ impl Backend {
     ) -> Result<Caller, Problem> {
         let digest = request.body().covered().digest();
         let call = forward("agent_limited", request, &digest, action, resource);
-        self.call(call, Problem::Recovery(Recovery::Wait), caller).await
+        self.call(call, ProblemKind::Recovery(Recovery::Wait), caller).await
     }
 
     /// The hold of `cost` in the smallest step of `unit` for `operation`, which `request` of an agent asks for with
@@ -276,7 +276,7 @@ impl Backend {
                 Value::Array(vec![Value::Bytes(instance.as_bytes()), Value::Bytes(approved.form())])
             }),
         ]);
-        self.settled(operation, call).await?.ok_or(UNKNOWN)
+        Ok(self.settled(operation, call).await?.ok_or(UNKNOWN)?)
     }
 
     /// Captures the hold of `operation` after the application committed its effect
@@ -290,7 +290,7 @@ impl Backend {
     /// capture it again, which gives the same hold.
     pub async fn capture(&self, operation: &OperationId) -> Result<Hold, Problem> {
         let call = vec![Value::Text("capture"), Value::Bytes(operation.as_bytes())];
-        self.settled(operation, call).await?.ok_or(UNKNOWN)
+        Ok(self.settled(operation, call).await?.ok_or(UNKNOWN)?)
     }
 
     /// Voids the hold of `operation` after the application committed `refusal`, also with no hold
@@ -338,7 +338,7 @@ impl Backend {
     async fn call<T>(
         &self,
         call: Vec<Value<'_>>,
-        lost: Problem,
+        lost: ProblemKind,
         read: impl FnOnce(&Value<'_>) -> Option<T>,
     ) -> Result<T, Problem> {
         let encode = |parts| cbor::encode(&Value::Array(parts), limits()).map_err(|_| Refusal::BodyBytes);
@@ -355,17 +355,20 @@ impl Backend {
             now,
             &mut random,
         );
-        let proof = proof.await.map_err(|error| match error {
-            credential::Error::Custody(custody::Error::Unavailable) => Problem::Recovery(Recovery::Wait),
-            _ => Problem::Backend,
+        let proof = proof.await.map_err(|error| {
+            let kind = match error {
+                credential::Error::Custody(custody::Error::Unavailable) => ProblemKind::Recovery(Recovery::Wait),
+                _ => ProblemKind::Backend,
+            };
+            Problem::new(kind, error)
         })?;
         let body = encode([credential, &proof, &call].map(|part| Value::Bytes(part)).into())?;
         let answer = (self.post)(body).await.ok_or(lost)?;
         if answer.status() != StatusCode::OK {
-            return Err(Problem::of(&answer).unwrap_or(lost));
+            return Err(ProblemKind::of(&answer).unwrap_or(lost).into());
         }
         let value = cbor::decode(answer.body(), limits()).ok();
-        value.as_ref().and_then(read).ok_or(lost)
+        Ok(value.as_ref().and_then(read).ok_or(lost)?)
     }
 
     /// Whether the keys are due, and no request for them started in the last [`RETRY`]. Then one starts now.

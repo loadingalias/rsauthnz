@@ -17,9 +17,10 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::time::Duration;
 use std::sync::Arc;
 
-use native_agent::agent::{Agent, Answer, Client, Dose, DoseId, Enrollment, Outcome, Reply};
-use native_agent::{BEDSIDE_PORT, Clock, Error, HTTP_PORT, loopback};
+use native_agent::agent::{Agent, Answer, Connection, Dose, DoseId, Enrollment, Outcome, Reply};
+use native_agent::{BEDSIDE_PORT, Clock, Error, HTTP_PORT};
 use rsasync::clock::PhysicalClock;
+use rsauthnz_http::client::open;
 
 /// The bound of the system clock that the operator states, on a system that gives none: macOS and Windows.
 #[cfg(not(target_os = "linux"))]
@@ -51,32 +52,28 @@ async fn main() -> Result<(), Error> {
     #[cfg(not(target_os = "linux"))]
     let system = system.with_bound(STATED_BOUND);
     let clock: Clock = Arc::new(move || system.read());
-    let mut random = rsauthnz::random::system();
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, HTTP_PORT));
-    let mut client = Client::connect(address, ANSWER_TIMEOUT).await?;
+    let connection = Connection::connect(address, ANSWER_TIMEOUT).await?;
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let open = |client| Agent::open(&directory, client, rsauthnz::random::system(), Arc::clone(&clock));
+    let agent = Agent::open(&directory, connection.clone(), Arc::clone(&clock));
     match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["enroll"] => {
-            let enrollment = Enrollment::start(&directory, &mut client, &mut random).await?;
+            let enrollment = Enrollment::start(&directory, connection, clock).await?;
             println!(
                 "Approve the agent with the code {} on {}",
-                enrollment.code(),
-                enrollment.page()
+                enrollment.request.user_code, enrollment.request.page
             );
             println!("Key fingerprint {}", enrollment.fingerprint());
-            loopback::open(enrollment.page())?;
-            let agent = enrollment
-                .finish(&directory, client, random, Arc::clone(&clock))
-                .await?;
+            open(&enrollment.request.page)?;
+            let agent = enrollment.finish().await?;
             println!("Enrolled as {}. Grant it a ward on the page of the record.", agent.id());
         }
         ["chart", ward] => {
-            let (status, chart) = open(client).await?.chart(ward).await?;
+            let (status, chart) = agent.await?.chart(ward).await?;
             println!("{status}: {chart}");
         }
         ["vitals", root, ward, patient] => {
-            let mut agent = open(client).await?;
+            let agent = agent.await?;
             let bedside = SocketAddr::from((Ipv4Addr::LOCALHOST, BEDSIDE_PORT));
             let mut session = agent.bedside(bedside, "localhost", std::fs::read(root)?).await?;
             let mut proved = tokio::time::Instant::now();
@@ -98,9 +95,9 @@ async fn main() -> Result<(), Error> {
             }
         }
         ["dose", ward, patient, drug, mg] => {
-            let id = DoseId::draw(&mut random);
+            let id = DoseId::draw(&mut rsauthnz::random::system());
             let dose = Dose::new(id, ward, patient, drug, mg).ok_or("a dose is like 4b-02 paracetamol 1000")?;
-            match open(client).await?.dose(&dose).await? {
+            match agent.await?.dose(&dose).await? {
                 Answer::Recorded => println!("Recorded dose {}.", id.text()),
                 Answer::Refused(status, refused) => println!("The record refused the dose ({status}): {refused}"),
                 Answer::Unknown => println!(
@@ -113,7 +110,7 @@ async fn main() -> Result<(), Error> {
         ["outcome", id, ward, patient, drug, mg] => {
             let id = DoseId::parse(id).ok_or("a dose identity has 22 base64url characters")?;
             let dose = Dose::new(id, ward, patient, drug, mg).ok_or("a dose is like 4b-02 paracetamol 1000")?;
-            match open(client).await?.outcome(&dose).await? {
+            match agent.await?.outcome(&dose).await? {
                 Outcome::Recorded => println!("The record has the dose."),
                 Outcome::Refused => println!("The record refused the dose: it never commits."),
                 Outcome::Unknown => println!("The outcome is still unknown. Ask the nurse before a new dose."),

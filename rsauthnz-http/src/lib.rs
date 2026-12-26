@@ -17,6 +17,7 @@
 //! - [`machine_json`] and [`machine_cbor`] admit the JSON or CBOR body of a client that is no browser, such as an agent
 //!   ([`rsauthnz::agent`]) or a CLI, only with no cookie and no field that a browser sends.
 //! - [`sign_request`] and [`verify_signature`] sign the request of an agent and verify it ([`rsauthnz::httpsig`]).
+//! - [`client::Client`] is the other side: an agent or a CLI that enrolls its key and signs its requests.
 //! - [`Backend`] gives the checks and the holds of an [`Auth`](rsauthnz::auth::Auth) to an application in another
 //!   process.
 //! - [`bridge`] serves the endpoints of the bearer bridge ([`rsauthnz::bridge`]) and reads the bearer token of a
@@ -76,6 +77,7 @@
 
 mod backend;
 pub mod bridge;
+pub mod client;
 mod cookie;
 mod response;
 pub mod routes;
@@ -89,14 +91,14 @@ use http::header::{AsHeaderName, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, O
 pub use backend::{Backend, Caller};
 pub use cookie::CookieName;
 pub use response::{
-    Problem, RELATED_ORIGINS, TYPES, approval_component, browser_module, json, problem, redirect, related_origins,
-    waiting,
+    Problem, ProblemKind, RELATED_ORIGINS, TYPES, approval_component, browser_module, json, problem, redirect,
+    related_origins, waiting,
 };
 pub use routes::Routes;
 pub use signature::{BodyDigest, SignedBody, add_signature, sign_request, signature_draft, verify_signature};
 
 /// The site that the binding serves: its origin, the `SameSite` value of its cookies, and the address of the metadata
-/// of its protected resource, if the site is one ([`Problem::Unauthorized`]).
+/// of its protected resource, if the site is one ([`ProblemKind::Unauthorized`]).
 #[derive(Clone, Debug)]
 pub struct Site {
     /// The origin, in the form that a browser writes in `Origin`.
@@ -142,7 +144,7 @@ impl Site {
     }
 
     /// The site whose protected resource is `uri`, such as the MCP endpoint `https://app.example/mcp`. The challenge of
-    /// [`Problem::Unauthorized`] then names the metadata of the resource (RFC 9728, section 3.1): its well-known path
+    /// [`ProblemKind::Unauthorized`] then names the metadata of the resource (RFC 9728, section 3.1): its well-known path
     /// goes between the host and the path of `uri`. The route set takes the resource of its bridge. Set it for a
     /// [`Backend`], whose bridge is in another process.
     ///

@@ -80,7 +80,6 @@ its owner. Another person can take the earlier name. If an account has the new n
 ## Issue an invitation
 
 An invitation lets one person make one account. To accept no other sign-up, give the builder `.sign_up(SignUp::InvitationOnly)`.
-Make the first account before you do this, because only a signed-in person can invite.
 
 1. In your [policy](authorization.md#write-the-policy), permit `rsauthnz:account.invite` on `rsauthnz:site` for each person who can
    invite.
@@ -98,6 +97,14 @@ Make the first account before you do this, because only a signed-in person can i
 
 Each person who has the link can use it, one time, for 24 hours. The part after `#` never goes to a server or into its log. The
 activation refuses if the policy no longer permits the person who invited. After a lost answer of `invite`, make a new invitation.
+
+For the first account, or when each administrator lost access, call `operator_invite` in a program that only you can run, such as a
+command on the server. It needs no signed-in person and no policy:
+
+```rust
+let invitation = auth.operator_invite(&Name::new("admin@app.example")?).await?;
+println!("https://www.app.example/join#{}", invitation.as_str());
+```
 
 ## Show the activity of an account
 

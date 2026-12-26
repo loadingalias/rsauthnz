@@ -19,6 +19,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 
 ## Give agents limited access
 
+- [Write an agent or a CLI in Rust](client.md)
 - [Enroll an agent](agent-enrollment.md)
 - [Grant an agent access](grants.md)
 - [Limit what an agent spends](budgets.md)

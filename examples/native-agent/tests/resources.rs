@@ -34,7 +34,7 @@ use authenticator::Passkey;
 use axum::body::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode, Uri, header};
 use load::{Sample, percentile, records, times};
-use native_agent::agent::{Agent, Client, Enrollment, Reply};
+use native_agent::agent::{Agent, Connection, Enrollment, Reply};
 use native_agent::assistant::Authorization;
 use native_agent::link::{self, Frame, Link};
 use native_agent::{Clock, HealthRecord, ORIGIN, bedside};
@@ -171,8 +171,8 @@ impl World {
         let passkey = |seed| Passkey::new(Algorithm::Es256, -7, seed);
         let mut victim_nurse = Nurse::sign_up(&host.record, &router, "victim", passkey(1)).await;
         let mut nurse = Nurse::sign_up(&host.record, &router, "nurse", passkey(2)).await;
-        let victim = enroll(&host, &router, &mut victim_nurse, "victim", 3).await;
-        let legitimate = enroll(&host, &router, &mut nurse, "legitimate", 4).await;
+        let victim = enroll(&host, &router, &mut victim_nurse, "victim").await;
+        let legitimate = enroll(&host, &router, &mut nurse, "legitimate").await;
         let deadline = host.seconds() + 12 * 60 * 60;
         for (nurse, agent) in [(&mut victim_nurse, &victim), (&mut nurse, &legitimate)] {
             nurse.grant(&router, &agent.id().to_string(), &[WARD], deadline).await;
@@ -189,7 +189,7 @@ impl World {
     }
 
     /// The signed chart read of `agent`: its URI and its headers.
-    async fn signed_read(agent: &mut Agent) -> (Uri, HeaderMap) {
+    async fn signed_read(agent: &Agent) -> (Uri, HeaderMap) {
         let path = format!("/chart?ward={WARD}");
         let request = agent.signed_request(Method::GET, &path, Vec::new()).await;
         let (parts, _) = request.expect("a signed request").into_parts();
@@ -197,18 +197,14 @@ impl World {
     }
 }
 
-/// The agent of `nurse` in the directory `name` of the run, with a generator from `seed`.
-async fn enroll(host: &Host, router: &axum::Router, nurse: &mut Nurse, name: &str, seed: u8) -> Agent {
-    let mut client = Client::connect(host.address, Duration::from_secs(10))
-        .await
-        .expect("a connection");
-    let mut random = ChaCha20Rng::from_seed([seed; 32]);
-    let directory = host.directory.join(name);
-    let enrollment = Enrollment::start(&directory, &mut client, &mut random).await;
+/// The agent of `nurse` in the directory `name` of the run.
+async fn enroll(host: &Host, router: &axum::Router, nurse: &mut Nurse, name: &str) -> Agent {
+    let connection = Connection::connect(host.address, Duration::from_secs(10)).await;
+    let connection = connection.expect("a connection");
+    let enrollment = Enrollment::start(&host.directory.join(name), connection, Arc::clone(&host.clock)).await;
     let enrollment = enrollment.expect("an enrollment request");
-    let code = enrollment.code().to_owned();
-    let clock = Arc::clone(&host.clock);
-    let finish = tokio::spawn(async move { enrollment.finish(&directory, client, random, clock).await });
+    let code = enrollment.request.user_code.clone();
+    let finish = tokio::spawn(enrollment.finish());
     let redirect = nurse.approve_agent(router, &code).await;
     follow(&redirect).await;
     finish.await.expect("the task").expect("an enrolled agent")
@@ -342,17 +338,17 @@ async fn a_flood_of_forged_signatures_keeps_no_state_and_another_agent_keeps_its
         "bounds: each forged read gets 403; no new record; each legitimate read gets 200 with a p99 of at most {P99_MAX:?}"
     );
     println!("stop: one result");
-    let mut world = World::start().await;
-    let (uri, mut headers) = World::signed_read(&mut world.victim).await;
+    let world = World::start().await;
+    let (uri, mut headers) = World::signed_read(&world.victim).await;
     let signature = headers["signature"].to_str().expect("ASCII").to_owned();
     let forged = changed(&signature, signature.len() / 2);
     headers.insert("signature", forged.parse().expect("a field value"));
     // The agent signs each legitimate read at its planned time, within the window of its signature, with its own nonce.
-    let agent = Arc::new(tokio::sync::Mutex::new(world.legitimate));
+    let agent = Arc::new(world.legitimate);
     let legitimate = move || -> Legitimate {
         let agent = Arc::clone(&agent);
         Box::pin(async move {
-            let (uri, headers) = World::signed_read(&mut *agent.lock().await).await;
+            let (uri, headers) = World::signed_read(&agent).await;
             request(&uri, &headers)
         })
     };
@@ -374,12 +370,11 @@ async fn a_flood_of_forged_tokens_keeps_no_state_and_another_assistant_keeps_its
     println!("stop: one result");
     let mut world = World::start().await;
     let mut random = ChaCha20Rng::from_seed([5; 32]);
-    let mut client = Client::connect(world.host.address, Duration::from_secs(10))
-        .await
-        .expect("a connection");
-    let authorization = Authorization::start(&mut random).await.expect("a listener");
+    let connection = Connection::connect(world.host.address, Duration::from_secs(10)).await;
+    let connection = connection.expect("a connection");
+    let authorization = Authorization::start(&mut random).expect("a listener");
     let url = authorization.url().to_owned();
-    let finish = tokio::spawn(async move { authorization.finish(&mut client).await });
+    let finish = tokio::spawn(async move { authorization.finish(&connection).await });
     world.nurse.sign_in(&world.router).await;
     let deadline = world.host.seconds() + 12 * 60 * 60;
     let redirect = world.nurse.approve_client(&world.router, &url, WARD, deadline).await;
@@ -454,8 +449,8 @@ async fn a_flood_of_forged_native_sessions_keeps_no_state_and_an_open_session_ke
         bedside::CONNECTIONS_MAX
     );
     println!("stop: one result");
-    let mut world = World::start().await;
-    let (_, headers) = World::signed_read(&mut world.victim).await;
+    let world = World::start().await;
+    let (_, headers) = World::signed_read(&world.victim).await;
     let field = headers[rsauthnz::httpsig::CREDENTIAL].to_str().expect("ASCII");
     let encoded = field.trim_matches(':').as_bytes();
     let mut credential = vec![0; Standard.decoded_len(encoded).expect("base64")];

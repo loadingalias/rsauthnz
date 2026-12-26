@@ -37,7 +37,7 @@ does the next part of a [long response](#check-each-request).
 ## Get an agent credential
 
 An agent signs its requests with its key and a credential. A credential lives 15 minutes, and it never outlives the grant.
-The first credential and each later one come from the same request.
+The [client](client.md#sign-each-request) of a Rust agent gets each one with this request.
 
 1. The agent makes a new nonce, and proves its key for it:
 
@@ -75,7 +75,7 @@ statement, and `"lifetime"` in seconds to the body. A run of a
 The agent signs each request, and sends it once:
 
 ```rust
-sign_request(&custody, &handle, &credential, &mut request, httpsig::LIFETIME_DEFAULT, now, &mut random).await?;
+client.sign(&agent, &mut request).await?;
 ```
 
 In your route, one call checks the signature, the credential, the grant, and your policy:
@@ -116,7 +116,7 @@ An enrolled agent can ask for its first grant, for more access, or for more time
 
    `draft` is a [`grant::Draft`](../../src/grant/mod.rs) with the audience of the site and no allowance. The nonce and the
    proof are as for a [credential](#get-an-agent-credential). The new grant replaces the current one, so name each permission
-   that the agent keeps. It also ends each [child agent](#let-an-agent-enroll-child-agents).
+   that the agent keeps. It ends each [child agent](#let-an-agent-enroll-child-agents), and the agent can enroll them again.
 2. It sends the same values to `POST /grant-requests`:
 
    ```json
@@ -135,12 +135,13 @@ An enrolled agent can ask for its first grant, for more access, or for more time
    import { change } from "/rsauthnz.js";
    const request = new URLSearchParams(location.search).get("request");
    const shown = await change("/grant-requests/review", { request });
-   // Show shown.name, shown.reason, shown.deadline, and each permission of shown.held as text.
+   // Show shown.name, shown.reason, shown.deadline, shown.allowance, and each permission of shown.held as text.
    approve.onclick = () => change("/grant-requests/approve", { request });
    deny.onclick = () => change("/grant-requests/deny", { request });
    ```
 
-   `shown.held` has the permissions that the owner holds now. An approval grants only these. It needs a sign-in in the last
+   `shown.held` has the permissions that the owner holds now. An approval grants only these. It keeps `shown.allowance`, so
+   the agent can give them to [child agents](#let-an-agent-enroll-child-agents). It needs a sign-in in the last
    5 minutes. For less access, add `deadline` and `permissions` to the approval. A wider grant refuses.
 5. The agent reads `{"status":"pending"}`, `"granted"`, or `"denied"` from `POST /grant-requests/status` with
    `{"request":"…"}`. After `granted`, it gets a credential.

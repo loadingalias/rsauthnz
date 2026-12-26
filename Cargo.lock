@@ -320,6 +320,7 @@ dependencies = [
  "http",
  "rsauthnz",
  "rsauthnz-conformance",
+ "rsauthnz-http",
  "rscodec",
  "rscrypto",
  "tokio",

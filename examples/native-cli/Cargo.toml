@@ -19,11 +19,11 @@ native-custody = ["rsauthnz/native-custody"]
 bytes = "1.12"
 h2 = "=0.4.20"
 http = "1.5"
-tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "net", "rt", "time"] }
-# The base64url of the redirect code.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt", "time"] }
 # The local authority, the CLI credential, custody, and the commit driver.
 rsauthnz = { version = "=0.1.0-alpha.1", path = "../.." }
+# The client of the machine routes of the site.
+rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
 rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conformance" }
 # The seeded random generator that custody and the authority take.
@@ -34,7 +34,7 @@ rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha2
 web = { path = "../web" }
 axum = { version = "=0.8.9", default-features = false, features = ["http2", "tokio"] }
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
-tokio = { version = "=1.54.1", default-features = false, features = ["macros"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros"] }
 rscodec = { version = "0.3.0", default-features = false, features = ["json", "std"] }
 rscrypto = { version = "=0.15.0", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa"] }
 

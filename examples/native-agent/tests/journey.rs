@@ -20,7 +20,7 @@ use std::sync::Arc;
 use authenticator::Passkey;
 use axum::Router;
 use http::StatusCode;
-use native_agent::agent::{Agent, Answer, Client, Dose, DoseId, Enrollment, Outcome, Reply};
+use native_agent::agent::{Agent, Answer, Connection, Dose, DoseId, Enrollment, Outcome, Reply};
 use native_agent::assistant::{self, Authorization};
 use native_agent::{Clock, HealthRecord, ORIGIN, bedside};
 use rsauthnz::crypto::Algorithm;
@@ -111,22 +111,20 @@ impl Site {
     }
 
     /// A connection to the record that waits at most `timeout` for each answer.
-    async fn client(&self, timeout: Duration) -> Client {
-        Client::connect(self.address, timeout).await.expect("a connection")
+    async fn connection(&self, timeout: Duration) -> Connection {
+        let connection = Connection::connect(self.address, timeout).await;
+        connection.expect("a connection")
     }
 
-    /// Enrolls the agent with a generator from `seed`: it starts on the loopback route, the nurse approves it on the
+    /// Enrolls the agent: it starts on the loopback route, the nurse approves it on the
     /// approval page, and the browser brings the approval back to the listener of the agent.
-    async fn enroll(&mut self, seed: u8) -> Agent {
-        let mut client = self.client(ANSWER_TIMEOUT).await;
-        let mut random = ChaCha20Rng::from_seed([seed; 32]);
-        let directory = self.agent_directory();
-        let enrollment = Enrollment::start(&directory, &mut client, &mut random).await;
+    async fn enroll(&mut self) -> Agent {
+        let connection = self.connection(ANSWER_TIMEOUT).await;
+        let enrollment = Enrollment::start(&self.agent_directory(), connection, Arc::clone(&self.clock)).await;
         let enrollment = enrollment.expect("an enrollment request");
-        assert!(enrollment.page().starts_with(&format!("{ORIGIN}/agent?code=")));
-        let code = enrollment.code().to_owned();
-        let clock = Arc::clone(&self.clock);
-        let finish = tokio::spawn(async move { enrollment.finish(&directory, client, random, clock).await });
+        let code = enrollment.request.user_code.clone();
+        assert_eq!(enrollment.request.page, format!("{ORIGIN}/agent?code={code}"));
+        let finish = tokio::spawn(enrollment.finish());
         let redirect = self.nurse.approve_agent(&self.router, &code).await;
         follow(&redirect).await;
         finish.await.expect("the task").expect("an enrolled agent")
@@ -143,19 +141,19 @@ impl Site {
     }
 
     /// The access token of the clinical assistant, which the nurse approves for chart reads of `ward` until `deadline`.
-    async fn assistant(&mut self, random: &mut ChaCha20Rng, ward: &str, deadline: u64) -> (Client, String) {
-        let mut client = self.client(ANSWER_TIMEOUT).await;
-        let authorization = Authorization::start(random).await.expect("a listener");
+    async fn assistant(&mut self, random: &mut ChaCha20Rng, ward: &str, deadline: u64) -> (Connection, String) {
+        let connection = self.connection(ANSWER_TIMEOUT).await;
+        let authorization = Authorization::start(random).expect("a listener");
         let url = authorization.url().to_owned();
         let finish = tokio::spawn(async move {
-            let token = authorization.finish(&mut client).await;
-            (client, token)
+            let token = authorization.finish(&connection).await;
+            (connection, token)
         });
         self.nurse.sign_in(&self.router).await;
         let redirect = self.nurse.approve_client(&self.router, &url, ward, deadline).await;
         follow(&redirect).await;
-        let (client, token) = finish.await.expect("the task");
-        (client, token.expect("an access token"))
+        let (connection, token) = finish.await.expect("the task");
+        (connection, token.expect("an access token"))
     }
 }
 
@@ -178,13 +176,10 @@ fn dose(random: &mut ChaCha20Rng, patient: &str, drug: &str, mg: &str) -> Dose {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ward_agent_works_on_its_wards_through_each_profile_until_the_nurse_revokes_it() {
     let mut site = Site::start("journey").await;
-    let mut agent = site.enroll(2).await;
+    let agent = site.enroll().await;
     let id = agent.id().to_string();
     let refused = agent.chart(WARD_4B).await.expect_err("no grant");
-    assert!(
-        refused.to_string().contains("the nurse grants a ward first"),
-        "{refused}"
-    );
+    assert!(refused.to_string().contains("grant-ended"), "{refused}");
 
     site.grant(&id, &[WARD_4B]).await;
     let bedside = agent.bedside(site.bedside, "server.test", ROOT.to_vec()).await;
@@ -234,15 +229,11 @@ async fn a_ward_agent_works_on_its_wards_through_each_profile_until_the_nurse_re
     bedside.close().await.expect("a close");
 
     let deadline = site.now() + SHIFT;
-    let (mut assistant, token) = site.assistant(&mut random, WARD_4B, deadline).await;
-    let (status, chart) = assistant::chart(&mut assistant, &token, WARD_4B)
-        .await
-        .expect("an answer");
+    let (assistant, token) = site.assistant(&mut random, WARD_4B, deadline).await;
+    let (status, chart) = assistant::chart(&assistant, &token, WARD_4B).await.expect("an answer");
     assert_eq!(status, StatusCode::OK, "{chart}");
     assert!(chart.contains("paracetamol 1000 mg"), "{chart}");
-    let (status, _) = assistant::chart(&mut assistant, &token, WARD_5A)
-        .await
-        .expect("an answer");
+    let (status, _) = assistant::chart(&assistant, &token, WARD_5A).await.expect("an answer");
     assert_eq!(status, StatusCode::FORBIDDEN, "the nurse approved ward 4B only");
 
     let bedside = agent.bedside(site.bedside, "server.test", ROOT.to_vec()).await;
@@ -262,7 +253,7 @@ async fn a_ward_agent_works_on_its_wards_through_each_profile_until_the_nurse_re
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_reply_of_a_dose_resolves_through_its_lookup_and_the_dose_commits_once() {
     let mut site = Site::start("lost").await;
-    let mut agent = site.enroll(3).await;
+    let agent = site.enroll().await;
     site.grant(&agent.id().to_string(), &[WARD_4B]).await;
     let mut random = ChaCha20Rng::from_seed([8; 32]);
 
@@ -279,11 +270,9 @@ async fn a_lost_reply_of_a_dose_resolves_through_its_lookup_and_the_dose_commits
     assert_eq!(site.record.chart().doses(WARD_4B), 1);
 
     // A second process of the same agent that waits one second for each answer.
-    let client = site.client(Duration::from_secs(1)).await;
-    let random_hasty = ChaCha20Rng::from_seed([9; 32]);
-    let directory = site.agent_directory();
-    let hasty = Agent::open(&directory, client, random_hasty, Arc::clone(&site.clock));
-    let mut hasty = hasty.await.expect("the agent");
+    let connection = site.connection(Duration::from_secs(1)).await;
+    let hasty = Agent::open(&site.agent_directory(), connection, Arc::clone(&site.clock)).await;
+    let hasty = hasty.expect("the agent");
     let (status, _) = hasty.chart(WARD_4B).await.expect("a credential and an answer");
     assert_eq!(status, StatusCode::OK);
     // The test holds the one commit driver, so the dose waits until the agent stops waiting.
@@ -305,13 +294,11 @@ async fn a_lost_reply_of_a_dose_resolves_through_its_lookup_and_the_dose_commits
 #[tokio::test(flavor = "multi_thread")]
 async fn the_end_of_the_shift_stops_each_profile() {
     let mut site = Site::start("expiry").await;
-    let mut agent = site.enroll(4).await;
+    let agent = site.enroll().await;
     let deadline = site.grant(&agent.id().to_string(), &[WARD_4B]).await;
     let mut random = ChaCha20Rng::from_seed([10; 32]);
-    let (mut assistant, token) = site.assistant(&mut random, WARD_4B, deadline).await;
-    let (status, _) = assistant::chart(&mut assistant, &token, WARD_4B)
-        .await
-        .expect("an answer");
+    let (assistant, token) = site.assistant(&mut random, WARD_4B, deadline).await;
+    let (status, _) = assistant::chart(&assistant, &token, WARD_4B).await.expect("an answer");
     assert_eq!(status, StatusCode::OK);
     let (status, _) = agent.chart(WARD_4B).await.expect("an answer");
     assert_eq!(status, StatusCode::OK);
@@ -326,10 +313,8 @@ async fn the_end_of_the_shift_stops_each_profile() {
     let stopped = bedside.reading(WARD_4B, "4b-01", 71, 98).await.expect("a reply");
     assert_eq!(stopped, Reply::Refused("the deadline of the grant passed".into()));
     drop(bedside);
-    let signed = agent.chart(WARD_4B).await.expect("an answer");
-    assert_eq!(signed, (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#.into()));
-    let (status, _) = assistant::chart(&mut assistant, &token, WARD_4B)
-        .await
-        .expect("an answer");
+    let signed = agent.chart(WARD_4B).await.expect_err("an ended grant");
+    assert!(signed.to_string().contains("grant-ended"), "{signed}");
+    let (status, _) = assistant::chart(&assistant, &token, WARD_4B).await.expect("an answer");
     assert_eq!(status, StatusCode::UNAUTHORIZED, "an access token after its end");
 }

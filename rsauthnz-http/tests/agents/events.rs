@@ -15,9 +15,9 @@ use std::process::{Command, Stdio};
 use rsauthnz::auth::issuer::Rotation;
 use rsauthnz::event::{self, EVENTS_MAX, Push, Receiver, TYPES};
 use rsauthnz::id::Principal;
-use rsauthnz::jose;
 use rsauthnz::store::Retention;
 use rsauthnz_conformance::suite::Fault;
+use rsauthnz_http::bridge::KEY_SET;
 use rsauthnz_http::routes::TRANSMITTER_METADATA;
 use rsauthnz_policy::{Change, Rules, Tuple};
 
@@ -95,7 +95,7 @@ impl Feed {
         Self {
             name,
             stream: member(&stream, "stream_id").to_owned(),
-            keys: site.signal(name, "GET", "/ssf/keys", "").1,
+            keys: site.signal(name, "GET", KEY_SET, "").1,
             answered: Vec::new(),
         }
     }
@@ -823,7 +823,7 @@ fn the_endpoints_follow_the_shared_signals_framework() {
     assert_eq!(
         metadata,
         concat!(
-            r#"{"spec_version":"1_0","issuer":"https://app.example","jwks_uri":"https://app.example/ssf/keys","#,
+            r#"{"spec_version":"1_0","issuer":"https://app.example","jwks_uri":"https://app.example/.well-known/jwks.json","#,
             r#""configuration_endpoint":"https://app.example/ssf/stream","#,
             r#""status_endpoint":"https://app.example/ssf/status","#,
             r#""verification_endpoint":"https://app.example/ssf/verify","#,
@@ -932,7 +932,7 @@ fn the_endpoints_follow_the_shared_signals_framework() {
     );
 
     let bare = Site::new("events-off");
-    for path in [TRANSMITTER_METADATA, "/ssf/keys", "/ssf/stream"] {
+    for path in [TRANSMITTER_METADATA, "/ssf/stream"] {
         assert_eq!(
             bare.signal("push", "GET", path, ""),
             (404, String::new()),
@@ -959,7 +959,7 @@ fn a_receiver_checks_the_first_event_of_a_new_key_with_the_set_of_its_lead() {
     let rotate = |rotation| ready(site.routes.auth().rotate_issuer(&owner, rotation)).expect("a rotation");
     // Reads the key set again. Gives the feed and the key that signs now.
     let read = |mut feed: Feed| {
-        feed.keys = site.signal(feed.name, "GET", "/ssf/keys", "").1;
+        feed.keys = site.signal(feed.name, "GET", KEY_SET, "").1;
         let signer = signer(feed.name);
         (feed, signer)
     };

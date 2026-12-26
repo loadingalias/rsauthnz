@@ -1,7 +1,6 @@
 //! The site of the health record: the route set of its `Auth`, its pages, the chart of each ward, and the routes of
 //! the agents.
 
-use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,20 +21,11 @@ use rsauthnz::store::driver::{Answer, Lookup, Plan};
 use rsauthnz::transition::{OperationId, Proposal, Recovery};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::routes::{AGENT_PAGE, BODY_BYTES_MAX, CONSENT_PAGE};
-use rsauthnz_http::{Problem, Routes, machine_json};
+use rsauthnz_http::{Problem, ProblemKind, Routes, machine_json};
 use rscodec::json;
 
 use super::agent::{Dose, DoseId};
 use super::{CHART_READ, Clock, DOSE_RECORD, Error, ORIGIN, PATIENTS, Staff, action, members, ward};
-
-/// The capacity of the replay records of the signatures of the agents. A record lives for the window of its signature,
-/// 10 seconds for the ward agent, plus the skew of an agent (30 seconds) and twice the bound of the clock: about 42
-/// seconds. So the record keeps 64 agents that each sign about 24 requests each second.
-const REPLAY_CAPACITY: Capacity = Capacity {
-    records_max: 65_536,
-    share_max: 1_024,
-    shards: NonZeroUsize::MIN,
-};
 
 /// The most vital signs that the chart of a ward keeps: a new reading replaces the oldest one.
 const VITALS_MAX: usize = 64;
@@ -48,7 +38,7 @@ const DOSES_MAX: usize = 1_024;
 pub(crate) const ASSISTANT: &str = "clinical-assistant";
 
 /// The redirect URI of the clinical assistant: a loopback listener on a port that it picks at each start.
-pub(crate) const ASSISTANT_REDIRECT: &str = "http://127.0.0.1:33418/callback";
+pub(crate) const ASSISTANT_REDIRECT: &str = "http://127.0.0.1:33418/approved";
 
 /// The path of the chart: the resource of the bearer bridge, and the route of each chart read.
 pub(crate) const CHART: &str = "/chart";
@@ -166,7 +156,7 @@ impl HealthRecord {
     pub async fn start(origin: &str, directory: &Path, store: Memory, clock: Clock) -> Result<Self, Error> {
         private_directory(directory)?;
         let custody = Arc::new(FileCustody::open(directory, Isolation::User)?);
-        let store = store.with_capacity(REPLAY_CAPACITY).with_clock(Arc::clone(&clock));
+        let store = store.with_capacity(Capacity::default()).with_clock(Arc::clone(&clock));
         let policy = Staff(AuthorityVersion::new(auth::authority(), &[1])?);
         let assistant = Client {
             id: ASSISTANT.into(),
@@ -256,7 +246,7 @@ impl HealthRecord {
         let (parts, body) = request.into_parts();
         let served = match axum::body::to_bytes(body, BODY_BYTES_MAX).await {
             Ok(body) => route(self.clone(), Request::from_parts(parts, body)).await,
-            Err(_) => Err(Problem::Recovery(Recovery::Refuse)),
+            Err(error) => Err(Problem::new(ProblemKind::Recovery(Recovery::Refuse), error)),
         };
         let response = served.unwrap_or_else(|problem| problem.response(self.routes.site()));
         response.map(Body::from)
@@ -265,7 +255,7 @@ impl HealthRecord {
     /// The chart of the ward of the query `?ward=`, for an agent with a signature or a client with a token of the
     /// bridge. Each read checks the grant for [`CHART_READ`] on the ward.
     async fn read(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
-        let refuse = || Problem::Recovery(Recovery::Refuse);
+        let refuse = || Problem::from(ProblemKind::Recovery(Recovery::Refuse));
         let query = request.uri().query().unwrap_or_default();
         let name = query.strip_prefix("ward=").ok_or_else(refuse)?;
         let resource = ward(name).ok_or_else(refuse)?;
@@ -279,10 +269,10 @@ impl HealthRecord {
     /// task: a client that stops waiting does not cut it, so its outcome stays to look up.
     async fn record_dose(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let dose = dose(&request)?;
-        let resource = ward(&dose.ward).ok_or(Problem::Recovery(Recovery::Refuse))?;
+        let resource = ward(&dose.ward).ok_or(ProblemKind::Recovery(Recovery::Refuse))?;
         let scope = self.routes.agent(&request, &action(DOSE_RECORD), &resource).await?;
         // A chart never drops a dose, so a full chart refuses a new one before its commit.
-        (self.chart().doses(&dose.ward) < DOSES_MAX).ok_or(Problem::Recovery(Recovery::Refuse))?;
+        (self.chart().doses(&dose.ward) < DOSES_MAX).ok_or(ProblemKind::Recovery(Recovery::Refuse))?;
         let proposal = proposal(&scope, &dose, self.routes.auth().now())?;
         let record = self.clone();
         let task = tokio::spawn(async move {
@@ -294,7 +284,7 @@ impl HealthRecord {
             record.chart().dose(&dose, &scope, now.estimate().as_secs());
             Ok::<_, Problem>(())
         });
-        task.await.map_err(|_| Problem::Recovery(Recovery::Lookup))??;
+        task.await.map_err(|_| ProblemKind::Recovery(Recovery::Lookup))??;
         Ok(rsauthnz_http::json(br#"{"outcome":"recorded"}"#.to_vec()))
     }
 
@@ -303,19 +293,19 @@ impl HealthRecord {
     /// outcome establishes it.
     async fn outcome(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let dose = dose(&request)?;
-        let resource = ward(&dose.ward).ok_or(Problem::Recovery(Recovery::Refuse))?;
+        let resource = ward(&dose.ward).ok_or(ProblemKind::Recovery(Recovery::Refuse))?;
         let scope = self.routes.agent(&request, &action(DOSE_RECORD), &resource).await?;
         let auth = self.routes.auth();
         let now = auth.now();
         let operation = proposal(&scope, &dose, now)?.operation().clone();
         let mut slot = auth.slot().await?;
         let (store, driver, _) = slot.parts();
-        let in_doubt = |_| Problem::Recovery(Recovery::Lookup);
+        let in_doubt = |_| ProblemKind::Recovery(Recovery::Lookup);
         let ticket = driver.lookup(operation).map_err(in_doubt)?;
         driver
             .run(store)
             .await
-            .map_err(|_| Problem::Recovery(Recovery::Lookup))?;
+            .map_err(|_| ProblemKind::Recovery(Recovery::Lookup))?;
         let outcome = match driver.take(ticket) {
             Some(Answer::Lookup(Lookup::Committed(_))) => {
                 // A commit whose reply the record lost too enters the chart at its lookup.
@@ -333,7 +323,7 @@ impl HealthRecord {
 
 /// The dose of the JSON body of `request`.
 fn dose(request: &Request<Bytes>) -> Result<Dose, Problem> {
-    let refuse = || Problem::Recovery(Recovery::Refuse);
+    let refuse = || Problem::from(ProblemKind::Recovery(Recovery::Refuse));
     let body = machine_json(request, BODY_BYTES_MAX)?;
     let found = members(body, ["dose", "ward", "patient", "drug", "mg"]).ok_or_else(refuse)?;
     let [Some(id), Some(ward), Some(patient), Some(drug), Some(mg)] = found else {

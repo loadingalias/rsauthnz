@@ -18,6 +18,7 @@ mod provider;
 #[path = "providers/mod.rs"]
 mod providers;
 
+use core::error::Error;
 use core::pin::pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
@@ -28,12 +29,12 @@ use authenticator::{Get, Passkey, Registration};
 use http::{Request, Response, StatusCode};
 use kept::Kept;
 use rsauthnz::account::Name;
-use rsauthnz::auth::Auth;
+use rsauthnz::auth::{Auth, SignUp};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{FileCustody, Isolation, KeyId};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_http::Routes;
+use rsauthnz_http::{Problem, ProblemKind, Routes};
 use rscrypto::ChaCha20Rng;
 
 const ORIGIN: &str = "https://app.example";
@@ -61,10 +62,15 @@ struct Browser(Option<String>, Option<String>, Option<&'static str>, Option<Stri
 impl Site {
     /// The site with the site secret in the custody of `dir`.
     fn new(dir: &std::path::Path) -> Self {
-        Self::configured(dir, 1_800_000_000, rsauthnz::auth::audience())
+        Self::configured(dir, 1_800_000_000, SignUp::Open, rsauthnz::auth::audience())
     }
 
-    fn configured(dir: &std::path::Path, start: u64, audience: rsauthnz::id::Id<rsauthnz::id::Audience>) -> Self {
+    fn configured(
+        dir: &std::path::Path,
+        start: u64,
+        sign_up: SignUp,
+        audience: rsauthnz::id::Id<rsauthnz::id::Audience>,
+    ) -> Self {
         let seconds = Arc::new(AtomicU64::new(start));
         let clock = Arc::clone(&seconds);
         let clock = move || {
@@ -77,6 +83,7 @@ impl Site {
         let custody = FileCustody::open(dir, Isolation::User).expect("a custody");
         let store = Memory::new(Schedule::None).with_clock(Arc::new(clock.clone()));
         let build = Auth::builder(ORIGIN, "Example")
+            .sign_up(sign_up)
             .assertions(audience, Duration::from_secs(60))
             .random(ChaCha20Rng::from_seed([1; 32]))
             .build(store, &custody, clock);
@@ -141,9 +148,14 @@ impl Site {
     }
 
     fn register(&self, browser: &mut Browser, passkey: &Passkey) -> [u8; 32] {
-        let options = self.post(browser, "/sign-up/options", br#"{"name":"Alice"}"#);
+        self.register_at(browser, passkey, "/sign-up", r#"{"name":"Alice"}"#)
+    }
+
+    /// The user handle of the account of alice, which the routes at `path` make for `passkey` from the options of `body`.
+    fn register_at(&self, browser: &mut Browser, passkey: &Passkey, path: &str, body: &str) -> [u8; 32] {
+        let options = self.post(browser, &format!("{path}/options"), body.as_bytes());
         let json = Registration::new(passkey, RP_ID, ORIGIN, authenticator::challenge(options.as_bytes())).json();
-        self.post(browser, "/sign-up/finish", &json);
+        self.post(browser, &format!("{path}/finish"), &json);
         assert!(browser.0.is_none(), "a sign-up opens no session");
         let account = ready(
             self.routes
@@ -233,6 +245,12 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
         assert!(!signed_out.headers().contains_key("set-cookie"), "{path}");
     }
 
+    // The client learns only the recovery, and the log of the server gets the cause.
+    let broken = site.send(&mut laptop, "POST", "/sign-in/finish", b"{");
+    assert_eq!(broken.body(), br#"{"recovery":"refuse"}"#);
+    let logged = broken.extensions().get::<Problem>().and_then(Error::source);
+    assert!(logged.is_some(), "the problem of the response has its cause");
+
     assert_eq!(
         site.send(&mut laptop, "GET", "/unknown", b"").status(),
         StatusCode::NOT_FOUND
@@ -241,6 +259,28 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
         site.send(&mut laptop, "GET", "/rsauthnz.js", b"").status(),
         StatusCode::OK
     );
+    std::fs::remove_dir_all(&dir).expect("remove the directory");
+}
+
+/// Contract: on an invitation-only site with no policy, a visitor makes no account, and the invitation of the operator
+/// makes the first one, one time.
+#[test]
+fn the_invitation_of_the_operator_makes_the_first_account() {
+    let dir = std::env::temp_dir().join(format!("rsauthnz-http-operator-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a directory");
+    let audience = rsauthnz::auth::audience();
+    let site = Site::configured(&dir, 1_800_000_000, SignUp::InvitationOnly, audience);
+    let (mut browser, passkey) = (Browser::default(), Passkey::new(Algorithm::Ed25519, -8, 1));
+    let visitor = site.send(&mut browser, "POST", "/sign-up/options", br#"{"name":"Alice"}"#);
+    assert_eq!(visitor.status(), StatusCode::FORBIDDEN);
+
+    let alice = Name::new("alice").expect("a name");
+    let invitation = ready(site.routes.auth().operator_invite(&alice)).expect("an invitation");
+    let body = format!(r#"{{"invitation":"{}"}}"#, invitation.as_str());
+    let handle = site.register_at(&mut browser, &passkey, "/invitation", &body);
+    site.sign_in(&mut browser, &passkey, handle);
+    let again = site.send(&mut browser, "POST", "/invitation/options", body.as_bytes());
+    assert_eq!(again.status(), StatusCode::FORBIDDEN);
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 
@@ -364,8 +404,9 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     std::fs::create_dir(&dir).expect("a custody directory");
     let _cleanup = core::mem::DropGuard::new(&dir, |path| std::fs::remove_dir_all(path).expect("remove test custody"));
     let midnight = 21_000 * 86_400;
-    let site = Site::configured(&dir, midnight - 30, rsauthnz::auth::audience());
-    let other = Site::configured(&dir, midnight - 30, rsauthnz::id::Id::new("app", "billing").unwrap());
+    let site = |audience| Site::configured(&dir, midnight - 30, SignUp::Open, audience);
+    let other = site(rsauthnz::id::Id::new("app", "billing").unwrap());
+    let site = site(rsauthnz::auth::audience());
     let now = || site.routes.auth().now();
     let keys = |site: &Site| site.routes.auth().assertion_keys(now()).unwrap();
     let mut browser = Browser::default();
@@ -414,10 +455,8 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     let mut headers = http::HeaderMap::new();
     headers.insert("cookie", set.split_once(';').unwrap().0.parse().unwrap());
     assert_eq!(shared.assertion(&headers).unwrap().family, checked.family);
-    assert!(matches!(
-        site.routes.assertion(&headers),
-        Err(rsauthnz_http::Problem::RefreshAssertion)
-    ));
+    let missing = site.routes.assertion(&headers).unwrap_err();
+    assert_eq!(missing.kind(), ProblemKind::RefreshAssertion);
     assert!(matches!(
         domain_site.with_assertion_domain("unrelated.example"),
         Err(rsauthnz_http::Error::Origin)

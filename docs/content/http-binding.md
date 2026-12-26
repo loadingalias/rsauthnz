@@ -52,7 +52,7 @@ async fn publish(routes: &Routes<Store>, request: &Request<Vec<u8>>) -> Result<R
 ```
 
 `?` turns each refusal into a `Problem`. For `Err(problem)`, send `problem.response(routes.site())`. For a body that your
-route cannot read, return `Problem::Recovery(transition::Recovery::Refuse)`. Start with the check that fits the caller:
+route cannot read, return `ProblemKind::Recovery(Recovery::Refuse).into()`. Start with the check that fits the caller:
 
 | Caller | First check |
 | --- | --- |
@@ -89,6 +89,19 @@ repeats a byte of the request. The browser adapter gives the same value as `prob
 | `400`, `403`, `413`, `415` | `{"recovery":"refuse"}` | Stops |
 
 Some refusals also have a `type` that names the cause, such as a spent budget. [Problem types](problems.md) lists them.
+
+### Log a problem
+
+The response keeps its `Problem` for your server, and the client never gets the text of the error. So one middleware logs each
+refusal of the route set and of your routes:
+
+```rust
+if let Some(problem) = response.extensions().get::<Problem>() {
+    eprintln!("{problem}: {:?}", problem.source());
+}
+```
+
+`source()` is the error behind the problem, such as the error of the store. It is `None` for a refusal of the request itself.
 
 ## Lost responses
 

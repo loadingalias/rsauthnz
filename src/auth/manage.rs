@@ -2,16 +2,20 @@
 //! takes a driver of the pool, and it releases its artifact, such as an invitation or a session, only after its commit.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use rscodec::base64::Profile::Url;
 use rscrypto::{SecretString, SecretVec};
 
 use super::{Auth, Error, Slot, cli, site_id};
-use crate::account::{self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Link, Name, Records};
+use crate::account::{
+    self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Issuer, Link, Name, Records,
+};
 use crate::authz;
 use crate::grant::Listed;
-use crate::id::{Action, Human, Id, Resource};
+use crate::id::{Action, Human, Id, Principal, Resource};
 use crate::local::enroll::Device;
 use crate::passkey::{self, Decision, Response, UserHandle};
 use crate::recovery::{Code, Methods};
@@ -325,26 +329,50 @@ impl<S: Store + Journal + Clone> Auth<S> {
 
     /// An invitation of a new account with the name `name`, from the session of `access`. The authorization policy
     /// ([`Builder::authorization`](super::Builder::authorization)) must permit [`invite_action`] on [`invite_resource`].
-    /// Only the accepted commit gives the invitation: a value of [`INVITATION_BYTES`] that the recipient activates within
-    /// [`INVITATION_LIFETIME`]. The activation claims the name.
+    /// Only the accepted commit gives the invitation: the base64url text that the link of the recipient holds. The
+    /// recipient activates it within [`INVITATION_LIFETIME`], and the activation claims the name.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One read of the name, the decision of the policy, with one
-    /// read for each step that reads records, and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The decision of the policy, with one read for each step that
+    /// reads records, one read of the name, and one commit.
     ///
     /// # Errors
     ///
     /// [`Error::NoPolicy`] with no authorization policy. [`Error::Passkey`] with [`passkey::Error::Taken`] if an
     /// account holds `name`, and [`Error::Authorization`] if the policy refuses. The errors of
     /// [`Auth::slot`] and [`Slot::commit`].
-    pub async fn invite(&self, access: &Access, name: &Name) -> Result<SecretVec, Error<<S as Store>::Error>> {
+    pub async fn invite(&self, access: &Access, name: &Name) -> Result<SecretString, Error<<S as Store>::Error>> {
         let policy = &*self.authorization().await?;
+        let now = self.now();
+        let (evidence, action, resource) = (access.session().evidence(), invite_action(), invite_resource());
+        let checked = authz::check_stored(&mut self.store(), evidence, &action, &resource, policy, now).await?;
+        self.invite_by(Issuer::Person(&checked), name, now).await
+    }
+
+    /// An invitation as [`Self::invite`] gives it, from the operator of the site, with no session and no policy: for the
+    /// first account of a site with [`SignUp::InvitationOnly`](super::SignUp::InvitationOnly), or for a new administrator
+    /// when each one lost access. Call it from the program of the operator, never for a request.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One read of the name, and one commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Passkey`] with [`passkey::Error::Taken`] if an account holds `name`. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`].
+    pub async fn operator_invite(&self, name: &Name) -> Result<SecretString, Error<<S as Store>::Error>> {
+        let operator = Principal::Workload(site_id());
+        self.invite_by(Issuer::Operator(&operator), name, self.now()).await
+    }
+
+    /// The accepted invitation of an account with the name `name` by `issuer` at `now`.
+    async fn invite_by(
+        &self,
+        issuer: Issuer<'_>,
+        name: &Name,
+        now: Reading,
+    ) -> Result<SecretString, Error<<S as Store>::Error>> {
         // The activation claims the name. This read only refuses a name that an account holds already.
         let held = self.inner.rp.find(&mut self.store(), name).await?;
         held.is_none().ok_or(passkey::Error::Taken)?;
-        let now = self.now();
-        let (action, resource) = (invite_action(), invite_resource());
-        let evidence = access.session().evidence();
-        let checked = authz::check_stored(&mut self.store(), evidence, &action, &resource, policy, now).await?;
         let mut slot = self.take(None, now).await?;
         let (_, driver, random) = slot.parts();
         let (recipient, handle) = draft(random);
@@ -353,12 +381,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
             handle,
             name,
             display_name: name.as_str(),
-            action: &action,
-            resource: &resource,
+            action: &invite_action(),
+            resource: &invite_resource(),
             lifetime: INVITATION_LIFETIME,
         };
-        let proposal = self.inner.rp.invite(&checked, &invite, now, random, driver)?;
-        artifact(&mut slot, proposal, now, secret).await
+        let proposal = self.inner.rp.invite(issuer, &invite, now, random, driver)?;
+        artifact(&mut slot, proposal, now, |value| {
+            let mut text = vec![0; Url.encoded_len(value.len())?];
+            let encoded = rscodec::with_dit(|dit| Url.encode_secret(dit, value, &mut text).map(drop));
+            encoded.ok()?.ok()?;
+            Some(SecretString::from_string(String::from_utf8(text).ok()?))
+        })
+        .await
     }
 
     /// The retirement of `retirement` by the person of `access`, with a fresh user verification: the authorization
@@ -405,7 +439,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(retirements.read(&mut self.store()).await?)
     }
 
-    /// The options of the activation of the invitation `value`, with the names of its recipient, for
+    /// The options of the activation of the invitation with the text `value`, with the names of its recipient, for
     /// `PublicKeyCredential.parseCreationOptionsFromJSON()`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of
@@ -415,34 +449,39 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// [`Error::Passkey`] with [`passkey::Error::Invitation`] for a value that is not an open invitation.
     /// [`Error::Fork`] in a copy of the process that a fork made.
-    pub async fn activation_options(&self, value: &[u8]) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        (value.len() == INVITATION_BYTES).ok_or(passkey::Error::Invitation)?;
+    pub async fn activation_options(&self, value: &str) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        let mut bytes = [0; INVITATION_BYTES];
+        let exact = Url.decoded_len(value.as_bytes()) == Ok(INVITATION_BYTES);
+        (exact && Url.decode(value.as_bytes(), &mut bytes).is_ok()).ok_or(passkey::Error::Invitation)?;
         let mut random = self.random()?;
         let options = self
             .inner
             .rp
-            .activation_options(&mut self.store(), value, self.now(), &mut random)
+            .activation_options(&mut self.store(), &bytes, self.now(), &mut random)
             .await?;
         Ok(options)
     }
 
     /// The activation of an invitation with `response`: the first passkey of its account and the name of its
-    /// recipient, in one commit that consumes the invitation. The authorization policy must still permit the action
-    /// of the issuer. Then the recipient signs in.
+    /// recipient, in one commit that consumes the invitation. The authorization policy must still permit the action of a
+    /// person who issued it. Then the recipient signs in.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The verification of the registration and one commit.
     ///
     /// # Errors
     ///
-    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Passkey`] for each refusal of
-    /// [`RelyingParty::activate`](crate::passkey::RelyingParty::activate), such as [`passkey::Error::Issuer`] when the
-    /// policy no longer permits it. The errors of [`Auth::slot`] and [`Slot::commit`].
+    /// [`Error::Passkey`] for each refusal of [`RelyingParty::activate`](crate::passkey::RelyingParty::activate), such as
+    /// [`passkey::Error::Issuer`] when the policy no longer permits it. The errors of [`Auth::slot`] and [`Slot::commit`].
     pub async fn activate(&self, response: &Response) -> Result<(), Error<<S as Store>::Error>> {
-        let policy = &*self.authorization().await?;
+        let policy = match self.authorization().await {
+            Err(Error::NoPolicy) => None,
+            policy => Some(policy?),
+        };
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();
-        let activation = self.inner.rp.activate(store, response, policy, now, driver).await?;
+        let activate = self.inner.rp.activate(store, response, policy.as_deref(), now, driver);
+        let activation = activate.await?;
         let (proposal, plan) = activation.propose(&[])?;
         slot.commit(proposal, plan, now).await?;
         Ok(())

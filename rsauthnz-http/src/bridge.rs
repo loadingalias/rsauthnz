@@ -6,14 +6,17 @@ use http::{Request, Response, StatusCode};
 use rsauthnz::bridge::{self, REQUEST_BYTES_MAX, Refusal as BridgeRefusal, Token};
 
 use crate::response::NO_STORE;
+use crate::{Problem, Refusal, json, one};
 
 /// The field of a DPoP proof.
 const DPOP: &str = "dpop";
-use crate::{Refusal, json, one};
 
 /// The path of the authorization server metadata (RFC 8414) at the issuer: `/.well-known/oauth-authorization-server`.
 /// Serve [`bridge::Bridge::server_metadata`] there with [`json`].
 pub const SERVER_METADATA: &str = "/.well-known/oauth-authorization-server";
+
+/// The path of the key set of the JWTs of the site ([`Auth::key_set`](rsauthnz::auth::Auth::key_set)), its `jwks_uri`.
+pub const KEY_SET: &str = "/.well-known/jwks.json";
 
 /// The first part of the path of the protected resource metadata (RFC 9728): `/.well-known/oauth-protected-resource`,
 /// then the path of the resource. Serve [`bridge::Bridge::resource_metadata`] there with [`json`].
@@ -95,7 +98,7 @@ pub fn token(token: &Token) -> Response<Vec<u8>> {
 /// The error response of the token endpoint or of the introspection endpoint for `error` (RFC 6749, section 5.2):
 /// `401 Unauthorized` for `invalid_client`, and `400 Bad Request` for each other code, with the body
 /// `{"error":"<code>"}`. A caller of introspection with no valid credentials also gets `WWW-Authenticate: Basic`
-/// (RFC 7662, section 2.1).
+/// (RFC 7662, section 2.1). The extensions of the response hold the [`Problem`] of `error` for the log.
 #[must_use]
 pub fn token_error(error: &bridge::Error) -> Response<Vec<u8>> {
     let status = match error {
@@ -103,6 +106,7 @@ pub fn token_error(error: &bridge::Error) -> Response<Vec<u8>> {
         _ => StatusCode::BAD_REQUEST,
     };
     let mut response = error_response(status, error.code());
+    response.extensions_mut().insert(Problem::from(*error));
     if *error == bridge::Error::Unauthorized {
         response
             .headers_mut()

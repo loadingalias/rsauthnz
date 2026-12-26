@@ -385,27 +385,25 @@ fn retired_after(mut retired: Retired, rotation: Rotation, replaced: &[[u8; 32]]
     retired
 }
 
-/// The algorithms of an event key that is not the issuer key.
-const EVENT_ALGORITHMS: [Algorithm; 3] = [Algorithm::MlDsa65, Algorithm::Es256, Algorithm::Ed25519];
+/// The algorithms of a JWT key that is not the issuer key.
+const JWT_ALGORITHMS: [Algorithm; 3] = [Algorithm::MlDsa65, Algorithm::Es256, Algorithm::Ed25519];
 
-/// The custody ID of the event key of `algorithm` that rotates with the issuer key `issuer`: the first 16 bytes of the
-/// SHA-256 digest of `rsauthnz.custody.event-key.1`, one zero byte, the ID of the issuer key, and the JOSE name.
-fn event_key(issuer: KeyId, algorithm: Algorithm) -> KeyId {
+/// The custody ID of the JWT key of `algorithm` that rotates with the issuer key `issuer`: the first 16 bytes of the
+/// SHA-256 digest of `rsauthnz.custody.jwt-key.1`, one zero byte, the ID of the issuer key, and the JOSE name.
+fn jwt_key(issuer: KeyId, algorithm: Algorithm) -> KeyId {
     let name = jose::alg(algorithm).unwrap_or_default();
-    let digest = crate::crypto::sha256_parts(&[b"rsauthnz.custody.event-key.1\0", &issuer.to_bytes(), name.as_bytes()]);
+    let digest = crate::crypto::sha256_parts(&[b"rsauthnz.custody.jwt-key.1\0", &issuer.to_bytes(), name.as_bytes()]);
     KeyId::from_bytes(*digest.first_chunk().expect("a digest has 32 bytes"))
 }
 
-/// A key of the security events of a site.
+/// A key of the JWTs of a site.
 #[derive(Debug)]
-pub(super) struct EventKey {
-    pub(super) handle: Handle,
-    /// Its JWK SHA-256 thumbprint.
-    pub(super) kid: String,
+struct JwtKey {
+    handle: Handle,
     /// Whether it signs, or signed before, or will sign.
-    pub(super) signs: bool,
+    signs: bool,
     /// The end of its trust.
-    pub(super) until: Option<Duration>,
+    until: Option<Duration>,
 }
 
 /// The verifiers of the keys of one issuer record: the CLI authority, the profiles of the agent credentials and of the
@@ -413,8 +411,8 @@ pub(super) struct EventKey {
 #[derive(Debug)]
 pub(super) struct Loaded {
     pub(super) keys: Keys,
-    /// The keys of the security events, from the first use after the load.
-    pub(super) events: OnceLock<Vec<EventKey>>,
+    /// The keys of the JWTs, from the first use after the load.
+    jwt: OnceLock<Vec<JwtKey>>,
     /// The handle of the key that signed at the load.
     pub(super) signer: Handle,
     pub(super) cli: crate::local::Authority,
@@ -433,6 +431,15 @@ pub(super) struct Parts<'a> {
 }
 
 impl Loaded {
+    /// The handles of the keys that sign: the issuer key, then the JWT key of each algorithm of
+    /// [`Auth::jwt_signing`].
+    pub(super) fn signers(&self) -> Vec<&Handle> {
+        let jwt = self.jwt.get().into_iter().flatten().filter(|key| key.signs);
+        core::iter::once(&self.signer)
+            .chain(jwt.map(|key| &key.handle))
+            .collect()
+    }
+
     /// The verifiers of `keys` at `now`: the key that signs, and each other key until the end of its trust.
     pub(super) fn new(keys: Keys, parts: &Parts<'_>, now: Reading) -> Result<Self, credential::Error> {
         let signer = keys
@@ -469,7 +476,7 @@ impl Loaded {
             .transpose()?;
         Ok(Self {
             keys,
-            events: OnceLock::new(),
+            jwt: OnceLock::new(),
             signer,
             cli,
             signatures: Arc::new(crate::httpsig::Profile::new(agents.clone())),
@@ -574,32 +581,24 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(issuer.install(self.load(issuer, keys, now)?))
     }
 
-    /// The load of [`Self::signing`] with the event keys of each algorithm of the receivers. The first use after a load
-    /// opens them in the custody.
-    pub(super) async fn event_signing(&self, now: Reading) -> Result<Arc<Loaded>, Error<<S as Store>::Error>> {
+    /// The load of [`Self::signing`] with the JWT keys of each algorithm of the site. The first use after a load opens
+    /// them in the custody.
+    pub(super) async fn jwt_signing(&self, now: Reading) -> Result<Arc<Loaded>, Error<<S as Store>::Error>> {
         let loaded = self.signing(now).await?;
-        if loaded.events.get().is_some() {
+        if loaded.jwt.get().is_some() {
             return Ok(loaded);
         }
         let (custody, mut random) = (&self.issuer()?.custody, self.random()?);
-        let mut algorithms: Vec<Algorithm> = Vec::new();
-        for receiver in &self.inner.receivers {
-            if !algorithms.contains(&receiver.algorithm) {
-                algorithms.push(receiver.algorithm);
-            }
-        }
         let mut keys = Vec::new();
         for entry in loaded.keys.near(now) {
-            for algorithm in &algorithms {
-                let handle = if EVENT_ALGORITHMS.contains(algorithm) {
-                    let key = custody.key(event_key(entry.id, *algorithm), *algorithm, &mut random);
+            for algorithm in &self.inner.jwt {
+                let handle = if JWT_ALGORITHMS.contains(algorithm) {
+                    let key = custody.key(jwt_key(entry.id, *algorithm), *algorithm, &mut random);
                     key.await?
                 } else {
                     entry.handle().ok_or(Error::Issuer)?
                 };
-                let jwk = jose::required(handle.algorithm(), &handle.public_key()).ok_or(Error::Issuer)?;
-                keys.push(EventKey {
-                    kid: jose::thumbprint(&jwk),
+                keys.push(JwtKey {
                     handle,
                     signs: entry.id == loaded.signer.id(),
                     until: entry.until,
@@ -607,8 +606,31 @@ impl<S: Store + Journal + Clone> Auth<S> {
             }
         }
         // Another request that opened them at this time found the same keys.
-        let _same = loaded.events.set(keys);
+        let _same = loaded.jwt.set(keys);
         Ok(loaded)
+    }
+
+    /// The JWK set of the keys that sign the JWTs of the site, for its `jwks_uri`: the security events of the
+    /// [receivers](super::Builder::events), and the access tokens of the resources of
+    /// [`Format::Jwt`](crate::bridge::Format::Jwt). For each algorithm, it has the key that signs, the key before it,
+    /// and the next key of a routine rotation. A site that signs no JWT has an empty set.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, and after a change of the issuer key the
+    /// operations of custody that open these keys.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Custody`] if the custody refuses a key, and [`Error::Store`] if the read fails.
+    pub async fn key_set(&self) -> Result<String, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let loaded = match self.inner.jwt.is_empty() {
+            true => None,
+            false => Some(self.jwt_signing(now).await?),
+        };
+        let keys = loaded.iter().filter_map(|loaded| loaded.jwt.get()).flatten();
+        let keys = keys.filter(|key| key.until.is_none_or(|until| now.estimate() < until));
+        let listed: Vec<_> = keys.map(|key| &key.handle).collect();
+        jose::key_set(&listed).map_err(|_| Error::Issuer)
     }
 
     /// The keys of the issuer record, in the order of their start: each public key with its start and the end of its
@@ -735,8 +757,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         for id in gone.into_iter().chain(replaced_ids(rotation, &keys, now)) {
             // The rotation committed, so its result stands. The record decides which key signs, so a key that the
             // custody keeps after a refused delete signs nothing more.
-            let events = EVENT_ALGORITHMS.map(|algorithm| event_key(id, algorithm));
-            for id in [id].into_iter().chain(events) {
+            let jwt = JWT_ALGORITHMS.map(|algorithm| jwt_key(id, algorithm));
+            for id in [id].into_iter().chain(jwt) {
                 let _kept = issuer.custody.delete(id).await;
             }
         }

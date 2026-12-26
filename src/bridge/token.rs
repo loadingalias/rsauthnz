@@ -38,7 +38,6 @@ use crate::agent::{self, Anchor, Identity};
 use crate::authz::{self, Policy};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
-use crate::cose::TrustedKey;
 use crate::credential::{self, Claims, Issuance, Release, Serial, Subject};
 use crate::custody::Handle;
 use crate::event::Type;
@@ -52,7 +51,7 @@ use crate::store::driver::{Driver, Plan, Stamp};
 use crate::store::{Insert, Kind, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{Audit, Dependency, Key, OperationId, Outcome, Proposal};
-use crate::{crypto, jose};
+use crate::{cose, crypto, jose};
 
 /// The actions of the audit records of an exchange, of a refresh, and of a second use of a code or a refresh token.
 const TOKEN: &str = "bridge.token";
@@ -116,20 +115,21 @@ pub enum Exchange {
 }
 
 /// The bytes that custody signs for one format.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a token request holds one, in the box of its `Pending`"
+)]
 enum Unsigned {
     /// A native credential.
     Native(credential::Draft),
-    /// The JWS signing input of a JWT access token, the issuer key, and the issuance record of its serial.
-    Jwt {
-        input: String,
-        key: TrustedKey,
-        issuance: Issuance,
-    },
+    /// The JWS signing input of a JWT access token, and the issuance record of its serial.
+    Jwt { input: String, issuance: Issuance },
 }
 
 /// An access token that custody did not sign yet, and the proposal of its exchange.
 pub struct Pending {
     unsigned: Unsigned,
+    signer: Handle,
     proposal: Proposal,
     serial: Serial,
     issued: Duration,
@@ -143,8 +143,15 @@ pub struct Pending {
 }
 
 impl Pending {
-    /// The bytes that custody signs with the issuer key: the `Sig_structure` of a native token, or the JWS signing
-    /// input of a JWT.
+    /// The key that signs the token: the issuer key for a native token, or the key of the algorithm of its resource
+    /// for a JWT.
+    #[must_use]
+    pub const fn signer(&self) -> &Handle {
+        &self.signer
+    }
+
+    /// The bytes that custody signs with the key of [`Self::signer`]: the `Sig_structure` of a native token, or the JWS
+    /// signing input of a JWT.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -155,7 +162,7 @@ impl Pending {
         }
     }
 
-    /// Verifies `signature`, the signature of custody over [`Self::to_be_signed`], with the issuer key, and puts the
+    /// Verifies `signature`, the signature of custody over [`Self::to_be_signed`], with its key, and puts the
     /// token into the proposal. Submit the proposal with the [`Plan`], and give the outcome of its commit to
     /// [`Awaiting::release`]. The check charges `budget`.
     ///
@@ -163,11 +170,12 @@ impl Pending {
     ///
     /// # Errors
     ///
-    /// [`Error::Credential`] if the signature does not verify with the issuer key, or if the check costs more than
+    /// [`Error::Credential`] if the signature does not verify with the key, or if the check costs more than
     /// `budget` has, and [`Error::Transition`] if the proposal refuses the token.
     pub fn finish(self, signature: &[u8], budget: &mut SignatureBudget) -> Result<(Proposal, Plan, Awaiting), Error> {
         let Self {
             unsigned,
+            signer,
             mut proposal,
             serial,
             issued,
@@ -181,9 +189,10 @@ impl Pending {
         } = self;
         let prepared = match unsigned {
             Unsigned::Native(draft) => draft.finish(signature, budget)?,
-            Unsigned::Jwt { input, key, issuance } => {
-                key.verify(input.as_bytes(), signature, budget)
-                    .map_err(|error| Error::Credential(credential::Error::Cose(error)))?;
+            Unsigned::Jwt { input, issuance } => {
+                let valid = signer.verify(input.as_bytes(), signature, budget);
+                let valid = valid.map_err(|limit| credential::Error::Cose(cose::Error::Limit(limit)))?;
+                valid.ok_or(credential::Error::Cose(cose::Error::Signature))?;
                 issuance.prepared(jose::compact(&input, signature).into_bytes())
             }
         };
@@ -254,7 +263,7 @@ impl Awaiting {
                 String::from_utf8(out).expect("base64url is ASCII")
             }
             // The receipt released the bytes of this exchange, which hold a compact JWT or the text of a handle.
-            Format::Jwt | Format::Reference { .. } => {
+            Format::Jwt(_) | Format::Reference { .. } => {
                 String::from_utf8(released.as_bytes().to_vec()).map_err(|_| Release::Operation)?
             }
         };
@@ -436,7 +445,7 @@ struct Preapproval<'a> {
 
 impl Bridge {
     /// Answers the token request `body`, the form body of a `POST` to the token endpoint, with an access token that the
-    /// issuer key `issuer` signs in custody, and a new refresh token. The body is form encoding within
+    /// key of the format of its resource signs in custody, and a new refresh token. The body is form encoding within
     /// [`REQUEST_BYTES_MAX`], and the client is a configured client. Its grant type is `authorization_code` or
     /// `refresh_token`.
     ///
@@ -468,12 +477,15 @@ impl Bridge {
     /// current token of an open family of the client, also for a wrong tag, and [`Error::Target`] for the resource. [`Error::Grant`] with
     /// [`grant::Error::NotEnrolled`] or [`grant::Error::NoGrant`] if a revocation ended the client agent or its grant,
     /// [`grant::Error::Expired`] after the grant deadline, and [`grant::Error::Policy`] for another policy version.
-    /// [`Error::Credential`] if `issuer` signs no credential, [`Error::Jwt`] if its algorithm has no JOSE name,
+    /// [`Error::Credential`] if `signers` has no key for the format of the resource,
     /// [`Error::Dit`] if this CPU cannot handle a refresh token with data-independent timing, [`Error::Record`] for a
     /// record with no valid form, [`Error::Time`] for a reading with no bound, [`Error::Driver`] if the driver gives no
     /// serial, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails. For DPoP,
     /// [`Error::Binding`] if the family binds another key or the request proves none, and [`Error::ProofUsed`] for a
     /// proof from before the replay floor.
+    ///
+    /// `signers` are the handles of the issuer key, then of the key of each other algorithm of a JWT resource. The
+    /// token names the one that signs it ([`Pending::signer`]).
     ///
     /// `proof` is the DPoP proof of the request (RFC 9449), which the caller checked for `POST` to the URI of the token
     /// endpoint with no access token ([`dpop::Proof::check`]). Its key then binds the token (`cnf.jkt`, `token_type`
@@ -487,7 +499,7 @@ impl Bridge {
     /// too, so an assertion serves one token request. Another client sends no assertion.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the body, the DPoP proof, the document, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
+        reason = "the store, the body, the DPoP proof, the document, the keys, the policy, the time, the generator, and the driver are each one input of one token request"
     )]
     pub async fn exchange<S: Store>(
         &self,
@@ -495,7 +507,7 @@ impl Bridge {
         body: &[u8],
         proof: Option<&dpop::Proof>,
         document: Option<&Document>,
-        issuer: &Handle,
+        signers: &[&Handle],
         policy: &(impl Policy + ?Sized),
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -554,7 +566,7 @@ impl Bridge {
                     proof,
                     asserted.as_ref(),
                     resource,
-                    issuer,
+                    signers,
                     policy,
                     now,
                     random,
@@ -642,7 +654,7 @@ impl Bridge {
             holder,
             &grant,
             resource,
-            issuer,
+            signers,
             now,
             random,
             driver,
@@ -655,8 +667,8 @@ impl Bridge {
     /// which the caller checked ([`crate::oidc::Issuer::verify_id_jag`]), for `owner`, the account that the provider
     /// link of its issuer and subject names (draft-ietf-oauth-identity-assertion-authz-grant-06, section 4.4). `linked`
     /// are the reads of that link and of the account revision, so an unlink or a recovery before the commit makes it
-    /// conflict. The token is an access token that the issuer key `issuer` signs, with no refresh token
-    /// (section 4.4.4).
+    /// conflict. The token is an access token that one of `signers` signs, as for [`Self::exchange`], with no refresh
+    /// token (section 4.4.4).
     ///
     /// The client is the `client_id` of the ID-JAG, a client with keys: it sends `client_assertion_type`
     /// [`ASSERTION_TYPE`] and a `client_assertion`. A `client_id` in the request must name the same client. The resource
@@ -684,7 +696,7 @@ impl Bridge {
     /// grant, the time, the driver, the proposal, and the store, as for [`Self::exchange`].
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the body, the ID-JAG, the owner, its link, its anchor, the proof, the document, the issuer key, the policy, the time, the generator, and the driver are each one input of one token request"
+        reason = "the store, the body, the ID-JAG, the owner, its link, its anchor, the proof, the document, the keys, the policy, the time, the generator, and the driver are each one input of one token request"
     )]
     pub async fn assert<S: Store>(
         &self,
@@ -696,7 +708,7 @@ impl Bridge {
         anchor: &Anchor,
         proof: Option<&dpop::Proof>,
         document: Option<&Document>,
-        issuer: &Handle,
+        signers: &[&Handle],
         policy: &(impl Policy + ?Sized),
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -791,7 +803,7 @@ impl Bridge {
             holder,
             &grant,
             resource,
-            issuer,
+            signers,
             now,
             random,
             driver,
@@ -893,7 +905,7 @@ impl Bridge {
     /// `asserted` of the client assertion, as [`Self::exchange`] describes it.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the client, the token, the proof, the assertion, the resource, the issuer key, the policy, the time, the generator, and the driver are each one input of one refresh"
+        reason = "the store, the client, the token, the proof, the assertion, the resource, the keys, the policy, the time, the generator, and the driver are each one input of one refresh"
     )]
     async fn refresh<S: Store>(
         &self,
@@ -903,7 +915,7 @@ impl Bridge {
         proof: Option<&dpop::Proof>,
         asserted: Option<&Insert>,
         resource: Option<&str>,
-        issuer: &Handle,
+        signers: &[&Handle],
         policy: &(impl Policy + ?Sized),
         now: Reading,
         random: &mut ChaCha20Rng,
@@ -973,7 +985,7 @@ impl Bridge {
             next.holder(),
             &grant,
             resource,
-            issuer,
+            signers,
             now,
             random,
             driver,
@@ -1022,13 +1034,13 @@ impl Bridge {
         Ok((grant, reads))
     }
 
-    /// The access token of `proposal` for the client agent of `holder` under `grant` at `resource`, which the issuer
-    /// key `issuer` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh` if the
+    /// The access token of `proposal` for the client agent of `holder` under `grant` at `resource`, which the key of
+    /// its format in `signers` signs and the DPoP key with the thumbprint `bound` binds, with the new refresh token `refresh` if the
     /// grant gives one. The commit of `proposal` takes `plan`. A reference token takes its handle from `random`, and
     /// custody signs nothing.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the proposal, the plan, the client agent, the grant, the resource, the issuer key, the time, the generator, the driver, the DPoP key, and the refresh token are each one input of one token"
+        reason = "the proposal, the plan, the client agent, the grant, the resource, the keys, the time, the generator, the driver, the DPoP key, and the refresh token are each one input of one token"
     )]
     fn issue(
         &self,
@@ -1037,7 +1049,7 @@ impl Bridge {
         holder: Party<'_>,
         grant: &Grant,
         resource: &Resource,
-        issuer: &Handle,
+        signers: &[&Handle],
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
@@ -1059,24 +1071,29 @@ impl Bridge {
             serial,
             expires,
         );
-        let key = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
+        let no_key = Error::Credential(credential::Error::Profile);
         let named = named(&grant.permissions, resource.format);
         let (details, scope) = (details(&named), self.scope_of(&named));
-        let unsigned = match resource.format {
+        let (unsigned, signer) = match resource.format {
             Format::Native => {
+                let signer = signers.first().ok_or(no_key)?;
+                let key = signer.trusted().ok_or(no_key)?;
                 let draft = match bound {
                     Some(jkt) => credential::Draft::bound(&key, &claims, jkt, now),
                     None => credential::Draft::credential(&key, &claims, None, now),
                 }?;
                 draft.record(&mut proposal)?;
-                Unsigned::Native(draft)
+                (Unsigned::Native(draft), signer)
             }
-            Format::Jwt => {
+            Format::Jwt(algorithm) => {
+                let signer = signers.iter().find(|key| key.algorithm() == algorithm).ok_or(no_key)?;
                 let issuance = Issuance::new(&claims, expires.as_secs());
                 issuance.record(&mut proposal)?;
                 let payload = self.payload(&claims, holder, resource, &scope, &details, issued, bound);
-                let input = jose::signing_input(key.algorithm(), None, Some("at+jwt"), &payload).map_err(Error::Jwt)?;
-                Unsigned::Jwt { input, key, issuance }
+                let kid = jose::kid(signer);
+                let input = jose::signing_input(algorithm, kid.as_deref(), Some("at+jwt"), &payload);
+                let input = input.map_err(Error::Jwt)?;
+                (Unsigned::Jwt { input, issuance }, signer)
             }
             Format::Reference { .. } => {
                 let issuance = Issuance::new(&claims, expires.as_secs());
@@ -1120,6 +1137,7 @@ impl Bridge {
         };
         Ok(Exchange::Issue(Box::new(Pending {
             unsigned,
+            signer: (*signer).clone(),
             proposal,
             serial,
             issued,

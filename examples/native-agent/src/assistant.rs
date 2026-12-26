@@ -8,17 +8,14 @@
 use core::fmt;
 
 use http::{Method, Request, StatusCode, header};
+use rsauthnz::agent::ENROLLMENT_LIFETIME;
+use rsauthnz_http::client::Listener;
 use rscodec::base64::Profile::Url;
 use rscrypto::{ChaCha20Rng, Sha256};
-use tokio::net::TcpListener;
 
-use super::agent::{self, Client};
-use super::loopback::{self, parameter};
+use super::agent::{self, Connection};
 use super::site::{ASSISTANT, CHART};
 use super::{Error, ORIGIN, strings};
-
-/// The path of the loopback listener of the redirect.
-const CALLBACK: &str = "/callback";
 
 /// The scope that names [`CHART_READ`](super::CHART_READ) at the bridge.
 const SCOPE: &str = "chart.read";
@@ -58,8 +55,7 @@ pub struct Authorization {
     url: String,
     verifier: String,
     state: String,
-    redirect: String,
-    listener: TcpListener,
+    listener: Listener,
 }
 
 impl fmt::Debug for Authorization {
@@ -76,22 +72,20 @@ impl Authorization {
     /// # Errors
     ///
     /// The error of the listener.
-    pub async fn start(random: &mut ChaCha20Rng) -> Result<Self, Error> {
-        let listener = TcpListener::bind((core::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        let redirect = format!("http://127.0.0.1:{}{CALLBACK}", listener.local_addr()?.port());
+    pub fn start(random: &mut ChaCha20Rng) -> Result<Self, Error> {
+        let listener = Listener::bind()?;
         let (verifier, state) = (random_text(random)?, random_text(random)?);
         let challenge = base64url(&Sha256::digest(verifier.as_bytes()))?;
         let url = format!(
             "{ORIGIN}/oauth/authorize?response_type=code&client_id={ASSISTANT}&redirect_uri={}&state={state}\
              &code_challenge={challenge}&code_challenge_method=S256&resource={}&scope={SCOPE}",
-            encode(&redirect),
+            encode(listener.address()),
             encode(&format!("{ORIGIN}{CHART}")),
         );
         Ok(Self {
             url,
             verifier,
             state,
-            redirect,
             listener,
         })
     }
@@ -107,30 +101,38 @@ impl Authorization {
     /// # Errors
     ///
     /// A redirect with another `state` or issuer, a declined consent, and the errors of the token endpoint.
-    pub async fn finish(self, client: &mut Client) -> Result<String, Error> {
-        let deadline = tokio::time::Instant::now() + agent::ENROLLMENT_TIME;
-        let query = loopback::receive(self.listener, CALLBACK, deadline).await?;
+    pub async fn finish(self, connection: &Connection) -> Result<String, Error> {
+        let (redirect, listener) = (encode(self.listener.address()), self.listener);
+        let query = tokio::task::spawn_blocking(move || listener.receive(ENROLLMENT_LIFETIME)).await??;
         (parameter(&query, "state") == Some(&self.state)).ok_or("the redirect has another state")?;
         (parameter(&query, "iss") == Some(&encode(ORIGIN))).ok_or("the redirect comes from another issuer")?;
         let code = parameter(&query, "code").ok_or("the nurse declined the assistant")?;
         let form = format!(
             "grant_type=authorization_code&code={code}&redirect_uri={}&client_id={ASSISTANT}&code_verifier={}\
              &resource={}",
-            encode(&self.redirect),
+            redirect,
             self.verifier,
             encode(&format!("{ORIGIN}{CHART}")),
         );
         let request = Request::post(format!("{ORIGIN}/oauth/token"))
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(form.into_bytes())?;
-        let (status, answer) = client.send(request).await?;
+        let answer = connection.send(request).await?;
+        let (status, answer) = (answer.status(), answer.body());
         if status != StatusCode::OK {
-            let answer = String::from_utf8_lossy(&answer);
+            let answer = String::from_utf8_lossy(answer);
             return Err(format!("the token endpoint refused ({status}): {answer}").into());
         }
-        let [token] = strings(&answer, ["access_token"]).ok_or("the answer has no access token")?;
+        let [token] = strings(answer, ["access_token"]).ok_or("the answer has no access token")?;
         Ok(token)
     }
+}
+
+/// The value of the parameter `name` of the query `query`, with no percent-decoding.
+fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
 }
 
 /// The chart of `ward` with the access token `token`: the status and the JSON of the answer.
@@ -138,10 +140,10 @@ impl Authorization {
 /// # Errors
 ///
 /// The errors of the connection.
-pub async fn chart(client: &mut Client, token: &str, ward: &str) -> Result<(StatusCode, String), Error> {
+pub async fn chart(connection: &Connection, token: &str, ward: &str) -> Result<(StatusCode, String), Error> {
     let mut request = agent::request(Method::GET, &format!("{CHART}?ward={ward}"), Vec::new())?;
     let bearer = format!("Bearer {token}").parse()?;
     request.headers_mut().insert(header::AUTHORIZATION, bearer);
-    let (status, answer) = client.send(request).await?;
-    Ok((status, String::from_utf8(answer)?))
+    let answer = connection.send(request).await?;
+    Ok((answer.status(), String::from_utf8(answer.into_body())?))
 }

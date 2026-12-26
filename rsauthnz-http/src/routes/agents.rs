@@ -23,14 +23,16 @@ use rsauthnz::{cose, credential, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{
-    Answer, BODY_BYTES_MAX, Routes, after, base64url, done, fields, fields_within, members, next, parameter, refuse,
-    reply, required, text, texts,
+    Answer, BODY_BYTES_MAX, Routes, after, base64url, done, fields, fields_within, invalid, members, next, parameter,
+    refuse, reply, required, text, texts,
 };
 use crate::bridge::{
-    RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token, token_body,
-    token_error,
+    KEY_SET, RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token,
+    token_body, token_error,
 };
-use crate::{Problem, SignedBody, json as json_reply, machine_json, split_host, verify_signature, waiting};
+use crate::{
+    Problem, ProblemKind, SignedBody, json as json_reply, machine_json, split_host, verify_signature, waiting,
+};
 
 /// The path of the approval page of an agent, which the application serves: the agent opens it with its user code.
 pub const AGENT_PAGE: &str = "/agent";
@@ -96,7 +98,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///
     /// # Errors
     ///
-    /// [`Problem::Unauthorized`] for a request with no signature and no token, with a token that does not verify, or
+    /// [`ProblemKind::Unauthorized`] for a request with no signature and no token, with a token that does not verify, or
     /// with a DPoP proof that refuses or a token that binds another key: its response names the resource metadata of
     /// the site. [`Recovery::Wait`] if the store has no room for the record of a proof now. The [`Problem`] of each
     /// other refusal.
@@ -136,8 +138,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     /// The evidence of the agent of `request`: its signature or its token.
     async fn evidence<B: SignedBody>(&self, request: &Request<B>) -> Result<Evidence, Problem> {
+        const REFUSED: ProblemKind = ProblemKind::Unauthorized { token: true };
         if let Some(token) = dpop_token(request) {
-            let resource = self.auth.resource().ok_or(Problem::Unauthorized { token: true })?;
+            let resource = self.auth.resource().ok_or(REFUSED)?;
             // The URI of the request is the origin of the resource and the path: a proxy can change the authority.
             let uri = format!("https://{}{}", split_host(&resource.uri).0, request.uri().path());
             let mut budget = SignatureBudget::new(&self.auth.limits());
@@ -145,23 +148,25 @@ impl<S: Store + Journal + Clone> Routes<S> {
             let proof = dpop_proof(request)
                 .ok_or(dpop::Error::Malformed)
                 .and_then(|text| Proof::check(text, method, &uri, Some(token), self.auth.now(), &mut budget));
-            let proof = proof.map_err(|_| Problem::Unauthorized { token: true })?;
+            let proof = proof.map_err(|error| Problem::new(REFUSED, error))?;
             let checked = self.auth.dpop_agent(token, &proof).await;
             return checked.map_err(|error| match error {
-                auth::Error::Bridge(bridge::Error::ProofBusy) => Problem::Recovery(Recovery::Wait),
-                auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
+                auth::Error::Bridge(bridge::Error::ProofBusy) => {
+                    Problem::new(ProblemKind::Recovery(Recovery::Wait), error)
+                }
+                auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::new(REFUSED, error),
                 error => error.into(),
             });
         }
         if let Some(bearer) = bearer_token(request) {
             let checked = self.auth.bearer_agent(bearer).await;
             return checked.map_err(|error| match error {
-                auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::Unauthorized { token: true },
+                auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::new(REFUSED, error),
                 error => error.into(),
             });
         }
         if !request.headers().contains_key("signature") {
-            return Err(Problem::Unauthorized { token: false });
+            return Err(ProblemKind::Unauthorized { token: false }.into());
         }
         let verify = |profile: &httpsig::Profile| verify_signature(profile, request, self.auth.now());
         let checked = match verify(&*self.auth.signatures()?) {
@@ -290,7 +295,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let ([code, reviewed], body) = grant_body(body, ["code", "accountId"])?;
         let code = UserCode::parse(&code)?;
         let (access, account) = self.session(request).await?;
-        (account.account().to_string() == reviewed).ok_or(Problem::Recovery(Recovery::Restart))?;
+        (account.account().to_string() == reviewed).ok_or(ProblemKind::Recovery(Recovery::Restart))?;
         let audiences = [auth::audience()];
         let grant = body.draft(&audiences);
         match self.auth.agent_approve(&access, &code, grant.as_ref()).await? {
@@ -520,8 +525,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) fn server_metadata(&self) -> Answer {
         let bridge = self.auth.bridge()?;
         let origin = self.auth.relying_party().origin();
-        let (authorize, token) = (format!("{origin}{CONSENT_PAGE}"), format!("{origin}{TOKEN}"));
-        Ok(json_reply(bridge.server_metadata(&authorize, &token)))
+        let [authorize, token, keys] = [CONSENT_PAGE, TOKEN, KEY_SET].map(|path| format!("{origin}{path}"));
+        Ok(json_reply(bridge.server_metadata(&authorize, &token, &keys)))
     }
 
     /// The protected resource metadata of a resource of the bridge (RFC 9728) at the path `path` of its address: the
@@ -606,14 +611,7 @@ pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(
                 }
                 out.member("permissions")
                     .array(|items| permissions(items, &grant.permissions))?;
-                match grant.allowance {
-                    Some(allowance) => out.member("allowance").object(|out| {
-                        out.member("children").u64(allowance.children.into())?;
-                        out.member("depth").u64(allowance.depth.into())?;
-                        out.member("approval").bool(allowance.approval == Approval::Required)
-                    })?,
-                    None => out.member("allowance").null()?,
-                }
+                allowance(out, grant.allowance)?;
                 out.member("deadline").u64(grant.deadline.as_secs())?;
                 out.member("issued").u64(grant.issued.as_secs())?;
                 match grant.last_use {
@@ -625,6 +623,18 @@ pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(
         })?;
     }
     Ok(())
+}
+
+/// The member `allowance` of a grant: `{"children":…,"depth":…,"approval":…}`, or null.
+pub(super) fn allowance(out: &mut json::Object<'_>, allowance: Option<Allowance>) -> Result<(), json::Error> {
+    let Some(allowance) = allowance else {
+        return out.member("allowance").null();
+    };
+    out.member("allowance").object(|out| {
+        out.member("children").u64(allowance.children.into())?;
+        out.member("depth").u64(allowance.depth.into())?;
+        out.member("approval").bool(allowance.approval == Approval::Required)
+    })
 }
 
 /// The items of `permissions`: `{"resource":…,"action":…,"approval":…,"budget":…}`. The budget is null, or
@@ -749,7 +759,7 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
             Ok(())
         })
     });
-    let found = found.map_err(|_| refuse())?;
+    let found = found.map_err(invalid)?;
     let count = |number: Option<u64>| u8::try_from(number.ok_or_else(refuse)?).map_err(|_| refuse());
     let allowance = match allowance {
         Some(([children, depth], approval)) => Some(Allowance {

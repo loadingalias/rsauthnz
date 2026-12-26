@@ -86,14 +86,14 @@
 //! | `POST /approvals/deny` | `{"set":…}` | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
 //! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires","page"}` after the commit, with the address of the approval page for it. The request shares the slots, the denial, and the cool-down of `/approvals` |
 //! | `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | `{"status":"pending"}`, `{"status":"granted"}`, or `{"status":"denied"}` |
-//! | `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants |
+//! | `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","allowance","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants. The approval keeps `"allowance"`, what the agent can give child agents now, or null |
 //! | `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
 //! | `POST /grant-requests/deny` | `{"request":…}` | `{}` after the commit of the denial |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
+//! | `GET /.well-known/jwks.json` | | The JWK set of the keys that sign the JWT access tokens and the security events ([`Auth::key_set`]) |
 //! | `POST /access/v1/evaluation` and `POST /access/v1/evaluations` | The evaluation request of AuthZEN 1.0, with the secret of an enforcement point as a bearer token | `{"decision":…}`, or `{"evaluations":[{"decision":…}]}`: the decision of the authorization policy for each evaluation, at most [`EVALUATIONS_MAX`]. Needs [`Builder::enforcement`](rsauthnz::auth::Builder::enforcement) |
 //! | `GET /.well-known/authzen-configuration` | | The metadata of the decision point of AuthZEN 1.0 |
 //! | `GET /.well-known/ssf-configuration` | | The metadata of the transmitter of security events of the Shared Signals Framework 1.0. Needs [`Builder::events`](rsauthnz::auth::Builder::events) |
-//! | `GET /ssf/keys` | | The JWK set of the keys that sign the events ([`Auth::event_keys`]) |
 //! | `GET`, `POST`, `PATCH`, `PUT`, or `DELETE /ssf/stream` | The configuration of the framework, with the secret of a receiver as a bearer token | The stream of the receiver |
 //! | `GET` or `POST /ssf/status` | `{"stream_id","status"}` with that secret | The status of the stream |
 //! | `POST /ssf/verify` | `{"stream_id","state"}` with that secret | `204`. The stream gives a verification event |
@@ -149,7 +149,7 @@ pub use self::events::TRANSMITTER_METADATA;
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 
 use crate::response::NO_STORE;
-use crate::{CookieName, Error, Problem, Site, approval_component, browser_module, json as json_reply};
+use crate::{CookieName, Error, Problem, ProblemKind, Site, approval_component, browser_module, json as json_reply};
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
 pub const BODY_BYTES_MAX: usize = 16 * 1024;
@@ -158,7 +158,7 @@ pub const BODY_BYTES_MAX: usize = 16 * 1024;
 pub const SESSION: CookieName = CookieName::new("session").expect("a token");
 
 /// The most members of the JSON object of a route that [`fields_within`] reads.
-const MEMBERS_MAX: u32 = 8;
+pub(crate) const MEMBERS_MAX: u32 = 8;
 
 /// The limits of a JSON body of a route: one object of string members.
 pub(crate) const FIELDS: json::Limits = json::Limits {
@@ -324,6 +324,10 @@ impl<S: Store + Journal + Clone> Routes<S> {
             path if path.starts_with(events::ENDPOINTS) => self.transmit(&request).await,
             path if get && path.starts_with(audit::AUDIT) => self.audit(&request).await,
             crate::bridge::SERVER_METADATA if get => self.server_metadata(),
+            crate::bridge::KEY_SET if get => match self.auth.key_set().await {
+                Ok(keys) => Ok(json_reply(keys.into_bytes())),
+                Err(error) => Err(error.into()),
+            },
             path if get && agents::metadata_path(path) => self.resource_metadata(path),
             _ => return status(StatusCode::NOT_FOUND),
         };
@@ -331,7 +335,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 
     /// The session of `request` and its account, for a route of the application. A request with no session cookie
-    /// gives [`Recovery::SignIn`]. A cookie that serves no session gives [`Problem::SignedOut`], whose response also
+    /// gives [`Recovery::SignIn`]. A cookie that serves no session gives [`ProblemKind::SignedOut`], whose response also
     /// clears it.
     ///
     /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The reads of [`Auth::session`].
@@ -639,7 +643,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let name = Name::new(&name)?;
         let (access, _) = self.session(request).await?;
         let invitation = self.auth.invite(&access, &name).await?;
-        reply(|place| place.object(|object| object.member("invitation").base64url(&invitation)))
+        reply(|place| place.object(|object| object.member("invitation").str(invitation.as_str())))
     }
 
     async fn rotate_issuer<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
@@ -662,8 +666,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
 
     async fn activation_options<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [value] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["invitation"])?;
-        let options = self.auth.activation_options(&base64url(&value)?).await;
-        Ok(json_reply(options?))
+        Ok(json_reply(self.auth.activation_options(&value).await?))
     }
 
     async fn activate<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
@@ -706,15 +709,20 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 issued.identifier(),
                 issued.max_age(self.auth.now()),
             )
-            .map_err(|_| Problem::Recovery(Recovery::Lookup))?;
+            .map_err(|error| Problem::new(ProblemKind::Recovery(Recovery::Lookup), error))?;
         self.site
             .write_assertion(response.headers_mut(), issued.assertion(), self.auth.now());
         Ok(response)
     }
 }
 
-const fn refuse() -> Problem {
-    Problem::Recovery(Recovery::Refuse)
+pub(crate) fn refuse() -> Problem {
+    ProblemKind::Recovery(Recovery::Refuse).into()
+}
+
+/// The refusal of a value of the request that `error` finds not valid.
+pub(crate) fn invalid(error: impl core::error::Error + Send + Sync + 'static) -> Problem {
+    Problem::new(ProblemKind::Recovery(Recovery::Refuse), error)
 }
 
 /// The string members `names` of the JSON object `body`, in their order. A missing member refuses.
@@ -723,7 +731,11 @@ fn fields<const N: usize>(body: &[u8], names: [&str; N]) -> Result<[String; N], 
 }
 
 /// The string members `names` of the JSON object `body` within `limits`, in their order. A missing member refuses.
-fn fields_within<const N: usize>(body: &[u8], limits: &json::Limits, names: [&str; N]) -> Result<[String; N], Problem> {
+pub(crate) fn fields_within<const N: usize>(
+    body: &[u8],
+    limits: &json::Limits,
+    names: [&str; N],
+) -> Result<[String; N], Problem> {
     required(optional_fields(body, limits, names)?)
 }
 
@@ -739,7 +751,7 @@ pub(crate) fn optional_fields<const N: usize>(
     let found = json::read(body, limits, Rfc8259, &mut scratch, |reader| {
         texts(reader.value(), names, |_, value| value.skip())
     });
-    found.map_err(|_| refuse())
+    found.map_err(invalid)
 }
 
 /// Each text of `found`. A missing one refuses.
@@ -749,7 +761,7 @@ fn required<const N: usize>(found: [Option<String>; N]) -> Result<[String; N], P
 }
 
 /// The string members `names` of the object `value`, in their order. `other` reads each other member.
-fn texts<'a, const N: usize>(
+pub(crate) fn texts<'a, const N: usize>(
     value: json::Value<'_, 'a, '_>,
     names: [&str; N],
     other: impl FnMut(&json::Str<'a>, json::Value<'_, 'a, '_>) -> Result<(), json::Error>,
@@ -783,9 +795,9 @@ fn text(text: &json::Str<'_>) -> Result<String, json::Error> {
 }
 
 /// The bytes of the base64url text `text`. Text that is not base64url refuses.
-fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
-    let mut bytes = vec![0; Url.decoded_len(text.as_bytes()).map_err(|_| refuse())?];
-    Url.decode(text.as_bytes(), &mut bytes).map_err(|_| refuse())?;
+pub(crate) fn base64url(text: &str) -> Result<Vec<u8>, Problem> {
+    let mut bytes = vec![0; Url.decoded_len(text.as_bytes()).map_err(invalid)?];
+    Url.decode(text.as_bytes(), &mut bytes).map_err(invalid)?;
     Ok(bytes)
 }
 
@@ -797,8 +809,9 @@ fn key(text: &str) -> Result<Key, Problem> {
 /// The session identifier in the cookie of a request with the fields `headers`. The answer to a request with no cookie
 /// clears none, because another tab can sign in before the answer arrives.
 fn identifier(headers: &HeaderMap) -> Result<Identifier, Problem> {
-    let found = SESSION.session(headers).map_err(|_| Problem::SignedOut(SESSION))?;
-    found.ok_or(Problem::Recovery(Recovery::SignIn))
+    let found = SESSION.session(headers);
+    let found = found.map_err(|error| Problem::new(ProblemKind::SignedOut(SESSION), error))?;
+    Ok(found.ok_or(ProblemKind::Recovery(Recovery::SignIn))?)
 }
 
 /// The value of the parameter `name`, such as `after=`, of the query of `uri`.
@@ -889,7 +902,7 @@ fn reply(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
             Err(error) if error.kind() == json::ErrorKind::Full && out.len() < REPLY_BYTES_MAX => {
                 out = vec![0; 2 * out.len()];
             }
-            Err(_) => return Err(Problem::Recovery(Recovery::Lookup)),
+            Err(error) => return Err(Problem::new(ProblemKind::Recovery(Recovery::Lookup), error)),
         }
     }
 }

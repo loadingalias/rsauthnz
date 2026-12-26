@@ -3,7 +3,7 @@
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
-use rsauthnz::account::{self, Activation, Fresh, INVITATION_BYTES, Invite, Name};
+use rsauthnz::account::{self, Activation, Fresh, INVITATION_BYTES, Invite, Issuer, Name};
 use rsauthnz::authz::{self, Permit, Policy, Request, Requirements};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::evidence::Evidence;
@@ -133,8 +133,13 @@ impl Invited {
         let checked = authz::check(&self.evidence, invite.action, invite.resource, &self.policy, at(12))
             .map_err(Error::Authorization)?;
         let site = &mut self.site;
-        site.rp
-            .invite(&checked, &invite, at(12), &mut site.random, &mut site.node.driver)
+        site.rp.invite(
+            Issuer::Person(&checked),
+            &invite,
+            at(12),
+            &mut site.random,
+            &mut site.node.driver,
+        )
     }
 
     /// The challenge of the options of the activation of `value` at `now`.
@@ -154,7 +159,7 @@ impl Invited {
         let activation = site.rp.activate(
             &mut site.node.memory,
             &response,
-            &self.policy,
+            Some(&self.policy),
             now,
             &mut site.node.driver,
         );
@@ -263,8 +268,8 @@ fn an_activation_claims_the_name_of_its_invitation() {
     assert_eq!(invited.options(&second, at(22)).err(), Some(Error::Taken));
 }
 
-/// The activation needs the current authority of the issuer: a policy that no longer permits the issuer refuses it,
-/// and a policy change between the activation and its commit stops the commit.
+/// The activation needs the current authority of the issuer: a site with no policy and a policy that no longer permits
+/// the issuer refuse it, and a policy change between the activation and its commit stops the commit.
 #[test]
 fn an_activation_needs_the_current_authority_of_the_issuer() {
     let mut invited = Invited::new();
@@ -282,6 +287,10 @@ fn an_activation_needs_the_current_authority_of_the_issuer() {
         issuer: Principal::Human(alice()),
     };
     assert_eq!(invited.activate(&json, at(22)).err(), Some(Error::Issuer));
+    let (site, response) = (&mut invited.site, Response::parse(&json).expect("a response"));
+    let (store, driver) = (&mut site.node.memory, &mut site.node.driver);
+    let bare = site.rp.activate(store, &response, None::<&Invitations>, at(22), driver);
+    assert_eq!(ready(bare).map_err(refused).err(), Some(Error::Issuer));
     // The control: the policy permits the administrator again.
     invited.policy.issuer = Principal::Human(admin());
     let (proposal, plan) = invited.propose(&json);

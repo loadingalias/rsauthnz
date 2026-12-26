@@ -41,6 +41,7 @@ use rsauthnz::custody::{Custody, FileCustody, Isolation, KeyId};
 use rsauthnz::grant;
 use rsauthnz::httpsig::LIFETIME_DEFAULT;
 use rsauthnz::id::{Action, AuthorityVersion, Id, Kind, Resource};
+use rsauthnz::jose;
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::local::enroll::CliId;
 use rsauthnz::retire::{self, Retirement};
@@ -51,7 +52,7 @@ use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Recover as _, Recovery};
 use rsauthnz_conformance::memory::{self, Memory, Schedule};
 use rsauthnz_conformance::suite::Subject as _;
-use rsauthnz_http::{Problem, Routes, add_signature, signature_draft};
+use rsauthnz_http::{Problem, ProblemKind, Routes, add_signature, signature_draft};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
 use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
@@ -75,6 +76,11 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
         Poll::Pending => None,
     }
     .expect("the memory binding does no I/O")
+}
+
+/// What the client of a refused request learns.
+fn kind<T>(result: Result<T, Problem>) -> Result<T, ProblemKind> {
+    result.map_err(|problem| problem.kind())
 }
 
 /// The request of `browser` of `method` `path` with `body` from a page of the site, with its session cookie.
@@ -216,11 +222,11 @@ fn builder(seed: u8, issuer: impl Custody + 'static) -> auth::Builder {
         .random(ChaCha20Rng::from_seed([seed; 32]))
         .authorization(Docs { version })
         .issuer(issuer);
-    bridged(build, MCP)
+    bridged(build, MCP, Format::Native)
 }
 
-/// The builder `build` with a bridge whose resource `uri` is the site.
-fn bridged(build: auth::Builder, uri: &str) -> auth::Builder {
+/// The builder `build` with a bridge whose resource `uri` takes tokens of `format`.
+fn bridged(build: auth::Builder, uri: &str, format: Format) -> auth::Builder {
     let client = Client {
         id: CLIENT.into(),
         name: "An MCP client".into(),
@@ -230,7 +236,7 @@ fn bridged(build: auth::Builder, uri: &str) -> auth::Builder {
     let resource = BridgeResource {
         uri: uri.into(),
         audience: auth::audience(),
-        format: Format::Native,
+        format,
     };
     let scope = Scope {
         name: "doc.read".into(),
@@ -578,26 +584,27 @@ impl Site {
     }
 
     /// The scope of the request `request` of an agent for the read of `test:doc-1`.
-    fn agent(&self, request: &Request<Vec<u8>>) -> Result<(), Problem> {
+    fn agent(&self, request: &Request<Vec<u8>>) -> Result<(), ProblemKind> {
         let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-        ready(self.routes.agent(request, &action, &resource)).map(|_| ())
+        kind(ready(self.routes.agent(request, &action, &resource))).map(|_| ())
     }
 
-    /// The access token of the client `CLIENT` for the read of `test:doc-1`, which the owner of `browser` approves.
-    fn bearer(&self, browser: &mut Browser) -> String {
-        let form = self.token_form(browser);
+    /// The access token of the client `CLIENT` at `resource` for the read of `test:doc-1`, which the owner of `browser`
+    /// approves.
+    fn bearer(&self, browser: &mut Browser, resource: &str) -> String {
+        let form = self.token_form(browser, resource);
         let (status, issued) = self.machine("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes());
         assert_eq!(status, StatusCode::OK, "{issued}");
         member(&issued, "access_token").to_owned()
     }
 
     /// The form of the token request of [`Self::bearer`], with the code of the approval of the owner of `browser`.
-    fn token_form(&self, browser: &mut Browser) -> String {
+    fn token_form(&self, browser: &mut Browser, resource: &str) -> String {
+        let resource = encode(resource);
         let query = format!(
             "?response_type=code&client_id={CLIENT}&redirect_uri={}&state=xyz&code_challenge={CHALLENGE}\
-             &code_challenge_method=S256&resource={}&scope=doc.read",
-            encode(REDIRECT),
-            encode(MCP)
+             &code_challenge_method=S256&resource={resource}&scope=doc.read",
+            encode(REDIRECT)
         );
         let approve = format!(
             r#"{{"query":"{query}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}]}}"#,
@@ -605,10 +612,9 @@ impl Site {
         );
         let approved = self.post(browser, "/oauth/approve", approve.as_bytes());
         format!(
-            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={CLIENT}&code_verifier={VERIFIER}&resource={}",
+            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={CLIENT}&code_verifier={VERIFIER}&resource={resource}",
             parameter(member(&approved, "redirect"), "code"),
-            encode(REDIRECT),
-            encode(MCP)
+            encode(REDIRECT)
         )
     }
 
@@ -689,7 +695,7 @@ fn the_call_of_a_cli_serves_once_and_only_at_the_route_that_it_names() {
             .header("content-type", "application/cbor")
             .body(cbor::encode(&body, Limits::default()).expect("a body"))
             .expect("a request");
-        ready(site.routes.cli(&request)).map(|(admitted, _)| admitted.subject().clone())
+        kind(ready(site.routes.cli(&request))).map(|(admitted, _)| admitted.subject().clone())
     };
     assert!(send("/delete", "staging").is_err(), "another route");
     assert!(send("/deploy", "production").is_err(), "another input");
@@ -722,7 +728,7 @@ fn a_signed_request_at_a_full_replay_share_waits_until_a_record_of_the_share_end
     };
     assert_eq!(site.agent(&signed(1)), Ok(()));
     let refused = site.agent(&signed(2)).expect_err("a full share");
-    let response = refused.response(site.routes.site());
+    let response = Problem::from(refused).response(site.routes.site());
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()["retry-after"], "1");
     // The record of the first signature ends 92 seconds after its creation: its expiry after 60 seconds, the skew of an
@@ -772,7 +778,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
         .body(Vec::new())
         .expect("a request");
     let refused = site.agent(&bare).expect_err("no credential");
-    let response = refused.response(site.routes.site());
+    let response = Problem::from(refused).response(site.routes.site());
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let challenge = response.headers()["www-authenticate"].to_str().expect("a challenge");
     assert!(
@@ -959,7 +965,8 @@ fn an_agent_with_no_grant_asks_its_owner_and_gets_only_what_the_owner_holds() {
 
 /// Contract: through the routes, the owner grants an agent an allowance, and the agent enrolls a child with its own key
 /// and no prompt of the owner. The child gets a credential of its own, and the owner sees its parent. A child past the
-/// most live children waits, and the end of a child by its parent frees its place and ends the access of the child.
+/// most live children waits, and the end of a child by its parent frees its place and ends the access of the child. The
+/// approval of a grant request of the parent keeps the allowance, which its review shows.
 #[test]
 fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
     let site = Site::new("child");
@@ -1013,6 +1020,16 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
     assert_ne!(site.credential(&worker, &child, 5).0, StatusCode::OK);
     let (status, _) = site.machine("/agents/child", "application/json", second.as_bytes());
     assert_eq!(status, StatusCode::OK, "the end frees the place");
+
+    let ask = site.ask_body(&key, parent, 6);
+    let (_, asked) = site.machine("/grant-requests", "application/json", ask.as_bytes());
+    let request = format!(r#"{{"request":"{}"}}"#, member(&asked, "request"));
+    let review = site.post(&mut browser, "/grant-requests/review", request.as_bytes());
+    assert!(review.contains(allowance), "{review}");
+    site.post(&mut browser, "/grant-requests/approve", request.as_bytes());
+    let third = site.child_body(&key, parent, &AgentKey::new(12), 7);
+    let (status, kept) = site.machine("/agents/child", "application/json", third.as_bytes());
+    assert_eq!(status, StatusCode::OK, "{kept}");
 }
 
 /// Contract: an enrollment request names its first grant with a reason, and one approval of its owner binds the agent
@@ -1261,7 +1278,7 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
     assert_eq!(site.agent(&bearer(member(&refreshed, "access_token"))), Ok(()));
     assert_eq!(
         site.agent(&bearer("not-a-token")),
-        Err(Problem::Unauthorized { token: true })
+        Err(ProblemKind::Unauthorized { token: true })
     );
 
     let (status, again) = site.machine("/oauth/token", media, form.as_bytes());
@@ -1273,6 +1290,27 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
         site.agent(&bearer(token)).is_err(),
         "the reuse of the code revokes the grant"
     );
+}
+
+/// Contract: a resource server with a common JWT library checks its token with the ES256 key set that the metadata of
+/// the site names.
+#[test]
+fn a_server_with_a_jwt_library_checks_its_token_with_the_key_set_of_the_site() {
+    const REPORTS: &str = "https://reports.example/api";
+    let format = Format::Jwt(Algorithm::Es256);
+    let site = Site::with("bridge-jwt", |build| bridged(build, REPORTS, format));
+    let get = |address: &str| {
+        let path = address.strip_prefix(ORIGIN).expect("an address of the site");
+        site.send(&mut Browser::default(), "GET", path, b"").1
+    };
+    let server = get("https://app.example/.well-known/oauth-authorization-server");
+    let keys = get(member(&server, "jwks_uri"));
+    let profile = jose::Profile::new(Algorithm::Es256, jose::Kind::Access, ORIGIN, REPORTS, Limits::default());
+    let profile = profile.and_then(|profile| profile.with_key_set(keys.as_bytes()));
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let token = site.bearer(&mut browser, REPORTS);
+    let checked = profile.and_then(|profile| profile.verify_jwt(&token, site.now()));
+    assert_eq!(checked.map(drop), Ok(()));
 }
 
 /// Contract: when the custody of the issuer keeps its key, as a custody of a Secure Enclave does, a move leaves the key
@@ -1290,7 +1328,7 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
     let key = AgentKey::new(9);
     let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
     let (agent, credential) = site.granted(&mut browser, &key, permissions);
-    let token = site.bearer(&mut browser);
+    let token = site.bearer(&mut browser, MCP);
     let laptop = AgentKey::new(11);
     let (cli, cli_credential) = site.cli(&browser, &laptop);
     let bearer = Request::get(MCP)
@@ -1316,7 +1354,7 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
         moved.agent(&signed(&decoded(member(&released, "credential")), 2)),
         Ok(())
     );
-    assert_eq!(moved.agent(&bearer), Err(Problem::Unauthorized { token: true }));
+    assert_eq!(moved.agent(&bearer), Err(ProblemKind::Unauthorized { token: true }));
 }
 
 /// Contract: a site moves its issuer key into the Secure Enclave of this Mac. The enclave takes no sealed key, so the
@@ -1381,6 +1419,8 @@ mod holds;
 #[path = "agents/backend.rs"]
 mod backend;
 
+#[path = "agents/client.rs"]
+mod client;
 #[path = "agents/mcp.rs"]
 mod mcp;
 
