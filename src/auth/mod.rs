@@ -735,6 +735,7 @@ impl Builder {
     /// - [`Error::Event`] with [`event::Error::Receiver`](crate::event::Error::Receiver) for a receiver whose values are
     ///   not valid ([`Builder::events`]), or with a push address and no [`Builder::push_events`].
     /// - [`Error::NoIssuer`] for a bearer bridge, a receiver, or receipts with no [`Builder::issuer`].
+    /// - [`Error::Provider`] for an entity that the providers cannot use ([`Builder::federation_entity`]).
     pub async fn build<S, C>(
         self,
         store: S,
@@ -947,6 +948,7 @@ impl Builder {
         if !auth.inner.receivers.is_empty() {
             auth.event_signing(now).await?;
         }
+        auth.entity_configuration().await?;
         Ok(auth)
     }
 }

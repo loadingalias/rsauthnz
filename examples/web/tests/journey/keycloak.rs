@@ -20,7 +20,7 @@ use super::{Algorithm, Browser, Fault, Passkey, Site, StatusCode, base64url, mem
 
 const SITE: &str = "https://localhost:9443";
 const CALLBACK: &str = "/provider/callback/keycloak";
-const LOGOUT: &str = "/provider/backchannel-logout/keycloak";
+const LOGOUT: &str = "/provider/backchannel-logout";
 const SIGN_IN: &str = "/provider/sign-in";
 
 fn application(host: &Host) -> Site {

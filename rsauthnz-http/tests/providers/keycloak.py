@@ -28,7 +28,7 @@ DESKTOP = sys.platform == "darwin"
 DOCKER = ["docker"] if DESKTOP or os.geteuid() == 0 else ["sudo", "-n", "docker"]
 SITE = "https://localhost:9443"
 CALLBACK = SITE + "/provider/callback/keycloak"
-BACKCHANNEL = "/provider/backchannel-logout/keycloak"
+BACKCHANNEL = "/provider/backchannel-logout"
 EMAIL = "alice@example.invalid"
 
 

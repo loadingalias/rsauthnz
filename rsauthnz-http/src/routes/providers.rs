@@ -1,6 +1,8 @@
 //! The callback page has no authority. The same-origin request carries the original browser cookies.
 
-use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN, REFERRER_POLICY};
+use std::sync::Arc;
+
+use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, ORIGIN, REFERRER_POLICY};
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{FRESH_MAX, Link, Name};
 use rsauthnz::approval::InstanceId;
@@ -12,12 +14,11 @@ use rsauthnz::transition::Recovery;
 use rscodec::base64::Profile::Url;
 use rscodec::json;
 
-use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, refuse, reply};
-use crate::response::NO_STORE;
+use super::{Answer, BODY_BYTES_MAX, FIELDS, Routes, client, done, fields_within, refuse, reply, status};
+use crate::response::{NO_STORE, response};
 use crate::{CookieName, Error, Problem, Refusal, one};
 
 pub(super) const CALLBACK: &str = "/provider/callback/";
-pub(super) const BACKCHANNEL: &str = "/provider/backchannel-logout/";
 pub(super) const API: &str = "/provider/api/";
 
 /// The field of a provider call with its approved instance.
@@ -186,24 +187,23 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(response)
     }
 
+    /// The Entity Configuration of the site, for each provider of its federations.
+    pub(super) async fn entity_configuration(&self) -> Answer {
+        let statement = self.auth.entity_configuration().await?;
+        let served = |statement: Arc<str>| {
+            let kind = HeaderValue::from_static("application/entity-statement+jwt");
+            response(StatusCode::OK, kind, statement.as_bytes().to_vec())
+        };
+        Ok(statement.map_or_else(|| status(StatusCode::NOT_FOUND), served))
+    }
+
     pub(super) async fn backchannel_logout<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Response<Vec<u8>> {
-        let name = request
-            .uri()
-            .path()
-            .strip_prefix(BACKCHANNEL)
-            .expect("the route prefix");
-        let issuer = self.issuer_at(name);
         let mut response = Response::new(Vec::new());
         response.headers_mut().insert(CACHE_CONTROL, NO_STORE);
         if request.method() == Method::POST
             && request.uri().query().is_none()
             && one(request.headers(), CONTENT_TYPE).is_some_and(|value| value == "application/x-www-form-urlencoded")
-            && let Some(issuer) = issuer
-            && self
-                .auth
-                .backchannel_logout(issuer.id(), request.body().as_ref())
-                .await
-                .is_ok()
+            && self.auth.backchannel_logout(request.body().as_ref()).await.is_ok()
         {
             return response;
         }

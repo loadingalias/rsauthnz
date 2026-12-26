@@ -3,6 +3,7 @@
 
 mod api;
 mod enterprise;
+mod federation;
 mod keycloak;
 mod logout;
 
@@ -52,9 +53,9 @@ fn token(issuer: &str, seed: u8, nonce: &str, now: u64) -> String {
     id_token(issuer, seed, nonce, now, None)
 }
 
-/// The claims of the DPoP proof `proof`.
-fn claims(proof: &str) -> String {
-    let part = proof.split('.').nth(1).expect("DPoP claims").as_bytes();
+/// The claims of the compact token `token`.
+fn claims(token: &str) -> String {
+    let part = token.split('.').nth(1).expect("claims").as_bytes();
     let mut bytes = vec![0; Url.decoded_len(part).expect("claims length")];
     Url.decode(part, &mut bytes).expect("claims");
     String::from_utf8(bytes).expect("JSON")

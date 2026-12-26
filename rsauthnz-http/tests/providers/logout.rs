@@ -15,7 +15,7 @@ use rsauthnz_conformance::suite::Subject as _;
 
 use super::{B, Browser, FORM, Provider, QUERY, SIGN_IN, SIGN_UP, Site, builder, clock, id_token, ready, signed, site};
 
-const POST: &str = "/provider/backchannel-logout/b";
+const POST: &str = "/provider/backchannel-logout";
 const SUBJECT: &str = r#""sub":"user""#;
 
 fn login(site: &Site, host: &Mutex<Provider>, path: &str, sid: Option<&str>) -> Browser {
@@ -89,16 +89,16 @@ fn logout_by_sid_preserves_other_sessions_of_the_same_subject() {
     let mut no_sid = login(&site, &host, "/provider/sign-in", None);
     let now = site.seconds.fetch_add(100, Ordering::SeqCst) + 100;
     let token = logout(now, "one", r#""sid":"one","sub":"user""#, "app");
+    let sid = r#""sid":"one""#;
     for bad in [
         logout(now, "one", SUBJECT, "other"),
         logout(now, "one", r#""sid":"one","nonce":"n""#, "app"),
+        // The key of one provider signs no logout of another one.
+        event(now, "one", sid, "app", super::A, 3),
+        event(now, "one", sid, "app", "https://unknown.example", 3),
     ] {
         assert_eq!(deliver(&site, POST, &bad), StatusCode::BAD_REQUEST);
     }
-    assert_eq!(
-        deliver(&site, "/provider/backchannel-logout/a", &token),
-        StatusCode::BAD_REQUEST
-    );
     assert_eq!(
         deliver(&site, "/provider/frontchannel-logout/b", &token),
         StatusCode::NOT_FOUND
@@ -171,10 +171,7 @@ fn logout_scopes_session_subject_and_replay_to_the_registered_issuer() {
     );
     assert_eq!(site.send(&mut a, "GET", "/session", b"").status(), StatusCode::OK);
     let from_a = event(now, "same", SUBJECT, "app", super::A, 2);
-    assert_eq!(
-        deliver(&site, "/provider/backchannel-logout/a", &from_a),
-        StatusCode::OK
-    );
+    assert_eq!(deliver(&site, POST, &from_a), StatusCode::OK);
     assert_eq!(
         site.send(&mut a, "GET", "/session", b"").status(),
         StatusCode::FORBIDDEN
@@ -208,7 +205,7 @@ fn interrupted_subject_logout_resumes_only_the_same_token_after_restart_and_cons
     let token = logout(now, "all", SUBJECT, "app");
     let before = records(&auth, Kind::Replay).len();
     assert!(matches!(
-        ready(auth.backchannel_logout(B, token.as_bytes())),
+        ready(auth.backchannel_logout(token.as_bytes())),
         Err(Error::Overload)
     ));
     assert_eq!(records(&auth, Kind::Session).len(), 26);
@@ -227,16 +224,16 @@ fn interrupted_subject_logout_resumes_only_the_same_token_after_restart_and_cons
     };
     restore();
     let changed = logout(now, "all", r#""sid":"two""#, "app");
-    assert!(ready(auth.backchannel_logout(B, changed.as_bytes())).is_err());
-    ready(auth.backchannel_logout(B, token.as_bytes())).unwrap();
+    assert!(ready(auth.backchannel_logout(changed.as_bytes())).is_err());
+    ready(auth.backchannel_logout(token.as_bytes())).unwrap();
     assert!(records(&auth, Kind::Session).is_empty());
     assert!(records(&auth, Kind::ProviderSession).is_empty());
     assert_eq!(records(&auth, Kind::Replay).len(), before + 1);
-    assert!(ready(auth.backchannel_logout(B, token.as_bytes())).is_err());
+    assert!(ready(auth.backchannel_logout(token.as_bytes())).is_err());
     restore();
     assert!(records(&auth, Kind::Session).is_empty());
     assert!(records(&auth, Kind::ProviderSession).is_empty());
-    assert!(ready(auth.backchannel_logout(B, token.as_bytes())).is_err());
+    assert!(ready(auth.backchannel_logout(token.as_bytes())).is_err());
 }
 
 #[test]

@@ -17,7 +17,8 @@
 //! | `POST /provider/sign-out` | `{}` | The provider endpoint and the POST fields after local revocation. Keep the body secret |
 //! | `GET /provider/logged-out` | The returned state | The return page. Its script checks the state in this tab |
 //! | `GET /rsauthnz-logout.js` | | The script of the logout return page |
-//! | `POST /provider/backchannel-logout/{name}` | The form field `logout_token` | `200` on completion or `400` on refusal |
+//! | `POST /provider/backchannel-logout` | The form field `logout_token` of a provider | `200` on completion or `400` on refusal |
+//! | `GET /.well-known/openid-federation` | | The signed Entity Configuration of the site. Needs [`Builder::federation_entity`](rsauthnz::auth::Builder::federation_entity) |
 //! | `GET /provider/links` | | `{"links":[{"issuer","subject"}]}` of this account |
 //! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
 //! | Each method on `/provider/api/{name}/{path}` | The body of an agent, of at most [`API_BYTES_MAX`](rsauthnz::oidc::API_BYTES_MAX) bytes | The answer of the provider API at `{path}` with the connection of the owner ([`Auth::provider_call`]) and `Proxy-Status`. When the call needs an approval, `202` with `{"instance","expires","page"}`: call again with the field `Approval-Instance` |
@@ -232,7 +233,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/rsauthnz-logout.js" if get => Ok(providers::script(include_bytes!("../browser/logout.js"))),
             "/provider/logged-out" if get => Ok(providers::logged_out()),
             "/provider/sign-out" => self.provider_sign_out(&request).await,
-            path if path.starts_with(providers::BACKCHANNEL) => return self.backchannel_logout(&request).await,
+            "/provider/backchannel-logout" => return self.backchannel_logout(&request).await,
+            "/.well-known/openid-federation" if get => self.entity_configuration().await,
             "/provider/sign-in"
             | "/provider/sign-up"
             | "/provider/link"

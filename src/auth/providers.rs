@@ -2,9 +2,12 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::pin::Pin;
+use core::time::Duration;
+use std::sync::{Mutex, PoisonError};
 
 use rscrypto::SecretVec;
 
@@ -164,8 +167,20 @@ pub enum ProviderAnswer {
 /// One bounded request of the host. Its deadline includes the body.
 pub type ProviderFetch<'a> = Pin<Box<dyn Future<Output = Result<ProviderReply, FetchError>> + Send + 'a>>;
 
+/// The time that a request has to sign the next Entity Configuration, while the last one still serves.
+const ENTITY_SIGNING: Duration = Duration::from_secs(10);
+
+/// The signed Entity Configuration that serves, the time from which a request signs the next one, and its end.
+#[derive(Default)]
+struct Signed {
+    statement: Arc<str>,
+    due: Duration,
+    end: Duration,
+}
+
 pub(super) struct Providers {
     pub(super) rp: oidc::RelyingParty,
+    entity: Option<(oidc::Entity, Mutex<Signed>)>,
     keys: Box<dyn Custody>,
     send: Box<dyn Fn(ProviderRequest<'_>) -> ProviderFetch<'_> + Send + Sync>,
 }
@@ -203,6 +218,7 @@ impl Builder {
             .collect::<Result<_, _>>()?;
         self.identity = Some(Box::new(Providers {
             rp: oidc::RelyingParty::new(authority(), issuers, self.limits)?,
+            entity: None,
             keys: Box::new(keys),
             send: Box::new(send),
         }));
@@ -244,6 +260,22 @@ impl Builder {
             .ok_or(oidc::Error::Issuer)?
             .rp
             .enable_api(issuer, origin, scopes)?;
+        Ok(self)
+    }
+
+    /// Register the site at each provider with [`Metadata::Federation`](oidc::Metadata::Federation) by its signed Entity
+    /// Configuration ([`Auth::entity_configuration`]), in place of a registration by hand. Call after
+    /// [`Self::identity_providers`]. The client ID of these providers is the origin of the site, and one statement serves
+    /// each of them, so their lists of ID token algorithms start with one algorithm. The build signs the first statement.
+    /// It refuses other values with [`oidc::Error::Config`], also a client key in [`Entity::keys`](oidc::Entity::keys).
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`oidc::Error::Issuer`] with no identity provider.
+    pub fn federation_entity(mut self, entity: oidc::Entity) -> Result<Self, oidc::Error> {
+        self.identity.as_mut().ok_or(oidc::Error::Issuer)?.entity = Some((entity, Mutex::default()));
         Ok(self)
     }
 
@@ -372,6 +404,58 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .identity
             .as_ref()
             .map_or(&[], |identity| identity.rp.issuers())
+    }
+
+    /// The signed Entity Configuration of the site, or `None` without [`Builder::federation_entity`]. Serve it at
+    /// `/.well-known/openid-federation` as `application/entity-statement+jwt`. The first call in the second half of
+    /// [`ENTITY_LIFETIME`](oidc::ENTITY_LIFETIME) signs the next statement. The other calls give the last one, also
+    /// while the custody fails.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). At most one signature of custody.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Provider`] if the custody refuses the signature and no earlier statement serves.
+    pub async fn entity_configuration(&self) -> Result<Option<Arc<str>>, Error<<S as Store>::Error>> {
+        let Some(providers) = &self.inner.identity else {
+            return Ok(None);
+        };
+        let Some((entity, signed)) = &providers.entity else {
+            return Ok(None);
+        };
+        let signed = || signed.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.now();
+        let latest = now.latest().map_err(oidc::Error::Time)?;
+        {
+            let mut signed = signed();
+            if latest < signed.due {
+                return Ok(Some(Arc::clone(&signed.statement)));
+            }
+            if latest < signed.end {
+                signed.due = latest.saturating_add(ENTITY_SIGNING);
+            }
+        }
+        // A provider whose clock is within the bound of the reading accepts the earliest time.
+        let iat = now.earliest().map_err(oidc::Error::Time)?;
+        let (origin, name) = (self.inner.rp.origin(), &self.inner.rp.name);
+        let mut random = self.random()?;
+        let next = providers
+            .rp
+            .entity_configuration(entity, origin, name, iat, &*providers.keys, &mut random)
+            .await;
+        let mut signed = signed();
+        match next {
+            Ok(statement) => {
+                *signed = Signed {
+                    statement: statement.into(),
+                    due: iat.saturating_add(oidc::ENTITY_LIFETIME / 2),
+                    end: iat.saturating_add(oidc::ENTITY_LIFETIME),
+                };
+            }
+            Err(error) if latest >= signed.end => return Err(error.into()),
+            Err(_) => {}
+        }
+        Ok(Some(Arc::clone(&signed.statement)))
     }
 
     /// Start a FedCM sign-in. Set the binding in the HTTP-only login cookie. Give only the request to the browser.
@@ -717,8 +801,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(request)
     }
 
-    /// Verify the form POST on the registered route of `issuer`. Revoke matching sessions in bounded commits.
-    /// The final commit consumes the token even when no sessions remain.
+    /// Verify the form POST of a provider to `/provider/backchannel-logout` with the keys of the issuer that it names.
+    /// Revoke matching sessions in bounded commits. The final commit consumes the token even when no sessions remain.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). One [metadata refresh](oidc::RelyingParty::refresh), one possible key refresh and
     /// 16 pages. Each page reads at most 16 index entries and ends at most 15 families.
@@ -727,13 +811,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// [`oidc::Error::Logout`] on invalid evidence or replay. [`oidc::Error::LogoutPending`] at the page limit.
     /// After an interruption the same signed token can resume until expiry. Never retry an unknown commit.
-    pub async fn backchannel_logout(&self, issuer: &str, body: &[u8]) -> Result<(), Error<<S as Store>::Error>> {
+    pub async fn backchannel_logout(&self, body: &[u8]) -> Result<(), Error<<S as Store>::Error>> {
         const PAGES_MAX: usize = 16;
-        (1..=oidc::LOGOUT_BYTES_MAX)
-            .contains(&body.len())
-            .ok_or(oidc::Error::Logout)?;
         let providers = self.identity()?;
-        let issuer = providers.rp.issuer(issuer).ok_or(oidc::Error::Issuer)?;
+        let issuer = providers.rp.logout_issuer(body).ok_or(oidc::Error::Logout)?;
         providers.refresh(issuer.id(), &*self.inner.clock).await?;
         let mut checked = issuer.verify_logout(body, self.now());
         if let Err(oidc::Error::UnknownKey) = checked

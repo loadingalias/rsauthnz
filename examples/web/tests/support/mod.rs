@@ -118,7 +118,7 @@ impl Site {
                 "content-type",
                 if path.starts_with("/provider/callback/") {
                     "application/octet-stream"
-                } else if path.starts_with("/provider/backchannel-logout/") {
+                } else if path == "/provider/backchannel-logout" {
                     "application/x-www-form-urlencoded"
                 } else {
                     "application/json"

@@ -120,7 +120,7 @@ impl<'a> Claims<'a> {
     fn read(value: json::Value<'_, 'a, '_>, step: Step) -> Result<Self, json::Error> {
         let mut claims = Self::default();
         let mut members = value.members()?;
-        while let Some((name, value)) = members.next()? {
+        while let Some((name, mut value)) = members.next()? {
             match text(name)?.as_str() {
                 "iss" => claims.issuer = Some(text(value.str()?)?),
                 "sub" => claims.subject = Some(text(value.str()?)?),
@@ -166,14 +166,13 @@ impl<'a> Claims<'a> {
                     check(!step.configuration())?;
                     address(&text(value.str()?)?, Part::Endpoint).map_err(|_| INVALID)?;
                 }
-                // This profile has no explicit registration, trust marks or critical extensions.
-                "crit"
-                | "metadata_policy_crit"
-                | "aud"
-                | "trust_anchor"
-                | "trust_marks"
-                | "trust_mark_issuers"
-                | "trust_mark_owners" => return Err(INVALID),
+                // This profile evaluates no trust mark, so a mark changes no result.
+                "trust_marks" => check(step.configuration() && value.kind()? == json::Kind::Array)?,
+                "trust_mark_issuers" | "trust_mark_owners" => {
+                    check(step.configuration() && value.kind()? == json::Kind::Object)?;
+                }
+                // This profile has no explicit registration or critical extensions.
+                "crit" | "metadata_policy_crit" | "aud" | "trust_anchor" => return Err(INVALID),
                 _ => {}
             }
         }
@@ -323,7 +322,7 @@ impl Constraints {
         Ok(constraints)
     }
 
-    pub(super) fn allows(&self, subjects: &[usize], entities: &[super::Entity]) -> bool {
+    pub(super) fn allows(&self, subjects: &[usize], entities: &[super::Peer]) -> bool {
         if self
             .path
             .is_some_and(|limit| subjects.len().saturating_sub(1) as u64 > limit)

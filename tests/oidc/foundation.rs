@@ -376,7 +376,7 @@ fn run(peer: &Arc<Mutex<Host>>, keys: &Keys, registration: &str) -> Result<Strin
     if status != 200 {
         return Ok("missing-delivery".into());
     }
-    let code = match ready(site.backchannel_logout(issuer, &token)) {
+    let code = match ready(site.backchannel_logout(&token)) {
         Ok(()) => "200",
         Err(Failure::Provider(Error::Logout)) => "400",
         Err(_) => "500",

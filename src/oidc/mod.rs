@@ -50,7 +50,6 @@
 //! use rsauthnz::oidc::{Config, Issuer, Metadata, Refresh, RelyingParty, ResponseMode, Security};
 //! use rsauthnz::time::{Reading, ReadingSource};
 //! use rsauthnz::trust::Freshness;
-//! use rscrypto::ChaCha20Rng;
 //!
 //! # fn ready<T>(future: impl Future<Output = T>) -> T {
 //! #     let core::task::Poll::Ready(output) = core::pin::pin!(future).poll(&mut core::task::Context::from_waker(core::task::Waker::noop())) else { unreachable!() };
@@ -62,7 +61,7 @@
 //! // The client key and the DPoP key of the issuer. The custody opens each one, or makes it at the first run. This
 //! // provider takes ML-DSA-65. For a provider that takes only classical keys, name `Algorithm::Es256` here.
 //! let custody = FileCustody::open(&dir, Isolation::User)?;
-//! let mut random = ChaCha20Rng::from_seed([7; 32]);
+//! let mut random = rsauthnz::random::system();
 //! let client_key = custody.key(KeyId::from_bytes(*b"oidc-client-key1"), Algorithm::MlDsa65, &mut random).await?;
 //! let dpop_key = custody.key(KeyId::from_bytes(*b"oidc-dpop-key-01"), Algorithm::MlDsa65, &mut random).await?;
 //! // Register this JWK set of the client key at the provider, or serve it at the `jwks_uri` of the client.
@@ -132,7 +131,7 @@ mod tls;
 pub(crate) use api::Tokens;
 pub use api::{API_BYTES_MAX, ApiCall, ApiRequest};
 pub use device::{DEVICE_RESPONSE_BYTES_MAX, Device, DevicePoll, DeviceRequest};
-pub use federation::{FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
+pub use federation::{ENTITY_LIFETIME, Entity, FEDERATION_FETCHES_MAX, Federation, TrustAnchor};
 pub(crate) use id_jag::named_issuer;
 pub use id_jag::{ID_JAG_LIFETIME_MAX, IdJag};
 pub use logout::{LOGOUT_BYTES_MAX, Logout, LogoutRequest};
@@ -1061,9 +1060,10 @@ struct Discovered {
     jarm: Vec<Algorithm>,
     /// Whether `token_endpoint_auth_methods_supported` names `private_key_jwt`.
     private_key_jwt: bool,
-    /// The names of the client key in `token_endpoint_auth_signing_alg_values_supported`, and of the DPoP key in
-    /// `dpop_signing_alg_values_supported`.
+    /// The name of the client key in `token_endpoint_auth_signing_alg_values_supported`, or its usual name when the
+    /// document leaves this optional list out.
     client: Option<&'static str>,
+    /// The name of the DPoP key in `dpop_signing_alg_values_supported`.
     dpop: Option<&'static str>,
     /// The name of the client key in `request_object_signing_alg_values_supported`.
     request_object: Option<&'static str>,
@@ -1086,7 +1086,10 @@ impl Discovered {
         let mode = client.response_mode().unwrap_or("query");
         let mut scratch = [Slot::EMPTY; SLOTS];
         let document = json::read(body, &DISCOVERY, IJson, &mut scratch, |reader| {
-            let mut document = Self::default();
+            let mut document = Self {
+                client: key.map(named_static),
+                ..Self::default()
+            };
             let mut members = reader.value().members()?;
             while let Some((name, value)) = members.next()? {
                 if name == "authorization_response_iss_parameter_supported" {
@@ -1121,6 +1124,9 @@ impl Discovered {
                     }
                     document.native_unavailable |= !supported;
                 } else if let Some(&list) = LISTS.iter().find(|list| name == **list) {
+                    if list == "token_endpoint_auth_signing_alg_values_supported" {
+                        document.client = None;
+                    }
                     let mut items = value.elements()?;
                     while let Some(item) = items.next()? {
                         let item = item.str()?;
@@ -2004,7 +2010,8 @@ impl Issuer {
 
     /// The authorization request of the parameters `parameters` ([`Self::parameters`]) at the endpoints `endpoints`: its
     /// address, or with [`Par::Pushed`] its pushed request. With [`Jar::Signed`], the request is the client ID and a
-    /// request object of the parameters. It takes no binding: a secret must not wait with a signature of custody.
+    /// request object of the parameters, and an address also repeats the ones that OpenID Connect needs outside the
+    /// object. It takes no binding: a secret must not wait with a signature of custody.
     async fn authorization(
         &self,
         endpoints: &Endpoints,
@@ -2016,11 +2023,18 @@ impl Issuer {
         let request = match self.client.jar {
             Jar::Off => parameters,
             Jar::Signed => {
-                let object = self.request_object(endpoints, &parameters, custody, now, random);
-                vec![
-                    ("client_id", Param::Text(self.client_id.to_string())),
-                    ("request", Param::Text(object.await?)),
-                ]
+                let object = self
+                    .request_object(endpoints, &parameters, custody, now, random)
+                    .await?;
+                let mut request = parameters;
+                request.retain(|(name, _)| match *name {
+                    "client_id" => true,
+                    // OpenID Connect Core 1.0, section 6.1. A pushed request needs only the object (RFC 9126, section 3).
+                    "response_type" | "scope" => endpoints.par.is_none(),
+                    _ => false,
+                });
+                request.push(("request", Param::Text(object)));
+                request
             }
         };
         let start = |url: &str| {

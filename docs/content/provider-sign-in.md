@@ -150,7 +150,7 @@ let security = Security { par: Par::Off, ..Security::fapi2(&client_key, &dpop_ke
 | Protection | Value | It stops | The metadata of the provider |
 | --- | --- | --- | --- |
 | [Pushed request](https://www.rfc-editor.org/rfc/rfc9126) (PAR) | `Par::Pushed` | A change of the request in the browser | `pushed_authorization_request_endpoint` |
-| [`private_key_jwt`](https://www.rfc-editor.org/rfc/rfc7523) | `ClientAuth::PrivateKeyJwt` | The theft of a client secret | `token_endpoint_auth_methods_supported` and `token_endpoint_auth_signing_alg_values_supported` |
+| [`private_key_jwt`](https://www.rfc-editor.org/rfc/rfc7523) | `ClientAuth::PrivateKeyJwt` | The theft of a client secret | `token_endpoint_auth_methods_supported`, and `token_endpoint_auth_signing_alg_values_supported` if present |
 | [DPoP](https://www.rfc-editor.org/rfc/rfc9449) | `TokenBinding::Dpop` | The use of a stolen code or token | `dpop_signing_alg_values_supported` |
 | [Mutual TLS](#use-mutual-tls) client | `ClientAuth::TlsClient` | The theft of a client secret | `token_endpoint_auth_methods_supported` |
 | [Certificate-bound token](#use-mutual-tls) | `TokenBinding::Certificate` | The use of a stolen token | `tls_client_certificate_bound_access_tokens` |
@@ -200,7 +200,7 @@ If the provider or the session does not support this, the call refuses: offer `s
 ### Accept a signed logout
 
 1. Check that the provider advertises `backchannel_logout_supported`.
-2. Register `https://app.example/provider/backchannel-logout/{name}`, with the `{name}` of the callback.
+2. Register `https://app.example/provider/backchannel-logout`. One address serves each provider.
 3. Let the provider reach this route without a cookie, with a form of up to 16,397 bytes.
 
 A valid logout token ends the sessions of its `sid`, or of its `sub` when it has no `sid`. HTTP 200 means complete, and HTTP 400
@@ -254,18 +254,47 @@ redirect for an issuer that needs one. A sign-up and a link always use the redir
 ## Use federation trust
 
 [OpenID Federation 1.0](https://openid.net/specs/openid-federation-1_0-final.html) replaces the registration at each provider.
+Your site signs a statement of its keys and addresses, and the federation vouches for the site.
 
-1. Publish a signed Entity Configuration of your site at `{client_id}/.well-known/openid-federation`. The client ID is the HTTPS
-   entity ID. Give the callback and the client keys in `metadata.openid_relying_party`.
-2. Get the ID and the key set of each trust anchor through a trusted channel. Give each key a distinct `kid`.
-3. Use `ClientAuth::PrivateKeyJwt` with PAR or a signed request.
-4. Set `config.metadata = Metadata::Federation(Federation { freshness, anchors, intermediates, algorithms })`.
-   The example of [`rsauthnz::oidc`](../../src/oidc/mod.rs) shows each value.
+1. Get the ID and the key set of each trust anchor through a trusted channel. Each key needs a distinct `kid`.
+2. Configure each provider. The client ID is the origin of your site:
+
+   ```rust
+   let anchor = TrustAnchor { id: "https://anchor.example", key_set: anchor_keys };
+   let federation = Federation { freshness, anchors: &[anchor], intermediates: &[], algorithms: &[Algorithm::Es256] };
+   let work = Config {
+       metadata: Metadata::Federation(federation),
+       ..Config::discovery(
+           "https://accounts.example",
+           "https://app.example",
+           "https://app.example/provider/callback/work",
+           Security::fapi2(&client_key, &dpop_key),
+           &[Algorithm::Es256],
+           freshness,
+       )
+   };
+   ```
+
+3. Register the site with a key that signs nothing else:
+
+   ```rust
+   let entity = Entity {
+       keys: vec![federation_key],
+       superiors: vec!["https://anchor.example".into()],
+       client_keys: Vec::new(),
+   };
+   let builder = builder.identity_providers(&[work], keys, |request| Box::pin(send(request)))?.federation_entity(entity)?;
+   ```
+
+4. Give `https://app.example` and `jose::key_set(&[&federation_key])?` to the operator of each superior.
+
+The route set serves the statement at `/.well-known/openid-federation`, and signs the next one after 12 hours. Its
+[`Entity`](../../src/oidc/federation/entity.rs) explains a key rotation.
 
 You name at most eight anchors and intermediates, and a path has at most two intermediates. One search sends at most 16 requests.
 Only these authorities can give a fetch address, but apply your egress policy to each one.
-The provider must support `automatic` registration. Trust marks, embedded trust chains, unknown critical extensions, and unknown policy
-operators refuse.
+The provider must support `automatic` registration. An embedded trust chain, an unknown critical extension, and an unknown policy
+operator refuse. The library evaluates no trust mark.
 
 The metadata ends at the earliest `exp`, or at `iat` plus `max_age`, of its statements. Choose `max_age` for the issue
 schedule of the federation, because a fetch does not renew an old signature.

@@ -1,7 +1,10 @@
 //! Bounded OpenID Federation 1.0 resolution. The host drives each GET through the issuer refresh ticket.
 
+mod entity;
 mod policy;
 mod statement;
+
+pub use entity::{ENTITY_LIFETIME, Entity};
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -43,7 +46,8 @@ pub struct TrustAnchor<'a> {
 
 /// The trust sources for automatic registration under [OpenID Federation 1.0](https://openid.net/specs/openid-federation-1_0-final.html).
 /// Configure at most eight authorities in total. A path can have at most two intermediates.
-/// The site publishes its signed Entity Configuration at its HTTPS client ID.
+/// The site publishes its signed Entity Configuration at its HTTPS client ID
+/// ([`Builder::federation_entity`](crate::auth::Builder::federation_entity)).
 /// Authenticate with `private_key_jwt` and use pushed requests or signed request objects.
 #[derive(Clone, Copy, Debug)]
 pub struct Federation<'a> {
@@ -57,7 +61,8 @@ pub struct Federation<'a> {
     pub algorithms: &'a [Algorithm],
 }
 
-struct Entity {
+/// The provider at index zero, then the anchors and the intermediates of the configuration.
+struct Peer {
     id: Box<str>,
     pins: Option<Vec<Profile>>,
 }
@@ -83,7 +88,7 @@ impl Step {
 }
 
 pub(super) struct Resolver {
-    entities: Vec<Entity>,
+    entities: Vec<Peer>,
     base: Vec<Profile>,
     max_age: Duration,
     // Only statements on an installed path advance these marks. At most one per ordered pair.
@@ -113,7 +118,7 @@ impl Resolver {
             (!config.algorithms[..at].contains(&algorithm)).ok_or(Error::Config)?;
             base.push(Profile::new(algorithm, jose::Kind::Jwt, issuer, client, limits).map_err(|_| Error::Config)?);
         }
-        let mut entities = vec![Entity {
+        let mut entities = vec![Peer {
             id: issuer.into(),
             pins: None,
         }];
@@ -121,7 +126,7 @@ impl Resolver {
         for (id, keys) in anchors.chain(config.intermediates.iter().map(|&id| (id, None))) {
             (host(id).is_some() && !entities.iter().any(|entity| *entity.id == *id)).ok_or(Error::Config)?;
             let pins = keys.map(|bytes| statement::pins(&base, bytes)).transpose()?;
-            entities.push(Entity { id: id.into(), pins });
+            entities.push(Peer { id: id.into(), pins });
         }
         Ok(Self {
             entities,
@@ -253,7 +258,7 @@ impl Search {
     fn validate(
         &self,
         path: &[usize],
-        entities: &[Entity],
+        entities: &[Peer],
         latest: Duration,
         configured: &[Algorithm],
         client: &Client,

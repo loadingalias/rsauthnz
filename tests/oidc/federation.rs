@@ -239,6 +239,20 @@ fn automatic_registration_uses_the_published_client_key_and_only_the_resolved_pr
     assert!(!provider.authorization_origin(A, at(10)));
 }
 
+/// Contract: a provider and an anchor of a federation that uses trust marks resolve as they do without them. The site
+/// evaluates no mark.
+#[test]
+fn a_chain_with_trust_marks_resolves() {
+    let (mut world, _) = world(&[]);
+    let mark = r#""trust_marks":[{"trust_mark_type":"https://root.example/member","trust_mark":"a.b.c"}],"metadata":"#;
+    let leaf = leaf(r#""https://root.example""#).replace(r#""metadata":"#, mark);
+    give(&mut world, LEAF_CONFIG, &sign(1, &leaf), 0).expect("a provider with a mark");
+    let lists = r#","trust_mark_issuers":{"https://root.example/member":[]},"trust_mark_owners":{}"#;
+    give(&mut world, ROOT_CONFIG, &sign(3, &authority(ROOT, &[3], lists)), 0).expect("an anchor with its mark issuers");
+    give(&mut world, ROOT_LEAF, &sign(3, &statement(ROOT, A, &[1], AUTOMATIC)), 0).expect("delegation");
+    give(&mut world, JWKS_A, &set(&[5]), 0).expect("provider keys");
+}
+
 #[test]
 fn registration_refuses_secrets_non_entity_ids_unsigned_requests_and_explicit_only_providers() {
     let client = client_key(b"client-federated", Algorithm::Ed25519);
@@ -334,6 +348,10 @@ fn an_unpinned_first_anchor_cannot_direct_a_fetch_and_the_next_anchor_can_regist
     give(&mut world, JWKS_A, &set(&[5]), 0).expect("keys");
     let login = world.start(A, None, 10);
     assert_eq!(login.param("client_id"), RP);
+    // OpenID Connect Core 1.0, section 6.1: a provider needs these two outside the request object too.
+    assert_eq!(login.param("response_type"), "code");
+    assert_eq!(login.param("scope"), "openid");
+    assert!(!login.url.contains("&state="));
     let request = login.param("request");
     let (header, _) = request.split_once('.').expect("a compact signature");
     let mut decoded = [0; 256];
@@ -470,6 +488,7 @@ fn incompatible_policy_or_constraints_cannot_silently_fall_back_to_leaf_metadata
         r#""constraints":{"allowed_entity_types":["openid_relying_party"]}"#,
         r#""constraints":{"naming_constraints":{"permitted":[".example"],"excluded":["a.example"]}}"#,
         r#""metadata_policy_crit":["new_operator"]"#,
+        r#""trust_marks":[]"#,
         r#""metadata_policy":{"openid_provider":{"jwks_uri":{"value":"https://a.example/key","one_of":["https://other.example"]}}}"#,
         r#""metadata_policy":{"openid_provider":{"unknown":{"essential":true}}}"#,
         r#""metadata_policy":{"openid_provider":{"id_token_signing_alg_values_supported":{"subset_of":["ES256"]}}}"#,

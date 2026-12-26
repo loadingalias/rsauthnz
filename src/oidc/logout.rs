@@ -1,4 +1,4 @@
-//! Signed back-channel logout. The route selects a configured issuer before it reads the token.
+//! Sign-out at a provider, and its signed back-channel logout.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -6,12 +6,18 @@ use core::fmt;
 use core::time::Duration;
 use rscrypto::{ChaCha20Rng, SecretVec};
 
-use super::{CLOCK_SKEW_MAX, CONFIG_BYTES_MAX, Error, Extra, Issuer, Token, check_sid, check_subject, verify};
+use super::{
+    CLOCK_SKEW_MAX, CONFIG_BYTES_MAX, Error, Extra, Issuer, RelyingParty, Token, check_sid, check_subject, verify,
+};
 use crate::crypto;
 use crate::form;
 use crate::jose;
 use crate::time::Reading;
 
+/// The path of the site to which each provider returns the browser after a sign-out.
+pub(super) const LOGGED_OUT: &str = "/provider/logged-out";
+/// The path of the site that takes the logout token of each provider.
+pub(super) const BACKCHANNEL_LOGOUT: &str = "/provider/backchannel-logout";
 /// The most bytes of the form that carries a compact logout token.
 pub const LOGOUT_BYTES_MAX: usize = jose::TOKEN_BYTES_MAX + b"logout_token=".len();
 const LIFETIME: Duration = Duration::from_secs(300);
@@ -63,6 +69,15 @@ impl fmt::Debug for LogoutRequest {
     }
 }
 
+impl RelyingParty {
+    /// The issuer that the unverified logout token of the form `body` names. Only [`Issuer::verify_logout`] with its keys
+    /// proves the token.
+    pub(crate) fn logout_issuer(&self, body: &[u8]) -> Option<&Issuer> {
+        let [token] = form::parameters(body, ["logout_token"], LOGOUT_BYTES_MAX)?;
+        self.issuer(&jose::unverified(token?.as_str())?.iss?)
+    }
+}
+
 impl Issuer {
     pub(crate) fn logout_request(
         &self,
@@ -76,7 +91,7 @@ impl Issuer {
         Ok(LogoutRequest {
             endpoint,
             client_id: self.client_id.clone(),
-            post_logout_redirect_uri: format!("{origin}/provider/logged-out"),
+            post_logout_redirect_uri: format!("{origin}{LOGGED_OUT}"),
             state: jose::jti(random),
             hint,
         })

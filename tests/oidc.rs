@@ -1394,6 +1394,20 @@ fn metadata_that_lacks_a_protection_refuses_the_issuer_and_never_selects_another
     assert_eq!(started.param("dpop_jkt").len(), 43);
 }
 
+/// Contract: a provider can leave out the list of the algorithms of a client assertion (OpenID Connect Discovery 1.0,
+/// section 3). Then the configured key signs the assertion.
+#[test]
+fn a_provider_with_no_list_of_assertion_algorithms_gets_the_assertion_of_the_configured_key() {
+    let client = client_key(b"client-key-ed255", Algorithm::Ed25519);
+    let dpop = client_key(b"dpop-key-es256..", Algorithm::Es256);
+    let mut world = World::with(vec![fapi(Security::fapi2(&client, &dpop))]);
+    let document = fapi_discovery(&[("token_endpoint_auth_signing_alg_values_supported", "")]);
+    world.discover_fapi(&document, 0).expect("an issuer with no list");
+    let (_, pushed) = world.push(10);
+    let form = core::str::from_utf8(pushed.request().body()).expect("a form");
+    client_jwt(&client, &field(form, "client_assertion").expect("an assertion"), 10);
+}
+
 /// Contract: a `use_dpop_nonce` refusal gives one more token request, whose proof holds the nonce. A second refusal,
 /// and a second request with no refusal, give no more requests, so the code goes to the provider at most twice.
 #[test]

@@ -309,7 +309,7 @@ pub struct RelyingParty {
     origin: String,
     /// The other origins of the application that use the relying party ID ([`Self::with_related`]).
     related: Vec<String>,
-    name: String,
+    pub(crate) name: String,
     /// The key of the challenges ([`Keys::challenges`]).
     key: SecretBytes<32>,
     /// The key of the names ([`Keys::names`]).
