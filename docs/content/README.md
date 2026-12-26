@@ -81,6 +81,7 @@
 - [Vocabulary](vocabulary.md)
 - [Check the design models](design-models.md)
 - [Fuzz the parsers](fuzzing.md)
+- [Measure the library](measurement.md)
 
 ## Nightly features
 

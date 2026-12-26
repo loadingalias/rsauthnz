@@ -121,7 +121,7 @@ The test joined the existing site once before it timed subsequent joins.
 
 | Binding | Time to build one `Auth` | What the measurement includes |
 | --- | --- | --- |
-| Memory | 45.0 µs (Criterion estimate, 30 samples) | The idle `Auth` held 25,516 heap bytes. The store and custody stayed live when the measurement dropped the `Auth` |
+| Memory | 45.0 µs (mean of 30 samples) | The idle `Auth` held 25,516 heap bytes. The store and custody stayed live when the measurement dropped the `Auth` |
 | PostgreSQL 19.0 | 1.98 ms (median of 101 joins) | Two databases in one local cluster, TLS over loopback, warm pools and `fsync` on |
 
 The memory measurement rose to 30,104 bytes with 32 clients, the bridge limit. Each client had one redirect.

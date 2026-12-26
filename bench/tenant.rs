@@ -1,23 +1,24 @@
 //! The same site for the memory and PostgreSQL measurements.
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, OnceLock};
 
 use rsauthnz::auth::{self, Auth, Builder};
-use rsauthnz::authz::Policy;
+use rsauthnz::authz::{Permit, Policy, Request, Requirements};
 use rsauthnz::bridge::{Client, Format, Resource, Scope};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{self, Custody, Handle, Isolation, KeyId, Operation, Report};
-use rsauthnz::id::{AuthorityVersion, Id};
+use rsauthnz::id::{Action, AuthorityVersion, Id};
 use rsauthnz::time::{Reading, ReadingSource};
-use rscrypto::auth::MlDsa65EcdsaP256;
+use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-/// A build needs only the site secret and the public handle of the issuer.
+/// The site secret and the issuer key, in memory.
 #[derive(Default)]
 pub(crate) struct Vault {
     secret: OnceLock<[u8; 32]>,
-    issuer: OnceLock<Handle>,
+    issuer: OnceLock<(Handle, MlDsa65EcdsaP256SecretKey)>,
 }
 
 impl Custody for Vault {
@@ -39,8 +40,18 @@ impl Custody for Vault {
         Box::pin(async { Err(custody::Error::Algorithm) })
     }
 
-    fn sign<'a>(&'a self, _: &'a Handle, _: Algorithm, _: &'a [u8], _: &'a mut ChaCha20Rng) -> Operation<'a, Vec<u8>> {
-        Box::pin(async { Err(custody::Error::Algorithm) })
+    fn sign<'a>(
+        &'a self,
+        _: &'a Handle,
+        _: Algorithm,
+        message: &'a [u8],
+        _: &'a mut ChaCha20Rng,
+    ) -> Operation<'a, Vec<u8>> {
+        Box::pin(async {
+            let (_, secret) = self.issuer.get().ok_or(custody::Error::Unknown)?;
+            let signature = secret.sign_deterministic(message, &[]);
+            Ok(signature.expect("a signature").as_bytes().to_vec())
+        })
     }
 
     fn delete(&self, _: KeyId) -> Operation<'_, ()> {
@@ -49,13 +60,14 @@ impl Custody for Vault {
 
     fn key<'a>(&'a self, id: KeyId, algorithm: Algorithm, random: &'a mut ChaCha20Rng) -> Operation<'a, Handle> {
         Box::pin(async move {
-            let key = self.issuer.get_or_init(|| {
-                let (public, _) = MlDsa65EcdsaP256::generate_keypair(|out| {
+            let (key, _) = self.issuer.get_or_init(|| {
+                let (public, secret) = MlDsa65EcdsaP256::generate_keypair(|out| {
                     random.fill_bytes(out);
                     Ok(())
                 })
                 .expect("a composite key");
-                Handle::new(id, algorithm, &public.to_bytes()).expect("the issuer handle")
+                let handle = Handle::new(id, algorithm, &public.to_bytes());
+                (handle.expect("the issuer handle"), secret)
             });
             (key.id() == id && key.algorithm() == algorithm)
                 .then(|| key.clone())
@@ -75,21 +87,44 @@ impl Custody for Vault {
     }
 }
 
-/// The clock of the benchmark: a fixed reading with a bound of one second.
+/// The time of [`clock`], in seconds since the Unix epoch.
+pub(crate) static SECONDS: AtomicU64 = AtomicU64::new(1_800_000_000);
+
+/// The clock of the site: the reading of [`SECONDS`] with a bound of one second.
 pub(crate) fn clock() -> Reading {
     Reading::new(
-        Duration::from_secs(1_800_000_000),
+        Duration::from_secs(SECONDS.load(Ordering::Relaxed)),
         Some(Duration::from_secs(1)),
         ReadingSource::Caller,
     )
 }
 
-/// The build checks the policy version. The policy permits no request.
-struct Closed(AuthorityVersion);
+/// The action that the policy permits.
+pub(crate) fn read() -> Id<Action> {
+    Id::new("example", "doc.read").expect("an action")
+}
 
-impl Policy for Closed {
+/// The policy of the site: each person can read each resource.
+struct Readers(AuthorityVersion);
+
+impl Policy for Readers {
     fn version(&self) -> &AuthorityVersion {
         &self.0
+    }
+
+    fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
+        (*request.action == read()).then(|| Permit {
+            principal: request.principal.clone(),
+            action: request.action.clone(),
+            resource: request.resource.clone(),
+            version: self.0.clone(),
+            requires: Requirements {
+                user_verified: false,
+                phishing_resistant: false,
+                max_age: Duration::MAX,
+            },
+            expires: Duration::MAX,
+        })
     }
 }
 
@@ -111,10 +146,10 @@ pub(crate) fn configured(vault: &Arc<Vault>, clients: usize) -> Builder {
     };
     let scope = Scope {
         name: "doc.read".into(),
-        action: Id::new("example", "doc.read").expect("an action"),
+        action: read(),
     };
     Auth::builder("https://app.example", "Example")
-        .authorization(Closed(version))
+        .authorization(Readers(version))
         .issuer(Arc::clone(vault))
         .bridge(clients, vec![resource], vec![scope])
 }

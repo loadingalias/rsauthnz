@@ -1,11 +1,15 @@
 //! The engine against a false server, with no runtime and no socket: each server message is bytes that the test
 //! writes.
 
+#[path = "support/server.rs"]
+#[expect(dead_code, reason = "these tests write each reply of the opening")]
+mod server;
+
 use core::assert_matches;
 
-use rscodec::base64::Profile::Standard;
 use rscrypto::{ChaCha20Rng, SecretString};
 use rspostgres::{Bound, ChannelBinding, Engine, Entry, Error, Limits, Options, Password};
+use server::{authentication, base64, message};
 
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -23,25 +27,6 @@ fn options<'a>(password: &'a Password, channel_binding: ChannelBinding) -> Optio
         channel_binding,
         limits: Limits::default(),
     }
-}
-
-fn message(kind: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = vec![kind];
-    out.extend_from_slice(&i32::try_from(body.len() + 4).expect("a small body").to_be_bytes());
-    out.extend_from_slice(body);
-    out
-}
-
-fn authentication(code: i32, data: &[u8]) -> Vec<u8> {
-    let mut body = code.to_be_bytes().to_vec();
-    body.extend_from_slice(data);
-    message(b'R', &body)
-}
-
-fn base64(bytes: &[u8]) -> String {
-    let mut out = vec![0; Standard.encoded_len(bytes.len()).expect("a small input")];
-    Standard.encode(bytes, &mut out).expect("room for the text");
-    String::from_utf8(out).expect("base64 is ASCII")
 }
 
 /// The data of the last SASLInitialResponse or SASLResponse in `sent`.
