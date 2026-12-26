@@ -454,12 +454,9 @@ impl Policy for Stored {
             return Step::Read(walk.need);
         }
         Step::Decide(held.map(|(expires, requires)| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version.clone(),
             requires,
             expires,
+            ..request.permit(&self.version)
         }))
     }
 

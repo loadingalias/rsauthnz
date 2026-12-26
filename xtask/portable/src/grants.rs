@@ -102,16 +102,12 @@ impl Policy for Rules {
             && request.resource.value() == "project"
             && matches!(request.action.value(), "read" | "spend" | "publish"))
         .then(|| Permit {
-            principal: request.principal.clone(),
-            resource: request.resource.clone(),
-            action: request.action.clone(),
-            version: self.version.clone(),
             expires: self.expires,
             requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
                 max_age: Duration::from_secs(300),
+                ..Requirements::PASSKEY
             },
+            ..request.permit(&self.version)
         })
     }
 

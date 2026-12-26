@@ -62,14 +62,8 @@
 //! #         &self.0
 //! #     }
 //! #     fn resolve(&self, request: &authz::Request<'_>) -> Option<Permit> {
-//! #         Some(Permit {
-//! #             principal: request.principal.clone(),
-//! #             action: request.action.clone(),
-//! #             resource: request.resource.clone(),
-//! #             version: self.0.clone(),
-//! #             requires: Requirements { user_verified: false, phishing_resistant: false, max_age: self.1 },
-//! #             expires: self.1,
-//! #         })
+//! #         let requires = Requirements { user_verified: false, phishing_resistant: false, max_age: self.1 };
+//! #         Some(Permit { requires, expires: self.1, ..request.permit(&self.0) })
 //! #     }
 //! # }
 //! type Failure = Box<dyn core::error::Error>;

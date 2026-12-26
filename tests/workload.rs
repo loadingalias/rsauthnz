@@ -201,16 +201,13 @@ impl Policy for Permits {
             && *request.principal == Principal::Human(operator())
             && (*request.action == Mode::RotateIssuer.action() || *request.action == retire::action());
         (on_workload || on_issuer).then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version().clone(),
             requires: Requirements {
                 user_verified: false,
                 phishing_resistant: false,
                 max_age: minutes(600),
             },
             expires: START + minutes(1_440),
+            ..request.permit(self.version())
         })
     }
 }

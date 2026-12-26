@@ -272,16 +272,12 @@ impl authz::Policy for Invitations {
 
     fn resolve(&self, request: &authz::Request<'_>) -> Option<Permit> {
         (*request.action == auth::invite_action() && *request.resource == auth::invite_resource()).then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version.clone(),
             requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
                 max_age: SESSION_POLICY.lifetime,
+                ..Requirements::PASSKEY
             },
             expires: self.expires,
+            ..request.permit(&self.version)
         })
     }
 }

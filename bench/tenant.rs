@@ -114,16 +114,12 @@ impl Policy for Readers {
 
     fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
         (*request.action == read()).then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.0.clone(),
             requires: Requirements {
                 user_verified: false,
                 phishing_resistant: false,
                 max_age: Duration::MAX,
             },
-            expires: Duration::MAX,
+            ..request.permit(&self.0)
         })
     }
 }

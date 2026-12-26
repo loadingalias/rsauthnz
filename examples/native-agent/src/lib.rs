@@ -26,10 +26,9 @@ pub mod link;
 pub mod loopback;
 mod site;
 
-use core::time::Duration;
 use std::sync::Arc;
 
-use rsauthnz::authz::{Permit, Policy, Requirements};
+use rsauthnz::authz::{Permit, Policy};
 use rsauthnz::id::{Action, AuthorityVersion, Id, Purpose, Resource};
 use rsauthnz::time::Reading;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
@@ -122,18 +121,7 @@ impl Policy for Staff {
             && request.resource.namespace() == "ehr"
             && request.resource.value().starts_with(HOSPITAL)
             && WARDS.contains(&request.resource.value());
-        staff.then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.0.clone(),
-            requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
-                max_age: Duration::from_secs(24 * 60 * 60),
-            },
-            expires: Duration::MAX,
-        })
+        staff.then(|| request.permit(&self.0))
     }
 }
 

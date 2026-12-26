@@ -56,16 +56,12 @@ impl Policy for Invitations {
         let permitted =
             *request.principal == self.issuer && *request.action == invite_action() && *request.resource == team();
         permitted.then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version.clone(),
             requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
                 max_age: Duration::from_secs(300),
+                ..Requirements::PASSKEY
             },
             expires: START + Duration::from_secs(24 * 60 * 60),
+            ..request.permit(&self.version)
         })
     }
 }

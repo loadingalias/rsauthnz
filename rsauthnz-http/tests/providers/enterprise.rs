@@ -39,16 +39,13 @@ impl Policy for Repos {
             && *request.action == Id::<Action>::new("rsauthnz", PREAPPROVE).expect("an action")
             && *request.resource == client;
         (read || preapprove).then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version.clone(),
             requires: Requirements {
                 user_verified: false,
                 phishing_resistant: false,
                 max_age: Duration::from_secs(24 * 60 * 60),
             },
             expires: Duration::from_secs(1_800_003_600),
+            ..request.permit(&self.version)
         })
     }
 }

@@ -62,16 +62,12 @@ impl Policy for Held {
                 .iter()
                 .any(|(resource, action)| resource == request.resource && action == request.action);
         held.then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version.clone(),
             requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
                 max_age: FRESH_MAX,
+                ..Requirements::PASSKEY
             },
             expires: START + Duration::from_secs(86_400),
+            ..request.permit(&self.version)
         })
     }
 

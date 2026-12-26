@@ -13,7 +13,7 @@
 //! ```
 //! use core::time::Duration;
 //!
-//! use rsauthnz::authz::{self, Permit, Policy, Request, Requirements};
+//! use rsauthnz::authz::{self, Permit, Policy, Request};
 //! use rsauthnz::evidence::Evidence;
 //! use rsauthnz::id::{Action, AuthorityVersion, Id, Resource};
 //! use rsauthnz::time::Reading;
@@ -34,16 +34,8 @@
 //!     fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
 //!         let permitted = *request.action == self.action && *request.resource == self.resource;
 //!         permitted.then(|| Permit {
-//!             principal: request.principal.clone(),
-//!             action: request.action.clone(),
-//!             resource: request.resource.clone(),
-//!             version: self.version.clone(),
-//!             requires: Requirements {
-//!                 user_verified: true,
-//!                 phishing_resistant: true,
-//!                 max_age: Duration::from_secs(300),
-//!             },
 //!             expires: self.expires,
+//!             ..request.permit(&self.version)
 //!         })
 //!     }
 //! }
@@ -106,7 +98,7 @@
 //! ```
 //! use core::time::Duration;
 //!
-//! use rsauthnz::authz::{self, Failure, Permit, Policy, Records, Request, Requirements, Step};
+//! use rsauthnz::authz::{self, Failure, Permit, Policy, Records, Request, Step};
 //! use rsauthnz::evidence::Evidence;
 //! use rsauthnz::id::{Action, AuthorityVersion, Id, Resource};
 //! use rsauthnz::store::Store;
@@ -133,16 +125,8 @@
 //!             None => Step::Read(vec![key]),
 //!             // The next step decides from the record, or from its absence.
 //!             Some(record) => Step::Decide(record.map(|record| Permit {
-//!                 principal: request.principal.clone(),
-//!                 action: request.action.clone(),
-//!                 resource: request.resource.clone(),
-//!                 version: self.version.clone(),
-//!                 requires: Requirements {
-//!                     user_verified: true,
-//!                     phishing_resistant: true,
-//!                     max_age: Duration::from_secs(300),
-//!                 },
 //!                 expires: record.end.unwrap_or(Duration::MAX),
+//!                 ..request.permit(&self.version)
 //!             })),
 //!         }
 //!     }
@@ -253,6 +237,15 @@ pub struct Requirements {
     pub phishing_resistant: bool,
     /// The most time from the authentication to each use of the scope.
     pub max_age: Duration,
+}
+
+impl Requirements {
+    /// A phishing-resistant sign-in with user verification in the last 24 hours, such as with a passkey.
+    pub const PASSKEY: Self = Self {
+        user_verified: true,
+        phishing_resistant: true,
+        max_age: Duration::from_secs(24 * 60 * 60),
+    };
 }
 
 /// Checks that `policy` permits `action` on `resource` for the subject of `evidence` at the physical time `now`, and
@@ -401,6 +394,22 @@ impl<'a> Request<'a> {
             action,
             resource,
         })
+    }
+
+    /// The permit of this request under the policy version `version`. It has no end, and it requires
+    /// [`Requirements::PASSKEY`]. For another rule, change its field: `Permit { expires, ..request.permit(version) }`.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn permit(&self, version: &AuthorityVersion) -> Permit {
+        Permit {
+            principal: self.principal.clone(),
+            action: self.action.clone(),
+            resource: self.resource.clone(),
+            version: version.clone(),
+            requires: Requirements::PASSKEY,
+            expires: Duration::MAX,
+        }
     }
 }
 

@@ -13,7 +13,6 @@ pub mod agent;
 pub mod notifier;
 
 use core::num::NonZeroUsize;
-use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,7 +23,7 @@ use axum::http::{Request, Response, StatusCode, header};
 use axum::routing::{get, post};
 use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
 use rsauthnz::auth::{self, Auth};
-use rsauthnz::authz::{Granted, Permit, Policy, Requirements};
+use rsauthnz::authz::{Granted, Permit, Policy};
 use rsauthnz::bridge::introspection_secret;
 use rsauthnz::cbor::Value;
 use rsauthnz::crypto::Algorithm;
@@ -217,18 +216,7 @@ impl Policy for Owners {
     fn resolve(&self, request: &rsauthnz::authz::Request<'_>) -> Option<Permit> {
         let send = (request.action.namespace(), request.action.value()) == SEND
             && (request.resource.namespace(), request.resource.value()) == ACCOUNT;
-        send.then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.0.clone(),
-            requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
-                max_age: Duration::from_secs(24 * 60 * 60),
-            },
-            expires: Duration::MAX,
-        })
+        send.then(|| request.permit(&self.0))
     }
 }
 

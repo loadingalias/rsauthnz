@@ -177,16 +177,12 @@ impl Policy for Current {
 
     fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
         Some(Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.policy.clone(),
             requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
                 max_age: Duration::from_secs(300),
+                ..Requirements::PASSKEY
             },
             expires: Duration::from_secs(2_000),
+            ..request.permit(&self.policy)
         })
     }
 }

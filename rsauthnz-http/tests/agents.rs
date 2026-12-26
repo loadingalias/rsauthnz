@@ -153,16 +153,12 @@ impl Policy for Docs {
         let retire = operator && *request.resource == auth::invite_resource();
         let max_age = Duration::from_secs(if retire { 30 } else { 24 * 60 * 60 });
         (read || retire).then(|| Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.version.clone(),
             requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
                 max_age,
+                ..Requirements::PASSKEY
             },
             expires: Duration::from_secs(START + 365 * 24 * 60 * 60),
+            ..request.permit(&self.version)
         })
     }
 }
@@ -762,7 +758,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     );
 }
 
-/// A policy under which each human holds each action on each resource for a year.
+/// A policy under which each human holds each action on each resource.
 struct Everything(AuthorityVersion);
 
 impl Policy for Everything {
@@ -771,18 +767,7 @@ impl Policy for Everything {
     }
 
     fn resolve(&self, request: &rsauthnz::authz::Request<'_>) -> Option<Permit> {
-        Some(Permit {
-            principal: request.principal.clone(),
-            action: request.action.clone(),
-            resource: request.resource.clone(),
-            version: self.0.clone(),
-            requires: Requirements {
-                user_verified: true,
-                phishing_resistant: true,
-                max_age: Duration::from_secs(24 * 60 * 60),
-            },
-            expires: Duration::from_secs(START + 365 * 24 * 60 * 60),
-        })
+        Some(request.permit(&self.0))
     }
 }
 
