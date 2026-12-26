@@ -117,7 +117,7 @@ generator of the caller. Its limits are those of each custody in a Worker:
   claims no hardware protection.
 - A lost key has no recovery path: the owner issues a new value, and the client bootstraps a new key.
 - Each operation gives a future that is `Send`, so the custody cannot wait for a `Promise` of the browser
-  ([A custody in a browser Worker](custody.md#a-custody-in-a-browser-worker)).
+  ([A custody in a browser Worker](custody.md#supply-a-custody)).
 
 ## Check a grant offline
 

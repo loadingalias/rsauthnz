@@ -224,7 +224,7 @@ The site secret derives the key of the account names, so no custody holds it. `a
 
 `checked.report().sealed` names each key that the stream carries, and `checked.report().stayed` each key that stays
 behind. The manifest holds the count and the digest of the key items, so the import refuses a changed, added, or
-removed key with `Error::Keys`. [Move keys to another custody](custody.md#move-keys-to-another-custody) gives the seal.
+removed key with `Error::Keys`. [Move keys to another custody](export.md#move-the-custody-keys) gives the seal.
 
 ## Keys that stay behind
 
@@ -232,7 +232,7 @@ A key that cannot leave its custody, such as a key of a Secure Enclave or an HSM
 source. The custody refuses its seal with `custody::Error::Bound`, and the stream names the key with no sealed bytes.
 `auth.export` does this by itself, and the explicit path calls `exporter.stays(id, item)`. A sealed key that the
 custody of the destination cannot take, such as an issuer key for an `EnclaveCustody` ([Use the enclave
-custody](custody.md#use-the-enclave-custody)), is the same case. The destination `Auth` recovers each such key in its
+custody](custody.md#select-a-custody)), is the same case. The destination `Auth` recovers each such key in its
 build, with no person:
 
 | Key | What the destination does | What still works |
