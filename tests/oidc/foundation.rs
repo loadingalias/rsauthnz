@@ -434,8 +434,8 @@ fn foundation_federation_plans() {
 }
 
 #[test]
-#[ignore = "containers of simplesamlphp-module-oidc and lighthouse on an isolated Docker host"]
-fn a_person_signs_in_at_a_provider_of_another_federation_software() {
+#[ignore = "containers of simplesamlphp-module-oidc, lighthouse and the suite on an isolated Docker host"]
+fn a_site_joins_a_federation_of_other_software() {
     run_plans("peers.py", "peers");
 }
 

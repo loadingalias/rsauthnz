@@ -1,4 +1,6 @@
-"""Sign in at simplesamlphp-module-oidc in a federation of lighthouse. Only the Rust client evaluates the tokens."""
+"""Join a federation of lighthouse: sign in at simplesamlphp-module-oidc, and check the site with the Foundation suite.
+
+Only the Rust client evaluates the tokens."""
 
 import json
 import secrets
@@ -10,15 +12,14 @@ import tempfile
 import time
 from base64 import urlsafe_b64decode
 from contextlib import ExitStack
-from http.server import HTTPServer
 from pathlib import Path
-from threading import Thread
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urljoin
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).parent))
-from foundation import MAX_BODY, Form, Site, callback, docker, reply, report, request  # noqa: E402
+from foundation import (FEDERATION, IMAGES, MAX_BODY, SERVER, Form, callback, certificate, connect,  # noqa: E402
+                        docker, reply, report, request, run_plan, serve, suite)
 
 # lighthouse 0.24.1, and the image that simplesamlphp-module-oidc 6.6.2 names for its container.
 LIGHTHOUSE = "oidfed/lighthouse@sha256:657da1cf35c030e6e76b4464e5af884a9d70a3916b35566c573db50a24c16437"
@@ -29,30 +30,12 @@ STATEMENT = "/.well-known/openid-federation"
 SSP = "/var/simplesamlphp"
 
 
-def certificate(directory, name, *extra):
-    cert, key = directory / f"{name}.crt", directory / f"{name}.key"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                    "-days", "2", "-subj", f"/CN={name}", *extra, "-keyout", key, "-out", cert],
-                   check=True, capture_output=True, timeout=15)
-    key.chmod(0o644)
-    return cert, key
-
-
 def claims(statement):
     payload = statement.split(b".")[1]
     return json.loads(urlsafe_b64decode(payload + b"=" * (-len(payload) % 4)))
 
 
-def start(stack, directory):
-    network = "peers-" + secrets.token_hex(6)
-    docker("network", "create", "--internal", network)
-    stack.callback(docker, "network", "rm", network)
-    gateway = docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", network)
-    root, root_key = certificate(directory, "root", "-addext", "keyUsage=critical,keyCertSign")
-    names = ["client.example", *(entity.removeprefix("https://") for entity in (ANCHOR, SUPERIOR, PROVIDER))]
-    cert, key = certificate(directory, "peers", "-CA", root, "-CAkey", root_key,
-                            "-addext", "subjectAltName=" + ",".join("DNS:" + name for name in names),
-                            "-addext", "basicConstraints=critical,CA:FALSE")
+def start(stack, directory, network, gateway, cert, key, root):
     context = ssl.create_default_context(cafile=str(root))
     addresses, resolve = {"client.example": gateway}, socket.getaddrinfo
     socket.getaddrinfo = lambda host, *rest, **more: resolve(addresses.get(host, host), *rest, **more)
@@ -107,7 +90,8 @@ def start(stack, directory):
                       signing=dict(alg="ES256", kms="filesystem", pk_backend="db", auto_generate_keys=True,
                                    filesystem=dict(key_dir="/data/keys")),
                       storage=dict(driver="sqlite", data_dir="/data"), api=dict(admin=dict(enabled=True)),
-                      federation_data=dict(authority_hints=superiors), endpoints=dict(fetch=dict(path="/fetch")))
+                      federation_data=dict(authority_hints=superiors),
+                      endpoints={name: dict(path="/" + name) for name in ("fetch", "list", "resolve")})
         options = ("-v", f"{cert}:/tls/cert.pem:ro", "-v", f"{key}:/tls/key.pem:ro",
                    "-v", f"{root}:/usr/local/share/ca-certificates/root.crt:ro",
                    *mount("/config.yaml", json.dumps(config)), "--entrypoint", "sh")
@@ -125,8 +109,10 @@ def start(stack, directory):
     enroll(ANCHOR, lighthouse(SUPERIOR, [ANCHOR]), "federation_entity")
     pins = json.dumps(claims(anchor)["jwks"])
     report("Building", MODULE)
+    # Composer refuses this version for an advisory about a provider with several clients. This provider has one.
     image = docker("build", "-q", "-", data=f"""FROM {SIMPLESAMLPHP}
-RUN COMPOSER_REQUIRE={MODULE} /opt/simplesaml/module-setup.sh
+RUN cd $SSP_DIR && composer config --json audit.ignore '["PKSA-p19q-17bd-5sg9"]' && \\
+    COMPOSER_REQUIRE={MODULE} /opt/simplesaml/module-setup.sh
 """.encode())
     signer = r"\Lcobucci\JWT\Signer\Ecdsa\Sha256::class"
     options = [
@@ -162,9 +148,11 @@ $config = [
 """),
         "--entrypoint", "sh"]
     for name in ("oidc_module", "oidc_module_federation"):
-        # The module reads the public key of an EC pair, not its certificate.
-        public, private = certificate(directory, name)
-        subprocess.run(["openssl", "pkey", "-in", private, "-pubout", "-out", public], check=True, timeout=15)
+        public, private = directory / f"{name}.pub", directory / f"{name}.key"
+        subprocess.run(["openssl", "genpkey", "-quiet", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-out", private, "-outpubkey", public], check=True, timeout=15)
+        for path in (public, private):
+            path.chmod(0o644)
         options += ["-v", f"{public}:{SSP}/cert/{name}.crt:ro", "-v", f"{private}:{SSP}/cert/{name}.key:ro"]
     provider = run(PROVIDER, image, options, f"su www-data -s /bin/sh -c 'php {SSP}/modules/oidc/bin/install.php' && "
                                              "exec apache2-foreground")
@@ -179,20 +167,21 @@ $config = [
             return fetch("POST", urljoin(url, form.action), urlencode(person).encode())
         return status, location, body, ""
 
-    listener = stack.enter_context(HTTPServer((gateway, 0), Site))
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.load_cert_chain(cert, key)
-    listener.socket = tls.wrap_socket(listener.socket, server_side=True)
-    Thread(target=listener.serve_forever, daemon=True).start()
-    stack.callback(listener.shutdown)
-    return fetch, visit, enroll, listener, pins
+    return fetch, visit, enroll, pins
 
 
 def main():
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         directory.chmod(0o755)
-        fetch, visit, enroll, listener, pins = start(stack, directory)
+        network, gateway = connect(stack, "peers")
+        root, root_key = certificate(directory, "root", "-addext", "keyUsage=critical,keyCertSign")
+        peers = (entity.removeprefix("https://") for entity in (ANCHOR, SUPERIOR, PROVIDER))
+        cert, key = certificate(directory, "peers", "-CA", root, "-CAkey", root_key,
+                                "-addext", "subjectAltName=DNS:" + ",DNS:".join(("client.example", SERVER, *peers)),
+                                "-addext", "basicConstraints=critical,CA:FALSE")
+        fetch, visit, enroll, pins = start(stack, directory, network, gateway, cert, key, root)
+        listener = serve(stack, gateway, cert, key)
         origin = f"https://client.example:{listener.server_port}"
         for operation, answer in (("client", "\n"),
                                   ("next", "\n".join(("peers", PROVIDER, origin, "query", "", "address",
@@ -213,9 +202,16 @@ def main():
             else:
                 status, _, data, _ = fetch(op, url, body if op == "POST" else None, auth)
                 reply(status, data)
-    report("Peers", body.decode())
+        report("Peers", body.decode())
+        passed = body == b"signed-in"
+        if passed:
+            # The suite follows the same superiors to the Entity Configuration that the provider accepted.
+            plan = "openid-federation-deployed-entity-test-plan"
+            site = dict(entity_identifier=origin, de_trust_anchor=ANCHOR, de_trust_anchor_jwks=json.loads(pins))
+            _, _, fetch = suite(stack, network, gateway, IMAGES["server"], cert, key, root)
+            passed = run_plan(fetch, plan, plan, 5, FEDERATION, dict(alias="site", publish="none", federation=site))
     reply(204)
-    return 0 if body == b"signed-in" else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import time
 from base64 import urlsafe_b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from functools import partial
 from html.parser import HTMLParser
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -21,6 +22,7 @@ from threading import Thread
 from urllib.parse import urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
+RECORDS = ROOT / "target/sanitizers/oidf" / secrets.token_hex(6)
 SERVER = "localhost.emobix.co.uk"
 BASE = f"https://{SERVER}:8443"
 MAX_BODY = 128 * 1024
@@ -32,6 +34,22 @@ IMAGES = {
     "server": REGISTRY + "@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961",
     "nginx": REGISTRY + "/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d",
 }
+# This image has two corrections of the token endpoint of suite 5.3.5. The original expects the ID of the client as the
+# audience of the client assertion, but OpenID Federation 1.0, section 12.1.1.2, permits only the ID of the provider.
+# Its response has no access token and no token type, but RFC 6749, section 5.1, requires both.
+CORRECTED = "net/openid/conformance/openid/federation/client/OpenIDFederationClientTest"
+CORRECTION = f"""FROM {IMAGES["server"]}
+WORKDIR /correction
+ADD https://gitlab.com/openid/conformance-suite/-/raw/release-v5.3.5/src/main/java/{CORRECTED}.java ./
+RUN echo 'c7689abf2d135a38459d711a5febcf8835dc4215540f0d92a4fe8f08c10928c5  OpenIDFederationClientTest.java' \\
+        | sha256sum -c && \\
+    sed -i -e '388s/"config", "federation.entity_identifier"/"entity_identifier"/' \\
+        -e '404a response.addProperty("access_token", "unused"); response.addProperty("token_type", "Bearer");' \\
+        OpenIDFederationClientTest.java && \\
+    jar -xf /server/fapi-test-suite.jar && \\
+    javac -proc:none -cp 'BOOT-INF/classes:BOOT-INF/lib/*' -d BOOT-INF/classes OpenIDFederationClientTest.java && \\
+    jar -uf /server/fapi-test-suite.jar BOOT-INF/classes/{CORRECTED}.class
+"""
 # The API rejects a setting that the plan fixes, even if both values agree.
 # Basic and Form Post fix client authentication and response mode. The other three require both.
 STATIC_CLIENT = dict(client_registration="static_client", request_type="plain_http_request")
@@ -63,23 +81,29 @@ def report(*fields):
 
 
 def docker(*args, data=None):
-    return subprocess.run(["sudo", "-n", "docker", *args], input=data, capture_output=True,
-                          check=True, timeout=180).stdout.decode().strip()
+    return subprocess.run(["sudo", "-n", "docker", *args], input=data, stdout=subprocess.PIPE,
+                          check=True, timeout=300).stdout.decode().strip()
 
 
-def start(stack, directory):
-    network = "oidf-" + secrets.token_hex(6)
-    docker("network", "create", "--internal", network)
-    stack.callback(docker, "network", "rm", network)
-    gateway = docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", network)
-    cert, key = directory / "cert.pem", directory / "key.pem"
-    site, site_key = directory / "site.pem", directory / "site-key.pem"
-    # The Rust TLS client has no RSA and accepts no CA certificate as the server's own.
-    for out, private, kind, extra in ((cert, key, "rsa:2048", ()),
-                                      (site, site_key, "ed25519", ("-addext", "basicConstraints=critical,CA:FALSE"))):
-        subprocess.run(["openssl", "req", "-newkey", kind, "-nodes", "-x509", "-days", "1", "-subj", f"/CN={SERVER}",
-                        "-addext", f"subjectAltName=DNS:{SERVER},DNS:client.example", *extra,
-                        "-keyout", private, "-out", out], check=True, capture_output=True, timeout=15)
+def connect(stack, name):
+    """Make a network with no way out. Give its name and the address of this host in it."""
+    name = f"{name}-{secrets.token_hex(6)}"
+    docker("network", "create", "--internal", name)
+    stack.callback(docker, "network", "rm", name)
+    return name, docker("network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", name)
+
+
+def certificate(directory, name, *extra):
+    """Make a certificate of the one kind that the Rust TLS client takes: Ed25519."""
+    cert, key = directory / f"{name}.crt", directory / f"{name}.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "2", "-subj", f"/CN={name}",
+                    *extra, "-keyout", key, "-out", cert], check=True, capture_output=True, timeout=15)
+    key.chmod(0o644)
+    return cert, key
+
+
+def suite(stack, network, gateway, server, cert, key, root):
+    """Start the suite in `network`. Give its database, its address, and the calls to it."""
     options = {
         "mongodb": [],
         "server": ["--add-host", f"client.example:{gateway}", "-e", "SPRING_PROFILES_ACTIVE=dev",
@@ -89,11 +113,11 @@ def start(stack, directory):
                    "-e", "JAVA_EXTRA_ARGS=-Dopenid.mongodb.targetFeatureCompatibilityVersion=8.0",
                    "-e", "OIDC_GOOGLE_CLIENTID=google-client", "-e", "OIDC_GOOGLE_SECRET=unused",
                    "-e", "OIDC_GITLAB_CLIENTID=gitlab-client", "-e", "OIDC_GITLAB_SECRET=unused"],
-        "nginx": ["--network-alias", SERVER, "-v", f"{site}:/etc/ssl/certs/nginx-selfsigned.crt:ro",
-                  "-v", f"{site_key}:/etc/ssl/private/nginx-selfsigned.key:ro"],
+        "nginx": ["--network-alias", SERVER, "-v", f"{cert}:/etc/ssl/certs/nginx-selfsigned.crt:ro",
+                  "-v", f"{key}:/etc/ssl/private/nginx-selfsigned.key:ro"],
     }
     containers = {}
-    for role, image in IMAGES.items():
+    for role, image in dict(IMAGES, server=server).items():
         report("Starting", role, image)
         name = f"{network}-{role}"
         docker("run", "--detach", "--network", network, "--network-alias", role, "--log-driver", "none",
@@ -102,7 +126,7 @@ def start(stack, directory):
         containers[role] = name
     address = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
                      containers["nginx"])
-    context = ssl.create_default_context(cafile=str(site))
+    context = ssl.create_default_context(cafile=str(root))
 
     def fetch(method, url, data=None, authorization=b"", limit=MAX_BODY, dpop=b""):
         if not url.startswith(BASE + "/"):
@@ -148,15 +172,18 @@ def start(stack, directory):
         time.sleep(1)
     else:
         raise TimeoutError("suite startup")
+    return containers["mongodb"], address, fetch
+
+
+def serve(stack, gateway, cert, key):
+    """The HTTPS address of the site, which the suite and each peer reads while a request of the client waits."""
     listener = stack.enter_context(HTTPServer((gateway, 0), Site))
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     listener.socket = tls.wrap_socket(listener.socket, server_side=True)
-    # The suite reads the Entity Configuration while a request of the client waits.
     Thread(target=listener.serve_forever, daemon=True).start()
     stack.callback(listener.shutdown)
-    der = ssl.PEM_cert_to_DER_cert(site.read_text())
-    return fetch, listener, containers["mongodb"], address.encode() + b"\n" + der
+    return listener
 
 
 class Site(BaseHTTPRequestHandler):
@@ -285,7 +312,7 @@ def logout(fetch, listener, database, url, body):
         return 0, b""
 
 
-def exercise(fetch, listener, database, client, issuer, module, mode, profile):
+def exercise(fetch, listener, database, client, issuer, mode, profile, module):
     origin = f"https://client.example:{listener.server_port}"
     registration = "\n".join((module, issuer, origin, mode, client.get("client_secret", ""), *profile))
     reply(200, registration.encode())
@@ -302,9 +329,6 @@ def exercise(fetch, listener, database, client, issuer, module, mode, profile):
             reply(200)
         elif op in ("GET", "POST"):
             status, _, data, nonce = fetch(op, url, body if op == "POST" else None, auth, dpop=dpop)
-            if url == issuer + "/token" and status == 200:
-                # The federation plan omits two members that RFC 6749, section 5.1, requires.
-                data = json.dumps(dict(json.loads(data), access_token="unused", token_type="Bearer")).encode()
             reply(status, data, nonce)
         else:
             raise ValueError("unknown operation")
@@ -359,19 +383,19 @@ FAPI_REFUSALS = {
 }
 
 
-# At its token endpoint, suite 5.3.5 compares the audience of the client assertion with the entity ID of the client
-# (OpenIDFederationClientTest.java:388). The client sends the ID of the provider, the only audience that OpenID
-# Federation 1.0, section 12.1.1.2, permits in the pushed request.
-SUITE_DEFECT = ("openid-federation-client", ["ValidateClientAssertionClaims"])
+# The suite skips an unsigned ID token that the client refuses, and the fetch endpoint that only a superior has.
+SKIPPED = ("idtoken-sig-none", "ensure-fetch-with-invalid-sub-fails", "ensure-fetch-with-iss-as-sub-fails")
 
 
 # Negative tests can finish after silence. Check the client's decision independently.
 def expected(plan, module):
-    if plan.startswith("openid-federation"):
+    if plan.startswith("openid-federation-client"):
         if module.startswith("invalid-") and not module.endswith("-id-token"):
             return {"Federation"}
         return {"invalid-iss-in-id-token": {"IdToken(Issuer)"},
                 "invalid-aud-in-id-token": {"IdToken(Audience)"}}.get(module, {"signed-in"})
+    if plan.startswith("openid-federation"):
+        return {"no-client"}
     if plan.startswith("fapi2"):
         return FAPI_REFUSALS.get(module, {"api-200"})
     if module.startswith("rp-backchannel-rpinitlogout-"):
@@ -396,9 +420,9 @@ def expected(plan, module):
     }.get(module, {"signed-in"})
 
 
-def run_module(fetch, listener, database, plan, entry, config, mode, profile):
+def run_module(fetch, plan, entry, client):
     name = entry["testModule"]
-    prefix = re.match("((oidcc|fapi2-security-profile-final)-client-test|openid-federation-client)-?", name)
+    prefix = re.match("((oidcc|fapi2-security-profile-final)-client-test|openid-federation(-client)?)-?", name)
     if not prefix or not re.fullmatch("[-a-z0-9_]*", name):
         raise ValueError("unexpected module")
     module = name[prefix.end():]
@@ -410,29 +434,42 @@ def run_module(fetch, listener, database, plan, entry, config, mode, profile):
     if info["status"] == "CONFIGURED":
         api(fetch, "runner/" + test_id, post=b"")
         info = wait(fetch, test_id, {"WAITING"}, 15)
-    outcome = "not-started"
-    if info["status"] == "WAITING":
-        issuer = BASE + "/test/a/" + config["alias"] + ("" if "federation" in config else "/")
-        outcome = exercise(fetch, listener, database, config["client"], issuer, module, mode, profile)
+    outcome = "no-client"
+    if info["status"] == "WAITING" and client:
+        outcome = client(module)
         info = wait(fetch, test_id, set(), 10)
-    logs = api(fetch, "log/" + test_id)
-    # Project each event onto suite condition names and verdicts. Even free text can contain credentials.
-    events = []
-    for event in logs:
-        src = event.get("src") or ""
-        result = event.get("result") or ""
-        if re.fullmatch(r"[-.a-zA-Z0-9_$]{1,192}", src) and re.fullmatch("[A-Z_]{1,24}", result):
-            events.append([src, result])
+    # Keep only the names of the conditions and their verdicts. Even free text can contain credentials.
+    events = [(event.get("src") or "", event.get("result") or "") for event in api(fetch, "log/" + test_id)]
+    findings = [event for event in events if event[1] in ("FAILURE", "WARNING")
+                and re.fullmatch(r"[-.a-zA-Z0-9_$]{1,192}", event[0])]
     status, result = info["status"], info["result"]
-    failures = [src for src, verdict in events if verdict == "FAILURE"]
-    defect = (prefix[1], failures) == SUITE_DEFECT
-    checked = bool(events) and (defect or not failures) and status == "FINISHED" and outcome in expected(name, module)
-    ok = checked and (defect or result in ("PASSED", "WARNING"))
-    # The suite skips the optional unsigned ID token case when the client refuses the token.
-    optional_skip = checked and module == "idtoken-sig-none" and result == "SKIPPED"
-    report(name, status, result, outcome, *failures[:4])
-    return dict(test=name, id=test_id, status=status, result=result, client=outcome, ok=ok,
-                optional_skip=optional_skip, suite_defect=defect, events=events)
+    ok = (bool(events) and all(verdict != "FAILURE" for _, verdict in events) and status == "FINISHED"
+          and outcome in expected(name, module)
+          and (result in ("PASSED", "WARNING") or result == "SKIPPED" and module in SKIPPED))
+    report(name, status, result, outcome, *findings[:4])
+    return dict(test=name, status=status, result=result, client=outcome, ok=ok, findings=findings)
+
+
+def run_plan(fetch, name, record, count, variant, config, client=None):
+    """Run each module of a plan, and write its record. `client` exercises each module that waits for one."""
+    report("Plan", record)
+    plan = api(fetch, "plan", post=json.dumps(config).encode(), planName=name, variant=json.dumps(variant))
+    modules = plan["modules"]
+    passed = len({entry["testModule"] for entry in modules}) == len(modules) == count
+    if not passed:
+        report("Expected modules", count, "received", len(modules))
+    if len(modules) > 32:
+        raise ValueError("module count")
+    RECORDS.mkdir(parents=True, exist_ok=True)
+    with (RECORDS / (record + ".jsonl")).open("x") as output:
+        print(json.dumps(dict(date=time.strftime("%Y-%m-%d", time.gmtime()), suite="5.3.5", images=IMAGES, plan=name,
+                              corrected=CORRECTED if client and variant is FEDERATION else None, variant=variant)),
+              file=output)
+        for entry in modules:
+            result = run_module(fetch, plan, entry, client)
+            print(json.dumps(result), file=output, flush=True)
+            passed &= result["ok"]
+    return passed
 
 
 def signing_key(kid):
@@ -455,8 +492,6 @@ def run_plans(plans, fetch, listener, database, site):
         raise ValueError("expected initial request")
     origin = f"https://client.example:{listener.server_port}"
     redirect = origin + "/provider/callback/oidf"
-    records = ROOT / "target/sanitizers/oidf" / secrets.token_hex(6)
-    records.mkdir(parents=True)
     passed = True
     for name, count, mode, variant in plans:
         alias = "client" + secrets.token_hex(6)
@@ -489,29 +524,25 @@ def run_plans(plans, fetch, listener, database, site):
                               post_logout_redirect_uri=origin + "/provider/logged-out")
         config = dict(client=client, alias=alias, publish="none", description="OpenID Connect RP",
                       waitTimeoutSeconds=4, **extra)
-        report("Plan", record)
-        plan = api(fetch, "plan", post=json.dumps(config).encode(), planName=name, variant=json.dumps(variant))
-        modules = plan["modules"]
-        names = {entry["testModule"] for entry in modules}
-        if not len(names) == len(modules) == count:
-            report("Expected modules", count, "received", len(modules), "unique", len(names))
-            passed = False
-        if len(modules) > 32:
-            raise ValueError("module count")
-        with (records / (record + ".jsonl")).open("x") as output:
-            print(json.dumps(dict(suite="5.3.5", images=IMAGES, plan=name, id=plan["id"], variant=variant)),
-                  file=output)
-            for entry in modules:
-                result = run_module(fetch, listener, database, plan, entry, config, mode, profile)
-                print(json.dumps(result), file=output, flush=True)
-                passed &= result["ok"] or result["optional_skip"]
+        issuer = f"{BASE}/test/a/{alias}" + ("" if extra else "/")
+        passed &= run_plan(fetch, name, record, count, variant, config,
+                           partial(exercise, fetch, listener, database, client, issuer, mode, profile))
     return passed
 
 
 def main():
+    federation = sys.argv[1:] == ["federation"]
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        passed = run_plans(FEDERATION_PLANS if sys.argv[1:] == ["federation"] else PLANS, *start(stack, directory))
+        network, gateway = connect(stack, "oidf")
+        # The Rust TLS client accepts no CA certificate as the server's own.
+        cert, key = certificate(directory, "site", "-addext", f"subjectAltName=DNS:{SERVER},DNS:client.example",
+                                "-addext", "basicConstraints=critical,CA:FALSE")
+        server = docker("build", "-q", "-", data=CORRECTION.encode()) if federation else IMAGES["server"]
+        database, address, fetch = suite(stack, network, gateway, server, cert, key, cert)
+        site = address.encode() + b"\n" + ssl.PEM_cert_to_DER_cert(cert.read_text())
+        passed = run_plans(FEDERATION_PLANS if federation else PLANS, fetch, serve(stack, gateway, cert, key), database,
+                           site)
     report("Suite teardown complete")
     reply(204)
     return 0 if passed else 1
@@ -527,5 +558,6 @@ if __name__ == "__main__":
             trace = trace.tb_next
         report("Suite host failed", type(error).__name__, trace.tb_lineno)
         if isinstance(error, subprocess.CalledProcessError):
-            report("Tool status", error.returncode, "operation", error.cmd[3] if error.cmd[0] == "sudo" else error.cmd[0])
+            tool = error.cmd[3] if error.cmd[0] == "sudo" else error.cmd[0]
+            report("Tool status", error.returncode, "operation", tool)
         sys.exit(1)

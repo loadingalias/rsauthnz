@@ -1,0 +1,9 @@
+{"date": "2026-12-26", "suite": "5.3.5", "images": {"mongodb": "mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c", "server": "registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961", "nginx": "registry.gitlab.com/openid/conformance-suite/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d"}, "plan": "oidcc-client-back-channel-logout-rp-basic", "corrected": null, "variant": {"client_registration": "static_client", "request_type": "plain_http_request", "client_auth_type": "client_secret_basic", "response_mode": "default"}}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout", "status": "FINISHED", "result": "PASSED", "client": "logout-200-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-alg-none", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-no-event", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-with-nonce", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-alg", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-aud", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-event", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}
+{"test": "oidcc-client-test-rp-backchannel-rpinitlogout-wrong-iss", "status": "FINISHED", "result": "PASSED", "client": "logout-400-200", "ok": true, "findings": []}

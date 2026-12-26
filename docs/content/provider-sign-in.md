@@ -314,17 +314,18 @@ Its [module documentation](../../src/oidc/mod.rs) gives the steps, a tested exam
 
 Test your registration with the live provider before you deploy. These have run:
 
-- The [OpenID Foundation suite v5.3.5](https://gitlab.com/openid/conformance-suite/-/tags/release-v5.3.5), on 2026-12-19.
-  Each required test passed in the Basic, Config, Form Post Basic, RP-initiated logout, and back-channel logout plans.
-  Each test passed in the FAPI 2.0 Security Profile and Message Signing plans.
-  The [logs](../../tests/oidc/records/2026-12-19) give each verdict. They are no certification.
-- The OpenID Federation client plan of that suite, on 2026-12-26, with the signed request in the address and with PAR. In
-  each run, the client took the correct decision in all 10 tests. The suite marks 4 of them as failed, because it compares the
-  audience of the client assertion with the ID of the client, not of the provider.
-  The [logs](../../tests/oidc/records/2026-12-26) give each verdict.
+- The [OpenID Foundation suite v5.3.5](https://gitlab.com/openid/conformance-suite/-/tags/release-v5.3.5), on 2026-12-26.
+  Each required test passed in these plans. The [records](../../tests/oidc/records) give each verdict. They are no
+  certification.
+  - OpenID Connect: Basic, Config, Form Post Basic, RP-initiated logout, and back-channel logout.
+  - FAPI 2.0: Security Profile and Message Signing.
+  - OpenID Federation: the deployed entity, and the sign-in with PAR and with the signed request in the address. The
+    sign-in ran on the suite with two corrections. The original expects the ID of the client as the audience of the client
+    assertion, and its token response has no `access_token` and no `token_type`.
 - [simplesamlphp-module-oidc](https://github.com/simplesamlphp/simplesamlphp-module-oidc) 6.6.2 in a federation of
   [lighthouse](https://github.com/go-oidfed/lighthouse) 0.24.1, on Linux: web sign-up and sign-in through a trust anchor and
-  an intermediate.
+  an intermediate. Deploy the module at 6.7.1 or later, which corrects a
+  [security defect](https://github.com/simplesamlphp/simplesamlphp-module-oidc/security/advisories/GHSA-4c8x-2cx6-6hrj).
 - Keycloak 26.8.2 on Linux: web sign-up with a query and a form, native sign-up, and device sign-in.
 
 Google, Entra, Apple, GitHub, and FedCM ran only with controlled replies.

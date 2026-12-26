@@ -1,0 +1,15 @@
+{"date": "2026-12-26", "suite": "5.3.5", "images": {"mongodb": "mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c", "server": "registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961", "nginx": "registry.gitlab.com/openid/conformance-suite/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d"}, "plan": "oidcc-client-formpost-basic-certification-test-plan", "corrected": null, "variant": {"client_registration": "static_client", "request_type": "plain_http_request"}}
+{"test": "oidcc-client-test", "status": "FINISHED", "result": "PASSED", "client": "signed-in", "ok": true, "findings": []}
+{"test": "oidcc-client-test-invalid-iss", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Issuer)", "ok": true, "findings": []}
+{"test": "oidcc-client-test-missing-sub", "status": "FINISHED", "result": "PASSED", "client": "Claims", "ok": true, "findings": []}
+{"test": "oidcc-client-test-invalid-aud", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Audience)", "ok": true, "findings": []}
+{"test": "oidcc-client-test-missing-iat", "status": "FINISHED", "result": "PASSED", "client": "Claims", "ok": true, "findings": []}
+{"test": "oidcc-client-test-kid-absent-single-jwks", "status": "FINISHED", "result": "PASSED", "client": "signed-in", "ok": true, "findings": []}
+{"test": "oidcc-client-test-kid-absent-multiple-jwks", "status": "FINISHED", "result": "PASSED", "client": "UnknownKey", "ok": true, "findings": []}
+{"test": "oidcc-client-test-idtoken-sig-rs256", "status": "FINISHED", "result": "PASSED", "client": "signed-in", "ok": true, "findings": []}
+{"test": "oidcc-client-test-idtoken-sig-none", "status": "FINISHED", "result": "SKIPPED", "client": "IdToken(Algorithm)", "ok": true, "findings": []}
+{"test": "oidcc-client-test-invalid-sig-rs256", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Signature)", "ok": true, "findings": []}
+{"test": "oidcc-client-test-userinfo-invalid-sub", "status": "FINISHED", "result": "PASSED", "client": "Claims", "ok": true, "findings": []}
+{"test": "oidcc-client-test-nonce-invalid", "status": "FINISHED", "result": "PASSED", "client": "Nonce", "ok": true, "findings": []}
+{"test": "oidcc-client-test-scope-userinfo-claims", "status": "FINISHED", "result": "PASSED", "client": "signed-in", "ok": true, "findings": []}
+{"test": "oidcc-client-test-client-secret-basic", "status": "FINISHED", "result": "PASSED", "client": "signed-in", "ok": true, "findings": []}

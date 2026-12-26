@@ -1,0 +1,24 @@
+{"date": "2026-12-26", "suite": "5.3.5", "images": {"mongodb": "mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c", "server": "registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961", "nginx": "registry.gitlab.com/openid/conformance-suite/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d"}, "plan": "fapi2-security-profile-final-client-test-plan", "corrected": null, "variant": {"fapi_profile": "plain_fapi", "fapi_client_type": "oidc", "authorization_request_type": "simple", "grant_management": "disabled", "client_auth_type": "mtls", "sender_constrain": "dpop"}}
+{"test": "fapi2-security-profile-final-client-test-happy-path", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-discovery-issuer-mismatch", "status": "FINISHED", "result": "PASSED", "client": "Discovered", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-iss", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Issuer)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-aud", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Audience)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-secondary-aud", "status": "FINISHED", "result": "PASSED", "client": "AuthorizedParty", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-null-alg", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Algorithm)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-alternate-alg", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Algorithm)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-expired-exp", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Expired)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-missing-exp", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Claims)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-missing-aud", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Audience)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-missing-iss", "status": "FINISHED", "result": "PASSED", "client": "IdToken(Issuer)", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-valid-aud-as-array", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-nonce", "status": "FINISHED", "result": "PASSED", "client": "Nonce", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-missing-nonce", "status": "FINISHED", "result": "PASSED", "client": "Nonce", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-invalid-authorization-response-iss", "status": "FINISHED", "result": "PASSED", "client": "Mixup", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-remove-authorization-response-iss", "status": "FINISHED", "result": "PASSED", "client": "Mixup", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-ensure-authorization-response-with-invalid-state-fails", "status": "FINISHED", "result": "PASSED", "client": "State", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-ensure-authorization-response-with-invalid-missing-state-fails", "status": "FINISHED", "result": "PASSED", "client": "State", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-token-endpoint-response-without-expires_in", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-token-type-case-insensitivity", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-rs-dpop-auth-scheme-case-insensitivity", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-happy-path-no-dpop-nonce", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}
+{"test": "fapi2-security-profile-final-client-test-happy-path-no-mtls-endpoint-aliases", "status": "FINISHED", "result": "PASSED", "client": "api-200", "ok": true, "findings": []}

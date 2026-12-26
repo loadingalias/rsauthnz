@@ -1,0 +1,6 @@
+{"date": "2026-12-26", "suite": "5.3.5", "images": {"mongodb": "mongo@sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c", "server": "registry.gitlab.com/openid/conformance-suite@sha256:576ad9d6ea4230a6d58623a03c17c74e2ae1438cceec252f8721daa53a705961", "nginx": "registry.gitlab.com/openid/conformance-suite/nginx@sha256:fd5ae05bf2a8f246f600b16a198dd670051bbad44f0b59d903da6e294e02707d"}, "plan": "openid-federation-deployed-entity-test-plan", "corrected": null, "variant": {"server_metadata": "discovery", "client_registration": "automatic"}}
+{"test": "openid-federation-entity-configuration", "status": "FINISHED", "result": "PASSED", "client": "no-client", "ok": true, "findings": []}
+{"test": "openid-federation-ensure-fetch-with-invalid-sub-fails", "status": "FINISHED", "result": "SKIPPED", "client": "no-client", "ok": true, "findings": []}
+{"test": "openid-federation-ensure-fetch-with-iss-as-sub-fails", "status": "FINISHED", "result": "SKIPPED", "client": "no-client", "ok": true, "findings": []}
+{"test": "openid-federation-preconfigured-keys-match-trust-anchors-keys", "status": "FINISHED", "result": "PASSED", "client": "no-client", "ok": true, "findings": []}
+{"test": "openid-federation-compare-trust-chain-to-resolve", "status": "FINISHED", "result": "PASSED", "client": "no-client", "ok": true, "findings": []}
