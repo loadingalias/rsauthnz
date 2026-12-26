@@ -5,7 +5,7 @@
 Each guide gives the shortest path to one result. The reference gives each signature, limit, and error:
 
 ```sh
-cargo doc --locked --no-deps --workspace --open
+cargo doc --locked --no-deps --workspace --all-features --open
 ```
 
 ## Sign people in

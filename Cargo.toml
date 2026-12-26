@@ -8,6 +8,9 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 # The physical-time reading of the family, which evidence times use. Like each owned crate,
 # rstypes comes from its Git `main`. Each direct user of rscrypto takes the same exact crates.io release.

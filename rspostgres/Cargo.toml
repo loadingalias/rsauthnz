@@ -8,6 +8,9 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 # The TLS stream of the client and its awaited calls (`bind::tls::Stream`), which each runtime binding drives.
 rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
