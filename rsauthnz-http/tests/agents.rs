@@ -701,7 +701,8 @@ fn a_signed_request_at_a_full_replay_share_waits_until_a_record_of_the_share_end
 
 /// Contract: an agent that its owner approves on the loopback route and grants calls the site with signed requests.
 /// A signature serves once, a request with no credential gets the challenge, and after the owner revokes the grant
-/// the next request refuses.
+/// the next request refuses. The list of the owner gives the last use as the start of its window of 5 minutes. A check
+/// waits for no driver, so an application that holds the only slot can check an agent.
 #[test]
 fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_revokes_the_grant() {
     let site = Site::new("agents");
@@ -721,8 +722,13 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     };
     let first = signed(1);
     let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
+    let slot = ready(site.routes.auth().slot()).expect("the only slot");
     let scope = ready(site.routes.agent(&first, &action, &resource)).expect("a scope");
+    drop(slot);
     assert!(site.agent(&first).is_err(), "a signature serves once");
+    let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
+    assert!(list.contains(r#""lastUse":null"#), "{list}");
+    assert_eq!(site.agent(&signed(2)), Ok(()));
     let bare = Request::get("https://app.example/docs/doc-1")
         .body(Vec::new())
         .expect("a request");
@@ -738,8 +744,9 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     let (status, list) = site.send(&mut browser, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);
     let revision = format!(r#""revision":"{}""#, scope.revision());
+    let used = format!(r#""lastUse":{}"#, site.now().estimate().as_secs() / 300 * 300);
     assert!(
-        list.contains(agent) && list.contains(&revision) && list.contains(r#""lastUse":"#),
+        list.contains(agent) && list.contains(&revision) && list.contains(&used),
         "{list}"
     );
     site.revoke(
@@ -748,7 +755,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
         format!(r#"{{"agent":"{agent}"}}"#).as_bytes(),
     );
     assert!(
-        site.agent(&signed(2)).is_err(),
+        site.agent(&signed(3)).is_err(),
         "the revoked grant refuses the next request"
     );
     let (_, list) = site.send(&mut browser, "GET", "/agents", b"");

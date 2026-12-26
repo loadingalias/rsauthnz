@@ -93,12 +93,20 @@ impl Usage {
             Ordering::Equal => {}
         }
         // The window starts no later than the reading, so the product fits.
-        let last_use = scope.last_use(Duration::from_secs(window * self.granularity));
-        let grant = last_use.grant.0.as_bytes()[1..]
-            .try_into()
-            .expect("the key of a grant has 32 bytes after its kind");
-        (self.noted.len() < self.capacity && self.noted.insert((grant, last_use.revision))).then_some(last_use)
+        (self.noted.len() < self.capacity && self.noted.insert(noted(scope.grant_key(), scope.revision())))
+            .then(|| scope.last_use(Duration::from_secs(window * self.granularity)))
     }
+
+    /// Forgets `last_use`, which got no record, so the next use in its window gives it again.
+    pub(crate) fn forget(&mut self, last_use: &LastUse) {
+        self.noted.remove(&noted(&last_use.grant.0, last_use.revision));
+    }
+}
+
+/// The entry of the revision `revision` of the grant at `grant` in the noted uses.
+fn noted(grant: &Key, revision: Stamp) -> ([u8; 32], Stamp) {
+    let key = grant.as_bytes()[1..].try_into();
+    (key.expect("the key of a grant has 32 bytes after its kind"), revision)
 }
 
 impl Default for Usage {

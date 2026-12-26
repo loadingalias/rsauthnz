@@ -135,6 +135,13 @@ impl<S> Pool<S> {
         Ok((driven, share))
     }
 
+    /// A free driver, or `None` when no driver is free or a request waits. It never waits, so a caller that holds a
+    /// driver of the pool can call it.
+    pub(super) fn idle(&self) -> Option<Driven<S>> {
+        let mut state = self.lock();
+        state.waiting.is_empty().then(|| state.free.pop()).flatten()
+    }
+
     fn poll_grant(&self, id: u64, context: &Context<'_>) -> Poll<Driven<S>> {
         let mut state = self.lock();
         if let Some(at) = state.granted.iter().position(|(granted, _)| *granted == id) {

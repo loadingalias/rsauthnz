@@ -95,7 +95,7 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use rscrypto::{ChaCha20Rng, HkdfSha256};
 
@@ -244,6 +244,8 @@ struct Inner<S> {
     issuer: Option<issuer::Issuer>,
     /// The agents of the site and their grants.
     grants: crate::grant::Grants,
+    /// The uses of the grants that this server noted in the current window ([`Auth::agent_limited`]).
+    uses: Mutex<crate::grant::Usage>,
     /// The bearer bridge ([`Builder::bridge`]). Each optional part is boxed, so an `Auth` with none of them stays small
     /// for a server that holds one `Auth` for each tenant: a verifier holds a composite public key of about 2 KB.
     bridge: Option<Box<crate::bridge::Bridge>>,
@@ -854,6 +856,7 @@ impl Builder {
                 receipts: self.receipts,
                 issuer,
                 grants,
+                uses: Mutex::default(),
                 bridge: bridge.map(Box::new),
                 documents,
                 identity: self.identity,
@@ -1280,6 +1283,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
         };
         slot.prepare(now).await?;
         Ok(slot)
+    }
+
+    /// A slot of a free driver with no wait, or `None` when no driver is free or the driver does not serve.
+    async fn idle(&self, now: Reading) -> Option<Slot<'_, S>> {
+        let mut slot = Slot {
+            auth: self,
+            driven: Some(self.inner.pool.idle()?),
+            _share: None,
+        };
+        slot.prepare(now).await.ok()?;
+        Some(slot)
     }
 
     /// Reads the earliest time of a sign-in challenge again, after a start of a new store instance.

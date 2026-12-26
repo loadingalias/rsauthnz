@@ -622,6 +622,11 @@ impl Granted {
         self.budget.as_ref()
     }
 
+    /// The key of the record of the grant.
+    pub(crate) const fn grant_key(&self) -> &Key {
+        &self.grant.0
+    }
+
     /// The last use of the grant in the window that starts at `window` ([`grant::Usage::note`]).
     pub(crate) fn last_use(&self, window: Duration) -> LastUse {
         LastUse {

@@ -6,6 +6,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::time::Duration;
+use std::sync::PoisonError;
 
 use super::documents::Lookup;
 use super::{Auth, Error, issuer, manage};
@@ -26,6 +27,7 @@ use crate::limits::SignatureBudget;
 use crate::session::Access;
 use crate::session_binding::{Challenge, Connection, Session};
 use crate::store::{Journal, Store};
+use crate::time::Reading;
 use crate::transition::{Key, OperationId, Outcome, Recover as _, Recovery};
 use rscrypto::SecretString;
 
@@ -676,7 +678,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// the next one. It refuses an action that the owner limits with a budget or an approval of each operation, because a
     /// path that does not serve the limit would ignore it. A path that serves both calls [`Auth::agent_limited`].
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`check_agent`](authz::check_agent).
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The work of [`Auth::agent_limited`].
     ///
     /// # Errors
     ///
@@ -697,7 +699,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// proposal ([`Granted::propose`]). Or it takes a hold, which does both ([`Auth::hold`]). A proposal, a hold, and a use
     /// of the scope ([`Granted::enforce`]) refuse without them.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`check_agent`](authz::check_agent).
+    /// The first use of a grant in each window of [`GRANULARITY_DEFAULT`](grant::GRANULARITY_DEFAULT) also commits its
+    /// last use for the active-access page ([`Auth::agents`]), when a driver is free.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`check_agent`](authz::check_agent), and once in
+    /// each window one commit.
     ///
     /// # Errors
     ///
@@ -709,17 +715,26 @@ impl<S: Store + Journal + Clone> Auth<S> {
         resource: &Id<Resource>,
     ) -> Result<Granted, Error<<S as Store>::Error>> {
         let policy = &*self.authorization().await?;
-        let mut store = self.store();
-        let check = authz::check_agent(
-            &self.inner.grants,
-            &mut store,
-            evidence,
-            action,
-            resource,
-            policy,
-            self.now(),
-        );
-        Ok(check.await?)
+        let (grants, now) = (&self.inner.grants, self.now());
+        let scope = authz::check_agent(grants, &mut self.store(), evidence, action, resource, policy, now).await?;
+        self.record_use(&scope, now).await;
+        Ok(scope)
+    }
+
+    /// Records the use of `scope` at `now` for the active-access page, at most once in each window. The record gives no
+    /// authority, so it refuses no request, and it takes only a free driver: a caller can hold a slot of the pool.
+    async fn record_use(&self, scope: &Granted, now: Reading) {
+        let uses = || self.inner.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(last_use) = uses().note(scope, now) else {
+            return;
+        };
+        let Some(mut slot) = self.idle(now).await else {
+            return uses().forget(&last_use);
+        };
+        // After a refusal, a use in a later window gives the next record.
+        if let Ok(Some((proposal, plan))) = self.inner.grants.record(slot.parts().0, &last_use, now).await {
+            let _kept = slot.commit(proposal, plan, now).await;
+        }
     }
 
     /// The resource of the bridge that is the site: its audience is [`audience`](super::audience), and its tokens have the
