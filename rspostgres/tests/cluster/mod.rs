@@ -2,9 +2,7 @@
 //! that trusts it. The binaries come from Homebrew on macOS, and from the packages of the PostgreSQL apt repository on
 //! Linux. The tests of `rspostgres` and of `rsauthnz-postgres` share it.
 
-use core::alloc::Layout;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::fs::{self, File};
@@ -12,17 +10,12 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
 use std::time::Instant;
 
-use rsnetwork::capacity::Budget;
-use rsnetwork::diagnostic::Sinks;
-use rsnetwork::host::Pools;
-use rsnetwork::tls::{self, CertificateDer, ClientOptions, DefaultTimeProvider, Entropy, Resumption};
 use rspostgres::Tls;
 
 pub(crate) const PASSWORD: &str = "the password of the test superuser";
-pub(crate) const CA: &[u8] = include_bytes!("../tls/ca.der");
+pub(crate) const CA: &[u8] = include_bytes!("../tls/ca.pem");
 
 /// The longest wait for a cluster to accept connections.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -178,21 +171,7 @@ impl Drop for Cluster {
     }
 }
 
-/// The TLS of a client that trusts `ca`.
+/// The TLS of a client that trusts `ca`, in PEM.
 pub(crate) fn tls(ca: &[u8]) -> Tls {
-    let budget = Budget::new(NonZeroU64::new(1 << 26).expect("not zero"));
-    let slot = Layout::array::<u8>(tls::RECORD_BYTES_MAX).expect("the layout of a record");
-    let pools = Pools::new(&budget, NonZeroU32::new(16).expect("not zero"), slot);
-    let options = ClientOptions {
-        profile: tls::Profile::default(),
-        trust: tls::Trust::Roots(&[CertificateDer::from(ca)]),
-        identity: None,
-        protocols: &[],
-        resumption: Resumption::Off,
-        budget: &budget,
-        clock: Arc::new(DefaultTimeProvider),
-        entropy: Entropy::Seeded(tls::ChaCha20Rng::from_seed([1; 32])),
-        diagnostics: Sinks::default(),
-    };
-    Tls::new(options, pools).expect("the TLS of the client")
+    Tls::trusting(Some(ca)).expect("the TLS of the client")
 }

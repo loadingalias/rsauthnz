@@ -8,12 +8,9 @@
 
 ## Connect a site
 
-1. Make a role for the site in each database. The client accepts only TLS and SCRAM-SHA-256.
-2. Make one bounded connection pool for each database. The rustdoc of
-   [`rspostgres::tokio`](../../rspostgres/src/tokio.rs) shows the TLS of the client. The rustdoc of
-   [`rsauthnz_postgres`](../../rsauthnz-postgres/src/lib.rs) shows the pool.
-3. Run `migrate` once, before the first start of a server. It makes the tables and the indexes.
-4. Give the store to the `Auth` of each server:
+1. Make a role for the site in each database, with a SCRAM-SHA-256 password. It needs `CREATE` on the schema for the first
+   start, which makes the tables. The server needs a TLS certificate for its host name.
+2. Connect with the feature `tokio` of `rsauthnz-postgres`, and give the store to the `Auth` of each server:
 
    ```rust
    use core::num::NonZeroUsize;
@@ -21,9 +18,15 @@
 
    use rsauthnz::auth::Auth;
    use rsauthnz::store::{Capacity, Retention};
-   use rsauthnz_postgres::{Postgres, Settings, migrate};
+   use rsauthnz_postgres::{Database, Password, Postgres, Settings};
 
-   migrate(&store_pool, &journal_pool).await?;
+   let database = |host: &str, name: &str, password: String| Database {
+       host: host.into(),
+       port: 5432,
+       database: name.into(),
+       user: "auth".into(),
+       password: Password::new(password),
+   };
    let settings = Settings {
        store: "example".into(),
        // The `maxerror` of chrony on the host of the store database, with a margin.
@@ -34,16 +37,18 @@
            audit: Duration::from_secs(365 * 86_400),
            outcome: Duration::from_secs(86_400),
        },
-       signatures: Capacity {
-           records_max: 1 << 20,
-           share_max: 4_096,
-           shards: NonZeroUsize::new(64).ok_or("no shard")?,
-       },
+       signatures: Capacity::default(),
    };
-   let store = Postgres::new(store_pool, journal_pool, settings);
+   let store = database("db.example.com", "auth", store_password);
+   let journal = database("journal.example.com", "auth_journal", journal_password);
+   let store = Postgres::connect(store, journal, None, settings).await?;
    let drivers = NonZeroUsize::new(8).ok_or("no driver")?;
    let auth = Auth::builder("https://app.example", "Example").drivers(drivers).build(store, &custody, clock).await?;
    ```
+
+`None` trusts the certificate authorities of the operating system. For another one, give its certificates in PEM. Each database
+gets a pool of at most 16 connections. For other pools, or for rsasync, use
+[`Postgres::new`](../../rsauthnz-postgres/src/lib.rs) and `migrate`.
 
 | `Settings` | Choose it from |
 | --- | --- |
@@ -55,8 +60,8 @@
 
 ## Serve many tenants
 
-Give each tenant its own store name and its own `Auth`. The tenants share the tables and the two pools, so a new tenant
-adds rows and no table. Keep the `Auth` of each active tenant, and use it for all its requests:
+Give each tenant its own store name and its own `Auth`: `store.tenant(settings)` gives the store of another tenant. The tenants
+share the tables and the two pools, so a new tenant adds rows and no table. Keep the `Auth` of each active tenant, and use it for all its requests:
 
 - An idle `Auth` holds 25,516 bytes of heap, and 30,104 bytes with 32 clients of a bearer bridge.
 - The build on an existing store takes 25 round trips. It took 2.0 ms at the median with both databases on the same

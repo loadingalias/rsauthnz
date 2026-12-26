@@ -1,7 +1,7 @@
 //! The messages of a PostgreSQL server, as the tests, the fuzz target, and the benchmark write them.
 
 use rscodec::base64::Profile::Standard;
-use rscrypto::{ChaCha20Rng, HmacSha256, Pbkdf2Sha256, SecretString};
+use rscrypto::{ChaCha20Rng, HmacSha256, Pbkdf2Sha256};
 use rspostgres::{ChannelBinding, Engine, Entry, Limits, Options, Password};
 
 const SALT: [u8; 16] = [9; 16];
@@ -26,7 +26,7 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 
 /// An engine with `limits` that sent its StartupMessage.
 pub(crate) fn started(password: &str, limits: Limits) -> Engine {
-    let password = Password::new(SecretString::from_string(password.to_owned())).expect("an ASCII password");
+    let password = Password::new(password.to_owned()).expect("an ASCII password");
     let options = Options {
         server: "server.test",
         entry: Entry::Request,

@@ -7,14 +7,14 @@ mod server;
 
 use core::assert_matches;
 
-use rscrypto::{ChaCha20Rng, SecretString};
+use rscrypto::ChaCha20Rng;
 use rspostgres::{Bound, ChannelBinding, Engine, Entry, Error, Limits, Options, Password};
 use server::{authentication, base64, message};
 
 const PASSWORD: &str = "correct horse battery staple";
 
 fn password() -> Password {
-    Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password")
+    Password::new(PASSWORD.to_owned()).expect("an ASCII password")
 }
 
 fn options<'a>(password: &'a Password, channel_binding: ChannelBinding) -> Options<'a> {

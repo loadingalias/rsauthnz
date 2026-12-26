@@ -13,7 +13,7 @@ use core::num::NonZeroU32;
 
 use rsasync::driver::TcpOptions;
 use rsasync::runtime::{ReceiveBuffers, Runtime};
-use rscrypto::{ChaCha20Rng, SecretString};
+use rscrypto::ChaCha20Rng;
 use rsnetwork::tls;
 use rspostgres::{Bound, ChannelBinding, Entry, Error, Isolation, Limits, Options, Param, Password, SqlState, Tls};
 
@@ -21,7 +21,7 @@ mod cluster;
 
 use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
 
-const ED25519_CA: &[u8] = include_bytes!("tls/ed25519-ca.der");
+const ED25519_CA: &[u8] = include_bytes!("tls/ed25519-ca.pem");
 
 /// The certificate and the key of a cluster signed with Ed25519.
 const ED25519: Option<(&[u8], &[u8])> = Some((
@@ -38,7 +38,7 @@ async fn connect(
     limits: Limits,
     entry: Entry,
 ) -> Result<rspostgres::tokio::Client, Error> {
-    let password = Password::new(SecretString::from_string(password.to_owned()))?;
+    let password = Password::new(password.to_owned())?;
     let options = options(&password, channel_binding, limits, entry);
     let tcp = tokio::net::TcpStream::connect(cluster.address())
         .await
@@ -249,7 +249,7 @@ fn rsasync_binding(version: u32) {
     let served = local.block_on(async {
         let connect = rsasync::local::TcpStream::connect(address, TcpOptions::default()).expect("a driver");
         let tcp = connect.await.expect("the driver").expect("a TCP connection");
-        let password = Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password");
+        let password = Password::new(PASSWORD.to_owned()).expect("an ASCII password");
         let options = options(&password, ChannelBinding::Required, Limits::default(), Entry::Request);
         let mut random = ChaCha20Rng::from_seed([3; 32]);
         let started = rspostgres::rsasync::start_local(tcp, &tls(CA), &options, &mut random).await;
@@ -268,7 +268,7 @@ fn rsasync_binding(version: u32) {
         let task = rsasync::task::spawn_movable(async move {
             let connect = rsasync::movable::TcpStream::connect(address, TcpOptions::default()).expect("a driver");
             let tcp = connect.await.expect("the driver").expect("a TCP connection");
-            let password = Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password");
+            let password = Password::new(PASSWORD.to_owned()).expect("an ASCII password");
             let options = options(&password, ChannelBinding::Required, Limits::default(), Entry::Request);
             let mut random = ChaCha20Rng::from_seed([4; 32]);
             let started = rspostgres::rsasync::start_movable(tcp, &tls(CA), &options, &mut random).await;
@@ -360,9 +360,10 @@ fn a_direct_tls_connection_with_the_alpn_of_postgresql_serves() {
 #[test]
 fn a_pool_waits_at_its_bound_and_drops_a_closed_connection() {
     let cluster = Cluster::start(19, ECDSA);
-    let password = Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password");
+    let password = Password::new(PASSWORD.to_owned()).expect("an ASCII password");
     let connect = rspostgres::tokio::Connector {
-        address: cluster.address(),
+        host: cluster.address().ip().to_string(),
+        port: cluster.address().port(),
         tls: tls(CA),
         server: "server.test".into(),
         user: "postgres".into(),

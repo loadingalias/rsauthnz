@@ -35,13 +35,14 @@ const PLAIN: &[u8] = b"SCRAM-SHA-256";
 pub struct Password(SecretString);
 
 impl Password {
-    /// Takes `text` as the password.
+    /// Takes `text` as the password. Its bytes clear when the password drops.
     ///
     /// # Errors
     ///
     /// [`Error::Password`] when `text` is empty, longer than [`PASSWORD_BYTES_MAX`], or holds a byte that is not ASCII
     /// or is NUL. PostgreSQL uses an ASCII password as it is, so no SASLprep applies to it.
-    pub fn new(text: SecretString) -> Result<Self, Error> {
+    pub fn new(text: String) -> Result<Self, Error> {
+        let text = SecretString::from_string(text);
         let bytes = text.as_bytes();
         let valid =
             !bytes.is_empty() && bytes.len() <= PASSWORD_BYTES_MAX && bytes.iter().all(|&b| b != 0 && b.is_ascii());

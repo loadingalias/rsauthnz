@@ -660,6 +660,17 @@ pub struct Capacity {
     pub shards: NonZeroUsize,
 }
 
+impl Default for Capacity {
+    /// 1,048,576 records in 64 shards, with at most 4,096 for one share.
+    fn default() -> Self {
+        Self {
+            records_max: 1 << 20,
+            share_max: 4_096,
+            shards: const { NonZeroUsize::new(64).expect("not zero") },
+        }
+    }
+}
+
 impl Capacity {
     /// The most records of one shard: `records_max` divided by `shards`, rounded down.
     ///
@@ -880,7 +891,7 @@ pub enum Commit {
 /// the pinned toolchain.
 pub trait Store {
     /// The cause of a failed primitive.
-    type Error: core::error::Error;
+    type Error: core::error::Error + Send + Sync + 'static;
 
     /// The declaration of the binding.
     fn declaration(&self) -> Declaration;
@@ -1036,7 +1047,7 @@ pub enum JournalWrite {
 /// The restore journal of a binding that supports restore: a durable log in its own failure domain.
 pub trait Journal {
     /// The cause of a failed primitive.
-    type Error: core::error::Error;
+    type Error: core::error::Error + Send + Sync + 'static;
 
     /// In one journal write, compare `instance` and the complete current head with [`journal::Append::after`].
     /// Include accepted entries that still await sync. On success, store the entry and its new head together.

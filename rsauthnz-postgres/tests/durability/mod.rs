@@ -20,7 +20,7 @@ use rsauthnz::transition::{Audit, Key, OperationId, Outcome, Proposal};
 use rsauthnz_conformance::suite::Subject as _;
 
 use super::tenant::clock;
-use super::{Cluster, ECDSA, Pg, migrate, pool, run, sql};
+use super::{Cluster, ECDSA, Pg, Postgres, migrate, pool, run, settings, sql};
 
 /// Each point follows the corresponding successful call. Only the first and last include the caller's receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,12 +52,10 @@ const ENTRIES_MAX: usize = 128;
 const WRITER: &str = "RSAUTHNZ_CRASH_WRITER";
 
 fn binding(address: SocketAddr, cut: Cut) -> Pg {
-    let pg = Pg::new(
-        &pool(address, "postgres"),
-        &pool(address, "journal"),
-        format!("{cut:?}"),
-        address,
-    );
+    let name = format!("{cut:?}");
+    let pools = (pool(address, "postgres"), pool(address, "journal"));
+    let first = Postgres::new(pools.0, pools.1, settings(name.clone(), address));
+    let pg = Pg::new(&first, name, address);
     pg.set_clock(clock());
     pg
 }

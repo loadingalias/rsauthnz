@@ -22,10 +22,10 @@ use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Key, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::{self, Case, Fault, Subject};
-use rsauthnz_postgres::{Error, Postgres, Settings, migrate};
-use rscrypto::{ChaCha20Rng, SecretString};
+use rsauthnz_postgres::{Database, Error, Password, Postgres, Settings, migrate};
+use rscrypto::ChaCha20Rng;
 use rspostgres::tokio::{Client, Connector};
-use rspostgres::{ChannelBinding, Limits, Param, Password, Pool};
+use rspostgres::{ChannelBinding, Limits, Param, Pool};
 use tokio::time::timeout;
 
 // `cfg(test)` marks the shared test modules as test code for Clippy.
@@ -53,9 +53,10 @@ use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
 
 /// The pool of the connections to `database` of the test cluster at `address`.
 fn pool(address: SocketAddr, database: &str) -> Arc<Pool<Connector>> {
-    let password = Password::new(SecretString::from_string(PASSWORD.to_owned())).expect("an ASCII password");
+    let password = Password::new(PASSWORD.to_owned()).expect("an ASCII password");
     let connect = Connector {
-        address,
+        host: address.ip().to_string(),
+        port: address.port(),
         tls: tls(CA),
         server: "server.test".into(),
         user: "postgres".into(),
@@ -132,8 +133,21 @@ fn settings(name: String, address: SocketAddr) -> Settings {
     }
 }
 
+/// The store `name` in the two databases of the test cluster at `address`, as `user` with the password of the tests.
+async fn connect(address: SocketAddr, user: &str, name: &str) -> Result<Postgres<Connector>, Error> {
+    let database = |database: &str| Database {
+        host: address.ip().to_string(),
+        port: address.port(),
+        database: database.into(),
+        user: user.into(),
+        password: Password::new(PASSWORD.to_owned()).expect("an ASCII password"),
+    };
+    let settings = settings(name.into(), address);
+    Postgres::connect(database("postgres"), database("journal"), Some(CA), settings).await
+}
+
 impl Pg {
-    fn new(store: &Arc<Pool<Connector>>, journal: &Arc<Pool<Connector>>, name: String, address: SocketAddr) -> Self {
+    fn new(first: &Postgres<Connector>, name: String, address: SocketAddr) -> Self {
         let control = Arc::new(Control {
             address,
             store: name.clone(),
@@ -141,7 +155,8 @@ impl Pg {
             restarts: AtomicU64::new(0),
         });
         let clock = Arc::clone(&control);
-        let binding = Postgres::new(Arc::clone(store), Arc::clone(journal), settings(name, address))
+        let binding = first
+            .tenant(settings(name, address))
             .with_clock(move || *clock.clock.lock().unwrap_or_else(PoisonError::into_inner));
         Self {
             binding,
@@ -380,15 +395,11 @@ fn with_bindings<T: Send>(version: u32, test: impl AsyncFnOnce(&mut dyn FnMut() 
     // The suite takes more stack than a test thread has in a debug build.
     let test = move || {
         run(async {
-            let (store, journal) = (pool(address, "postgres"), pool(address, "journal"));
-            migrate(&store, &journal).await.expect("the schema");
-            migrate(&store, &journal)
-                .await
-                .expect("the schema again, with no change");
+            let first = connect(address, "postgres", "store").await.expect("the first store");
             let mut made = 0_u32;
             let mut make = || {
                 made += 1;
-                Pg::new(&store, &journal, format!("store-{made}"), address)
+                Pg::new(&first, format!("store-{made}"), address)
             };
             test(&mut make).await
         })
@@ -437,6 +448,32 @@ fn postgresql_15_passes_the_conformance_suite() {
 #[test]
 fn postgresql_19_passes_the_conformance_suite() {
     conformance(19);
+}
+
+/// Contract: the servers of a first start can start together, and each one gets the store. After that, a server whose role
+/// cannot make a table also starts.
+#[test]
+fn servers_that_start_together_get_the_store_and_a_later_role_needs_no_right_to_make_a_table() {
+    let cluster = Cluster::start(19, ECDSA);
+    let address = cluster.address();
+    let change = |database: &str, statements: &[&str]| {
+        sql(address, database, async |client| {
+            for statement in statements {
+                client.execute(statement, &[]).await.expect("a statement");
+            }
+        });
+    };
+    let role = format!("CREATE ROLE site LOGIN PASSWORD '{PASSWORD}'");
+    change("postgres", &["CREATE DATABASE journal", &role]);
+    let start = |user| run(connect(address, user, "store")).map(drop);
+    assert!(start("site").is_err(), "the role cannot make the tables");
+    thread::scope(|scope| {
+        let servers: Vec<_> = (0..8).map(|_| scope.spawn(|| start("postgres"))).collect();
+        for server in servers {
+            server.join().expect("a server").expect("the store");
+        }
+    });
+    start("site").expect("the store of the role");
 }
 
 #[test]

@@ -11,6 +11,8 @@ pub enum Error {
     /// The TCP or TLS transport failed: for example a certificate that the trust roots do not verify, or a reset.
     /// The connection is closed.
     Transport(rsnetwork::drive::Error),
+    /// The trust roots hold no certificate in PEM, or a section that is not valid PEM.
+    Roots,
     /// The TCP socket failed before TLS, with this kind. The connection is closed.
     Io(std::io::ErrorKind),
     /// The server refused TLS: it answered `N` to the SSLRequest. The client sends nothing in the clear. Turn TLS on
@@ -75,6 +77,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(error) => write!(f, "the transport failed: {error}"),
+            Self::Roots => f.write_str("the trust roots hold no valid certificate in PEM"),
             Self::Io(kind) => write!(f, "the socket failed before TLS: {kind}"),
             Self::TlsRefused => f.write_str("the server refused TLS"),
             Self::Alpn => f.write_str("the server selected no ALPN `postgresql`"),

@@ -15,46 +15,27 @@
 //! - **Clock.** A commit with a deadline reads `clock_timestamp()` of the store database in its transaction, after its
 //!   dependencies ([`Clock::Step`]), with the bound that the operator states ([`Settings::clock_bound`]).
 //!
-//! Run [`migrate`] once before the first start of a server: it makes the tables and the indexes of both databases.
+//! [`Postgres::connect`] makes the two pools and the tables, and gives the store of an `Auth`:
 //!
 //! ```no_run
-//! use core::net::SocketAddr;
-//! use core::num::NonZeroUsize;
 //! use core::time::Duration;
-//! use std::sync::{Arc, Mutex};
 //!
-//! use rscrypto::ChaCha20Rng;
 //! use rsauthnz::store::{Capacity, Retention};
-//! use rsauthnz_postgres::{Error, Postgres, Settings, migrate};
-//! use rspostgres::tokio::Connector;
-//! use rspostgres::{ChannelBinding, Entry, Limits, Password, Pool, Tls};
+//! use rsauthnz_postgres::{Database, Error, Password, Postgres, Settings};
 //!
-//! /// The pool of the connections to `database` at `address`, with at most 16 connections.
-//! fn pool(address: SocketAddr, database: &str, tls: Tls, password: Password, random: ChaCha20Rng) -> Arc<Pool<Connector>> {
-//!     let connect = Connector {
-//!         address,
-//!         tls,
-//!         server: "db.example.com".into(),
+//! # #[cfg(feature = "tokio")]
+//! async fn connect(store: Password, journal: Password) -> Result<impl rsauthnz::store::Store, Error> {
+//!     let database = |host: &str, name: &str, password| Database {
+//!         host: host.into(),
+//!         port: 5432,
+//!         database: name.into(),
 //!         user: "auth".into(),
-//!         database: database.into(),
 //!         password,
-//!         entry: Entry::Request,
-//!         channel_binding: ChannelBinding::Required,
-//!         limits: Limits::default(),
-//!         random: Mutex::new(random),
 //!     };
-//!     Pool::new(connect, NonZeroUsize::new(16).expect("not zero"))
-//! }
-//!
-//! /// The binding of the store of `tenant`.
-//! async fn binding(
-//!     store: Arc<Pool<Connector>>,
-//!     journal: Arc<Pool<Connector>>,
-//!     tenant: &str,
-//! ) -> Result<Postgres<Connector>, Error> {
-//!     migrate(&store, &journal).await?;
+//!     let store = database("db.example.com", "auth", store);
+//!     let journal = database("journal.example.com", "auth_journal", journal);
 //!     let settings = Settings {
-//!         store: tenant.into(),
+//!         store: "example".into(),
 //!         // The `maxerror` of chrony on the database host, with a margin.
 //!         clock_bound: Duration::from_millis(50),
 //!         journal: "journal.example.com/auth_journal".into(),
@@ -64,13 +45,10 @@
 //!             audit: Duration::from_secs(365 * 86_400),
 //!             outcome: Duration::from_secs(86_400),
 //!         },
-//!         signatures: Capacity {
-//!             records_max: 1 << 20,
-//!             share_max: 4_096,
-//!             shards: NonZeroUsize::new(64).expect("not zero"),
-//!         },
+//!         signatures: Capacity::default(),
 //!     };
-//!     Ok(Postgres::new(store, journal, settings))
+//!     // `None` trusts the anchors of the operating system.
+//!     Postgres::connect(store, journal, None, settings).await
 //! }
 //! ```
 
@@ -79,6 +57,8 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(feature = "tokio")]
+use std::sync::Mutex;
 
 use rsauthnz::cbor;
 use rsauthnz::id::AuthorityVersion;
@@ -94,23 +74,44 @@ use rsauthnz::transition::{Change, Dependency, Key, Proposal};
 use rscrypto::SipRandomState;
 use rsnetwork::bind::Transport;
 use rsnetwork::tls;
+#[cfg(feature = "tokio")]
+pub use rspostgres::Password;
+#[cfg(feature = "tokio")]
+use rspostgres::{ChannelBinding, Entry as Start, Tls, tokio::Connector};
 use rspostgres::{Client, Connect, Param, Pool, Row, Rows, Transaction, Type};
 
-/// The statements of [`migrate`] in the store database. Each one is idempotent.
-const STORE_SCHEMA: [&str; 3] = [
+/// The relations of the store database, each with the statement of [`migrate`] that makes it.
+const STORE_SCHEMA: [(&str, &str); 3] = [
     // The record with the empty key holds the store instance number. No key of the core is empty.
-    "CREATE TABLE IF NOT EXISTS rsauthnz_record (store text NOT NULL, key bytea NOT NULL, version bytea NOT NULL, \
-     \"end\" bytea, data bytea NOT NULL, shard int8, share bytea, PRIMARY KEY (store, key))",
-    "CREATE INDEX IF NOT EXISTS rsauthnz_record_shard ON rsauthnz_record (store, shard, \"end\") WHERE shard IS NOT NULL",
-    "CREATE INDEX IF NOT EXISTS rsauthnz_record_share ON rsauthnz_record (store, share, \"end\") WHERE share IS NOT NULL",
+    (
+        "rsauthnz_record",
+        "CREATE TABLE IF NOT EXISTS rsauthnz_record (store text NOT NULL, key bytea NOT NULL, version bytea NOT NULL, \
+         \"end\" bytea, data bytea NOT NULL, shard int8, share bytea, PRIMARY KEY (store, key))",
+    ),
+    (
+        "rsauthnz_record_shard",
+        "CREATE INDEX IF NOT EXISTS rsauthnz_record_shard ON rsauthnz_record (store, shard, \"end\") \
+         WHERE shard IS NOT NULL",
+    ),
+    (
+        "rsauthnz_record_share",
+        "CREATE INDEX IF NOT EXISTS rsauthnz_record_share ON rsauthnz_record (store, share, \"end\") \
+         WHERE share IS NOT NULL",
+    ),
 ];
 
-/// The statements of [`migrate`] in the journal database. Each one is idempotent.
-const JOURNAL_SCHEMA: [&str; 2] = [
-    "CREATE TABLE IF NOT EXISTS rsauthnz_journal_head (store text PRIMARY KEY, instance int8 NOT NULL, \
-     sequence int8 NOT NULL, link bytea NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS rsauthnz_journal (store text NOT NULL, sequence int8 NOT NULL, data bytea NOT NULL, \
-     PRIMARY KEY (store, sequence))",
+/// The relations of the journal database, each with the statement of [`migrate`] that makes it.
+const JOURNAL_SCHEMA: [(&str, &str); 2] = [
+    (
+        "rsauthnz_journal_head",
+        "CREATE TABLE IF NOT EXISTS rsauthnz_journal_head (store text PRIMARY KEY, instance int8 NOT NULL, \
+         sequence int8 NOT NULL, link bytea NOT NULL)",
+    ),
+    (
+        "rsauthnz_journal",
+        "CREATE TABLE IF NOT EXISTS rsauthnz_journal (store text NOT NULL, sequence int8 NOT NULL, \
+         data bytea NOT NULL, PRIMARY KEY (store, sequence))",
+    ),
 ];
 
 /// The most bytes of one record: one row stays under the 1 MiB message bound of the client.
@@ -180,19 +181,92 @@ impl From<rspostgres::Error> for Error {
     }
 }
 
-/// Makes the tables and the indexes of the store database of `store` and the journal database of `journal`.
+/// Makes the tables and the indexes of the store database of `store` and the journal database of `journal`. When a
+/// database has them all, it changes nothing, and the role needs no right to make a table.
 ///
 /// # Errors
 ///
 /// [`Error::Postgres`] if a statement fails.
 pub async fn migrate<C: Connect>(store: &Arc<Pool<C>>, journal: &Arc<Pool<C>>) -> Result<(), Error> {
     for (pool, schema) in [(store, &STORE_SCHEMA[..]), (journal, &JOURNAL_SCHEMA[..])] {
+        let exist = schema
+            .iter()
+            .map(|(name, _)| format!("to_regclass('{name}') IS NOT NULL"));
+        let exist = format!("SELECT {}", exist.collect::<Vec<_>>().join(" AND "));
         let mut connection = pool.get().await?;
-        for sql in schema {
-            connection.execute(sql, &[]).await?;
+        if connection.query(&exist, &[]).await?.get(0).ok_or(Error::Form)?.get(0)? {
+            continue;
         }
+        // `IF NOT EXISTS` fails when another transaction makes the relation at the same time, so the servers of a first
+        // start wait here for each other.
+        let mut t = connection.transaction(rspostgres::Isolation::ReadCommitted).await?;
+        t.execute("SELECT pg_advisory_xact_lock(hashtext('rsauthnz.schema'))", &[])
+            .await?;
+        for (_, sql) in schema {
+            t.execute(sql, &[]).await?;
+        }
+        t.commit().await?;
     }
     Ok(())
+}
+
+/// One database of a store ([`Postgres::connect`]): its server, and the role that signs in.
+#[cfg(feature = "tokio")]
+#[derive(Debug)]
+pub struct Database {
+    /// The DNS name or the IP address of the server, which its certificate must hold. Each connection resolves a name
+    /// again, so it follows a failover.
+    pub host: String,
+    /// The port of the server, such as 5432.
+    pub port: u16,
+    /// The name of the database.
+    pub database: String,
+    /// The role.
+    pub user: String,
+    /// The password of the role.
+    pub password: Password,
+}
+
+/// The most connections of each pool of [`Postgres::connect`].
+#[cfg(feature = "tokio")]
+const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
+
+#[cfg(feature = "tokio")]
+impl Postgres<Connector> {
+    /// Connects to the databases `store` and `journal`, makes their tables ([`migrate`]), and gives the handle of the
+    /// store of `settings`. Each connection has TLS that trusts only `roots`, the PEM text of certificates, or the anchors
+    /// of the operating system for `None`, and SCRAM-SHA-256 that binds to it. Each database has a pool of at most 16
+    /// connections. [`Self::new`] takes pools with other settings.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Postgres`] for the cause of a refused root, a failed connection, or a failed statement.
+    pub async fn connect(
+        store: Database,
+        journal: Database,
+        roots: Option<&[u8]>,
+        settings: Settings,
+    ) -> Result<Self, Error> {
+        let tls = Tls::trusting(roots)?;
+        let [store, journal] = [store, journal].map(|database| {
+            let connector = Connector {
+                server: database.host.clone(),
+                host: database.host,
+                port: database.port,
+                tls: tls.clone(),
+                user: database.user,
+                database: database.database,
+                password: database.password,
+                entry: Start::Request,
+                channel_binding: ChannelBinding::Required,
+                limits: rspostgres::Limits::default(),
+                random: Mutex::new(rsauthnz::random::system()),
+            };
+            Pool::new(connector, CONNECTIONS_MAX)
+        });
+        migrate(&store, &journal).await?;
+        Ok(Self::new(store, journal, settings))
+    }
 }
 
 /// A handle of the binding of one store. Its clones are handles of the same store: give each concurrent caller,
@@ -390,6 +464,13 @@ impl<C: Connect> Postgres<C> {
             clock: None,
             stopped: false,
         }
+    }
+
+    /// The handle of another store in the two databases of this one, such as the store of another tenant. Both share the
+    /// pools.
+    #[must_use]
+    pub fn tenant(&self, settings: Settings) -> Self {
+        Self::new(Arc::clone(&self.store), Arc::clone(&self.journal), settings)
     }
 
     /// Replaces the clock of the store database with `clock` in each atomic step, such as the controlled clock of a
