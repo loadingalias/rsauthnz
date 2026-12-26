@@ -132,14 +132,15 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
 
 ## Before production
 
-1. Use an HTTPS origin, such as `https://www.app.example`. Passkeys belong to its host for good. To use them on each subdomain of
-   `app.example`, call `.rp_id("app.example")` from the start.
+1. Use an HTTPS origin, such as `https://www.app.example`. Passkeys belong to its host for good. If you can
+   move the site to another subdomain later, [choose the domain](passkeys.md#choose-the-domain) first.
 2. Replace `Memory` with a store that keeps its records, such as [PostgreSQL](postgresql.md).
 3. Keep the custody on protected storage, and [keep a copy of it](custody.md#the-keys-of-a-site). Without the site secret, the
    site cannot start again.
 4. Put a server in front that limits the connections of a client, and set the
    [limits of the site](admission.md#set-the-limits-of-an-auth).
-5. If only invited people can join, call `.sign_up(SignUp::InvitationOnly)`.
+5. If only invited people can join, make the first account, and then call `.sign_up(SignUp::InvitationOnly)`
+   ([Issue an invitation](accounts.md#issue-an-invitation)).
 
 If the build refuses, [`auth::Error`](../../src/auth/mod.rs) gives the cause and the correction.
 

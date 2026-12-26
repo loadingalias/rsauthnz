@@ -1,149 +1,97 @@
 # Refresh trust with snapshots
 
-`rsauthnz::trust` gives a remote verifier the workload trust of an authority as one signed snapshot. The verifier
-installs the snapshot and refreshes it on a schedule. It then checks each workload credential locally, with no lookup
-for each request. It refuses a credential that a rotation, a recovery, or a revocation before the snapshot ended.
+A verifier with no access to the store of the issuer keeps a signed snapshot of it. The verifier checks each
+[workload credential](workload.md) locally. It refuses a credential that a rotation, a move, or a revocation ended before
+the snapshot. [`rsauthnz::trust`](../../src/trust/mod.rs) gives the operations. rsauthnz starts no task and does no I/O:
+your application fetches the bytes.
 
-An agent snapshot carries one owner's grant and the thumbprint of the enrolled agent key. The authority reads both records and its retired algorithms atomically.
-The signed form is `["rsauthnz.trust.agent.1", authority, issued, owner, agent, member, retired]`.
-The member is `[thumbprint, grant version, grant record]`. A null member withdraws access for that owner and agent.
-Use an authorized delivery path for the grant. Its signature authenticates its contents and the transport protects their privacy.
-[Check a grant offline](portable-core.md#check-a-grant-offline)
-
-A verifier that reads the store of the authority needs no snapshot: `workload::admits` checks the current
-registration ([Verify a credential at the audience](workload.md#verify-a-credential-at-the-audience)).
-
-A `KeySet` gives the same refresh to the JWK set of an outside issuer, such as a SPIFFE trust domain
-([Refresh the key set of an outside issuer](#refresh-the-key-set-of-an-outside-issuer)).
-
-## The model
-
-- A **snapshot** is a `COSE_Sign1` with the tag 18. Its payload is the CBOR array `["rsauthnz.trust.snapshot.2",
-  authority, issued, issuers, workloads, retired]`. `issued` is the time of the issue in nanoseconds since the Unix
-  epoch. Each issuer is its record form, with its current and previous key, its audiences, and its ceiling. Each
-  workload is `[workload, issuer, thumbprint, generation, revoked]`. The thumbprint is the COSE Key Thumbprint of its
-  registered key. The generation and the revoked credentials are those of its registration. `retired` is the record
-  form of the retired set of the authority ([Retire a broken algorithm](algorithm-retirement.md)): `view.retired()`
-  gives it, `view.admits` refuses a credential whose issuer key or `cnf` key has only retired components, and a
-  snapshot whose set retires its own root does not install.
-- The **trust root** signs each snapshot. It is a `custody::Handle`: an SLH-DSA-SHA2-128s root, or a composite key.
-  The protected bucket holds the `alg` of the root, or no `alg` for SLH-DSA, which has no COSE identifier. The header
-  only matches the algorithm of the trusted root: it never selects one. The signed bytes are the `Sig_structure`
-  `["Signature1", ...]`. Thus they never parse as the DER `TBSCertificate` that the same root can sign.
-- The **freshness** of a snapshot comes from its signed time of issue, never from the time of its fetch. A snapshot
-  ends at its issue plus the maximum age.
-- Each **install** is monotonic. A snapshot older than the installed one refuses. Another snapshot with the same time
-  of issue and other bytes refuses too. The same bytes again change nothing.
+For the grant of one agent, see [Check a grant offline](portable-core.md#check-a-grant-offline).
 
 ## Choose the times
 
-`Freshness` holds four times that the host declares. `Profile::new` refuses them with `Error::Freshness` when they
-cannot keep their promises.
+```rust
+let freshness = Freshness::within(Duration::from_secs(605), Duration::from_secs(5));
+```
 
-| Field | Meaning | Rule |
-| --- | --- | --- |
-| `max_age` | The time after its issue at which a snapshot ends. A refresh is due after half of it | Not zero |
-| `uncertainty` | The largest uncertainty bound of a time reading. A reading with a larger bound, or with no bound, refuses | — |
-| `propagation` | The revocation propagation objective: the longest time from the issue of a snapshot to the end of its reuse | At least `max_age` plus `uncertainty` |
-| `retry` | The least time from the start of a fetch to the start of the next one, after a failure or with no answer | Not zero, and at most half of `max_age` |
+The first time is your objective. A revocation reaches each verifier within this time, also when no refresh works. The
+second time is the largest error of your clocks. A check with a less certain clock refuses.
 
-`profile.residual()` is the residual window of offline use: `max_age` plus `uncertainty`. A verifier that gets no new
-snapshot accepts a credential that a revocation ended for at most this time after the issue of its snapshot. The
-authority publishes snapshots more often than half of `max_age`, so that a refresh finds a newer one.
+Here a snapshot ends 10 minutes after its issue, a refresh is due after 5 minutes, and a failed fetch waits for
+10 seconds. Publish more often than a refresh is due, so that each refresh finds a newer snapshot.
 
 ## Publish a snapshot
 
-1. Read the draft from the store of the authority: `Draft::read(&mut store, &authority, &root, now, limits)`. It
-   reads each issuer record and each registration record in pages of range reads. The time of the issue is the
-   earliest time of `now`.
-2. Sign `draft.to_be_signed()` with the root in custody ([Hold keys in custody](custody.md)).
-3. Call `draft.finish(&signature, &mut budget)`. It verifies the signature with the root, and gives the snapshot.
-4. Serve the snapshot at a URL that each verifier fetches. The snapshot carries its own signature, so the transport
-   adds no trust to it.
+```rust
+let draft = Draft::read(&mut store, &authority, &root, now, limits).await?;
+let signature = custody.sign(&root, root.algorithm(), &draft.to_be_signed(), &mut random).await?;
+let snapshot = draft.finish(&signature, &mut SignatureBudget::new(&limits))?;
+```
 
-A workload snapshot admits at most `Limits::keys` issuer keys and `Limits::items` registrations.
-Exceeding either count gives `Error::Limit`. The payload and complete signed message must each fit `Limits::bytes`.
-An encoding limit gives `Error::Cose` with the CBOR limit. Configure the publisher and verifier together.
+Serve the bytes at an address that each verifier reads. The snapshot has its own signature, so a cache or a mirror can
+serve it.
+
+The root is a composite key or an [SLH-DSA key](profiles.md#the-trust-root) in [custody](custody.md). Give its public
+`Handle` to each verifier with the configuration. By default, a snapshot holds at most 64 issuer keys and 1,024 workloads.
+For more, raise the same [limits](../../src/limits/mod.rs) at the publisher and at each verifier.
 
 ## Verify with a snapshot
 
-1. At startup, build `Trust::new(Profile::new(authority, root, freshness, limits)?)`. It has no snapshot, so each
-   view refuses with `Error::Missing` until the first install. `Trust` is `Sync`: share it in an `RwLock`. Each check
-   takes `view` under a read lock, and only `refresh`, `install`, and `fail` take the write lock.
-2. Before each check, or on a timer, call `trust.refresh(now)`. On `Refresh::Fetch(ticket)`, fetch the snapshot with
-   the I/O of the host. Give the bytes to `trust.install(ticket, &bytes, now)`, or the failure to
-   `trust.fail(ticket)`. On `Refresh::Pending` or `Refresh::Fresh`, fetch nothing.
-3. Call `trust.view(now)`. It gives a `View` while the installed snapshot is fresh.
-4. Get the issuer with `view.issuer(&issuer_authority)`, verify the credential with
-   `issuer.profile(&audience, limits)?.verify(credential, now, &mut budget)`, and check it with
-   `view.admits(&verified)`.
-5. End the reuse of the check at `view.end()`, or at the end of the credential when that is earlier.
+At startup, make the trust with `Trust::new(Profile::new(authority, root, freshness, limits)?)`. Then refresh it before a
+check, or on a timer:
 
-One fetch is in flight at a time, so concurrent requests make one fetch. The fetch ends at its install, at its
-failure, or at the retry time after its start. A failed fetch, or a snapshot that refuses, holds the next fetch until
-the retry time after its start. The core starts no task and does no I/O.
+```rust
+if let Refresh::Fetch(ticket) = trust.refresh(clock())? {
+    match fetch(url).await {
+        Ok(bytes) => trust.install(ticket, &bytes, clock())?,
+        Err(_) => trust.fail(ticket),
+    }
+}
+```
 
-The install verifies the signature of the root before it reads the payload. Then it checks the authority, the order,
-and the time of the issue, before it makes a trusted key. A refusal keeps the installed snapshot.
+Only one fetch runs at a time. Another request gets `Refresh::Pending`, and uses the installed snapshot. Check a
+credential with that snapshot:
+
+```rust
+let view = trust.view(clock())?;
+let issuer = view.issuer(&authority).ok_or("the snapshot has no such issuer")?;
+let profile = issuer.profile(&build_api, limits)?;
+let verified = profile.verify(&credential, clock(), &mut SignatureBudget::new(&limits))?;
+view.admits(&verified)?;
+```
+
+Then check the proof of the workload, as [the audience](workload.md#verify-a-credential-at-the-audience) does. Do not use
+the result after `view.end()`.
+
+Share one `Trust` in an `RwLock`. A check needs only the read lock.
+
+A device that restarts with no network can keep its snapshot. Save `trust.checkpoint()` in storage that an attacker cannot
+roll back, before you use a decision. After the restart, `Trust::resume` accepts no older snapshot and no earlier clock.
 
 ## Refresh the key set of an outside issuer
 
-A `KeySet` holds the JWK set of an outside issuer, such as the JWT bundle of a SPIFFE trust domain or the key set of a
-cloud OpenID Connect issuer. [Bootstrap a hosted agent from its workload](agent-enrollment.md#enroll-a-hosted-agent)
-uses it. Its refresh, its one fetch at a time, and its retry are those of a `Trust`. A JWK set has no signature and no
-time of issue, so its age starts at the start of its fetch: the latest time of the reading of `refresh`.
+A cloud or a SPIFFE trust domain publishes its keys as a JWK set. A `KeySet` refreshes it in the same way, for example to
+[enroll a hosted agent](agent-enrollment.md#enroll-a-hosted-agent):
 
-1. Build `KeySet::new(profile, freshness)` with a `jose::Profile` that fixes the algorithm, the kind, the issuer, and
-   the audience of the tokens ([Verify a token](jose.md#verify-a-token)). `freshness` follows the rules of
-   [Choose the times](#choose-the-times), and `KeySet::new` refuses other times with `Error::Freshness`.
-2. Call `keys.refresh(now)`. On `Refresh::Fetch(ticket)`, fetch the set over TLS from the address that you configure
-   for the issuer, never from an address in a token. Give the bytes to `keys.install(ticket, &bytes, now)`, or the
-   failure to `keys.fail(ticket)`.
-3. Call `keys.view(now)`. It gives the profile with the keys of the installed set while the set is fresh.
-4. When a token names a key that the set lacks, such as after a rotation of the keys of the issuer, call
-   `keys.unknown_key(now)`. It gives `Refresh::Fetch(ticket)` unless a fetch started less than `retry` ago, so a flood
-   of such tokens makes at most one fetch in each `retry`. Install the fetch, and check the token again.
+1. Make `KeySet::new(profile, freshness)` with the [profile of its tokens](jose.md#verify-a-token).
+2. Refresh it as above. Fetch over TLS from the address that you configure for the issuer. Never use an address from a
+   token, because the set has no signature.
+3. Verify each token with the profile that `keys.view(now)` gives.
+4. When a token names a key that the set does not have, call `keys.unknown_key(now)`. It gives a fetch, but not more often
+   than the retry time. Then verify the token again.
 
-`install` refuses a set that is not a JWK set within the bounds of `jose::Profile::with_key_set`, or that has no key of
-the algorithm of the profile, with `Error::KeySet`. It refuses a fetch that started `max_age` or more ago with
-`Error::Stale`. A refusal keeps the installed set, and it counts as a failed fetch. `view` refuses with
-`Error::Missing` before the first install, and with `Error::Stale` at or after the end of the set. A key that the
-issuer removes verifies for at most `max_age` plus `uncertainty` after the fetch.
+A key that the issuer removes can verify until the set ends.
 
-## Time readings
+## When a refresh fails
 
-Each operation takes a time reading with a known bound, at most the declared `uncertainty`. The trust keeps the latest
-time that it saw: the earliest time of each reading, and the issue of each installed snapshot. A check uses the latest
-time of its reading, or that kept time when it is later. Thus a wall-clock rollback of the injected time does not make
-an ended snapshot serve again. A snapshot with a time of issue after the check refuses with `Error::Future`.
+A refused snapshot keeps the installed one, and the next fetch waits for the retry time.
 
-## Errors
-
-Each `trust::Error` is a small `Copy` value with no secret.
-
-| `Error` | Cause | Response |
-| --- | --- | --- |
-| `Freshness` | The declared times cannot keep their promises | Correct the configuration |
-| `Time(error)` | The reading has no bound, or a time overflows | Give a reading with a known bound |
-| `Uncertain` | The bound of the reading is larger than `uncertainty` | Give a more certain reading |
-| `Missing` | No snapshot is installed | Refresh |
-| `Stale` | The snapshot is at or after its end | Refresh. Refuse each check until a fresh snapshot installs |
-| `Rollback` | The snapshot is older than the installed one | Keep the installed one. Look for a stale cache |
-| `Inconsistent` | Another snapshot with the time of issue of the installed one, two members with one name, or a registration of an issuer that the snapshot does not hold | Keep the installed one. Report it to the authority |
-| `Future` | The time of issue is after the check | Check the clock of the authority |
-| `Authority` | The snapshot is of another authority | Fetch from the right authority |
-| `Signature` | The root did not sign the snapshot, or its `alg` is not the algorithm of the root | Refuse the snapshot |
-| `Retired(primitive)` | The retired set of the snapshot retires the algorithm of the root | Configure a root of an accepted algorithm |
-| `Cose(error)` | The snapshot is not a `COSE_Sign1` within the limits | Refuse the snapshot |
-| `Form` | The payload or a record is not its form | Refuse the snapshot |
-| `Limit(limit)` | The snapshot or the store is larger than a bound of the limits | Raise the limits on both sides |
-| `Ticket` | The ticket is not the fetch in flight | Drop the answer of the earlier fetch |
-| `KeySet(error)` | The fetched JWK set is not valid within its bounds, or has no key of the algorithm of its profile | Keep the installed set. Check the address of the issuer |
-
-`view.admits` gives the errors of `workload::admits`: `Unregistered`, `Possession`, `Revoked`, and `Retired`.
-`Draft::read` returns `trust::Failure`: `Refused(error)`, or `Store(error)` for a failed read.
-
-The cost class of `Trust::install` and `Draft::read` is `Verify` ([Admit rsauthnz work](admission.md)). Each makes one
-signature check of the root, and one trusted key for each issuer key. The cost class of `KeySet::install` is `Verify`:
-one trusted key for each key of the algorithm. The cost class of `refresh`, `fail`, `view`, `view.admits`,
-`Profile::new`, and `KeySet::new` is `Parse`.
+| `trust::Error` | Do this |
+| --- | --- |
+| `Missing`, `Stale` | Refuse the check. Find why no fetch works |
+| `Time`, `Uncertain` | Correct the clock of the verifier |
+| `Rollback`, `Inconsistent` | Find the old cache, or the second publisher |
+| `Future` | Correct the clock of the publisher |
+| `Signature`, `Authority`, `Cose`, `Form` | Correct the address, or the root of the verifier |
+| `Limit` | Raise the limits at the publisher and at the verifier |
+| `Retired` | Configure a root of an [accepted algorithm](algorithm-retirement.md) |
+| `KeySet` | Correct the address of the issuer, or the algorithm of the profile |

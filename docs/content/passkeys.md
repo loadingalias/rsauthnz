@@ -45,7 +45,7 @@ After a change of the ID, no earlier passkey works, and the site finds no earlie
 | `refuse` for each person | The page is at another origin than the builder names, or it runs in a frame of another site | Open the page at the exact origin, with its scheme and port |
 | `refuse` for one passkey at a sign-in | The site does not know the passkey. A [recovery](recovery.md) ended it, or you use another store | The person signs in with another passkey, and deletes this one in the password manager |
 | `refuse` with the type [`name-taken`](problems.md) | Another account has the name | The person selects another name |
-| `restart` | The person took more than 5 minutes, or the server restarted | Start again |
+| `restart` | The person took more than 5 minutes | Start again |
 | `forget` | The person [removed this passkey](accounts.md#remove-a-passkey) | Sign in with another passkey. The password manager forgets this one |
 | `DOMException` `NotAllowedError` | The person cancelled, or the browser stopped the prompt | Let the person try again |
 | `DOMException` `InvalidStateError` | The password manager has a passkey of this account | Call `signIn()` |
