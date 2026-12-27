@@ -17,7 +17,7 @@ rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
 # The JSON of the bodies and the answers of the route set, and the base64url of a session key.
 rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json"] }
 # The generator of each signature of a backend, which its custody takes.
-rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng"] }
+rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng"] }
 
 [dev-dependencies]
 # The file custody of the site secret of the route tests.
@@ -29,7 +29,7 @@ rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conform
 rsauthnz-policy = { version = "=0.1.0-alpha.1", path = "../rsauthnz-policy" }
 # The composite keys of the issuer and of the agent, which sign in place of custody in the signature tests, and the keys
 # of the test authenticator of the route tests.
-rscrypto = { version = "=0.15.0", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
+rscrypto = { version = "=0.16.1", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 
 [lints]
 workspace = true

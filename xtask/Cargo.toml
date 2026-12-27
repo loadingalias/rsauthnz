@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 # The SHA-256 of the evidence digest. rscrypto is the only source of hashes.
-rscrypto = { version = "=0.15.0", default-features = false, features = ["sha2"] }
+rscrypto = { version = "=0.16.1", default-features = false, features = ["sha2"] }
 
 [lints]
 workspace = true

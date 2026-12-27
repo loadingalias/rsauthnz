@@ -284,13 +284,7 @@ fn rsasync_binding(version: u32) {
             client.close().await.expect("a clean close");
             served
         });
-        match task {
-            Ok(task) => match task.join().await {
-                rsasync::task::Outcome::Completed(served) => Some(served),
-                _ => None,
-            },
-            Err(_) => None,
-        }
+        task.expect("a movable task").await
     });
     let completed = served.expect("the root of the runtime");
     assert_eq!(completed.expect("the movable task completed"), Ok(2));

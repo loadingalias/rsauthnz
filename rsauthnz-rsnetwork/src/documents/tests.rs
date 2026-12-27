@@ -266,7 +266,7 @@ fn dns_rebinding_cannot_redirect_the_connection_to_loopback() {
 #[test]
 fn a_movable_rsasync_fetch_reads_a_complete_chunked_document() {
     use rsasync::runtime::{ReceiveBuffers, Runtime};
-    use rsasync::task::{Outcome, spawn_movable};
+    use rsasync::task::spawn_movable;
 
     let buffers = ReceiveBuffers::new(NonZeroU32::new(16).expect("slots"), Layout::new::<[u8; 17 * 1024]>());
     let runtime = Runtime::builder()
@@ -290,9 +290,9 @@ fn a_movable_rsasync_fetch_reads_a_complete_chunked_document() {
                     .await
             })
             .expect("spawn");
-            task.join().await
+            task.await
         })
         .expect("root");
     server.join().expect("chunked answer");
-    assert_matches!(result, Outcome::Completed(Some(body)) if body.bytes == BODY.as_bytes() && body.max_age.is_none());
+    assert_matches!(result, Ok(Some(body)) if body.bytes == BODY.as_bytes() && body.max_age.is_none());
 }

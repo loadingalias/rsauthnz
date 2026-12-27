@@ -24,7 +24,7 @@ rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres" }
 # The test authenticator reads and writes JSON and base64url.
 rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json"] }
 # The primitives of the floors, the keys of the fixtures, and the seeded random generator.
-rscrypto = { version = "=0.15.0", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ecdsa-p256", "os-entropy", "rsa", "sha2"] }
+rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ecdsa-p256", "os-entropy", "rsa", "sha2"] }
 
 [lints]
 workspace = true
