@@ -766,6 +766,66 @@ fn a_peer_retires_a_stalled_turn_after_its_patience_and_the_stalled_change_refus
     assert!(harness.holds(&a1p));
 }
 
+/// A snapshot can hold the turn of a change that commits after it. The journal decides that change, so a restore ends the
+/// turn with no void. A later restore from an earlier snapshot then still applies the change.
+#[test]
+fn a_restore_ends_each_turn_of_its_snapshot_and_keeps_the_change_that_held_it() {
+    let mut harness = Harness::serving(true);
+    let a1p = key(Kind::Credential, "a1p");
+    let earlier = harness.double.records.clone();
+    harness.submit(proposal("u-1", &[&a1p], &[]), plan(&passkeys(), &[]));
+    harness.run_until(|event| matches!(event, Event::Append(..)), |_| None);
+    let held = harness.double.records.clone();
+    harness.run(|_| None);
+    assert!(!harness.holds(&a1p), "the unlink committed");
+
+    let long = after(super::TURN_PATIENCE.as_secs() + 5);
+    for (name, records) in [("the snapshot with the turn", held), ("the earlier snapshot", earlier)] {
+        harness.double.records = records;
+        harness.driver.restore(long).unwrap();
+        harness.run(|_| None);
+        assert_eq!(harness.driver.status(), Status::Serving, "{name}");
+        assert!(!harness.holds(&a1p), "{name}: an unlinked passkey serves again");
+    }
+}
+
+/// After a restore, a missing outcome record is unknown. So a driver that lost the reply of a revocation writes no void
+/// for it at a start in a later instance, and a later restore from the same snapshot still ends the grant.
+#[test]
+fn a_restore_after_a_lost_reply_keeps_the_revocation() {
+    let g1 = key(Kind::Grant, "g-1");
+    for restorer in ["the same driver", "a peer"] {
+        let mut harness = Harness::serving(true);
+        let made = harness.driver.allocate().unwrap();
+        harness.submit(grant("g-1", made), Plan::default());
+        harness.run(|_| None);
+        let snapshot = harness.double.records.clone();
+        assert!(harness.holds(&g1));
+        harness.submit(revocation("r-1", made), Plan::default());
+        harness.run(once(committed("r-1"), Fault::Lost));
+        assert!(!harness.holds(&g1), "the revocation committed");
+
+        harness.double.records.clone_from(&snapshot);
+        if restorer == "a peer" {
+            let mut peer = peer(2);
+            peer.restore(after(10)).unwrap();
+            drive(&mut peer, &mut harness.double);
+            assert_eq!(peer.status(), Status::Serving);
+            harness.driver.start(after(20));
+        } else {
+            harness.driver.restore(after(20)).unwrap();
+        }
+        harness.run(|_| None);
+        assert_eq!(harness.driver.status(), Status::Serving, "{restorer}");
+        assert!(!harness.holds(&g1), "{restorer}: the first restore");
+
+        harness.double.records = snapshot;
+        harness.driver.restore(after(30)).unwrap();
+        harness.run(|_| None);
+        assert!(!harness.holds(&g1), "{restorer}: a revoked grant serves again");
+    }
+}
+
 /// Recovery after a lost reply closes an operation that did not commit, in the same commit check as the original. The
 /// original then refuses at its commit, and recovery answers that a fresh attempt is safe.
 #[test]

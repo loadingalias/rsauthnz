@@ -291,7 +291,7 @@ impl Settling {
                     Some(abandoned) => {
                         let phase = match &abandoned.turn {
                             Some(turn) => SettlePhase::Turn(Gathering::new(turn.keys.first().cloned())),
-                            None if abandoned.end => {
+                            None if abandoned.end == Some(core.instance) => {
                                 SettlePhase::Outcome(Gathering::new([outcome_key(&abandoned.operation)]))
                             }
                             None => SettlePhase::Next,

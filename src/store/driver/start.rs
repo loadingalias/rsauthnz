@@ -8,12 +8,13 @@ use core::time::Duration;
 
 use super::help::{Reserving, Settling};
 use super::{
-    Committing, Core, Effect, Error, Fetching, Gathering, Output, Owed, Pending, Refreshing, Scanning, Settled, Status,
-    Writing, record, release, written,
+    Committing, Core, Effect, Error, Fetching, Gathering, Listing, Output, Owed, Pending, Refreshing, Scanning,
+    Settled, Status, Writing, record, release, written,
 };
 use crate::event::Type;
+use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Body, History, Mark, Reads};
-use crate::store::{Commit, Expiry, Instance, Kind, Sequence, ended_key};
+use crate::store::{Commit, Expiry, Instance, Kind, Record, Sequence, ended_key, prefix};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
 
 /// The most pages of candidates in a row whose removal removes no record, while a restore ends the pending records of a
@@ -72,7 +73,9 @@ enum StartPhase {
     Reads(Fetching),
     /// The mark record with the completions that the restore owes, before the restore applies anything.
     Record(Committing),
-    /// The facts and anchors of a restore.
+    /// The owner turns that the snapshot of a restore holds.
+    Turns(Listing),
+    /// The end of those turns, and the facts and anchors of a restore.
     Apply(Committing),
     /// The end of the pending records of the kinds that pay for no anchor.
     Ends(Ending),
@@ -154,6 +157,7 @@ impl Start {
             StartPhase::Journal(refreshing) => refreshing.effect(core),
             StartPhase::Intents(scanning) => scanning.effect(),
             StartPhase::Reads(reading) | StartPhase::Recheck(reading) => reading.effect(),
+            StartPhase::Turns(listing) => listing.effect(),
             StartPhase::Record(committing)
             | StartPhase::Apply(committing)
             | StartPhase::Release(committing)
@@ -241,6 +245,7 @@ impl Start {
             StartPhase::Journal(refreshing) => refreshing.give(core, output),
             StartPhase::Intents(scanning) => scanning.give(core.limits, output),
             StartPhase::Reads(reading) | StartPhase::Recheck(reading) => reading.give(output),
+            StartPhase::Turns(listing) => listing.give(output),
             StartPhase::Record(committing)
             | StartPhase::Apply(committing)
             | StartPhase::Release(committing)
@@ -325,7 +330,8 @@ impl Start {
                     self.floor = reading.floor;
                     self.prepare(core)?
                 }
-                StartPhase::Record(_) => StartPhase::Apply(Committing::new(self.apply(core)?)),
+                StartPhase::Record(_) => Self::turns(),
+                StartPhase::Turns(listing) => StartPhase::Apply(Committing::new(self.apply(core, &listing.records)?)),
                 StartPhase::Apply(_) => StartPhase::Ends(Ending {
                     kinds: self
                         .activation
@@ -403,7 +409,7 @@ impl Start {
         let owed = owed.collect();
         self.activation = Some(activation);
         if !restores {
-            return Ok(StartPhase::Apply(Committing::new(self.apply(core)?)));
+            return Ok(Self::turns());
         }
         core.record.restore = Some(core.instance);
         core.record.owed = owed;
@@ -430,22 +436,35 @@ impl Start {
         Fetching::new(keys, operations)
     }
 
-    /// End each record at or below its fact. Raise the dead-version record of each key whose end writes one. Restore
-    /// each anchor from its creation entry. A second run reads each affected key and applies the changes that remain.
-    fn apply(&self, core: &mut Core) -> Result<VecDeque<Proposal>, Error> {
+    /// The read of the turns of the snapshot, before a restore applies its decision.
+    fn turns() -> StartPhase {
+        StartPhase::Turns(Listing::new(prefix(Kind::Turn, &[])))
+    }
+
+    /// End each turn of `turns`, and each record at or below its fact. Raise the dead-version record of each key whose
+    /// end writes one. Restore each anchor from its creation entry. A second run reads each affected key and applies the
+    /// changes that remain.
+    ///
+    /// The journal decides each change that held a turn at the snapshot, and this activation fenced its server. A turn
+    /// that stays would let a peer retire it later, and the void of a change that committed takes its facts out of the
+    /// journal.
+    fn apply(&self, core: &mut Core, turns: &[(Key, Record)]) -> Result<VecDeque<Proposal>, Error> {
         let activation = self.activation.as_ref().ok_or(Error::Record)?;
         let records = &self.reads.records;
+        let end = |key: &Key, version: &AuthorityVersion| {
+            (
+                Dependency::Version(key.clone(), version.clone()),
+                Change::End(key.clone()),
+            )
+        };
         let mut ended = BTreeSet::new();
-        let mut facts = Vec::new();
+        let mut ends: Vec<_> = turns.iter().map(|(key, turn)| end(key, &turn.version)).collect();
         for fact in &activation.facts {
             if let Some(Some(version)) = records.get(&fact.key)
                 && version.compare(&fact.version).map_err(|_| Error::Record)? != core::cmp::Ordering::Greater
             {
                 ended.insert(&fact.key);
-                facts.push((
-                    Dependency::Version(fact.key.clone(), version.clone()),
-                    Change::End(fact.key.clone()),
-                ));
+                ends.push(end(&fact.key, version));
             }
         }
         let mut anchors = Vec::new();
@@ -483,7 +502,7 @@ impl Start {
             }
             proposals.push_back(proposal);
         }
-        for changes in [facts, anchors] {
+        for changes in [ends, anchors] {
             for chunk in changes.chunks(core.limits.dependencies.max(1)) {
                 let mut proposal = record::proposal(core.operation(), record::RESTORE, core.now, core.limits);
                 for (read, change) in chunk {

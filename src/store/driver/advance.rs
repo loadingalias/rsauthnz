@@ -121,7 +121,7 @@ impl Advance {
                             Self::Settle(Box::new(Settling::new([Abandoned {
                                 operation,
                                 turn: None,
-                                end: true,
+                                end: Some(core.instance),
                             }])))
                         }
                         Some((operation, ..)) => {

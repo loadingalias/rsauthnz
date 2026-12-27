@@ -13,7 +13,7 @@ use super::{
 };
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Anchor, Body, Entries, Mark};
-use crate::store::{Commit, Kind, Sequence, ended_key, intent_records, outcome_of};
+use crate::store::{Commit, Instance, Kind, Sequence, ended_key, intent_records, outcome_of};
 use crate::transition::{self, Change, Dependency, Effect as Call, Intent, Key, Operation, Outcome, Proposal};
 
 /// A submitted commit.
@@ -199,11 +199,11 @@ impl Submitted {
         })
     }
 
-    /// The work of the commit that the next start settles after a crash, or `None` when it left none.
-    pub(super) fn abandoned(&self) -> Option<Abandoned> {
+    /// The work of the commit in `instance` that the next start settles after a crash, or `None` when it left none.
+    pub(super) fn abandoned(&self, instance: Instance) -> Option<Abandoned> {
         let turn = self.turn.clone().filter(|_| self.reserving);
-        let end = self.ending && self.answer.is_none() && turn.is_none();
-        (turn.is_some() || end).then(|| Abandoned {
+        let end = (self.ending && self.answer.is_none() && turn.is_none()).then_some(instance);
+        (turn.is_some() || end.is_some()).then(|| Abandoned {
             operation: self.operation.id.clone(),
             turn,
             end,

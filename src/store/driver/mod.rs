@@ -41,7 +41,10 @@
 //! start resumes cleanup and completion.
 //!
 //! After a restore of a snapshot, call [`Driver::restore`], never [`Driver::start`]: a start voids the entries that a
-//! restore applies. A start refuses with [`Error::Restored`] when the journal shows a commit that the store lost: a
+//! restore applies. After a restore, a missing outcome record is unknown, so no void follows from it: a restore ends each
+//! turn of its snapshot, and a driver settles the work that a crash cut only in the instance of that work.
+//!
+//! A start refuses with [`Error::Restored`] when the journal shows a commit that the store lost: a
 //! later write of the mark record, whose number a floor entry of [`Kind::Mark`] records after each write, or the
 //! creation entry of an anchor with no end that the store lacks. A crash loses no commit, so it gives no refusal.
 //!
@@ -535,8 +538,9 @@ struct Abandoned {
     operation: OperationId,
     /// The turn of the anchor change, when its reservation can have landed.
     turn: Option<turn::Turn>,
-    /// Whether its end entry can be in the journal.
-    end: bool,
+    /// The instance of its end entry, when that entry can be in the journal. The activation of a later instance decides
+    /// the entry, and after a restore the outcome record can be missing although the operation committed.
+    end: Option<Instance>,
 }
 
 /// The state of the driver that its operations share.
@@ -1132,7 +1136,7 @@ impl Driver {
         if let Some(job) = self.job.take() {
             let answer = match job.work {
                 Work::Commit(commit) => {
-                    if let Some(abandoned) = commit.abandoned() {
+                    if let Some(abandoned) = commit.abandoned(self.core.instance) {
                         self.core.abandoned.push(abandoned);
                     }
                     Some(Answer::Outcome(
