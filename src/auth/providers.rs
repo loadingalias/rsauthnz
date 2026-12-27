@@ -837,7 +837,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         (now.latest().map_err(oidc::Error::Time)? < logout.end).ok_or(oidc::Error::Logout)?;
         let (store, driver, random) = slot.parts();
         let replay = Kind::Replay.key(&logout.replay)?;
-        // The progress key has no family suffix. A journaled end prevents restore from reopening completed work.
+        // The progress key has no family suffix. A restore ends the progress with the sessions, and its replay floor then
+        // refuses the token.
         let pending = Kind::ProviderSession.key(&logout.replay)?;
         let floor = store::floor_key();
         let [used, progress, current] = store

@@ -91,6 +91,7 @@ A session also ends in these cases:
 - The account [recovers](recovery.md) or is [erased](accounts.md#erase-an-account).
 - The site [retires the algorithm](algorithm-retirement.md) of its sign-in.
 - The [identity provider](provider-sign-in.md#sign-out-with-a-provider) sends a sign-out.
+- An operator [restores the store](restore.md). A [move](export.md) to another store ends no session.
 - A request has an old cookie after the grace time. Two holders then have the session, and one can be a thief, so it ends for
   both. A browser that lost the response of a renewal looks the same. The person signs in again.
 

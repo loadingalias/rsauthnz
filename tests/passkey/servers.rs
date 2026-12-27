@@ -4,7 +4,7 @@ use rsauthnz::account::{FRESH_MAX, Fresh};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::Error;
-use rsauthnz::session::{Check, Issued, Revoker};
+use rsauthnz::session::{Check, Issued};
 use rsauthnz::store::driver::{Answer, Driver, Effect, Plan, Status, Ticket};
 use rsauthnz::store::{Profile, Store as _};
 use rsauthnz::transition::{self, Outcome, Proposal};
@@ -176,23 +176,17 @@ fn two_servers_that_race_to_remove_the_two_passkeys_of_an_account_leave_one() {
 }
 
 #[test]
-fn a_restore_keeps_an_acknowledged_revocation_and_an_acknowledged_passkey_of_either_server() {
+fn a_restore_keeps_the_acknowledged_removal_of_one_server_and_the_acknowledged_passkey_of_the_other() {
     let mut site = Site::new();
     let first = site.register(Algorithm::Ed25519, -8, 1, 0);
+    let lost = site.add(&first, Algorithm::Es256, -7, 3);
     let mut second = site.node.peer(36);
-    let issued = session(&mut site, &first, 11);
     let snapshot = site.node.memory.snapshot();
 
-    // The second server adds a passkey, and the first one revokes the session. Each commit is acknowledged.
+    // The second server adds a passkey, and the first one removes another one. Each commit is acknowledged.
     let added = through(&mut site, &mut second, |site| site.add(&first, Algorithm::Es256, -7, 2));
-    let access = match ready(site.sessions.check(&mut site.node.memory, issued.identifier(), at(20))) {
-        Ok(Check::Active(access)) => access,
-        other => panic!("the session does not serve: {other:?}"),
-    };
-    let (proposal, plan) = site
-        .sessions
-        .revoke(access.session(), Revoker::Own(&access), &[], at(20), &mut site.random)
-        .expect("a revocation");
+    let fresh = site.fresh(&first);
+    let (proposal, plan) = site.remove(&fresh, &lost, at(20)).expect("a removal");
     assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
 
     // The store comes back from the snapshot before both commits, and the first server restores it.
@@ -204,10 +198,9 @@ fn a_restore_keeps_an_acknowledged_revocation_and_an_acknowledged_passkey_of_eit
         site.credential(&added).is_some(),
         "the restore lost an acknowledged passkey"
     );
-    let check = ready(site.sessions.check(&mut site.node.memory, issued.identifier(), at(21)));
     assert!(
-        !matches!(check, Ok(Check::Active(_))),
-        "the restore lost an acknowledged revocation"
+        site.credential(&lost).is_none(),
+        "the restore lost an acknowledged removal"
     );
 
     // The new instance fences the second server. It joins the restored store with a start, and serves.

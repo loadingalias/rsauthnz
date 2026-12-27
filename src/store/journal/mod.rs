@@ -227,7 +227,7 @@ pub struct End {
 
 /// A monotone fact: each version of the record `key` at or below `version` is dead. It records an end of a record
 /// (a consumed one-use value, a revocation, a removal) at the version that the commit read, or the death of the
-/// version that a write replaced, such as a session generation or a grant revision.
+/// version that a write replaced, such as a grant revision.
 ///
 /// Both fact forms of the design map to it. A dead version at or below a value is the `dead` of a `renew` in the
 /// model. A consumed or ended identity is an anchor that `Ends` ends (`unlink`, `recover`), the `revoked` line of a
@@ -366,7 +366,7 @@ impl Role {
 /// An allocation floor: no value of the counter of `kind` above `value` committed before a later floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Floor {
-    /// The kind of the records whose values come from the counter, such as session generations.
+    /// The kind of the records whose values come from the counter, such as grant revisions.
     pub kind: Kind,
     /// The highest value that a commit can allocate.
     pub value: u64,

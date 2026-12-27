@@ -25,8 +25,8 @@ leaves the others serving.
 
 - **A start** reads the state of the store and the new journal entries. It appends and syncs one entry, and then moves
   the mark of the journal. [PostgreSQL](postgresql.md#serve-many-tenants) gives the round trips.
-- **A sign-in, and the use of an approval**, cost one commit, as with one server.
-- **A revocation, a renewal, and a grant change** add one journal entry and one sync.
+- **A sign-in, a renewal or an end of a session, and the use of an approval** cost one commit, as with one server.
+- **A revocation of a grant, an agent, or a CLI, and a grant change** add one journal entry and one sync.
 - **A change of the sign-in methods** makes three commits and up to two journal entries, each with a sync.
 
 ## Recover a lost reply without `Auth`

@@ -15,7 +15,7 @@
 //!    each sealed key of [`Checked::sealed`] in the custody of the destination, before its start.
 //! 4. [`Driver::import`] activates the destination only with the [`Checked`] value of a whole stream. The activation is
 //!    a restore: the counters continue above their floors, each pending ceremony ends, and a missing or gapped journal
-//!    refuses.
+//!    refuses. Each browser session stays, because the stream has each commit of the source.
 //!
 //! The store holds digests and public keys, never a secret. The keys and secrets stay in custody: [`Custody::seal`]
 //! seals each one to the [`Recipient`](crate::custody::Recipient) of the destination custody, which the operator carries
@@ -280,7 +280,7 @@ pub enum Error {
     /// The journal after the low-water mark has a gap, does not reach back to the mark, or has an entry that changed.
     /// Repair the journal of the source, or refuse the stream.
     Journal(journal::Error),
-    /// The journal has more than [`driver::JOURNAL_ENTRIES_MAX`] entries after the mark. Move the mark of the source
+    /// The journal has more than [`driver::RESTORE_ENTRIES_MAX`] entries after the mark. Move the mark of the source
     /// first ([`driver::Driver::advance`]).
     Long,
     /// An item of the stream has no valid form, is out of order, or follows the manifest. Refuse the stream.
@@ -693,7 +693,7 @@ impl Exporter {
             (Read::Journal, Output::Journal(page)) if page.is_empty() => self.read = Read::Check,
             (Read::Journal, Output::Journal(page)) => {
                 let count = self.journal.count.saturating_add(page.len() as u64);
-                (count <= driver::JOURNAL_ENTRIES_MAX as u64).ok_or(Error::Long)?;
+                (count <= driver::RESTORE_ENTRIES_MAX as u64).ok_or(Error::Long)?;
                 // One page at a time: a history of the page checks each sequence and link from the last head.
                 let mut history = History::new(self.head);
                 history.extend(&page, self.limits).map_err(Error::Journal)?;
@@ -1092,7 +1092,7 @@ impl Importer {
         };
         let expected = Sequence(self.head.sequence.0.checked_add(1).ok_or(Error::Form)?);
         (Sequence(*sequence) == expected).ok_or(Error::Journal(journal::Error::Missing(expected)))?;
-        (self.journal.count < driver::JOURNAL_ENTRIES_MAX as u64).ok_or(Error::Long)?;
+        (self.journal.count < driver::RESTORE_ENTRIES_MAX as u64).ok_or(Error::Long)?;
         (data.len() <= self.limits.bytes).ok_or(Error::RecordBytes)?;
         self.journal.add(item);
         self.head = Mark::of(expected, data);

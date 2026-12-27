@@ -8,15 +8,15 @@ use rsauthnz::cbor::{self, Value};
 use rsauthnz::export::{self, Checked, Error, Exporter, Form, Importer, Report as Counts, form, install};
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{self, RelyingParty};
-use rsauthnz::store::driver::{self, Lookup, Stamp, Status, execute};
+use rsauthnz::store::driver::{self, Effect, Lookup, Stamp, Status, execute};
 use rsauthnz::store::{Import, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::Key;
 
 use super::bootstrap::Keys;
 use super::{
-    Build, Checked as Check, EFFECTS_MAX, Failure, PAGE, Plan, Report, Run, Subject, authority, ensure, failed, key,
-    now, seed,
+    Build, Checked as Check, EFFECTS_MAX, Failure, Next, PAGE, Plan, Report, Run, Subject, authority, ensure, failed,
+    key, now, seed,
 };
 
 /// A case of an authority export ([`moves`]).
@@ -27,6 +27,9 @@ pub enum Move {
     /// Each counter continues above each value of the source, a lookup finds a commit of the source, and the report of
     /// the import is the report of the export. Property: `NoCounterReuse`.
     RoundTrip,
+    /// After a crash at each write of the activation, a start refuses with [`driver::Error::Closed`], or it serves the
+    /// destination with each record of [`Self::RoundTrip`], so also with each session.
+    Crash,
     /// After the cut-over ([`driver::Driver::cut_over`]), the source refuses a request and the start of a peer with
     /// [`driver::Error::Closed`]. A reopen serves it again, and the peer then joins.
     Closed,
@@ -58,8 +61,9 @@ pub enum Move {
 
 impl Move {
     /// Each case, in the order of [`moves`].
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::RoundTrip,
+        Self::Crash,
         Self::Closed,
         Self::Site,
         Self::Key,
@@ -86,7 +90,22 @@ impl Move {
             )
         };
         match self {
-            Self::RoundTrip => round_trip(exported, binding).await,
+            Self::RoundTrip => {
+                let checked = whole(&mut binding, &exported).await?;
+                let destination = activate(binding, &checked).await?;
+                arrived(exported, destination, &checked).await
+            }
+            Self::Crash => {
+                for writes in 0..EFFECTS_MAX {
+                    let mut binding = make();
+                    let checked = whole(&mut binding, &exported).await?;
+                    crash(binding.clone(), &checked, writes).await?;
+                    if let Some(destination) = restarted(binding).await? {
+                        return arrived(exported, destination, &checked).await;
+                    }
+                }
+                Err("no start served after a whole activation".into())
+            }
             Self::Closed => closed(exported).await,
             Self::Site | Self::Key => {
                 let (site, fingerprint) = match self {
@@ -96,9 +115,7 @@ impl Move {
                 let found = import(&mut binding, items, site, fingerprint, later()).await?;
                 let expected = if self == Self::Site { Error::Site } else { Error::Key };
                 ensure(found.err() == Some(expected), "the import took the header")?;
-                let checked = import(&mut binding, items, RP_ID, pin(), later())
-                    .await?
-                    .map_err(|error| format!("the whole stream refused after a refused header: {error}"))?;
+                let checked = whole(&mut binding, &exported).await?;
                 activate(binding, &checked).await.map(drop)
             }
             Self::Signature => {
@@ -363,25 +380,64 @@ async fn import<D: Import>(
     Ok(importer.finish(at))
 }
 
-/// A driver on `binding` that activated the import of `checked`.
-async fn activate<D: Subject>(binding: D, checked: &Checked) -> Result<Run<D>, String> {
+/// The import of the whole stream of `exported` into `binding`.
+async fn whole<S, D: Import>(binding: &mut D, exported: &Exported<S>) -> Result<Checked, String> {
+    import(binding, &exported.items, RP_ID, pin(), later())
+        .await?
+        .map_err(|error| format!("the import refused the whole stream: {error}"))
+}
+
+/// A driver on `binding` before the first effect of the activation of `checked`.
+fn activation<D: Subject>(binding: D, checked: &Checked) -> Result<Run<D>, String> {
     let mut run = Run::new(binding)?;
     run.driver
         .import(checked, later())
         .map_err(|error| format!("the driver refused the import: {error}"))?;
+    Ok(run)
+}
+
+/// A driver on `binding` that activated the import of `checked`.
+async fn activate<D: Subject>(binding: D, checked: &Checked) -> Result<Run<D>, String> {
+    let mut run = activation(binding, checked)?;
     run.settle().await?;
     run.serving()?;
     Ok(run)
 }
 
-/// Checks that a start of a driver on `binding` refuses: the import wrote its closed mark record, and no activation
-/// opened it.
-async fn inactive<D: Subject>(binding: D) -> Check {
+/// The activation of `checked` on `binding`, cut before the write after its first `writes` writes.
+async fn crash<D: Subject>(binding: D, checked: &Checked, mut writes: usize) -> Check {
+    activation(binding, checked)?
+        .steps(|effect| {
+            let write = matches!(
+                effect,
+                Effect::Start(_) | Effect::Commit(..) | Effect::Remove(..) | Effect::Append(..) | Effect::Sync(_)
+            );
+            if write && writes == 0 {
+                return Next::Stop;
+            }
+            writes -= usize::from(write);
+            Next::Run(None)
+        })
+        .await
+}
+
+/// A driver that started on `binding`, or `None` when the start refuses with [`driver::Error::Closed`].
+async fn restarted<D: Subject>(binding: D) -> Result<Option<Run<D>>, String> {
     let mut run = Run::new(binding)?;
     run.driver.start(later());
     run.settle().await?;
+    match run.driver.status() {
+        Status::Refused(driver::Error::Closed) => Ok(None),
+        Status::Serving => Ok(Some(run)),
+        status => Err(format!("a start of the destination gave {status:?}")),
+    }
+}
+
+/// Checks that a start of a driver on `binding` refuses: the import wrote its closed mark record, and no activation
+/// opened it.
+async fn inactive<D: Subject>(binding: D) -> Check {
     ensure(
-        run.driver.status() == Status::Refused(driver::Error::Closed),
+        restarted(binding).await?.is_none(),
         "a start serves a destination that no activation opened",
     )
 }
@@ -407,15 +463,16 @@ pub(super) async fn records<S: Store>(
     Err(format!("a kind has more than {} pages", EFFECTS_MAX))
 }
 
-async fn round_trip<S: Subject, D: Subject + Import>(mut exported: Exported<S>, mut binding: D) -> Check {
-    let checked = import(&mut binding, &exported.items, RP_ID, pin(), later())
-        .await?
-        .map_err(|error| format!("the import refused the stream: {error}"))?;
+/// Checks that `destination` holds each record of the source of `exported`, and continues its counters and its commits.
+async fn arrived<S: Subject, D: Subject>(
+    mut exported: Exported<S>,
+    mut destination: Run<D>,
+    checked: &Checked,
+) -> Check {
     ensure(
         *checked.report() == exported.counts,
         "the report of the import is not the report of the export",
     )?;
-    let mut destination = activate(binding, &checked).await?;
     ensure(
         checked.report().records.contains(&(Kind::ProviderSession, 2)),
         "the move must keep both provider session indexes",

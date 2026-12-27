@@ -70,16 +70,17 @@ cargo xtask test -p storage-binding
 It needs a Unix file system and one process. A start reads the whole log, and drops the frames after the first one that is
 incomplete or has a wrong checksum.
 
-The journal costs one sync for each entry. This program measures it on the disk of a directory:
+Each commit and each journal entry costs one sync. This program measures them on the disk of a directory:
 
 ```sh
 cargo run --locked --release -p storage-binding --example journal_cost -- "$HOME"
 ```
 
-| Commit | Entries | Median time |
-| --- | ---: | ---: |
-| Sign-in, use of an approval | 0 | 2.9 ms |
-| Revocation, session renewal, grant change, removal of a passkey | 1 | 6.0 ms |
-| New passkey | 2 | 9.0 ms |
+| Transition | Commits | Entries | Median time |
+| --- | ---: | ---: | ---: |
+| Sign-in, renewal or end of a session, use of an approval | 1 | 0 | 3.3 ms |
+| Revocation or change of a grant | 1 | 1 | 6.8 ms |
+| Removal of a passkey | 3 | 1 | 13.5 ms |
+| New passkey | 3 | 2 | 16.8 ms |
 
-This is the result of 2026-11-19 on an EC2 c8i.xlarge with ext4 on EBS.
+This is the result of 2026-12-27 on an EC2 c8i.4xlarge with ext4 on EBS.

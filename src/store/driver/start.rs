@@ -17,9 +17,9 @@ use crate::store::journal::{self, Body, History, Mark, Reads};
 use crate::store::{Commit, Expiry, Instance, Kind, Record, Sequence, ended_key, prefix};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
 
-/// The most pages of candidates in a row whose removal removes no record, while a restore ends the pending records of a
-/// kind. Such a page holds only records that a removal already removed, so the index of the binding lags. Past this
-/// limit, the start refuses with [`Error::Binding`], and a later start resumes the restore.
+/// The most pages of candidates in a row whose removal removes no record, while a restore ends the records of a kind.
+/// Such a page holds only records that a removal already removed, so the index of the binding lags. Past this limit, the
+/// start refuses with [`Error::Binding`], and a later start resumes the restore.
 const STALE_PAGES: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +77,7 @@ enum StartPhase {
     Turns(Listing),
     /// The end of those turns, and the facts and anchors of a restore.
     Apply(Committing),
-    /// The end of the pending records of the kinds that pay for no anchor.
+    /// The end of each record of the kinds that lapse at a restore.
     Ends(Ending),
     /// The completions that the restore owes.
     Complete(VecDeque<Proposal>),
@@ -98,8 +98,8 @@ enum StartPhase {
     Done,
 }
 
-/// The end of the pending records of the kinds that pay for no anchor: a page of candidates of the first kind, then
-/// their removal, until the kind gives no candidate.
+/// The end of each record of some kinds: a page of candidates of the first kind, then their removal, until the kind gives
+/// no candidate.
 #[derive(Debug)]
 struct Ending {
     kinds: VecDeque<Kind>,
@@ -143,6 +143,11 @@ impl Start {
             activation: None,
             floor: None,
         }
+    }
+
+    /// Whether the start activates an import.
+    const fn imports(&self) -> bool {
+        matches!(self.begin, Begin::Import { .. })
     }
 
     pub(super) fn effect<'a>(&'a self, core: &'a Core) -> Option<Effect<'a>> {
@@ -214,15 +219,13 @@ impl Start {
                     Some(record) => record::State::read(&record, core.limits).ok_or(Error::Record)?,
                 };
                 // A start of a closed store refuses before it writes, so the export reads a store that no write
-                // changes. A restore keeps it closed. A reopen and the import of its export open it.
+                // changes. The final mark of a reopen or an import opens the store ([`Start::close`]).
                 match (self.begin, core.record.closed) {
                     (Begin::Start, Some(_)) => return Err(Error::Closed),
                     (Begin::Import { mark, .. }, closed) => {
                         (closed.is_some() && core.record.mark == mark).ok_or(Error::Record)?;
-                        core.record.closed = None;
                     }
-                    (Begin::Reopen, _) => core.record.closed = None,
-                    (Begin::Start | Begin::Restore | Begin::CutOver, _) => {}
+                    (Begin::Start | Begin::Restore | Begin::CutOver | Begin::Reopen, _) => {}
                 }
                 if self.joining && core.record.restore == Some(core.instance) {
                     // The replay floor names the restore instance, so its recovery finished.
@@ -333,11 +336,12 @@ impl Start {
                 StartPhase::Record(_) => Self::turns(),
                 StartPhase::Turns(listing) => StartPhase::Apply(Committing::new(self.apply(core, &listing.records)?)),
                 StartPhase::Apply(_) => StartPhase::Ends(Ending {
-                    kinds: self
-                        .activation
-                        .as_ref()
-                        .map(|activation| activation.ends.iter().copied().collect())
-                        .unwrap_or_default(),
+                    kinds: match &self.activation {
+                        // The stream has each commit of the source, so each session is current, and it has no value in
+                        // progress.
+                        Some(activation) if !self.imports() => activation.ends.iter().copied().collect(),
+                        _ => VecDeque::new(),
+                    },
                     keys: None,
                     stale: 0,
                 }),
@@ -349,29 +353,32 @@ impl Start {
                     self.reconcile(core)?
                 }
                 StartPhase::Reconcile(_) => {
-                    // A copy, because each release changes the driver. Each start runs this once.
-                    let state = core.history.state()?.clone();
-                    let mut releases = VecDeque::new();
-                    for owed in &self.owed {
-                        if state.acknowledges([&owed.operation]) {
-                            releases.push_back(release(core, &owed.key, &owed.version)?);
-                        }
-                    }
+                    let state = core.history.state()?;
+                    self.owed.retain(|owed| state.acknowledges([&owed.operation]));
+                    let releases: Vec<Proposal> = self
+                        .owed
+                        .iter()
+                        .map(|owed| release(core, &owed.key, &owed.version))
+                        .collect::<Result<_, _>>()?;
                     StartPhase::Release(Committing::new(releases))
                 }
+                StartPhase::Release(_) if self.imports() => self.open(core)?,
                 StartPhase::Release(_) => {
                     if self.activation.is_some() {
                         core.record.restore = Some(core.instance);
                     }
-                    if self.begin == Begin::CutOver {
-                        core.record.closed = Some(core.instance);
-                    }
-                    Self::close(core)?
+                    self.close(core)?
                 }
-                // A closed store publishes no replay floor and serves nothing.
+                // The final mark opens the store of an import, so it is the last write. A start after a crash refuses, or
+                // it joins the whole import. It never resumes the import as a restore, which ends each session.
+                StartPhase::Open(_) if core.record.closed.is_some() => {
+                    core.record.restore = None;
+                    self.close(core)?
+                }
+                // A cut-over, or a restore of a closed store: it publishes no replay floor and serves nothing.
                 StartPhase::Close(_) if core.record.closed.is_some() => return Err(Error::Closed),
-                StartPhase::Close(_) => self.open(core)?,
-                StartPhase::Open(_) => {
+                StartPhase::Close(_) if !self.imports() => self.open(core)?,
+                StartPhase::Open(_) | StartPhase::Close(_) => {
                     core.record.restore = None;
                     StartPhase::Settle(Box::new(Settling::new(mem::take(&mut core.abandoned))))
                 }
@@ -395,9 +402,9 @@ impl Start {
         }
         if !core.journal {
             core.record.restore.is_none().ok_or(Error::Unsupported)?;
-            return Self::close(core);
+            return self.close(core);
         }
-        let restores = matches!(self.begin, Begin::Restore | Begin::Import { .. });
+        let restores = self.begin == Begin::Restore || self.imports();
         if !restores {
             self.check(core)?;
             if core.record.restore.is_none() {
@@ -448,8 +455,8 @@ impl Start {
     /// The journal decides each change that held a turn at the snapshot, and this activation fenced its server. A turn
     /// that stays would let a peer retire it later, and the void of a change that committed takes its facts out of the
     /// journal.
-    fn apply(&self, core: &mut Core, turns: &[(Key, Record)]) -> Result<VecDeque<Proposal>, Error> {
-        let activation = self.activation.as_ref().ok_or(Error::Record)?;
+    fn apply(&mut self, core: &mut Core, turns: &[(Key, Record)]) -> Result<VecDeque<Proposal>, Error> {
+        let activation = self.activation.as_mut().ok_or(Error::Record)?;
         let records = &self.reads.records;
         let end = |key: &Key, version: &AuthorityVersion| {
             (
@@ -468,7 +475,8 @@ impl Start {
             }
         }
         let mut anchors = Vec::new();
-        for anchor in &activation.anchors {
+        // A move, not a copy: a long journal creates many anchors.
+        for anchor in mem::take(&mut activation.anchors) {
             let read = match records.get(&anchor.key) {
                 _ if ended.contains(&anchor.key) => Dependency::Absent(anchor.key.clone()),
                 Some(None) => Dependency::Absent(anchor.key.clone()),
@@ -480,10 +488,10 @@ impl Start {
                 _ => continue,
             };
             let write = Change::Write {
-                key: anchor.key.clone(),
-                version: anchor.version.clone(),
+                key: anchor.key,
+                version: anchor.version,
                 end: anchor.end,
-                data: anchor.data.clone(),
+                data: anchor.data,
             };
             anchors.push((read, write));
         }
@@ -503,10 +511,11 @@ impl Start {
             proposals.push_back(proposal);
         }
         for changes in [ends, anchors] {
-            for chunk in changes.chunks(core.limits.dependencies.max(1)) {
+            let mut changes = changes.into_iter().peekable();
+            while changes.peek().is_some() {
                 let mut proposal = record::proposal(core.operation(), record::RESTORE, core.now, core.limits);
-                for (read, change) in chunk {
-                    proposal.change(read.clone(), change.clone())?;
+                for (read, change) in changes.by_ref().take(core.limits.dependencies.max(1)) {
+                    proposal.change(read, change)?;
                 }
                 proposals.push_back(proposal);
             }
@@ -588,13 +597,20 @@ impl Start {
         Ok(())
     }
 
-    /// Keep the restore instance in the final mark until its replay floor is durable.
-    fn close(core: &mut Core) -> Result<StartPhase, Error> {
+    /// The final mark. It keeps the restore instance until its replay floor is durable. It closes the store of a cut-over,
+    /// and it opens the store of a reopen or an import.
+    fn close(&self, core: &mut Core) -> Result<StartPhase, Error> {
+        match self.begin {
+            Begin::CutOver => core.record.closed = Some(core.instance),
+            Begin::Reopen | Begin::Import { .. } => core.record.closed = None,
+            Begin::Start | Begin::Restore => {}
+        }
         core.record.owed.clear();
         Ok(StartPhase::Close(core.marking()?))
     }
 
-    /// Publish the replay floor after the mark and journal are durable. A durable store keeps its floor on an ordinary start.
+    /// Publish the replay floor after the journal and the final mark are durable. An import publishes it before its final
+    /// mark. A durable store keeps its floor on an ordinary start.
     fn open(&self, core: &mut Core) -> Result<StartPhase, Error> {
         let (estimate, bound) = match self.floor {
             _ if self.activation.is_some() || core.loses => (core.now.estimate(), core.now.bound()),
@@ -610,7 +626,7 @@ impl Start {
         let id = core.operation();
         let mut proposal = record::replay_floor(id, core.now, floor, core.limits, version).ok_or(Error::Record)?;
         // A restore loses each commit after its snapshot. An import has each commit of its source.
-        if self.activation.is_some() && !matches!(self.begin, Begin::Import { .. }) {
+        if self.activation.is_some() && !self.imports() {
             proposal.event(Type::Lost, &[]);
         }
         Ok(StartPhase::Open(Committing::new([proposal])))

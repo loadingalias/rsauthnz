@@ -343,7 +343,8 @@ Expiry has two primitives, so an index of ends that lags the commits can find th
 
 1. Implement [`Store::candidates`]. Give the keys of at most `limit` records of `kind` whose end is before `before`,
    for example from an index of end and key. An entry of the index can be stale. Give each such record that the store
-   held at its latest start: a restore removes the pending records of some kinds with this read, until it gives none.
+   held at its latest start: a restore removes each record of some kinds, such as the sessions, with this read, until it
+   gives none.
 2. Implement [`Store::remove`]. Compare the supplied instance at the primary: a mismatch gives `Expiry::Superseded`.
    In the step that deletes each record, compare its current end with `before`, and keep a record that a commit
    extended. Return `Expiry::Removed(count)`. The deletions of one call need not be one atomic write.
@@ -585,7 +586,7 @@ step. This table gives the step that each case checks first:
 
 The failure messages of the cases name these effects of the driver on the primitives:
 
-- **The floor before a value.** A commit can write a counter value, such as a session generation, from
+- **The floor before a value.** A commit can write a counter value, such as a grant revision, from
   [`Driver::allocate`]. Each driver gives values only from its own blocks, and it appends the floor entry
   ([`Floor`]) of each block and syncs before it gives a value of the block. Thus two servers never give one value,
   and a restore never gives a released value again.
@@ -593,7 +594,7 @@ The failure messages of the cases name these effects of the driver on the primit
   writes the turn record of each owner ([`Kind::Turn`]) in one commit. The commit of the change reads each turn and
   advances it, and a later commit ends it. A peer that finds a turn of a stopped server finishes or retires it.
 - **The end entry before a commit.** Before a commit that removes authority, the driver appends an end entry and
-  syncs. A restore applies it, so a snapshot cannot make an unlinked passkey or a revoked session valid again.
+  syncs. A restore applies it, so a snapshot cannot make an unlinked passkey or a revoked grant valid again.
 - **The creation entry before the answer.** After an accepted commit that creates an anchor, such as a passkey, the
   driver appends its creation entry and syncs. Only then does it answer. A lookup reports the commit only after the
   entry is durable.
@@ -607,7 +608,8 @@ The failure messages of the cases name these effects of the driver on the primit
   entry whose commit did not land.
 - **Restore.** [`Driver::restore`] applies each entry after the mark of the snapshot before the store serves. It
   ends each record that a fact ends, writes each anchor that a creation entry made, raises each floor, and ends each
-  pending sign-in challenge and approval. A replacement resumes recorded cleanup even when zero consumptions need completion.
+  session, each pending sign-in challenge, and each approval ([`Kind::lapses`]). A replacement resumes recorded cleanup
+  even when zero consumptions need completion.
   The driver publishes the replay floor after the final journal sync. Until then, the binding returns [`Inserted::Floor`].
 - **The completion of in-doubt consumptions.** A consumption that pays for an anchor, such as an enrollment, is in
   doubt after a restore when the snapshot has no outcome record of it. The driver commits it again under its
@@ -617,6 +619,7 @@ The documentation of the [`journal`] module gives the entries and the rules.
 
 [`Driver::allocate`]: rsauthnz::store::driver::Driver::allocate
 [`Floor`]: rsauthnz::store::journal::Floor
+[`Kind::lapses`]: rsauthnz::store::Kind::lapses
 [`Kind::Turn`]: rsauthnz::store::Kind::Turn
 
 ## Crash evidence without crash injection

@@ -99,7 +99,8 @@ account. A restore needs only the entries after the mark of its snapshot.
 
 - A commit is one transaction in 5 round trips. A deadline or a replay record adds one trip to read the clock.
 - Two commits wait for each other only when they use the same record. They never deadlock.
-- A revocation, a session renewal, and a new sign-in method also write to the journal database, and wait for it.
+- A revocation, a grant change, and a new sign-in method also write to the journal database, and wait for it. A sign-in,
+  a renewal of a session, and a sign-out do not.
 - A server that stops inside a commit delays other work for at most 5 seconds. This is a commit of the same records, a
   start of a server, or a read of the audit log.
 

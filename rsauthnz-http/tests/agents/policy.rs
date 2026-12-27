@@ -336,7 +336,8 @@ fn a_restore_keeps_the_rules_and_brings_back_no_removed_tuple() {
     use rsauthnz_conformance::suite::Subject as _;
 
     let site = Site::stored("policy-restore");
-    let (alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
     let alice_id = site.person(&alice);
     let (viewer, owner) = (relation("viewer"), relation("owner"));
     // Writes the tuple of alice, or removes it for `held` of `false`.
@@ -368,6 +369,8 @@ fn a_restore_keeps_the_rules_and_brings_back_no_removed_tuple() {
     tuple("test:doc-3", &owner, true);
 
     let restored = site.restored(&snapshot, stored);
+    restored.advance(10);
+    restored.sign_in(&mut alice, &passkey, handle);
     assert!(
         restored.decides(&alice, "test:doc.read", "test:doc-2"),
         "the new rules decide"

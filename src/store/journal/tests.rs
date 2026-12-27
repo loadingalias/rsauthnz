@@ -187,12 +187,12 @@ fn for_each_order<T>(items: &mut [T], mut check: impl FnMut(&[T])) {
 #[test]
 fn replay_in_every_order_and_twice_gives_one_state() {
     let grant = key(Kind::Grant, "g-1");
-    let session = key(Kind::Session, "s-1");
+    let agent = key(Kind::Agent, "ag-1");
     let passkey = key(Kind::Credential, "a1p");
     let bodies = [
         (op("g-1"), end(renew("g-1", &grant, 1, 2))),
         (op("g-2"), end(renew("g-2", &grant, 2, 3))),
-        (op("s-1"), end(unlink("s-1", &session, 5))),
+        (op("r-1"), end(unlink("r-1", &agent, 5))),
         (op("u-1"), end(unlink("u-1", &passkey, 1))),
         (op("u-1"), Body::Void(Sequence(4))),
         (
@@ -211,7 +211,7 @@ fn replay_in_every_order_and_twice_gives_one_state() {
         ),
     ];
     let expected = State {
-        dead: BTreeMap::from([(grant, version(2)), (session, version(5))]),
+        dead: BTreeMap::from([(grant, version(2)), (agent, version(5))]),
         anchors: BTreeMap::new(),
         created: BTreeSet::new(),
         floors: BTreeMap::from([(Kind::Session, 64)]),
@@ -320,13 +320,16 @@ fn an_entry_that_the_history_cannot_read_back_refuses() {
     assert_matches!(Mark::EMPTY.next(&op("u-1"), &body, limits), Err(Error::Cbor(_)));
 }
 
-/// Each end of a record gives a fact, and a write gives one only when it replaces a dead version. A sign-in challenge
-/// pays for no anchor, and a signature counter write kills no version, so a sign-in writes no entry. A new provider
-/// link is always an anchor, so a transition that gives it no role refuses before its commit, as one that consumes two
-/// values that pay for an anchor does.
+/// Each end of a record gives a fact, and a write gives one only when it replaces a dead version. A restore ends each
+/// session and each sign-in challenge, and a signature counter write kills no version. So a sign-in, a renewal, and a
+/// sign-out write no entry, also a sign-in that ends the earlier session of the browser. A new provider link is always an
+/// anchor, so a transition that gives it no role refuses before its commit, as one that consumes two values that pay for
+/// an anchor does.
 #[test]
 fn the_entries_of_a_proposal_follow_the_kinds_of_its_changes() {
     let challenge = key(Kind::SignIn, "ch-1");
+    let session = key(Kind::Session, "s-1");
+    let index = key(Kind::ProviderSession, "s-1");
     let passkey = key(Kind::Credential, "a1p");
     let grant = key(Kind::Grant, "g-1");
     let link = key(Kind::ProviderLink, "l-1");
@@ -335,15 +338,22 @@ fn the_entries_of_a_proposal_follow_the_kinds_of_its_changes() {
     let new = key(Kind::Credential, "a1s");
     let rows = [
         (
-            "a sign-in challenge pays for no anchor",
-            proposal("s-1", &[(&challenge, 1)], &[]),
+            "a sign-in in place of an earlier session",
+            proposal("s-1", &[(&challenge, 1), (&session, 1)], &[(&index, None, 1)]),
+            vec![],
+            vec![],
+            Ok(None),
+        ),
+        (
+            "a sign-out of a provider session",
+            proposal("s-2", &[(&session, 1), (&index, 1)], &[]),
             vec![],
             vec![],
             Ok(None),
         ),
         (
             "a signature counter write replaces no dead version",
-            proposal("s-2", &[], &[(&passkey, Some(1), 2)]),
+            proposal("s-3", &[], &[(&passkey, Some(1), 2)]),
             vec![],
             vec![],
             Ok(None),
@@ -401,7 +411,7 @@ fn completions(bodies: &[(OperationId, Body)], present: &[(&Key, u8)], committed
 }
 
 /// A restore keeps an anchor that a creation entry made after the snapshot, ignores a voided entry, ends each pending
-/// sign-in challenge, and lists the in-doubt consumptions in journal order.
+/// sign-in challenge and each session, and lists the in-doubt consumptions in journal order.
 #[test]
 fn the_restore_decision_keeps_new_anchors_and_lists_doubts_in_journal_order() {
     let registration = key(Kind::Registration, "reg-1");
@@ -440,7 +450,9 @@ fn the_restore_decision_keeps_new_anchors_and_lists_doubts_in_journal_order() {
     let decision = restore(&history, &reads(&history, &[(&a1p, 1), (&a2c, 1), (&boot, 1)], &[])).unwrap();
     assert_eq!(decision.anchors, [anchor(&a1s, Role::SignIn(account("a1")))]);
     assert!(decision.facts.iter().all(|fact| fact.key != a1p));
-    assert!(decision.ends.contains(&Kind::SignIn));
+    for kind in [Kind::SignIn, Kind::Session, Kind::ProviderSession] {
+        assert!(decision.ends.contains(&kind), "{kind:?}");
+    }
     let operations: Vec<_> = decision
         .completions
         .into_iter()

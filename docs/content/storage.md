@@ -15,8 +15,8 @@ one commit in it.
   writes the changes, the audit record, and the outcome record together. Snapshot isolation is too weak for this.
 - **A durable answer.** A commit that returned survives a crash. After a failed call, the outcome is unknown. The store
   never repeats a write by itself, because the library looks up the outcome.
-- **A restore that revives nothing.** A restore journal records the end of each credential, session, and grant. It is
-  outside the failure domain of the snapshots ([Restore a store](restore.md)).
+- **A restore that revives nothing.** A restore journal records the end of each credential and grant. It is outside the
+  failure domain of the snapshots. A restore ends each session ([Restore a store](restore.md)).
 - **Bounded reads.** Each operation reads a few keys, or one page under one key prefix. No request scans the store.
 
 A binding states its guarantees in a [`Declaration`](../../src/store/mod.rs). The build of an `Auth` refuses isolation

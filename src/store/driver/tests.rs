@@ -8,8 +8,8 @@ use core::time::Duration;
 use rscrypto::ChaCha20Rng;
 
 use super::{
-    Answer, Driver, Effect, Error, Lookup, Output, Plan, Stamp, Status, Ticket, commit_bytes_min, commit_items_min,
-    record_bytes_min,
+    Answer, Driver, Effect, Error, JOURNAL_ENTRIES_MAX, Lookup, Output, Plan, Stamp, Status, Ticket, commit_bytes_min,
+    commit_items_min, record_bytes_min,
 };
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id, Principal};
@@ -184,6 +184,7 @@ enum Event {
     Start,
     Instance,
     Read(Key),
+    ReadKeys(Vec<Key>),
     Commit(OperationId, Instance),
     Candidates(Kind),
     Remove,
@@ -202,6 +203,7 @@ impl Event {
             Effect::Start(_) => Self::Start,
             Effect::Instance => Self::Instance,
             Effect::Read(key) => Self::Read((*key).clone()),
+            Effect::ReadKeys(keys) => Self::ReadKeys(keys.to_vec()),
             Effect::Commit(proposal, instance) => Self::Commit(proposal.operation().id.clone(), *instance),
             Effect::Candidates(kind, ..) => Self::Candidates(*kind),
             Effect::Remove(..) => Self::Remove,
@@ -288,6 +290,7 @@ impl Double {
             }
             Effect::Instance => Output::Instance(Instance(self.instance)),
             Effect::Read(key) => Output::Read(self.records.get(key).cloned()),
+            Effect::ReadKeys(keys) => Output::Records(keys.iter().map(|key| self.records.get(key).cloned()).collect()),
             Effect::Commit(proposal, instance) => Output::Committed(self.commit(proposal, instance)),
             Effect::Candidates(kind, before, limit) => Output::Candidates(
                 self.records
@@ -1272,6 +1275,41 @@ fn a_restore_applies_the_journal_after_the_mark_of_its_snapshot() {
     assert_matches!(harness.answers.remove(&lookup), Some(Answer::Lookup(Lookup::Unknown)));
 }
 
+/// A snapshot can be older than the last moves of the mark, so a restore applies more entries than a serving driver keeps.
+/// The driver then moves the mark, and it takes a commit with an entry again.
+#[test]
+fn a_restore_applies_more_entries_than_a_serving_driver_keeps() {
+    let mut double = Double::new();
+    let [a1p, a1q] = ["a1p", "a1q"].map(|id| key(Kind::Credential, id));
+    let ends = |key: Key| {
+        let fact = journal::Fact {
+            key,
+            version: version(1),
+        };
+        Body::End(journal::End {
+            facts: vec![fact],
+            consumption: None,
+        })
+    };
+    let mut entries: Vec<_> = (0..JOURNAL_ENTRIES_MAX)
+        .map(|number| (op("r-1"), ends(Kind::Grant.key(&number.to_be_bytes()).unwrap())))
+        .collect();
+    entries.push((op("u-1"), ends(a1p.clone())));
+    double.write(&entries);
+    let mut harness = Harness::new(declaration(true), double);
+    harness.driver.restore(now()).unwrap();
+    harness.run(|_| None);
+    assert_eq!(harness.driver.status(), Status::Serving);
+    assert!(!harness.holds(&a1p));
+    let held: Vec<Anchor> = passkeys().into_iter().filter(|anchor| anchor.key != a1p).collect();
+    let ticket = harness.submit(proposal("u-2", &[&a1q], &[]), plan(&held, &[]));
+    harness.run(|_| None);
+    assert_matches!(
+        harness.answers.remove(&ticket),
+        Some(Answer::Outcome(Outcome::Accepted(_)))
+    );
+}
+
 /// A binding with no journal gets the commit path with no journal effect, and its restore refuses.
 #[test]
 fn a_binding_without_a_journal_gets_no_journal_effect() {
@@ -1325,11 +1363,14 @@ fn an_advance_moves_the_mark_past_the_reflected_entries() {
     harness.submit(proposal("u-1", &[&a1p], &[]), plan(&passkeys(), &[]));
     harness.driver.advance(now());
     harness.run(|_| None);
+    // The move reads the key of the entry.
+    let reads = |event: &Event| matches!(event, Event::ReadKeys(keys) if keys.contains(&a1p));
+    assert!(harness.events.iter().any(reads));
 
     harness.events.clear();
     harness.driver.start(now());
     harness.run(|_| None);
-    assert!(!harness.has(&Event::Read(a1p)));
+    assert!(!harness.events.iter().any(reads));
     // Each start reserves an identity above each earlier reservation.
     assert!(harness.driver.allocate().unwrap().identity > first.identity);
 }

@@ -10,7 +10,7 @@ use rsauthnz::session::{
     self, Access, Check, Error, Generation, Identifier, Issued, Opened, Renewal, Revoker, Sessions,
 };
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
-use rsauthnz::store::{Kind, Store};
+use rsauthnz::store::{Journal, Kind, Sequence, Store};
 use rsauthnz::time::{Reading, ReadingSource, TimeError};
 use rsauthnz::transition::{Outcome, Proposal};
 use rsauthnz_conformance::memory;
@@ -232,21 +232,42 @@ fn a_family_ends_at_its_idle_time_and_no_renewal_passes_its_lifetime() {
     assert_eq!(site.check(current.identifier(), at(1_019)).err(), Some(Error::Ended));
 }
 
+/// Contract: a sign-out stays true after a restore. The journal does not record a sign-out or a renewal, so a restore ends
+/// each session, and its person signs in again.
 #[test]
-fn a_restore_from_an_older_snapshot_releases_no_session_generation_twice() {
+fn after_a_restore_no_earlier_session_serves_also_not_one_that_its_person_ended() {
     let mut site = Site::new();
     let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
-    let first = site.session_of(&passkey, HANDLE, 11, None).session;
+    let kept = site.session_of(&passkey, HANDLE, 11, None).session;
+    let left = site.session_of(&passkey, HANDLE, 31, None).session;
     let snapshot = site.node.memory.snapshot();
-    let access = site.active(first.identifier(), at(70));
-    let second = site.renewed(&access, at(70));
-    // The store comes back from the snapshot, which holds the first generation as current.
+    let entries = |site: &mut Site| {
+        let read = Journal::read(&mut site.node.memory, Sequence(0), NonZeroUsize::MAX);
+        ready(read).expect("a read").len()
+    };
+    let journaled = entries(&mut site);
+    let access = site.active(kept.identifier(), at(70));
+    let renewed = site.renewed(&access, at(70));
+    let access = site.active(left.identifier(), at(71));
+    let (proposal, plan) = site
+        .sessions
+        .revoke(access.session(), Revoker::Own(&access), &[], at(71), &mut site.random)
+        .expect("a sign-out");
+    assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
+    assert_eq!(
+        entries(&mut site),
+        journaled,
+        "a renewal or a sign-out waits for the journal"
+    );
+
     site.node.memory.restore(&snapshot);
     site.node.driver.restore(at(80)).expect("a restore");
     site.node.run();
-    // The journal records that the renewal consumed the first generation, so it does not serve again.
-    assert_eq!(site.check(first.identifier(), at(81)).err(), Some(Error::Unknown));
-    assert_eq!(site.check(second.identifier(), at(81)).err(), Some(Error::Unknown));
+    for earlier in [&kept, &renewed, &left] {
+        assert_eq!(site.check(earlier.identifier(), at(81)).err(), Some(Error::Unknown));
+    }
+    let next = site.session_of(&passkey, HANDLE, 90, None).session;
+    site.active(next.identifier(), at(91));
 }
 
 #[test]

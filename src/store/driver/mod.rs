@@ -42,14 +42,15 @@
 //!
 //! After a restore of a snapshot, call [`Driver::restore`], never [`Driver::start`]: a start voids the entries that a
 //! restore applies. After a restore, a missing outcome record is unknown, so no void follows from it: a restore ends each
-//! turn of its snapshot, and a driver settles the work that a crash cut only in the instance of that work.
+//! turn of its snapshot, and a driver settles the work that a crash cut only in the instance of that work. The journal
+//! does not record the end of a browser session, so a restore ends each session ([`Kind::lapses`]).
 //!
 //! A start refuses with [`Error::Restored`] when the journal shows a commit that the store lost: a
 //! later write of the mark record, whose number a floor entry of [`Kind::Mark`] records after each write, or the
 //! creation entry of an anchor with no end that the store lacks. A crash loses no commit, so it gives no refusal.
 //!
 //! Limit: a start cannot detect a restore of a snapshot that is newer than the last write of the mark record, when
-//! only commits with no creation entry, such as an unlink or a renewal, followed the snapshot. The journal holds no
+//! only commits with no creation entry, such as an unlink or a sign-in, followed the snapshot. The journal holds no
 //! proof that such a commit landed, so its loss looks the same as a crash before the commit.
 
 mod advance;
@@ -70,7 +71,8 @@ use rscrypto::ChaCha20Rng;
 
 use super::journal::{self, Anchor, Body, History, Mark, Reads};
 use super::{
-    Commit, Declaration, Instance, JournalWrite, Kind, Profile, Record, Restore, Sequence, outcome_key, outcome_of,
+    Commit, Declaration, Instance, JournalWrite, Kind, Profile, READ_KEYS_MAX, Record, Restore, Sequence, outcome_key,
+    outcome_of,
 };
 use crate::cbor;
 use crate::id::{Authority, AuthorityVersion, Id};
@@ -86,9 +88,13 @@ use start::{Begin, Start};
 
 pub use run::execute;
 
-/// The most journal entries after the mark that the driver reads or keeps. A start refuses a longer journal with
-/// [`Error::Long`]. The driver moves the mark before it keeps more ([`ADVANCE_AT`]).
+/// The most journal entries after the mark at which a commit adds an entry. A commit past it refuses with
+/// [`Error::Long`]. The driver moves the mark before it keeps so many ([`ADVANCE_AT`]).
 pub const JOURNAL_ENTRIES_MAX: usize = 65_536;
+
+/// The most journal entries after the mark that a start, a restore, or an import reads. A longer journal refuses with
+/// [`Error::Long`]. It is far above [`JOURNAL_ENTRIES_MAX`], so a snapshot can be older than the last moves of the mark.
+pub const RESTORE_ENTRIES_MAX: usize = 1_048_576;
 
 /// The journal entries after the last move of the mark at which the driver moves the mark again after an operation.
 pub const ADVANCE_AT: usize = JOURNAL_ENTRIES_MAX / 4;
@@ -184,6 +190,8 @@ pub enum Effect<'a> {
     Instance,
     /// [`Store::read`](super::Store::read) of the key. Give [`Output::Read`].
     Read(&'a Key),
+    /// [`Store::read_keys`](super::Store::read_keys) of the keys, at most [`READ_KEYS_MAX`]. Give [`Output::Records`].
+    ReadKeys(&'a [Key]),
     /// [`Store::commit`](super::Store::commit) of the proposal with the instance number. Give [`Output::Committed`].
     Commit(&'a Proposal, Instance),
     /// [`Store::candidates`](super::Store::candidates). Give [`Output::Candidates`].
@@ -209,6 +217,7 @@ impl fmt::Debug for Effect<'_> {
             Self::Start(after) => f.debug_tuple("Start").field(after).finish(),
             Self::Instance => f.write_str("Instance"),
             Self::Read(key) => f.debug_tuple("Read").field(key).finish(),
+            Self::ReadKeys(keys) => f.debug_tuple("ReadKeys").field(keys).finish(),
             Self::Commit(proposal, instance) => f.debug_tuple("Commit").field(proposal).field(instance).finish(),
             Self::Candidates(kind, before, limit) => f
                 .debug_tuple("Candidates")
@@ -242,6 +251,8 @@ pub enum Output {
     Instance(Instance),
     /// The record of the read.
     Read(Option<Record>),
+    /// The record of each key of the read, in the order of the keys.
+    Records(Vec<Option<Record>>),
     /// The result of the commit.
     Committed(Commit),
     /// The keys of the candidates.
@@ -267,7 +278,7 @@ pub enum Output {
 pub struct Plan {
     /// Each anchor of each owner whose anchor the proposal ends, as the store holds it.
     pub held: Vec<Anchor>,
-    /// The keys of the writes that replace a dead version, such as a session renewal or a grant change.
+    /// The keys of the writes that replace a dead version, such as a grant change.
     pub replaced: Vec<Key>,
     /// The role of each anchor that the proposal creates.
     pub anchors: Vec<(Key, journal::Role)>,
@@ -345,7 +356,8 @@ pub enum Error {
     /// The journal refused: it does not reach back to the mark, it has a gap, or an entry changed. Restore from
     /// another snapshot, or repair the journal.
     Journal(journal::Error),
-    /// The journal has more than [`JOURNAL_ENTRIES_MAX`] entries after the mark. Restore from a newer snapshot.
+    /// The journal has too many entries after the mark. A commit refuses at [`JOURNAL_ENTRIES_MAX`] entries, until the
+    /// mark moves. A start, a restore, or an import refuses past [`RESTORE_ENTRIES_MAX`]: restore from a newer snapshot.
     Long,
     /// [`QUEUE_MAX`] operations wait. Refuse the request, and retry it later.
     Full,
@@ -798,8 +810,9 @@ impl Driver {
     }
 
     /// Restores the store at `now`, after the binding restored a snapshot: the driver activates a new instance, applies
-    /// the journal after the mark of the snapshot, completes each in-doubt consumption, and then serves. The new
-    /// instance fences the commits of each peer, which then join the restored store with a start.
+    /// the journal after the mark of the snapshot, ends each record that lapses ([`Kind::lapses`]), such as each browser
+    /// session, completes each in-doubt consumption, and then serves. The new instance fences the commits of each peer,
+    /// which then join the restored store with a start.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate).
     ///
@@ -834,8 +847,10 @@ impl Driver {
 
     /// Activates the store of an import at `now`, after the importer checked the whole stream ([`Checked`]). The
     /// activation is a restore: the driver activates a new instance, checks that the mark record and the journal head
-    /// are those of the stream, applies the journal after the mark, completes each in-doubt consumption, writes the
-    /// mark record open, publishes the replay floor of `now`, and then serves.
+    /// are those of the stream, applies the journal after the mark, completes each in-doubt consumption, publishes the
+    /// replay floor of `now`, writes the mark record open, and then serves. It keeps each browser session, because the
+    /// stream has each commit of the source. A start after a crash before the open mark refuses with [`Error::Closed`]:
+    /// import again into a new store.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The work of a restore.
     ///
@@ -1495,10 +1510,10 @@ impl Writing {
     }
 }
 
-/// Extends the history of `core` with a page of journal entries, within [`JOURNAL_ENTRIES_MAX`].
+/// Extends the history of `core` with a page of journal entries, within [`RESTORE_ENTRIES_MAX`].
 fn extend(core: &mut Core, page: &[super::Entry]) -> Result<(), Error> {
     core.history.extend(page, core.limits)?;
-    (core.history.entries().len() <= JOURNAL_ENTRIES_MAX).ok_or(Error::Long)
+    (core.history.entries().len() <= RESTORE_ENTRIES_MAX).ok_or(Error::Long)
 }
 
 /// Reads the journal after the head of the history of the driver, a page after the other, until no entry is left.
@@ -1606,6 +1621,23 @@ impl Deciding {
     }
 }
 
+/// The read of the first keys of `keys`, or `None` for no key.
+fn reading(keys: &VecDeque<Key>) -> Option<Effect<'_>> {
+    let (front, _) = keys.as_slices();
+    let batch = front.get(..READ_KEYS_MAX).unwrap_or(front);
+    (!batch.is_empty()).then_some(Effect::ReadKeys(batch))
+}
+
+/// Takes the keys of the last [`reading`] of `keys`, each one with its record in `output`.
+fn taken(keys: &mut VecDeque<Key>, output: Output) -> Result<impl Iterator<Item = (Key, Option<Record>)>, Error> {
+    match (reading(keys), output) {
+        (Some(Effect::ReadKeys(batch)), Output::Records(records)) if records.len() == batch.len() => {
+            Ok(keys.drain(..records.len()).zip(records))
+        }
+        _ => Err(Error::Binding),
+    }
+}
+
 /// Reads records and keeps them.
 #[derive(Debug, Default)]
 struct Gathering {
@@ -1622,14 +1654,11 @@ impl Gathering {
     }
 
     fn effect(&self) -> Option<Effect<'_>> {
-        self.keys.front().map(Effect::Read)
+        reading(&self.keys)
     }
 
     fn give(&mut self, output: Output) -> Result<(), Error> {
-        let (Some(key), Output::Read(record)) = (self.keys.pop_front(), output) else {
-            return Err(Error::Binding);
-        };
-        self.records.push((key, record));
+        self.records.extend(taken(&mut self.keys, output)?);
         Ok(())
     }
 
@@ -1644,8 +1673,9 @@ impl Gathering {
 /// Reads records and outcome records into [`Reads`].
 #[derive(Debug, Default)]
 struct Fetching {
+    /// The keys of the records, then the key of the outcome record of each operation of `operations`.
     keys: VecDeque<Key>,
-    operations: VecDeque<(OperationId, Key)>,
+    operations: VecDeque<OperationId>,
     reads: Reads,
     /// The replay floor of the reads, when they read it and the store has it.
     floor: Option<record::Floor>,
@@ -1656,48 +1686,36 @@ impl Fetching {
         let keys: BTreeSet<Key> = keys.into_iter().collect();
         let operations: BTreeSet<OperationId> = operations.into_iter().collect();
         Self {
-            keys: keys.into_iter().collect(),
-            operations: operations
-                .into_iter()
-                .map(|operation| {
-                    let key = outcome_key(&operation);
-                    (operation, key)
-                })
-                .collect(),
+            keys: keys.into_iter().chain(operations.iter().map(outcome_key)).collect(),
+            operations: operations.into_iter().collect(),
             reads: Reads::default(),
             floor: None,
         }
     }
 
     fn effect(&self) -> Option<Effect<'_>> {
-        match (self.keys.front(), self.operations.front()) {
-            (Some(key), _) | (None, Some((_, key))) => Some(Effect::Read(key)),
-            (None, None) => None,
-        }
+        reading(&self.keys)
     }
 
     fn give(&mut self, output: Output) -> Result<(), Error> {
-        let Output::Read(record) = output else {
-            return Err(Error::Binding);
-        };
-        if let Some(key) = self.keys.pop_front() {
-            if Kind::of(&key) == Some(Kind::ReplayFloor)
-                && let Some(record) = &record
-            {
-                self.floor = Some(record::Floor::read(&record.data).ok_or(Error::Record)?);
-            }
-            self.reads.records.insert(key, record.map(|record| record.version));
-        } else if let Some((operation, _)) = self.operations.pop_front() {
-            let found = match record {
-                None => false,
-                Some(record) => {
-                    outcome_of(&operation, &record).ok_or(Error::Record)?;
-                    true
+        for (key, record) in taken(&mut self.keys, output)? {
+            match Kind::of(&key) {
+                Some(Kind::Outcome) => {
+                    let operation = self.operations.pop_front().ok_or(Error::Binding)?;
+                    if let Some(record) = &record {
+                        outcome_of(&operation, record).ok_or(Error::Record)?;
+                    }
+                    self.reads.outcomes.insert(operation, record.is_some());
                 }
-            };
-            self.reads.outcomes.insert(operation, found);
-        } else {
-            return Err(Error::Binding);
+                kind => {
+                    if kind == Some(Kind::ReplayFloor)
+                        && let Some(record) = &record
+                    {
+                        self.floor = Some(record::Floor::read(&record.data).ok_or(Error::Record)?);
+                    }
+                    self.reads.records.insert(key, record.map(|record| record.version));
+                }
+            }
         }
         Ok(())
     }

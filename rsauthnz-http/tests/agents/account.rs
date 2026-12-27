@@ -161,13 +161,14 @@ fn the_pages_of_each_list_give_each_item_of_the_account_once() {
 
 /// Contract: an erasure needs a fresh user verification and the name of the account. It signs the browser out, ends the
 /// agents and the CLIs of the account, and leaves no activity, no name of one of them, and no key of a CLI. Another
-/// account stays. A restore from a snapshot before the erasure applies it again.
+/// account stays. A restore from a snapshot before the erasure applies it again, and the other account signs in.
 #[test]
 fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore() {
     let site = Site::new("erase");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
-    let (mut bob, _) = site.signed_in("bob", &Passkey::new(Algorithm::Ed25519, -8, 2));
+    let other = Passkey::new(Algorithm::Ed25519, -8, 2);
+    let (mut bob, bob_handle) = site.signed_in("bob", &other);
     let (key, laptop) = (AgentKey::new(9), AgentKey::new(10));
     let (agent, _) = site.granted(&mut alice, &key, READ);
     let (cli, credential) = site.cli(&alice, &laptop);
@@ -209,6 +210,7 @@ fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore()
     let restored = site.restored(&snapshot, |build| build);
     restored.advance(60);
     ended(&restored);
+    restored.sign_in(&mut bob, &other, bob_handle);
     let (status, account) = restored.send(&mut bob, "GET", "/session", b"");
     assert_eq!(status, StatusCode::OK, "{account}");
 }

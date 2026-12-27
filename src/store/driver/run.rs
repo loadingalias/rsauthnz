@@ -1,8 +1,10 @@
 //! The production loop of a driver on a binding: each effect goes to its primitive, and a lost reply resolves by
 //! recovery. The conformance suite, the examples, and `Auth` all drive a binding through it.
 
+use alloc::vec::Vec;
+
 use super::{Answer, Driver, Effect, Error, Output, Plan, Recovered, Ticket};
-use crate::store::{Journal, Store};
+use crate::store::{Journal, Store, read_many};
 use crate::time::Reading;
 use crate::transition::{Outcome, Proposal};
 
@@ -13,6 +15,9 @@ pub async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) ->
         Effect::Start(after) => binding.start(after).await.map_or(Output::Failed, Output::Started),
         Effect::Instance => binding.instance().await.map_or(Output::Failed, Output::Instance),
         Effect::Read(key) => Store::read(binding, key).await.map_or(Output::Failed, Output::Read),
+        Effect::ReadKeys(keys) => read_many(binding, &keys.iter().collect::<Vec<_>>())
+            .await
+            .map_or(Output::Failed, Output::Records),
         Effect::Commit(proposal, instance) => binding
             .commit(proposal, instance)
             .await

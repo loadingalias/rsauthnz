@@ -164,14 +164,14 @@ Merged rules, each with the same journal rule in the design:
 - An agent identity is not an anchor: a restore can lose an agent enrollment that came after its
   snapshot, and the agent enrolls again. A ceremony or a short-lived one-use value whose
   consumption pays for no anchor (a sign-in challenge, an operation approval) has no journal
-  entry, and a restore ends it. Neither is in the model (selected on 2026-11-08).
+  entry, and a restore ends it. Neither is in the model (selected on 2026-11-08). A browser session has no journal entry for
+  the same reason, so it is not in the model either (A772, 2026-12-26).
 - A bootstrap value is a random secret, so no identity repeats: `bnext` gives each issued value a
   new identity, and no restore changes it.
 - Enrollment and link are one action kind (`enroll`). Credential removal and unlink are one kind
   (`unlink`).
-- Session generations and grant revisions are one versioned value (`cur`, `dead`). Session
-  renewal and grant change are one kind (`renew`): its entry is the death of the replaced value,
-  never the new value. Revocation (`revoke`) ends the session family or grant as an identity.
+- The revision of a grant is the versioned value (`cur`, `dead`). A grant change is the kind `renew`: its entry is the
+  death of the replaced value, never the new value. Revocation (`revoke`) ends the grant as an identity.
 - One allocation counter stands for every counter whose values appear in artifacts. The
   enrollment, recovery, bootstrap, and renewal artifacts each carry a value from it.
 - A bootstrap and a recovery are the consumptions that pay for an anchor. An enrollment that
@@ -179,8 +179,7 @@ Merged rules, each with the same journal rule in the design:
 - `StartRecover` consumes a member of `Recoveries`, retires the displaced `SignIns` in its
   `retire` set, and creates a new sign-in method in the same commit. The design requires
   credential/session revocation with recovery ([AUTH Authority Transitions]) and retirement
-  of displaced authority ([AUTH Passkey Profile]). The model checks the credential part;
-  session invalidation has the separate `revoke` transition. The consumed value and displaced
+  of displaced authority ([AUTH Passkey Profile]). The model checks the credential part. The consumed value and displaced
   methods share one journal entry and atomic commit, and `Ends` applies both effects. The
   same-commit creation pays the last-sign-in check, so every displaced method can retire.
   `AccountAfterDoubt_reach` requires a real recovery value and a nonempty retirement set.
@@ -288,7 +287,7 @@ Design Models]):
 | Operations start in identity order (`Rank`); the identities are interchangeable | A race that needs a later identity to start first | `RefusalNoVoid_bad`, `RaceNoVoid_bad`, and `Unserialized_bad` need two or three concurrent operations |
 | Passkeys and provider links share `SignIns`; recovery values have separate `Recoveries` slots | A recovery value that incorrectly counts as a sign-in method | `CountRecovery_bad` removes the only sign-in method while a recovery value remains |
 | One driver, whose start takes the least identity above each identity that an artifact holds (`FreshNode`) | Several drivers, and an identity that no artifact holds | `replica-commit` `Stamps` checks several drivers and the journal comparison of identities; `KeepIdentity_bad` fails |
-| Session generations and grant revisions as one versioned value, whose entry is the death of the replaced value | A renewal that journals the new value | `NoJournal_bad` fails on any end entry; a renewal that journals the new value is A009's wrong-implementation case |
+| A grant revision as one versioned value, whose entry is the death of the replaced value | A grant change that journals the new value | `NoJournal_bad` fails on any end entry; a change that journals the new value is A009's wrong-implementation case |
 | A lost response leaves the store state, and the client resolves it by lookup (`Resolve`) | A release through the lookup path. The first model had no lookup, and this hid F4 | The F4 trace released a value through `Resolve` |
 | The model keeps every journal entry; retention reaches each retained snapshot's low-water mark | A gap in the journal | `NoJournal_bad` fails; the refusal for a gapped journal is a conformance case |
 | One replay signature stands for each identity, and a restart loses every record | Interaction between records, and a kept record | Records of different identities share only the capacity bound (A409); `FloorNoSkew_bad` fails |
@@ -670,6 +669,5 @@ Each of the 129 profiles passed on 2026-12-23 or 2026-12-24 UTC (A735). For the 
 [AUTH Authority Transitions]: ../../docs/specs/authentication.md#authority-transitions
 [AUTH Storage Contract and Bindings]: ../../docs/specs/authentication.md#storage-contract-and-bindings
 [AUTH HTTP-Signature Replay]: ../../docs/specs/authentication.md#http-signature-replay
-[AUTH Initial Profiles]: ../../docs/specs/authentication.md#initial-human-workload-and-agent-profiles
 [AUTH Passkey Profile]: ../../docs/specs/authentication.md#passkey-profile
 [FP Design Models]: ../../../rsasync/docs/specs/family-policy.md#design-models

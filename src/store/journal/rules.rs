@@ -23,11 +23,11 @@ pub struct Entries {
 ///
 /// Each end of a record gives a fact at the version that the proposal read. The kinds that are no authority give no
 /// fact: [`Kind::Replay`], [`Kind::ReplayFloor`], [`Kind::Intent`], [`Kind::Policy`], [`Kind::Mark`], and
-/// [`Kind::OpenHold`], whose hold the application settles again after a restore. A kind whose consumption pays for
-/// nothing ([`Pays::Nothing`]) gives no fact either, because a restore ends each pending record of it. A write gives a
-/// fact only when `replaced` names its key: the version that it replaces is dead, as for a session renewal or a grant
-/// change. A write whose key `anchors` names creates an anchor with that role. A proposal that creates an anchor and ends
-/// one value whose consumption pays for an anchor is a consumption. Its end entry records its transition.
+/// [`Kind::OpenHold`], whose hold the application settles again after a restore. A kind that [`Kind::lapses`] gives no
+/// fact either, because a restore ends each record of it. A write gives a fact only when `replaced` names its key: the
+/// version that it replaces is dead, as for a grant change. A write whose key `anchors` names creates an anchor with that
+/// role. A proposal that creates an anchor and ends one value whose consumption pays for an anchor is a consumption. Its
+/// end entry records its transition.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 ///
@@ -66,7 +66,7 @@ pub fn entries(proposal: &Proposal, replaced: &[Key], anchors: &[(Key, Role)]) -
                 if matches!(
                     kind,
                     Kind::Replay | Kind::ReplayFloor | Kind::Intent | Kind::Policy | Kind::Mark | Kind::OpenHold
-                ) || kind.consumption() == Some(Pays::Nothing)
+                ) || kind.lapses()
                 {
                     continue;
                 }
@@ -349,8 +349,8 @@ pub struct Activation {
     pub anchors: Vec<Anchor>,
     /// Raise the counter of each floor past its value.
     pub floors: Vec<Floor>,
-    /// End each pending record of these kinds: a ceremony or a short-lived one-use value whose consumption pays for
-    /// no anchor. The driver publishes the replay floor after reconciliation.
+    /// End each record of these kinds ([`Kind::lapses`]). An import ends none of them. The driver publishes the replay
+    /// floor after reconciliation.
     pub ends: Vec<Kind>,
     /// Commit each in-doubt consumption again under its operation identity, in this order, which is journal order.
     /// Each commit writes the outcome record, and reconciliation then writes its creation entry.
@@ -448,10 +448,7 @@ pub fn restore(history: &History, snapshot: &Reads) -> Result<Activation, Error>
         facts: state.facts().collect(),
         anchors,
         floors: state.floors().collect(),
-        ends: Kind::ALL
-            .into_iter()
-            .filter(|kind| kind.consumption() == Some(Pays::Nothing))
-            .collect(),
+        ends: Kind::ALL.into_iter().filter(Kind::lapses).collect(),
         completions,
     })
 }

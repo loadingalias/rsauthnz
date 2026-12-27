@@ -162,7 +162,8 @@ pub enum Kind {
     CliEnrollment = 6,
     /// An invitation value. Its consumption pays for an anchor.
     Invitation = 7,
-    /// A session family and its current generation.
+    /// A session family and its current generation. A restore ends each family, so no journal entry records its renewals
+    /// or its end.
     Session = 8,
     /// A recovery value. Its consumption pays for an anchor.
     Recovery = 9,
@@ -273,7 +274,8 @@ pub enum Kind {
     /// The sealed credentials of one provider link. A refresh reservation has no credentials.
     ProviderTokens = 42,
     /// A provider session entry has the version and deadline of its family. Its key ends in the family key bytes.
-    /// A logout in progress has no family suffix. Its record holds the token digest until completion or expiry.
+    /// A logout in progress has no family suffix. Its record holds the token digest until completion or expiry. A restore
+    /// ends each record of the kind, with the sessions.
     ProviderSession = 43,
     /// A record of a stored policy, such as a relation tuple of `rsauthnz-policy`: a relation of one principal to one
     /// resource, or the resources that one resource names under one relation. A decision reads it by its key
@@ -404,6 +406,15 @@ impl Kind {
             | Self::Tile
             | Self::Activity => None,
         }
+    }
+
+    /// Whether a restore ends each record of this kind: a pending one-use value that pays for no anchor, and a browser
+    /// session. So no commit writes a journal entry for its end. The restore finds each record by its end
+    /// ([`Store::candidates`]), so each write of such a kind has one. An import ([`driver::Driver::import`]) has each
+    /// commit of its source, and it keeps each session.
+    #[must_use]
+    pub const fn lapses(&self) -> bool {
+        matches!(self.consumption(), Some(Pays::Nothing)) || matches!(self, Self::Session | Self::ProviderSession)
     }
 
     /// Whether a key of this kind can name a record again after a commit ended it, such as the grant of one agent by
@@ -914,7 +925,8 @@ pub trait Store {
     /// Reads each of the `N` keys from one store state. Each result occupies the position of its key, including an
     /// absent or repeated key. Use one indexed query, such as one `IN` list or one batch read, or hold one read lock
     /// across the lookups. The core reads at most [`READ_KEYS_MAX`] keys at once: the records of a check, the retired
-    /// set of its authority ([`crate::retire`]), and the records of the decision of its policy ([`crate::authz`]).
+    /// set of its authority ([`crate::retire`]), the records of the decision of its policy ([`crate::authz`]), and the
+    /// records that a start of the driver compares with the journal.
     fn read_keys<const N: usize>(
         &mut self,
         keys: [&Key; N],
@@ -1002,7 +1014,8 @@ pub trait Store {
     /// Reads the keys of at most `limit` records of `kind` whose end is before `before`, in any order. An index of the
     /// ends can serve it. The index can lag the commits, so it can give the key of a record that a commit extended or
     /// removed: [`Store::remove`] checks each record again. It gives each such record that the store held at its latest
-    /// start, unless it gives `limit` keys, because a restore removes each pending record of some kinds with this read.
+    /// start, unless it gives `limit` keys, because a restore removes each record of some kinds ([`Kind::lapses`]) with
+    /// this read.
     fn candidates(
         &mut self,
         kind: Kind,

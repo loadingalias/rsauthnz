@@ -1866,21 +1866,17 @@ pub(super) async fn restore_journal<S: Subject>(binding: S) -> Checked {
         .await
         .map_err(failed("read"))?;
     let snapshot = run.binding.snapshot();
-    let (a1q, session, grant, invitation) = (
+    let (a1q, grant, invitation) = (
         key(Kind::Credential, "a1q"),
-        key(Kind::Session, "s-1"),
         key(Kind::Grant, "g-1"),
         key(Kind::Invitation, "inv-1"),
     );
     let (unlink, plan_u) = unlink_a1q("u-1");
     let operation = unlink.operation().clone();
     run.commit(unlink, plan_u, "an unlink").await?;
-    let revocation = Build::new("r-1").ends(&session, 1).done();
-    run.commit(revocation, Plan::default(), "a revocation of a session")
-        .await?;
     let change = Build::new("g-2").replaces(&grant, 1, 2).done();
     run.commit(change, plan(&[], &[&grant], &[]), "a grant change").await?;
-    let revocation = Build::new("r-2").ends(&invitation, 1).done();
+    let revocation = Build::new("r-1").ends(&invitation, 1).done();
     run.commit(revocation, Plan::default(), "a revocation of an invitation")
         .await?;
 
@@ -1932,7 +1928,6 @@ pub(super) async fn restore_journal<S: Subject>(binding: S) -> Checked {
     let mut run = replacement;
     for (key, what) in [
         (&a1q, "the passkey of an unlink"),
-        (&session, "a revoked session"),
         (&grant, "the grant revision that a change replaced"),
         (&invitation, "a revoked invitation"),
     ] {
@@ -1992,8 +1987,8 @@ pub(super) async fn restore_refusal<S: Subject>(make: &mut impl FnMut() -> S) ->
         let snapshot = run.binding.snapshot();
         let (unlink, plan_u) = unlink_a1q("u-1");
         run.commit(unlink, plan_u, "an unlink").await?;
-        let revocation = Build::new("r-1").ends(&key(Kind::Session, "s-1"), 1).done();
-        run.commit(revocation, Plan::default(), "a revocation of a session")
+        let revocation = Build::new("r-1").ends(&key(Kind::Grant, "g-1"), 1).done();
+        run.commit(revocation, Plan::default(), "a revocation of a grant")
             .await?;
         let lost = Sequence(head.0.saturating_add(1));
         if gap {
@@ -2189,19 +2184,24 @@ pub(super) async fn restore_completions<S: Subject>(binding: S) -> Checked {
 
 pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
     let mut run = Run::seeded(binding).await?;
-    let (challenge, approval) = (key(Kind::SignIn, "ch-1"), key(Kind::Approval, "ap-1"));
+    let (challenge, approval, session) = (
+        key(Kind::SignIn, "ch-1"),
+        key(Kind::Approval, "ap-1"),
+        key(Kind::Session, "s-1"),
+    );
     let (proposal, plan_e) = enrollment("e-1");
     run.commit(proposal, plan_e, "an enrollment").await?;
     let snapshot = run.binding.snapshot();
     let sign_in_commit = Build::new("s-in")
         .ends(&challenge, 1)
-        .writes(&key(Kind::Session, "s-2"), 1)
+        .ends(&session, 1)
+        .writes_until(&key(Kind::Session, "s-2"), 1, Some(super::LATER))
         .done();
     run.commit(sign_in_commit, Plan::default(), "a sign-in").await?;
     let history = run.history().await?;
     ensure(
         !has(&history, "s-in", |_| true),
-        "a consumption of a sign-in challenge wrote a journal entry",
+        "a consumption of a sign-in challenge, or the end of a session, wrote a journal entry",
     )?;
     ensure(
         has(&history, "e-1", |body| {
@@ -2248,7 +2248,7 @@ pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
         run.driver.status() == Status::Refused(driver::Error::Superseded) && replacement.holds(&fresh).await?,
         "a replaced restore worker continued or removed the new sign-in challenge",
     )?;
-    for (index, value) in [challenge, approval].iter().enumerate() {
+    for (index, value) in [challenge, approval, session].iter().enumerate() {
         let name = format!("p-{index}");
         let proposal = Build::new(&name)
             .ends(value, 1)
@@ -2258,7 +2258,7 @@ pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
         replacement.settle().await?;
         ensure(
             matches!(replacement.outcome(ticket).await?, Outcome::Conflict),
-            "after a restore, a pending sign-in challenge or approval from the snapshot did not refuse",
+            "after a restore, a pending sign-in challenge, an approval, or a session from the snapshot did not refuse",
         )?;
     }
     replacement.start().await?;

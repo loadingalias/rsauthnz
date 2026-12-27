@@ -178,6 +178,8 @@ fn logout_scopes_session_subject_and_replay_to_the_registered_issuer() {
     );
 }
 
+/// Contract: a logout that stopped between two pages continues with the same token after a restart, and consumes it one
+/// time. A restore ends the sessions that were left and the progress, so the token then refuses.
 #[test]
 fn interrupted_subject_logout_resumes_only_the_same_token_after_restart_and_consumes_it_once() {
     let (site, host, dir) = site();
@@ -215,14 +217,6 @@ fn interrupted_subject_logout_resumes_only_the_same_token_after_restart_and_cons
     drop(auth);
     site.seconds.fetch_add(10, Ordering::SeqCst);
     let auth = restart(10, ADMISSION);
-    let restore = || {
-        let mut slot = ready(auth.slot()).expect("restore driver");
-        let (store, driver, _) = slot.parts();
-        store.restore(&partial);
-        driver.restore(auth.now()).expect("start the restore");
-        ready(driver.run(store)).expect("restore the snapshot");
-    };
-    restore();
     let changed = logout(now, "all", r#""sid":"two""#, "app");
     assert!(ready(auth.backchannel_logout(changed.as_bytes())).is_err());
     ready(auth.backchannel_logout(token.as_bytes())).unwrap();
@@ -230,7 +224,13 @@ fn interrupted_subject_logout_resumes_only_the_same_token_after_restart_and_cons
     assert!(records(&auth, Kind::ProviderSession).is_empty());
     assert_eq!(records(&auth, Kind::Replay).len(), before + 1);
     assert!(ready(auth.backchannel_logout(token.as_bytes())).is_err());
-    restore();
+
+    let mut slot = ready(auth.slot()).expect("restore driver");
+    let (store, driver, _) = slot.parts();
+    store.restore(&partial);
+    driver.restore(auth.now()).expect("start the restore");
+    ready(driver.run(store)).expect("restore the snapshot");
+    drop(slot);
     assert!(records(&auth, Kind::Session).is_empty());
     assert!(records(&auth, Kind::ProviderSession).is_empty());
     assert!(ready(auth.backchannel_logout(token.as_bytes())).is_err());

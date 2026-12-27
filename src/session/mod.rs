@@ -293,13 +293,8 @@ impl Sessions {
         )?;
         let issued = self.issued(identifier, &session.key, &session.evidence, end, now)?;
         let version = self.version(driver.allocate_after(Some(&session.version))?);
-        let mut plan = Plan {
-            replaced: vec![session.key.clone()],
-            ..Plan::default()
-        };
         if let Some(provider) = &session.provider {
             let token = self.hint(store, session).await?;
-            plan.replaced.extend(provider.keys(&session.key));
             self.index(
                 provider,
                 (&session.key, Some(&session.version), &version, end),
@@ -313,7 +308,7 @@ impl Sessions {
             operation: proposal.operation().id.clone(),
             issued,
         };
-        Ok((proposal, plan, renewal))
+        Ok((proposal, Plan::default(), renewal))
     }
 
     /// Proposes the end of `session` by `by`: the sign-out of the session of a request, the account of the session with

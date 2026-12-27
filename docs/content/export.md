@@ -53,13 +53,16 @@ The site does not serve during the move. Show a page that says so.
 
 ## Stop a move
 
-Before `finish` gives the `Auth`, the destination is not active, and you can serve the source again:
+Before `finish` gives the `Auth`, you can serve the source again:
 
-```rust
-Auth::builder("https://app.example", "Example").reopen(&mut store, clock()).await?;
-```
+1. Delete the store of the destination. After an error of `finish`, that store can be active.
+2. Open the store of the source, and then start its servers:
 
-Then start the servers of the source. To try the move again, use another new store at the destination.
+   ```rust
+   Auth::builder("https://app.example", "Example").reopen(&mut store, clock()).await?;
+   ```
+
+To try the move again, use another new store at the destination.
 
 Never open the source again after `finish` succeeded. Two sites would then serve the same accounts.
 

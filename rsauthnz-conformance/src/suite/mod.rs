@@ -254,8 +254,8 @@ pub enum Case {
     /// A commit that returned its refusal leaves no entry that applies at a restore. After a crash between the
     /// refusal and its void, the outcome is unknown. Properties: `AnchorKept`, `RefusalHolds`.
     RefusalVoid,
-    /// A restore from an old snapshot applies the journal: no unlinked passkey, revoked session, replaced grant
-    /// revision, or revoked one-use value is valid again. Replay waits through the final journal sync.
+    /// A restore from an old snapshot applies the journal: no unlinked passkey, replaced grant revision, or revoked
+    /// one-use value is valid again. Replay waits through the final journal sync.
     /// A missing outcome remains unknown. Properties: `NothingEndedValid`, `MissingOutcomeUnknown`.
     RestoreJournal,
     /// A restore raises each allocation floor above each released value, also from a snapshot of an abandoned
@@ -270,8 +270,9 @@ pub enum Case {
     /// serves, also after a crash during the completions. Properties: `AccountKeepsAnchorP`, `AdminKeptP`,
     /// `NoDoubtServing`, `OneUse`.
     RestoreCompletions,
-    /// An ordinary start finishes interrupted cleanup. Fresh challenges survive a delayed worker and the next start.
-    /// Only a consumption that pays for an anchor writes a journal entry.
+    /// After a restore, each pending sign-in challenge, approval, and session of the snapshot refuses, also one that a
+    /// commit ended after the snapshot with no journal entry. An ordinary start finishes interrupted cleanup. Fresh
+    /// challenges survive a delayed worker and the next start.
     RestoreEnds,
     /// A normal start after a restore voids no entry that the restore applied. Property: `NothingEndedValid`.
     StartAfterRestore,
@@ -686,8 +687,9 @@ impl Build {
 /// - Accounts `a1`, `a2`, and `a4` with the passkeys `a1p`, `a1q`, `a2p`, and `a4p`, and the recovery value `a2c` of
 ///   `a2`. Each one is an anchor with its creation entry.
 /// - The registration ceremonies `reg-1` and `reg-4`, the invitation `inv-1`, the bootstrap value `b-1`, the sign-in
-///   challenge `ch-1`, and the approval `ap-1`. The ceremonies and the invitation end at [`LATER`].
-/// - The session `s-1` and the grant `g-1`.
+///   challenge `ch-1`, the approval `ap-1`, and the session `s-1`. Each one, except the bootstrap value, ends at
+///   [`LATER`].
+/// - The grant `g-1`.
 ///
 /// Each record is at version 1.
 fn seed() -> (Proposal, Plan) {
@@ -707,10 +709,11 @@ fn seed() -> (Proposal, Plan) {
         (Kind::Invitation, "inv-1"),
         (Kind::SignIn, "ch-1"),
         (Kind::Approval, "ap-1"),
+        (Kind::Session, "s-1"),
     ] {
         build = build.writes_until(&key(kind, id), 1, Some(LATER));
     }
-    for (kind, id) in [(Kind::Bootstrap, "b-1"), (Kind::Session, "s-1"), (Kind::Grant, "g-1")] {
+    for (kind, id) in [(Kind::Bootstrap, "b-1"), (Kind::Grant, "g-1")] {
         build = build.writes(&key(kind, id), 1);
     }
     let plan = Plan {

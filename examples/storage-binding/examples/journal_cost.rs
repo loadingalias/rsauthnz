@@ -36,22 +36,22 @@ const RUNS: usize = 500;
 /// The record form of each write.
 const DATA: &[u8] = b"record";
 
-/// The end of each pending ceremony and one-use value: after [`now`].
+/// The end of each session, pending ceremony, and one-use value: after [`now`].
 const LATER: Duration = Duration::from_secs(2_000);
 
 /// A transition kind: its name, and the untimed commit that writes its records and the measured commit, for the
 /// record identifier `id`.
 type Transition = (&'static str, fn(&str) -> [(Proposal, Plan); 2]);
 
-/// The transition kinds. A sign-in and an approval pay for no anchor, so they have no journal entry. Each other kind
-/// invalidates authority, and an enrollment also creates an anchor.
+/// The transition kinds. A restore ends each session and each approval, so a sign-in, a use of an approval, and a change
+/// of a session have no journal entry. Each other kind invalidates authority, and an enrollment also creates an anchor.
 const TRANSITIONS: [Transition; 8] = [
     ("sign-in", |id| {
         let (challenge, session) = (key(Kind::SignIn, id), key(Kind::Session, id));
         let seed = Build::new(id, "seed").writes(&challenge, Some(LATER)).done();
         let sign_in = Build::new(id, "sign-in")
             .ends(&challenge, 1)
-            .writes(&session, None)
+            .writes(&session, Some(LATER))
             .done();
         [(seed, Plan::default()), (sign_in, Plan::default())]
     }),
@@ -63,15 +63,15 @@ const TRANSITIONS: [Transition; 8] = [
     }),
     ("session revocation", |id| {
         let session = key(Kind::Session, id);
-        let seed = Build::new(id, "seed").writes(&session, None).done();
+        let seed = Build::new(id, "seed").writes(&session, Some(LATER)).done();
         let revocation = Build::new(id, "revoke").ends(&session, 1).done();
         [(seed, Plan::default()), (revocation, Plan::default())]
     }),
     ("session renewal", |id| {
         let session = key(Kind::Session, id);
-        let seed = Build::new(id, "seed").writes(&session, None).done();
-        let renewal = Build::new(id, "renew").replaces(&session).done();
-        [(seed, Plan::default()), (renewal, replaced(&session))]
+        let seed = Build::new(id, "seed").writes(&session, Some(LATER)).done();
+        let renewal = Build::new(id, "renew").replaces(&session, Some(LATER)).done();
+        [(seed, Plan::default()), (renewal, Plan::default())]
     }),
     ("grant revocation", |id| {
         let grant = key(Kind::Grant, id);
@@ -82,7 +82,7 @@ const TRANSITIONS: [Transition; 8] = [
     ("grant change", |id| {
         let grant = key(Kind::Grant, id);
         let seed = Build::new(id, "seed").writes(&grant, None).done();
-        let change = Build::new(id, "change").replaces(&grant).done();
+        let change = Build::new(id, "change").replaces(&grant, None).done();
         [(seed, Plan::default()), (change, replaced(&grant))]
     }),
     ("passkey unlink", |id| {
@@ -372,10 +372,10 @@ impl Build {
         self
     }
 
-    /// Reads the record `key` at version 1, and writes it at version 2.
-    fn replaces(mut self, key: &Key) -> Self {
+    /// Reads the record `key` at version 1, and writes it at version 2 with `end`.
+    fn replaces(mut self, key: &Key, end: Option<Duration>) -> Self {
         self.0
-            .write(key.clone(), Some(&version(1)), version(2), None, DATA.into())
+            .write(key.clone(), Some(&version(1)), version(2), end, DATA.into())
             .expect("each proposal changes each record once");
         self
     }
