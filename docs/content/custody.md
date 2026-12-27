@@ -74,6 +74,9 @@ A program with no executor polls each future one time, because a custody of the 
 - **For many keys**, draw each ID with `KeyId::random` and record it. Then call `enroll`. After a lost response, delete the ID
   and enroll again. `Error::Unknown` from that delete means that the custody made no key. The documentation of
   [`FileCustody`](../../src/custody/file/mod.rs) has the complete program.
+- **To show the key to a person**, print `handle.fingerprint()`. It is the base64url text of the COSE Key Thumbprint of the
+  key ([RFC 9679](https://www.rfc-editor.org/rfc/rfc9679)). A program in another language computes the SHA-256 digest of the
+  10 bytes `a30107033836205907e1` and the 2,017 bytes of the public key.
 - **To replace a key**, call `rotate`. Delete the old key only after the authority commits the new one. A lost commit then
   leaves a key that still works.
 

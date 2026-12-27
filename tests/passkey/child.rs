@@ -4,6 +4,8 @@
 
 use rsauthnz::agent::{self, Agents, Child, ChildEnd, child_statement, end_statement};
 use rsauthnz::approval;
+use rsauthnz::cose;
+use rsauthnz::credential;
 use rsauthnz::grant::hold::{self, Settle};
 use rsauthnz::grant::{Ack, Allowance, Window};
 use rsauthnz::id;
@@ -65,7 +67,7 @@ impl Grantor {
         nonce: u8,
         seconds: u64,
     ) -> Result<Id<id::Agent>, agent::Error> {
-        let (key, nonce) = (key(holder), [nonce; 32]);
+        let (parent_key, key, nonce) = (key(seed), key(holder), [nonce; 32]);
         let draft = Draft {
             audiences: &[audience(API)],
             permissions,
@@ -76,6 +78,7 @@ impl Grantor {
         let proof = prove(seed, &statement, &audience(AUTHORITY), &nonce, seconds);
         let child = Child {
             parent,
+            parent_key: &parent_key,
             key: &key,
             name: "worker",
             draft,
@@ -96,6 +99,7 @@ impl Grantor {
         let proof = prove(seed, &statement, &audience(AUTHORITY), &nonce, seconds);
         let end = ChildEnd {
             parent,
+            parent_key: &key(seed),
             child,
             nonce: &nonce,
             proof: &proof,
@@ -113,7 +117,7 @@ impl Grantor {
 }
 
 /// Contract: a parent enrolls a child with its own key, and the child acts within its grant with no prompt of the owner.
-/// A parent with no allowance enrolls no child. A child with a permission that the parent lacks, or an allowance with as
+/// The holder of another key enrolls no child for the parent. A parent with no allowance enrolls no child. A child with a permission that the parent lacks, or an allowance with as
 /// many levels as the allowance of the parent, refuses, and so does a child past the most live children. The end of a
 /// child by its parent frees its place, and the child refuses from then on.
 #[test]
@@ -129,6 +133,8 @@ fn a_child_acts_within_its_parent_and_a_child_beyond_it_refuses() {
     );
 
     grantor.delegate(&fresh, &[read()], allowance(1, 1), 32);
+    let foreign = agent::Error::Credential(credential::Error::Cose(cose::Error::KeyId));
+    assert_eq!(grantor.child(&parent, 3, 5, &[read()], None, 2, 33), Err(foreign));
     let other = permission("repo-y", "repo.read");
     for (permissions, deeper) in [(&[other][..], None), (&[read()], Some(allowance(1, 1)))] {
         assert_eq!(

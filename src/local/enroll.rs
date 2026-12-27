@@ -38,7 +38,7 @@ use crate::agent::{ATTEMPTS_MAX, Checked, DeviceCode, Loopback, RedirectCode, Us
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::cli as calls;
-use crate::cose::PublicKey;
+use crate::cose::{self, PublicKey};
 use crate::credential::{Claims, Draft, Serial, Subject, Unsigned};
 use crate::crypto;
 use crate::id::{Authority as AuthorityKind, AuthorityVersion, Human, Id};
@@ -63,7 +63,7 @@ pub const ACCOUNT_CLIS_MAX: usize = 16;
 
 /// The first item of each CBOR form of this module. The number changes with the form.
 const REQUEST_FORM: &str = "rsauthnz.local.enrollment.5";
-const ACCOUNT_FORM: &str = "rsauthnz.local.cli.3";
+const ACCOUNT_FORM: &str = "rsauthnz.local.cli.4";
 /// The actions of the audit records.
 const ENROLL: &str = "cli.enroll";
 const CHECK: &str = "cli.code";
@@ -77,7 +77,8 @@ const DISCONNECT: &str = "cli.disconnect";
 pub struct Request {
     /// The name that the CLI gave, such as `alice-laptop`. Show it as text, never as markup.
     pub name: String,
-    /// The SHA-256 digest of the public key of the CLI. The CLI shows the same digest, so the human can compare them.
+    /// The COSE Key Thumbprint of the key of the CLI. The CLI shows the same fingerprint
+    /// ([`Handle::fingerprint`](crate::custody::Handle::fingerprint)), so the human can compare them.
     pub fingerprint: [u8; 32],
     /// The loopback address of a CLI in the same computer as the browser, or `None` for a CLI that finishes with its
     /// device code alone. Tell the human the difference: approve a request with no loopback address only for a CLI on
@@ -215,7 +216,7 @@ impl Finish<'_> {
 struct Pending {
     check: [u8; 4],
     device: [u8; 32],
-    holder: Vec<u8>,
+    holder: Box<[u8; 2017]>,
     name: String,
     created: u64,
     loopback: Option<Loopback>,
@@ -250,7 +251,7 @@ impl Pending {
             Value::Text(REQUEST_FORM),
             Value::Bytes(&self.check),
             Value::Bytes(&self.device),
-            Value::Bytes(&self.holder),
+            Value::Bytes(&*self.holder),
             Value::Text(&self.name),
             Value::Unsigned(self.created),
             self.loopback
@@ -280,7 +281,7 @@ pub struct Device {
     pub serial: Serial,
     /// The name shown when the owner approved the request.
     pub name: String,
-    /// The SHA-256 digest of the CLI's public key.
+    /// The COSE Key Thumbprint of the key of the CLI, as [`Request::fingerprint`].
     pub fingerprint: [u8; 32],
     /// The end of the credential, since the Unix epoch.
     pub expires: Duration,
@@ -304,7 +305,7 @@ pub(crate) fn binding_key(authority: &Id<AuthorityKind>, account: &Id<Human>, se
 /// of the serial of a credential follow it.
 pub(crate) fn devices_prefix(authority: &Id<AuthorityKind>, account: &Id<Human>, epoch: &Epoch) -> Key {
     let scope = crypto::sha256(&cbor::form([
-        Value::Text("rsauthnz.local.devices.1"),
+        Value::Text("rsauthnz.local.devices.2"),
         authority.to_cbor(),
         account.to_cbor(),
         epoch.form(),
@@ -373,7 +374,7 @@ impl Authority {
         let pending = Pending {
             check: *code.check(),
             device: device.digest(),
-            holder: holder.to_vec(),
+            holder: Box::new(*holder),
             name: name.into(),
             created: now.estimate().as_secs(),
             loopback: loopback.cloned(),
@@ -411,7 +412,7 @@ impl Authority {
         let right = pending.check == *code.check();
         let ends = record.end.ok_or(Error::Record)?;
         let request = right.then(|| Request {
-            fingerprint: crypto::sha256(&pending.holder),
+            fingerprint: cose::fingerprint(&pending.holder),
             name: pending.name.clone(),
             loopback: pending.loopback.clone(),
             created: Duration::from_secs(pending.created),
@@ -572,7 +573,7 @@ impl Authority {
     ) -> Result<Finish<'_>, Failure<S::Error>> {
         let (key, record, pending) = self.pending(store, code, now).await?;
         pending.admits(code, device, redirect)?;
-        let holder: &[u8; 2017] = pending.holder.as_slice().try_into().map_err(|_| Error::Record)?;
+        let holder = &pending.holder;
         let Approval {
             account: approved,
             serial,
@@ -582,7 +583,6 @@ impl Authority {
         (&approved == account).ok_or(Error::Account)?;
         let capacity = self.capacity(store, account, &epoch, now).await?;
         let expires = now.estimate().checked_add(CLI_LIFETIME).ok_or(TimeError::Overflow)?;
-        let fingerprint = crypto::sha256(holder);
         let claims = Claims::new(
             self.id.clone(),
             self.grant.origin.clone(),
@@ -598,7 +598,7 @@ impl Authority {
             request: (key, record),
             account: account.clone(),
             serial,
-            holder: fingerprint,
+            holder: cose::fingerprint(holder),
             epoch,
             name: pending.name,
             capacity,
@@ -787,7 +787,7 @@ impl Authority {
         Some(Pending {
             check: (*check).try_into().ok()?,
             device: (*device).try_into().ok()?,
-            holder: holder.to_vec(),
+            holder: Box::new((*holder).try_into().ok()?),
             name: (*name).into(),
             created: *created,
             loopback,
@@ -951,7 +951,7 @@ impl Authority {
         let key = self.account_binding(account, serial);
         let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
         let held = self.decode_account(&record)?;
-        (held.holder == crypto::sha256(holder) && now.latest()? < Duration::from_secs(held.expires))
+        (held.holder == cose::fingerprint(holder) && now.latest()? < Duration::from_secs(held.expires))
             .ok_or(Error::NotEnrolled)?;
         Self::check_epoch(store, &held.epoch).await?;
         Ok((key, record, held))

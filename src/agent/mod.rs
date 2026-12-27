@@ -75,7 +75,7 @@ use rscrypto::{ChaCha20Rng, SecretBytes};
 use crate::account::{Fresh, generation::Epoch};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
-use crate::cose::PublicKey;
+use crate::cose;
 use crate::credential::Subject;
 use crate::crypto::{self, Algorithm};
 use crate::event::Type;
@@ -144,13 +144,13 @@ const ENROLLMENT_BODY: json::Limits = json::Limits {
 };
 
 /// The first item of each CBOR form of this module. The number changes with the form.
-const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.5";
-const AGENT_FORM: &str = "rsauthnz.agent.6";
+const REQUEST_FORM: &str = "rsauthnz.agent.enrollment.6";
+const AGENT_FORM: &str = "rsauthnz.agent.7";
 const CLIENT_FORM: &str = "rsauthnz.agent.client.2";
 const ANCHOR_FORM: &str = "rsauthnz.agent.anchor.1";
 /// The domain of the identifier of the client agent of an owner and a client.
 const CLIENT_AGENT_FORM: &str = "rsauthnz.agent.client-agent.1";
-const ROTATION_FORM: &str = "rsauthnz.agent.rotation.2";
+const ROTATION_FORM: &str = "rsauthnz.agent.rotation.3";
 
 /// The actions of the audit records.
 const REQUEST: &str = "agent.request";
@@ -488,7 +488,6 @@ impl Enrollment {
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
         let names = ["name", "key", "loopback", "token", "credential", "proof"];
         let [name, key, loopback, token, credential, proof] = members_within::<_, 32>(json, &ENROLLMENT_BODY, names)?;
-        let key = base64url(&key.ok_or(Error::Malformed)?)?;
         let bootstrap = match (token, credential, proof) {
             (None, None, None) => None,
             (Some(token), None, None) => Some(Bootstrap::Token(token)),
@@ -499,7 +498,7 @@ impl Enrollment {
             _ => return Err(Error::Malformed),
         };
         Ok(Self {
-            key: Box::new(key.as_slice().try_into().map_err(|_| Error::Malformed)?),
+            key: public_key(key)?,
             name: name.ok_or(Error::Malformed)?,
             loopback: loopback.as_deref().map(Loopback::parse).transpose()?,
             bootstrap,
@@ -545,16 +544,18 @@ impl Finish {
     }
 }
 
-/// The JSON body of a rotation of the key of an agent: `{"agent","key","old_signature","new_signature"}`, with the text
-/// form of the agent identifier, the base64url of the new public key, and the base64url of the signatures of the
-/// rotation statement ([`Rotation::statement`]) by the current key and by the new key. The reader ignores each other
-/// member, so a member that names an owner names none.
+/// The JSON body of a rotation of the key of an agent: `{"agent","old_key","new_key","old_signature",
+/// "new_signature"}`, with the text form of the agent identifier, the base64url of the current and of the new public
+/// key, and the base64url of the signature of the rotation statement ([`Rotation::statement`]) by each of them. The
+/// reader ignores each other member, so a member that names an owner names none.
 #[derive(Debug)]
 pub struct Rotation {
     /// The agent.
     pub agent: Id<Agent>,
+    /// The current public key of the agent.
+    pub old_key: Box<[u8; KEY_BYTES]>,
     /// The new public key of the agent.
-    pub key: Box<[u8; KEY_BYTES]>,
+    pub new_key: Box<[u8; KEY_BYTES]>,
     /// The signature of the statement by the current key.
     pub old_signature: Vec<u8>,
     /// The signature of the statement by the new key.
@@ -568,24 +569,25 @@ impl Rotation {
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`] if `json` is not a JSON object with an agent identifier, a key of [`KEY_BYTES`] bytes, and
-    /// two signatures, or is longer than its bound.
+    /// [`Error::Malformed`] if `json` is not a JSON object with an agent identifier, two keys of [`KEY_BYTES`] bytes,
+    /// and two signatures, or is longer than its bound.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
-        let [agent, key, old, new] = members(json, ["agent", "key", "old_signature", "new_signature"])?;
+        let names = ["agent", "old_key", "new_key", "old_signature", "new_signature"];
+        let [agent, old_key, new_key, old_signature, new_signature] = members(json, names)?;
         let agent = agent.ok_or(Error::Malformed)?;
-        let key = base64url(&key.ok_or(Error::Malformed)?)?;
         Ok(Self {
             agent: agent.parse().map_err(|_| Error::Malformed)?,
-            key: Box::new(key.as_slice().try_into().map_err(|_| Error::Malformed)?),
-            old_signature: base64url(&old.ok_or(Error::Malformed)?)?,
-            new_signature: base64url(&new.ok_or(Error::Malformed)?)?,
+            old_key: public_key(old_key)?,
+            new_key: public_key(new_key)?,
+            old_signature: base64url(&old_signature.ok_or(Error::Malformed)?)?,
+            new_signature: base64url(&new_signature.ok_or(Error::Malformed)?)?,
         })
     }
 
     /// The statement that the current key `old` and the new key `new` of `agent` each sign for the rotation from the
-    /// key generation `generation` ([`Identity::generation`]): the canonical CBOR form `["rsauthnz.agent.rotation.2",
-    /// agent, old, new, generation]`, with the SHA-256 digest of each key. Each rotation raises the generation, so a
-    /// statement of an earlier generation never matches again, also after a rotation back to an earlier key.
+    /// key generation `generation` ([`Identity::generation`]): the canonical CBOR form `["rsauthnz.agent.rotation.3",
+    /// agent, old, new, generation]`, with the COSE Key Thumbprint of each key. Each rotation raises the generation, so
+    /// a statement of an earlier generation never matches again, also after a rotation back to an earlier key.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -593,8 +595,8 @@ impl Rotation {
         cbor::form([
             Value::Text(ROTATION_FORM),
             agent.to_cbor(),
-            Value::Bytes(&crypto::sha256(old)),
-            Value::Bytes(&crypto::sha256(new)),
+            Value::Bytes(&cose::fingerprint(old)),
+            Value::Bytes(&cose::fingerprint(new)),
             Value::Unsigned(generation),
         ])
         .into_vec()
@@ -640,6 +642,12 @@ pub(crate) fn base64url(text: &str) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// The public key of the member `text` of a body: the base64url of [`KEY_BYTES`] bytes.
+pub(crate) fn public_key(text: Option<String>) -> Result<Box<[u8; KEY_BYTES]>, Error> {
+    let key = base64url(&text.ok_or(Error::Malformed)?)?;
+    key.into_boxed_slice().try_into().map_err(|_| Error::Malformed)
+}
+
 /// An enrollment request, as the approval page shows it to a signed-in human ([`Agents::request`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -647,8 +655,8 @@ pub struct Request {
     pub agent: Id<Agent>,
     /// The name that the agent gave, such as `build-agent`. Show it as text, never as markup.
     pub name: String,
-    /// The SHA-256 digest of the public key of the agent. The agent shows the same digest, so the human can compare
-    /// them.
+    /// The COSE Key Thumbprint of the key of the agent. The agent shows the same fingerprint
+    /// ([`Handle::fingerprint`](crate::custody::Handle::fingerprint)), so the human can compare them.
     pub fingerprint: [u8; 32],
     /// The loopback address of a local agent, or `None` for an agent that finishes with its device code alone.
     pub loopback: Option<Loopback>,
@@ -790,8 +798,9 @@ pub enum Status {
 /// What an agent holds to prove its requests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Holder {
-    /// An enrolled agent: its composite ML-DSA-65 + ECDSA P-256 public key. Each request proves the possession of it.
-    Key(Box<[u8; KEY_BYTES]>),
+    /// An enrolled agent: the COSE Key Thumbprint of its composite ML-DSA-65 + ECDSA P-256 public key. Each request
+    /// presents the key, and proves the possession of it.
+    Key([u8; 32]),
     /// The agent of a workload that its owner approved for each run ([`Standing`]), which is [`Identity::workload`]. It
     /// holds no key: each run proves its own key, with a token of its platform for that key.
     Workload,
@@ -832,20 +841,14 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The public key of the agent, or `None` for an agent that holds no key.
-    #[must_use]
-    pub fn key(&self) -> Option<&[u8; KEY_BYTES]> {
-        match &self.holder {
-            Holder::Key(key) => Some(key),
-            Holder::Workload | Holder::Client(_) => None,
-        }
-    }
-
-    /// The SHA-256 digest of the public key, as the approval page shows it at the enrollment
+    /// The COSE Key Thumbprint of the key of the agent, as the approval page shows it at the enrollment
     /// ([`Request::fingerprint`]), or `None` for an agent that holds no key.
     #[must_use]
-    pub fn fingerprint(&self) -> Option<[u8; 32]> {
-        self.key().map(|key| crypto::sha256(key))
+    pub const fn fingerprint(&self) -> Option<[u8; 32]> {
+        match self.holder {
+            Holder::Key(thumbprint) => Some(thumbprint),
+            Holder::Workload | Holder::Client(_) => None,
+        }
     }
 
     /// The JSON body of the answer to the finish or to a rotation of the agent: `{"agent","owner","generation"}`, the
@@ -868,14 +871,15 @@ impl Identity {
         out
     }
 
-    /// The record form of an enrolled agent: `["rsauthnz.agent.6", owner, key, name, created, workload, anchor, web]`,
-    /// with `key` null for the agent of an approved workload, `created` in whole seconds, `workload` its form or null,
-    /// `anchor` the version of the anchor record of the agents of the owner, and `web` the key of [`Self::web`] or null.
+    /// The record form of an enrolled agent: `["rsauthnz.agent.7", owner, key, name, created, workload, anchor, web]`,
+    /// with `key` the COSE Key Thumbprint of its key, or null for the agent of an approved workload, `created` in whole
+    /// seconds, `workload` its form or null, `anchor` the version of the anchor record of the agents of the owner, and
+    /// `web` the key of [`Self::web`] or null.
     /// The record form of a client agent:
     /// `["rsauthnz.agent.client.2", owner, client, name, created, anchor]`.
     pub(crate) fn form(&self) -> Box<[u8]> {
         let key = match &self.holder {
-            Holder::Key(key) => Value::Bytes(&**key),
+            Holder::Key(thumbprint) => Value::Bytes(thumbprint),
             Holder::Workload => Value::Null,
             Holder::Client(client) => {
                 return cbor::form([
@@ -925,7 +929,7 @@ impl Identity {
                     _ => return None,
                 };
                 let holder = match key {
-                    Value::Bytes(key) => Holder::Key(Box::new((*key).try_into().ok()?)),
+                    Value::Bytes(thumbprint) => Holder::Key((*thumbprint).try_into().ok()?),
                     Value::Null if workload.is_some() => Holder::Workload,
                     _ => return None,
                 };
@@ -997,14 +1001,15 @@ type Approval = (Id<Human>, Epoch, Option<[u8; 32]>, Option<Decided>);
 
 /// An enrollment request record: `[REQUEST_FORM, check, device, agent, key, name, created, loopback, attempts,
 /// approved, workload, asked]`. `check` is the last 4 letters of the user code, `device` the SHA-256 digest of the
-/// device code, `created` the time of the request in whole seconds, `loopback` the loopback address or null,
-/// `attempts` the number of wrong checks, `approved` the [`Approval`] or null, `workload` its issuer and its subject,
-/// or null, and `asked` the first grant that the agent asks for, or null.
+/// device code, `key` the COSE Key Thumbprint of the key of the agent, `created` the time of the request in whole
+/// seconds, `loopback` the loopback address or null, `attempts` the number of wrong checks, `approved` the [`Approval`]
+/// or null, `workload` its issuer and its subject, or null, and `asked` the first grant that the agent asks for, or
+/// null.
 struct Pending {
     check: [u8; 4],
     device: [u8; 32],
     agent: Id<Agent>,
-    key: Box<[u8; KEY_BYTES]>,
+    key: [u8; 32],
     name: String,
     created: u64,
     loopback: Option<Loopback>,
@@ -1033,7 +1038,7 @@ impl Pending {
             Value::Bytes(&self.check),
             Value::Bytes(&self.device),
             self.agent.to_cbor(),
-            Value::Bytes(&*self.key),
+            Value::Bytes(&self.key),
             Value::Text(&self.name),
             Value::Unsigned(self.created),
             self.loopback
@@ -1101,7 +1106,7 @@ impl Pending {
             check: (*check).try_into().ok()?,
             device: (*device).try_into().ok()?,
             agent: Id::from_cbor(agent).ok()?,
-            key: Box::new((*key).try_into().ok()?),
+            key: (*key).try_into().ok()?,
             name: (*name).into(),
             created: *created,
             loopback,
@@ -1237,7 +1242,7 @@ impl Agents {
             check: *code.check(),
             device: device.digest(),
             agent: agent.clone(),
-            key: Box::new(*key),
+            key: cose::fingerprint(key),
             name: name.into(),
             created: now.estimate().as_secs(),
             loopback: loopback.cloned(),
@@ -1285,7 +1290,7 @@ impl Agents {
         let ends = record.end.ok_or(Error::Record)?;
         let request = right.then(|| Request {
             agent: pending.agent.clone(),
-            fingerprint: crypto::sha256(&*pending.key),
+            fingerprint: pending.key,
             name: pending.name.clone(),
             loopback: pending.loopback.clone(),
             workload: pending.workload.clone(),
@@ -1426,12 +1431,12 @@ impl Agents {
         let enrolled = Identity {
             agent: pending.agent.clone(),
             owner: owner.clone(),
-            holder: Holder::Key(pending.key.clone()),
+            holder: Holder::Key(pending.key),
             name: pending.name.clone(),
             workload: pending.workload.clone(),
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
-            version: self.version(1, &crypto::sha256(&*pending.key)),
+            version: self.version(1, &pending.key),
             anchor: anchor.version().clone(),
             end: None,
             web: None,
@@ -1482,7 +1487,7 @@ impl Agents {
 
     /// Proposes the rotation of the key of the agent of `rotation` to its new key. The current key and the new key
     /// each sign the statement of the current generation ([`Rotation::statement`]), so a rotation needs both keys, and
-    /// a statement of an earlier generation never matches again. The commit writes the identity with the new key at
+    /// a statement of an earlier generation never matches again. The commit writes the identity of the new key at
     /// the next generation, and keeps its owner, its name, its workload, and its time of creation. The plan names the
     /// identity as replaced, so the restore journal ends the earlier version: no restore gives the earlier key again.
     /// The audit names the agent and, as a separate field, its owner. Choose `operation`, and keep it for a lookup.
@@ -1495,10 +1500,10 @@ impl Agents {
     ///
     /// [`Error::NotEnrolled`] if the store holds no identity of the agent, or its owner stopped its agents
     /// ([`Self::stop`]). [`Error::Record`] if its record has no valid form. [`Error::Rotated`] if the new key is the
-    /// current key: a rotation to it committed, for example
-    /// before a lost response. [`Error::Signature`] if a signature does not verify with its key over the statement,
-    /// also for a statement of another generation, or if the checks pass the limits. [`Error::Transition`] for the
-    /// proposal, and [`Failure::Store`] if the read fails.
+    /// current key: a rotation to it committed, for example before a lost response. [`Error::Signature`] if the old key
+    /// is not the current key, if a signature does not verify with its key over the statement, also for a statement of
+    /// another generation, or if the checks pass the limits. [`Error::Transition`] for the proposal, and
+    /// [`Failure::Store`] if the read fails.
     pub async fn rotate<S: Store>(
         &self,
         store: &mut S,
@@ -1507,18 +1512,25 @@ impl Agents {
         operation: OperationId,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         let mut identity = self.identity(store, &rotation.agent).await?;
-        let current = identity.key().ok_or(Error::Keyless)?;
-        (*current != *rotation.key).ok_or(Error::Rotated)?;
-        let statement = Rotation::statement(&rotation.agent, current, &rotation.key, identity.generation);
+        let current = identity.fingerprint().ok_or(Error::Keyless)?;
+        let new = cose::fingerprint(&rotation.new_key);
+        (current != new).ok_or(Error::Rotated)?;
+        (current == cose::fingerprint(&rotation.old_key)).ok_or(Error::Signature)?;
+        let statement = Rotation::statement(
+            &rotation.agent,
+            &rotation.old_key,
+            &rotation.new_key,
+            identity.generation,
+        );
         for (public, signature) in [
-            (current, &rotation.old_signature),
-            (&*rotation.key, &rotation.new_signature),
+            (&rotation.old_key, &rotation.old_signature),
+            (&rotation.new_key, &rotation.new_signature),
         ] {
             let verifier = crypto::Verifier::ml_dsa_65_ecdsa_p256(public).ok_or(Error::Signature)?;
             let verified = verifier.verify(&statement, signature, &mut SignatureBudget::new(&self.limits));
             verified.is_ok_and(|verified| verified).ok_or(Error::Signature)?;
         }
-        identity.holder = Holder::Key(rotation.key.clone());
+        identity.holder = Holder::Key(new);
         let change = (ROTATE, "agent-key", crypto::sha256(&statement));
         Ok(self.replace(identity, change, now, operation)?)
     }
@@ -1548,9 +1560,8 @@ impl Agents {
             return Err(Error::Keyless.into());
         };
         let mut identity = self.identity(store, agent).await?;
-        let holder = identity.key().ok_or(Error::Keyless)?;
-        let signed = PublicKey::MlDsa65EcdsaP256(holder).thumbprint();
-        (artifact.confirmation == Some(signed)).ok_or(Error::Signature)?;
+        let holder = identity.fingerprint().ok_or(Error::Keyless)?;
+        (artifact.confirmation == Some(holder)).ok_or(Error::Signature)?;
         (identity.web.replace(key) != Some(key)).ok_or(Error::Rotated)?;
         Ok(self.replace(
             identity,
@@ -2004,7 +2015,7 @@ impl Agents {
     }
 
     /// The key of the identity record of `agent`: [`Kind::Agent`] with the SHA-256 digest of the canonical CBOR form
-    /// `["rsauthnz.agent.6", authority, agent]`.
+    /// `["rsauthnz.agent.7", authority, agent]`.
     pub(crate) fn agent_key(&self, agent: &Id<Agent>) -> Key {
         Kind::Agent.form_key([Value::Text(AGENT_FORM), self.authority.to_cbor(), agent.to_cbor()])
     }
@@ -2092,8 +2103,9 @@ pub enum Error {
     NotEnrolled,
     /// The new key of a rotation or for the web is the current key of the agent: its commit exists.
     Rotated,
-    /// A signature of a rotation does not verify with its key over the statement of the current generation, or a new key
-    /// for the web comes with a signature of an earlier key.
+    /// The old key of a rotation is not the current key of the agent, or a signature of the rotation does not verify
+    /// with its key over the statement of the current generation. Or a new key for the web comes with a signature of an
+    /// earlier key.
     Signature,
     /// The agent is of an approved workload, or a client agent of the bearer bridge. It holds no key, so it has no
     /// rotation and no child, and its grant has no allowance.
@@ -2110,7 +2122,7 @@ pub enum Error {
     Trust(trust::Error),
     /// The workload identity token refuses. The agent gets a new token.
     Token(jose::Error),
-    /// The workload credential or its proof refuses.
+    /// The workload credential or its proof refuses, or the key or the proof of a parent agent.
     Credential(credential::Error),
     /// The trust snapshot does not admit the workload credential: it has no registration of the workload, or a
     /// rotation, a recovery, or a revocation ended the credential. The workload gets a new credential.
@@ -2203,7 +2215,7 @@ impl fmt::Display for Error {
             Self::Driver(error) => write!(f, "the commit driver refused: {error}"),
             Self::Trust(error) => write!(f, "the key set of the platform refused: {error}"),
             Self::Token(error) => write!(f, "the workload identity token refused: {error}"),
-            Self::Credential(error) => write!(f, "the workload credential refused: {error}"),
+            Self::Credential(error) => write!(f, "the credential or the proof refused: {error}"),
             Self::Admission => f.write_str("the trust snapshot does not admit the workload credential"),
             Self::Workload => f.write_str("a text or the platform of the workload is not valid"),
             Self::Reason => f.write_str("the reason is empty, too long, or fails the text check"),

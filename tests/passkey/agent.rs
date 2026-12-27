@@ -29,6 +29,7 @@ use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 use super::authenticator::{Get, Passkey};
 use super::session::BOB;
+use super::thumbprint::thumbprint;
 use super::{HANDLE, ORIGIN, RP_ID, START, Site, alice, at, ready, wrong};
 
 /// The site of alice with her passkey, and the agent enrollment of the site.
@@ -321,7 +322,8 @@ pub(super) fn rotation(agent: &Id<AgentId>, old: u8, new: u8, generation: u64, s
     });
     Rotation {
         agent: agent.clone(),
-        key: Box::new(key(new)),
+        old_key: Box::new(key(old)),
+        new_key: Box::new(key(new)),
         old_signature,
         new_signature,
     }
@@ -351,7 +353,7 @@ fn an_agent_that_alice_approves_gets_an_identity_that_she_owns() {
     let shown = world.show(&access, &agent.started.code, 21).expect("a request");
     let shown = shown.expect("the code is right");
     assert_eq!(shown.name, "build-agent");
-    assert_eq!(shown.fingerprint, rscrypto::Sha256::digest(&agent.key));
+    assert_eq!(shown.fingerprint, thumbprint(&agent.key));
     assert_eq!((shown.loopback, shown.approved), (None, false));
     assert!(matches!(world.finish(&agent, None, 21), Ok(Status::Waiting)));
 
@@ -359,7 +361,7 @@ fn an_agent_that_alice_approves_gets_an_identity_that_she_owns() {
     assert!(matches!(world.enroll(&agent, None, 23), Outcome::Accepted(_)));
     let identity = world.identity(&agent).expect("the identity");
     assert_eq!((&identity.owner, &identity.agent), (&alice(), &agent.started.agent));
-    assert_eq!(identity.key(), Some(&agent.key));
+    assert_eq!(identity.fingerprint(), Some(thumbprint(&agent.key)));
     // The finish consumed the request.
     assert_eq!(world.finish(&agent, None, 24).err(), Some(Error::Request));
 }
@@ -605,7 +607,8 @@ fn a_restore_ends_pending_requests_and_loses_a_later_identity() {
     let (_, fresh) = world.session();
     assert!(matches!(world.approve(&again, &fresh, 31), Outcome::Accepted(_)));
     assert!(matches!(world.enroll(&again, None, 32), Outcome::Accepted(_)));
-    assert_eq!(world.identity(&again).expect("the identity").key(), Some(&enrolled.key));
+    let identity = world.identity(&again).expect("the identity");
+    assert_eq!(identity.fingerprint(), Some(thumbprint(&enrolled.key)));
 }
 
 /// A recovery of the account of the owner ends each approval before it: a finish that the agent proposed before the
@@ -891,15 +894,19 @@ fn a_rotation_needs_the_current_key_and_then_the_old_key_refuses() {
 
     let first = rotation(&id, 2, 3, 1, [2, 3]);
     let body = format!(
-        r#"{{"agent":"{id}","key":"{}","old_signature":"{}","new_signature":"{}","owner":"acme:bob"}}"#,
-        base64url(&*first.key),
+        r#"{{"agent":"{id}","old_key":"{}","new_key":"{}","old_signature":"{}","new_signature":"{}","owner":"acme:bob"}}"#,
+        base64url(&*first.old_key),
+        base64url(&*first.new_key),
         base64url(&first.old_signature),
         base64url(&first.new_signature),
     );
     let parsed = Rotation::parse(body.as_bytes()).expect("a body");
     assert!(matches!(world.rotate(&parsed, 31), Ok(Outcome::Accepted(_))));
     let rotated = world.identity(&agent).expect("the identity");
-    assert_eq!((rotated.key(), rotated.generation), (Some(&key(3)), 2));
+    assert_eq!(
+        (rotated.fingerprint(), rotated.generation),
+        (Some(thumbprint(&key(3))), 2)
+    );
     assert_eq!((&rotated.owner, rotated.name.as_str()), (&alice(), "build-agent"));
     // A lost response: the same body again tells that the rotation committed.
     assert_eq!(world.rotate(&first, 32).err(), Some(Error::Rotated));

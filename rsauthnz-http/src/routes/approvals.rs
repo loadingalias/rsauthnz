@@ -15,7 +15,7 @@ use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
-use super::agents::{allowance, grant_body, granted, permissions};
+use super::agents::{allowance, grant_body, granted, permissions, public_key};
 use super::{
     Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, invalid, parameter, refuse, reply, required,
     text, texts,
@@ -157,17 +157,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
         Ok(done())
     }
 
-    /// The grant request of an agent with no credential, `{"agent","deadline","permissions","reason","nonce","proof"}`,
-    /// whose proof covers [`approval::ask_statement`] for the audience of the site: `{"request","expires","page"}` after
-    /// its commit, with the address of the approval page.
+    /// The grant request of an agent with no credential, `{"agent","key","deadline","permissions","reason","nonce",
+    /// "proof"}`, whose proof covers [`approval::ask_statement`] for the audience of the site:
+    /// `{"request","expires","page"}` after its commit, with the address of the approval page.
     pub(super) async fn grant_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let names = ["agent", "nonce", "proof", "reason"];
-        let ([agent, nonce, proof, reason], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
-        let (agent, proof) = (agent.parse()?, base64url(&proof)?);
+        let names = ["agent", "key", "nonce", "proof", "reason"];
+        let ([agent, key, nonce, proof, reason], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
+        let (agent, key, proof) = (agent.parse()?, public_key(&key)?, base64url(&proof)?);
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let audiences = [auth::audience()];
         let ask = Ask {
             agent: &agent,
+            key: &key,
             draft: Draft {
                 allowance: None,
                 ..body.draft(&audiences).ok_or_else(refuse)?

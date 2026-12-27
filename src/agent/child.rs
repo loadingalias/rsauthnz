@@ -9,16 +9,13 @@ use core::time::Duration;
 
 use super::{Agents, Anchor, CHILD, Error, Failure, Holder, Identity, KEY_BYTES, Route, name_valid, read};
 use crate::cbor::{self, Value};
-use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
-use crate::credential;
-use crate::crypto::{self, Algorithm};
 use crate::grant::{self, Allowance, Decided, Draft, Grant, permissions_form};
 use crate::id::{Agent, Authority, Id, Principal};
-use crate::limits::SignatureBudget;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{self, Record, Store};
 use crate::time::Reading;
 use crate::transition::{Dependency, OperationId, Proposal};
+use crate::{cose, credential};
 
 /// The first item of the statement of the enrollment of a child, and the domain of its operation identity.
 const CHILD_FORM: &str = "rsauthnz.agent.child.1";
@@ -77,6 +74,8 @@ pub fn end_statement(authority: &Id<Authority>, parent: &Id<Agent>, child: &Id<A
 pub struct Child<'a> {
     /// The parent, an enrolled agent whose grant has an allowance.
     pub parent: &'a Id<Agent>,
+    /// The current public key of the parent.
+    pub parent_key: &'a [u8; KEY_BYTES],
     /// The composite ML-DSA-65 + ECDSA P-256 public key that the child made in its custody.
     pub key: &'a [u8; KEY_BYTES],
     /// The name of the child, which passes the [text check](crate::text::check).
@@ -86,7 +85,7 @@ pub struct Child<'a> {
     /// 32 random bytes of the parent. After a lost response, send the same enrollment with the same nonce: it is the
     /// same operation, and it gives the same child.
     pub nonce: &'a [u8; 32],
-    /// The proof of possession of the current key of the parent ([`credential::ProofDraft`]) over the bytes of
+    /// The proof of possession of [`Self::parent_key`] ([`credential::ProofDraft`]) over the bytes of
     /// [`child_statement`], for the audience of the authority in its text form, with the nonce as its challenge.
     pub proof: &'a [u8],
 }
@@ -96,12 +95,13 @@ pub struct Child<'a> {
 pub struct ChildEnd<'a> {
     /// The parent.
     pub parent: &'a Id<Agent>,
+    /// The current public key of the parent.
+    pub parent_key: &'a [u8; KEY_BYTES],
     /// The child.
     pub child: &'a Id<Agent>,
     /// 32 random bytes of the parent, as for [`Child::nonce`].
     pub nonce: &'a [u8; 32],
-    /// The proof of possession of the current key of the parent over the bytes of [`end_statement`], as for
-    /// [`Child::proof`].
+    /// The proof of possession of [`Self::parent_key`] over the bytes of [`end_statement`], as for [`Child::proof`].
     pub proof: &'a [u8],
 }
 
@@ -152,7 +152,13 @@ impl Agents {
         let latest = now.latest()?;
         let statement = child_statement(&self.authority, child.parent, child.key, child.name, &child.draft);
         let (parent, identity) = self
-            .parent(store, child.parent, &statement, child.nonce, child.proof)
+            .parent(
+                store,
+                (child.parent, child.parent_key),
+                &statement,
+                child.nonce,
+                child.proof,
+            )
             .await?;
         let owner = parent.owner.clone();
         let grant_key = grant::key(&self.authority, &owner, child.parent);
@@ -216,15 +222,16 @@ impl Agents {
             driver.observe(&record.version);
         }
         let slot = u8::try_from(slot).expect("a slot is below CHILDREN_MAX");
+        let key = cose::fingerprint(child.key);
         let enrolled = Identity {
             agent: agent.clone(),
             owner: owner.clone(),
-            holder: Holder::Key((*child.key).into()),
+            holder: Holder::Key(key),
             name: child.name.into(),
             workload: None,
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
-            version: self.version(1, &crypto::sha256(child.key)),
+            version: self.version(1, &key),
             anchor: anchor.version.clone(),
             end: Some(deadline),
             web: None,
@@ -265,7 +272,8 @@ impl Agents {
         now: Reading,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         let statement = end_statement(&self.authority, end.parent, end.child);
-        let (parent, _) = self.parent(store, end.parent, &statement, end.nonce, end.proof).await?;
+        let parent = (end.parent, end.parent_key);
+        let (parent, _) = self.parent(store, parent, &statement, end.nonce, end.proof).await?;
         let key = self.agent_key(end.child);
         let grant_key = grant::key(&self.authority, &parent.owner, end.child);
         let [record, grant] = store.read_keys([&key, &grant_key]).await.map_err(Failure::Store)?;
@@ -283,28 +291,21 @@ impl Agents {
         Ok((proposal, Plan::default()))
     }
 
-    /// The current identity of the parent `parent` and its record, after the check of its proof `proof` of
-    /// `statement` with the challenge `nonce`.
+    /// The current identity of the parent `parent` and its record, after the check of its key `key` and of the proof
+    /// `proof` of `statement` by that key with the challenge `nonce`.
     async fn parent<S: Store>(
         &self,
         store: &mut S,
-        parent: &Id<Agent>,
+        (parent, key): (&Id<Agent>, &[u8; KEY_BYTES]),
         statement: &[u8],
         nonce: &[u8; 32],
         proof: &[u8],
     ) -> Result<(Identity, Record), Failure<S::Error>> {
         let record = read(store, &self.agent_key(parent)).await?.ok_or(Error::NotEnrolled)?;
         let identity = Identity::parse(parent, &record, self.limits).ok_or(Error::Record)?;
-        let key = identity.key().ok_or(Error::Keyless)?;
-        let key = CoseKey {
-            kid: None,
-            alg: None,
-            public: PublicKey::MlDsa65EcdsaP256(key),
-        };
-        let key = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key).map_err(|_| Error::Record)?;
+        let holder = identity.fingerprint().ok_or(Error::Keyless)?;
         let audience = self.authority.to_string();
-        let budget = &mut SignatureBudget::new(&self.limits);
-        credential::check_proof(&key, statement, &audience, proof, nonce, self.limits, budget)?;
+        credential::check_holder(key, &holder, statement, &audience, proof, nonce, self.limits)?;
         Ok((identity, record))
     }
 }

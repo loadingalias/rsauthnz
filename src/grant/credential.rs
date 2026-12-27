@@ -15,9 +15,8 @@ use super::{Error, Failure, Grant, Grants, key};
 use crate::agent::{self, Holder, KEY_BYTES, Run};
 use crate::authz::Policy;
 use crate::cbor::{self, Value};
-use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
+use crate::cose::{PublicKey, TrustedKey};
 use crate::credential::{self, Awaiting, Claims, Draft, Serial, Subject};
-use crate::crypto::Algorithm;
 use crate::custody::Handle;
 use crate::id::{Agent, Audience, Authority, Id, Kind as IdKind, Principal, Purpose};
 use crate::limits::SignatureBudget;
@@ -82,6 +81,8 @@ pub fn statement(
 pub struct Request<'a> {
     /// The agent.
     pub agent: &'a Id<Agent>,
+    /// The current public key of the agent, or the key of the run.
+    pub key: &'a [u8; KEY_BYTES],
     /// The audience of the credential: one audience of the grant.
     pub audience: &'a Id<Audience>,
     /// The lifetime in whole seconds, or `None` for [`LIFETIME_DEFAULT`]. The credential ends at the grant deadline at
@@ -91,9 +92,9 @@ pub struct Request<'a> {
     /// same request with the same nonce: it is the same operation.
     pub nonce: &'a [u8; 32],
     /// The run of the workload, for the agent of an approved workload. `None` for an agent with its own key.
-    pub run: Option<&'a Run<'a>>,
-    /// The proof of possession of the current key of the agent, or of the key of the run ([`credential::ProofDraft`]),
-    /// over the bytes of [`statement`], for the audience of the request, with the nonce as its challenge.
+    pub run: Option<&'a Run>,
+    /// The proof of possession of [`Self::key`] ([`credential::ProofDraft`]) over the bytes of [`statement`], for the
+    /// audience of the request, with the nonce as its challenge.
     pub proof: &'a [u8],
 }
 
@@ -114,34 +115,27 @@ impl Request<'_> {
     }
 }
 
-/// The JSON body of a request of an agent: `{"agent","audience","lifetime","nonce","proof","key","token"}`, with the
+/// The JSON body of a request of an agent: `{"agent","key","audience","lifetime","nonce","proof","token"}`, with the
 /// text form `namespace:value` of each identifier, the lifetime in whole seconds or no member for the default, and the
-/// base64url of the nonce and of the proof. Only a run of an approved workload gives the base64url of its key, and its
-/// token. The reader ignores each other member, so a member that names an owner names none.
+/// base64url of the key, of the nonce, and of the proof. Only a run of an approved workload gives a token. The reader
+/// ignores each other member, so a member that names an owner names none.
 #[derive(Debug)]
 pub struct Body {
     /// The agent.
     pub agent: Id<Agent>,
+    /// The current public key of the agent, or the key of the run.
+    pub key: Box<[u8; KEY_BYTES]>,
     /// The audience of the credential.
     pub audience: Id<Audience>,
     /// The lifetime, or `None` for [`LIFETIME_DEFAULT`].
     pub lifetime: Option<Duration>,
     /// The nonce of the agent.
     pub nonce: [u8; 32],
-    /// The proof of possession of the current key of the agent, or of the key of the run.
+    /// The proof of possession of the key.
     pub proof: Vec<u8>,
-    /// The key and the token of a run of an approved workload.
-    pub run: Option<RunToken>,
-}
-
-/// The token of the platform of a run, and the key of the run, which the token names: the host checks them with
-/// [`Platform::attest`](agent::Platform::attest) before [`Grants::credential`].
-#[derive(Debug)]
-pub struct RunToken {
-    /// The public key of the run.
-    pub key: Box<[u8; KEY_BYTES]>,
-    /// The token.
-    pub token: SecretString,
+    /// The token of the platform of a run of an approved workload, which names the key of the run. The host checks it
+    /// with [`Platform::attest`](agent::Platform::attest) before [`Grants::credential`].
+    pub token: Option<SecretString>,
 }
 
 impl Body {
@@ -151,11 +145,11 @@ impl Body {
     ///
     /// # Errors
     ///
-    /// [`Error::Malformed`] if `json` is not a JSON object with an agent, an audience, a nonce of 32 bytes, and a
-    /// proof, or has more than 8 members, a lifetime that is not a whole number, or a key of a run with no token or a
-    /// token with no key, or is longer than its bound.
+    /// [`Error::Malformed`] if `json` is not a JSON object with an agent, a key of [`KEY_BYTES`] bytes, an audience, a
+    /// nonce of 32 bytes, and a proof, or has more than 8 members or a lifetime that is not a whole number, or is longer
+    /// than its bound.
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
-        let names = ["agent", "audience", "nonce", "proof", "key", "token"];
+        let names = ["agent", "key", "audience", "nonce", "proof", "token"];
         let mut scratch = [Slot::EMPTY; agent::SLOTS];
         let (texts, lifetime) = json::read(json, &BODY, Rfc8259, &mut scratch, |reader| {
             let (mut texts, mut lifetime) = ([const { None }; 6], None);
@@ -170,38 +164,32 @@ impl Body {
             Ok((texts, lifetime))
         })
         .map_err(|_| Error::Malformed)?;
-        let [agent, audience, nonce, proof, key, token] = texts;
+        let [agent, key, audience, nonce, proof, token] = texts;
         fn id<K: IdKind>(text: Option<String>) -> Result<Id<K>, Error> {
             let text = text.ok_or(Error::Malformed)?;
             text.parse().map_err(|_| Error::Malformed)
         }
         let bytes =
             |text: Option<String>| agent::base64url(&text.ok_or(Error::Malformed)?).map_err(|_| Error::Malformed);
-        (key.is_some() == token.is_some()).ok_or(Error::Malformed)?;
-        let run = match token {
-            Some(token) => Some(RunToken {
-                key: Box::new(bytes(key)?.as_slice().try_into().map_err(|_| Error::Malformed)?),
-                token: SecretString::from_string(token),
-            }),
-            None => None,
-        };
         Ok(Self {
             agent: id(agent)?,
+            key: agent::public_key(key).map_err(|_| Error::Malformed)?,
             audience: id(audience)?,
             lifetime: lifetime.map(Duration::from_secs),
             nonce: bytes(nonce)?.try_into().map_err(|_| Error::Malformed)?,
             proof: bytes(proof)?,
-            run,
+            token: token.map(SecretString::from_string),
         })
     }
 
-    /// The request of the body, with the checked run of [`Self::run`].
+    /// The request of the body, with the checked run of [`Self::token`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn request<'a>(&'a self, run: Option<&'a Run<'a>>) -> Request<'a> {
+    pub fn request<'a>(&'a self, run: Option<&'a Run>) -> Request<'a> {
         Request {
             agent: &self.agent,
+            key: &self.key,
             audience: &self.audience,
             lifetime: self.lifetime,
             nonce: &self.nonce,
@@ -290,7 +278,8 @@ impl Grants {
     ///
     /// [`Error::Lifetime`] for a lifetime past [`LIFETIME_MAX`] or under one second, and [`Error::Time`] for a reading
     /// with no bound. [`Error::NotEnrolled`] if the store holds no identity of the agent, and [`Error::Credential`] if
-    /// the proof does not verify with its current key, or if `issuer` is an SLH-DSA key, which signs no credential.
+    /// the key of the request is not its current key or did not sign the proof, or if `issuer` is an SLH-DSA key, which
+    /// signs no credential.
     /// [`Error::Holder`] for a run of an agent with its own key, for no run of the agent of a workload, and for a client
     /// agent. [`Error::Workload`] for a run of another workload than the approved one.
     /// [`Error::NoGrant`] if the agent has no grant, [`Error::Expired`] at or after its deadline, [`Error::Audience`]
@@ -312,6 +301,7 @@ impl Grants {
         let issuer = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
         let Request {
             agent,
+            key: public,
             audience,
             nonce,
             run,
@@ -319,26 +309,19 @@ impl Grants {
             ..
         } = request;
         let identity = self.identity(store, agent).await?;
-        let public = match (&identity.holder, run, &identity.workload) {
-            (Holder::Key(key), None, _) => key,
+        let holder = match (&identity.holder, run, &identity.workload) {
+            (Holder::Key(thumbprint), None, _) => *thumbprint,
             (Holder::Workload, Some(run), Some(approved)) => run.key(approved).ok_or(Error::Workload)?,
             _ => return Err(Error::Holder.into()),
         };
-        let public = PublicKey::MlDsa65EcdsaP256(public);
-        let holder = CoseKey {
-            kid: None,
-            alg: None,
-            public: public.clone(),
-        };
-        let holder = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &holder).map_err(|_| Error::Record)?;
-        credential::check_proof(
+        let holder = credential::check_holder(
+            public,
             &holder,
             &statement(&self.authority, agent, audience, request.lifetime),
             &audience.to_string(),
             proof,
             nonce,
             self.limits,
-            &mut SignatureBudget::new(&self.limits),
         )?;
         let grant_key = key(&self.authority, &identity.owner, agent);
         let retired_key = crate::retire::key(&self.authority);
@@ -375,7 +358,7 @@ impl Grants {
             serial,
             expires,
         );
-        let draft = Draft::credential(&issuer, &claims, Some(public), now)?;
+        let draft = Draft::credential(&issuer, &claims, Some(PublicKey::MlDsa65EcdsaP256(public)), now)?;
         let audit = Audit::of(Principal::Agent(agent.clone()), ISSUE, now);
         let asked = Value::Array(vec![
             self.authority.to_cbor(),

@@ -59,7 +59,8 @@ A Rust agent uses the [client](client.md), which sends the requests of this page
 `Sec-Fetch-Site`, and no `Cookie`. Each key, signature, and nonce in a body is base64url with no padding.
 
 Each agent keeps its key in a [custody](custody.md#hold-a-key-of-your-own). It is a key of `Algorithm::MlDsa65EcdsaP256`.
-`handle.public_key()` gives the bytes of the member `key`, and `handle.fingerprint()` the text that the owner compares.
+`handle.public_key()` gives the bytes of the member `key`, and `handle.fingerprint()` the text that the owner compares. A
+program in another language [computes the fingerprint](custody.md#hold-a-key-of-your-own).
 
 ## Pair an agent
 
@@ -202,7 +203,7 @@ credential for its own key with no prompt, never wider than the grant.
 4. In each run, the program makes a key and asks GitHub for a token:
    `GET $ACTIONS_ID_TOKEN_REQUEST_URL&audience=<percent-encoded audience>` with
    `Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN`. The member `value` of the answer is the token.
-5. The program [asks for a credential](grants.md#get-an-agent-credential) with two more members: `"key"` and `"token"`.
+5. The program [asks for a credential](grants.md#get-an-agent-credential) with its key and one more member, `"token"`.
    For the next credential, it asks for a new token.
 
 A token must have the exact subject and the exact text of each claim. An approval has at most 8 claims. A text that ends in
@@ -263,7 +264,8 @@ let statement = Rotation::statement(&agent, &current_key, &new_key, generation);
 [key for other sites](#sign-requests-to-other-sites). The agent sends this body to `POST /agents/rotate`:
 
 ```json
-{"agent":"rsauthnz:…","key":"<base64url of the new key>","old_signature":"<base64url>","new_signature":"<base64url>"}
+{"agent":"rsauthnz:…","old_key":"<base64url>","new_key":"<base64url>",
+ "old_signature":"<base64url>","new_signature":"<base64url>"}
 ```
 
 The old key and each credential of it then refuse. After a lost answer, send the same body again, and use the new key. A

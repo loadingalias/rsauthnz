@@ -24,6 +24,7 @@ use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscrypto::auth::{MlDsa65EcdsaP256, MlDsa65EcdsaP256SecretKey};
 
 use super::authenticator::Passkey;
+use super::thumbprint::thumbprint;
 use super::{START, Site, alice, at, ready, wrong};
 
 /// A key of the composite profile, as a CLI or the issuer holds it.
@@ -476,7 +477,7 @@ fn disconnect_needs_fresh_verification_and_ends_only_the_selected_cli() {
     assert_eq!(devices.len(), 2);
     let listed = devices.iter().find(|device| device.serial == first.serial).unwrap();
     assert_eq!(listed.name, "alice-laptop");
-    assert_eq!(listed.fingerprint, rscrypto::Sha256::digest(&first.key.public));
+    assert_eq!(listed.fingerprint, thumbprint(&first.key.public));
     assert_eq!(listed.expires, at(22).estimate() + local::CLI_LIFETIME);
     let op = OperationId::new(b"disconnect").unwrap();
     assert_eq!(
@@ -622,7 +623,7 @@ fn a_cli_that_alice_approves_calls_for_her_account_and_makes_no_administrator_ca
         world.show(&access, &cli.code, 21),
         Ok(Some(Request {
             name: "alice-laptop".into(),
-            fingerprint: rscrypto::Sha256::digest(&cli.key.public),
+            fingerprint: thumbprint(&cli.key.public),
             loopback: None,
             created: START + Duration::from_secs(20),
             ends: START + Duration::from_secs(20) + ENROLLMENT_LIFETIME,

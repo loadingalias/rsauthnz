@@ -24,8 +24,8 @@ use rsauthnz::{cose, credential, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
 use super::{
-    Answer, BODY_BYTES_MAX, Routes, after, base64url, done, fields, fields_within, invalid, members, next, parameter,
-    refuse, reply, required, text, texts,
+    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, after, base64url, done, fields, fields_within, invalid, members, next,
+    parameter, refuse, reply, required, text, texts,
 };
 use crate::bridge::{
     KEY_SET, RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token,
@@ -59,7 +59,7 @@ const GRANT: json::Limits = json::Limits {
     input_bytes_max: BODY_BYTES_MAX as u32,
     depth_max: 4,
     string_bytes_max: BODY_BYTES_MAX as u32,
-    members_max: 8,
+    members_max: MEMBERS_MAX,
     elements_max: 64,
     number_digits_max: 20,
 };
@@ -382,18 +382,21 @@ impl<S: Store + Journal + Clone> Routes<S> {
         granted(&self.auth.agent_workload(&access, &standing).await?)
     }
 
-    /// The enrollment of a child by its parent, `{"agent","key","name","deadline","permissions","allowance","nonce",
-    /// "proof"}` with the parent as `agent`, whose proof covers [`rsauthnz::agent::child_statement`] for the audience of
-    /// the site: the grant of the child after its commit, `{"agent","permissions","deadline"}`.
+    /// The enrollment of a child by its parent, `{"agent","key","child_key","name","deadline","permissions","allowance",
+    /// "nonce","proof"}` with the parent as `agent` and its key as `key`, whose proof covers
+    /// [`rsauthnz::agent::child_statement`] for the audience of the site: the grant of the child after its commit,
+    /// `{"agent","permissions","deadline"}`.
     pub(super) async fn agent_child<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let names = ["agent", "key", "name", "nonce", "proof"];
-        let ([parent, key, name, nonce, proof], body) = grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
+        let names = ["agent", "key", "child_key", "name", "nonce", "proof"];
+        let ([parent, parent_key, key, name, nonce, proof], body) =
+            grant_body(machine_json(request, BODY_BYTES_MAX)?, names)?;
         let (parent, proof) = (parent.parse()?, base64url(&proof)?);
-        let key: [u8; KEY_BYTES] = base64url(&key)?.try_into().map_err(|_| refuse())?;
+        let (parent_key, key) = (public_key(&parent_key)?, public_key(&key)?);
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let audiences = [auth::audience()];
         let child = Child {
             parent: &parent,
+            parent_key: &parent_key,
             key: &key,
             name: &name,
             draft: body.draft(&audiences).ok_or_else(refuse)?,
@@ -403,17 +406,20 @@ impl<S: Store + Journal + Clone> Routes<S> {
         granted(&self.auth.agent_child(&child).await?)
     }
 
-    /// The end of a child by its parent, `{"agent","child","nonce","proof"}` with the parent as `agent`, whose proof
-    /// covers [`rsauthnz::agent::end_statement`] for the audience of the site: `{}` after its commit.
+    /// The end of a child by its parent, `{"agent","key","child","nonce","proof"}` with the parent as `agent` and its key
+    /// as `key`, whose proof covers [`rsauthnz::agent::end_statement`] for the audience of the site: `{}` after its
+    /// commit.
     pub(super) async fn agent_end_child<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         // A composite proof is longer than the strings of a plain body.
         let body = machine_json(request, BODY_BYTES_MAX)?;
-        let [parent, child, nonce, proof] = fields_within(body, &GRANT, ["agent", "child", "nonce", "proof"])?;
-        let (parent, child) = (parent.parse()?, child.parse()?);
+        let names = ["agent", "key", "child", "nonce", "proof"];
+        let [parent, parent_key, child, nonce, proof] = fields_within(body, &GRANT, names)?;
+        let (parent, parent_key, child) = (parent.parse()?, public_key(&parent_key)?, child.parse()?);
         let nonce = base64url(&nonce)?.try_into().map_err(|_| refuse())?;
         let proof = base64url(&proof)?;
         let end = ChildEnd {
             parent: &parent,
+            parent_key: &parent_key,
             child: &child,
             nonce: &nonce,
             proof: &proof,
@@ -715,6 +721,12 @@ fn spent(items: &mut json::Array<'_>, spent: &[Spent]) -> Result<(), json::Error
     Ok(())
 }
 
+/// The public key of an agent in the base64url `text`.
+pub(super) fn public_key(text: &str) -> Result<Box<[u8; KEY_BYTES]>, Problem> {
+    let key = base64url(text)?.into_boxed_slice();
+    key.try_into().map_err(|_| refuse())
+}
+
 /// The terms of a grant in the JSON object `body` ([`grant_terms`]), and its string members `names`, in their order. A
 /// missing member refuses.
 pub(super) fn grant_body<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([String; N], Terms), Problem> {
@@ -730,7 +742,7 @@ pub(super) fn grant_body<const N: usize>(body: &[u8], names: [&str; N]) -> Resul
 fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option<String>; N], Terms), Problem> {
     let number = |value: json::Value<'_, '_, '_>| value.number()?.to_u64();
     let (mut deadline, mut permissions, mut allowance, mut claims) = (None, Vec::new(), None, Vec::new());
-    let mut scratch = [Slot::EMPTY; 32];
+    let mut scratch = [Slot::EMPTY; 64];
     let found = json::read(body, &GRANT, Rfc8259, &mut scratch, |reader| {
         texts(reader.value(), names, |key, value| {
             if *key == "deadline" {

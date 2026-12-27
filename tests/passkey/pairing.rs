@@ -17,6 +17,7 @@ use rsauthnz::transition::{self, Outcome, Proposal};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 
 use super::super::authenticator::Passkey;
+use super::super::thumbprint::thumbprint;
 use super::super::{alice, at, ready};
 use super::{World, base64url, key, refused};
 
@@ -92,7 +93,10 @@ fn a_pairing_code_pairs_one_agent_once_and_only_before_its_end() {
     let pasted = [&code.to_ascii_uppercase()[..], b"\n"].concat();
     let (proposal, plan, identity) = world.pair(&pairing(&pasted, 2), 21).expect("a pairing");
     assert!(matches!(world.commit((proposal, plan)), Outcome::Accepted(_)));
-    assert_eq!((&identity.owner, identity.key()), (&alice(), Some(&key(2))));
+    assert_eq!(
+        (&identity.owner, identity.fingerprint()),
+        (&alice(), Some(thumbprint(&key(2))))
+    );
     assert_eq!(world.paired(&pairing(&code, 2)), Ok(identity));
 
     assert_eq!(world.pair(&pairing(&code, 3), 22).err(), Some(Error::Offer));

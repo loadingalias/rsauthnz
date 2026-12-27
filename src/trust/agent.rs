@@ -8,7 +8,6 @@ use super::{Draft, Error, Failure, Members, Trust};
 use crate::agent::Identity;
 use crate::authz::{self, Policy};
 use crate::cbor::Value;
-use crate::cose::PublicKey;
 use crate::custody::Handle;
 use crate::evidence::Evidence;
 use crate::grant::{self, Approval, Grant, Grants};
@@ -55,7 +54,7 @@ impl Draft {
     /// Reads the identity, grant, retired algorithms, and the anchor of the agents of the owner in one store operation.
     /// Signs the absence of a grant too, and of an identity whose owner stopped its agents. A child has no offline
     /// grant: the snapshot signs its absence, because a verifier without the store cannot read the grant of each
-    /// ancestor ([`Grant::chain`]). An agent that holds no key of its own has none either ([`Identity::key`]).
+    /// ancestor ([`Grant::chain`]). An agent that holds no key of its own has none either ([`Identity::fingerprint`]).
     /// The caller authorizes disclosure of this owner's grant to the recipient.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
@@ -93,8 +92,7 @@ impl Draft {
         let key = identity
             .as_ref()
             .filter(|id| id.owner == *owner && id.anchored(anchor.as_ref()))
-            .and_then(Identity::key)
-            .map(|key| PublicKey::MlDsa65EcdsaP256(key).thumbprint());
+            .and_then(Identity::fingerprint);
         let member = match (key.as_ref(), &grant) {
             (Some(key), Some(record)) => {
                 let grant = Grant::parse(record, grants.limits).ok_or(Error::Form)?;

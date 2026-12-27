@@ -41,6 +41,8 @@ mod scan;
 mod servers;
 #[path = "passkey/session.rs"]
 mod session;
+#[path = "support/thumbprint.rs"]
+mod thumbprint;
 #[path = "passkey/vectors.rs"]
 mod vectors;
 

@@ -209,6 +209,12 @@ impl<'a> PublicKey<'a> {
     }
 }
 
+/// The fingerprint of `key`, the composite ML-DSA-65 + ECDSA P-256 key of an agent, a CLI, or an issuer: its COSE Key
+/// Thumbprint. A record, a check, and a page name the key by it.
+pub(crate) fn fingerprint(key: &[u8; 2017]) -> [u8; 32] {
+    PublicKey::MlDsa65EcdsaP256(key).thumbprint()
+}
+
 /// The `COSE_KeySet` of `keys` (RFC 9052, section 7). The `kid` (2) of each key is its thumbprint.
 pub(crate) fn key_set(keys: &[PublicKey<'_>]) -> Vec<u8> {
     let kids: Vec<[u8; 32]> = keys.iter().map(PublicKey::thumbprint).collect();

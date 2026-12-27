@@ -133,7 +133,8 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use crate::cbor::{self, Value};
-use crate::crypto::{self, Algorithm, Sha256, Verifier};
+use crate::cose;
+use crate::crypto::{Algorithm, Sha256, Verifier};
 use crate::custody::{Handle, Item, KeyId, Sealed};
 use crate::id::{Authority, AuthorityVersion, Id};
 use crate::limits::{Limits, SignatureBudget};
@@ -251,13 +252,13 @@ fn held() -> impl Iterator<Item = Kind> {
     Kind::ALL.into_iter().filter(|kind| form(*kind) == Form::Record)
 }
 
-/// The fingerprint of the key that signs a manifest: the SHA-256 digest of its public key. The operator takes it from
-/// the export and gives it to the import, which refuses a stream under another key.
+/// The fingerprint of the key that signs a manifest: its COSE Key Thumbprint, as [`Handle::fingerprint`] gives its text.
+/// The operator takes it from the export and gives it to the import, which refuses a stream under another key.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn fingerprint(key: &Handle) -> [u8; 32] {
-    crypto::sha256(&key.public_key())
+    key.thumbprint()
 }
 
 /// The cause of a refused export or import. No error holds a record.
@@ -1031,7 +1032,8 @@ impl Importer {
             return Err(Error::Form);
         };
         let header = Header::read(values).ok_or(Error::Form)?;
-        (crypto::sha256(public) == self.pin).ok_or(Error::Key)?;
+        let key = (*public).try_into().map_err(|_| Error::Key)?;
+        (cose::fingerprint(key) == self.pin).ok_or(Error::Key)?;
         (header.rp_id == self.rp_id).ok_or(Error::Site)?;
         self.public = public.to_vec();
         self.after = header.mark;

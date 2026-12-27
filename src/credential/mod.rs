@@ -1173,6 +1173,37 @@ pub(crate) fn check_proof(
     Ok(issued)
 }
 
+/// The trusted key of `key`, the composite ML-DSA-65 + ECDSA P-256 key that a request presents, after the check of its
+/// proof `proof` ([`check_proof`]) with a budget of `limits`. A key whose COSE Key Thumbprint is not `holder` refuses
+/// before the signature check.
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify).
+///
+/// # Errors
+///
+/// [`Error::Cose`] with [`cose::Error::KeyId`] for another key than the key of `holder`, or with
+/// [`cose::Error::Malformed`] if the P-256 point of `key` is not on the curve. The errors of [`check_proof`].
+pub(crate) fn check_holder(
+    key: &[u8; 2017],
+    holder: &[u8; 32],
+    artifact: &[u8],
+    audience: &str,
+    proof: &[u8],
+    challenge: &[u8],
+    limits: Limits,
+) -> Result<TrustedKey, Error> {
+    let key = CoseKey {
+        kid: None,
+        alg: None,
+        public: PublicKey::MlDsa65EcdsaP256(key),
+    };
+    let key = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key)?;
+    (key.kid() == holder).ok_or(cose::Error::KeyId)?;
+    let budget = &mut SignatureBudget::new(&limits);
+    check_proof(&key, artifact, audience, proof, challenge, limits, budget)?;
+    Ok(key)
+}
+
 /// Refuses an artifact or a proof `input`, decoded as `sign1`, that is not in the envelope of this format: the tag
 /// 18, the protected bucket of `key` with the `kid` `kid`, and an empty unprotected bucket.
 fn envelope(input: &[u8], sign1: &Sign1<'_>, key: &TrustedKey, kid: Option<&[u8; 32]>) -> Result<(), Error> {

@@ -47,7 +47,7 @@ use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Cause, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
 pub use self::budget::{Budget, PERIOD_MIN, Window};
-pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, RunToken, purpose, statement};
+pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
 pub use self::history::History;
 pub use self::hold::{
     Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PENDING_MAX, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement,
@@ -733,7 +733,7 @@ impl Grants {
         let identity = self.identity(store, agent).await?;
         (identity.owner == *owner).ok_or(Error::NotEnrolled)?;
         identity.end.is_none().ok_or(Error::Child)?;
-        (identity.key().is_some() || draft.allowance.is_none()).ok_or(Error::Holder)?;
+        (identity.fingerprint().is_some() || draft.allowance.is_none()).ok_or(Error::Holder)?;
         let (permissions, reads) = self.permitted(store, owner, draft, policy, now).await?;
         let principal = Principal::Human(owner.clone());
         let revising = self

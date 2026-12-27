@@ -14,12 +14,11 @@ use core::time::Duration;
 use rscodec::hex;
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use super::{Agents, Error, Failure, Holder, Identity, KEY_BYTES, Route, base64url, members, name_valid, read};
+use super::{Agents, Error, Failure, Holder, Identity, KEY_BYTES, Route, members, name_valid, public_key, read};
 use crate::account::Fresh;
 use crate::account::generation::Epoch;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
-use crate::crypto;
 use crate::grant::Decided;
 use crate::id::{Agent, Human, Id, Principal};
 use crate::limits::Limits;
@@ -27,6 +26,7 @@ use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{Key, OperationId, Prepared, Proposal};
+use crate::{cose, crypto};
 
 /// The random bytes of a pairing code: 128 bits.
 pub const PAIRING_CODE_BYTES: usize = 16;
@@ -145,10 +145,9 @@ impl Pairing {
     /// longer than its bound. The errors of [`PairingCode::parse`].
     pub fn parse(json: &[u8]) -> Result<Self, Error> {
         let [code, key, name] = members(json, ["code", "key", "name"])?;
-        let key = base64url(&key.ok_or(Error::Malformed)?)?;
         Ok(Self {
             code: PairingCode::parse(code.ok_or(Error::Malformed)?.as_bytes())?,
-            key: Box::new(key.as_slice().try_into().map_err(|_| Error::Malformed)?),
+            key: public_key(key)?,
             name: name.ok_or(Error::Malformed)?,
         })
     }
@@ -247,15 +246,16 @@ impl Agents {
             .ok_or(Error::Offer)?;
         let (operation, agent) = self.derive(secret, pairing);
         let anchor = self.anchor(store, &owner, driver).await?;
+        let thumbprint = cose::fingerprint(&pairing.key);
         let identity = Identity {
             agent,
             owner,
-            holder: Holder::Key(pairing.key.clone()),
+            holder: Holder::Key(thumbprint),
             name: pairing.name.clone(),
             workload: None,
             created: Duration::from_secs(now.estimate().as_secs()),
             generation: 1,
-            version: self.version(1, &crypto::sha256(&*pairing.key)),
+            version: self.version(1, &thumbprint),
             anchor: anchor.version().clone(),
             end: None,
             web: None,
@@ -296,14 +296,14 @@ impl Agents {
         let secret = self.pairing.as_deref().ok_or(Error::PairingKey)?;
         let (_, agent) = self.derive(secret, pairing);
         let identity = self.identity(store, &agent).await?;
-        (identity.key() == Some(&*pairing.key)).ok_or(Error::NotEnrolled)?;
+        (identity.fingerprint() == Some(cose::fingerprint(&pairing.key))).ok_or(Error::NotEnrolled)?;
         Ok(identity)
     }
 
     /// The operation identity and the agent identifier of `pairing`: keyed digests under `secret` of its code and of the
-    /// digest of its key, each in its own domain.
+    /// thumbprint of its key, each in its own domain.
     fn derive(&self, secret: &SecretBytes<32>, pairing: &Pairing) -> (OperationId, Id<Agent>) {
-        let key = crypto::sha256(&*pairing.key);
+        let key = cose::fingerprint(&pairing.key);
         let [operation, agent] = [OPERATION_FORM, AGENT_FORM].map(|form| {
             let domain = self.domain(form);
             cleared(|| crypto::blake3_keyed(secret.as_bytes(), &[&domain, pairing.code.0.as_bytes(), &key]))

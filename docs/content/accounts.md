@@ -151,7 +151,7 @@ These places keep data of the account. Delete it there as your rules require:
 
 | Place | Data | Until |
 | --- | --- | --- |
-| The [audit log](storage.md#read-the-audit-log), and the [receipts](receipts.md) of an auditor | The identifier of the account, and the grants of its agents | The end of their retention |
+| The [audit log](storage.md#read-the-audit-log), and the [receipts](receipts.md) of an auditor | The identifier of the account, and the identifiers, key fingerprints, and grants of its agents | The end of their retention |
 | The [restore journal](restore.md#prepare-for-a-restore), and each snapshot of the store | The records of the account from before the erasure | You delete them |
 | Open sign-ups, enrollments, and approvals | Names and public keys | Their end, at most 24 hours |
 | The [open holds](budgets.md#hold-the-amount-for-an-effect-in-your-database) of its agents | The identifiers of the account and of the agent, and the amount. The effect can still commit | You settle each hold |

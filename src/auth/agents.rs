@@ -546,10 +546,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.issuer()?;
         let policy = &*self.authorization().await?;
         // The fetch of a key set comes before the driver: a fetch holds no place of the pool.
-        let run = match &body.run {
-            Some(run) => {
-                let token = run.token.as_str();
-                let attest = |platform: &Platform, now| platform.attest(token, &run.key, now);
+        let run = match body.token.as_ref().map(SecretString::as_str) {
+            Some(token) => {
+                let attest = |platform: &Platform, now| platform.attest(token, &body.key, now);
                 Some(self.platform(token, attest).await?)
             }
             None => None,

@@ -59,13 +59,13 @@
 //! | `POST /agents/offer` | `{}`, or `{"deadline","permissions"}` for the first grant of the agent that pairs | `{"code":…}` after the commit: a pairing code that the person gives the agent. The pairing writes the identity and the grant together. Needs a fresh user verification |
 //! | `POST /agents/pair` | JSON of an agent: `{"code","key","name"}` | `{"agent","owner","generation"}` after the commit of the identity |
 //! | `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the identity of the pairing, after a lost reply. It commits nothing |
-//! | `POST /agents/rotate` | JSON of an agent: the rotation, signed by both keys | `{}` |
+//! | `POST /agents/rotate` | JSON of an agent: `{"agent","old_key","new_key","old_signature","new_signature"}`, with a signature of the [statement](rsauthnz::agent::Rotation::statement) by each key | `{}` |
 //! | `POST /agents/web-key` | `{"key"}` of an agent, the 32 bytes of an Ed25519 public key in base64url, with its HTTP message signature | `{}` after the commit: the key signs the requests of the agent for other sites (Web Bot Auth), in place of an earlier one |
 //! | `GET /agents/keys/<value>` | | The JWK set with the key of `POST /agents/web-key` of the agent with that identifier value, or `{"keys":[]}` when it ended or has none. A verifier can keep it for 60 seconds |
 //! | `POST /agents/workload` | `{"name","issuer","subject","claims":{…},"deadline","permissions"}`: the workload that the account approves for each of its runs ([`Standing`](rsauthnz::agent::Standing)), and the grant | `{"agent","permissions","deadline"}` after the commit. The person puts `agent` into the workload. Needs a fresh user verification |
-//! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","name","deadline","permissions","allowance","nonce","proof"}`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit. `403` for more than the grant or the allowance of the parent gives, and `409` when the parent has the most live children |
-//! | `POST /agents/child/end` | JSON of a parent agent: `{"agent","child","nonce","proof"}`, whose proof covers [`end_statement`](rsauthnz::agent::end_statement) | `{}` after the end of the child |
-//! | `POST /agents/credential` | JSON of an agent: `{"agent","audience","nonce","proof","lifetime"}`. A run of an approved workload also gives its `"key"` and the `"token"` of its platform for that key | `{"credential","expires","renew_at"}` after the commit |
+//! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","child_key","name","deadline","permissions","allowance","nonce","proof"}`, with its own key as `key`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit. `403` for more than the grant or the allowance of the parent gives, and `409` when the parent has the most live children |
+//! | `POST /agents/child/end` | JSON of a parent agent: `{"agent","key","child","nonce","proof"}`, whose proof covers [`end_statement`](rsauthnz::agent::end_statement) | `{}` after the end of the child |
+//! | `POST /agents/credential` | JSON of an agent: `{"agent","key","audience","nonce","proof","lifetime"}`. A run of an approved workload gives its own key, and the `"token"` of its platform for that key | `{"credential","expires","renew_at"}` after the commit |
 //! | `POST /agents/request` | `{"code":…}` | The agent of the user code for the review: `{"agent","workload","name","fingerprint","route","loopback","approved","created","ends","account","accountId","grant"}`, with `"grant"` the first grant that the agent asks for, `{"reason","deadline","permissions"}`, or `null` |
 //! | `POST /agents/approve` | `{"code":…,"accountId":…}`, and `"deadline"` and `"permissions"` for the first grant: the request of the agent or a narrower grant | `{"redirect":…}` to the loopback listener of the agent, or `{}`. The finish writes the identity and the grant together. Needs a fresh user verification |
 //! | `POST /agents/decline` | `{"code":…}` | `{}`: the request ends |
@@ -86,7 +86,7 @@
 //! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","action","resource","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
 //! | `POST /approvals/approve?set=…` | `credential.toJSON()` | `{"instances":[…]}` after the commit of the approval of the set of a review by the owner, with user verification: each approved instance |
 //! | `POST /approvals/deny` | `{"set":…}` | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
-//! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires","page"}` after the commit, with the address of the approval page for it. The request shares the slots, the denial, and the cool-down of `/approvals` |
+//! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","key","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires","page"}` after the commit, with the address of the approval page for it. The request shares the slots, the denial, and the cool-down of `/approvals` |
 //! | `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | `{"status":"pending"}`, `{"status":"granted"}`, or `{"status":"denied"}` |
 //! | `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","allowance","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants. The approval keeps `"allowance"`, what the agent can give child agents now, or null |
 //! | `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
@@ -160,8 +160,8 @@ pub const BODY_BYTES_MAX: usize = 16 * 1024;
 /// The session cookie of the route set: `__Host-session`.
 pub const SESSION: CookieName = CookieName::new("session").expect("a token");
 
-/// The most members of the JSON object of a route that [`fields_within`] reads.
-pub(crate) const MEMBERS_MAX: u32 = 8;
+/// The most members of a JSON object of a route.
+pub(crate) const MEMBERS_MAX: u32 = 16;
 
 /// The limits of a JSON body of a route: one object of string members.
 pub(crate) const FIELDS: json::Limits = json::Limits {

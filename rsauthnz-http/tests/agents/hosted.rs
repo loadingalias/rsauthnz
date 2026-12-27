@@ -6,9 +6,9 @@ use std::sync::Mutex;
 
 use rsauthnz::agent::{Binding, Platform};
 use rsauthnz::trust::{Freshness, KeySet};
-use rscrypto::Sha256;
 use rscrypto::auth::EcdsaP256SecretKey;
 
+use super::thumbprint::thumbprint;
 use super::*;
 
 /// The trust domain of the platform, and the audience of its tokens.
@@ -136,7 +136,7 @@ fn a_hosted_agent_enrolls_with_a_token_of_its_platform_and_the_review_gives_its_
     let (status, finished) = site.machine("/agents/finish", "application/json", finish.as_bytes());
     assert_eq!((status, finished.as_str()), (StatusCode::OK, "{}"));
     let (_, list) = site.send(&mut browser, "GET", "/agents", b"");
-    let fingerprint = base64url(&Sha256::digest(&key.public));
+    let fingerprint = base64url(&thumbprint(&key.public));
     let entry =
         format!(r#""agent":"{agent}",{workload},"name":"builder","fingerprint":"{fingerprint}","route":"workload""#);
     assert!(list.contains(&entry), "{list}");
@@ -205,8 +205,8 @@ fn an_owner_approves_a_workload_once_and_each_run_gets_a_credential_for_its_own_
     let workflow = |file: &str| format!(r#","workflow_ref":"octo/app/{file}""#);
     let environment = r#","environment":"release""#;
     let run = |key: &AgentKey, token: &str, nonce: u8| {
-        let run = format!(r#"{{"key":"{}","token":"{token}","#, base64url(&key.public));
-        let body = site.credential_body(key, agent, nonce).replacen('{', &run, 1);
+        let token = format!(r#"{{"token":"{token}","#);
+        let body = site.credential_body(key, agent, nonce).replacen('{', &token, 1);
         site.machine("/agents/credential", "application/json", body.as_bytes())
     };
     let runs = [(11, "refs/tags/v1"), (12, "refs/heads/main")].map(|(seed, at)| {

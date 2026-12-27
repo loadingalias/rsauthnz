@@ -249,6 +249,7 @@ impl Grantor {
         let proof = prove(self.holder, &statement, &audience(AUTHORITY), &nonce, seconds);
         let ask = Ask {
             agent: &agent,
+            key: &key(self.holder),
             draft,
             reason,
             nonce: &nonce,

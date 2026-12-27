@@ -34,7 +34,7 @@ A Rust CLI uses the [client](client.md#connect-a-cli), which does these steps. A
 1. Make a key in the [custody](#select-the-custody-of-the-cli-key) of the computer.
 2. Listen on `127.0.0.1` at a free port. Send `POST /cli/enroll` with the name of the computer, the public key, and the
    address of the listener. The answer holds a user code and a device code.
-3. Open `/cli?code=<user code>` in the browser, and show the SHA-256 fingerprint of the key.
+3. Open `/cli?code=<user code>` in the browser, and show the [fingerprint](custody.md#hold-a-key-of-your-own) of the key.
 4. After the approval, the browser brings a one-use code to the listener. Answer that request, and close the listener.
 5. Send `POST /cli/poll` with the three codes. Save the account and the serial from the answer.
 6. Send `POST /cli/finish`, and save the credential from the answer. It is not a secret, and it is valid for 365 days.

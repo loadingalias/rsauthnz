@@ -441,13 +441,20 @@ impl Handle {
         self.key.to_bytes()
     }
 
-    /// The fingerprint of the key: the base64url text of the SHA-256 digest of [`Self::public_key`]. The approval page of
-    /// an agent or a CLI shows the same text, so a program prints it and the person compares the two.
+    /// The fingerprint of the key: the base64url text of its COSE Key Thumbprint ([`TrustedKey::kid`]). The approval page
+    /// of an agent or a CLI shows the same text, so a program prints it and the person compares the two. A key with no
+    /// trusted key ([`Self::trusted`]) gives the SHA-256 digest of its public key.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        crypto::fingerprint(&self.public_key())
+        crypto::digest_text(&self.thumbprint())
+    }
+
+    /// The digest of [`Self::fingerprint`].
+    pub(crate) fn thumbprint(&self) -> [u8; 32] {
+        self.trusted()
+            .map_or_else(|| crypto::sha256(&self.public_key()), |key| *key.kid())
     }
 
     /// Whether `signature` is a valid signature of `message` by the key, with the empty context. The check first

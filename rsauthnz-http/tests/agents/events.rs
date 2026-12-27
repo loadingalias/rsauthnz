@@ -320,12 +320,7 @@ fn a_receiver_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
     );
     assert_eq!(status, StatusCode::OK, "{enrolled}");
     let child = member(&enrolled, "agent");
-    let (nonce, proof) = site.proved(
-        &key,
-        &agent::end_statement(&auth::authority(), &id(agent), &id(child)),
-        3,
-    );
-    let end = format!(r#"{{"agent":"{agent}","child":"{child}","nonce":"{nonce}","proof":"{proof}"}}"#);
+    let end = site.end_body(&key, agent, child, 3);
     let (status, ended) = site.machine("/agents/child/end", json, end.as_bytes());
     assert_eq!(status, StatusCode::OK, "{ended}");
     let of_child = [user, ("application", child)];

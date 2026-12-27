@@ -19,17 +19,16 @@ use crate::account::Fresh;
 use crate::authz::Policy;
 use crate::cbor::{self, Value};
 use crate::credential::{self, Subject};
-use crate::crypto;
 use crate::grant::{Draft, Grant};
 use crate::id::Principal;
 use crate::jose::{self, Jwt};
 use crate::limits::SignatureBudget;
 use crate::store::Store;
 use crate::store::driver::{Driver, Plan};
-use crate::text;
 use crate::time::Reading;
 use crate::transition::{OperationId, Proposal};
 use crate::trust::{KeySet, View};
+use crate::{cose, crypto, text};
 
 /// The most bytes of each text of a [`Workload`]: the most bytes of a SPIFFE ID.
 pub const WORKLOAD_BYTES_MAX: usize = 2048;
@@ -44,14 +43,15 @@ const SEPARATORS: [char; 3] = [':', '/', '@'];
 const WORKLOAD: &str = "agent.workload";
 
 /// The first item of the challenge of a proof of a workload credential.
-const CHALLENGE_FORM: &str = "rsauthnz.agent.bootstrap.1";
+const CHALLENGE_FORM: &str = "rsauthnz.agent.bootstrap.2";
 
 /// How a token of a [`Platform`] binds to the key of the agent that presents it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binding {
-    /// The audience of the token is the audience of the platform, `#`, and the base64url of the SHA-256 fingerprint of
-    /// the agent key ([`Self::audience`]). So a stolen token labels only the key that it names. SPIRE, the metadata
-    /// server of Google Cloud, and GitHub Actions give a token for the audience that the caller names.
+    /// The audience of the token is the audience of the platform, `#`, and the fingerprint of the agent key
+    /// ([`Self::audience`], [`Handle::fingerprint`](crate::custody::Handle::fingerprint)). So a stolen token labels only
+    /// the key that it names. SPIRE, the metadata server of Google Cloud, and GitHub Actions give a token for the
+    /// audience that the caller names.
     Key,
     /// The audience of the token is the audience of the platform. A stolen token labels each key until the token
     /// ends. Use it only for a platform that fixes the audience, such as a managed identity of Azure or a projected
@@ -67,7 +67,7 @@ impl Binding {
     #[must_use]
     pub fn audience(self, audience: &str, key: &[u8; KEY_BYTES]) -> String {
         match self {
-            Self::Key => [audience, "#", &crypto::fingerprint(key)].concat(),
+            Self::Key => [audience, "#", &crypto::digest_text(&cose::fingerprint(key))].concat(),
             Self::Bearer => audience.into(),
         }
     }
@@ -116,11 +116,14 @@ impl Platform {
     ///
     /// [`Error::Trust`] and [`Error::Token`] as for [`Self::verify`]. [`Error::Workload`] for a platform of
     /// [`Binding::Bearer`]: its token names no key, so a stolen one would serve the key of the thief with no prompt.
-    pub fn attest<'a>(&self, token: &str, key: &'a [u8; KEY_BYTES], now: Reading) -> Result<Run<'a>, Error> {
+    pub fn attest(&self, token: &str, key: &[u8; KEY_BYTES], now: Reading) -> Result<Run, Error> {
         (self.binding == Binding::Key).ok_or(Error::Workload)?;
         let (issuer, token) = self.check(token, key, now)?;
-        let issuer = issuer.into();
-        Ok(Run { key, issuer, token })
+        Ok(Run {
+            key: cose::fingerprint(key),
+            issuer: issuer.into(),
+            token,
+        })
     }
 
     /// The issuer of the platform, and the checked token `token` of the agent with the key `key`, at `now`.
@@ -185,13 +188,13 @@ impl Workload {
     }
 
     /// The challenge that the proof of a workload credential binds for the agent key `key`
-    /// ([`credential::ProofDraft::new`]): the canonical CBOR form `["rsauthnz.agent.bootstrap.1", fingerprint]`, with
-    /// the SHA-256 fingerprint of the key. So the proof starts the enrollment of that key only.
+    /// ([`credential::ProofDraft::new`]): the canonical CBOR form `["rsauthnz.agent.bootstrap.2", fingerprint]`, with
+    /// the COSE Key Thumbprint of the key. So the proof starts the enrollment of that key only.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub fn challenge(key: &[u8; KEY_BYTES]) -> Vec<u8> {
-        cbor::form([Value::Text(CHALLENGE_FORM), Value::Bytes(&crypto::sha256(key))]).into_vec()
+        cbor::form([Value::Text(CHALLENGE_FORM), Value::Bytes(&cose::fingerprint(key))]).into_vec()
     }
 
     /// The issuer: the SPIFFE ID of a trust domain, the `iss` of a token, or the authority of a workload credential.
@@ -345,18 +348,19 @@ impl Agents {
     }
 }
 
-/// One run of a workload: its key, and its checked token for that key ([`Platform::attest`]).
+/// One run of a workload: its checked token, and the COSE Key Thumbprint of the key that the token names
+/// ([`Platform::attest`]).
 #[derive(Debug)]
-pub struct Run<'a> {
-    key: &'a [u8; KEY_BYTES],
+pub struct Run {
+    key: [u8; 32],
     issuer: Box<str>,
     token: Jwt,
 }
 
-impl Run<'_> {
-    /// The key of the run, if its token has the issuer, the subject, and each claim of the approved workload
-    /// `approved`.
-    pub(crate) fn key(&self, approved: &Workload) -> Option<&[u8; KEY_BYTES]> {
+impl Run {
+    /// The thumbprint of the key of the run, if its token has the issuer, the subject, and each claim of the approved
+    /// workload `approved`.
+    pub(crate) fn key(&self, approved: &Workload) -> Option<[u8; 32]> {
         let covers = |approved: &str, text: &str| match approved.strip_suffix('*') {
             Some(start) => text.starts_with(start),
             None => approved == text,

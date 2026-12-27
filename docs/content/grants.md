@@ -54,13 +54,13 @@ The [client](client.md#sign-each-request) of a Rust agent gets each one with thi
    `agent` is the ID from the enrollment: `text.parse()?`. `random` is `rsauthnz::random::system()`, and `now` is
    `clock.read()`, as in the [quickstart](quickstart.md#the-server).
 
-2. It sends the nonce and the proof, each in base64url with no padding:
+2. It sends its public key, the nonce, and the proof, each in base64url with no padding:
 
    ```http
    POST /agents/credential
    Content-Type: application/json
 
-   {"agent":"rsauthnz:…","audience":"rsauthnz:site","nonce":"<base64url>","proof":"<base64url>"}
+   {"agent":"rsauthnz:…","key":"<base64url>","audience":"rsauthnz:site","nonce":"<base64url>","proof":"<base64url>"}
    ```
 
 3. The answer is `{"credential":"<base64url>","expires":1800000900,"renew_at":1800000450}`, with the times in Unix
@@ -68,7 +68,7 @@ The [client](client.md#sign-each-request) of a Rust agent gets each one with thi
 
 After a lost answer, ask again with a new nonce. For another lifetime, at most 1 hour, give `Some(lifetime)` to the
 statement, and `"lifetime"` in seconds to the body. A run of a
-[workload that its owner approved once](agent-enrollment.md#approve-a-workload-once) also sends `"key"` and `"token"`.
+[workload that its owner approved once](agent-enrollment.md#approve-a-workload-once) also sends `"token"`.
 
 ## Check each request
 
@@ -114,13 +114,14 @@ An enrolled agent can ask for its first grant, for more access, or for more time
    let statement = approval::ask_statement(&auth::authority(), &agent, &draft, "Triage the open issues");
    ```
 
-   `draft` is a [`grant::Draft`](../../src/grant/mod.rs) with the audience of the site and no allowance. The nonce and the
-   proof are as for a [credential](#get-an-agent-credential). The new grant replaces the current one, so name each permission
-   that the agent keeps. It ends each [child agent](#let-an-agent-enroll-child-agents), and the agent can enroll them again.
+   `draft` is a [`grant::Draft`](../../src/grant/mod.rs) with the audience of the site and no allowance. The key, the nonce,
+   and the proof are as for a [credential](#get-an-agent-credential). The new grant replaces the current one, so name each
+   permission that the agent keeps. It ends each [child agent](#let-an-agent-enroll-child-agents), and the agent can enroll
+   them again.
 2. It sends the same values to `POST /grant-requests`:
 
    ```json
-   {"agent":"rsauthnz:…","deadline":1800003600,"reason":"Triage the open issues",
+   {"agent":"rsauthnz:…","key":"<base64url>","deadline":1800003600,"reason":"Triage the open issues",
     "permissions":[{"resource":"app:repo-x","action":"app:repo.read"}],
     "nonce":"<base64url>","proof":"<base64url>"}
    ```
@@ -160,8 +161,8 @@ An agent that directs other agents can give them parts of its own access, with n
    sends the proof to `POST /agents/child`:
 
    ```json
-   {"agent":"rsauthnz:<parent>","key":"<base64url>","name":"reader","deadline":1800003600,
-    "permissions":[{"resource":"app:repo-x","action":"app:repo.read"}],
+   {"agent":"rsauthnz:<parent>","key":"<base64url of the parent key>","child_key":"<base64url>","name":"reader",
+    "deadline":1800003600,"permissions":[{"resource":"app:repo-x","action":"app:repo.read"}],
     "nonce":"<base64url>","proof":"<base64url>"}
    ```
 
@@ -172,8 +173,8 @@ A child has the owner of its parent, and each audit record names the child. Its 
 Each cost of a child also counts in the budget of each agent above it.
 
 The grant of a child never changes. When a grant above it changes or ends, the child ends too. To end one child, the parent
-sends `{"agent","child","nonce","proof"}` to `POST /agents/child/end`, with a proof over `agent::end_statement`. The owner can
-revoke a child as each other agent.
+sends `{"agent","key","child","nonce","proof"}` to `POST /agents/child/end`, with a proof over `agent::end_statement`. The
+owner can revoke a child as each other agent.
 
 ## Show the active access
 

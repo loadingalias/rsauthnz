@@ -190,11 +190,12 @@ impl Site {
             .expect("a signature");
         let body = grant::Body {
             agent: started.agent,
+            key: Box::new(public),
             audience,
             lifetime: None,
             nonce,
             proof: proof.finish(signature.as_bytes(), &mut budget()).expect("a proof"),
-            run: None,
+            token: None,
         };
         let credential = ready(auth.agent_credential(&body)).expect("the credential");
         let credential = credential.as_bytes().to_vec();

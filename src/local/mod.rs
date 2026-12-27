@@ -168,7 +168,7 @@ use crate::clear::cleared;
 
 use crate::cbor::{self, Value};
 use crate::cli::{self, Call, Challenge};
-use crate::cose::{PublicKey, Sign1, TrustedKey};
+use crate::cose::{self, PublicKey, Sign1, TrustedKey};
 use crate::credential::{self, Claims, Draft, Serial, Subject, Unsigned};
 use crate::crypto;
 use crate::custody::Handle;
@@ -204,7 +204,7 @@ const PREFIX: &str = "rsauthnz-bootstrap-1-";
 const IDENTITY_FORM: &str = "rsauthnz.local.bootstrap.1";
 const RECORD_FORM: &str = "rsauthnz.local.1";
 const VALUE_FORM: &str = "rsauthnz.local.value.2";
-const BINDING_FORM: &str = "rsauthnz.local.administrator.4";
+const BINDING_FORM: &str = "rsauthnz.local.administrator.5";
 const UNLINK_FORM: &str = "rsauthnz.local.unlink.1";
 /// The actions of the audit records.
 const ISSUE: &str = "bootstrap.issue";
@@ -554,7 +554,7 @@ impl Authority {
                 state: State::Consumed,
             },
             serial,
-            holder: crypto::sha256(holder),
+            holder: cose::fingerprint(holder),
             expires: expires.as_secs(),
             now,
         })
@@ -587,7 +587,7 @@ impl Authority {
     ) -> Result<Reissue, Failure<S::Error>> {
         now.latest()?;
         let (.., held) = self.bound(store, administrator, now).await?.ok_or(Error::Unknown)?;
-        (held.holder == crypto::sha256(holder)).ok_or(Error::Unknown)?;
+        (held.holder == cose::fingerprint(holder)).ok_or(Error::Unknown)?;
         Ok(Reissue {
             unsigned: Unsigned::from_parts(self.key.clone(), &held.protected, &held.payload),
             limits: self.limits,
@@ -1032,8 +1032,8 @@ impl Authority {
 
     /// The record form of a binding: `[BINDING_FORM, issue, owner, origin, issuer, kid, expires, holder, protected,
     /// payload]`. `issuer` is the custody ID of the issuer key and `kid` its COSE Key Thumbprint, `expires` the end of
-    /// the CLI credential in whole seconds, `holder` the SHA-256 digest of its `cnf` key, and `protected` and `payload`
-    /// the credential without its signature.
+    /// the CLI credential in whole seconds, `holder` the COSE Key Thumbprint of its `cnf` key, and `protected` and
+    /// `payload` the credential without its signature.
     fn binding_form(&self, issue: &Entry, expires: u64, holder: &[u8; 32], unsigned: &Unsigned) -> Box<[u8]> {
         cbor::form([
             Value::Text(BINDING_FORM),
@@ -1591,7 +1591,7 @@ enum State {
 }
 
 /// An administrator binding: the issue of the value that its consumption spent, the end of its CLI credential, the
-/// digest of its `cnf` key, and the credential without its signature.
+/// thumbprint of its `cnf` key, and the credential without its signature.
 #[derive(Debug)]
 struct Binding {
     issue: Entry,

@@ -1,10 +1,9 @@
 //! The account of a person: its lists, its export, its erasure, and the CLI request that its owner declines.
 
-use rscrypto::Sha256;
-
 use rsauthnz::account::FRESH_MAX;
 use rsauthnz::local;
 
+use super::thumbprint::thumbprint;
 use super::*;
 
 const READ: &str = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
@@ -25,7 +24,7 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
     // The last use of a passkey is a day. The start of a session is the earliest time of a clock with a bound of 1 s.
     let (start, day, opened) = (START + 10, START / 86_400 * 86_400, START + 9);
 
-    let print = |key: &AgentKey| base64url(&Sha256::digest(&key.public));
+    let print = |key: &AgentKey| base64url(&thumbprint(&key.public));
     let export = site.post(&mut alice, "/account/export", b"{}");
     let revision = member(&export, "revision");
     let expected = [
@@ -161,8 +160,8 @@ fn the_pages_of_each_list_give_each_item_of_the_account_once() {
 }
 
 /// Contract: an erasure needs a fresh user verification and the name of the account. It signs the browser out, ends the
-/// agents and the CLIs of the account, and leaves no activity and no record with the name or the key of one of them.
-/// Another account stays. A restore from a snapshot before the erasure applies it again.
+/// agents and the CLIs of the account, and leaves no activity, no name of one of them, and no key of a CLI. Another
+/// account stays. A restore from a snapshot before the erasure applies it again.
 #[test]
 fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore() {
     let site = Site::new("erase");
@@ -173,10 +172,9 @@ fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore()
     let (agent, _) = site.granted(&mut alice, &key, READ);
     let (cli, credential) = site.cli(&alice, &laptop);
     assert_eq!(site.call(&cli, &laptop, &credential), Ok(()));
-    let person: [(&str, &[u8]); 5] = [
+    let person: [(&str, &[u8]); 4] = [
         ("name", b"alice"),
         ("name of an agent", b"build-agent"),
-        ("key of an agent", &key.public),
         ("name of a CLI", b"laptop"),
         ("key of a CLI", &laptop.public),
     ];

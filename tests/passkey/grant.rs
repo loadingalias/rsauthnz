@@ -9,8 +9,8 @@ use core::time::Duration;
 use rsauthnz::account::{FRESH_MAX, Fresh};
 use rsauthnz::authz::{self, Granted, Permit, Policy, Records, Request, Requirements, Step};
 use rsauthnz::cbor::{self, Value};
-use rsauthnz::cose::{Key, PublicKey, TrustedKey};
-use rsauthnz::credential::{Claims, Draft as CredentialDraft, ProofDraft, Released, Serial, Subject};
+use rsauthnz::cose::{self, Key, PublicKey, TrustedKey};
+use rsauthnz::credential::{self, Claims, Draft as CredentialDraft, ProofDraft, Released, Serial, Subject};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
 use rsauthnz::evidence::Evidence;
@@ -299,7 +299,8 @@ impl Grantor {
         // The body of the agent, with a member that names an owner, which names none.
         let lifetime = lifetime.map_or_else(String::new, |lifetime| format!(r#""lifetime":{},"#, lifetime.as_secs()));
         let body = format!(
-            r#"{{"agent":"{agent}","audience":"{audience}",{lifetime}"nonce":"{}","proof":"{}","owner":"acme:bob"}}"#,
+            r#"{{"agent":"{agent}","key":"{}","audience":"{audience}",{lifetime}"nonce":"{}","proof":"{}","owner":"acme:bob"}}"#,
+            base64url(&key(holder)),
             base64url(&nonce),
             base64url(&proof),
         );
@@ -945,8 +946,9 @@ fn a_credential_of_a_revoked_grant_or_agent_refuses() {
     );
 }
 
-/// An issue needs a proof by the current key of the agent over the exact request. A proof by another key, or over a
-/// request for another audience, refuses, so no party issues a credential in the name of an agent.
+/// An issue needs a proof by the current key of the agent over the exact request. A request that presents another key
+/// refuses before the signature check, also with a valid proof of that key. A proof by another key than the presented
+/// one, or over a request for another audience, refuses too. Thus no party issues a credential in the name of an agent.
 #[test]
 fn an_issue_needs_a_proof_of_the_current_key_over_the_exact_request() {
     let mut grantor = Grantor::new();
@@ -955,20 +957,29 @@ fn an_issue_needs_a_proof_of_the_current_key_over_the_exact_request() {
     let (agent, api) = (grantor.agent.started.agent.clone(), audience(API));
     let nonce = [9; 32];
     let other = audience("other-api");
-    let proofs = [
-        (3, grant::statement(&authority(), &agent, &api, None), &api),
-        (2, grant::statement(&authority(), &agent, &other, None), &other),
+    // The presented key, the key that signs, the audience of the proof, and the refusal.
+    let cases = [
+        (3, 3, &api, credential::Error::Cose(cose::Error::KeyId)),
+        (3, 2, &api, credential::Error::Cose(cose::Error::KeyId)),
+        (2, 3, &api, credential::Error::Cose(cose::Error::Signature)),
+        (2, 2, &other, credential::Error::Proof),
     ];
-    for (holder, statement, proved) in proofs {
+    for (presented, signer, proved, refusal) in cases {
+        let statement = grant::statement(&authority(), &agent, proved, None);
         let request = grant::Request {
             agent: &agent,
+            key: &key(presented),
             audience: &api,
             lifetime: None,
             nonce: &nonce,
             run: None,
-            proof: &prove(holder, &statement, proved, &nonce, 31),
+            proof: &prove(signer, &statement, proved, &nonce, 31),
         };
-        assert!(matches!(grantor.request(request, 31), Err(Error::Credential(_))));
+        assert_eq!(
+            grantor.request(request, 31).err(),
+            Some(Error::Credential(refusal)),
+            "the key of {presented} with a proof by {signer}"
+        );
     }
 }
 

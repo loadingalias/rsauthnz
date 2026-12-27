@@ -316,8 +316,10 @@ impl Client {
         (self.random)().fill_bytes(&mut nonce);
         let proof = self.prove(&statement, &nonce).await?;
         let [name, audience] = [agent.to_string(), audience.to_string()];
+        let key = self.handle.public_key();
         let members = [
             ("agent", Member::Text(&name)),
+            ("key", Member::Bytes(&key)),
             ("audience", Member::Text(&audience)),
             ("nonce", Member::Bytes(&nonce)),
             ("proof", Member::Bytes(&proof)),

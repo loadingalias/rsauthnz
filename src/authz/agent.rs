@@ -11,7 +11,6 @@ use crate::agent::{Holder, Identity};
 use crate::approval::Consumption;
 use crate::bridge;
 use crate::cbor::Value;
-use crate::cose::PublicKey;
 use crate::credential::Subject;
 use crate::crypto::{Algorithm, Authentication};
 use crate::evidence::{Artifact, Evidence};
@@ -110,8 +109,8 @@ pub async fn check_agent<S: Store>(
     current.anchored(anchor.as_ref()).ok_or(Error::NotEnrolled)?;
     let anchor = anchor.ok_or(Error::NotEnrolled)?;
     match (&current.holder, artifact.confirmation) {
-        (Holder::Key(key), Some(confirmation)) if claims.purpose == grant::purpose() => {
-            (PublicKey::MlDsa65EcdsaP256(key).thumbprint() == confirmation).ok_or(Error::Key)?;
+        (Holder::Key(thumbprint), Some(confirmation)) if claims.purpose == grant::purpose() => {
+            (*thumbprint == confirmation).ok_or(Error::Key)?;
         }
         // The issue of the credential checked the key and the token of the run.
         (Holder::Workload, Some(_)) if claims.purpose == grant::purpose() => {}

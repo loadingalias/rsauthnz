@@ -1367,7 +1367,7 @@ fn a_start_on_a_rolled_back_store_refuses_and_a_crashed_start_does_not() {
 fn a_start_refuses_a_store_of_another_revision_and_changes_nothing() {
     let mut double = Harness::serving(true).double;
     let mark = double.records.get_mut(&key(Kind::Mark, "")).unwrap();
-    assert!(mark.data[2..].starts_with(b"rsauthnz.store.mark.5"));
+    assert!(mark.data[2..].starts_with(b"rsauthnz.store.mark.6"));
     mark.data[22] = b'3';
     let mut harness = Harness::new(declaration(true), double.clone());
     harness.driver.start(now());

@@ -24,16 +24,14 @@ use super::{
     slot_of,
 };
 use crate::account::Fresh;
-use crate::agent::Identity;
+use crate::agent::{Identity, KEY_BYTES};
 use crate::authz::Policy;
 use crate::cbor::{self, Value};
-use crate::cose::{Key as CoseKey, PublicKey, TrustedKey};
 use crate::credential;
-use crate::crypto::Algorithm;
 use crate::event::Type;
 use crate::grant::{self, Allowance, Draft, Grant, Permission, parse_permissions, permissions_form};
 use crate::id::{Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal};
-use crate::limits::{Limits, SignatureBudget};
+use crate::limits::Limits;
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Record, Store};
 use crate::text;
@@ -77,6 +75,8 @@ pub fn ask_statement(authority: &Id<Authority>, agent: &Id<Agent>, draft: &Draft
 pub struct Ask<'a> {
     /// The agent, which asks for itself.
     pub agent: &'a Id<Agent>,
+    /// The current public key of the agent.
+    pub key: &'a [u8; KEY_BYTES],
     /// The grant that the agent asks for.
     pub draft: Draft<'a>,
     /// Why the agent asks: at most [`TEXT_BYTES_MAX`] bytes that pass the [text check](crate::text::check).
@@ -84,8 +84,8 @@ pub struct Ask<'a> {
     /// 32 random bytes of the agent. After a lost response, send the same request with the same nonce: it is the same
     /// request.
     pub nonce: &'a [u8; 32],
-    /// The proof of possession of the current key of the agent ([`credential::ProofDraft`]) over the bytes of
-    /// [`ask_statement`], for the audience of the authority in its text form, with the nonce as its challenge.
+    /// The proof of possession of [`Self::key`] ([`credential::ProofDraft`]) over the bytes of [`ask_statement`], for the
+    /// audience of the authority in its text form, with the nonce as its challenge.
     pub proof: &'a [u8],
 }
 
@@ -225,7 +225,7 @@ impl Approvals {
     /// [`Error::Reason`] for a reason that is empty, longer than [`TEXT_BYTES_MAX`], or fails the text check.
     /// [`Error::Grant`] for a draft that [`Grants::issue`](grant::Grants::issue) refuses before its reads, with
     /// [`grant::Error::NotEnrolled`] for an agent with no identity, or one that a stop ended, with
-    /// [`grant::Error::Credential`] for a proof that does not verify with its current key, and with
+    /// [`grant::Error::Credential`] for a key that is not its current key or did not sign the proof, and with
     /// [`grant::Error::Child`] for a child. [`Error::CoolDown`], [`Error::Pending`], and [`Error::OwnerPending`] as for
     /// [`Self::request`]. [`Error::Record`] for a record with no valid form, [`Error::Time`] for a reading with no bound,
     /// [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
@@ -256,21 +256,15 @@ impl Approvals {
             .map_err(Failure::Store)?;
         let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
         let current = Identity::parse(ask.agent, &identity, limits).ok_or(Error::Record)?;
-        let holder = current.key().ok_or(Error::Grant(grant::Error::Holder))?;
-        let holder = CoseKey {
-            kid: None,
-            alg: None,
-            public: PublicKey::MlDsa65EcdsaP256(holder),
-        };
-        let holder = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &holder).map_err(|_| Error::Record)?;
-        credential::check_proof(
+        let holder = current.fingerprint().ok_or(Error::Grant(grant::Error::Holder))?;
+        credential::check_holder(
+            ask.key,
             &holder,
             &ask_statement(authority, ask.agent, &ask.draft, ask.reason),
             &authority.to_string(),
             ask.proof,
             ask.nonce,
             limits,
-            &mut SignatureBudget::new(&limits),
         )
         .map_err(|error| Error::Grant(grant::Error::Credential(error)))?;
         current.end.is_none().ok_or(Error::Grant(grant::Error::Child))?;

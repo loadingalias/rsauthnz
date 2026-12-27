@@ -6,7 +6,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use rsauthnz::account::Name;
-use rsauthnz::agent::{Pairing, PairingCode};
+use rsauthnz::agent::{KEY_BYTES, Pairing, PairingCode};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz::{self, Permit, Policy, Records, Request, Requirements, Step, Undecided};
 use rsauthnz::cbor::Value;
@@ -48,6 +48,12 @@ fn reading(time: Duration) -> Reading {
 
 fn budget() -> SignatureBudget {
     SignatureBudget::new(&Limits::default())
+}
+
+/// The public key of `holder`, which an agent presents with each proof.
+fn presented(holder: &Handle) -> Result<Box<[u8; KEY_BYTES]>> {
+    let key = holder.public_key().as_slice().try_into().map(Box::new);
+    Ok(key.map_err(|_| "the holder needs a composite key")?)
 }
 
 /// The policy of the grant cases. A stored policy also needs the tuple record of the request in the store ([`tuple`]).
@@ -177,12 +183,7 @@ impl Authority {
         let holder = custody.new_key(random)?;
         let pairing = Pairing {
             code: PairingCode::parse(code.as_bytes())?,
-            key: holder
-                .public_key()
-                .as_slice()
-                .try_into()
-                .map(Box::new)
-                .map_err(|_| "the holder needs a composite key")?,
+            key: presented(&holder)?,
             name: "Reader".into(),
         };
         let identity = ready(auth.agent_pair(&pairing))??;
@@ -235,11 +236,12 @@ impl Authority {
         let statement = grant::statement(self.auth.authority(), &self.agent, &self.audience, None);
         let body = grant::Body {
             agent: self.agent.clone(),
+            key: presented(&self.holder)?,
             audience: self.audience.clone(),
             lifetime: None,
             nonce,
             proof: self.proof(&self.holder, &statement, &nonce, random)?,
-            run: None,
+            token: None,
         };
         Ok(ready(self.auth.agent_credential(&body))??)
     }

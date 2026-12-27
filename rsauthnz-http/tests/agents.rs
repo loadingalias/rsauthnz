@@ -14,6 +14,8 @@ mod kept;
 mod person;
 #[path = "support/provider.rs"]
 mod provider;
+#[path = "../../tests/support/thumbprint.rs"]
+mod thumbprint;
 
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -435,17 +437,11 @@ impl Site {
     /// The body of the credential request of [`Self::credential`].
     fn credential_body(&self, key: &AgentKey, agent: &str, nonce: u8) -> String {
         let audience = auth::audience();
-        let nonce = [nonce; 32];
         let statement = grant::statement(&auth::authority(), &id(agent), &audience, None);
-        let draft = ProofDraft::new(&key.trusted(), &statement, &audience, &nonce, self.now()).expect("a proof draft");
-        let signature = key.sign(&draft.to_be_signed());
-        let proof = draft
-            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
-            .expect("a proof");
+        let (nonce, proof) = self.proved(key, &statement, nonce);
         format!(
-            r#"{{"agent":"{agent}","audience":"{audience}","nonce":"{}","proof":"{}"}}"#,
-            base64url(&nonce),
-            base64url(&proof)
+            r#"{{"agent":"{agent}","key":"{}","audience":"{audience}","nonce":"{nonce}","proof":"{proof}"}}"#,
+            base64url(&key.public)
         )
     }
 
@@ -481,8 +477,19 @@ impl Site {
         let statement = agent::child_statement(&auth::authority(), &id(parent), &child.public, "worker", &draft);
         let (nonce, proof) = self.proved(key, &statement, nonce);
         format!(
-            r#"{{"agent":"{parent}","key":"{}","name":"worker","deadline":{deadline},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}],"nonce":"{nonce}","proof":"{proof}"}}"#,
+            r#"{{"agent":"{parent}","key":"{}","child_key":"{}","name":"worker","deadline":{deadline},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}],"nonce":"{nonce}","proof":"{proof}"}}"#,
+            base64url(&key.public),
             base64url(&child.public)
+        )
+    }
+
+    /// The body of the end of the child `child` by the agent `parent` of `key`, with a nonce of the byte `nonce`.
+    fn end_body(&self, key: &AgentKey, parent: &str, child: &str, nonce: u8) -> String {
+        let statement = agent::end_statement(&auth::authority(), &id(parent), &id(child));
+        let (nonce, proof) = self.proved(key, &statement, nonce);
+        format!(
+            r#"{{"agent":"{parent}","key":"{}","child":"{child}","nonce":"{nonce}","proof":"{proof}"}}"#,
+            base64url(&key.public)
         )
     }
 
@@ -506,18 +513,11 @@ impl Site {
             allowance: None,
         };
         let statement = approval::ask_statement(&auth::authority(), &id(agent), &draft, "Triage the docs");
-        let nonce = [nonce; 32];
-        let draft =
-            ProofDraft::new(&key.trusted(), &statement, &auth::audience(), &nonce, self.now()).expect("a proof draft");
-        let signature = key.sign(&draft.to_be_signed());
-        let proof = draft
-            .finish(&signature, &mut SignatureBudget::new(&Limits::default()))
-            .expect("a proof");
+        let (nonce, proof) = self.proved(key, &statement, nonce);
         format!(
-            r#"{{"agent":"{agent}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}},{{"resource":"test:doc-1","action":"test:doc.write"}}],"reason":"Triage the docs","nonce":"{}","proof":"{}"}}"#,
-            START + 3_600,
-            base64url(&nonce),
-            base64url(&proof)
+            r#"{{"agent":"{agent}","key":"{}","deadline":{},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}},{{"resource":"test:doc-1","action":"test:doc.write"}}],"reason":"Triage the docs","nonce":"{nonce}","proof":"{proof}"}}"#,
+            base64url(&key.public),
+            START + 3_600
         )
     }
 
@@ -570,7 +570,8 @@ impl Site {
         let statement = agent::Rotation::statement(&id(agent), &key.public, &next.public, generation);
         let [old, new] = keys.map(|key| base64url(&key.sign(&statement)));
         let rotation = format!(
-            r#"{{"agent":"{agent}","key":"{}","old_signature":"{old}","new_signature":"{new}"}}"#,
+            r#"{{"agent":"{agent}","old_key":"{}","new_key":"{}","old_signature":"{old}","new_signature":"{new}"}}"#,
+            base64url(&key.public),
             base64url(&next.public)
         );
         let (status, rotated) = self.machine("/agents/rotate", "application/json", rotation.as_bytes());
@@ -911,7 +912,7 @@ fn a_remote_agent_pairs_with_the_code_of_its_owner_and_has_no_access_until_a_gra
 }
 
 /// Contract: an agent with no grant asks its owner for a grant with a reason, and it gets no credential before the
-/// approval. A second send of the request after a lost response is the same request, and a proof of another key
+/// approval. A second send of the request after a lost response is the same request, and a request with another key
 /// refuses. The review shows what the owner holds, and the approval grants only that, and nothing outside the request.
 /// Then the agent gets a credential.
 #[test]
@@ -940,7 +941,7 @@ fn an_agent_with_no_grant_asks_its_owner_and_gets_only_what_the_owner_holds() {
     );
     let forged = site.ask_body(&AgentKey::new(10), agent, 2);
     let (status, _) = site.machine("/grant-requests", "application/json", forged.as_bytes());
-    assert_ne!(status, StatusCode::OK, "a proof of another key refuses");
+    assert_ne!(status, StatusCode::OK, "another key refuses");
     assert_eq!(
         site.credential(&key, agent, 3).0,
         StatusCode::FORBIDDEN,
@@ -1025,9 +1026,7 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
         (StatusCode::CONFLICT, r#"{"recovery":"restart"}"#)
     );
 
-    let statement = agent::end_statement(&auth::authority(), &id(parent), &id(&child));
-    let (nonce, proof) = site.proved(&key, &statement, 4);
-    let end = format!(r#"{{"agent":"{parent}","child":"{child}","nonce":"{nonce}","proof":"{proof}"}}"#);
+    let end = site.end_body(&key, parent, &child, 4);
     let (status, ended) = site.machine("/agents/child/end", "application/json", end.as_bytes());
     assert_eq!((status, ended.as_str()), (StatusCode::OK, "{}"));
     assert_ne!(site.credential(&worker, &child, 5).0, StatusCode::OK);

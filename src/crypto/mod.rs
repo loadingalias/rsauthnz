@@ -531,11 +531,11 @@ pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
     rscrypto::Sha256::digest(message)
 }
 
-/// The fingerprint of the public key `key`: the base64url text of its SHA-256 digest.
-pub(crate) fn fingerprint(key: &[u8]) -> String {
+/// The base64url text of `digest`, such as the fingerprint of a key.
+pub(crate) fn digest_text(digest: &[u8; 32]) -> String {
     let mut text = [0; 43];
     let text = Url
-        .encode(&sha256(key), &mut text)
+        .encode(digest, &mut text)
         .expect("32 bytes have 43 base64url characters");
     core::str::from_utf8(text).expect("base64url is ASCII").into()
 }
