@@ -18,7 +18,7 @@ use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
 
 use super::authenticator::{self, Get, Passkey, Registration};
-use super::{HANDLE, ORIGIN, POLICY, RP_ID, START, Site, at, authority, ready};
+use super::{HANDLE, Node, ORIGIN, POLICY, RP_ID, START, Site, at, authority, ready};
 use std::assert_matches;
 
 /// The user handle of bob.
@@ -55,12 +55,29 @@ impl Site {
         ready(self.sessions.check(&mut self.node.memory, identifier, now)).map_err(refused)
     }
 
+    /// The session of a request with `identifier` at `now`, after the commit that the use of the identifier needs.
+    fn request(&mut self, identifier: &Identifier, now: Reading) -> Result<Access, Error> {
+        if let Check::Commit(used) = self.check(identifier, now)? {
+            let proposed = self.sessions.consume(
+                &mut self.node.memory,
+                &used,
+                now,
+                &mut self.random,
+                &mut self.node.driver,
+            );
+            let (proposal, plan) = ready(proposed).map_err(refused)?;
+            assert!(matches!(self.node.commit(proposal, plan), Outcome::Accepted(_)));
+        }
+        match self.check(identifier, now)? {
+            Check::Active(access) => Ok(access),
+            Check::Commit(used) => panic!("a second commit of one use: {used:?}"),
+        }
+    }
+
     /// The session of `identifier` at `now`, which must serve.
     pub(super) fn active(&mut self, identifier: &Identifier, now: Reading) -> Access {
-        match self.check(identifier, now) {
-            Ok(Check::Active(access)) => access,
-            other => panic!("the session does not serve: {other:?}"),
-        }
+        self.request(identifier, now)
+            .unwrap_or_else(|error| panic!("the session does not serve: {error}"))
     }
 
     fn renew(&mut self, access: &Access, now: Reading) -> Result<(Proposal, Plan, Renewal), Error> {
@@ -100,38 +117,100 @@ fn bytes(identifier: &Identifier) -> [u8; session::IDENTIFIER_BYTES] {
     bytes
 }
 
+/// The servers of the store of a site: this one alone, or this one and a peer, which take turns.
+struct Servers(Option<Node>);
+
+impl Servers {
+    fn each(node: &Node) -> [Self; 2] {
+        [Self(None), Self(Some(node.peer(31)))]
+    }
+
+    /// Moves `site` to the next server.
+    fn next(&mut self, site: &mut Site) {
+        if let Some(peer) = &mut self.0 {
+            core::mem::swap(&mut site.node, peer);
+        }
+    }
+}
+
+/// Contract: two tabs of a browser that renew at one time keep their session and get one new cookie. The first use of
+/// that cookie starts the grace time of the earlier one, in which a request that raced the renewal still serves. A later
+/// use of the earlier cookie can come from a thief, so it ends the session for each holder.
 #[test]
-fn two_concurrent_renewals_of_one_generation_commit_once_and_the_loser_holds_the_replaced_one() {
+fn two_tabs_that_renew_at_one_time_keep_one_session_until_a_late_use_of_the_earlier_cookie() {
     let mut site = Site::new();
     let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
-    let first = site.session_of(&passkey, HANDLE, 11, None).session;
-    // The sign-in at 11 starts the generation at 10, so its renewal is due at 60.
-    let access = site.active(first.identifier(), at(70));
-    assert!(access.renewal_due(at(70)));
-    let (one, one_plan, winner) = site.renew(&access, at(70)).expect("a renewal");
-    let (two, two_plan, loser) = site.renew(&access, at(70)).expect("a renewal");
-    let won = site.node.commit(one, one_plan);
-    let lost = site.node.commit(two, two_plan);
-    assert!(matches!(lost, Outcome::Conflict));
-    assert!(loser.release(&lost).is_none());
-    let current = winner.release(&won).expect("the next generation");
+    for mut servers in Servers::each(&site.node) {
+        let first = site.session_of(&passkey, HANDLE, 11, None).session;
+        // The sign-in at 11 starts the generation at 10, so its renewal is due at 60.
+        let access = site.active(first.identifier(), at(70));
+        assert!(access.renewal_due(at(70)));
+        let renewals = [(); 2].map(|()| {
+            servers.next(&mut site);
+            site.renew(&access, at(70)).expect("a renewal")
+        });
+        let mut cookies = Vec::new();
+        for (proposal, plan, renewal) in renewals {
+            servers.next(&mut site);
+            cookies.extend(renewal.release(&site.node.commit(proposal, plan)));
+        }
+        let [new] = <[Issued; 1]>::try_from(cookies).expect("one new cookie");
+        servers.next(&mut site);
+        let tab = site.active(first.identifier(), at(78));
+        assert!(!tab.renewal_due(at(78)));
+        assert_eq!(site.renew(&tab, at(78)).err(), Some(Error::Replaced));
 
-    // Within the grace time, the replaced identifier serves its request and cannot renew.
-    let replaced = site.active(first.identifier(), at(77));
-    assert_eq!(replaced.generation(), Generation::Replaced);
-    assert!(!replaced.renewal_due(at(77)));
-    assert_eq!(site.renew(&replaced, at(77)).err(), Some(Error::Replaced));
-    assert_eq!(
-        site.active(current.identifier(), at(77)).generation(),
-        Generation::Current
-    );
+        // The first use at 90 starts the grace time at 89, the earliest time of its reading.
+        servers.next(&mut site);
+        site.active(new.identifier(), at(90));
+        servers.next(&mut site);
+        let raced = site.active(first.identifier(), at(97));
+        assert_eq!(raced.generation(), Generation::Replaced);
+        assert_eq!(site.renew(&raced, at(97)).err(), Some(Error::Replaced));
+        servers.next(&mut site);
+        assert_eq!(site.request(first.identifier(), at(98)).err(), Some(Error::Unknown));
+        servers.next(&mut site);
+        assert_eq!(site.request(new.identifier(), at(98)).err(), Some(Error::Unknown));
+    }
+}
 
-    // The renewal started the generation at 69, so the grace ends at 79. A use after it ends the family.
-    let Ok(Check::Reused(proposal, plan)) = site.check(first.identifier(), at(80)) else {
-        panic!("a use after the grace time is a reuse");
-    };
-    assert!(matches!(site.node.commit(proposal, plan), Outcome::Accepted(_)));
-    assert_eq!(site.check(current.identifier(), at(81)).err(), Some(Error::Unknown));
+/// Contract: a lost reply of a renewal signs nobody out. The browser continues with its cookie, also past the idle time
+/// of its sign-in, and it renews again after the grace time.
+#[test]
+fn a_browser_that_lost_the_reply_of_a_renewal_continues_and_renews_again_after_the_grace_time() {
+    let mut site = Site::new();
+    let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
+    for mut servers in Servers::each(&site.node) {
+        let first = site.session_of(&passkey, HANDLE, 11, None).session;
+        let access = site.active(first.identifier(), at(70));
+        site.renewed(&access, at(70));
+        // The renewal starts a generation at 69, which ends at 169. The sign-in at 11 alone gives an end at 110.
+        for (seconds, due) in [(78, false), (79, true), (150, true)] {
+            servers.next(&mut site);
+            let access = site.active(first.identifier(), at(seconds));
+            assert_eq!(access.renewal_due(at(seconds)), due, "at {seconds}");
+        }
+        let access = site.active(first.identifier(), at(150));
+        let new = site.renewed(&access, at(150));
+        servers.next(&mut site);
+        site.active(new.identifier(), at(240));
+    }
+}
+
+/// Contract: a thief with a copy of a cookie does not keep the session of the person. The browser got a new cookie and
+/// did not use it yet when the thief renewed with the copy. The next request of the browser ends the session for both.
+#[test]
+fn a_person_whose_new_cookie_a_thief_replaced_ends_the_session_of_the_thief() {
+    let mut site = Site::new();
+    let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
+    let copied = site.session_of(&passkey, HANDLE, 11, None).session;
+    let access = site.active(copied.identifier(), at(70));
+    let person = site.renewed(&access, at(70));
+    let access = site.active(copied.identifier(), at(100));
+    let thief = site.renewed(&access, at(100));
+    site.active(thief.identifier(), at(101));
+    assert_eq!(site.request(person.identifier(), at(102)).err(), Some(Error::Unknown));
+    assert_eq!(site.request(thief.identifier(), at(103)).err(), Some(Error::Unknown));
 }
 
 #[test]
@@ -178,7 +257,7 @@ fn a_dump_of_the_store_holds_no_usable_session_identifier() {
     let passkey = site.register(Algorithm::Ed25519, -8, 1, 0);
     let first = site.session_of(&passkey, HANDLE, 11, None).session;
     let access = site.active(first.identifier(), at(70));
-    // The renewal keeps the tag of the replaced generation in the record too.
+    // The record holds the tags of both identifiers.
     let current = site.renewed(&access, at(70));
 
     let mut dump = Vec::new();

@@ -262,6 +262,52 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 
+/// Contract: a lost reply of a renewal signs nobody out. The browser keeps its cookie for the lifetime of the session,
+/// and the page asks for a renewal again after the grace time. A copy of the earlier cookie serves for the grace time after
+/// the first use of the new one. A later use of it ends the session for each holder, also at the route that refreshes an
+/// assertion.
+#[test]
+fn a_lost_renewal_signs_nobody_out_and_a_late_use_of_an_earlier_cookie_ends_the_session() {
+    let dir = std::env::temp_dir().join(format!("rsauthnz-http-renewal-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a directory");
+    let site = Site::new(&dir);
+    let (mut browser, passkey) = (Browser::default(), Passkey::new(Algorithm::Ed25519, -8, 1));
+    let handle = site.register(&mut browser, &passkey);
+    site.sign_in(&mut browser, &passkey, handle);
+    let copy = |browser: &Browser| Browser(browser.0.clone(), None, None, None);
+    let asks = |browser: &mut Browser| {
+        site.post(browser, "/sessions/assertion", b"{}")
+            .contains(r#""renew":true"#)
+    };
+
+    site.seconds.fetch_add(30 * 60, Ordering::SeqCst);
+    let lost = site.send(&mut copy(&browser), "POST", "/sessions/renew", b"{}");
+    let set = lost.headers().get("set-cookie").and_then(|set| set.to_str().ok());
+    // The session ends 24 hours after the sign-in, whose time has a bound of one second.
+    let left = format!("; Max-Age={};", 24 * 60 * 60 - 1 - 30 * 60);
+    assert!(set.is_some_and(|set| set.contains(&left)), "{set:?}");
+    let kept = browser.0.clone();
+    assert!(!asks(&mut browser));
+    site.post(&mut browser, "/sessions/renew", b"{}");
+    assert_eq!(browser.0, kept, "the renewal of a second tab gives no second cookie");
+    // The sign-in alone gives an idle end after 60 minutes.
+    site.seconds.fetch_add(40 * 60, Ordering::SeqCst);
+    assert!(asks(&mut browser));
+
+    let mut earlier = copy(&browser);
+    site.post(&mut browser, "/sessions/renew", b"{}");
+    assert!(browser.0 != kept && !asks(&mut browser));
+    site.seconds.fetch_add(20, Ordering::SeqCst);
+    assert!(!asks(&mut earlier));
+    site.seconds.fetch_add(10, Ordering::SeqCst);
+    for holder in [&mut earlier, &mut browser] {
+        let ended = site.send(holder, "POST", "/sessions/assertion", b"{}");
+        assert_eq!(ended.status(), StatusCode::FORBIDDEN);
+        assert!(holder.0.is_none(), "the refusal clears the cookie");
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the directory");
+}
+
 /// Contract: a debug build serves a sign-up and a sign-in on a thread with a stack of 1 MiB, such as the main thread of a
 /// Windows program. An overflow of the stack stops the whole server.
 #[test]
@@ -512,6 +558,8 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
     previous
         .check(next.as_bytes(), now())
         .expect("the next key of the set serves the new day");
+    // The first use of the new cookie starts the grace time of the earlier one.
+    site.post(&mut browser, "/sessions/assertion", b"{}");
     site.post(&mut replaced, "/sessions/assertion", b"{}");
     let grace = rotated.check(replaced.1.as_ref().unwrap().as_bytes(), now()).unwrap();
     assert_eq!(grace.generation, checked.generation);

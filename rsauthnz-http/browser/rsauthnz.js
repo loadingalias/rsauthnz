@@ -332,7 +332,7 @@ async function answer(response) {
     const age = response.headers.get("rsauthnz-assertion-max-age");
     if (age !== null) refreshAt = Number(age) > 0 ? performance.now() + Number(age) * 800 : Infinity;
     const body = await response.json();
-    // After a failed renewal, the next answer asks again.
+    // After a failed renewal, a later answer asks again.
     if (body.renew) await renew().catch(() => {});
     return body;
   }

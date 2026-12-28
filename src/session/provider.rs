@@ -161,7 +161,7 @@ impl Sessions {
             }
             let record = record.ok_or(Error::Ended)?;
             (record.version == entry.version && record.end == entry.end).ok_or(Error::Replaced)?;
-            let (session, _) = self.session(family, &record)?;
+            let session = self.session(family, &record)?;
             let provider = session.provider.as_ref().ok_or(Error::Record)?;
             (*session.locator() == self.locator(&session.epoch)
                 && provider.keys(&session.key).any(|expected| expected == key)

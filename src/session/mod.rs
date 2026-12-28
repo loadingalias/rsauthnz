@@ -12,10 +12,15 @@
 //!
 //! A [`Policy`] gives three times. A family ends at its lifetime after its sign-in, and no renewal extends it. Each
 //! generation ends after the idle time, and a renewal is due after half of it ([`Access::renewal_due`]).
-//! [`Sessions::renew`] consumes the generation and writes the next one in one commit. After a renewal, the replaced
-//! identifier serves its requests for the grace time, so a request that raced the renewal does not fail, and it cannot
-//! renew. A use after the grace time is a sign of a stolen identifier: [`Sessions::check`] gives the commit that ends
-//! the family ([`Check::Reused`]).
+//!
+//! [`Sessions::renew`] writes a new identifier, and the earlier one stays current until the first use of the new one.
+//! So a lost response of a renewal signs nobody out: the browser continues with the earlier identifier. That identifier
+//! renews again only after the grace time, so two tabs that renew at one time get one new cookie.
+//!
+//! The first use of the new identifier makes it current. Then the earlier one serves for the grace time and cannot
+//! renew, so a request that raced the renewal does not fail. A later use of an earlier identifier is a sign of a stolen
+//! copy, and it ends the family. [`Sessions::check`] finds both uses ([`Check::Commit`]), and [`Sessions::consume`]
+//! proposes their commit.
 //!
 //! [`Sessions::list`] reads the sessions of an account from one range read, [`Sessions::revoke`] ends one, and
 //! [`Sessions::confirm`] checks that a session still holds, for example before each part of a stream. A sign-out ends
@@ -111,10 +116,11 @@ pub const PAGE_MAX: usize = 64;
 const PAGE: NonZeroUsize = NonZeroUsize::new(PAGE_MAX).expect("the bound is not zero");
 
 /// The name of the record form, the domain of each digest, and the domain of the tags.
-const FORM: &str = "rsauthnz.session.5";
+const FORM: &str = "rsauthnz.session.6";
 
 /// The audit actions.
 const RENEW: &str = "session.renew";
+const FIRST_USE: &str = "session.first-use";
 const REVOKE: &str = "session.revoke";
 const REUSE: &str = "session.reuse";
 
@@ -126,15 +132,15 @@ pub struct Policy {
     /// The time from the start of a generation to its end. A session with no renewal in this time ends, and a renewal
     /// is due after half of it.
     pub idle: Duration,
-    /// The time after a renewal in which the replaced identifier serves its requests and cannot renew. After it, a use
-    /// of that identifier ends the family. Zero ends the family at the first use after the renewal.
+    /// The time in which a replaced identifier still serves its requests. It starts at the first use of the newer
+    /// identifier, and a use after it ends the family. It is also the time after a renewal before the earlier identifier
+    /// can renew again. With zero, two tabs that renew at one time can end the family.
     pub grace: Duration,
 }
 
 impl Policy {
     /// The reauthentication times of AAL2 in NIST SP 800-63B-4, section 2.2.3: a lifetime of 24 hours and an idle time
-    /// of 1 hour. The grace time after a renewal is 30 seconds. A synchronized passkey is allowed at AAL2, so a new
-    /// sign-in is one touch.
+    /// of 1 hour. The grace time is 30 seconds. A synchronized passkey is allowed at AAL2, so a new sign-in is one touch.
     pub const AAL2: Self = Self {
         lifetime: Duration::from_secs(24 * 60 * 60),
         idle: Duration::from_secs(60 * 60),
@@ -191,17 +197,17 @@ impl Sessions {
         })
     }
 
-    /// The session of `identifier` at `now`, after one read of `store`: [`Check::Active`] for the current
-    /// generation, and for the replaced generation within the grace time. [`Check::Reused`] for the replaced generation
-    /// after the grace time: submit its proposal, which ends the family, and clear the cookie. The evidence of the
-    /// session names the remaining guarantee of its sign-in under the retired set of the authority.
+    /// The session of `identifier` at `now`, after one read of `store`: [`Check::Active`] for the current generation, and
+    /// for a replaced generation within the grace time. [`Check::Commit`] for the first use of a new identifier, and for
+    /// each other identifier of the family. The evidence of the session names the remaining guarantee of its sign-in
+    /// under the retired set of the authority.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed lookups in one store call, one SHA-256 digest,
-    /// and at most two HMAC-SHA256 tags.
+    /// and one HMAC-SHA256 tag.
     ///
     /// # Errors
     ///
-    /// [`Error::Unknown`] if no session of this audience has the identifier, also after a revocation or a sign-in that
+    /// [`Error::Unknown`] if this audience has no family of the identifier, also after a revocation or a sign-in that
     /// replaced the family. [`Error::Ended`] after recovery, idle expiry, or lifetime expiry. [`Error::Retired`] if the
     /// authority retired the algorithm of the sign-in, with no time of compromise or one at or before the sign-in. [`Error::Record`] if
     /// the record has no valid form, and [`Error::Time`] if `now` has no bound.
@@ -220,28 +226,28 @@ impl Sessions {
             .await
             .map_err(Failure::Store)?;
         let record = record.ok_or(Error::Unknown)?;
-        let (mut session, previous) = self.session(key, &record)?;
+        let mut session = self.session(key, &record)?;
         (session.epoch.scope == *scope && session.epoch.number == number && session.epoch.holds(generation.as_ref()))
             .ok_or(Error::Ended)?;
-        let signed = tagged(&session.key);
-        let (current, replaced) = cleared(|| {
-            let current = crypto::hmac_sha256_verify(identifier.secret(), &signed, &session.tag);
-            let replaced =
-                !current && previous.is_some_and(|tag| crypto::hmac_sha256_verify(identifier.secret(), &signed, &tag));
-            (current, replaced)
-        });
-        (current || replaced).ok_or(Error::Unknown)?;
         (latest < session.end).ok_or(Error::Ended)?;
         self.retirement(&mut session, retired.as_ref())?;
-        let (generation, deadline) = if current {
-            (Generation::Current, session.end)
+        let tag = cleared(|| crypto::hmac_sha256(identifier.secret(), &tagged(&session.key)));
+        let tags = &session.tags;
+        let served = if crypto::digest_eq(&tag, &tags.current) {
+            Some((Generation::Current, session.end))
+        } else if let Some((replaced, used)) = &tags.replaced
+            && crypto::digest_eq(&tag, replaced)
+        {
+            let end = add(*used, self.policy.grace)?.min(session.end);
+            (latest < end).then_some((Generation::Replaced, end))
         } else {
-            let grace_end = add(session.issued, self.policy.grace)?.min(session.end);
-            if latest >= grace_end {
-                let (proposal, plan) = self.reused(&session, now)?;
-                return Ok(Check::Reused(proposal, plan));
-            }
-            (Generation::Replaced, grace_end)
+            None
+        };
+        let Some((generation, deadline)) = served else {
+            // Only a holder of an identifier of the family knows its random number. So an identifier that is not the
+            // next one is an earlier one, also when the record no longer has its tag.
+            let next = tags.next.filter(|next| crypto::digest_eq(&tag, next));
+            return Ok(Check::Commit(Use { session, next }));
         };
         Ok(Check::Active(Access {
             session,
@@ -251,19 +257,19 @@ impl Sessions {
         }))
     }
 
-    /// Proposes the renewal of the current generation of `access` at `now`: the commit consumes the generation and
-    /// writes the next one, with a new identifier, in the same family. The family keeps its sign-in and its lifetime.
-    /// Submit the proposal with the plan, and give its outcome to [`Renewal::release`]. Two renewals of one generation
-    /// commit once: the other one conflicts, and its identifier is then the replaced one.
+    /// Proposes the renewal of the session of `access` at `now`: the commit writes the next generation, with a new
+    /// identifier, in the same family. The family keeps its sign-in and its lifetime. The identifier of `access` stays
+    /// current until the first use of the new one ([`Check::Commit`]). Submit the proposal with the plan, and give its
+    /// outcome to [`Renewal::release`]. Two renewals at one time commit once, and the other one conflicts.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One digest and one tag.
     /// Only a provider session reads its subject entry and reseals the hint.
     ///
     /// # Errors
     ///
-    /// [`Error::Replaced`] if `access` has the replaced generation, [`Error::Ended`] if the session ends at `now`,
-    /// [`Error::Time`] if `now` has no bound, [`Error::Driver`] if the driver does not serve, and
-    /// [`Error::Transition`] for the proposal.
+    /// [`Error::Replaced`] if `access` has a replaced generation, or if the identifier of an earlier renewal waits for
+    /// its first use and the grace time did not pass. [`Error::Ended`] if the session ends at `now`, [`Error::Time`] if
+    /// `now` has no bound, [`Error::Driver`] if the driver does not serve, and [`Error::Transition`] for the proposal.
     pub async fn renew<S: Store>(
         &self,
         store: &mut S,
@@ -272,26 +278,90 @@ impl Sessions {
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Renewal), Failure<S::Error>> {
-        (access.generation == Generation::Current).ok_or(Error::Replaced)?;
         let session = &access.session;
-        (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
+        (access.generation == Generation::Current && (session.tags.next.is_none() || access.renewal_due(now)))
+            .ok_or(Error::Replaced)?;
         let earliest = now.earliest()?;
         (now.latest()? < session.end).ok_or(Error::Ended)?;
         let (identifier, tag) =
             Identifier::draw(session.locator(), &access.family, &session.epoch, &session.key, random);
-        let mut proposal = self.proposal(OperationId::random(random), session.account(), RENEW, &session.key, now)?;
-        access.gate(&mut proposal)?;
+        let tags = Tags {
+            next: Some(tag),
+            ..session.tags
+        };
         let end = add(earliest, self.policy.idle)?.min(session.expires);
-        let times = (session.started, earliest);
+        let mut proposal = self.proposal(session, RENEW, now, random)?;
+        self.advance(store, session, (&tags, earliest, end), &mut proposal, random, driver)
+            .await?;
+        let issued = self.issued(identifier, &session.key, &session.evidence, (end, session.expires), now)?;
+        let renewal = Renewal {
+            operation: proposal.operation().id.clone(),
+            issued,
+        };
+        Ok((proposal, Plan::default(), renewal))
+    }
+
+    /// Proposes the change of the family that `used` makes at `now` ([`Check::Commit`]). The first use of a new
+    /// identifier makes it current, and starts the grace time of the earlier one. A use of an earlier identifier after
+    /// its grace time ends the family. Submit the proposal with the plan. After its commit or a conflict,
+    /// [check](Self::check) the identifier again.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Only the first use in a provider session reads its subject
+    /// entry and reseals the hint.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Replaced`] or [`Error::Ended`] if another request changed the family after the check: check the
+    /// identifier again. [`Error::Time`] if `now` has no bound, [`Error::Driver`] if the driver does not serve, and
+    /// [`Error::Transition`] for the proposal.
+    pub async fn consume<S: Store>(
+        &self,
+        store: &mut S,
+        used: &Use,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+        driver: &mut Driver,
+    ) -> Result<(Proposal, Plan), Failure<S::Error>> {
+        let session = &used.session;
+        let Some(next) = used.next else {
+            let mut proposal = self.proposal(session, REUSE, now, random)?;
+            end(&mut proposal, session)?;
+            return Ok((proposal, Plan::default()));
+        };
+        let tags = Tags {
+            current: next,
+            next: None,
+            replaced: Some((session.tags.current, now.earliest()?)),
+        };
+        let times = (&tags, session.issued, session.end);
+        let mut proposal = self.proposal(session, FIRST_USE, now, random)?;
+        self.advance(store, session, times, &mut proposal, random, driver)
+            .await?;
+        Ok((proposal, Plan::default()))
+    }
+
+    /// Adds the next version of the family of `session` to `proposal`: its record with `tags`, the start `issued`, and
+    /// the end `end`, and its provider entries.
+    async fn advance<S: Store>(
+        &self,
+        store: &mut S,
+        session: &Session,
+        (tags, issued, end): (&Tags, Duration, Duration),
+        proposal: &mut Proposal,
+        random: &mut ChaCha20Rng,
+        driver: &mut Driver,
+    ) -> Result<(), Failure<S::Error>> {
+        proposal.read(session.epoch.dependency())?;
+        proposal.until(session.end);
+        proposal.client = Some(session.client);
         let data = self.record(
             &session.evidence,
             session.client,
             &session.epoch,
-            times,
-            (&tag, Some(&session.tag)),
+            (session.started, issued),
+            tags,
             session.provider.as_deref(),
         )?;
-        let issued = self.issued(identifier, &session.key, &session.evidence, end, now)?;
         let version = self.version(driver.allocate_after(Some(&session.version))?);
         if let Some(provider) = &session.provider {
             let token = self.hint(store, session).await?;
@@ -299,16 +369,12 @@ impl Sessions {
                 provider,
                 (&session.key, Some(&session.version), &version, end),
                 token.as_ref(),
-                &mut proposal,
+                proposal,
                 random,
             )?;
         }
         proposal.write(session.key.clone(), Some(&session.version), version, Some(end), data)?;
-        let renewal = Renewal {
-            operation: proposal.operation().id.clone(),
-            issued,
-        };
-        Ok((proposal, Plan::default(), renewal))
+        Ok(())
     }
 
     /// Proposes the end of `session` by `by`: the sign-out of the session of a request, the account of the session with
@@ -421,7 +487,7 @@ impl Sessions {
     /// The session of `record` at `key`, or `None` if it ended at `latest`, or is not of the account of `owner`. Two
     /// accounts can share a locator only by a collision of 128 bits: the record names its account.
     fn sibling(&self, owner: &Session, key: &Key, record: &Record, latest: Duration) -> Result<Option<Session>, Error> {
-        let (session, _) = self.session(key.clone(), record)?;
+        let session = self.session(key.clone(), record)?;
         let live = session.account() == owner.account() && session.epoch == owner.epoch && latest < session.end;
         Ok(live.then_some(session))
     }
@@ -436,7 +502,7 @@ impl Sessions {
         let provider = self
             .session(key.clone(), record)
             .ok()
-            .and_then(|(session, _)| session.provider);
+            .and_then(|session| session.provider);
         provider.map_or_else(Vec::new, |provider| provider.keys(key).collect())
     }
 
@@ -467,7 +533,7 @@ impl Sessions {
             .map_err(Failure::Store)?;
         let record = record.ok_or(Error::Ended)?;
         session.epoch.holds(guard.as_ref()).ok_or(Error::Ended)?;
-        let (mut current, _) = self.session(session.key.clone(), &record)?;
+        let mut current = self.session(session.key.clone(), &record)?;
         (current.account() == session.account() && latest < current.end).ok_or(Error::Ended)?;
         Ok(self.retirement(&mut current, retired.as_ref())?)
     }
@@ -516,16 +582,15 @@ impl Sessions {
         let key = self.key(&locator, &family);
         let (identifier, tag) = Identifier::draw(&locator, &family, epoch, &key, random);
         let end = add(started, self.policy.idle)?;
+        let expires = add(started, self.policy.lifetime)?;
         let provider = sign_in.map(Provider::new);
-        let data = self.record(
-            &evidence,
-            client,
-            epoch,
-            (started, started),
-            (&tag, None),
-            provider.as_ref(),
-        )?;
-        let issued = self.issued(identifier, &key, &evidence, end, proposal.audit().time)?;
+        let tags = Tags {
+            current: tag,
+            next: None,
+            replaced: None,
+        };
+        let data = self.record(&evidence, client, epoch, (started, started), &tags, provider.as_ref())?;
+        let issued = self.issued(identifier, &key, &evidence, (end, expires), proposal.audit().time)?;
         let version = self.version(driver.allocate()?);
         if let Some((provider, sign_in)) = provider.zip(sign_in) {
             self.index(
@@ -552,7 +617,7 @@ impl Sessions {
         identifier: Identifier,
         key: &Key,
         evidence: &Evidence,
-        end: Duration,
+        (end, expires): (Duration, Duration),
         now: Reading,
     ) -> Result<Issued, Error> {
         let assertion = self
@@ -561,34 +626,31 @@ impl Sessions {
             .map(|issuer| issuer.issue(key, &identifier, evidence, end, now))
             .transpose()?;
         Ok(Issued {
+            assertion,
             identifier,
             end,
-            assertion,
+            expires,
         })
     }
 
-    /// The proposal that ends the family of `session`, whose replaced identifier came after the grace time. Its
-    /// operation identity is a digest of the record at its version, so two checks of one use propose one commit.
-    fn reused(&self, session: &Session, now: Reading) -> Result<(Proposal, Plan), Error> {
-        let version = cbor::encode(&session.version.to_cbor(), Limits::FORM).map_err(|_| Error::Record)?;
-        let id = crypto::sha256_parts(&[FORM.as_bytes(), REUSE.as_bytes(), session.key.as_bytes(), &version]);
-        let operation = OperationId::new(&id).expect("32 bytes are a valid operation identity");
-        let mut proposal = self.proposal(operation, session.account(), REUSE, &session.key, now)?;
-        end(&mut proposal, session)?;
-        Ok((proposal, Plan::default()))
-    }
-
-    /// A proposal of `account` for `action` on the session `key`.
+    /// A proposal of the account of `session` for `action` on its family. The identity is random: a recovery after a
+    /// lost reply can close it, and the next request then needs another one.
     fn proposal(
         &self,
-        operation: OperationId,
-        account: &Id<Human>,
+        session: &Session,
         action: &str,
-        key: &Key,
         now: Reading,
+        random: &mut ChaCha20Rng,
     ) -> Result<Proposal, Error> {
-        let audit = Audit::of(Principal::Human(account.clone()), action, now);
-        Ok(Proposal::new(operation, audit, &self.request(key), self.limits)?)
+        (*session.locator() == self.locator(&session.epoch)).ok_or(Error::Unknown)?;
+        let audit = Audit::of(Principal::Human(session.account().clone()), action, now);
+        let operation = OperationId::random(random);
+        Ok(Proposal::new(
+            operation,
+            audit,
+            &self.request(&session.key),
+            self.limits,
+        )?)
     }
 
     /// The request of a transition of the session `key`: `[authority, audience, key]`.
@@ -600,26 +662,30 @@ impl Sessions {
         ])
     }
 
-    /// The record form: `[FORM, evidence, epoch, started, issued, tag, previous tag or null, client, provider or null]`.
-    /// The two times are the starts of the family and generation in nanoseconds since the Unix epoch.
+    /// The record form: `[FORM, evidence, epoch, started, issued, tag, next tag or null, replaced tag or null, used,
+    /// client, provider or null]`. The times are in nanoseconds since the Unix epoch: the starts of the family and of the
+    /// last generation, and the first use of the current identifier, or 0 when it replaced none.
     fn record(
         &self,
         evidence: &Evidence,
         client: Client,
         epoch: &Epoch,
         (started, issued): (Duration, Duration),
-        (tag, previous): (&[u8; 32], Option<&[u8; 32]>),
+        tags: &Tags,
         provider: Option<&Provider>,
     ) -> Result<Box<[u8]>, Error> {
         let nanos = |time: Duration| u64::try_from(time.as_nanos()).map_err(|_| Error::Time(TimeError::Overflow));
+        let (replaced, used) = tags.replaced.unzip();
         let items = vec![
             Value::Text(FORM),
             evidence.to_cbor(),
             epoch.form(),
             Value::Unsigned(nanos(started)?),
             Value::Unsigned(nanos(issued)?),
-            Value::Bytes(tag),
-            previous.map_or(Value::Null, |tag| Value::Bytes(tag)),
+            Value::Bytes(&tags.current),
+            tags.next.as_ref().map_or(Value::Null, |tag| Value::Bytes(tag)),
+            replaced.as_ref().map_or(Value::Null, |tag| Value::Bytes(tag)),
+            Value::Unsigned(nanos(used.unwrap_or_default())?),
             Value::Unsigned(client.number()),
             provider.map_or(Value::Null, Provider::form),
         ];
@@ -627,8 +693,8 @@ impl Sessions {
         Ok(data.into_boxed_slice())
     }
 
-    /// The session of the record `record` under `key`, and the tag of its replaced generation.
-    fn session(&self, key: Key, record: &Record) -> Result<(Session, Option<[u8; 32]>), Error> {
+    /// The session of the record `record` under `key`.
+    fn session(&self, key: Key, record: &Record) -> Result<Session, Error> {
         (key.as_bytes().len() == 33).ok_or(Error::Record)?;
         let form = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = &form else {
@@ -640,8 +706,10 @@ impl Sessions {
             epoch,
             Value::Unsigned(started),
             Value::Unsigned(issued),
-            Value::Bytes(tag),
-            previous,
+            current,
+            next,
+            replaced,
+            Value::Unsigned(used),
             Value::Unsigned(client),
             provider,
         ] = items.as_slice()
@@ -652,16 +720,27 @@ impl Sessions {
             Value::Null => None,
             provider => Some(Box::new(Provider::parse(provider)?)),
         };
-        let previous = match previous {
-            Value::Null => None,
-            Value::Bytes(previous) => Some(<[u8; 32]>::try_from(*previous).map_err(|_| Error::Record)?),
-            _ => return Err(Error::Record),
+        let tag = |value: &Value<'_>| match value {
+            Value::Null => Ok(None),
+            Value::Bytes(tag) => <[u8; 32]>::try_from(*tag).map(Some).map_err(|_| Error::Record),
+            _ => Err(Error::Record),
+        };
+        let tags = Tags {
+            current: tag(current)?.ok_or(Error::Record)?,
+            next: tag(next)?,
+            replaced: tag(replaced)?.map(|tag| (tag, Duration::from_nanos(*used))),
+        };
+        // After a renewal, the current identifier renews again only when no browser used the new one in the grace time.
+        let wait = if tags.next.is_some() {
+            self.policy.grace
+        } else {
+            self.policy.idle / 2
         };
         let (started, issued) = (Duration::from_nanos(*started), Duration::from_nanos(*issued));
         let expires = add(started, self.policy.lifetime)?;
         let evidence = Evidence::from_cbor(evidence).map_err(|_| Error::Record)?;
         human(&evidence).ok_or(Error::Record)?;
-        let session = Session {
+        Ok(Session {
             epoch: Epoch::parse(epoch).ok_or(Error::Record)?,
             key,
             version: record.version.clone(),
@@ -673,11 +752,10 @@ impl Sessions {
             end: add(issued, self.policy.idle)?
                 .min(expires)
                 .min(record.end.ok_or(Error::Record)?),
-            renew: add(issued, self.policy.idle / 2)?,
+            renew: add(issued, wait)?,
             expires,
-            tag: <[u8; 32]>::try_from(*tag).map_err(|_| Error::Record)?,
-        };
-        Ok((session, previous))
+            tags,
+        })
     }
 
     /// The account scope and recovery number select one page prefix within the session issuer and audience.
@@ -862,8 +940,17 @@ pub struct Session {
     end: Duration,
     renew: Duration,
     expires: Duration,
-    /// The tag of the current generation. It proves nothing without the secret, so it is no secret.
-    tag: [u8; 32],
+    tags: Tags,
+}
+
+/// The tags of the identifiers of a family. A tag proves nothing without its identifier, so it is no secret.
+#[derive(Clone, Copy, Debug)]
+struct Tags {
+    current: [u8; 32],
+    /// The identifier of a renewal, until its first use.
+    next: Option<[u8; 32]>,
+    /// The identifier that the current one replaced, and the time of the first use of the current one.
+    replaced: Option<([u8; 32], Duration)>,
 }
 
 impl Session {
@@ -933,10 +1020,10 @@ impl Session {
 /// Which generation of its family an identifier holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Generation {
-    /// The current generation.
+    /// The current generation. After a renewal, it stays current until the first use of the new identifier.
     Current,
-    /// The generation that the last renewal replaced, within the grace time. It serves the request, and it cannot
-    /// renew: the browser has the current identifier, or gets it from the response of the renewal.
+    /// The generation before the current one, within the grace time after the first use of the current identifier. It
+    /// serves the request, and it cannot renew: the browser has the current identifier.
     Replaced,
 }
 
@@ -995,8 +1082,9 @@ impl Access {
         self.generation
     }
 
-    /// Whether a renewal is due at `now`: the identifier holds the current generation, and half of the idle time
-    /// passed. Renew with [`Sessions::renew`], then send the new cookie with the response.
+    /// Whether a renewal is due at `now`: the identifier holds the current generation, and half of the idle time passed
+    /// since the last renewal. When the identifier of that renewal has no use yet, a renewal is due after the grace
+    /// time. Renew with [`Sessions::renew`], then send the new cookie with the response.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -1024,10 +1112,19 @@ pub enum Revoker<'a> {
 pub enum Check {
     /// The session serves the request.
     Active(Access),
-    /// The identifier is a replaced generation after the grace time: another holder renewed first, so the identifier
-    /// can be stolen. Submit the proposal with the plan: it ends the family. Then clear the cookie, and refuse the
-    /// request.
-    Reused(Proposal, Plan),
+    /// The use of the identifier changes the family, so it needs a commit before the answer: the first use of a new
+    /// identifier, or the use of an earlier one after its grace time. Commit the proposal of [`Sessions::consume`], and
+    /// check the identifier again.
+    Commit(Use),
+}
+
+/// A use of an identifier that changes its family ([`Sessions::consume`]).
+#[derive(Debug)]
+pub struct Use {
+    session: Session,
+    /// The tag of a new identifier at its first use. `None` for an earlier identifier: the family ends, because the
+    /// identifier can be a stolen copy.
+    next: Option<[u8; 32]>,
 }
 
 /// One page of the sessions of an account.
@@ -1044,6 +1141,7 @@ pub struct Issued {
     assertion: Option<assertion::Assertion>,
     identifier: Identifier,
     end: Duration,
+    expires: Duration,
 }
 
 impl Issued {
@@ -1065,12 +1163,13 @@ impl Issued {
         self.end
     }
 
-    /// The `Max-Age` of its cookie at `now`: the time from the estimate of `now` to the end of the generation.
+    /// The `Max-Age` of its cookie at `now`: the time from the estimate of `now` to the end of the family. The idle time
+    /// is not in it: a renewal extends the session of the browser also when its response gets lost.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
     pub const fn max_age(&self, now: Reading) -> Duration {
-        self.end.saturating_sub(now.estimate())
+        self.expires.saturating_sub(now.estimate())
     }
 }
 
@@ -1172,7 +1271,8 @@ pub enum Error {
     /// The authority retired the primitive of the algorithm of the sign-in ([`crate::retire`]). Treat the request as
     /// signed out, and clear the cookie. The person signs in with a passkey of an accepted algorithm, or recovers.
     Retired(Primitive),
-    /// The identifier holds the replaced generation, so it cannot renew. Serve the request with no renewal.
+    /// The identifier cannot renew: a newer identifier replaced it, or waits for its first use. Serve the request with no
+    /// renewal.
     Replaced,
     /// The subject of the evidence of a sign-in is not a human.
     Principal,
@@ -1214,7 +1314,7 @@ impl fmt::Display for Error {
             Self::Unknown => f.write_str("no session has the identifier"),
             Self::Ended => f.write_str("the session ended"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, the algorithm of the sign-in"),
-            Self::Replaced => f.write_str("the identifier holds a replaced generation"),
+            Self::Replaced => f.write_str("the session has a newer identifier"),
             Self::Principal => f.write_str("the subject of a sign-in is not a human"),
             Self::Record => f.write_str("a record has no valid form"),
             Self::Time(error) => write!(f, "the time reading gave no value: {error}"),

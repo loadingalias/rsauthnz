@@ -344,7 +344,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// gives [`Recovery::SignIn`]. A cookie that serves no session gives [`ProblemKind::SignedOut`], whose response also
     /// clears it.
     ///
-    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The reads of [`Auth::session`].
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The reads of [`Auth::session`], and its commit at the
+    /// first use of a new cookie.
     ///
     /// # Errors
     ///

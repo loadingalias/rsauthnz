@@ -121,7 +121,7 @@ use crate::event::Receiver;
 use crate::id::{Authority, AuthorityVersion, Id, Principal};
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, Decision, RelyingParty, User, UserHandle};
-use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Policy, Revoker, Sessions};
+use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Policy, Revoker, Sessions, Use};
 use crate::store::driver::{self, Driver, Plan, Status};
 use crate::store::{self, Journal, Kind, Profile, Store};
 use crate::time::Reading;
@@ -193,6 +193,10 @@ const SITE_ATTEMPTS: u32 = 2;
 
 /// The time between two raises of the clock record of a binding with a clock record, by one driver.
 const RAISE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The most checks of one identifier in one request. The commit of a use can conflict with another request of the
+/// browser. The second check then commits again, and the third one reads the result.
+const CHECKS_MAX: u32 = 3;
 
 /// Who can sign up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1484,8 +1488,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .ok_or(Error::Outcome(Recovery::Lookup))
     }
 
-    /// The session of `identifier` and its account. A replaced identifier after its grace time ends its family in one
-    /// commit, and then signs out.
+    /// The session of `identifier` and its account. The first use of a new identifier after a renewal costs one commit.
+    /// A use of a replaced identifier after its grace time ends the session in one commit, and then signs out.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Sessions::check`] and one keyed read.
     ///
@@ -1493,26 +1497,46 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// [`Error::SignedOut`] for an unknown, ended, or reused session, a session whose sign-in algorithm the site retired,
     /// or an account that is not in the directory. Clear
-    /// the cookie. [`Error::Session`] and [`Error::Store`] for each other failure of the check.
+    /// the cookie. [`Error::Session`] and [`Error::Store`] for each other failure of the check. The errors of
+    /// [`Auth::slot`] and [`Slot::commit`] for a use with a commit.
     pub async fn session(&self, identifier: &Identifier) -> Result<(Access, Account), Error<<S as Store>::Error>> {
-        let now = self.now();
         let mut store = self.store();
-        let access = match self.inner.sessions.check(&mut store, identifier, now).await {
-            Ok(Check::Active(access)) => access,
-            Ok(Check::Reused(proposal, plan)) => {
-                let mut slot = self.take(None, now).await?;
-                slot.commit(proposal, plan, now).await?;
-                return Err(Error::SignedOut);
-            }
-            Err(session::Failure::Refused(
-                session::Error::Unknown | session::Error::Ended | session::Error::Retired(_),
-            )) => {
-                return Err(Error::SignedOut);
-            }
-            Err(failure) => return Err(failure.into()),
-        };
+        let access = self.access(&mut store, identifier).await?;
         let account = self.inner.rp.account(&mut store, access.session().account()).await?;
         Ok((access, account.ok_or(Error::SignedOut)?))
+    }
+
+    /// The session of `identifier`, after the commit of a use that changes its family.
+    async fn access(&self, store: &mut S, identifier: &Identifier) -> Result<Access, Error<<S as Store>::Error>> {
+        for _ in 0..CHECKS_MAX {
+            let now = self.now();
+            let used = match self.inner.sessions.check(store, identifier, now).await {
+                Ok(Check::Active(access)) => return Ok(access),
+                Ok(Check::Commit(used)) => used,
+                Err(session::Failure::Refused(
+                    session::Error::Unknown | session::Error::Ended | session::Error::Retired(_),
+                )) => return Err(Error::SignedOut),
+                Err(failure) => return Err(failure.into()),
+            };
+            match self.consume(&used, now).await {
+                // Another request changed the family first, so the next check reads it again.
+                Ok(())
+                | Err(
+                    Error::Outcome(Recovery::Restart)
+                    | Error::Session(session::Error::Replaced | session::Error::Ended),
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::Outcome(Recovery::Restart))
+    }
+
+    async fn consume(&self, used: &Use, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let (proposal, plan) = self.inner.sessions.consume(store, used, now, random, driver).await?;
+        slot.commit(proposal, plan, now).await?;
+        Ok(())
     }
 
     /// The verifier keys of the configured application audience. Replace the cache at [`session::assertion::Keys::refresh_at`].
@@ -1532,30 +1556,24 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// Refreshes a browser assertion with one atomic read of the session, recovery generation, and retired algorithms.
-    /// A replaced identifier serves only within its grace period. This operation writes nothing: renew the session with
-    /// [`Auth::renew`] when [`Access::renewal_due`] is true.
+    /// A replaced identifier serves only within its grace time. The first use of a new identifier and the reuse of a
+    /// replaced one cost one commit, as in [`Auth::session`]. This operation renews no session: use [`Auth::renew`] when
+    /// [`Access::renewal_due`] is true.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::SignedOut`] for an ended session and the error of the read or the clock on failure.
+    /// The errors of [`Auth::session`]. This operation does not read the account.
     pub async fn refresh_assertion(
         &self,
         identifier: &Identifier,
     ) -> Result<(Access, session::assertion::Assertion), Error<<S as Store>::Error>> {
-        let now = self.now();
-        let sessions = &self.inner.sessions;
-        let access = match sessions.check(&mut self.store(), identifier, now).await {
-            Ok(Check::Active(access)) => access,
-            Ok(Check::Reused(..))
-            | Err(session::Failure::Refused(
-                session::Error::Unknown | session::Error::Ended | session::Error::Retired(_),
-            )) => return Err(Error::SignedOut),
-            Err(failure) => return Err(failure.into()),
-        };
+        let access = self.access(&mut self.store(), identifier).await?;
         let session = access.session();
-        let assertion = sessions
+        let assertion = self
+            .inner
+            .sessions
             .assertions
             .as_ref()
             .expect("the short path configures its assertion issuer")
@@ -1564,7 +1582,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 identifier,
                 session.evidence(),
                 access.assertion_deadline(),
-                now,
+                self.now(),
             )?;
         Ok((access, assertion))
     }

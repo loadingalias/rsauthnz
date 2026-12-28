@@ -146,7 +146,7 @@ fn rp() -> RelyingParty {
 }
 
 /// The times of the sessions of the tests: a family lives 1,000 seconds, a generation 100 seconds, and a replaced
-/// identifier serves 10 seconds after its renewal.
+/// identifier serves for 10 seconds.
 const POLICY: Policy = Policy {
     lifetime: Duration::from_secs(1_000),
     idle: Duration::from_secs(100),

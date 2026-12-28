@@ -59,8 +59,8 @@ pub const RETENTION: Retention = Retention {
     outcome: Duration::from_secs(60 * 60),
 };
 
-/// The times of a session: a family lives 8 hours, a generation 30 minutes, and a replaced identifier serves 30 seconds
-/// after its renewal.
+/// The times of a session: a family lives 8 hours, a generation 30 minutes, and a replaced identifier serves for 30
+/// seconds.
 const SESSION_POLICY: session::Policy = session::Policy {
     lifetime: Duration::from_secs(8 * 60 * 60),
     idle: Duration::from_secs(30 * 60),

@@ -10,7 +10,7 @@ how it ends.
 | --- | --- | --- |
 | `lifetime` | 24 hours | The time from the sign-in to the end of the session. No renewal extends it |
 | `idle` | 1 hour | The time to the end of the session, from the sign-in or from the last renewal |
-| `grace` | 30 seconds | The time after a renewal in which the old cookie still serves the requests that are on their way |
+| `grace` | 30 seconds | The time in which the old cookie still serves after the first request with a new cookie |
 
 The defaults are the times of AAL2 in NIST SP 800-63B-4. Give your own times to the builder:
 
@@ -26,6 +26,9 @@ The adapter renews the session. After half of the idle time, the next call of `s
 [`asserted()`](#check-a-request-without-a-store-read) in a page gives the browser a new cookie. So a person who comes back
 within half of the idle time stays signed in until the lifetime ends.
 
+The old cookie stays valid until the first request with the new one. So a lost response of a renewal signs nobody out: the
+browser continues with the old cookie, and the adapter renews again after the grace time.
+
 Each page must therefore make one of these calls. A page of a server that renders HTML can call `session()` when it loads. A
 page that stays open can send its requests through `asserted()`.
 
@@ -35,8 +38,8 @@ page that stays open can send its requests through `asserted()`.
 let (access, account) = routes.session(&request).await?;
 ```
 
-This check reads the store one time, so a session that ended refuses at once. A stream can live longer than its session.
-Before each part of a stream, check again:
+This check reads the store one time, so a session that ended refuses at once. The first request with a new cookie also
+writes one commit. A stream can live longer than its session. Before each part of a stream, check again:
 
 ```rust
 auth.sessions().confirm(&mut auth.store(), access.session(), auth.now()).await?;
@@ -93,11 +96,12 @@ A session also ends in these cases:
 - The [identity provider](provider-sign-in.md#sign-out-with-a-provider) sends a sign-out.
 - An operator [restores the store](restore.md). A [move](export.md) to another store ends no session.
 - A request has an old cookie after the grace time. Two holders then have the session, and one can be a thief, so it ends for
-  both. A browser that lost the response of a renewal looks the same. The person signs in again.
+  both. A thief who holds the old cookie keeps the session only while the browser never sends the new one.
 
 The removal of a passkey ends no session. After the loss of a device, remove its passkey and end its session.
 
 ## Without `Auth`
 
-[`rsauthnz::session`](../../src/session/mod.rs) gives each step as a proposal: `Sessions::check`, `renew`, `revoke`, and `list`.
-You commit the proposals and write the cookies with [`Site::set_session`](../../rsauthnz-http/src/cookie.rs).
+[`rsauthnz::session`](../../src/session/mod.rs) gives each step: `Sessions::check`, `consume`, `renew`, `revoke`, and `list`. You
+commit the proposals and write the cookies with [`Site::set_session`](../../rsauthnz-http/src/cookie.rs). When a check gives
+`Check::Commit`, commit the proposal of `consume`, and check the cookie again.

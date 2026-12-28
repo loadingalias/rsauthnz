@@ -501,6 +501,29 @@ fn a_receiver_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
     }
 }
 
+/// Contract: a late use of a copy of an earlier cookie gives the end of its session to a receiver. The renewal and the
+/// first use of the new cookie give no event.
+#[test]
+fn a_late_use_of_a_copied_cookie_gives_the_end_of_its_session() {
+    let site = Site::with("events-reuse", receivers);
+    let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Es256, -7, 1));
+    let Principal::Human(alice) = site.person(&browser) else {
+        panic!("a session is of a person");
+    };
+    let (alice, session) = (alice.to_string(), site.session_key(&mut browser));
+    let mut feed = Feed::new(&site, "composite", "{}");
+    let mut copy = Browser(browser.0.clone());
+    site.advance(30 * 60);
+    site.post(&mut browser, "/sessions/renew", b"{}");
+    assert_eq!(site.session_key(&mut browser), session);
+    site.advance(60);
+    assert_eq!(site.send(&mut copy, "GET", "/session", b"").0, StatusCode::FORBIDDEN);
+    let subject = [("user", alice.as_str()), ("session", session.as_str())];
+    let ended = (&subject[..], "caep/session-revoked", &[][..], "rsauthnz:session.reuse");
+    let time = site.now().estimate().as_secs();
+    assert_eq!(feed.next(&site), [claims(&ended, time)]);
+}
+
 /// Contract: a change of the stored policy and a change of a relation each give the event of their type.
 #[test]
 fn a_change_of_the_policy_and_of_a_relation_gives_its_event() {

@@ -33,6 +33,7 @@ use rsauthnz::store::{
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Key, OperationId, Proposal};
 use rsauthnz_conformance::memory::{self, Memory, Schedule};
+use rsauthnz_conformance::suite::Fault;
 use rscrypto::ChaCha20Rng;
 
 use authenticator::{Get, Passkey, Registration};
@@ -313,6 +314,55 @@ fn a_request_after_the_last_waiting_place_refuses_with_overload() {
         assert_eq!(poll(&mut request), Some(true));
     }
     assert!(ready(auth.sign_up_options(&name)).is_ok(), "the refused name is free");
+}
+
+/// Contract: a page that loads after a renewal sends its requests with the new cookie at one time, and the site serves
+/// each one, also when the store fails a commit. A late use of an earlier cookie ends the session, also when the store
+/// fails that commit.
+#[test]
+fn each_request_with_a_new_cookie_serves_at_one_time_and_after_a_failed_commit() {
+    let clock = Clock::new();
+    let store = Held::new(memory(&clock));
+    let auth = build(
+        store.clone(),
+        &Vault::default(),
+        &clock,
+        2,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("an auth");
+    clock.advance(10);
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 0xa1);
+    ready(erasure::sign_up(&auth, &Name::new("alice").expect("a name"), &passkey));
+    let first = sign_in(&auth, &passkey, "alice").session;
+    let renewed = |identifier: &Identifier| {
+        clock.advance(30 * 60);
+        let (access, _) = ready(auth.session(identifier)).expect("the session");
+        ready(auth.renew(&access)).expect("a new cookie")
+    };
+
+    let second = renewed(first.identifier());
+    store.pass(0);
+    let mut requests: [Pin<Box<dyn Future<Output = _>>>; 2] = [
+        Box::pin(auth.session(second.identifier())),
+        Box::pin(auth.session(second.identifier())),
+    ];
+    assert!(requests.iter_mut().all(|request| poll(request).is_none()));
+    assert_eq!(store.arrived(), 2, "each request commits the first use");
+    store.open();
+    for request in &mut requests {
+        assert!(poll(request).is_some_and(|served| served.is_ok()));
+    }
+
+    let third = renewed(second.identifier());
+    store.memory.inject_application(Fault::CrashBeforeCommit);
+    ready(auth.session(third.identifier())).unwrap();
+    clock.advance(60);
+    store.memory.inject_application(Fault::CrashBeforeCommit);
+    for ended in [&second, &third] {
+        assert_eq!(ready(auth.session(ended.identifier())).err(), Some(Error::SignedOut));
+    }
 }
 
 /// Contract: a request that stops while the store works on its commit, as when its client disconnects, leaves the
